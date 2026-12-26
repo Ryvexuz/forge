@@ -17,6 +17,7 @@ use super::game::Game;
 use super::look::lit;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
+use gpu::scene::Paint;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -45,6 +46,8 @@ pub struct ShownModel<'a> {
     pub glow: [f32; 3],
     /// Which decals it takes, as bits of [`decals::On`].
     pub takes: u8,
+    /// Those of its materials that differ from that.
+    pub paints: Vec<Paint>,
 }
 
 impl<'a> ShownModel<'a> {
@@ -58,6 +61,7 @@ impl<'a> ShownModel<'a> {
             tint: [1.0; 3],
             glow: [0.0; 3],
             takes: On::WORLD,
+            paints: Vec::new(),
         }
     }
 }
@@ -128,8 +132,8 @@ pub struct Picture<'a> {
     pub finishing: Finishing,
 }
 
-/// From a place, along the way it faces.
-fn looking(at: Transform) -> View {
+/// From a place, along the way it faces, with a usual lens.
+pub fn looking(at: Transform) -> View {
     View {
         eye: at.translation,
         forward: forward(at.rotation),
@@ -140,7 +144,8 @@ fn looking(at: Transform) -> View {
     }
 }
 
-fn seen_by(camera: &Camera, at: Transform) -> View {
+/// What a camera sees that stands like this.
+pub fn seen_by(camera: &Camera, at: Transform) -> View {
     View {
         fov_y: camera.fov.to_radians(),
         near: camera.near,
@@ -151,7 +156,7 @@ fn seen_by(camera: &Camera, at: Transform) -> View {
 
 impl View {
     /// The view this part of the way to another one.
-    fn mixed(&self, to: &Self, part: f32) -> Self {
+    pub fn mixed(&self, to: &Self, part: f32) -> Self {
         let turn = |view: &Self| {
             let right = view.forward.cross(view.up).normalize();
             Quat::from_mat3(Mat3::from_cols(right, view.up, view.forward * -1.0))
@@ -286,12 +291,16 @@ impl Game {
                 continue;
             }
             let at = thing.drawn(part);
-            let (tint, glow) = world.looks.colors(entity);
+            let (tint, glow) = world.colors(entity);
             let takes = match world.animation(entity) {
                 _ if vehicles.contains(&entity) => On::VEHICLES,
                 Some(_) => On::CHARACTERS,
                 None => On::WORLD,
             };
+            // What is cut out of a model has the same materials, and one more.
+            let paints = parts.model.as_ref().map_or_else(Vec::new, |model| {
+                world.paints(entity, &model.asset, (tint, glow))
+            });
             if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
@@ -304,6 +313,7 @@ impl Game {
                     tint,
                     glow,
                     takes,
+                    paints,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -314,6 +324,7 @@ impl Game {
                     tint,
                     glow,
                     takes,
+                    paints,
                 });
             }
             if let Some(own) = &parts.decal

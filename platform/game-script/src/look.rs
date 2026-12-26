@@ -42,16 +42,27 @@ pub struct EffectChange {
     pub opacity: Option<f32>,
 }
 
+/// A colour for a model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Coloring {
+    /// Linear red, green and blue, or `None` for how the model is.
+    pub color: Option<[f32; 3]>,
+    /// The name of one of its materials. Otherwise all, next to what is said about each.
+    pub material: Option<String>,
+    /// How long it takes to get from the colour of now to this one.
+    pub seconds: f32,
+}
+
 /// One thing about the look of an entity. An outer `None` goes back to how the level has it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Look {
     /// Whether it is seen, with all that hangs on it.
     Visible(bool),
     Light(Option<LightChange>),
     /// The colours of its model are multiplied by this.
-    Tint(Option<[f32; 3]>),
+    Tint(Coloring),
     /// Light that the surface of its model gives off, besides what its materials do.
-    Glow(Option<[f32; 3]>),
+    Glow(Coloring),
     /// Whether the effect that the level gave it makes new particles, and how.
     Effect(Option<(Option<bool>, EffectChange)>),
 }
@@ -104,6 +115,18 @@ fn positive(options: &Options, key: &str) -> mlua::Result<Option<f32>> {
 fn colored(options: &Options, key: &str) -> mlua::Result<Option<[f32; 3]>> {
     let value = options.get::<Vector>(key)?;
     value.map(|value| color(key, value)).transpose()
+}
+
+fn coloring(
+    what: &str,
+    (value, options): (Option<Vector>, Option<Table>),
+) -> mlua::Result<Coloring> {
+    let options = Options::new(options, &["material", "seconds"])?;
+    Ok(Coloring {
+        color: value.map(|value| color(what, value)).transpose()?,
+        material: options.get("material")?,
+        seconds: positive(&options, "seconds")?.unwrap_or(0.0),
+    })
 }
 
 const EFFECT: [&str; 5] = ["amount", "size", "speed", "tint", "opacity"];
@@ -159,13 +182,13 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         Ok(Some(table))
     });
     let s = shared.clone();
-    r.add_method("set_tint", move |_, this, tint: Option<Vector>| {
-        let tint = tint.map(|tint| color("the tint", tint)).transpose()?;
+    r.add_method("set_tint", move |_, this, tint: (Option<Vector>, _)| {
+        let tint = coloring("the tint", tint)?;
         set(&s, "entity:set_tint", this.0, Look::Tint(tint))
     });
     let s = shared.clone();
-    r.add_method("set_glow", move |_, this, glow: Option<Vector>| {
-        let glow = glow.map(|glow| color("the glow", glow)).transpose()?;
+    r.add_method("set_glow", move |_, this, glow: (Option<Vector>, _)| {
+        let glow = coloring("the glow", glow)?;
         set(&s, "entity:set_glow", this.0, Look::Glow(glow))
     });
     let s = shared.clone();

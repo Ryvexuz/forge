@@ -100,6 +100,7 @@ joint KIND ...
 vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D] [down D] [stabilizer S] [lock L] [roll R] [gears N]
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
+grip "JOINT" at X Y Z [degrees X Y Z]
 sequence ASSET [speed S] [start]
 spawn GROUP
 mind ASSET
@@ -125,6 +126,7 @@ property NAME TYPE VALUE
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
 | `mind` | A tree of what a character does and when, from a [`.bsmind` file](../../../platform/minds/docs/MINDS.md) |
 | `senses` | Whom it sees and hears: those with one of the tags. Sees 20 metres far and 120 degrees wide, and within `near` 1.5 all around. Notices somebody at the end of its sight after 0.4 seconds. `hearing` is times how far noises carry, and `remember` how long it keeps somebody in mind, 8 seconds. With `sight 0` it is blind and with `hearing 0` deaf |
+| `grip` | Where a hand goes while something is carried, one line for each. See [On a joint](#on-a-joint) |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -337,6 +339,22 @@ The child hangs on that joint of its parent's figure, or of a figure on an entit
 place is next to the joint. It moves with every pose, also when the figure falls. What is `dynamic` or a
 `character` has no body until a script lets go of it with `entity:detach()`. Vehicles and wheels cannot hang like
 this, and neither can the root of a prefab.
+
+What people carry says itself where their hands go:
+
+```text
+prefab rifle
+  node 1 "Rifle"
+    model rifle
+    collider box 0.1 0.2 0.9 dynamic 4
+    grip "hand.r" at 0 -0.1 0
+    grip "hand.l" at 0 -0.05 -0.4 degrees 0 0 90
+```
+
+`grip "JOINT" at X Y Z` is a place on this thing. As long as somebody carries it, by `parent-joint` or because a
+script says `entity:attach_to`, that joint of their figure holds on there. With `degrees` the hand is also turned
+like that next to the thing. Two things can both have a grip for the same hand: it holds what was taken last,
+and goes back to the other one when that is gone. Joints that the figure does not have are left out.
 
 ## Cutscenes
 

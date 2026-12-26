@@ -64,7 +64,8 @@ fn build(scene: &Scene, iterations: usize) -> Sim {
         } else {
             collider.mass(b.mass)
         };
-        handles.push(world.insert(body.pose(pose), collider).0);
+        let body = body.pose(pose).linvel(v(b.velocity)).angvel(v(b.spin));
+        handles.push(world.insert(body, collider).0);
     }
     if !scene.mesh_vertices.is_empty() {
         let vertices = scene.mesh_vertices.iter().map(|p| v(*p)).collect();
@@ -228,8 +229,18 @@ fn report(quality: &scene::Quality) -> String {
     )
 }
 
+/// A scene by name, or from a file that ends in `.scene`.
+fn load(name: &str) -> Scene {
+    if name.ends_with(".scene") {
+        let text = std::fs::read_to_string(name).expect("read scene");
+        Scene::read(&text).expect("a scene of boxes and hulls")
+    } else {
+        Scene::build(name).expect("unknown scene")
+    }
+}
+
 fn run(name: &str, threads: usize, iterations: usize, poses_path: &str) {
-    let scene = Scene::build(name).expect("unknown scene");
+    let scene = load(name);
     let before = memory_kb("VmRSS:");
     let mut sim = build(&scene, iterations);
     #[cfg(feature = "parallel")]
@@ -295,7 +306,7 @@ fn main() {
             poses,
         ),
         ["judge", name, poses] => {
-            let scene = Scene::build(name).expect("unknown scene");
+            let scene = load(name);
             println!("{}", report(&judge(&scene, poses)));
         }
         _ => {

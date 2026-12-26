@@ -1549,6 +1549,7 @@ impl Client {
         scripts: &mut ScriptRuntime,
         view: f64,
     ) -> Result<(), String> {
+        world.looks.clock = view;
         let mut made = BTreeSet::new();
         // Packets that came in another order leave them out of order here, too.
         self.changes

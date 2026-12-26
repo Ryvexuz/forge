@@ -30,13 +30,39 @@ end
 
 Each entity gets its own copy of the global variables. All entities with the same script share one
 interpreter; different scripts have separate ones and talk through events and properties.
+Entities find each other by tags. The level gives them, and `entity:add_tag("broken")` and
+`entity:remove_tag("machine")` change them for everybody. `world.find_all` and `has_tag` know that at once,
+other players with the next message, and saved games keep it. A guest's script can only do that with what is
+on their own computer alone.
+
 `require("./lib/x")` starts at the file's folder, `require("lib/x")` at the project folder. Every
-module has to be in the asset table of the level.
+module has to be in the asset table of the level. The level editor puts it there when a script that
+requires it is used, saved or played.
 
-## Editor support
+## Checking and writing
 
-With the Luau Language Server, pass `types/forge.d.luau` as definition file and put a `.luaurc` like
-the one of `examples/key_and_door` in the project. Check a project without an editor:
+The level editor checks all scripts of a project while they are written, and lists what is wrong
+under Messages before anybody plays. It does so with Luau's own type checker, which `script-check`
+brings along with `types/forge.d.luau`. A game with mistakes in its scripts can still be played.
+
+How much counts as a mistake is up to the project. A script without types gets the mistakes that are
+certain: names that do not exist, functions called with the wrong things, settings of the wrong type,
+values that do not fit what the script itself declares. `--!strict` in the first lines, or
+`"languageMode": "strict"` in a `.luaurc` in the folder or above it, reports everything that types
+can tell, such as a value that may be `nil`. `--!nocheck` turns the check off for one script.
+`examples/key_and_door` is strict. The parameters of functions that the game calls, such as
+`on_trigger_enter(other)`, have their types without being written down.
+
+Scripts open in the level editor, beside the level: from Project Files, from the script of an object
+in its properties, or from a mistake under Messages. New Script makes one with a commented start and
+gives it to the object that is selected. Saving puts it into a game that is running. Besides the usual
+keys there are F12 for where a name is made, Shift+F12 for its uses, F2 to rename a local name,
+Ctrl+Space for suggestions, Ctrl+I to explain what is at the caret, F8 for the next mistake, Ctrl+D
+for one more caret at the next equal text, Ctrl+Alt+Up and Down for one more above or below, Ctrl+/ for
+comments and Ctrl+M to let Tab leave the text.
+
+Other editors can do the same with the Luau Language Server. Pass `types/forge.d.luau` as definition
+file:
 
 ```text
 luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-luaurc=.luaurc scripts
@@ -105,7 +131,10 @@ How things look can change while the game goes on:
 - `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
   light, and `lamp:light()` says what it is like now.
 - `entity:set_tint(color)` multiplies the colours of a model, and `entity:set_glow(color)` lets its surface
-  give off light.
+  give off light. `entity:set_glow(color, { material = "barrel" })` does so with one material of the model, on
+  top of what the whole has. With `{ seconds = 2 }` it gets there bit by bit from the colour of now. Saying the
+  same again does not start it anew, so that may be in `fixed_update`. How strong a glow should be depends on
+  the time of day; `docs/WORLD.md` of `game-runtime` has a table.
 - `entity:set_effect({ on = false })` changes the effect that the level gave to the entity.
 
 What is left out of a table stays as it is, and a call without a value goes back to what the level has. What
@@ -470,9 +499,7 @@ function on_event(name, data)
         entity:go_limp({ push = data.way * 60, at = data.point })
         task.spawn(function()
             task.wait(3)
-            while entity.limp and not entity:get_up() do
-                task.wait(0.5)          -- something lies on top of it
-            end
+            entity:get_up({ when_free = true })     -- something may still lie on top of it
         end)
     end
 end
@@ -494,6 +521,9 @@ end
 - `entity:get_up(seconds)` puts it on its feet near to where it lies, facing the way it will stand, and goes
   back to its animation in that time, 0.5 unless said otherwise. It returns `"back"` or `"front"` for the
   side it lay on, for the right clip, or `nil` if it did not lie there or has no room to stand.
+- `entity:get_up({ seconds = 0.5, when_free = true })` also waits for room: it returns `nil` at first and gets up by
+  itself as soon as nothing is in the way. `entity.limp` says when. Another `entity:go_limp` ends the waiting, and
+  saved games go on with it.
 - Without strength, clips and graphs that are told to play meanwhile begin when it is up.
 
 Somebody who is hit and stays on their feet gives way and comes back, on top of whatever they play:
@@ -562,6 +592,10 @@ end
 - `entity.carrier` is what it moves along with. `parent` and `children` do not change by any of this, so what was
   picked up is not destroyed with who has it. For something that is a child in the level, `detach` makes
   it stay behind, and `attach_to` can bring it back.
+- What is carried can say where hands go, with `grip` lines in the level or its prefab (see
+  [LEVEL2.md](../../core/live-link/docs/LEVEL2.md#on-a-joint)). Then `attach_to` brings the hands there as well, in
+  the same seconds, and `detach` lets them go. After a fall they hold it again. A script that says
+  `entity:reach` for a hand meanwhile has its way.
 - `entity:joint_place("hand.r")` returns where a joint is and how it is turned, such as for a shot from a muzzle.
 - What is broken, limp or part of a vehicle cannot be carried, and nothing can carry what carries it.
 

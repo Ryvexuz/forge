@@ -77,6 +77,8 @@ pub struct SoundRequest {
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// How many seconds into the sound it begins.
+    pub start: f64,
     /// Initial per-instance numeric parameters (sorted by name for determinism).
     pub params: Vec<(String, f32)>,
     /// Initial per-instance switch states (sorted by name for determinism).
@@ -261,6 +263,8 @@ pub trait GameHost {
     fn exists(&self, entity: EntityId) -> bool;
     fn name(&self, entity: EntityId) -> Option<String>;
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool;
+    /// Gives an entity a tag or takes it away, for everybody. It may be so already.
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String>;
     fn parent(&self, entity: EntityId) -> Option<EntityId>;
     /// The entity with that name, the lowest id if several share it.
     fn find_by_name(&self, name: &str) -> Option<EntityId>;

@@ -48,7 +48,7 @@ pub use host::{
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport, WheelReport};
 pub use limp::{Blow, Fall, LimbHit, LimpHost, LyingOn, Push};
-pub use look::{EffectChange, LightChange, LightNow, Look, LookHost};
+pub use look::{Coloring, EffectChange, LightChange, LightNow, Look, LookHost};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use minds::{MindHost, Sensed, TaskState};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
@@ -61,6 +61,7 @@ pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
 pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
+pub use vm::{HOOKS, REMOVED, required_path, requires};
 
 /// Whether the game calls the function of a script with this name by itself.
 pub fn is_hook(name: &str) -> bool {

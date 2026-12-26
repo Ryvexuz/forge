@@ -11,10 +11,11 @@ use std::sync::Arc;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::{NavShown, Session};
-use game_runtime::world::{Cuts, Game};
+use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::LogLevel;
 use live_link::level_document::{
-    AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
+    AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID,
+    Script, Shape,
 };
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
@@ -32,6 +33,7 @@ mod beside;
 mod breaking;
 mod burning;
 mod commands;
+mod cutscene;
 mod files;
 mod graphs;
 mod ground;
@@ -48,9 +50,10 @@ mod view;
 
 pub use stage::Stage;
 
-use beside::Beside;
 pub use beside::Editor;
+use beside::{Beside, Level};
 pub use burning::Burning;
+use cutscene::Staging;
 use ground::Ground;
 pub use hanging::Hanging;
 use inspector::Inspector;
@@ -58,6 +61,7 @@ use messages::Messages;
 use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
+use script_screen::{Place, Scripts, Wish};
 use view::{Seen, ViewPanel};
 
 const OBJECTS: &str = "objects";
@@ -173,7 +177,11 @@ pub struct LevelScreen {
     request: Option<Request>,
     playing: Option<Playing>,
     messages: Messages,
+    scripts: Scripts,
+    /// Scripts and places in them that the person came from.
+    trail: Vec<(String, Place)>,
     beside: Beside,
+    staging: Staging,
     burning: Burning,
     hanging: Hanging,
     /// Whether games may be heard.
@@ -203,9 +211,17 @@ struct Panels<'a> {
     seen: Option<Seen>,
     playing: &'a mut Option<Playing>,
     messages: &'a mut Messages,
+    /// Where in a file the person wants to be.
+    place: Option<(String, Place)>,
     beside: &'a mut Beside,
+    scripts: &'a mut Scripts,
+    staging: &'a mut Staging,
+    /// The file whose panel somebody works in.
+    active: Option<String>,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
+    /// Whether the game was in front in this frame.
+    game_seen: bool,
 }
 
 impl DockContent for Panels<'_> {
@@ -218,7 +234,10 @@ impl DockContent for Panels<'_> {
             FILES => "Project Files".into(),
             PROPERTIES => "Properties".into(),
             GROUND => "Ground".into(),
-            MESSAGES => "Messages".into(),
+            MESSAGES => match self.messages.mistakes() {
+                0 => "Messages".into(),
+                many => format!("Messages ({many})"),
+            },
             VIEW if self.playing.is_some() => "Game".into(),
             _ => self.session.editor.level().name.clone(),
         }
@@ -233,6 +252,7 @@ impl DockContent for Panels<'_> {
             FILES => Icon::Folder,
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
+            MESSAGES if self.messages.mistakes() > 0 => Icon::Error,
             MESSAGES => Icon::Info,
             VIEW if self.playing.is_some() => Icon::Play,
             _ => Icon::Grid,
@@ -257,19 +277,31 @@ impl DockContent for Panels<'_> {
             let id = ui.make_persistent_id("game");
             self.view.measure(ui, ui.available_rect_before_wrap());
             self.game = playing.show(ui, id, self.picture, self.messages);
+            self.game_seen = true;
             return;
         }
         if panel == VIEW {
+            let show = view::Picture {
+                level: self.picture,
+                staging: self.staging,
+            };
             let seen = self
                 .view
-                .show(ui, self.session, self.viewport, self.commands, self.picture);
+                .show(ui, self.session, self.viewport, self.commands, show);
             self.seen = Some(seen);
             return;
         }
         if let Some(path) = beside::path_of(panel) {
             let files = self.files.by_kind();
-            let game = self.playing.as_ref().map(|playing| playing.game().0);
-            self.beside.show(ui, path, self.session, files, game);
+            let mut level = Level {
+                session: self.session,
+                viewport: self.viewport,
+                staging: self.staging,
+                scripts: self.scripts,
+                game: self.playing.as_ref().map(|playing| playing.game().0),
+            };
+            let active = self.active.as_deref() == Some(path);
+            self.beside.show(ui, path, &mut level, files, active);
             return;
         }
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -297,7 +329,7 @@ impl DockContent for Panels<'_> {
                         Err(error) => self.problems.push(error),
                     }
                 }
-                MESSAGES => self.messages.show(ui),
+                MESSAGES => self.place = self.messages.show(ui),
                 _ => {}
             };
         });
@@ -308,7 +340,10 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            scripts: Scripts::new(session.root()),
+            trail: Vec::new(),
             hanging: Hanging::new(session.root()),
+            staging: Staging::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -383,6 +418,27 @@ impl LevelScreen {
         &self.burning
     }
 
+    /// What the camera of the cutscene sees at its time, while one is open and has a camera.
+    pub fn scene_view(&self) -> Option<View> {
+        self.staging.seen()
+    }
+
+    /// What the cutscene puts over the picture of that camera.
+    pub fn scene_cover(&self) -> Option<&Cover> {
+        self.staging.cover()
+    }
+
+    /// What of a cutscene the level shows now, if anything.
+    fn staging(&self) -> &Staging {
+        &self.staging
+    }
+
+    /// The cutscene that the level shows now, as somebody works on it.
+    pub fn cutscene(&self) -> Option<&sequence_screen::SequenceScreen> {
+        let path = self.staging.leader().filter(|_| self.staging.shows())?;
+        self.beside.sequence(path)
+    }
+
     fn changes(&self) -> u64 {
         self.changes
     }
@@ -409,19 +465,39 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph, a sound bank, a mind or another file of the project that has an
-    /// editor in a panel.
+    /// Open an animation graph, a sound bank, a mind, a cutscene or another file of the project that has
+    /// an editor in a panel.
     pub fn open_file(&mut self, path: &str) {
         match self.beside.open(&self.session, path) {
             Ok(()) => {
                 // New panels go beside the active one, and this one is large.
                 let panel = beside::panel_of(path);
                 if !self.dock.is_open(&panel) {
-                    self.dock.open(VIEW);
+                    // A cutscene is about the level, so both have to be seen.
+                    let below = self.beside.sequence(path).is_some();
+                    self.dock.open(if below { FILES } else { VIEW });
                 }
                 self.dock.open(&panel);
+                // Whoever opens a script wants to write, even while a game has the keyboard.
+                if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+                    script.focus();
+                }
             }
             Err(error) => self.toasts.push(ToastKind::Error, error),
+        }
+    }
+
+    /// Show a place in a file.
+    fn go_to(&mut self, path: &str, at: Place) {
+        if !path.ends_with(&format!(".{}", script_screen::ENDING)) {
+            // Settings, for example.
+            self.files.reveal(path);
+            self.dock.open(FILES);
+            return;
+        }
+        self.open_file(path);
+        if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+            script.go_to(at);
         }
     }
 
@@ -429,6 +505,34 @@ impl LevelScreen {
     fn active_file(&self) -> Option<&str> {
         let path = beside::path_of(self.dock.active_panel()?)?;
         self.beside.get(path).map(|_| path)
+    }
+
+    /// The file that undoing is about: what somebody moves in the 3D view may have become keys of
+    /// a cutscene.
+    fn undo_file(&self) -> Option<&str> {
+        let cutscene = || {
+            let path = self.staging.leader().filter(|_| self.staging.was_last())?;
+            let file = self.beside.get(path)?;
+            (file.undo_label().is_some() || file.redo_label().is_some()).then_some(path)
+        };
+        self.active_file().or_else(cutscene)
+    }
+
+    /// Says which cutscene the level shows: the one that somebody works on, or worked on last.
+    fn choose_cutscene(&mut self) {
+        let shown = |path: &&str| {
+            let there = self.beside.sequence(path).is_some();
+            there && self.beside.showing.contains(*path)
+        };
+        let active = self.active_file();
+        let active = active.filter(|path| self.beside.sequence(path).is_some());
+        let showing = || self.beside.showing.iter().map(String::as_str);
+        let next = active
+            .or_else(|| self.staging.leader().filter(shown))
+            .or_else(|| showing().find(shown));
+        // A game shows the level by itself.
+        let next = next.filter(|_| self.playing.is_none()).map(str::to_owned);
+        (self.staging).follow(&mut self.session, &mut self.viewport, next.as_deref());
     }
 
     /// Show the person that something outside of the screen went wrong.
@@ -462,7 +566,9 @@ impl LevelScreen {
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.watch(&ctx);
+        self.choose_cutscene();
         self.refresh();
+        let led = (self.session.editor.act_changes(), self.viewport.through);
         let mut picked = self.shortcuts(&ctx);
 
         let p = Palette::of(ui);
@@ -483,6 +589,7 @@ impl LevelScreen {
             ui.label(RichText::new(text).color(p.text_weak));
         });
 
+        let active = self.active_file().map(str::to_owned);
         let mut panels = Panels {
             session: &mut self.session,
             viewport: &mut self.viewport,
@@ -500,8 +607,13 @@ impl LevelScreen {
             seen: None,
             playing: &mut self.playing,
             messages: &mut self.messages,
+            place: None,
             beside: &mut self.beside,
+            scripts: &mut self.scripts,
+            staging: &mut self.staging,
+            active,
             game: Ok(true),
+            game_seen: false,
         };
         panels.beside.showing.clear();
         let closed = CentralPanel::default()
@@ -515,8 +627,37 @@ impl LevelScreen {
             brush,
             seen,
             game,
+            game_seen,
+            place,
             ..
         } = panels;
+        if let Some(playing) = self.playing.as_mut().filter(|_| !game_seen) {
+            // Another panel lies in front of it.
+            playing.lose_keyboard();
+        }
+        let wanted = self.beside.after(&mut Level {
+            session: &mut self.session,
+            viewport: &mut self.viewport,
+            staging: &mut self.staging,
+            scripts: &mut self.scripts,
+            game: None,
+        });
+        for path in wanted {
+            self.open_file(&path);
+        }
+        for problem in self.staging.take_problems() {
+            self.complain(&problem);
+        }
+        let known = self
+            .staging
+            .leader()
+            .and_then(|path| self.beside.sequence(path));
+        let revision = known.map_or(0, sequence_screen::SequenceScreen::revision);
+        self.staging.note(self.session.editor.revision(), revision);
+        if led != (self.session.editor.act_changes(), self.viewport.through) {
+            // The 3D view may have been drawn before the cutscene said where things are.
+            ctx.request_repaint();
+        }
         match game {
             Ok(true) => {}
             Ok(false) => self.stop(),
@@ -581,6 +722,23 @@ impl LevelScreen {
             self.pick(file, &ctx);
         }
 
+        if let Some((path, at)) = place {
+            self.go_to(&path, at);
+        }
+        for wish in self.beside.take_wishes() {
+            match wish {
+                (path, Wish::Show { path: to, at, from }) => {
+                    self.trail.push((path, from));
+                    self.go_to(&to, at);
+                }
+                (_, Wish::Back) => {
+                    if let Some((path, at)) = self.trail.pop() {
+                        self.go_to(&path, at);
+                    }
+                }
+            }
+        }
+
         picked.extend(self.palette.show(&ctx, &mut self.commands));
         picked.extend(self.toasts.show(&ctx));
         for id in picked {
@@ -600,7 +758,9 @@ impl LevelScreen {
         if self.session.update() {
             self.changes += 1;
         }
+        self.staging.update(ctx, &mut self.session);
         self.watch_files(ctx);
+        self.watch_scripts(ctx);
         if self.session.loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -612,6 +772,7 @@ impl LevelScreen {
         });
         if came_back {
             self.beside.refresh();
+            self.staging.refresh();
             self.files.rescan(ctx, self.session.root());
         }
         // The files change the level themselves when something in it moves.
@@ -627,9 +788,32 @@ impl LevelScreen {
         }
     }
 
+    /// Check scripts that changed, and give them to the game that runs.
+    fn watch_scripts(&mut self, ctx: &Context) {
+        let files = self.files.by_kind().get(&AssetKind::Script);
+        let files = files.map_or(&[][..], Vec::as_slice);
+        // Closed panels are the end of what was written there and not saved.
+        let open = |path: &str| self.beside.get(path).is_some();
+        self.scripts.close_others(open);
+        self.scripts.update(ctx, files);
+        let changed = self.scripts.take_changed();
+        if let Some(playing) = &mut self.playing {
+            playing.reload(self.session.root(), &changed, &mut self.messages);
+        }
+        if self.messages.follow(&self.scripts) {
+            let wrong = self.scripts.problems().keys().filter_map(|path| {
+                let text = self.scripts.in_short(path)?;
+                Some((path.clone(), text))
+            });
+            self.files.wrong = Arc::new(wrong.collect());
+            self.inspector.wrong = self.files.wrong.clone();
+        }
+    }
+
     /// Make the commands say what they would do now.
     fn refresh(&mut self) {
         let file = self.active_file().map(str::to_owned);
+        let undone = self.undo_file().map(str::to_owned);
         let Self {
             session,
             viewport,
@@ -664,8 +848,10 @@ impl LevelScreen {
             ("new_graph", graphs::figure_of_selection(session).is_some()),
             ("edit_bank", bank_of_selection(session).is_some()),
             ("edit_effect", effect_of_selection(session).is_some()),
+            ("edit_script", script_of_selection(session).is_some()),
             ("edit_decal", decal_of_selection(session).is_some()),
             ("edit_mind", thinking::of_selection(session).is_some()),
+            ("edit_sequence", cutscene::of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
         ] {
             set(id, enabled, None);
@@ -697,7 +883,7 @@ impl LevelScreen {
             };
         }
         let file = file.and_then(|path| beside.get(&path));
-        let (undo, redo) = match file {
+        let (undo, redo) = match undone.and_then(|path| beside.get(&path)) {
             Some(file) => (file.undo_label(), file.redo_label()),
             None => (editor.undo_label(), editor.redo_label()),
         };
@@ -776,6 +962,13 @@ impl LevelScreen {
         if let Some(at) = self.under {
             parts.push(format!("{:.2}, {:.2}, {:.2} m", at.x, at.y, at.z));
         }
+        if let Some(path) = self.staging.leader().filter(|_| self.staging.shows()) {
+            let name = file_name(Path::new(path));
+            parts.push(match self.staging.recording {
+                true => format!("keys what is moved in {name}"),
+                false => format!("shows {name}"),
+            });
+        }
         match self.session.loading() {
             0 => {}
             1 => parts.push("reading 1 file".to_owned()),
@@ -785,6 +978,11 @@ impl LevelScreen {
             0 => {}
             1 => parts.push("1 file has a problem".to_owned()),
             many => parts.push(format!("{many} files have problems")),
+        }
+        match self.messages.mistakes() {
+            0 => {}
+            1 => parts.push("1 mistake in scripts".to_owned()),
+            many => parts.push(format!("{many} mistakes in scripts")),
         }
         if self.files.scanning() {
             parts.push("looking for files".to_owned());
@@ -805,8 +1003,11 @@ impl LevelScreen {
     // --- Commands ----------------------------------------------------------
 
     fn run(&mut self, id: &'static str, ctx: &Context) {
-        let file = self.active_file().map(str::to_owned);
-        if let Some(path) = file
+        let file = match id {
+            "undo" | "redo" => self.undo_file(),
+            _ => self.active_file(),
+        };
+        if let Some(path) = file.map(str::to_owned)
             && let Some(file) = self.beside.get_mut(&path)
             && file.takes(id)
         {
@@ -898,6 +1099,11 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
+            "edit_script" => {
+                if let Some(path) = script_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
             "edit_decal" => {
                 if let Some(path) = decal_of_selection(&self.session) {
                     self.open_file(&path);
@@ -908,12 +1114,20 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" | "new_effect" | "new_decal" | "new_mind" | "new_menu" => {
+            "edit_sequence" => {
+                if let Some(path) = cutscene::of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
+            "new_bank" | "new_effect" | "new_decal" | "new_mind" | "new_menu" | "new_script"
+            | "new_sequence" => {
                 let new = match id {
                     "new_bank" => NEW_BANK,
                     "new_effect" => NEW_EFFECT,
+                    "new_script" => NEW_SCRIPT,
                     "new_decal" => NEW_DECAL,
                     "new_mind" => NEW_MIND,
+                    "new_sequence" => NEW_SEQUENCE,
                     _ => NEW_MENU,
                 };
                 // Beside others of its kind, or what it is made of.
@@ -922,9 +1136,11 @@ impl LevelScreen {
                     .iter()
                     .filter_map(|kind| self.files.by_kind().get(kind));
                 let folder = others.find_map(|files| files.first()?.rsplit_once('/'));
-                let stem = folder.map_or(new.stem.to_owned(), |(folder, _)| {
-                    format!("{folder}/{}", new.stem)
-                });
+                let stem = match folder {
+                    Some((folder, _)) => format!("{folder}/{}", new.stem),
+                    None if id == "new_script" => format!("scripts/{}", new.stem),
+                    None => new.stem.to_owned(),
+                };
                 self.question = Some(Question::New {
                     name: beside::free_path(self.session.root(), &stem, new.ending),
                     new,
@@ -1016,10 +1232,17 @@ impl LevelScreen {
     fn play(&mut self) {
         self.viewport.cancel(&mut self.session.editor);
         self.messages.clear();
+        // The game begins with the level as it is, and shows cutscenes itself.
+        self.beside.quiet(&mut Level {
+            session: &mut self.session,
+            viewport: &mut self.viewport,
+            staging: &mut self.staging,
+            scripts: &mut self.scripts,
+            game: None,
+        });
         let session = &mut self.session;
         match Playing::start(session, self.sound, &mut self.messages) {
             Ok(game) => {
-                self.beside.quiet();
                 let unsaved: Vec<_> = (self.beside.unsaved())
                     .map(|path| file_name(Path::new(path)))
                     .collect();
@@ -1051,6 +1274,8 @@ impl LevelScreen {
             self.toasts.push(ToastKind::Error, error);
             return;
         }
+        // The game that runs takes a script over in the next frame.
+        self.scripts.look_again();
         let assets = &self.session.editor.level().assets;
         if clean && assets.values().any(|asset| asset.path == path) {
             self.write(false, None);
@@ -1213,7 +1438,13 @@ impl LevelScreen {
                 match new_file(ctx, words, new.ending, name, problem.as_deref()) {
                     Named::Open(name) => self.question = Some(Question::New { new, name, problem }),
                     Named::Done(name, path) => match (new.create)(self.session.root(), &path) {
-                        Ok(()) => self.open_new(ctx, &path),
+                        Ok(()) => {
+                            self.open_new(ctx, &path);
+                            if new.ending == script_screen::ENDING {
+                                let done = give_script(&mut self.session, &path);
+                                self.report(done);
+                            }
+                        }
                         Err(error) => {
                             let problem = Some(error);
                             self.question = Some(Question::New { new, name, problem });
@@ -1383,6 +1614,40 @@ fn effect_of_selection(session: &Session) -> Option<String> {
     Some(inspector::asset_path(editor.level(), &effect.asset))
 }
 
+/// The script of the selected object.
+fn script_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let script = parts.script.as_ref()?;
+    Some(inspector::asset_path(editor.level(), &script.asset))
+}
+
+/// Gives a new script to the selected objects that have none.
+fn give_script(session: &mut Session, path: &str) -> Result<(), EditError> {
+    let editor = &session.editor;
+    let free = |id: &u64| {
+        editor
+            .components(*id)
+            .is_some_and(|parts| parts.script.is_none())
+    };
+    let ids: Vec<u64> = editor.selection().iter().copied().filter(free).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let label = "New Script";
+    // One step, whose number nothing else uses.
+    let token = u64::MAX - editor.revision();
+    let asset = session.use_file(path, label, token)?;
+    let give = |_: u64, parts: &mut Components| {
+        parts.script = Some(Script {
+            asset: asset.clone(),
+            ..Script::default()
+        });
+    };
+    let done = (session.editor).change_components(label, Some(token), &ids, give);
+    done.map(|_| ())
+}
+
 /// The decal of the selected object.
 fn decal_of_selection(session: &Session) -> Option<String> {
     let editor = &session.editor;
@@ -1426,6 +1691,16 @@ const NEW_EFFECT: NewFile = NewFile {
     create: effect_screen::create,
 };
 
+const NEW_SCRIPT: NewFile = NewFile {
+    title: "New Script",
+    button: "Make Script",
+    about: "It says what an object does. The selected object gets it, unless it has one already.",
+    ending: script_screen::ENDING,
+    stem: "script",
+    near: &[AssetKind::Script],
+    create: script_screen::create,
+};
+
 const NEW_DECAL: NewFile = NewFile {
     title: "New Decal",
     button: "Make Decal",
@@ -1457,6 +1732,17 @@ const NEW_MENU: NewFile = NewFile {
     stem: "menu",
     near: &[AssetKind::Screen],
     create: menu_screen::create,
+};
+
+const NEW_SEQUENCE: NewFile = NewFile {
+    title: "New Cutscene",
+    button: "Make Cutscene",
+    about: "Who moves where, what the camera sees and what is heard, over time. An object in the \
+            level has it and says who plays the roles.",
+    ending: sequence_screen::ENDING,
+    stem: "cutscene",
+    near: &[AssetKind::Sequence],
+    create: sequence_screen::create,
 };
 
 /// What came of the question for the name of a new file.

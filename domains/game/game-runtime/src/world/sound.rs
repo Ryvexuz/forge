@@ -8,8 +8,8 @@ use foundation::vec::Vec3;
 use game_script::{EntityId, MusicRequest, SoundRequest, StingerRequest};
 use live_link::level_document::Sound;
 
-/// Distance in metres at which a sound that a script starts at a place falls silent.
-const SCRIPT_RANGE: f32 = 30.0;
+/// Distance in metres at which a sound that a script or a cutscene starts at a place falls silent.
+pub const SCRIPT_RANGE: f32 = 30.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voice {
@@ -26,6 +26,8 @@ pub struct Voice {
     pub volume: f32,
     pub pitch: f32,
     pub looping: bool,
+    /// How many seconds into the sound it begins.
+    pub start: f64,
     /// Initial per-instance numeric parameter overrides.
     pub params: Vec<(String, f32)>,
     /// Initial per-instance switch state overrides.
@@ -152,6 +154,7 @@ impl Sounds {
             volume: request.volume,
             pitch: request.pitch,
             looping: request.looping,
+            start: request.start,
             params: request.params,
             states: request.states,
             seed: request.seed,
@@ -176,6 +179,7 @@ impl Sounds {
             volume: sound.volume,
             pitch: sound.pitch,
             looping: sound.looping,
+            start: 0.0,
             params: Vec::new(),
             states: Vec::new(),
             seed: 0,

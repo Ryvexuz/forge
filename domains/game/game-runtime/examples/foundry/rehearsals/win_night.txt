@@ -37,24 +37,33 @@ expect Rules heat > 85
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 Rules phase = rest
 until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 1
+# To the front, wherever that was.
+repeat 900 until me z > 4.4
+    go me 0 -7 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -74,32 +83,33 @@ let go e
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-go me 1 7.5 by camera
-wait 100
-# Late ones saw at the far side of the furnace: once more there.
-go me 7.6 4.5 by camera
-go me 7.6 -4.5 by camera
-go me 0 -6.6 by camera
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 Rules phase = rest
 until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 2
-go me -7.4 -4.5 by camera
-go me -7.4 4.5 by camera
+# To the front, wherever that was.
+repeat 900 until me z > 4.4
+    go me 0 -7 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -126,26 +136,33 @@ go me 5 5 by camera
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-go me 1 7.5 by camera
-wait 100
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 Rules phase = rest
 until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 3
+# To the front, wherever that was.
+repeat 900 until me z > 4.4
+    go me 0 -7 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -165,26 +182,33 @@ let go e
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-go me 1 7.5 by camera
-wait 100
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 Rules phase = rest
 until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 4
+# To the front, wherever that was.
+repeat 900 until me z > 4.4
+    go me 0 -7 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -209,26 +233,33 @@ let go e
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-go me 1 7.5 by camera
-wait 100
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 Rules phase = rest
 until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 5
+# To the front, wherever that was.
+repeat 900 until me z > 4.4
+    go me 0 -7 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -248,51 +279,33 @@ let go e
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-go me 1 7.5 by camera
-wait 100
-# Late ones saw at the far side of the furnace: once more there.
-go me 7.6 4.5 by camera
-go me 7.6 -4.5 by camera
-go me 0 -6.6 by camera
-# Looks around for late ones.
-let go mouse:left
-aim 0 1 -26.6
-hold mouse:left
-wait 50
-look 350 0
-wait 50
-look 350 0
-wait 50
-look 350 0
-wait 50
-look 350 0
-wait 50
-look 350 0
-wait 50
-look 350 0
-wait 50
-look 350 0
-wait 50
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 Rules phase = rest
 until 200 open cards
 wait 20
 click 640 330
 until 30 me chosen = 6
-go me -7.4 -4.5 by camera
-go me -7.4 4.5 by camera
+# To the front, wherever that was.
+repeat 900 until me z > 4.4
+    go me 0 -7 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
 go me 1 7.5 by camera
 go me 0 14 by camera
 go me -18 14 by camera
@@ -312,20 +325,21 @@ let go e
 until 1900 Rules phase = fight
 go me 1 7.5 by camera
 hold mouse:left
-wait 300
-go me 7.6 4.5 by camera
-wait 100
-go me 7.6 -4.5 by camera
-wait 100
-go me 0 -6.6 by camera
-wait 100
-go me -7.4 -4.5 by camera
-wait 100
-go me -7.4 4.5 by camera
-wait 100
-go me 1 7.5 by camera
-wait 100
-until 1500 Rules left = 0
+# Around the furnace, so that no side of it is left alone, until none is left.
+repeat 4500 until Rules left = 0
+    wait 200
+    go me 7.6 4.5 by camera
+    wait 100
+    go me 7.6 -4.5 by camera
+    wait 100
+    go me 0 -6.6 by camera
+    wait 100
+    go me -7.4 -4.5 by camera
+    wait 100
+    go me -7.4 4.5 by camera
+    wait 100
+    go me 1 7.5 by camera
+end
 let go mouse:left
 until 30 won
 expect level night

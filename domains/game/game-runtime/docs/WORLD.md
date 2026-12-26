@@ -208,6 +208,8 @@ end
 - The picture is from the camera that it cuts to. Between two steps the view is where the time of the picture is, and
   never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
 - `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
+- A sound begins at its `start`. When a cutscene begins or jumps into the middle of one, what is left of it is heard,
+  in the same round if it is an event that loops. While it stands still or goes backwards no sound begins.
 - A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
   the same names.
 - What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).
@@ -365,8 +367,26 @@ Scripts change lights, tints, glows, effects and whether something is seen with 
 others that the [game-script README](../../../../platform/game-script/README.md) lists. They travel and are
 saved like the values of animation graphs, so whoever joins later sees them, and so does whoever
 comes back to a part of the world. An entity that is not seen hides what hangs on it, still collides, and is
-heard. Tints and glows get as far as the picture: `gpu::scene` cannot draw them yet, and *Show* says so once
-per level.
+heard. A tag that a script gives or takes away goes the same way.
+
+Tint and glow are of the whole model or of one material by its name in the glTF file. The material has
+both: the tints are multiplied and the glows added. A colour with `seconds` is sent once, with where it
+comes from and the step in which it began, and each computer works out the rest. A saved game has the
+colour that it goes to.
+
+A glow is light in the unit of the sky and the lamps. The exposure does not follow the hour, so a glow
+that is loud at night is hardly seen by day, but too much of it turns pale at any hour. These
+strengths are for the brightest channel, with the other two for the hue, such as
+`vector.create(1, 0.15, 0.02) * strength` for hot iron. They were read from pictures of a painted
+barrel under four skies:
+
+| Time | A hint | Clearly hot, with its own hue | Pale, the surface drowns |
+|---|---|---|---|
+| Night | 0.05 | 0.2 to 0.6 | from 1.2 |
+| Dusk | 0.15 | 0.5 to 1 | from 2 |
+| Overcast day, noon | 0.2 | 0.6 to 1.2 | from 2 |
+
+A halo around the thing begins at about 3. On dark things less is enough, bright ones need more.
 
 ## Sound banks, music, reverb zones and occlusion
 
@@ -471,6 +491,7 @@ step is 1/60 s.
 |---|---|
 | `wait 60` | Plays 60 steps, which also pass in a pause of the game |
 | `until 600 CHECK` | Plays until the check is true, for 600 steps at most. If the game is lost meanwhile, it gives up 300 steps later |
+| `repeat 3000 until CHECK` … `end` | Does the lines between them over and over, for 3000 steps at most. See below |
 | `expect CHECK` | Ends the rehearsal unless the check is true |
 | `tap space` | Presses a control for a step |
 | `hold w`, `hold pad:left_x -0.5`, `let go w` | Holds a control until it is let go. Between two uses of the same control at least one step passes |
@@ -483,6 +504,7 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce` |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
@@ -491,6 +513,26 @@ step is 1/60 s.
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
 | `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
 | `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
+
+A game that is changed a little takes a little longer or shorter, and then a fixed list of instructions
+meets it at the wrong moment. `repeat` does not mind:
+
+```text
+# Walks around the furnace and shoots until no machine is left.
+hold mouse:left
+repeat 3000 until Rules left = 0
+    go me 7.6 4.5 by camera
+    go me 7.6 -4.5 by camera
+    go me -7.4 -4.5 by camera
+    go me -7.4 4.5 by camera
+end
+let go mouse:left
+```
+
+It looks at the check after every step and stops at once when it is true, also in the middle of a `go`
+or `wait`, and before the first round. What `hold` holds stays held. If the check does not come true in
+time, or the game is lost for 300 steps, the rehearsal ends there. Blocks can be in each other. Players
+cannot come or go in one, and `measure` cannot be in one.
 
 Controls have the [names that `input.toml` uses](#input). `me` as the name of an entity is the one that belongs to
 the player. If several have the same name, `Crate` is the oldest of them and `Crate#2` the second oldest.
@@ -501,10 +543,10 @@ the player. If several have the same name, `Crate` is the oldest of them and `Cr
 | `quit` | The program would end now. The rehearsal goes on |
 | `level vault` | That level is being played |
 | `there "Red key"`, `gone "Red key"` | There is an entity of that name, or none |
-| `heard door_open` | That sound began since the last check for it, or since `listen` |
+| `heard door_open` | That sound, event or music began since the last check for it, or since `listen`, and its files can be decoded and are not silent |
 | `open pause`, `closed pause` | A menu or display of that name is open, or not |
 | `reads locked` | The word is somewhere on the screen |
-| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity |
+| `Player health > 20` | A property of an entity compares like that: `=`, `!=`, `>` or `<`. `x`, `y`, `z`, `speed` and `broken` (from 0 to 1) work for every entity. After `note`, `noted`, `noted + 5` and `noted - 5` are what it was then |
 | `won or lost`, `gone Door or Door open = true` | One of several is true |
 
 A rehearsal can have several players, each with a computer, a screen and a line of their own. All of it

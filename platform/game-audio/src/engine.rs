@@ -270,7 +270,7 @@ impl AudioEngine {
         mut params: PlayParams,
     ) -> Result<VoiceId, AudioError> {
         let worker = self.stream_worker.get_or_insert_with(StreamWorker::new);
-        let source = worker.open_stream(path, limits, loop_region)?;
+        let source = worker.open_stream(path, limits, loop_region, params.start_offset_frames)?;
         params.loop_region = loop_region;
         let id = params.voice_id;
         if let Some(sp) = params.spatial {

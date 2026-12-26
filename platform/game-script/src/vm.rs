@@ -19,7 +19,7 @@ use crate::shared::Shared;
 pub(crate) type Sources = Rc<RefCell<BTreeMap<String, Rc<str>>>>;
 
 /// Hooks the runtime calls, in the order the documentation lists them.
-pub(crate) const HOOKS: [&str; 21] = [
+pub const HOOKS: [&str; 21] = [
     "start",
     "fixed_update",
     "frame_update",
@@ -44,8 +44,8 @@ pub(crate) const HOOKS: [&str; 21] = [
 ];
 
 /// Built-in functions that reach outside the sandbox, or whose results differ from run to run.
-const REMOVED: [&str; 9] = [
-    "require", // The one that comes with the interpreter. Each file gets ours.
+/// So are `os`, `debug` and `math.randomseed`, which are never there.
+pub const REMOVED: [&str; 8] = [
     "collectgarbage",
     "gcinfo",
     "getfenv",
@@ -117,7 +117,8 @@ impl ScriptVm {
         lua.set_interrupt(move |lua| watch.safepoint(lua));
 
         let globals = lua.globals();
-        for name in REMOVED {
+        // Each file gets a `require` of ours in place of the one that comes with the interpreter.
+        for name in REMOVED.into_iter().chain(["require"]) {
             globals.raw_set(name, Value::Nil)?;
         }
         api::install(&lua, shared)?;
@@ -191,15 +192,12 @@ struct Loader {
 impl Loader {
     /// The `require` function for code in the file `from`.
     fn function(self, lua: &Lua, from: &str) -> mlua::Result<Function> {
-        let folder = from
-            .rsplit_once('/')
-            .map_or("", |(folder, _)| folder)
-            .to_owned();
-        lua.create_function(move |lua, name: String| self.load(lua, &folder, &name))
+        let from = from.to_owned();
+        lua.create_function(move |lua, name: String| self.load(lua, &from, &name))
     }
 
-    fn load(&self, lua: &Lua, folder: &str, name: &str) -> mlua::Result<Value> {
-        let path = module_path(folder, name)
+    fn load(&self, lua: &Lua, from: &str, name: &str) -> mlua::Result<Value> {
+        let path = required_path(from, name)
             .ok_or_else(|| Error::runtime(format!("`{name}` leads out of the project")))?;
         let mut asked = self.asked.borrow_mut();
         if asked.len() < MAX_MODULES {
@@ -239,6 +237,79 @@ impl Loader {
     }
 }
 
+/// The path of the module that `require(name)` finds in the script `from`, or `None` if it leads out
+/// of the project. Whether there is such a file is another question.
+pub fn required_path(from: &str, name: &str) -> Option<String> {
+    module_path(from.rsplit_once('/').map_or("", |(folder, _)| folder), name)
+}
+
+/// The modules that a script names in `require("…")`, by their paths and each once. A name that is
+/// put together while the script runs is not known.
+pub fn requires(from: &str, source: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut rest = source;
+    // The word before, and whether it belongs to a table, as in `loader.require`.
+    let (mut asked, mut member) = (false, false);
+    while let Some(c) = rest.chars().next() {
+        if let Some(comment) = rest.strip_prefix("--") {
+            let end = match long_text(comment) {
+                Some((_, length)) => length,
+                None => comment.find('\n').unwrap_or(comment.len()),
+            };
+            rest = &comment[end..];
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let other = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+            let (word, after) = rest.split_at(rest.find(other).unwrap_or(rest.len()));
+            asked = word == "require" && !member;
+            member = false;
+            rest = after;
+        } else if let Some((text, length)) = short_text(rest).or_else(|| long_text(rest)) {
+            let path = asked.then(|| required_path(from, text)).flatten();
+            if let Some(path) = path.filter(|path| !paths.contains(path)) {
+                paths.push(path);
+            }
+            (asked, member) = (false, false);
+            rest = &rest[length..];
+        } else {
+            asked &= c == '(' || c.is_whitespace();
+            member = c == '.' || c == ':' || (member && c.is_whitespace());
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    paths
+}
+
+/// What is between the quotes that `rest` begins with, and how long it is with them.
+fn short_text(rest: &str) -> Option<(&str, usize)> {
+    let quote = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\'' | '`'))?;
+    let mut escaped = false;
+    for (at, c) in rest.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '\n' if quote != '`' => return Some((&rest[1..at], at)),
+            c if c == quote => return Some((&rest[1..at], at + 1)),
+            _ => {}
+        }
+    }
+    Some((&rest[1..], rest.len()))
+}
+
+/// The same for `[[text]]` and `[=[text]=]`.
+fn long_text(rest: &str) -> Option<(&str, usize)> {
+    let inside = rest.strip_prefix('[')?;
+    let level = inside.len() - inside.trim_start_matches('=').len();
+    let inside = inside[level..].strip_prefix('[')?;
+    let end = format!("]{}]", "=".repeat(level));
+    let length = inside.find(&end);
+    let text = &inside[..length.unwrap_or(inside.len())];
+    let all = level + 2 + text.len() + length.map_or(0, |_| end.len());
+    Some((text, all))
+}
+
 /// `./x` and `../x` start at the folder of the file that asks, everything else at the project.
 pub(crate) fn module_path(folder: &str, name: &str) -> Option<String> {
     let relative = name.starts_with("./") || name.starts_with("../");
@@ -264,7 +335,34 @@ pub(crate) fn module_path(folder: &str, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::module_path;
+    use super::{module_path, requires};
+
+    #[test]
+    fn finds_what_a_script_requires() {
+        let script = r#"
+            -- require("./comment")
+            --[[ require("./long") ]]
+            local a = require("./lib/plan")
+            local b = require "scripts/lib/panels"
+            local again = require ( './lib/plan.luau' )
+            local c = require([[../shared/dice]])
+            local text = "require('./text')"
+            loader.require("./member")
+            loader:require("./method")
+            require(name .. "./made")
+            local open = "never ends
+            local last = require("../../outside")
+        "#;
+        let paths = [
+            "scripts/lib/plan.luau",
+            "scripts/lib/panels.luau",
+            "shared/dice.luau",
+        ];
+        assert_eq!(requires("scripts/rules.luau", script), paths);
+        assert_eq!(requires("a.luau", "require"), [""; 0]);
+        assert_eq!(requires("a.luau", "require('b"), ["b.luau"]);
+        assert_eq!(requires("a.luau", "--[==[ \u{e9}"), [""; 0]);
+    }
 
     #[test]
     fn module_paths_stay_in_the_project() {

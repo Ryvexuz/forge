@@ -27,8 +27,8 @@ pub(super) fn range(message: impl Into<String>) -> LevelError {
     LevelError::OutOfRange(message.into())
 }
 
-/// Short names that other lines refer to: assets, prefabs, tags, properties and so on.
-pub(super) fn is_identifier(raw: &str) -> bool {
+/// Whether other lines, and scripts, can call something that: assets, prefabs, tags, properties and so on.
+pub fn is_identifier(raw: &str) -> bool {
     let mut chars = raw.chars();
     raw.len() <= 64
         && chars
@@ -467,6 +467,9 @@ impl LevelDocument {
         }
         if let Some(joint) = &c.parent_joint {
             display_name(joint)?;
+        }
+        if let Some(grips) = &c.grips {
+            super::grips::check(at, grips)?;
         }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;

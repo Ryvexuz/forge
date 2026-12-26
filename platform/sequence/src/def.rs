@@ -35,9 +35,73 @@ pub enum Ends {
     Again,
 }
 
+/// What a figure does before or after a clip, for as long as no other one has a say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fill {
+    /// What it does without the cutscene.
+    #[default]
+    Nothing,
+    /// It stands as at the edge of the clip.
+    Stay,
+    /// The clip goes on over its edge.
+    On,
+}
+
+/// How a clip comes in while another one goes out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    /// Slow at both ends.
+    #[default]
+    Soft,
+    Even,
+    /// Most of it at the beginning.
+    Early,
+    /// Most of it at the end.
+    Late,
+}
+
+impl Blend {
+    /// How much of the new one there is after this share of the time.
+    pub fn at(self, share: f64) -> f64 {
+        let t = share.clamp(0.0, 1.0);
+        match self {
+            Self::Soft => t * t * (3.0 - 2.0 * t),
+            Self::Even => t,
+            Self::Early => t * (2.0 - t),
+            Self::Late => t * t,
+        }
+    }
+}
+
+/// Tracks of a role, to turn off or lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleTrack {
+    /// All of them.
+    All,
+    Position,
+    Turn,
+    Size,
+    Holds,
+    Clips,
+}
+
+/// Tracks of the sequence itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Track {
+    Cuts,
+    Shots,
+    Sounds,
+    Marks,
+    Lines,
+    Fade,
+    Bars,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SequenceDef {
     pub length: f32,
+    /// Frames per second that it is made in. The game shows as many as it can.
+    pub frames: f32,
     pub ends: Ends,
     pub roles: Vec<RoleDef>,
     pub cuts: Vec<CutDef>,
@@ -50,12 +114,19 @@ pub struct SequenceDef {
     pub fade_color: [f32; 3],
     /// How much of the picture's height the black bars above and below take together.
     pub bars: Curve,
+    /// What is left out when it plays.
+    pub off: Vec<Track>,
+    /// What an editor does not change. The game takes no notice.
+    pub locked: Vec<Track>,
+    /// For the people who make it.
+    pub notes: Vec<NoteDef>,
 }
 
 impl Default for SequenceDef {
     fn default() -> Self {
         Self {
             length: 10.0,
+            frames: 30.0,
             ends: Ends::Back,
             roles: Vec::new(),
             cuts: Vec::new(),
@@ -66,6 +137,9 @@ impl Default for SequenceDef {
             fade: Curve::default(),
             fade_color: [0.0; 3],
             bars: Curve::default(),
+            off: Vec::new(),
+            locked: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -80,6 +154,14 @@ pub struct RoleDef {
     pub holds: Vec<HoldDef>,
     pub clips: Vec<ClipDef>,
     pub values: Vec<ValueDef>,
+    /// What is left out when it plays.
+    pub off: Vec<RoleTrack>,
+    /// What an editor does not change. The game takes no notice.
+    pub locked: Vec<RoleTrack>,
+    /// The folder that editors show it in, such as `Crowd/Left`.
+    pub folder: String,
+    /// The colour that editors show it with.
+    pub color: Option<[f32; 3]>,
 }
 
 /// Where something is, next to what the sequence belongs to. An axis without keys is left alone.
@@ -129,6 +211,12 @@ pub struct ClipDef {
     /// Seconds in which it takes over from what the figure does otherwise, and gives back.
     pub blend_in: f32,
     pub blend_out: f32,
+    /// How it comes in, also when it takes over from another clip.
+    pub blend: Blend,
+    /// From the clip before it, or from the beginning.
+    pub before: Fill,
+    /// Up to the next clip, or for good.
+    pub after: Fill,
 }
 
 impl Default for ClipDef {
@@ -143,6 +231,9 @@ impl Default for ClipDef {
             looping: false,
             blend_in: 0.0,
             blend_out: 0.0,
+            blend: Blend::Soft,
+            before: Fill::Nothing,
+            after: Fill::Nothing,
         }
     }
 }
@@ -159,6 +250,8 @@ pub struct ValueDef {
     pub of: String,
     /// One curve for a number, three for a colour or a place.
     pub parts: Vec<Curve>,
+    pub off: bool,
+    pub locked: bool,
 }
 
 /// From here on the picture is what this camera sees.
@@ -179,6 +272,8 @@ pub struct SoundDef {
     pub event: Option<String>,
     /// The role it comes from. Without one it is everywhere.
     pub from: Option<String>,
+    /// Where in the sound it begins, in seconds.
+    pub start: f32,
     pub volume: f32,
     /// It fades out after this time. Without it, it plays to its end.
     pub length: Option<f32>,
@@ -192,6 +287,7 @@ impl Default for SoundDef {
             sound: String::new(),
             event: None,
             from: None,
+            start: 0.0,
             volume: 1.0,
             length: None,
             fade: 0.1,
@@ -208,6 +304,14 @@ pub struct MarkDef {
     pub to: Option<String>,
     /// Also when it is skipped, such as for a door that has to be open afterwards.
     pub always: bool,
+}
+
+/// A remark at a time. The game takes no notice.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteDef {
+    pub at: f32,
+    pub text: String,
+    pub color: Option<[f32; 3]>,
 }
 
 /// What somebody says, as text on the screen.
@@ -298,6 +402,20 @@ fn rising(what: &str, mut times: impl Iterator<Item = f32>) -> Checked {
     }
 }
 
+fn once<T: Ord + Copy>(what: &str, tracks: &[T]) -> Checked {
+    match tracks.iter().collect::<BTreeSet<_>>().len() == tracks.len() {
+        true => Ok(()),
+        false => Err(format!("a track is twice in what is {what}")),
+    }
+}
+
+fn color(what: &str, color: Option<[f32; 3]>) -> Checked {
+    match (color.iter().flatten()).all(|part| (0.0..=1.0).contains(part)) {
+        true => Ok(()),
+        false => Err(format!("the colour of {what} has to be from 0 to 1")),
+    }
+}
+
 impl Curve {
     fn check(&self, what: &str) -> Checked {
         let mut before = f32::NEG_INFINITY;
@@ -310,6 +428,7 @@ impl Curve {
             let handle = |h: Handle| h.slope.is_finite() && (0.0..=1.0).contains(&h.reach);
             let fine = match key.ease {
                 Ease::Free { arrive, leave } => handle(arrive) && handle(leave),
+                Ease::Into { arrive, .. } => handle(arrive),
                 _ => true,
             };
             if !key.value.is_finite() || !fine {
@@ -328,6 +447,46 @@ impl SequenceDef {
         self.roles.iter().find(|role| role.name == name)
     }
 
+    /// The same without what is turned off. Everybody still has a role.
+    pub(crate) fn heard(mut self) -> Self {
+        for track in std::mem::take(&mut self.off) {
+            match track {
+                Track::Cuts => self.cuts.clear(),
+                Track::Shots => self.shots.clear(),
+                Track::Sounds => self.sounds.clear(),
+                Track::Marks => self.marks.clear(),
+                Track::Lines => self.lines.clear(),
+                Track::Fade => self.fade = Curve::default(),
+                Track::Bars => self.bars = Curve::default(),
+            }
+        }
+        for role in &mut self.roles {
+            for track in std::mem::take(&mut role.off) {
+                let all = track == RoleTrack::All;
+                if all || track == RoleTrack::Position {
+                    role.moves.position = Default::default();
+                }
+                if all || track == RoleTrack::Turn {
+                    role.moves.turn = Default::default();
+                }
+                if all || track == RoleTrack::Size {
+                    role.moves.size = Default::default();
+                }
+                if all || track == RoleTrack::Holds {
+                    role.holds.clear();
+                }
+                if all || track == RoleTrack::Clips {
+                    role.clips.clear();
+                }
+                if all {
+                    role.values.clear();
+                }
+            }
+            role.values.retain(|value| !value.off);
+        }
+        self
+    }
+
     fn curves(&self) -> impl Iterator<Item = &Curve> {
         let roles = self.roles.iter().flat_map(|role| {
             let values = role.values.iter().flat_map(|value| &value.parts);
@@ -339,6 +498,15 @@ impl SequenceDef {
     /// Everything in its place, and names that lead somewhere.
     pub fn check(&self) -> Checked {
         length("the sequence", self.length)?;
+        if !(1.0..=240.0).contains(&self.frames) {
+            return Err(format!(
+                "the sequence has {} frames a second, but needs 1 to 240",
+                self.frames
+            ));
+        }
+        many("notes", &self.notes)?;
+        once("off", &self.off)?;
+        once("locked", &self.locked)?;
         many("roles", &self.roles)?;
         many("cuts", &self.cuts)?;
         many("sounds", &self.sounds)?;
@@ -383,6 +551,7 @@ impl SequenceDef {
             text("the name of a sound", &sound.sound)?;
             let what = format!("the sound `{}`", sound.sound);
             time(&what, sound.at)?;
+            time(&format!("the beginning in {what}"), sound.start)?;
             some_time(&format!("the fade of {what}"), sound.fade)?;
             sound.length.map_or(Ok(()), |l| length(&what, l))?;
             if !(0.0..=16.0).contains(&sound.volume) {
@@ -419,10 +588,13 @@ impl SequenceDef {
         }
         self.fade.check("the fade")?;
         self.bars.check("the bars")?;
-        match self.fade_color.iter().all(|c| (0.0..=1.0).contains(c)) {
-            true => Ok(()),
-            false => Err("the colour of the fade has to be from 0 to 1".to_owned()),
+        for note in &self.notes {
+            text("a note", &note.text)?;
+            time("a note", note.at)?;
+            color("a note", note.color)?;
         }
+        rising("notes", self.notes.iter().map(|note| note.at))?;
+        color("the fade", Some(self.fade_color))
     }
 }
 
@@ -433,6 +605,12 @@ impl RoleDef {
         many("values", &self.values)?;
         if let Some(spawn) = &self.spawn {
             text("its prefab", spawn)?;
+        }
+        once("off", &self.off)?;
+        once("locked", &self.locked)?;
+        color("it", self.color)?;
+        if self.folder.chars().count() > MAX_TEXT {
+            return Err("the name of its folder is too long".to_owned());
         }
         let names = ["position", "turn", "size"];
         let axes = ["x", "y", "z"];

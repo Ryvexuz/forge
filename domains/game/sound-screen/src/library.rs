@@ -150,6 +150,13 @@ impl Library {
         self.find(ctx, (path.to_owned(), Some(rate)))
     }
 
+    /// Seconds that a sound lasts, if it was read.
+    pub fn length(&self, path: &str) -> Option<f64> {
+        let known = self.known.get(&(path.to_owned(), None))?;
+        let sound = known.sound.as_ref()?.as_ref().ok()?;
+        Some(sound.data.duration_secs())
+    }
+
     fn find(&mut self, ctx: &Context, wanted: Wanted) -> Option<Read> {
         if let Some(known) = self.known.get_mut(&wanted) {
             known.used = self.frame;

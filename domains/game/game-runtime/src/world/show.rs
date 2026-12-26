@@ -387,6 +387,7 @@ impl Show {
                     tint: shown.tint,
                     glow: shown.glow,
                     takes: shown.takes,
+                    paints: &shown.paints,
                     ..Placed::new(id, shown.place)
                 })
             })

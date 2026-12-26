@@ -96,6 +96,7 @@ impl World {
             let seat = Seat::new(spot.1, self.joint_now(&spot));
             self.entities.fasten(id, Some(spot.0), Some(seat), None);
             self.jump_next(id, local).map_err(|e| (id, e))?;
+            self.grasp(id, 0.0);
         }
         Ok(())
     }
@@ -241,6 +242,7 @@ impl World {
             if let Err(error) = self.tie(id, tie, Some(local)) {
                 self.complain(&error);
             }
+            self.grasp(id, 0.0);
         }
     }
 
@@ -278,6 +280,8 @@ impl World {
 
     /// How something hangs that a saved game or a server knows about. What it hangs on may be gone.
     pub(super) fn tie_as_told(&mut self, id: EntityId, tie: Option<&Tie>, local: Transform) {
+        // What the hands do since then is told, too.
+        self.release(id);
         if let Err(why) = self.tie(id, tie.cloned(), Some(local)) {
             // The model may be another one since. The game goes on.
             self.complain(&format!("entity {id} is let go: {why}"));
@@ -397,6 +401,9 @@ impl CarryHost for World {
             to: Some(to),
             joint: joint.map(str::to_owned),
         };
+        if self.carrier(entity) != Some(to) {
+            self.release(entity);
+        }
         // Back in its place there is nothing to say about it.
         let usual = parent == Some(to) && start == tie.joint && start.is_some();
         self.tie(entity, (!usual).then_some(tie), None)?;
@@ -417,6 +424,7 @@ impl CarryHost for World {
                 self.jump_next(entity, to)?;
             }
         }
+        self.grasp(entity, seconds);
         Ok(())
     }
 
@@ -426,6 +434,7 @@ impl CarryHost for World {
         if !hangs || (!self.party.side.server && !self.is_local(entity)) {
             return Ok(());
         }
+        self.release(entity);
         self.tie(entity, Some(Tie::default()), None)
     }
 

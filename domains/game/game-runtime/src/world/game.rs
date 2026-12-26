@@ -1,6 +1,6 @@
 //! Levels, scripts and time: what happens in a step and in a frame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use foundation::hash::Fnv1a64Hasher;
 use game_script::{
-    EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ScriptLimits, ScriptRuntime,
-    ScriptValue,
+    EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ReloadReport, ScriptLimits,
+    ScriptRuntime, ScriptValue,
 };
 use gpu::scene::Quality;
 use window_input::desktop::DesktopEvent;
@@ -103,6 +103,8 @@ pub struct Game {
     pub(super) scripts: ScriptRuntime,
     /// Script files the runtime has.
     script_files: BTreeMap<String, String>,
+    /// Those that were replaced while the game ran. They count instead of what levels say.
+    replaced: BTreeSet<String>,
     pub(super) world: World,
     seed: u64,
     pub(super) line: Line,
@@ -178,6 +180,7 @@ impl Game {
         let mut game = Self {
             scripts: ScriptRuntime::new(limits, seed),
             script_files: BTreeMap::new(),
+            replaced: BTreeSet::new(),
             world,
             project,
             seed,
@@ -226,7 +229,7 @@ impl Game {
     /// Hands new script files to the runtime, which keeps those of earlier levels.
     fn add_scripts(&mut self, level: &LoadedLevel) -> Result<(), String> {
         for (path, source) in &level.scripts {
-            if self.script_files.get(path) != Some(source) {
+            if !self.replaced.contains(path) && self.script_files.get(path) != Some(source) {
                 self.scripts
                     .add_script(path, source)
                     .map_err(|fault| fault.to_string())?;
@@ -234,6 +237,21 @@ impl Game {
             }
         }
         Ok(())
+    }
+
+    /// Whether a level of this game, or [`Self::reload_script`], brought this script or module.
+    pub fn has_script(&self, path: &str) -> bool {
+        self.script_files.contains_key(path)
+    }
+
+    /// Goes on with another version of a script or module, as [`ScriptRuntime::reload_script`] does,
+    /// also in the levels that come. One that does not work is refused, and the game goes on as
+    /// before.
+    pub fn reload_script(&mut self, path: &str, source: &str) -> Result<ReloadReport, Box<Fault>> {
+        let done = self.scripts.reload_script(&mut self.world, path, source)?;
+        self.script_files.insert(path.to_owned(), source.to_owned());
+        self.replaced.insert(path.to_owned());
+        Ok(done)
     }
 
     fn enter(&mut self, level: Rc<LoadedLevel>) -> Result<(), String> {
@@ -744,6 +762,10 @@ impl Game {
             Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
             Connection::Playing => {
                 let silent = match &self.line {
+                    // Until the server has said how things are, they are as the level starts.
+                    Line::Client(client) if !client.is_playing() => {
+                        return Some("Connecting...".to_owned());
+                    }
                     Line::Client(client) => client.silence(),
                     _ => Duration::ZERO,
                 };

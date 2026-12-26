@@ -4,6 +4,9 @@ local state = persist({ age = 0, way = nil, spin = nil, low = 0.1 })
 function client_start()
 	state.way = entity:get("way") or vector.zero
 	state.spin = vector.create(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 900
+	-- It comes out of the fire and gets cold.
+	entity:set_glow(vector.create(0.60, 0.11, 0.014))
+	entity:set_glow(nil, { seconds = 1.8 })
 end
 
 function frame_update(dt)
@@ -11,9 +14,6 @@ function frame_update(dt)
 		return
 	end
 	state.age += dt
-	-- It comes out of the fire and gets cold.
-	local heat = math.max(0, 1 - state.age / 3.5)
-	entity:set_glow(if heat > 0 then vector.create(0.60, 0.11, 0.014) * heat * heat * heat else nil)
 	state.way += vector.create(0, -9.81 * dt, 0)
 	local at = entity.position + state.way * dt
 	if at.y < state.low and state.way.y < 0 then

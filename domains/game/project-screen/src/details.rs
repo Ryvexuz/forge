@@ -109,6 +109,7 @@ pub fn show(
     about: &About,
     picture: Option<Picture>,
     new_label: &mut String,
+    wrong: &BTreeMap<String, String>,
     now: u64,
 ) -> Option<Act> {
     let mut act = None;
@@ -127,7 +128,10 @@ pub fn show(
         };
         ui.label(RichText::new(title).font(theme::heading()));
         match &about.entry {
-            Some(entry) => facts(ui, entry, now),
+            Some(entry) => {
+                let wrong = wrong.get(&entry.path).map(String::as_str);
+                facts(ui, entry, wrong, now);
+            }
             None => {
                 let files = about.files.len() + about.inside;
                 let text = counted(files, "file", "files");
@@ -160,7 +164,7 @@ fn large(ui: &mut Ui, about: &About, picture: Picture) {
     ui.painter().image(texture, place, all, Color32::WHITE);
 }
 
-fn facts(ui: &mut Ui, entry: &Entry, now: u64) {
+fn facts(ui: &mut Ui, entry: &Entry, wrong: Option<&str>, now: u64) {
     let folder = folder_of(&entry.path);
     if !folder.is_empty() {
         weak(ui, folder);
@@ -168,6 +172,10 @@ fn facts(ui: &mut Ui, entry: &Entry, now: u64) {
     if let Some(problem) = &entry.problem {
         let color = Palette::of(ui).error;
         ui.label(RichText::new(format!("Cannot be read: {problem}")).color(color));
+    }
+    if let Some(wrong) = wrong {
+        let color = Palette::of(ui).error;
+        ui.label(RichText::new(wrong).color(color));
     }
     let mut fact = |name: &str, value: String| {
         ui.horizontal(|ui| {

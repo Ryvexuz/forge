@@ -125,11 +125,15 @@ def people(level):
     in_hands(level)
 
 
+# Where hands hold what people carry, next to the joint it hangs on.
+GRIPS = {"rivet_gun": ['grip "hand.r" at 0 -0.1 0.02', 'grip "hand.l" at 0 -0.08 -0.3'],
+         "hod": ['grip "hand.r" at 0.21 0.02 0.04', 'grip "hand.l" at -0.21 0.02 0.04']}
+
+
 def in_hands(level):
     """What people carry. It falls to the ground when somebody lets go of it."""
-    level.prefab("rivet_gun", ("Rivet gun", ["model @models/rivet_gun.glb", "collider box 0.1 0.22 0.6 dynamic 5 friction 0.7 offset 0 -0.02 -0.2"]),
-                 ("Barrel", 1, ["model @models/rivet_barrel.glb", "script @scripts/barrel_of_gun.luau"]))
-    level.prefab("hod", ("Hod", ["model @models/hod.glb", "collider box 0.4 0.24 0.34 dynamic 12 friction 0.8"]))
+    level.prefab("rivet_gun", ("Rivet gun", ["model @models/rivet_gun.glb", "collider box 0.1 0.22 0.6 dynamic 5 friction 0.7 offset 0 -0.02 -0.2", *GRIPS["rivet_gun"], "script @scripts/rivet_gun.luau"]))
+    level.prefab("hod", ("Hod", ["model @models/hod.glb", "collider box 0.4 0.24 0.34 dynamic 12 friction 0.8", *GRIPS["hod"]]))
 
 
 def machines(level):
@@ -200,9 +204,9 @@ def menu():
         e("Brick wall", (x, 0, z), turn, "model @models/soft_wall.glb")
     for seat, clip, x, z, turn in ((1, "idle", 5.6, 6.4, 40), (2, "work", 1.4, 5.0, 10), (3, "loaded", -2.6, 6.6, 60)):
         worker = e("Worker", (x, 0, z), turn, f'model @models/worker_{seat}.glb animation "{clip}"')
-        for title, joint, models in (("Rivet gun", "gun", ("rivet_gun", "rivet_barrel")), ("Hod", "load", ("hod",) if clip == "loaded" else ())):
-            for model in models:
-                e(title, (0, 0, 0), 0, f"parent {worker}", f'parent-joint "{joint}"', f"model @models/{model}.glb")
+        for title, joint, model in (("Rivet gun", "gun", "rivet_gun"), ("Hod", "load", "hod")):
+            if model == "rivet_gun" or clip == "loaded":
+                e(title, (0, 0, 0), 0, f"parent {worker}", f'parent-joint "{joint}"', f"model @models/{model}.glb", *GRIPS[model])
     fire_light(level)
     level.write("menu")
 
