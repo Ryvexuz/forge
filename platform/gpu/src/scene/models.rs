@@ -589,7 +589,7 @@ impl Models {
 
     /// What bounced light meets of the placed models, each with its tint and glow. What wears a
     /// material of nodes is by itself, all in one colour that can change at any time.
-    pub(super) fn traced(&mut self, placed: &[Placed]) -> Vec<Traced> {
+    pub(super) fn met(&mut self, placed: &[Placed]) -> Vec<Traced> {
         self.pieces.retain_mut(|piece| {
             piece.idle += 1;
             piece.idle < 8
@@ -652,6 +652,11 @@ impl Models {
             }
         }
         out
+    }
+
+    /// What bounced light meets of a model.
+    pub(super) fn traced(&self, model: ModelId) -> Option<&Arc<super::bounce::Shape>> {
+        self.get(model)?.traced.as_ref()
     }
 
     /// How many textures the models have between them.

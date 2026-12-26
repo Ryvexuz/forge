@@ -1273,15 +1273,17 @@ impl SceneRenderer {
                     glow,
                 })
             });
-            let models = self.models.traced(frame.models);
+            let models = self.models.met(frame.models);
             let models = models.iter().map(|p| bounce::Placed {
                 shape: &p.shape,
                 transform: p.transform,
                 tint: p.tint,
                 glow: p.glow,
             });
+            let (plants, crowns): (Vec<_>, Vec<_>) =
+                plants::traced(frame.stands, &self.models, view.eye).unzip();
             let boxes = loaded.items.iter().chain(&moving);
-            let boxes = boxes.map(|i| (i.center, i.half));
+            let boxes = boxes.map(|i| (i.center, i.half)).chain(crowns);
             let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
             let pieces = spreads.iter().flat_map(|s| &s.pieces);
             let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
@@ -1289,7 +1291,7 @@ impl SceneRenderer {
                 eye: view.eye,
                 environment: &frame.environment,
                 lights: frame.lights,
-                things: ground.chain(world).chain(models).collect(),
+                things: ground.chain(world).chain(models).chain(plants).collect(),
                 boxes: boxes.collect(),
                 turns: self.quality.bounce as usize,
             };

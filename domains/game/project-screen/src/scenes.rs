@@ -151,7 +151,7 @@ impl Painter {
             top: dim(day.top),
             horizon: dim(day.horizon),
             ambient: day.ambient * DUSK,
-            texture: None,
+            ..day
         };
         let sun = Sun {
             intensity: sun.intensity * DUSK,
