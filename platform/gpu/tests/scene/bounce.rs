@@ -34,7 +34,7 @@ fn after(scene: &mut SceneCapture, frame: &Frame, frames: usize) -> CapturedImag
 }
 
 /// The linear light that a grey pixel stands for, up to where bright colours are rolled off.
-fn light_of(value: f32) -> f32 {
+pub(super) fn light_of(value: f32) -> f32 {
     let (mut low, mut high) = (0.0, 0.8);
     for _ in 0..30 {
         let middle = 0.5 * (low + high);

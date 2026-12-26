@@ -82,8 +82,14 @@ fn lamps_at(pos: vec3<f32>) -> Walk {
     return Walk(first, first, first + words, cells[first]);
 }
 
-// Its place in `lights`, or -1 after the last.
+// Its place in `lights`, or -1 after the last. What glows is not among them, see nearby.wgsl.
 fn next_lamp(walk: ptr<function, Walk>) -> i32 {
+    let i = next_light(walk);
+    return select(i, -1, i >= i32(g.cells.w));
+}
+
+// The same for all of them.
+fn next_light(walk: ptr<function, Walk>) -> i32 {
     while ((*walk).bits == 0u) {
         (*walk).word = (*walk).word + 1u;
         if ((*walk).word >= (*walk).last) {

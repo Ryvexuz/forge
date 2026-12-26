@@ -5,6 +5,7 @@ use super::describe::Projection;
 use super::describe::{
     Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World, is_finite,
 };
+use super::glows;
 use super::governor::Governor;
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
@@ -1232,6 +1233,7 @@ impl SceneRenderer {
         }
         self.models.plan(&ctx, &sight, &placed, &views);
 
+        let mut glowing = Vec::new();
         let rule = if bounces {
             self.grounds.trace(frame.grounds);
             let ground = self.grounds.traced(frame.grounds);
@@ -1270,11 +1272,15 @@ impl SceneRenderer {
             let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
             let pieces = spreads.iter().flat_map(|s| &s.pieces);
             let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
+            let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
+            let all = glows::gather(&mut things, frame.lights);
+            glowing = glows::chosen(&all, &view, self.quality.glows as usize);
             let setting = bounce::Setting {
                 eye: view.eye,
                 environment: &frame.environment,
                 lights: frame.lights,
-                things: ground.chain(world).chain(models).chain(plants).collect(),
+                glows: &all,
+                things,
                 boxes: boxes.collect(),
                 turns: self.quality.bounce as usize,
             };
@@ -1301,9 +1307,7 @@ impl SceneRenderer {
             self.far_plants = far_plants;
         }
 
-        let mut nearest: Vec<_> = frame
-            .lights
-            .iter()
+        let mut nearest: Vec<_> = (frame.lights.iter())
             .filter(|l| lit && l.range > 0.0 && l.color.iter().any(|c| *c > 0.0))
             .filter(|l| {
                 let (center, radius) = lamps::reach(l);
@@ -1321,6 +1325,9 @@ impl SceneRenderer {
             };
             gap(a).total_cmp(&gap(b))
         });
+        nearest.truncate(MAX_LIGHTS);
+        let first_glowing = nearest.len();
+        nearest.extend(&glowing);
         nearest.truncate(MAX_LIGHTS);
         let pixel = 2.0 * view.tan[1] / inner.1 as f32;
         let largest = self.quality.lamp_shadows.min(1024);
@@ -1346,7 +1353,7 @@ impl SceneRenderer {
             packed.push(lamps::pack(light, shadow));
         }
         let mut lacks = 0;
-        if !packed.iter().any(PackedLight::special) {
+        if !packed[..first_glowing].iter().any(PackedLight::special) {
             lacks |= without::SPECIAL_LAMPS;
         }
         if !self.quality.soft_shadows {
@@ -1373,7 +1380,7 @@ impl SceneRenderer {
         let all = placed.iter().chain(&shapes.list);
         let compiling = self.models.fit(gpu, lacks, all, self.waits);
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
-        let cells = Cells::new(&view, &reaches);
+        let cells = Cells::new(&view, &reaches, first_glowing);
         let [all, bits, maps_of] = &self.lights;
         queue.write_buffer(all, 0, cast_slice(&packed));
         queue.write_buffer(bits, 0, cast_slice(&cells.bits));

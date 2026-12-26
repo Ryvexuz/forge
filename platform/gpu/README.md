@@ -123,8 +123,7 @@ in four.
 - Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
   and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
 - A smooth surface mirrors the sky as far as it is open. [Mirrors](#mirrors) add what stands around it.
-- Something small that glows brightly gives less light than it should when hardly any ray meets it. Put a lamp
-  there.
+- Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
 
@@ -153,6 +152,30 @@ Lumen is more exact where things are close to each other, as its rays start at t
 and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p on a current console
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
+
+## Things that glow
+
+Probes are too far from each other for the light of a lit window, a hot bar or a screen: few of their rays meet
+it, and a bar on the ground lights them from below, which the ground gets nothing of. So where light bounces,
+small things that glow become lamps by themselves. When a model is loaded its glowing triangles are put together
+to at most twelve flat rectangles, by the way they face and where they are, each with the light that its picture
+has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
+does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
+together with the bounced light, for one pixel in four. Lamps that somebody has placed keep their highlights;
+for these, [mirrors](#mirrors) show the thing itself.
+
+- A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
+  stayed dark.
+- What is larger than 2.5 metres both ways, and solid things thicker than 0.9 metres that glow as a whole, stay
+  with the probes.
+- Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
+- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
+  goes it fades.
+- Things with joints do not light anything yet.
+
+The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
+1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
+11 ms.
 
 ## Corners, and small things in the sun
 
