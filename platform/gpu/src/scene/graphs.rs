@@ -4,6 +4,7 @@
 //! that draw models, so everything else about a surface stays as it is: light, shadows, decals, fog,
 //! poses and copies. Shaders take long to compile, so another thread does that, and a thing keeps the
 //! look that it had until all of its shaders are there.
+use super::bounce::whole;
 use super::loading::ModelLoader;
 use super::model::{Part, Picture, after, mirrors};
 use super::models::{Look, ModelId, Shelved, Tailor, feature, pack_finish};
@@ -12,7 +13,7 @@ use super::renderer::{bind, guarded, texture};
 use super::{Placed, renderer::extent};
 use crate::GpuContext;
 use bytemuck::cast_slice;
-use materials::{As, Blend, Compiled, Fault, MAX_ROWS, Sides, Wrap, literal};
+use materials::{As, Average, Blend, Compiled, Fault, MAX_ROWS, Sides, Wrap, literal};
 use scene::gltf::{GlbMaterial, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -78,6 +79,8 @@ pub enum GraphState {
 #[derive(Clone)]
 pub struct GraphPicture {
     pub(super) view: wgpu::TextureView,
+    /// What it has on the whole.
+    mean: Vec4,
 }
 
 impl std::fmt::Debug for GraphPicture {
@@ -190,6 +193,7 @@ struct Version {
     compiled: Arc<Compiled>,
     module: u32,
     pictures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    means: Vec<Vec4>,
     /// Another one for other pictures.
     serial: u32,
     /// Where its usual values are, in which frame.
@@ -204,6 +208,13 @@ struct Graph {
     /// Whether something was drawn with `next`, or could not be yet.
     came: bool,
     waited: bool,
+}
+
+impl Graph {
+    /// The state of it that is drawn.
+    fn shown(&self) -> Option<&Version> {
+        self.now.as_ref()
+    }
 }
 
 struct Slot {
@@ -246,6 +257,8 @@ pub(super) struct Graphs {
     /// The values of this frame, and which of them are where.
     rows: Vec<Vec4>,
     places: HashMap<Vec<u32>, u32>,
+    /// What light meets, by material and values, and for how many frames nobody asked.
+    tones: HashMap<Vec<u32>, (Average, u32)>,
     buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     /// Pipelines that something needs, and those that are there.
     wanted: BTreeSet<ModelKey>,
@@ -391,6 +404,33 @@ impl Version {
     }
 }
 
+/// The values of a material after somebody changed some.
+fn filled(of: &Compiled, values: &[GraphValue]) -> Vec<Vec4> {
+    let mut rows = of.rows.clone();
+    for value in values {
+        let numbers = &value.numbers[..usize::from(value.count).min(4)];
+        of.put(&mut rows, &value.name, numbers);
+    }
+    rows
+}
+
+/// What a material has a part of a model wear, if there is something for it.
+pub(super) fn dress_of<'a>(dresses: &'a [Dress<'a>], material: u32) -> Option<&'a Dress<'a>> {
+    let own = dresses
+        .iter()
+        .find(|dress| dress.material == Some(material));
+    own.or_else(|| dresses.iter().find(|dress| dress.material.is_none()))
+}
+
+/// How light that goes around meets a dress.
+#[derive(Clone, Copy)]
+pub(super) struct Tone {
+    pub of: Average,
+    pub sides: Sides,
+    /// It does not, because it goes through.
+    pub clear: bool,
+}
+
 impl Graphs {
     pub(super) fn new() -> Self {
         Self {
@@ -402,6 +442,7 @@ impl Graphs {
             groups: Vec::new(),
             rows: Vec::new(),
             places: HashMap::new(),
+            tones: HashMap::new(),
             buffer: None,
             wanted: BTreeSet::new(),
             ready: BTreeSet::new(),
@@ -533,6 +574,11 @@ impl Graphs {
             self.modules.insert(self.made, module);
             self.made
         });
+        let means = (0..compiled.pictures.len()).map(|i| {
+            let given = pictures.get(i).and_then(Option::as_ref);
+            given.map_or([1.0; 4], |picture| picture.mean)
+        });
+        let means = means.collect();
         let plain = self.plain.get_or_insert_with(|| Plain::new(loader));
         let pictures = compiled.pictures.iter().enumerate().map(|(i, of)| {
             let given = pictures.get(i).and_then(Option::as_ref);
@@ -557,6 +603,7 @@ impl Graphs {
         self.serial += 1;
         Version {
             pictures: pictures.collect(),
+            means,
             compiled,
             module,
             serial: self.serial,
@@ -588,6 +635,10 @@ impl Graphs {
         self.groups.retain_mut(|group| {
             group.idle += 1;
             group.idle < 8
+        });
+        self.tones.retain(|_, (_, idle)| {
+            *idle += 1;
+            *idle < 8
         });
         if self.slots.is_empty() {
             return;
@@ -677,10 +728,7 @@ impl Graphs {
     ) -> Vec<Option<Worn>> {
         let mut out = Vec::with_capacity(model.parts.len());
         for part in &model.parts {
-            let own = Some(part.material as u32);
-            let mut all = p.dresses.iter();
-            let dress = (all.clone().find(|dress| dress.material == own))
-                .or_else(|| all.find(|dress| dress.material.is_none()));
+            let dress = dress_of(p.dresses, part.material as u32);
             let look = model.materials[part.material].as_ref();
             out.push(match (dress, look) {
                 (Some(dress), Some(look)) => {
@@ -691,6 +739,36 @@ impl Graphs {
             });
         }
         out
+    }
+
+    /// Whether a dress shows something of the model's own material.
+    pub(super) fn shows_own(&self, dress: &Dress) -> bool {
+        let version = self.get(dress.graph).and_then(Graph::shown);
+        version.is_some_and(|version| version.compiled.own)
+    }
+
+    /// What a dress looks like on the whole, on a material that looks like `own`. Nothing as long
+    /// as it does not show.
+    pub(super) fn tone(&mut self, dress: &Dress, own: Average) -> Option<Tone> {
+        let version = self.get(dress.graph).and_then(Graph::shown)?;
+        let of = &version.compiled;
+        let rows = filled(of, dress.values);
+        let mut name: Vec<u32> = vec![version.serial];
+        let own = if of.own { own } else { Average::default() };
+        let numbers = rows.as_flattened().iter();
+        let numbers = numbers.chain(&own.color).chain(&own.glow);
+        name.extend(numbers.map(|v| v.to_bits()));
+        let (sides, blend) = (of.sides, of.blend);
+        let average = match self.tones.get(&name) {
+            Some((average, _)) => *average,
+            None => of.average(&rows, &version.means, &own),
+        };
+        self.tones.insert(name, (average, 0));
+        Some(Tone {
+            of: average,
+            sides,
+            clear: blend == Blend::Blended || average.there < 0.5,
+        })
     }
 
     fn dress(
@@ -813,11 +891,7 @@ impl Graphs {
             return (at, 0);
         }
         let of = &version.compiled;
-        let mut rows = of.rows.clone();
-        for value in values {
-            let numbers = &value.numbers[..usize::from(value.count).min(4)];
-            of.put(&mut rows, &value.name, numbers);
-        }
+        let mut rows = filled(of, values);
         rows.resize(rows_of(of), [0.0; 4]);
         let bits: Vec<u32> = rows.as_flattened().iter().map(|v| v.to_bits()).collect();
         let name = if values.is_empty() {
@@ -921,6 +995,7 @@ impl ModelLoader {
             .map_err(crate::GpuError::InvalidInput)?;
         guarded(self.context(), || GraphPicture {
             view: self.picture_now(picture, shows == As::Color),
+            mean: whole(picture, shows == As::Color),
         })
     }
 }

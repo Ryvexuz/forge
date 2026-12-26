@@ -8,6 +8,7 @@
 //! Nothing here knows of a graphics card. What the text may use is in `scene/graphs.rs` of the
 //! crate `gpu`, which puts it into the shaders of models.
 
+mod average;
 mod compile;
 mod def;
 mod edit;
@@ -17,6 +18,7 @@ mod kinds;
 mod library;
 mod ready;
 
+pub use average::Average;
 pub use compile::{
     Compiled, Fault, MAX_PICTURES, MAX_ROWS, PictureUse, Place, Slot, compile, gives, literal,
     widths,

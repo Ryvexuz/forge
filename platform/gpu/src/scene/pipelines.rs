@@ -545,6 +545,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 2] {
                 "stored.wgsl",
                 "air.wgsl",
                 "lens.wgsl",
+                "probes.wgsl",
                 "light.wgsl",
                 "decals.wgsl",
                 "packed.wgsl",

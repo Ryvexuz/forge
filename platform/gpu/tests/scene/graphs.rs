@@ -555,3 +555,65 @@ fn every_ready_made_material_can_be_drawn() {
         scene.renderer_mut().remove_graph(id);
     }
 }
+
+/// Light that goes on from a material of nodes has its colour, also after a parameter changes.
+#[test]
+fn what_it_gives_off_and_reflects_reaches_its_surroundings() {
+    let _gpu = serial();
+    let mut scene = capture(&floor());
+    let white = add_ball(&mut scene, &factors([0.8; 3], 0.0, 1.0));
+    let red = add_ball(&mut scene, &factors([0.8, 0.05, 0.05], 0.0, 1.0));
+    let mut paint = def(&[
+        ("parameter", &[], &[("name", word("shine"))]),
+        (
+            "output",
+            &[("glow", "1")],
+            &[
+                ("color", Value::of(&[0.8, 0.05, 0.05])),
+                ("roughness", Value::Number(1.0)),
+            ],
+        ),
+    ]);
+    paint.parameters = vec![Parameter {
+        name: "shine".to_owned(),
+        about: String::new(),
+        kind: ParameterKind::Color {
+            value: [0.0, 0.0, 0.0, 1.0],
+        },
+    }];
+    let id = wear(&mut scene, &paint);
+    let sun = sunny(unit([1.0, 0.8, 0.0]), 3.0);
+    // On the floor next to the side of the ball that the sun shines on.
+    let floor = |scene: &mut SceneCapture, model, dresses, env| {
+        let env = Environment { bounce: 1.0, ..env };
+        let models = [Placed {
+            dresses,
+            ..Placed::new(model, at([-0.9, 1.0, 0.0]))
+        }];
+        let mut frame = Frame::new(overhead(0.5, 0.0, 2.0), env);
+        frame.models = &models;
+        for _ in 0..40 {
+            scene.capture(&frame, 64, 64).unwrap();
+        }
+        mean(&scene.capture(&frame, 64, 64).unwrap(), 30..34, 30..34)
+    };
+    let dress = [all(id, &[])];
+    let want = floor(&mut scene, red, &[], sun);
+    let plain = floor(&mut scene, white, &[], sun);
+    let have = floor(&mut scene, white, &dress, sun);
+    println!("{want:?} in a file, {have:?} made of nodes, {plain:?} without");
+    let reddish = |c: [f32; 3]| c[0] - c[1];
+    assert!(reddish(want) > reddish(plain) + 4.0);
+    for k in 0..3 {
+        assert!((want[k] - have[k]).abs() < 2.0, "{want:?} {have:?}");
+    }
+
+    let green = [GraphValue::new("shine", &[0.0, 2.0, 0.0])];
+    let glowing = [all(id, &green)];
+    let off = floor(&mut scene, white, &dress, dark());
+    let on = floor(&mut scene, white, &glowing, dark());
+    let again = floor(&mut scene, white, &dress, dark());
+    println!("{off:?} dark, {on:?} while it glows, {again:?} after that");
+    assert!(on[1] > off[1] + 20.0 && on[1] > 4.0 * on[0]);
+    assert!(again[1] < 0.3 * on[1]);
+}

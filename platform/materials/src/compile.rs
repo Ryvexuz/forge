@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::average::{Steps, steps};
 use crate::def::{As, Blend, MaterialDef, Node, ParameterKind, PictureOf, Sides, Value, Wrap};
 use crate::kinds::{Choice, Input, Port, Usual, Width, inputs_of, kind_of, names_of};
 use crate::library::{part, type_of};
@@ -88,6 +89,8 @@ pub struct Compiled {
     pub offset_moves: bool,
     /// It looks different as time goes by.
     pub moves: bool,
+    /// For its colour on the whole.
+    pub(crate) steps: Steps,
 }
 
 impl Compiled {
@@ -150,6 +153,7 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         rows: Vec::new(),
         taken: Vec::new(),
         pictures: Vec::new(),
+        reads: BTreeMap::new(),
         parts: Vec::new(),
         codes: BTreeSet::new(),
         own: false,
@@ -195,6 +199,13 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         timed(&surface, &["at.seconds"]) || timed(&offset, &["at.seconds"]),
         timed(&offset, &["at.seconds", "at.view", "at.away"]),
     );
+    let place = |name: &str| {
+        let mut all = maker.slots.iter();
+        all.find_map(|(slot, place)| {
+            matches!(slot, Slot::Parameter(p) if p == name).then_some(*place)
+        })
+    };
+    let steps = steps(def, &maker.reads, &place);
     Ok(Compiled {
         text: text.text,
         owners: text.owners,
@@ -215,6 +226,7 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         offset: moved,
         offset_moves,
         moves,
+        steps,
     })
 }
 
@@ -287,7 +299,7 @@ const fn count(width: Width) -> Option<usize> {
 }
 
 /// An output of a node. Without a name it is the first one.
-fn port(node: &Node, name: &str) -> Option<&'static Port> {
+pub(crate) fn port(node: &Node, name: &str) -> Option<&'static Port> {
     let all = crate::outputs_of(node);
     match name {
         "" => all.first(),
@@ -397,6 +409,8 @@ struct Maker<'a> {
     /// How much of each row has something in it.
     taken: Vec<usize>,
     pictures: Vec<PictureUse>,
+    /// Which picture each node reads.
+    reads: BTreeMap<u32, usize>,
     parts: Vec<&'static str>,
     codes: BTreeSet<u32>,
     own: bool,
@@ -614,7 +628,11 @@ impl<'a> Maker<'a> {
                 for option in kind.options {
                     let slot = format!("{{{}}}", option.name);
                     let stands = match option.choice {
-                        Choice::Picture => self.picture(node)?.to_string(),
+                        Choice::Picture => {
+                            let which = self.picture(node)?;
+                            self.reads.insert(node.id, which);
+                            which.to_string()
+                        }
                         _ => {
                             let stands = word_of(node, option.name);
                             if stands.is_empty() {

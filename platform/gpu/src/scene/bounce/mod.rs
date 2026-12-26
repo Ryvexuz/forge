@@ -8,7 +8,7 @@
 mod shape;
 mod tree;
 
-pub(super) use shape::{Shape, mean};
+pub(super) use shape::{Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
 use super::pipelines::{HDR, layout, source};

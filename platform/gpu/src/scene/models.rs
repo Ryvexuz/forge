@@ -1,5 +1,6 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
-use super::graphs::{Graphs, Worn};
+use super::bounce::Shape;
+use super::graphs::{Graphs, Tone, Worn, dress_of};
 use super::levels::{Level, Sight, choose};
 use super::loading::{ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
@@ -9,6 +10,7 @@ use super::texture::half;
 use super::{Placed, Rows, Vec3};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
+use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbMaterial};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -91,7 +93,7 @@ pub(super) struct Shelved {
     /// Simpler versions, from the finest on.
     pub levels: Vec<Level>,
     /// What bounced light meets. Without it light goes through.
-    pub traced: Option<Arc<super::bounce::Shape>>,
+    pub traced: Option<Arc<Shape>>,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -333,12 +335,57 @@ pub(super) struct ModelBatch {
 pub(super) struct Models {
     slots: Vec<Slot>,
     posed: Vec<Posed>,
+    pieces: Vec<Piece>,
     poses: u64,
     pub loader: ModelLoader,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
     tailor: Tailor,
     pub graphs: Graphs,
+}
+
+/// The triangles of a model that have some of its materials, for bounced light.
+struct Piece {
+    model: ModelId,
+    materials: Vec<u32>,
+    /// Without it they have their own colours, and otherwise one that a dress gives them.
+    sides: Option<Sides>,
+    shape: Option<Arc<Shape>>,
+    /// Frames since it was last used.
+    idle: u32,
+}
+
+/// Something that bounced light meets, and what it looks like there.
+pub(super) struct Traced {
+    pub shape: Arc<Shape>,
+    pub transform: Rows,
+    pub tint: Vec3,
+    pub glow: Vec3,
+}
+
+/// Finds the triangles with these materials, or makes a list of them.
+fn piece(
+    pieces: &mut Vec<Piece>,
+    model: ModelId,
+    whole: &Shape,
+    materials: Vec<u32>,
+    sides: Option<Sides>,
+) -> Option<Arc<Shape>> {
+    let same = |p: &&mut Piece| p.model == model && p.sides == sides && p.materials == materials;
+    if let Some(piece) = pieces.iter_mut().find(same) {
+        piece.idle = 0;
+        return piece.shape.clone();
+    }
+    let shape = whole.only(|material| materials.contains(&material), sides);
+    let shape = shape.map(Arc::new);
+    pieces.push(Piece {
+        model,
+        materials,
+        sides,
+        shape: shape.clone(),
+        idle: 0,
+    });
+    shape
 }
 
 /// Compiles pipelines while pictures go on without them.
@@ -454,6 +501,7 @@ impl Models {
         Self {
             slots: Vec::new(),
             posed: Vec::new(),
+            pieces: Vec::new(),
             poses: 0,
             loader,
             bend,
@@ -526,6 +574,7 @@ impl Models {
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
+        self.pieces.retain(|p| p.model != id);
     }
 
     pub(super) fn remove(&mut self, id: ModelId) {
@@ -534,13 +583,75 @@ impl Models {
             slot.model = None;
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
+            self.pieces.retain(|p| p.model != id);
         }
     }
 
-    /// What bounced light meets of a placed model.
-    pub(super) fn traced(&self, placed: &Placed) -> Option<&Arc<super::bounce::Shape>> {
-        let model = self.get(placed.model)?;
-        model.traced.as_ref().filter(|_| placed.visible)
+    /// What bounced light meets of the placed models, each with its tint and glow. What wears a
+    /// material of nodes is by itself, all in one colour that can change at any time.
+    pub(super) fn traced(&mut self, placed: &[Placed]) -> Vec<Traced> {
+        self.pieces.retain_mut(|piece| {
+            piece.idle += 1;
+            piece.idle < 8
+        });
+        let mut out = Vec::new();
+        for p in placed.iter().filter(|p| p.visible) {
+            let model = self.slots.get(p.model.slot as usize);
+            let model = model.filter(|slot| slot.turn == p.model.turn);
+            let Some(model) = model.and_then(|slot| slot.model.as_ref()) else {
+                continue;
+            };
+            let Some(shape) = &model.traced else {
+                continue;
+            };
+            let mut put = |shape: Arc<Shape>, tint: Vec3, glow: Vec3| {
+                out.push(Traced {
+                    shape,
+                    transform: p.transform,
+                    tint: std::array::from_fn(|k| tint[k] * p.tint[k]),
+                    glow: std::array::from_fn(|k| glow[k] + p.glow[k]),
+                });
+            };
+            // Materials that look alike are one piece.
+            let mut groups: Vec<(Tone, Vec<u32>)> = Vec::new();
+            for material in 0..model.materials.len() as u32 {
+                let Some(dress) = dress_of(p.dresses, material) else {
+                    continue;
+                };
+                let own = match self.graphs.shows_own(dress) {
+                    true => shape.tone(material),
+                    false => Average::default(),
+                };
+                let Some(tone) = self.graphs.tone(dress, own) else {
+                    continue;
+                };
+                let same = |(known, _): &&mut (Tone, Vec<u32>)| {
+                    (known.of, known.sides, known.clear) == (tone.of, tone.sides, tone.clear)
+                };
+                match groups.iter_mut().find(same) {
+                    Some((_, materials)) => materials.push(material),
+                    None => groups.push((tone, vec![material])),
+                }
+            }
+            if groups.is_empty() {
+                put(shape.clone(), [1.0; 3], [0.0; 3]);
+                continue;
+            }
+            let dressed = |m: &u32| groups.iter().any(|(_, all)| all.contains(m));
+            let rest: Vec<u32> = (0..model.materials.len() as u32)
+                .filter(|material| !dressed(material))
+                .collect();
+            if let Some(shape) = piece(&mut self.pieces, p.model, shape, rest, None) {
+                put(shape, [1.0; 3], [0.0; 3]);
+            }
+            for (tone, materials) in groups.into_iter().filter(|(tone, _)| !tone.clear) {
+                let sides = Some(tone.sides);
+                if let Some(shape) = piece(&mut self.pieces, p.model, shape, materials, sides) {
+                    put(shape, tone.of.color, tone.of.glow);
+                }
+            }
+        }
+        out
     }
 
     /// How many textures the models have between them.

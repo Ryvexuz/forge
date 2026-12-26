@@ -1273,13 +1273,12 @@ impl SceneRenderer {
                     glow,
                 })
             });
-            let models = frame.models.iter().filter_map(|p| {
-                Some(bounce::Placed {
-                    shape: self.models.traced(p)?,
-                    transform: p.transform,
-                    tint: p.tint,
-                    glow: p.glow,
-                })
+            let models = self.models.traced(frame.models);
+            let models = models.iter().map(|p| bounce::Placed {
+                shape: &p.shape,
+                transform: p.transform,
+                tint: p.tint,
+                glow: p.glow,
             });
             let boxes = loaded.items.iter().chain(&moving);
             let boxes = boxes.map(|i| (i.center, i.half));
