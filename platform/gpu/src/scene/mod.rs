@@ -37,6 +37,7 @@
 //! adapters, and the overlay stays at full size.
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
+mod bounce;
 mod capture;
 mod decals;
 mod describe;
@@ -45,13 +46,16 @@ mod grass;
 mod ground;
 mod impostor;
 mod lamps;
+mod levels;
 mod light;
 mod lighter;
 mod loading;
 mod marks;
+mod mirrors;
 mod model;
 mod models;
 mod particles;
+mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;

@@ -208,6 +208,12 @@ pub struct Sky {
     pub ambient: f32,
     /// Panorama from the asset table, drawn instead of the two colours.
     pub texture: Option<String>,
+    /// How much of the light that falls on them surfaces pass on to others: one as they are. With
+    /// zero light does not bounce, and the sky lights rooms like open land.
+    pub bounce: f32,
+    /// How much of what stands around smooth surfaces mirror, from 0 to 1. Otherwise they mirror the
+    /// sky and the light around.
+    pub mirrors: f32,
 }
 
 impl Default for Sky {
@@ -217,6 +223,8 @@ impl Default for Sky {
             horizon: [0.62, 0.74, 0.88],
             ambient: 0.3,
             texture: None,
+            bounce: 0.0,
+            mirrors: 0.0,
         }
     }
 }

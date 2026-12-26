@@ -11,6 +11,8 @@ const BYTES: u64 = MARKS as u64 * 8;
 /// What a pass of the frame is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
+    Bounce,
+    Pieces,
     LampShadows,
     /// The far shadows of the sun, the middle ones and the near ones.
     FarShadow,
@@ -45,7 +47,9 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 12] = [
+    pub const PARTS: [&str; 14] = [
+        "bounced light",
+        "pieces of large models",
         "shadows of lamps",
         "shadows of the sun, far",
         "shadows of the sun, middle",
@@ -107,6 +111,15 @@ pub(super) struct Timer {
 pub(super) struct Stamps<'a>(Option<&'a Slot>);
 
 impl<'a> Stamps<'a> {
+    /// The same for a pass that computes.
+    pub(super) fn compute(self, part: Part) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
+        self.pass(part).map(|of| wgpu::ComputePassTimestampWrites {
+            query_set: of.query_set,
+            beginning_of_pass_write_index: of.beginning_of_pass_write_index,
+            end_of_pass_write_index: of.end_of_pass_write_index,
+        })
+    }
+
     /// Timestamps for the next pass.
     pub(super) fn pass(self, part: Part) -> Option<wgpu::RenderPassTimestampWrites<'a>> {
         let slot = self.0?;

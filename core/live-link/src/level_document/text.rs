@@ -356,6 +356,12 @@ impl Writer {
         if let Some(texture) = &world.sky.texture {
             self.line(&format!("sky-texture {texture}"));
         }
+        if world.sky.bounce != 0.0 {
+            self.line(&format!("bounce {}", number(world.sky.bounce)));
+        }
+        if world.sky.mirrors != 0.0 {
+            self.line(&format!("mirrors {}", number(world.sky.mirrors)));
+        }
         if let Some(sun) = &world.sun {
             self.line(&format!(
                 "sun {} color {} intensity {}{}",
@@ -1404,6 +1410,8 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
         "sky-top" => world.sky.top = line.floats("a colour")?,
         "sky-horizon" => world.sky.horizon = line.floats("a colour")?,
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
+        "bounce" => world.sky.bounce = line.parse("a strength")?,
+        "mirrors" => world.sky.mirrors = line.parse("a strength")?,
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),
         "sun" => {
             let mut sun = Sun {

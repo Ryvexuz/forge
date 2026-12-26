@@ -318,6 +318,52 @@ fn leaves_glow_with_the_light_behind_them() {
 }
 
 #[test]
+fn a_crown_keeps_the_light_of_the_sky_from_what_is_below() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(40.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let model = scene.renderer_mut().add_model(&tree("")).expect("model");
+    // Four trees whose crowns meet above the place we look at.
+    let places = [[1.6, 1.6], [-1.6, 1.6], [1.6, -1.6], [-1.6, -1.6]];
+    let places = places.map(|[x, z]| put([x, 0.0, z], 0.0, 2.0));
+    let copies = places.map(copy);
+    let bounds = tree("").bounds();
+    let patch = StandPatch::new(&copies, bounds).expect("patch");
+    let levels = always(model);
+    let stands = [stand(&patch, &levels, None)];
+    let models = places.map(|place| Placed::new(model, place));
+    let environment = Environment {
+        bounce: 1.0,
+        ..uniform(0.5)
+    };
+    let camera = looking([0.0, 1.0, 9.0], [0.0, 0.2, 0.0]);
+    let empty = Frame::new(camera, environment);
+    let mut settled = |frame: &Frame| {
+        for _ in 0..80 {
+            scene.capture(frame, 160, 160).expect("capture");
+        }
+        let image = shot(&mut scene, frame);
+        mean(&image, 70..90, 84..90)[1]
+    };
+    let open = settled(&empty);
+    let placed = settled(&Frame {
+        models: &models,
+        ..empty
+    });
+    let planted = settled(&Frame {
+        stands: &stands,
+        ..empty
+    });
+    println!("{open} without trees, {placed} below models and {planted} below plants");
+    assert!(planted < 0.8 * open, "{planted} of {open}");
+    assert!((planted - placed).abs() < 4.0, "{planted} against {placed}");
+}
+
+#[test]
 fn plants_get_simpler_and_then_vanish_with_distance() {
     let _gpu = serial();
     let mut scene = capture(&World::default());

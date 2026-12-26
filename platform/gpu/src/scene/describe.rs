@@ -503,6 +503,14 @@ pub struct Environment {
     pub post: Post,
     /// Metres per second along x and z. Moves grass.
     pub wind: [f32; 2],
+    /// How much of the light that falls on them surfaces pass on to others: one as they are, less for
+    /// a darker look. With zero light does not bounce, and the sky lights everything evenly as far as
+    /// [`LightVolume`] does not know better.
+    pub bounce: f32,
+    /// How much of what stands around smooth surfaces mirror, from 0 to 1. They find it in the picture
+    /// before this one. What is not in that, and with zero everything, they mirror as the light around
+    /// or the sky.
+    pub mirrors: f32,
 }
 
 impl Default for Environment {
@@ -549,6 +557,8 @@ impl Default for Environment {
                 occlusion: 1.0,
             },
             wind: [0.8, 0.5],
+            bounce: 0.0,
+            mirrors: 0.0,
         }
     }
 }
@@ -876,6 +886,16 @@ pub struct Quality {
     /// Percent of the blades of grass that are drawn. Models of plants also get simpler that much
     /// nearer. None of them goes away.
     pub plants: u32,
+    /// Hundredths of a pixel by which models may stray from their shape in the picture. Those that
+    /// are small in it are drawn with fewer triangles that way, and so are the far sides of large
+    /// ones. With zero every one has all.
+    pub models: u32,
+    /// How many probes look around in each frame where light bounces, see [`Environment::bounce`].
+    /// Each sends 64 rays. More of them follow changes sooner. With zero light does not bounce.
+    pub bounce: u32,
+    /// How many steps a smooth surface may take to find what it mirrors, see [`Environment::mirrors`].
+    /// With fewer it finds less of what is far from it. With zero it does not look.
+    pub mirrors: u32,
 }
 
 impl Quality {
@@ -887,6 +907,9 @@ impl Quality {
         lamp_shadows: 256,
         lamp_updates: 2,
         plants: 40,
+        models: 250,
+        bounce: 0,
+        mirrors: 0,
     };
     pub const MEDIUM: Self = Self {
         soft_shadows: false,
@@ -896,6 +919,9 @@ impl Quality {
         lamp_shadows: 512,
         lamp_updates: 6,
         plants: 70,
+        models: 150,
+        bounce: 96,
+        mirrors: 0,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -903,10 +929,16 @@ impl Quality {
         lamp_shadows: 1024,
         lamp_updates: 24,
         plants: 100,
+        models: 100,
+        bounce: 192,
+        mirrors: 64,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
         lamp_updates: u32::MAX,
+        models: 50,
+        bounce: 512,
+        mirrors: 128,
         ..Self::HIGH
     };
     /// Names for menus, from the fastest on.
