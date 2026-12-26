@@ -30,6 +30,8 @@ pub(super) const SAMPLES: u32 = 4;
 pub(super) const WAY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The least and the greatest brightness around a pixel of late.
 pub(super) const RANGE: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// The corners of a box of colours, which are parts of the brightest there is.
+pub(super) const BOX: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 /// Brightness of blocks of pixels.
 pub(super) const BROAD: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// What has added up, and how much that is.
@@ -267,6 +269,7 @@ impl Layouts {
                     plain(false),
                     plain(false),
                     plain(false),
+                    plain(false),
                     image(D2),
                     filtering,
                 ],
@@ -296,7 +299,7 @@ struct Recipe<'a> {
     strip: bool,
     format: wgpu::TextureFormat,
     /// Of what it draws at the same time.
-    second: Option<wgpu::TextureFormat>,
+    others: &'a [wgpu::TextureFormat],
     blend: Option<wgpu::BlendState>,
     depth: Option<wgpu::DepthStencilState>,
     samples: u32,
@@ -338,7 +341,7 @@ impl Recipe<'_> {
             })
         };
         let mut targets = vec![target(self.format)];
-        targets.extend(self.second.map(target));
+        targets.extend(self.others.iter().copied().map(target));
         let options = || wgpu::PipelineCompilationOptions {
             constants: self.switches,
             ..Default::default()
@@ -783,7 +786,7 @@ impl Pipelines {
             buffers: &meshes,
             strip: false,
             format: light,
-            second: None,
+            others: &[],
             blend: None,
             // The depth pass has already kept the nearest surface.
             depth: depth(false, wgpu::CompareFunction::GreaterEqual),
@@ -797,9 +800,8 @@ impl Pipelines {
                      layout: &wgpu::BindGroupLayout,
                      module: &wgpu::ShaderModule,
                      fragment: &str,
-                     formats: [Option<wgpu::TextureFormat>; 2],
+                     (format, others): (wgpu::TextureFormat, &[wgpu::TextureFormat]),
                      blend: Option<wgpu::BlendState>| {
-            let [format, second] = formats;
             Recipe {
                 label,
                 layouts: &[layout],
@@ -808,8 +810,8 @@ impl Pipelines {
                 fragment: Some(fragment),
                 buffers: &[],
                 strip: false,
-                format: format.unwrap_or(light),
-                second,
+                format,
+                others,
                 blend,
                 depth: None,
                 samples: 1,
@@ -820,14 +822,13 @@ impl Pipelines {
             }
             .build(device)
         };
-        let full = |label: &str,
-                    layout: &wgpu::BindGroupLayout,
-                    module: &wgpu::ShaderModule,
-                    fragment: &str,
-                    format,
-                    blend| {
-            whole(label, layout, module, fragment, [Some(format), None], blend)
-        };
+        let full =
+            |label: &str,
+             layout: &wgpu::BindGroupLayout,
+             module: &wgpu::ShaderModule,
+             fragment: &str,
+             format,
+             blend| { whole(label, layout, module, fragment, (format, &[]), blend) };
         let adding = || {
             let [moved, past, upscale] =
                 ["moved", "past", "upscale"].map(|name| module(device, sampling, name));
@@ -848,8 +849,8 @@ impl Pipelines {
                     ..mesh.clone()
                 }
                 .build(device),
-                broad: of_past("broad light", "fs_broad", [Some(BROAD), None]),
-                past: of_past("past", "fs_past", [Some(WAY), Some(RANGE)]),
+                broad: of_past("broad light", "fs_broad", (BROAD, &[])),
+                past: of_past("past", "fs_past", (WAY, &[RANGE, BOX, BOX])),
                 upscale: full(
                     "upscale",
                     &layouts.upscale,
@@ -1137,7 +1138,7 @@ impl ModelPipelines {
                 buffers: &[],
                 strip: false,
                 format,
-                second: None,
+                others: &[],
                 blend: None,
                 depth: None,
                 samples: 1,
@@ -1301,7 +1302,7 @@ impl ModelPipelines {
             buffers: &buffers,
             strip: false,
             format: self.light,
-            second: None,
+            others: &[],
             blend: blended.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             depth: if key.features & THROUGH != 0 {
                 depth_state(true, Greater)
@@ -1518,7 +1519,7 @@ impl GroundPipelines {
             buffers: &buffers,
             strip: false,
             format: light,
-            second: None,
+            others: &[],
             blend: None,
             depth: depth_state(false, wgpu::CompareFunction::GreaterEqual),
             samples: sampling.count(),
@@ -1619,7 +1620,7 @@ impl PuffPipelines {
             buffers: &[],
             strip: false,
             format: light,
-            second: None,
+            others: &[],
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             depth: depth_state(false, wgpu::CompareFunction::Always),
             samples: sampling.count(),
@@ -1656,7 +1657,7 @@ impl PuffPipelines {
                 buffers: &[],
                 strip: true,
                 format: VEIL,
-                second: None,
+                others: &[],
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 depth: depth_state(false, wgpu::CompareFunction::Greater),
                 samples: 1,
@@ -1725,7 +1726,7 @@ impl MarkPipelines {
             buffers: &buffers,
             strip: true,
             format: target,
-            second: None,
+            others: &[],
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             depth: None,
             samples: 1,

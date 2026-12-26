@@ -1614,8 +1614,8 @@ impl SceneRenderer {
         }
         if let Some(step) = step {
             (globals.before, globals.shift, globals.past) = (step.before, step.shift, step.past);
-            // The picture has its full size once it is tone mapped.
-            globals.finish[3] = 0.0;
+            // The picture has its full size once it is tone mapped, and covers all of it.
+            globals.finish[3] = -1.0;
             if marks {
                 queue.write_buffer(&self.steady, 0, bytemuck::bytes_of(&globals));
             }
@@ -2103,6 +2103,8 @@ impl SceneRenderer {
                     color_attachments: &[
                         Some(color_target(&left.way, clear)),
                         Some(color_target(&left.range, clear)),
+                        Some(color_target(&turns.bounds[0], clear)),
+                        Some(color_target(&turns.bounds[1], clear)),
                     ],
                     timestamp_writes: stamps.pass(part),
                     ..Default::default()
@@ -2119,7 +2121,8 @@ impl SceneRenderer {
                     self.globals.as_entire_binding(),
                     TextureView(&targets.color),
                     TextureView(&left.way),
-                    TextureView(&left.range),
+                    TextureView(&turns.bounds[0]),
+                    TextureView(&turns.bounds[1]),
                     TextureView(&temporal.pictures[1 - turn]),
                     Sampler(&self.clamped),
                 ],

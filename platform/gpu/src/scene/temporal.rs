@@ -1,7 +1,7 @@
 //! Pictures that add up: each has its samples in other places than the ones before, and what those
 //! have found goes on to count. See past.wgsl and upscale.wgsl.
 use super::light::View;
-use super::pipelines::{BROAD, HISTORY, RANGE, WAY};
+use super::pipelines::{BOX, BROAD, HISTORY, RANGE, WAY};
 use super::renderer::{extent, texture};
 use super::{Vec3, dot, sub};
 
@@ -98,6 +98,8 @@ fn drawn(
 /// What pictures of one size take turns with.
 pub(super) struct Turns {
     pub left: [Left; 2],
+    /// The least and the greatest colour that the history may have.
+    pub bounds: [wgpu::TextureView; 2],
     /// Where things that move by themselves were, once something does.
     pub movers: Option<wgpu::TextureView>,
     /// The scene without what is seen through, once there is some of that.
@@ -108,6 +110,7 @@ impl Turns {
     pub(super) fn new(device: &wgpu::Device, inner: (u32, u32)) -> Self {
         Self {
             left: [(); 2].map(|()| Left::new(device, inner)),
+            bounds: [(); 2].map(|()| drawn(device, "bounds", extent(inner.0, inner.1, 1), BOX)),
             movers: None,
             solid: None,
         }

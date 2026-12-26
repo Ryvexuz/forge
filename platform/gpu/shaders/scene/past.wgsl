@@ -12,6 +12,8 @@
 @group(0) @binding(9) var smoothly: sampler;
 
 const FAR: f32 = 65000.0;
+// So many times the spread of the samples around it may the history be from their mean.
+const WIDE: f32 = 1.6;
 
 fn brightness(c: vec3<f32>) -> f32 {
     return split(compressed(c)).x;
@@ -32,20 +34,17 @@ fn fs_broad(in: Quad) -> @location(0) vec4<f32> {
 struct Past {
     // How far it has come across the picture, how much of the history holds, and how far away it is.
     @location(0) way: vec4<f32>,
-    // The least and the greatest brightness around it of late.
+    // How much darker and brighter than both of its sides a thin thing here has been of late.
     @location(1) range: vec4<f32>,
+    // The corners of the box of colours that the history has to lie in, for upscale.wgsl.
+    @location(2) low: vec4<f32>,
+    @location(3) high: vec4<f32>,
 };
 
 // The farthest that was around a place of the last picture.
 fn farthest_around(at: vec2<f32>) -> f32 {
-    let step = 1.0 / vec2<f32>(textureDimensions(was));
-    var far = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let off = vec2<f32>(f32(i & 1), f32(i >> 1u)) * 2.0 - 1.0;
-        let some = textureGather(3, was, smoothly, at + off * step);
-        far = max(far, max(max(some.x, some.y), max(some.z, some.w)));
-    }
-    return far;
+    let some = textureGather(3, was, smoothly, at);
+    return max(max(some.x, some.y), max(some.z, some.w));
 }
 
 @fragment
@@ -55,8 +54,11 @@ fn fs_past(in: Quad) -> Past {
     // The nearest thing around decides for all, so that the smooth edge of what moves goes with it.
     var at = pixel;
     var near = -1.0;
-    var least = 1.0;
-    var most = 0.0;
+    var low = vec3<f32>(1.0);
+    var high = vec3<f32>(-1.0);
+    var mean = vec3<f32>(0.0);
+    var square = vec3<f32>(0.0);
+    var light: array<f32, 9>;
     for (var i = 0; i < 9; i = i + 1) {
         let p = clamp(pixel + vec2<i32>(i % 3, i / 3) - 1, vec2<i32>(0), limit);
         let d = textureLoad(depth, p, 0);
@@ -64,9 +66,20 @@ fn fs_past(in: Quad) -> Past {
             near = d;
             at = p;
         }
-        let light = brightness(textureLoad(color, p, 0).rgb);
-        least = min(least, light);
-        most = max(most, light);
+        let c = split(compressed(textureLoad(color, p, 0).rgb));
+        light[i] = c.x;
+        low = min(low, c);
+        high = max(high, c);
+        mean = mean + c / 9.0;
+        square = square + c * c / 9.0;
+    }
+
+    // Depth is even across a plane. What rises above the slope of one is an edge.
+    let own_depth = textureLoad(depth, pixel, 0);
+    let other = textureLoad(depth, clamp(2 * pixel - at, vec2<i32>(0), limit), 0);
+    if (near + other - 2.0 * own_depth < 0.02 * near) {
+        at = pixel;
+        near = own_depth;
     }
 
     let size = vec2<f32>(limit + 1);
@@ -82,22 +95,25 @@ fn fs_past(in: Quad) -> Past {
     var way = (place - clip.xy / max(clip.w, 1e-4)) * vec2<f32>(0.5, -0.5);
     var expected = select(FAR, clip.w, near > 0.0);
     let own = textureLoad(movers, min(at, vec2<i32>(textureDimensions(movers)) - 1), 0);
-    if (own.w > 0.5) {
+    // Without a last picture nothing has a way, for the next one compares with it.
+    if (own.w > 0.5 && g.past.z > 0.5) {
         way = own.xy;
         expected = own.z;
     }
 
     let back = in.uv - g.shift.xy * vec2<f32>(0.5, -0.5) - way;
+    let before = textureSampleLevel(was_range, smoothly, back, 0.0).rg;
     var keep = 0.0;
     if (g.past.z > 0.5 && clip.w > 0.0 && all(back >= vec2<f32>(0.0)) && all(back <= vec2<f32>(1.0))) {
         // Something else was in front of it.
         let far = farthest_around(back);
         keep = 1.0 - smoothstep(1.04, 1.10, (expected - 0.05) / max(far, 1e-3));
-        // Light has changed over a wide area. Things that are thinner than a pixel do not do that, and
-        // would lose all that has added up if single pixels counted.
+        // Light has changed over a wide area. A thin thing can do that too when all samples along it miss
+        // it at once, but by no more than it stands out.
         let now = textureSampleLevel(broad, smoothly, in.uv, 0.0).r;
         let then = textureSampleLevel(was_broad, smoothly, back, 0.0).r;
-        keep = keep * (1.0 - 0.9 * smoothstep(0.12, 0.35, abs(now - then) / (max(now, then) + 0.02)));
+        let change = max(abs(now - then) - 0.5 * max(before.x, before.y), 0.0);
+        keep = keep * (1.0 - 0.9 * smoothstep(0.06, 0.2, change / (max(now, then) + 0.02)));
         // Glass and particles have no depth and go their own ways.
         if (all(textureDimensions(solid) == textureDimensions(color))) {
             let gap = abs(compressed(textureLoad(color, pixel, 0).rgb)
@@ -105,13 +121,35 @@ fn fs_past(in: Quad) -> Past {
             keep = keep * (1.0 - 0.9 * smoothstep(0.02, 0.2, max(gap.r, max(gap.g, gap.b))));
         }
     }
-    // What a thin thing leaves in one picture stays allowed until the samples meet it again.
-    let pixels = length(way * size);
-    let fades = mix(1.0, mix(0.06, 0.5, clamp(pixels / 8.0, 0.0, 1.0)), keep);
-    let before = textureSampleLevel(was_range, smoothly, back, 0.0).rg;
+    // What a thin thing leaves in one picture stays allowed until the samples meet it again. Not so when
+    // that has gone its own way. Then it was the edge of something that has moved on.
+    let then_at = clamp(vec2<i32>(back * size), vec2<i32>(0), limit);
+    let parted = length((way - textureLoad(was, then_at, 0).xy) * size);
+    let loose = clamp(max(0.25 * min(length(way * size), 1.0), 2.0 * parted - 0.5), 0.0, 1.0);
+    let fades = mix(1.0, mix(0.06, 1.0, loose), keep);
     var out: Past;
-    out.way = vec4<f32>(way, keep, away);
-    out.range = vec4<f32>(min(least, mix(before.x, least, fades)), max(most, mix(before.y, most, fades)),
-        0.0, 1.0);
+    // Its own, for next to a thin thing that the next sample misses nothing has been hidden.
+    keep = keep * (1.0 - 0.6 * clamp(2.0 * parted - 0.5, 0.0, 1.0));
+    out.way = vec4<f32>(way, keep, select(FAR, min(distance_of(own_depth), FAR), own_depth > 0.0));
+    // Thin is what differs from both of its sides the same way. The edge of a shadow does not, and what
+    // it passes over takes on the new light at once.
+    var thin = vec2<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let a = light[i];
+        let b = light[8 - i];
+        thin = max(thin, vec2<f32>(min(a, b) - light[4], light[4] - max(a, b)));
+    }
+    thin = max(thin, before * (1.0 - fades));
+    out.range = vec4<f32>(thin, 0.0, 1.0);
+
+    let spread = sqrt(max(square - mean * mean, vec3<f32>(0.0))) * WIDE;
+    low = max(low, mean - spread);
+    high = min(high, mean + spread);
+    // The samples of this picture may have missed it, and it has had some colour.
+    let below = max(low.x - (mean.x - thin.x), 0.0);
+    let above = max(mean.x + thin.y - high.x, 0.0);
+    let room = vec3<f32>(0.0, 0.5, 0.5) * max(below, above);
+    out.low = vec4<f32>(boxed(low - room - vec3<f32>(below, 0.0, 0.0)), 1.0);
+    out.high = vec4<f32>(boxed(high + room + vec3<f32>(above, 0.0, 0.0)), 1.0);
     return out;
 }

@@ -90,7 +90,7 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     } else {
         let texel = textureLoad(scene, at, 0);
         color = texel.rgb;
-        alpha = texel.a;
+        alpha = select(texel.a, 1.0, g.finish.w < -0.5);
     }
     if (alpha < 1.0) {
         color = color / max(alpha, 1e-3);

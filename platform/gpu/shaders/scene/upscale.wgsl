@@ -10,14 +10,19 @@
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var color: texture_2d<f32>;
 @group(0) @binding(2) var past: texture_2d<f32>;
-@group(0) @binding(3) var range: texture_2d<f32>;
-@group(0) @binding(4) var history: texture_2d<f32>;
-@group(0) @binding(5) var smoothly: sampler;
+@group(0) @binding(3) var least: texture_2d<f32>;
+@group(0) @binding(4) var most: texture_2d<f32>;
+@group(0) @binding(5) var history: texture_2d<f32>;
+@group(0) @binding(6) var smoothly: sampler;
 
 // How many samples right at the pixel the history counts for at most.
-const MOST: f32 = 12.0;
-// The share of a sample falls to a tenth this far from it: one pixel.
-const NARROW: f32 = 2.29;
+const MOST: f32 = 7.0;
+// The same where it moves by an eighth of a pixel or more.
+const MOVING: f32 = 1.3;
+// How much of its sharpness the history keeps each time it is read between pixels.
+const CRISP: f32 = 0.7;
+// How fast the share of a sample falls to nothing at one pixel from it.
+const SHARE: f32 = 2.0;
 
 // Catmull-Rom in five fetches, and what has added up.
 fn remembered(uv: vec2<f32>) -> vec4<f32> {
@@ -25,10 +30,10 @@ fn remembered(uv: vec2<f32>) -> vec4<f32> {
     let at = uv * size;
     let center = floor(at - 0.5) + 0.5;
     let f = at - center;
-    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w0 = CRISP * f * (-1.0 + f * (2.0 - f));
+    let w1 = 1.0 + f * f * (CRISP - 3.0 + (2.0 - CRISP) * f);
+    let w2 = f * (CRISP + f * (3.0 - 2.0 * CRISP + (CRISP - 2.0) * f));
+    let w3 = CRISP * f * f * (f - 1.0);
     let w12 = w1 + w2;
     let t0 = (center - 1.0) / size;
     let t12 = (center + w2 / w12) / size;
@@ -63,54 +68,43 @@ fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
     let off = place - vec2<f32>(pixel) - 0.5;
     let found = textureLoad(past, pixel, 0);
     let back = in.uv - found.xy;
-    let pixels = length(found.xy * outer);
 
     var before = vec4<f32>(0.0);
     var count = 0.0;
     if (found.z > 0.0 && all(back >= vec2<f32>(0.0)) && all(back <= vec2<f32>(1.0))) {
         before = remembered(back);
-        count = before.a * MOST * found.z;
+        // What moves is read between pixels, which softens the history a little every time.
+        let moves = clamp(8.0 * length(found.xy * outer), 0.0, 1.0);
+        count = min(before.a * MOST, mix(MOST, MOVING, moves)) * found.z;
     }
 
-    // With nothing to add to, the samples have to fill the pixels between them.
-    let sharp = NARROW * mix(1.0, grow * grow, clamp(count * 0.5, 0.0, 1.0));
-    var sum = vec4<f32>(0.0);
-    var mean = vec3<f32>(0.0);
-    var square = vec3<f32>(0.0);
-    var low = vec3<f32>(1.0);
-    var high = vec3<f32>(-1.0);
-    for (var i = 0; i < 9; i = i + 1) {
-        let step = vec2<i32>(i % 3, i / 3) - 1;
-        let c = split(compressed(textureLoad(color, clamp(pixel + step, vec2<i32>(0), limit), 0).rgb));
-        let gap = vec2<f32>(step) - off;
-        sum = sum + vec4<f32>(c, 1.0) * exp(-sharp * dot(gap, gap));
-        mean = mean + c / 9.0;
-        square = square + c * c / 9.0;
-        low = min(low, c);
-        high = max(high, c);
+    // The four samples around it. Their weights end where the next one takes over. With nothing to add
+    // to they have to fill the pixels between them.
+    let sharp = SHARE * mix(1.0, grow * grow, clamp(count * 0.5, 0.0, 1.0));
+    let corner = vec2<i32>(floor(place - 0.5));
+    let f = place - 0.5 - vec2<f32>(corner);
+    let near = vec4<f32>(1.0 - f * f, f * (2.0 - f));
+    let weights = pow(max(vec4<f32>(near.x * near.y, near.z * near.y, near.x * near.w, near.z * near.w),
+        vec4<f32>(1e-4)), vec4<f32>(sharp));
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let p = clamp(corner + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), limit);
+        sum = sum + compressed(textureLoad(color, p, 0).rgb) * weights[i];
     }
-    let fresh = sum.xyz / max(sum.w, 1e-6);
+    let fresh = split(sum / dot(weights, vec4<f32>(1.0)));
     if (count <= 0.0) {
         return vec4<f32>(expanded(joined(fresh)), 1.0 / MOST);
     }
 
-    let spread = sqrt(max(square - mean * mean, vec3<f32>(0.0)));
-    let wide = mix(1.6, 1.0, clamp(pixels / 4.0, 0.0, 1.0));
-    low = max(low, mean - spread * wide);
-    high = min(high, mean + spread * wide);
-    let lately = textureLoad(range, pixel, 0).rg;
-    let below = max(low.x - lately.x, 0.0);
-    let above = max(lately.y - high.x, 0.0);
-    let room = vec3<f32>(0.0, 0.5, 0.5) * max(below, above);
-    low = low - room - vec3<f32>(below, 0.0, 0.0);
-    high = high + room + vec3<f32>(above, 0.0, 0.0);
+    let low = unboxed(textureLoad(least, pixel, 0).rgb);
+    let high = unboxed(textureLoad(most, pixel, 0).rgb);
     let held = split(before.rgb);
     let kept = clamp(held, low, high);
     // What had to give way says that the rest is not worth much either.
-    let gone = length(held - kept) / (length(spread) + 0.02);
-    count = count * mix(1.0, 0.4, clamp(gone, 0.0, 1.0));
+    let gone = length(held - kept) / (0.3 * length(high - low) + 0.02);
+    count = count * mix(1.0, 0.1, clamp(gone, 0.0, 1.0));
 
-    let share = max(exp(-NARROW * grow * grow * dot(off, off)), 0.02);
+    let share = max(pow((1.0 - off.x * off.x) * (1.0 - off.y * off.y), SHARE * grow * grow), 0.02);
     let blended = mix(kept, fresh, share / (count + share));
     return vec4<f32>(expanded(joined(blended)), min(count + share, MOST) / MOST);
 }

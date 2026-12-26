@@ -19,3 +19,12 @@ fn joined(c: vec3<f32>) -> vec3<f32> {
     let rest = c.x - c.z;
     return vec3<f32>(rest + c.y, c.x + c.z, rest - c.y);
 }
+
+// What `split` gives, between 0 and 1.
+fn boxed(c: vec3<f32>) -> vec3<f32> {
+    return c * vec3<f32>(1.0, 0.5, 0.5) + vec3<f32>(0.0, 0.5, 0.5);
+}
+
+fn unboxed(c: vec3<f32>) -> vec3<f32> {
+    return c * vec3<f32>(1.0, 2.0, 2.0) - vec3<f32>(0.0, 1.0, 1.0);
+}

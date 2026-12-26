@@ -1,5 +1,5 @@
 //! How smooth edges look and what they cost, over clips and against a reference. Usage:
-//! `smoothing FOLDER [--pictures OUT] [--size 960x540] [--only word,word] [way@scale...]`.
+//! `smoothing FOLDER [--time] [--pictures OUT] [--size 960x540] [--only word,word] [way@scale...]`.
 //!
 //! FOLDER has the plants of the example "wood". A way is `temporal` or `samples`, and the scale is what
 //! the scene is drawn at, as in `temporal@0.6`. Every clip is drawn once with 16 samples for each pixel
@@ -9,9 +9,12 @@
 //! - flicker: how far its change since the picture before is from the change of the reference,
 //! - trail: the error where the reference changes much, which is behind and in front of what moves,
 //! - and the time of the card.
+//!
+//! With `--time` it measures nothing but the time of each stage, with 1920 by 1080 pixels unless told
+//! otherwise. The ways take turns, for other work and the clock of the card change what comes out.
 use gpu::scene::{
-    Blade, Blend, Camera, CapturedImage, Detail, Environment, Frame, Instance, Material, Meadow,
-    Mesh, Model, ModelId, Particle, ParticleBatch, ParticleLook, Placed, Quality, Rows,
+    Blade, Blend, Camera, CapturedImage, Detail, Environment, Frame, GpuTimes, Instance, Material,
+    Meadow, Mesh, Model, ModelId, Particle, ParticleBatch, ParticleLook, Placed, Quality, Rows,
     SceneCapture, Smoothing, Stand, StandCopy, StandLevel, StandPatch, Surface, Vertex, World,
 };
 use std::error::Error;
@@ -436,20 +439,65 @@ fn middle(samples: &mut [f64]) -> f64 {
     samples.get(samples.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
+/// Four rounds of every way, each with half a second of rest.
+fn time(
+    scene: &mut SceneCapture,
+    stage: &Stage,
+    ways: &[(&String, Quality, f32)],
+    size: (u32, u32),
+) -> Result<(), Box<dyn Error>> {
+    let mut all = vec![vec![Vec::new(); GpuTimes::PARTS.len() + 1]; ways.len()];
+    scene.renderer_mut().set_stills(false);
+    for _ in 0..4 {
+        for ((_, quality, scale), all) in ways.iter().zip(&mut all) {
+            scene.renderer_mut().set_scale(*scale);
+            scene.renderer_mut().set_quality(*quality);
+            let begun = Instant::now();
+            for i in 0..LONG {
+                stage.show(Clip::Walk, i, |frame| scene.draw(frame, size.0, size.1))?;
+                let times = scene.renderer_mut().take_gpu_times();
+                // The first ones still belong to the way before, or make their targets.
+                if let Some(times) = times.filter(|_| i >= 8) {
+                    all[0].push(times.total_ms);
+                    for (samples, ms) in all[1..].iter_mut().zip(times.part_ms) {
+                        samples.push(ms);
+                    }
+                }
+            }
+            gpu::wait_idle(&scene.renderer().context().device);
+            std::thread::sleep(begun.elapsed().min(Duration::from_millis(500)));
+        }
+    }
+    print!("{:20}", "ms");
+    ways.iter().for_each(|(way, ..)| print!("{way:>15}"));
+    println!();
+    let names = std::iter::once(&"all of it").chain(&GpuTimes::PARTS);
+    for (row, name) in names.enumerate() {
+        let mut line: Vec<f64> = all.iter_mut().map(|all| middle(&mut all[row])).collect();
+        if line.iter().any(|ms| *ms > 0.0) {
+            print!("{name:20}");
+            line.drain(..).for_each(|ms| print!("{ms:15.2}"));
+            println!();
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let folder = args.next().ok_or("which folder has the plants?")?;
     let (mut out, mut only, mut ways) = (None, String::new(), Vec::new());
-    let mut size = (960, 540);
+    let (mut size, mut timed) = (None, false);
     while let Some(word) = args.next() {
         let mut next = || args.next().ok_or(format!("{word} needs something"));
         match word.as_str() {
             "--pictures" => out = Some(next()?),
             "--only" => only = next()?,
+            "--time" => timed = true,
             "--size" => {
                 let words = next()?;
                 let (w, h) = words.split_once('x').ok_or("a size is like 960x540")?;
-                size = (w.parse()?, h.parse()?);
+                size = Some((w.parse()?, h.parse()?));
             }
             way => {
                 let (name, scale) = way.split_once('@').ok_or("a way is like temporal@0.6")?;
@@ -462,6 +510,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    let size = size.unwrap_or(if timed { (1920, 1080) } else { (960, 540) });
     let table: [f32; 256] = std::array::from_fn(|i| light(i as u8));
     let ctx = SceneCapture::new()?.renderer().context().clone();
     let mut scene = SceneCapture::with_context(ctx, Detail::Compact)?;
@@ -486,8 +535,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let quality = |smoothing| Quality {
         smoothing,
         bloom: false,
+        // The reference has more pixels, for which it would take finer versions.
+        models: 0,
         ..Quality::HIGH
     };
+    if timed {
+        let ways = ways.iter();
+        let ways = ways.map(|(way, smoothing, scale)| (way, quality(*smoothing), *scale));
+        return time(&mut scene, &stage, &ways.collect::<Vec<_>>(), size);
+    }
     for (name, clip) in CLIPS {
         if !only.is_empty() && !only.split(',').any(|word| word == name) {
             continue;
