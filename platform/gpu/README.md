@@ -283,6 +283,35 @@ The yard of the Foundry at night has more than a hundred of them. The 32 that ma
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
 11 ms.
 
+## What a surface costs
+
+All lighting of a surface happens in one pixel shader, in `model.wgsl` for models and in `shaded.wgsl` for ground
+and simple shapes. It is long, and what decides its speed on a Radeon 740M is less the work in a pixel than how
+many registers the busiest place of the shader needs, as that says how many pixels can be on their way at once:
+96 or fewer let 10 groups run, more than that only 8. Rare paths count as much as others.
+
+- What needs the most, looking into the picture and the probes for smooth surfaces, comes before all that only
+  the end needs. New work belongs where little else is held.
+- What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
+  draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
+- Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
+
+`RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
+VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
+other programs were compiling:
+
+| | Samples, all pixels | Temporal, all pixels | Samples, half | Temporal, half |
+|---|---|---|---|---|
+| The level "wood" | 16.0 → 12.9 | 10.6 → 7.7 | 4.6 → 3.7 | 3.3 → 2.6 |
+| Foundry, first view | 17.6 → 15.0 | 15.8 → 13.4 | 4.0 → 3.5 | 4.2 → 3.8 |
+| Foundry, second view | 12.8 → 10.9 | 11.7 → 9.8 | 6.2 → 5.3 | 6.1 → 5.2 |
+
+A lit plane that fills the picture takes 5 to 6 ms with four samples:
+0.8 to be drawn at all, 1.4 for the sky's light and reflection, 1.2 to 1.6 for the sun with soft shadows, 1.1 for
+bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut out. Ground with four painted layers
+mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
+picture.
+
 ## Light in the air
 
 With `Environment::mist` the air scatters some of the light in it to the eye: beams under spots and through
