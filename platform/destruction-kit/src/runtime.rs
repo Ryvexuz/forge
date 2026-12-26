@@ -1266,7 +1266,9 @@ impl Destruction {
             let mut kept = groups.remove(keep);
             if new > room {
                 // The outermost first: they fly off with nothing in their way.
-                if let Some(push) = pushes.first() {
+                let off = |push: &&Push| length(sub(motion.centre, push.at));
+                let nearest = pushes.iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+                if let Some(push) = nearest {
                     let far = |group: &Vec<usize>| {
                         let piece = &object.asset.shape.pieces[object.chunks[group[0]]];
                         let at = DVec3::from_array(piece.mass.centroid);

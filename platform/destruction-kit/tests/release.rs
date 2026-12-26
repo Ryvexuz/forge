@@ -121,23 +121,38 @@ fn a_standing_wall_gives_up_its_pieces_a_few_at_a_time_and_throws_them_the_same(
     blow_all(&mut all);
     all.update(&mut all_world, DT).unwrap();
     let thrown = moving(&all_world, &all);
-    assert!(thrown.len() > 30 && all.clusters(&all_world).any(|c| c.anchored));
+    assert!(all.clusters(&all_world).any(|c| c.anchored));
+    // The walls above also wait a turn, so this is no comparison unless they were thrown.
+    let fast = thrown.values().filter(|v| v.length() > 0.5).count();
+    assert!(fast > 30, "{fast}");
 
     let (mut world, mut breaking) = walls(anchor, 10);
     blow_all(&mut breaking);
     let mut seen = BTreeSet::new();
+    // How far from its blast the last piece to come off each wall was.
+    let mut reached: BTreeMap<u64, f32> = BTreeMap::new();
     for update in 0.. {
         assert!(update < 100);
         let before = world.ids().count();
         // Nothing is stepped, so that what comes loose still has its first velocity.
         breaking.update(&mut world, DT).unwrap();
         assert!(world.ids().count() <= before + 10, "{update}");
+        let mut now: BTreeMap<u64, Vec<f32>> = BTreeMap::new();
         for (which, velocity) in moving(&world, &breaking) {
             // A cluster still waiting is counted by its first piece too.
             let alone = breaking
                 .clusters(&world)
-                .any(|c| (c.object, c.chunk) == which && c.chunks == 1);
-            if alone && seen.insert(which) && thrown.contains_key(&which) {
+                .find(|c| (c.object, c.chunk) == which && c.chunks == 1);
+            let Some(piece) = alone.filter(|_| seen.insert(which)) else {
+                continue;
+            };
+            let [x, y, z] = breaking.mass_of(piece.body).unwrap().centroid;
+            let middle = piece.transform.translation + v(x as f32, y as f32, z as f32);
+            let blast = v((which.0 - 7) as f32 * 5.0 - 5.0, 1.0, -0.3);
+            now.entry(which.0)
+                .or_default()
+                .push((middle - blast).length());
+            if thrown.contains_key(&which) {
                 let off = (velocity - thrown[&which]).length();
                 assert!(
                     off < 1e-4,
@@ -145,6 +160,16 @@ fn a_standing_wall_gives_up_its_pieces_a_few_at_a_time_and_throws_them_the_same(
                     thrown[&which]
                 );
             }
+        }
+        // The outermost come off first, so that they fly off with nothing in their way.
+        for (object, far) in now {
+            let last = reached.entry(object).or_insert(f32::INFINITY);
+            let farthest = far.iter().copied().fold(0.0, f32::max);
+            assert!(
+                farthest <= *last + 1e-4,
+                "{object}: {farthest} after {last}"
+            );
+            *last = far.iter().copied().fold(*last, f32::min);
         }
         if breaking.waiting() == 0 {
             assert!(update > 5, "{update}");
@@ -177,6 +202,8 @@ fn a_game_saved_while_walls_wait_loads_with_them_apart() {
     assert_eq!(apart(&loaded_world, &loaded), apart(&all_world, &all));
     let (expected, got) = (moving(&all_world, &all), moving(&loaded_world, &loaded));
     assert_eq!(expected.len(), got.len());
+    let fast = expected.values().filter(|v| v.length() > 0.5).count();
+    assert!(fast > 30, "{fast}");
     for (which, velocity) in expected {
         let off = (velocity - got[&which]).length();
         assert!(
