@@ -287,7 +287,8 @@ fn choose(
     match option.choice {
         Choice::Words(all) => {
             // A parameter that is a picture says it itself.
-            if name == "as" && def.parameter(node.text("picture")).is_some() {
+            let mut pictures = node.picture_options();
+            if name == "as" && pictures.any(|option| def.parameter(node.text(option)).is_some()) {
                 return;
             }
             let names: Vec<&str> = all.iter().map(|(word, _)| *word).collect();
@@ -310,7 +311,7 @@ fn choose(
                 *work.chosen = Chosen::Parameter(now.to_owned());
             }
         }
-        Choice::Picture => picture(rows, work, def, id, now),
+        Choice::Picture => picture(rows, work, def, id, option, now),
         Choice::Names => {
             work.document.whole_text(rows, title, now, |file, text| {
                 set_text(id, name, Some(text))(file)
@@ -363,7 +364,19 @@ fn code<F: FnOnce(&mut MaterialFile) -> Result<(), String>>(
 }
 
 /// A picture is a file, or a parameter that others can change.
-fn picture(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, def: &MaterialDef, id: u32, now: &str) {
+fn picture(
+    rows: &mut Rows<'_, '_>,
+    work: &mut Work<'_>,
+    def: &MaterialDef,
+    id: u32,
+    option: &'static Opt,
+    now: &str,
+) {
+    // With several of them, each says which one it is.
+    let from = match option.name {
+        "picture" => "From".to_owned(),
+        _ => format!("{} from", option.title),
+    };
     let all = def.parameters.iter();
     let all = all.filter(|p| matches!(p.kind, ParameterKind::Picture(_)));
     let names: Vec<String> = all.map(|p| p.name.clone()).collect();
@@ -373,9 +386,9 @@ fn picture(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, def: &MaterialDef, id: 
         shown.extend(names.iter().map(String::as_str));
         let at = names.iter().position(|name| name == now);
         let at = Some(at.map_or(0, |at| at + 1));
-        work.document.choice(rows, "From", &shown, at, |file, at| {
+        work.document.choice(rows, &from, &shown, at, |file, at| {
             let name = at.checked_sub(1).map(|at| names[at].clone());
-            set_text(id, "picture", name)(file)
+            set_text(id, option.name, name)(file)
         });
     }
     if named {
@@ -385,8 +398,8 @@ fn picture(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, def: &MaterialDef, id: 
         return;
     }
     let file = Some(now).filter(|now| !now.is_empty());
-    slot(rows, work, "Picture", file, |text| {
-        set_text(id, "picture", text)
+    slot(rows, work, option.title, file, |text| {
+        set_text(id, option.name, text)
     });
 }
 

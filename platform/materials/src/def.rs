@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::kinds::Choice;
+
 /// What somebody wrote into a field of a node, or gave a parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -247,6 +249,21 @@ impl Node {
             let option = kind.and_then(|kind| kind.options.iter().find(|o| o.name == option));
             option.map_or("", |option| option.usual)
         })
+    }
+
+    /// The options of its kind that say a picture.
+    pub fn picture_options(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let options = crate::kind_of(&self.kind).map_or(&[][..], |kind| kind.options);
+        let pictures = options
+            .iter()
+            .filter(|option| option.choice == Choice::Picture);
+        pictures.map(|option| option.name)
+    }
+
+    /// Whether it reads the parameter of this name.
+    pub fn reads(&self, parameter: &str) -> bool {
+        self.text("name") == parameter
+            || (self.picture_options()).any(|option| self.text(option) == parameter)
     }
 }
 

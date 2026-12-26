@@ -239,6 +239,74 @@ fn graph_flat_cells(p: vec3<f32>, detail: f32, rough: f32) -> vec3<f32> {
 }",
     ),
     (
+        "laid",
+        &["noise", "unit"],
+        "struct GraphLaid {
+    color: vec3<f32>,
+    normal: vec3<f32>,
+    roughness: f32,
+    occlusion: f32,
+    height: f32,
+    piece: f32,
+    broad: f32,
+};
+// Where in a picture to look for a place, up to three times, and how much each counts.
+struct GraphSpots {
+    first: vec2<f32>,
+    second: vec2<f32>,
+    third: vec2<f32>,
+    shares: vec3<f32>,
+    piece: f32,
+};
+fn graph_spots(uv: vec2<f32>, grain: f32, cells: vec2<f32>, lay: i32, side: f32) -> GraphSpots {
+    if (lay == 0) {
+        // Around each point of a grid of triangles the picture is moved by chance (Mikkelsen 2022).
+        let p = uv * 1.5;
+        let q = vec2<f32>(p.x - p.y * 0.57735027, p.y * 1.15470054);
+        let base = floor(q);
+        let f = q - base;
+        let half = step(1.0, f.x + f.y);
+        let turn = 2.0 * half - 1.0;
+        var w = vec3<f32>((f.x + f.y - 1.0) * turn, half - f.y * turn, half - f.x * turn);
+        w = w * w;
+        w = w * w;
+        w = w * w;
+        w = max(w / (w.x + w.y + w.z) - 0.04, vec3<f32>(0.0));
+        w = w / (w.x + w.y + w.z);
+        let a = graph_three(graph_chance(graph_cell(vec3<f32>(base + half, side))));
+        let b = graph_three(graph_chance(graph_cell(vec3<f32>(base + vec2<f32>(half, 1.0 - half), side))));
+        let c = graph_three(graph_chance(graph_cell(vec3<f32>(base + vec2<f32>(1.0 - half, half), side))));
+        return GraphSpots(uv + a.xy, uv + b.xy, uv + c.xy, w, dot(w, vec3<f32>(a.z, b.z, c.z)));
+    }
+    // Every piece is another one of those in the picture.
+    var p = uv * cells;
+    let row = floor(p.y);
+    if (lay == 1) {
+        p.x = p.x + 0.5 * (row - 2.0 * floor(row * 0.5));
+    } else if (lay == 3) {
+        p.x = p.x + graph_three(graph_chance(graph_cell(vec3<f32>(row, 5.0, side)))).x;
+    }
+    let piece = floor(p);
+    let by = graph_three(graph_chance(graph_cell(vec3<f32>(piece, side))));
+    let at = (floor(by.xy * cells * 0.999) + p - piece) / cells;
+    // Where a pixel holds several of them they are all alike.
+    let near = clamp(2.0 - grain * max(cells.x, cells.y) * 3.0, 0.0, 1.0);
+    return GraphSpots(at, at, at, vec3<f32>(1.0, 0.0, 0.0), mix(0.5, by.z, near));
+}
+// From above, and from the side where it is steep. Most places need only one side.
+fn graph_sides(normal: vec3<f32>) -> vec3<f32> {
+    var w = normal * normal;
+    w = w * w;
+    w = w * w;
+    w = max(w / (w.x + w.y + w.z) - 0.06, vec3<f32>(0.0));
+    return w / (w.x + w.y + w.z);
+}
+fn graph_broad(p: vec3<f32>) -> f32 {
+    let sum = graph_soft_once(p * 0.31) * 0.6 + graph_soft_once(p * 1.37 + 9.1) * 0.4;
+    return clamp((sum - 0.5) * 1.6 + 0.5, 0.0, 1.0);
+}",
+    ),
+    (
         "checker",
         &[],
         "fn graph_checker(p: vec2<f32>) -> f32 {
@@ -293,6 +361,67 @@ fn graph_bump(place: vec3<f32>, normal: vec3<f32>, height: f32) -> vec3<f32> {
 }",
     ),
 ];
+
+/// What a surface from three pictures calls, with `COLOR`, `RELIEF` and `DATA` for their numbers.
+pub(crate) const LAID: &str = "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
+    right: vec3<f32>, up: vec3<f32>, share: f32, cells: vec2<f32>, lay: i32, side: f32) {
+    let spots = graph_spots(uv, max(length(dx), length(dy)), cells, lay, side);
+    var color = picture_wide_COLOR(spots.first, dx, dy).rgb * spots.shares.x;
+    var bend = picture_wide_RELIEF(spots.first, dx, dy).rgb * spots.shares.x;
+    var data = picture_wide_DATA(spots.first, dx, dy).rgb * spots.shares.x;
+    if (spots.shares.y > 0.0) {
+        color = color + picture_wide_COLOR(spots.second, dx, dy).rgb * spots.shares.y;
+        bend = bend + picture_wide_RELIEF(spots.second, dx, dy).rgb * spots.shares.y;
+        data = data + picture_wide_DATA(spots.second, dx, dy).rgb * spots.shares.y;
+    }
+    if (spots.shares.z > 0.0) {
+        color = color + picture_wide_COLOR(spots.third, dx, dy).rgb * spots.shares.z;
+        bend = bend + picture_wide_RELIEF(spots.third, dx, dy).rgb * spots.shares.z;
+        data = data + picture_wide_DATA(spots.third, dx, dy).rgb * spots.shares.z;
+    }
+    let n = bend * 2.0 - 1.0039216;
+    // Where the picture is seen small, its normals average out to less than one (Toksvig 2005).
+    let long = clamp(length(n), 0.3, 1.0);
+    (*sum).color = (*sum).color + color * share;
+    (*sum).normal = (*sum).normal + (right * n.x + up * n.y) * (share / max(n.z, 0.2));
+    (*sum).occlusion = (*sum).occlusion + data.x * share;
+    (*sum).roughness = (*sum).roughness + min(data.y + max(0.97 - long, 0.0), 1.0) * share;
+    (*sum).height = (*sum).height + data.z * share;
+    (*sum).piece = (*sum).piece + spots.piece * share;
+}
+fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: vec2<f32>, lay: i32, turn: f32,
+    strength: f32) -> GraphLaid {
+    let dx = dpdx(place);
+    let dy = dpdy(place);
+    let sides = graph_sides(normal);
+    let whole = 1.0 / max(size, vec2<f32>(1e-3));
+    let least = max(floor(cells + 0.5), vec2<f32>(1.0));
+    var sum = GraphLaid(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (var i = 0; i < 3; i = i + 1) {
+        if (sides[i] <= 0.0) {
+            continue;
+        }
+        // A picture stands upright on walls, and its top is ahead on the ground.
+        var right = vec3<f32>(1.0, 0.0, 0.0);
+        var up = vec3<f32>(0.0, 1.0, 0.0);
+        if (i == 0) {
+            right = vec3<f32>(0.0, 0.0, 1.0);
+        } else if (i == 1) {
+            up = vec3<f32>(0.0, 0.0, -1.0);
+        }
+        if (turn > 0.5) {
+            let before = right;
+            right = up;
+            up = -before;
+        }
+        let uv = vec2<f32>(dot(place, right), -dot(place, up)) * whole;
+        graph_lay_NAME(&sum, uv, vec2<f32>(dot(dx, right), -dot(dx, up)) * whole,
+            vec2<f32>(dot(dy, right), -dot(dy, up)) * whole, right, up, sides[i], least, lay, f32(i));
+    }
+    sum.normal = graph_unit(normal + sum.normal * strength);
+    sum.broad = graph_broad(place);
+    return sum;
+}";
 
 /// The names of the types by how many numbers they have.
 const TYPES: [&str; 4] = ["f32", "vec2<f32>", "vec3<f32>", "vec4<f32>"];

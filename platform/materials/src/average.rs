@@ -281,7 +281,7 @@ fn does(word: &str) -> Option<Does> {
 
 /// Kinds whose result is what a picture has.
 fn is_picture(word: &str) -> bool {
-    matches!(word, "picture" | "triplanar" | "flipbook")
+    matches!(word, "picture" | "triplanar" | "flipbook" | "surface")
 }
 
 /// Puts the nodes in order.
@@ -290,6 +290,7 @@ struct Order<'a> {
     nodes: BTreeMap<u32, &'a Node>,
     widths: BTreeMap<u32, usize>,
     pictures: &'a BTreeMap<u32, usize>,
+    laid: &'a BTreeMap<u32, [usize; 3]>,
     place: &'a dyn Fn(&str) -> Option<Place>,
     known: BTreeMap<u32, usize>,
     all: Vec<Step>,
@@ -299,6 +300,7 @@ struct Order<'a> {
 pub(crate) fn steps(
     def: &MaterialDef,
     pictures: &BTreeMap<u32, usize>,
+    laid: &BTreeMap<u32, [usize; 3]>,
     place: &dyn Fn(&str) -> Option<Place>,
 ) -> Steps {
     let mut order = Order {
@@ -306,6 +308,7 @@ pub(crate) fn steps(
         nodes: def.all().map(|node| (node.id, node)).collect(),
         widths: widths(def),
         pictures,
+        laid,
         place,
         known: BTreeMap::new(),
         all: Vec::new(),
@@ -342,6 +345,23 @@ impl Order<'_> {
             };
             if from.kind == "own" {
                 return Source::Own(port.name);
+            }
+            if let Some([color, _, data]) = self.laid.get(&from.id).copied() {
+                let (picture, first, count) = match port.name {
+                    "normal" => return Source::Normal,
+                    "color" => (color, 0, 3),
+                    "occlusion" => (data, 0, 1),
+                    "roughness" => (data, 1, 1),
+                    "height" => (data, 2, 1),
+                    _ => return Source::Fixed([0.5; 4]),
+                };
+                self.all.push(Step {
+                    word: "surface",
+                    how: String::new(),
+                    picture,
+                    inputs: Vec::new(),
+                });
+                return Source::Step(self.all.len() - 1, first, count);
             }
             let whole = self.widths.get(&from.id).copied().unwrap_or(1);
             let have = gives(self.def, from, port, whole);

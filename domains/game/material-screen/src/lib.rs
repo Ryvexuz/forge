@@ -574,9 +574,7 @@ impl MaterialScreen {
                 "Delete Parameter",
                 nodes(|def| {
                     // Its nodes would have nothing to say.
-                    let reads = |node: &&materials::Node| {
-                        node.text("name") == name || node.text("picture") == name
-                    };
+                    let reads = |node: &&materials::Node| node.reads(name);
                     let ids = def.nodes.iter().filter(reads).map(|node| node.id);
                     let ids: BTreeSet<u32> = ids.collect();
                     def.remove(&ids);

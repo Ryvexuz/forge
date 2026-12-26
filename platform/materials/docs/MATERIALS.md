@@ -92,6 +92,7 @@ colour that goes into a number is its red.
 | `relief` | Relief | A normal from a normal map |
 | `triplanar` | Picture from Three Sides | A picture that needs no coordinates, because it comes from the directions of the world |
 | `triplanar_relief` | Relief from Three Sides | A normal from a normal map that needs no coordinates |
+| `surface` | Surface from Pictures | Colour, relief, occlusion, roughness and height at once, from three sides and never the same twice |
 | `flipbook` | Flipbook | One after the other of the small pictures that a large one is made of |
 
 ### Patterns
