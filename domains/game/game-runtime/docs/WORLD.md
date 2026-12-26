@@ -647,6 +647,17 @@ Where the time goes at three places in that wave and in a level with almost noth
 | Tone and what lies on top | 0.7 | 0.7 | 0.7 | 0.6 |
 | All of it | 13.4 | 11.7 | 14.4 | 2.8 |
 
+### Smooth edges
+
+- `temporal` takes one sample for each pixel, in another place for each picture, and lets pictures add up. When
+  the scene has fewer pixels than the window, it brings back detail that is otherwise lost, on leaves, grass and
+  far floors above all. All levels of quality start with it.
+- `samples` takes four samples of the edges, and every picture stands alone. It is the sharper one while the
+  camera moves and the scene has all its pixels, and thin wires flicker less.
+
+[How it works, what it costs and how both compare](../../../../platform/gpu/README.md#smooth-edges-and-pictures-made-larger).
+A game has nothing to do for it. A plain `picture` of a rehearsal always has four samples.
+
 To measure a game of your own, use `measure` with `quality` and `gpu-time` in a [rehearsal](#rehearsals). A
 graphics card lowers its clock when it has little to do, and then the same work takes about twice as long, so
 only compare numbers from the same kind of run.

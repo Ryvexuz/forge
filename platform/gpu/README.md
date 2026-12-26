@@ -111,6 +111,73 @@ and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
 
+## Smooth edges and pictures made larger
+
+`Smoothing::Samples` takes four samples of the shape of things for each pixel, and every picture stands alone.
+`Smoothing::Temporal` takes one, in another place for each picture, and pictures add up at the full size of the
+target. All levels of quality start with that, and a player can choose.
+
+- Everything that moves says where it was: things, joints, morph targets, plants and grass in the wind, and the
+  camera. Things need a `Placed::key` for that. Zero is
+  for what never moves.
+- What was hidden in the last picture starts afresh. What the samples around a pixel do not bear out is pulled to
+  the nearest colour that they do, except for wires and other thin things that they have just missed.
+- Particles and glass have no depth, so the colour they add says where the last picture counts for little. When
+  light changes over a wide area it counts for little too.
+- The first picture and one after `Frame::cut` stand alone, and so does one after the camera has jumped. When the
+  scene gets more or fewer pixels to keep to its time, what has added up stays.
+- The same sequence always gives the same pictures. A `SceneCapture` has four samples unless it is asked to
+  go through a sequence.
+
+The method is written for this renderer from what is published: how to add pictures up
+([Karis 2014](https://advances.realtimerendering.com/s2014/)), how to tell what no longer holds
+([Salvi 2016](https://developer.nvidia.com/gdc-2016)), and the
+[documentation of FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2). It has none of their code.
+
+`cargo run --release --example smoothing` plays the same clips of a yard with trees, grass, wires, leaves and
+rolling balls both ways and compares them with 16 samples at twice the size. This is how far they are off at
+1280 × 720, of 255, and how much more they change between pictures than they should. Both ways took
+13.7 ms on a Radeon 740M:
+
+| | Samples, 819 × 461 | | Temporal, 768 × 432 | |
+|---|---|---|---|---|
+| | Off by | Flicker | Off by | Flicker |
+| Nothing moves but the wind | 10.9 | 2.9 | **8.3** | 3.2 |
+| The camera moves slowly | 11.1 | 12.6 | **10.2** | **11.6** |
+| It walks | 10.6 | 14.6 | 10.6 | 14.8 |
+| Balls roll past fast | 10.9 | 3.4 | **8.6** | 4.2 |
+| The camera goes sideways fast | **11.0** | **14.5** | 11.8 | 16.2 |
+
+What it is not good at:
+
+- With all pixels and a camera that moves, four samples are closer: 6.6 against 8.1 when it moves slowly, and
+  6.6 against 8.9 when it moves fast. Choose `Samples` where there is time for that.
+- Wires a third of a pixel wide flicker about twice as much as with four samples while the camera moves.
+- The edge of something fast shows small steps at 0.6 of the size, and a surface that moves fast a faint grid,
+  about half a step of 255.
+
+What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds (rounds taken in turns while other programs were
+compiling, a wood with grass):
+
+| Size of the scene | Samples | Temporal | From samples to pixels |
+|---|---|---|---|
+| All of it | 32.8 | 35.5 | 1.6 → 8.4 |
+| 0.77 | 24.6 | 27.1 | |
+| 0.6 | 18.8 | 20.1 | 0.7 → 4.9 |
+| 0.5 | 15.1 | 16.5 | 0.5 → 4.5 |
+
+Depth and solid surfaces get cheaper, by 3.0 and 2.6 ms with all pixels. A scene with little in it saves less
+than the new steps cost.
+
+| | Pictures add up at | Thin things | Particles and glass | Time its makers name |
+|---|---|---|---|---|
+| Here | The full size | Found by depth, for everything | Found by the colour they add | |
+| [Unreal's TSR](https://dev.epicgames.com/documentation/en-us/unreal-engine/temporal-super-resolution-in-unreal-engine) | The full size, or twice that at its highest levels | [Found](https://dev.epicgames.com/documentation/en-us/unreal-engine/thin-geometry-detection-with-temporal-super-resolution), on by itself with Nanite foliage only | A layer of their own, or a node in the material | 1.5 ms in Fortnite on current consoles |
+| [Unity's STP](https://docs.unity3d.com/Manual/urp/stp/stp-upscaler.html) | Its manual does not say | Its manual does not say | Its manual does not say | |
+| [Godot](https://docs.godotengine.org/en/latest/tutorials/3d/resolution_scaling.html), with AMD's [FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2) | The full size | Found by brightness | A mask that the game draws | 1.3 ms on an RX 590 for 1080p at 1.5 times |
+
+These were not run side by side with this renderer, so nothing here says whose picture is better.
+
 ## Decals and tracks
 
 `gpu::scene::Decal` is a box that lays a picture onto the surfaces in it, and `Track` draws one out along a
