@@ -54,6 +54,8 @@ pub fn all() -> CommandSet {
         new("new_bank", "Create", "Sound Bank…").icon(Icon::Sound),
         new("edit_bank", "Edit", "Edit Sound Bank").icon(Icon::Sound),
         new("new_effect", "Create", "Particle Effect…").icon(Icon::Sparks),
+        new("new_script", "Create", "Script…").icon(Icon::Script),
+        new("edit_script", "Edit", "Edit Script").icon(Icon::Script),
         new("new_decal", "Create", "Decal…").icon(Icon::Image),
         new("new_mind", "Create", "Mind…").icon(Icon::Tree),
         new("new_menu", "Create", "Menu or Display…").icon(Icon::Select),
@@ -151,7 +153,7 @@ pub fn all() -> CommandSet {
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 18] = [
+pub const CREATE: [&str; 19] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -163,6 +165,7 @@ pub const CREATE: [&str; 18] = [
     "add_ground",
     "add_nav_link",
     "add_nav_volume",
+    "new_script",
     "new_graph",
     "new_bank",
     "new_effect",
@@ -203,6 +206,7 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("group"),
                 Command("to_top"),
+                Command("edit_script"),
                 Command("edit_graph"),
                 Command("edit_bank"),
                 Command("edit_effect"),

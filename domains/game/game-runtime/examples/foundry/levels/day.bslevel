@@ -401,8 +401,8 @@ asset lost_1 sound "sounds/lost_1.ogg"
   bytes 16740
 
 asset machine_script script "scripts/machine.luau"
-  sha256 5102beb2cfc432f6b8e5231c7dcb803e516c9a44d212fec8233114bf89e3d31f
-  bytes 16833
+  sha256 20352f2cbacc86513bc126c4907daab7357da5c4e283a98397644f5496232bd8
+  bytes 16758
 
 asset mates_script script "scripts/lib/mates.luau"
   sha256 a6a32c867064f94db0209e6efedbebda69544c0f7460bf919aecc0612dce407e

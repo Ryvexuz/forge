@@ -1,0 +1,180 @@
+assert: Raises an error if a value is false or nil, with a message if one is given. Returns the value otherwise.
+error: Stops with a message. It says where: here with level 1, at the caller with 2, nowhere with 0.
+getmetatable: The metatable of a table, or nil.
+ipairs: Goes over a list from 1 on until the first nil.
+next: The entry of a table after the given key, or nil after the last.
+pairs: Goes over every key and value of a table.
+pcall: Calls a function. Returns true and its results, or false and the error.
+print: Writes to the messages, with the script and the entity in front.
+rawequal: Whether two values are the same, without asking their metatables.
+rawget: An entry of a table, without asking its metatable.
+rawlen: The length of a table or text, without asking its metatable.
+rawset: Sets an entry of a table, without asking its metatable.
+require: Runs a module once and returns what it returns. `./x` starts at the folder of this script, `lib/x` at the project.
+select: The arguments from a number on. With "#", how many there are.
+setmetatable: Gives a table a metatable and returns the table.
+tonumber: The number that a text says, or nil. `base` is from 2 to 36.
+tostring: A value as text.
+type: The kind of a value: "nil", "boolean", "number", "string", "vector", "table", "function", "thread", "userdata" or "buffer".
+typeof: As `type`, and the name of the engine's own kinds.
+unpack: The entries of a list as separate values.
+warn: Writes a warning to the messages.
+xpcall: As `pcall`, with a function that gets the error first.
+bit32: Work on the 32 bits of whole numbers.
+bit32.arshift: Moves bits to the right and keeps the sign.
+bit32.band: The bits that are set in all numbers.
+bit32.bnot: Every bit the other way.
+bit32.bor: The bits that are set in any of the numbers.
+bit32.btest: Whether the numbers have a set bit in common.
+bit32.bxor: The bits that are set in an odd count of the numbers.
+bit32.byteswap: The four bytes in the other order.
+bit32.countlz: How many zero bits there are before the first set one.
+bit32.countrz: How many zero bits there are after the last set one.
+bit32.extract: `width` bits from `field` on, as a number.
+bit32.lrotate: Turns the bits to the left. What leaves comes back on the right.
+bit32.lshift: Moves the bits to the left.
+bit32.replace: The number with `width` bits from `field` on replaced.
+bit32.rrotate: Turns the bits to the right. What leaves comes back on the left.
+bit32.rshift: Moves the bits to the right.
+buffer: Blocks of bytes with a fixed size.
+buffer.copy: Copies bytes from one buffer into another.
+buffer.create: A new buffer of some bytes, all zero.
+buffer.fill: Sets bytes from `offset` on to one value.
+buffer.fromstring: A new buffer with the bytes of a text.
+buffer.len: How many bytes a buffer has.
+buffer.readbits: `bitCount` bits, up to 32, from a bit on.
+buffer.readf32: A number of 4 bytes.
+buffer.readf64: A number of 8 bytes.
+buffer.readi8: A whole number of 1 byte with sign.
+buffer.readi16: A whole number of 2 bytes with sign.
+buffer.readi32: A whole number of 4 bytes with sign.
+buffer.readinteger: A whole number of 8 bytes.
+buffer.readstring: Some bytes as text.
+buffer.readu8: A whole number of 1 byte without sign.
+buffer.readu16: A whole number of 2 bytes without sign.
+buffer.readu32: A whole number of 4 bytes without sign.
+buffer.tostring: All bytes as text.
+buffer.writebits: Writes `bitCount` bits, up to 32, from a bit on.
+buffer.writef32: Writes a number in 4 bytes.
+buffer.writef64: Writes a number in 8 bytes.
+buffer.writei8: Writes a whole number with sign in 1 byte.
+buffer.writei16: Writes a whole number with sign in 2 bytes.
+buffer.writei32: Writes a whole number with sign in 4 bytes.
+buffer.writeinteger: Writes a whole number in 8 bytes.
+buffer.writestring: Writes the bytes of a text, or its first `count`.
+buffer.writeu8: Writes a whole number without sign in 1 byte.
+buffer.writeu16: Writes a whole number without sign in 2 bytes.
+buffer.writeu32: Writes a whole number without sign in 4 bytes.
+coroutine: Functions that pause and go on later. `task.spawn` and `task.wait` are easier in games.
+coroutine.close: Ends a paused coroutine.
+coroutine.create: Makes a coroutine from a function, which does not run yet.
+coroutine.isyieldable: Whether the running code can pause.
+coroutine.resume: Starts a coroutine or lets it go on. Returns true and what it hands out, or false and the error.
+coroutine.running: The coroutine that runs now.
+coroutine.status: "suspended", "running", "normal" or "dead".
+coroutine.wrap: A function that starts a coroutine and lets it go on at each call.
+coroutine.yield: Pauses, and hands values to `resume`.
+math: Numbers and what can be done with them.
+math.abs: The number without its sign.
+math.acos: The angle with this cosine, in radians.
+math.asin: The angle with this sine, in radians.
+math.atan: The angle with this tangent, in radians.
+math.atan2: The angle of the direction (x, y), in radians.
+math.ceil: The next whole number up.
+math.clamp: The number, but at least `min` and at most `max`.
+math.cos: The cosine of an angle in radians.
+math.cosh: The hyperbolic cosine.
+math.deg: Radians as degrees.
+math.e: Euler's number, about 2.718.
+math.nan: The number that is not even equal to itself, as of 0 / 0.
+math.phi: The golden ratio, about 1.618.
+math.sqrt2: The square root of 2, about 1.414.
+math.tau: A whole turn in radians, twice pi.
+math.exp: e to the power of a number.
+math.floor: The next whole number down.
+math.fmod: What is left after a division, with the sign of the first number.
+math.frexp: The number as m * 2^e.
+math.huge: Infinity.
+math.isfinite: Whether it is neither infinite nor "not a number".
+math.isinf: Whether it is infinite.
+math.isnan: Whether it is "not a number", as 0/0 is.
+math.ldexp: s * 2^e.
+math.lerp: From `a` at t = 0 to `b` at t = 1.
+math.log: The logarithm, to the base e or the one given.
+math.log10: The logarithm to the base 10.
+math.map: Takes a number from one range to another.
+math.max: The largest of the numbers.
+math.min: The smallest of the numbers.
+math.modf: The whole part and the rest.
+math.noise: Smooth random values between about -1 and 1 for a place. The same place always has the same.
+math.pi: 3.14159…
+math.pow: `x` to the power of `y`.
+math.rad: Degrees as radians.
+math.random: A random number: from 0 to 1, or a whole one from 1 or `m` to the other bound. Replays get the same.
+math.round: The nearest whole number.
+math.sign: -1, 0 or 1.
+math.sin: The sine of an angle in radians.
+math.sinh: The hyperbolic sine.
+math.sqrt: The square root.
+math.tan: The tangent of an angle in radians.
+math.tanh: The hyperbolic tangent.
+string: Texts. `text:upper()` is the same as `string.upper(text)`.
+string.byte: The bytes from `i` to `j` as numbers.
+string.char: A text from bytes.
+string.find: Where a pattern begins and ends, or nil. With `plain` it is a text and no pattern.
+string.format: Fills values into a text: %d whole numbers, %.2f with two places, %s anything.
+string.gmatch: Goes over every match of a pattern.
+string.gsub: Replaces each match of a pattern. Returns the text and how many there were.
+string.len: How many bytes a text has.
+string.lower: In small letters.
+string.match: What a pattern matches, or its parts in parentheses, or nil.
+string.pack: Values as bytes, by a format.
+string.packsize: How many bytes a format takes.
+string.rep: The text several times.
+string.reverse: The bytes in the other order.
+string.split: The parts between separators, usually commas.
+string.sub: The part from byte `i` to `j`. Negative ones count from the end.
+string.unpack: Values from bytes, by a format.
+string.upper: In capital letters.
+table: Lists and tables.
+table.clear: Empties a table and keeps its memory.
+table.clone: A copy of a table. What is in it is not copied.
+table.concat: The texts of a list as one, with something between them.
+table.create: A list of `count` entries, all with the same value.
+table.find: The place of a value in a list, or nil.
+table.foreach: Calls a function for each key and value. A `for` loop is better.
+table.foreachi: Calls a function for each entry of a list. A `for` loop is better.
+table.freeze: Makes a table read-only and returns it.
+table.getn: The length of a list. `#list` is better.
+table.insert: Puts a value at the end of a list, or at a place in it.
+table.isfrozen: Whether a table is read-only.
+table.maxn: The largest number that is a key.
+table.move: Copies entries `a` to `b` of a list to place `t` on, in the same or another list.
+table.pack: The arguments as a list, with their count as `n`.
+table.remove: Takes an entry out of a list, usually the last, and returns it.
+table.sort: Sorts a list. `comp` says whether its first argument comes before the second.
+table.unpack: The entries of a list as separate values.
+utf8: Texts by letters instead of bytes.
+utf8.char: A text from the numbers of its letters.
+utf8.charpattern: The pattern that matches one letter.
+utf8.codepoint: The numbers of the letters from byte `i` to `j`.
+utf8.codes: Goes over the letters: the byte where each begins and its number.
+utf8.len: How many letters there are, or nil and the first wrong byte.
+utf8.offset: The byte where the letter number `n` begins.
+vector: Places and directions. `vector.create(x, y, z)` makes one, and + - * / work on them.
+vector.abs: Each part without its sign.
+vector.angle: The angle between two directions in radians. With `axis` it has a sign.
+vector.ceil: Each part rounded up.
+vector.clamp: Each part between those of `min` and `max`.
+vector.create: A vector from its parts.
+vector.cross: The direction at right angles to both.
+vector.dot: How much two directions agree: 1 if they are the same, 0 at a right angle, for length one.
+vector.floor: Each part rounded down.
+vector.lerp: From `a` at t = 0 to `b` at t = 1.
+vector.magnitude: The length.
+vector.max: The largest of each part.
+vector.min: The smallest of each part.
+vector.normalize: The same direction with length one.
+vector.one: (1, 1, 1)
+vector.sign: -1, 0 or 1 for each part.
+vector.zero: (0, 0, 0)

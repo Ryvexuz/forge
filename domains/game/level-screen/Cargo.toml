@@ -25,6 +25,7 @@ mind-screen = { path = "../mind-screen" }
 minds = { path = "../../../platform/minds" }
 preview-stage = { path = "../preview-stage" }
 project-screen = { path = "../project-screen" }
+script-screen = { path = "../script-screen" }
 sequence = { path = "../../../platform/sequence" }
 sequence-screen = { path = "../sequence-screen" }
 sound-screen = { path = "../sound-screen" }

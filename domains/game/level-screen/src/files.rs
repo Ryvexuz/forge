@@ -118,6 +118,7 @@ impl LevelScreen {
             Editor::Effect(effect) => (effect.effect().pictures().into_iter())
                 .filter_map(|picture| resolve_uri(folder, picture))
                 .collect(),
+            Editor::Script(script) => game_script::requires(path, script.text()),
             Editor::Decal(decal) => (decal.decal().pictures())
                 .filter_map(|picture| resolve_uri(folder, picture))
                 .collect(),

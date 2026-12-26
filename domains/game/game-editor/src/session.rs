@@ -400,6 +400,21 @@ impl Session {
                 files.dedup();
                 Ok(files)
             }
+            AssetKind::Script => {
+                let mut files: Vec<String> = Vec::new();
+                let mut open = vec![path.to_owned()];
+                while let Some(path) = open.pop() {
+                    let text = self.text_of(kind, &path)?;
+                    for module in game_script::requires(&path, &text) {
+                        // One that is not there is an error in the script, and shows as that.
+                        if !files.contains(&module) && self.root.join(&module).is_file() {
+                            files.push(module.clone());
+                            open.push(module);
+                        }
+                    }
+                }
+                Ok(files.into_iter().map(|file| (kind, file)).collect())
+            }
             _ => Ok(Vec::new()),
         }
     }
