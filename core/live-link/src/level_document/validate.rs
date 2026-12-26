@@ -292,6 +292,14 @@ impl LevelDocument {
             at_least_zero("fog colour", &fog.color)?;
             at_least_zero("fog density and start", &[fog.density, fog.start])?;
         }
+        if let Some(mist) = &world.mist {
+            at_least_zero("mist colour", &mist.color)?;
+            at_least_zero("mist density and height", &[mist.density, mist.height])?;
+            finite("mist floor", &[mist.floor])?;
+            if !(-0.95..=0.95).contains(&mist.forward) {
+                return Err(range("mist goes forward by a share from -0.95 to 0.95"));
+            }
+        }
         if let Some(parts) = &world.parts {
             check_parts(parts)?;
         }

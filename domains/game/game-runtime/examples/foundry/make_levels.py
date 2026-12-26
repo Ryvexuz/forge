@@ -19,10 +19,10 @@ def looks(level, night):
     level.world += ["size 200 60 200", "gravity 0 -9.81 0", "wind 0.8 0 0.3", "bounce 1", "mirrors 1"]
     if night:
         level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.6", "sky-texture @textures/sky_night.jpg",
-                        "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 0.8 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25"]
+                        "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 0.8 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25", "mist 0.014 height 15"]
     else:
         level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",
-                        "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30"]
+                        "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30", "mist 0.006 height 15"]
 
 
 def solid(x, y, z, side=0.0, up=None):

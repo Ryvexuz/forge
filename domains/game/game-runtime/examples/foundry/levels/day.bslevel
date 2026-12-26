@@ -14,6 +14,7 @@ world
   sky-texture sky_dusk_texture
   sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows
   fog 0.42 0.24 0.16 density 0.0035 start 30
+  mist 0.006 height 15
   navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275
   navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.5
   navigation giant radius 1 height 4.3 climb 0.45 slope 40 cell 0.5

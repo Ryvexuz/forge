@@ -15,6 +15,7 @@
 
 @group(0) @binding(21) var near_light: texture_2d<f32>;     // both from nearby.wgsl
 @group(0) @binding(22) var near_lean: texture_2d<f32>;
+@group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
 @group(0) @binding(12) var<storage, read> lights: array<Light>;
 @group(0) @binding(13) var<storage, read> cells: array<u32>;
 @group(0) @binding(14) var<storage, read> tiles: array<LampTile>;
@@ -139,10 +140,36 @@ fn haze_at(pos: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(to_linear(air(dir).rgb), amount);
 }
 
+// Light that hangs in the air is known this many metres far, in slices that get thicker with distance.
+const MIST_FAR: f32 = 128.0;
+
+fn mist_metres(part: f32) -> f32 {
+    return 2.0 * (exp(log(1.0 + 0.5 * MIST_FAR) * part) - 1.0);
+}
+
+fn mist_part(metres: f32) -> f32 {
+    return log(1.0 + 0.5 * max(metres, 0.0)) / log(1.0 + 0.5 * MIST_FAR);
+}
+
+// Light that the air between the eye and a place sends to the eye, and the share it lets through.
+fn mist_at(pos: vec3<f32>) -> vec4<f32> {
+    if (g.mist.x <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let ray = pos - g.eye.xyz;
+    let z = dot(ray, g.forward.xyz);
+    let across = vec2<f32>(dot(ray, g.right.xyz) / dot(g.right.xyz, g.right.xyz),
+        -dot(ray, g.up.xyz) / dot(g.up.xyz, g.up.xyz)) / max(z, 1e-3);
+    // Each texel knows what adds up to the far side of its cell.
+    let deep = mist_part(z) - 0.5 / f32(textureDimensions(mist_sum).z);
+    return textureSampleLevel(mist_sum, clamped, vec3<f32>(across * 0.5 + 0.5, deep), 0.0);
+}
+
 // Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
 fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let haze = haze_at(pos);
-    return mix(color, haze.rgb, haze.a);
+    let mist = mist_at(pos);
+    return mix(color, haze.rgb, haze.a) * mist.a + mist.rgb;
 }
 
 // ---- Shadows ------------------------------------------------------------------------------------

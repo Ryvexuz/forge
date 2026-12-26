@@ -32,6 +32,7 @@ world
   mirrors 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  mist 0.02 height 4
 
 asset coin model "models/coin.glb"
   sha256 <64 hexadecimal digits>
@@ -63,7 +64,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
@@ -137,6 +138,7 @@ The lines of `world` that have several words:
 ```world
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
+mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
 parts CELL [reach METRES] [far METRES] [memory MIB]
 layer NAME [off]
 navigation [NAME] radius R height H climb C slope DEGREES [cell S]
@@ -401,6 +403,14 @@ floors and glass. They find it in the picture, so what is outside of that or hid
 mirror, and there they show the light around or the sky, as they do everywhere without the line.
 Surfaces with a roughness above 0.4 are too dull for it. The qualities `low` and `medium` leave it out.
 [How it works and what it costs](../../../platform/gpu/README.md#mirrors).
+
+`mist DENSITY` fills the air with fine drops or dust, so that light can be seen on its way: beams of
+spots and of the sun through windows, with the shadows in them, and a glow around lamps. The density is
+the share of light that a metre takes, 0.01 for a damp night and 0.05 for a smoky room. With `height`
+a third of it is left that far above the `floor`, so it lies on the ground. `forward` says how much of the
+light goes on the way it came, from 0 for dust to 0.8 for drops: then lamps that shine towards the eye
+have a strong glow. `color` below 1 makes dark smoke. It is there up to 128 metres from the eye, and `fog`
+hides what is further. [How it works and what it costs](../../../platform/gpu/README.md#light-in-the-air).
 
 ## Ground
 

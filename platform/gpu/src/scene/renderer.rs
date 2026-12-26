@@ -18,6 +18,7 @@ use super::light::{
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::mirrors::{Mirrors, ROUGHEST};
+use super::mist;
 use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
 use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
@@ -46,6 +47,13 @@ const BLOOM_LEVELS: u32 = 5;
 const NOISE_SIZE: usize = 256;
 
 type Vec4 = [f32; 4];
+
+/// What passes before the scene pass have found, as far as there are any.
+type Near<'a> = (
+    Option<&'a bounce::Nearby>,
+    Option<&'a Mirrors>,
+    Option<&'a mist::Cells>,
+);
 
 /// Uniforms, in the order globals.wgsl declares them.
 #[repr(C)]
@@ -82,6 +90,7 @@ struct Globals {
     bounced: Vec4,
     before: [f32; 16],
     mirrors: Vec4,
+    mist: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -333,6 +342,7 @@ struct Targets {
     nearby: Option<bounce::Nearby>,
     /// What smooth surfaces mirror, while they do.
     mirrors: Option<Mirrors>,
+    mist: Option<mist::Cells>,
     distance_from: wgpu::BindGroup,
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
@@ -525,6 +535,7 @@ pub struct SceneRenderer {
     grass: Grass,
     grounds: Grounds,
     bounce: Bounce,
+    mist: mist::Air,
     marks: Marks,
     particles: Particles,
     quality: Quality,
@@ -698,6 +709,7 @@ impl SceneRenderer {
             grass: Grass::default(),
             grounds: Grounds::default(),
             bounce: Bounce::new(device),
+            mist: mist::Air::new(device),
             marks: Marks::new(format),
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx),
@@ -1180,13 +1192,24 @@ impl SceneRenderer {
             && self.quality.mirrors > 0
             && frame.display == Display::Lit
             && frame.camera.parallel.is_none();
-        let wanted = (size, inner, surrounded, mirrored);
-        if (self.targets.as_ref())
-            .is_none_or(|t| (t.size, t.inner, t.surrounded, t.mirrors.is_some()) != wanted)
-        {
+        let mist = (frame.environment.mist)
+            .filter(|mist| mist.density > 0.0)
+            .filter(|_| frame.display == Display::Lit && frame.camera.parallel.is_none());
+        let columns = if mist.is_some() {
+            self.mist.begin(&self.ctx, &self.layouts.frame, self.waits);
+            self.quality.mist
+        } else {
+            0
+        };
+        let wanted = (size, inner, surrounded, mirrored, columns);
+        let there = |t: &Targets| {
+            let columns = t.mist.as_ref().map_or(0, mist::Cells::columns);
+            (t.size, t.inner, t.surrounded, t.mirrors.is_some(), columns)
+        };
+        if self.targets.as_ref().is_none_or(|t| there(t) != wanted) {
             // Free the previous set first. Two at once would double the peak.
             self.targets = None;
-            self.targets = Some(self.create_targets(size, inner, surrounded, mirrored));
+            self.targets = Some(self.create_targets(size, inner, surrounded, mirrored, columns));
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
@@ -1708,6 +1731,12 @@ impl SceneRenderer {
             let share = frame.environment.mirrors.min(1.0);
             globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, 0.0];
         }
+        if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
+            && self.mist.ready()
+        {
+            cells.turn(&ctx, mist, globals.view_proj, &view);
+            globals.mist[0] = 1.0;
+        }
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -1945,12 +1974,15 @@ impl SceneRenderer {
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
-        if shades || gathers.is_some() || mirrored {
+        if shades || gathers.is_some() || mirrored || globals.mist[0] > 0.0 {
             let (from, to) = (&targets.distance_from, &targets.distance);
             full(enc, "distance", &p.distance, from, to, part, clear);
         }
         if let Some(nearby) = gathers {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
+        }
+        if let Some(cells) = targets.mist.as_ref().filter(|_| globals.mist[0] > 0.0) {
+            self.mist.fill(enc, &targets.before, cells, stamps);
         }
         if let Some(mirrors) = &targets.mirrors {
             mirrors.measure(enc, p, stamps);
@@ -2227,6 +2259,7 @@ impl SceneRenderer {
         inner: (u32, u32),
         surrounded: bool,
         mirrored: bool,
+        columns: u32,
     ) -> Targets {
         let device = &self.ctx.device;
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -2286,7 +2319,8 @@ impl SceneRenderer {
             )
         });
         let nothing = &self.nothing;
-        let near = (nearby.as_ref(), mirrors.as_ref());
+        let mist = (columns > 0).then(|| self.mist.cells(&self.ctx, columns, &distance));
+        let near = (nearby.as_ref(), mirrors.as_ref(), mist.as_ref());
         Targets {
             size,
             inner,
@@ -2295,9 +2329,10 @@ impl SceneRenderer {
             layers: [None, None],
             surrounded,
             frame: self.frame_group(&occlusion[1], nothing, near, surrounded),
-            before: self.frame_group(nothing, nothing, (None, None), surrounded),
+            before: self.frame_group(nothing, nothing, (None, None, None), surrounded),
             nearby,
             mirrors,
+            mist,
             occlusion_from: bind(
                 device,
                 "occlusion",
@@ -2367,7 +2402,7 @@ impl SceneRenderer {
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
-        (nearby, mirrors): (Option<&bounce::Nearby>, Option<&Mirrors>),
+        (nearby, mirrors, mist): Near<'_>,
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -2407,6 +2442,7 @@ impl SceneRenderer {
                 TextureView(lean),
                 TextureView(nearest),
                 TextureView(seen),
+                TextureView(mist.map_or(&self.mist.nothing, |cells| &cells.sum)),
             ],
         )
     }
@@ -2432,7 +2468,11 @@ impl SceneRenderer {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        let near = (targets.nearby.as_ref(), targets.mirrors.as_ref());
+        let near = (
+            targets.nearby.as_ref(),
+            targets.mirrors.as_ref(),
+            targets.mist.as_ref(),
+        );
         let group = self.frame_group(&targets.occlusion[1], &whole, near, targets.surrounded);
         (Some((copy, first)), group)
     }
@@ -2979,6 +3019,7 @@ fn pack_globals(
         bounced: [0.0; 4],
         before: [0.0; 16],
         mirrors: [0.0; 4],
+        mist: [0.0; 4],
     }
 }
 
