@@ -101,7 +101,7 @@ impl GroundTile {
         Ok(())
     }
 
-    fn rapier(&self) -> Result<&(SharedShape, Option<SharedShape>), Error> {
+    pub(crate) fn rapier(&self) -> Result<&(SharedShape, Option<SharedShape>), Error> {
         if let Some(made) = self.rapier.get() {
             return Ok(made);
         }
@@ -152,7 +152,7 @@ pub(crate) fn sound(post: &Post) -> Result<(), Error> {
 }
 
 /// The shape of all of them together.
-fn upright(posts: &[Post]) -> Result<Option<SharedShape>, Error> {
+pub(crate) fn upright(posts: &[Post]) -> Result<Option<SharedShape>, Error> {
     let mut shapes = Vec::with_capacity(posts.len());
     for post in posts {
         sound(post)?;

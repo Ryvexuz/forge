@@ -1,5 +1,6 @@
 //! Ground of many tiles that come and go, all under one id.
 
+use super::outline::Form;
 use super::shape::{Made, upright};
 use super::{Entity, Jolt, Kind};
 use crate::ground::{GroundTile, Post};
@@ -9,6 +10,13 @@ use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use jolt_bridge::{ALL_DOFS, BodyDesc, BodyId, GROUND, Motion, object_layer};
 use std::collections::BTreeMap;
+
+/// A tile of ground: the ground's body and that of what stands on it.
+#[derive(Default)]
+pub(crate) struct Tiled {
+    pub(super) bodies: [Option<BodyId>; 2],
+    pub(super) form: Form,
+}
 
 impl Jolt {
     pub(crate) fn add_ground(&mut self, id: Id) -> Result<(), Error> {
@@ -76,7 +84,9 @@ impl Jolt {
         }
         self.surfaces += usize::from(bodies[0].is_some());
         if let Some(tiles) = self.grounds.get_mut(&id) {
-            tiles.insert(key, bodies);
+            let mut form = Form::default();
+            form.tile = Some((tile.clone(), at));
+            tiles.insert(key, Tiled { bodies, form });
         }
         Ok(())
     }
@@ -93,7 +103,7 @@ impl Jolt {
         }
         let shape = upright(posts)?;
         let tiles = self.grounds.get_mut(&id).ok_or(Error::Unknown(id))?;
-        if let Some(old) = tiles.get_mut(&key).and_then(|tile| tile[1].take()) {
+        if let Some(old) = tiles.get_mut(&key).and_then(|tile| tile.bodies[1].take()) {
             self.wake_neighbours(id);
             self.jolt.remove(old);
         }
@@ -103,8 +113,9 @@ impl Jolt {
         };
         if let Some(tiles) = self.grounds.get_mut(&id) {
             let tile = tiles.entry(key).or_default();
-            tile[1] = new;
-            if *tile == [None; 2] {
+            tile.bodies[1] = new;
+            tile.form.put_posts(posts, at);
+            if tile.bodies == [None; 2] {
                 tiles.remove(&key);
             }
         }
@@ -116,10 +127,10 @@ impl Jolt {
         let Some(tile) = tiles.remove(&key) else {
             return Ok(false);
         };
-        self.surfaces -= usize::from(tile[0].is_some());
+        self.surfaces -= usize::from(tile.bodies[0].is_some());
         // Those that still touch another tile are seen to in the next step.
         self.wake_neighbours(id);
-        for body in tile.into_iter().flatten() {
+        for body in tile.bodies.into_iter().flatten() {
             self.jolt.remove(body);
         }
         Ok(true)

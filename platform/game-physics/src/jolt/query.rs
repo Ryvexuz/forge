@@ -69,16 +69,9 @@ impl Jolt {
             return None;
         }
         let entity = self.entities.get(&id)?;
-        let (source, offset) = entity.source.as_ref()?;
         // One body alone needs no world: this is the same on both engines.
-        let geometry =
-            shape::build(source, entity.scale, entity.kind != super::Kind::Dynamic).ok()?;
-        let offset = Vec3::new(
-            offset.x * entity.scale.x,
-            offset.y * entity.scale.y,
-            offset.z * entity.scale.z,
-        );
-        let place = pose(position, turn) * pose(offset, Quat::IDENTITY);
+        let (place, geometry) = self.outline(id, entity).first()?.as_ref()?;
+        let place = pose(position, turn) * *place;
         let ray = rapier3d::prelude::Ray::new(vector(origin), vector(direction));
         let met = geometry.cast_ray_and_get_normal(&place, &ray, max_distance, true)?;
         Some(Hit {

@@ -3,26 +3,32 @@
 //! Everything that affects the simulation is walked in id order, never in hash
 //! order or in the order that Jolt's threads report it, so that results repeat.
 
+mod character;
 mod ground;
 mod missing;
+mod outline;
 mod query;
 mod shape;
 mod sleep;
 
 pub(crate) use shape::{Tile, build, surface};
 
+use crate::character::Character;
 use crate::shape::{finite, offset, validate};
 use crate::types::*;
 use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use ground::Tiled;
 use jolt_bridge::{
     ALL_DOFS, BodyDesc, BodyId, Contact, Filter, GROUND, Motion, State, object_layer,
 };
+use outline::{Meets, Outline};
 use shape::{Made, turned};
 use sleep::Sleep;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::OnceLock;
 
 /// Jolt takes room for all that there can be when a world is made, and leaves out what does not
 /// fit. No game has come near this.
@@ -62,6 +68,8 @@ pub(crate) struct Entity {
     /// The shape of a single body that is not `continuous`, and half the thinnest way through it,
     /// for sweeping it against what is fixed when it is fast.
     swept: Option<(Made, f32)>,
+    /// The shapes as characters meet them.
+    outline: OnceLock<Outline>,
     sleep: Option<Sleep>,
     /// How it moved before the last step.
     before: State,
@@ -71,6 +79,7 @@ pub(crate) struct Entity {
 struct Parts {
     at: (Vec3, Quat),
     places: Vec<(Vec3, Quat)>,
+    shapes: Vec<Shape>,
 }
 
 impl Parts {
@@ -108,6 +117,7 @@ impl Entity {
             surface: None,
             middles: Vec::new(),
             swept: None,
+            outline: OnceLock::new(),
             sleep: None,
             before: State::default(),
         }
@@ -128,7 +138,16 @@ pub(crate) struct Jolt {
     pub(crate) jolt: jolt_bridge::World,
     pub(crate) entities: BTreeMap<Id, Entity>,
     /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
-    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<BodyId>; 2]>>,
+    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], Tiled>>,
+    characters: BTreeMap<Id, Character<Meets>>,
+    /// What struck each character in the last step, and how hard.
+    struck: BTreeMap<Id, Vec<(Meets, f32)>>,
+    /// The length of the last step.
+    dt: f32,
+    /// Where those moved by hand are to be when the step is over.
+    arrivals: Vec<(BodyId, [f32; 3], [f32; 4])>,
+    #[cfg(feature = "parallel")]
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     /// Pairs now in contact, keyed as their events report them, with whether
     /// the first is a sensor.
     pub(crate) touching: BTreeMap<(Id, Id), bool>,
@@ -213,11 +232,27 @@ impl Jolt {
             rows,
         };
         let jolt = jolt_bridge::World::new(&settings).ok_or(Error::Invalid("Jolt world"))?;
+        #[cfg(feature = "parallel")]
+        let pool = (config.threads > 1)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(config.threads)
+                    .build()
+                    .map(std::sync::Arc::new)
+                    .map_err(|_| Error::Invalid("threads"))
+            })
+            .transpose()?;
         Ok(Self {
             config,
             jolt,
             entities: BTreeMap::new(),
             grounds: BTreeMap::new(),
+            characters: BTreeMap::new(),
+            struck: BTreeMap::new(),
+            dt: 1.0 / 60.0,
+            arrivals: Vec::new(),
+            #[cfg(feature = "parallel")]
+            pool,
             touching: BTreeMap::new(),
             removed: Vec::new(),
             events: Vec::new(),
@@ -428,6 +463,7 @@ impl Jolt {
                 .iter()
                 .map(|&(_, place, turn)| (place, turn))
                 .collect(),
+            shapes: parts.iter().map(|(_, _, part)| part.clone()).collect(),
         };
         for (n, (shape, ..)) in built.into_iter().enumerate() {
             let (position, turn) = parts.place(n);
@@ -528,9 +564,14 @@ impl Jolt {
             self.surfaces -= 1;
         }
         let tiles = self.grounds.remove(&id).unwrap_or_default();
-        self.surfaces -= tiles.values().filter(|tile| tile[0].is_some()).count();
-        let tiles = tiles.into_values().flatten();
-        for body in entity.bodies.into_iter().chain(tiles).flatten() {
+        self.surfaces -= tiles.values().filter(|t| t.bodies[0].is_some()).count();
+        let tiles = tiles.into_values().flat_map(|tile| tile.bodies).flatten();
+        self.characters.remove(&id);
+        self.struck.remove(&id);
+        for character in self.characters.values_mut() {
+            character.lose_ground(id);
+        }
+        for body in entity.bodies.into_iter().flatten().chain(tiles) {
             self.jolt.remove(body);
         }
         let removed = &mut self.removed;
@@ -583,7 +624,11 @@ impl Jolt {
     pub(crate) fn velocity(&self, id: Id) -> Option<Vec3> {
         match self.entities.get(&id)?.kind {
             Kind::Static | Kind::Sensor => None,
-            _ => Some(self.body(id)?.velocity),
+            Kind::Character => {
+                let fall = self.config.gravity.y * self.dt;
+                Some(self.characters.get(&id)?.velocity(fall))
+            }
+            Kind::Dynamic | Kind::Kinematic => Some(self.body(id)?.velocity),
         }
     }
 
@@ -603,7 +648,12 @@ impl Jolt {
                     entity.drive = Some(velocity);
                 }
             }
-            _ => return Err(Error::Unknown(id)),
+            Kind::Character => {
+                if let Some(character) = self.characters.get_mut(&id) {
+                    character.set_velocity(velocity);
+                }
+            }
+            Kind::Static | Kind::Sensor => return Err(Error::Unknown(id)),
         }
         Ok(())
     }
@@ -749,6 +799,9 @@ impl Jolt {
             return Ok(());
         };
         self.jolt.place(body, position.to_array(), turned(turn));
+        if let Some(character) = self.characters.get_mut(&id) {
+            character.land_afresh();
+        }
         if moves {
             self.stir(&[id]);
         }
@@ -784,19 +837,35 @@ impl Jolt {
         if entity.parts.is_some() {
             return Err(Error::Invalid("scale of a body of parts"));
         }
-        let (Some((source, at)), Some(body)) = (&entity.source, entity.body()) else {
-            return Err(Error::Unknown(id));
+        let (shape, lift) = match (&entity.source, entity.body()) {
+            (Some((source, at)), Some(_)) => {
+                let at = Vec3::new(at.x * scale.x, at.y * scale.y, at.z * scale.z);
+                let (shape, _) = Self::placed(source, scale, at, entity.kind, entity.centre, None)?;
+                (shape, 0.0)
+            }
+            _ => {
+                let character = self.characters.get_mut(&id).ok_or(Error::Unknown(id))?;
+                let lift = character.scale(scale);
+                let (capsule, offset) = character.geometry();
+                (Self::capsule(&capsule, offset)?, lift)
+            }
         };
-        let at = Vec3::new(at.x * scale.x, at.y * scale.y, at.z * scale.z);
-        let (shape, _) = Self::placed(source, scale, at, entity.kind, entity.centre, None)?;
+        let body = self.entity(id)?.body().ok_or(Error::Unknown(id))?;
+        let entity = self.entity(id)?;
         let moves = entity.moves();
         self.wake_neighbours(id);
         self.jolt.reshape(body, &shape);
+        if lift != 0.0 {
+            let mut state = self.jolt.state(body);
+            state.position[1] += lift;
+            self.jolt.place(body, state.position, state.rotation);
+        }
         if moves {
             self.stir(&[id]);
         }
         if let Some(entity) = self.entities.get_mut(&id) {
             entity.scale = scale;
+            entity.outline = OnceLock::new();
             if entity.swept.is_some() {
                 entity.swept = Some((shape.clone(), thin(&shape)));
             }
@@ -814,6 +883,7 @@ impl Jolt {
             };
             if let Some((position, rotation)) = entity.target.take() {
                 self.jolt.drive(body, position, rotation, dt);
+                self.arrivals.push((body, position, rotation));
                 entity.driven = true;
             } else if entity.drive.is_some() || entity.spin.is_some() {
                 let state = self.jolt.state(body);
@@ -827,6 +897,7 @@ impl Jolt {
                     }
                 }
                 self.jolt.drive(body, next.to_array(), turned(turn), dt);
+                self.arrivals.push((body, next.to_array(), turned(turn)));
                 entity.driven = true;
             } else if entity.driven {
                 self.jolt.set_velocity(body, [0.0; 3], [0.0; 3]);
@@ -852,15 +923,23 @@ impl Jolt {
             return Err(Error::Invalid("time step"));
         }
         self.events = std::mem::take(&mut self.removed);
+        self.dt = dt;
         self.move_kinematics(dt);
+        crate::character::step_characters(self, dt);
         for (id, state) in self.states() {
             if let Some(entity) = self.entities.get_mut(&id) {
                 entity.before = state;
             }
         }
         let full = self.jolt.step(dt);
+        // Jolt integrates them towards their place and misses it by a rounding, which what is
+        // kept of a world cannot hold.
+        for (body, position, rotation) in self.arrivals.drain(..) {
+            self.jolt.place(body, position, rotation);
+        }
         self.note_contacts(dt);
         self.hold_back();
+        crate::character::character_contacts(self);
         self.note_sensors();
         // Each pair's own events keep their order.
         self.events.sort_by_key(ContactEvent::pair);
@@ -909,8 +988,21 @@ impl Jolt {
     fn note_contacts(&mut self, dt: f32) {
         let mut seen = HashSet::new();
         let mut fresh: Vec<((Id, Id), Contact)> = Vec::new();
+        // Characters find out what they touch by their distance, and by what struck them.
+        let mut struck: BTreeMap<(Id, Id), f32> = BTreeMap::new();
         for contact in self.jolt.contacts() {
             if contact.a == contact.b {
+                continue;
+            }
+            let ours = |id| self.characters.contains_key(&id);
+            if ours(contact.a) || ours(contact.b) {
+                if -contact.depth <= TOUCHING {
+                    for (own, other) in [(contact.a, contact.b), (contact.b, contact.a)] {
+                        if ours(own) {
+                            *struck.entry((own, other)).or_default() += contact.impulse;
+                        }
+                    }
+                }
                 continue;
             }
             let pair = (contact.a.min(contact.b), contact.a.max(contact.b));
@@ -921,6 +1013,11 @@ impl Jolt {
             } else {
                 fresh.push((pair, *contact));
             }
+        }
+        self.struck.clear();
+        for ((own, other), impulse) in struck {
+            let by = self.struck.entry(own).or_default();
+            by.push((Meets::Part(other, 0), impulse));
         }
         // Jolt's threads report in any order, and sums must not depend on it.
         fresh.sort_unstable_by_key(|(pair, c)| (*pair, c.a, c.b, c.sub_a, c.sub_b, c.added));
@@ -968,7 +1065,9 @@ impl Jolt {
             .touching
             .iter()
             .filter(|&(&(a, b), &sensor)| {
-                !sensor && !seen.contains(&(a, b)) && (self.awake(a) || self.awake(b))
+                // What characters touch is for `character_contacts` to say.
+                let ours = self.characters.contains_key(&a) || self.characters.contains_key(&b);
+                !sensor && !ours && !seen.contains(&(a, b)) && (self.awake(a) || self.awake(b))
             })
             .map(|(&pair, _)| pair)
             .collect();

@@ -24,9 +24,10 @@ const CLEAR: f32 = 5e-4;
 const TURNS: usize = 4;
 
 /// A collider the capsule can meet.
-pub(crate) struct Obstacle<'a> {
+pub(crate) struct Obstacle<'a, H> {
     pub id: Id,
-    pub handle: ColliderHandle,
+    /// What the engine knows the shape by.
+    pub handle: H,
     pub pose: Pose,
     pub shape: &'a dyn Shape,
     /// Around the shape, to pass over what is nowhere near cheaply.
@@ -49,8 +50,8 @@ pub(crate) struct Met {
 }
 
 /// Something dynamic that was walked into, with the movement it cut short.
-pub(crate) struct Push {
-    pub handle: ColliderHandle,
+pub(crate) struct Push<H> {
+    pub handle: H,
     pub at: Vector,
     pub left: Vector,
     pub normal: Vector,
@@ -65,21 +66,21 @@ pub(crate) struct Walked {
     pub bumped: bool,
 }
 
-pub(crate) struct Sweeper<'a> {
-    pub obstacles: Vec<Obstacle<'a>>,
+pub(crate) struct Sweeper<'a, H> {
+    pub obstacles: Vec<Obstacle<'a, H>>,
     pub capsule: Capsule,
     /// Cosine of the steepest walkable slope.
     pub level: f32,
     pub step: f32,
     pub snap: f32,
-    pub pushes: Vec<Push>,
+    pub pushes: Vec<Push<H>>,
 }
 
 fn flat(v: Vector) -> Vector {
     Vector::new(v.x, 0.0, v.z)
 }
 
-impl Sweeper<'_> {
+impl<H: Copy> Sweeper<'_, H> {
     fn half_height(&self) -> f32 {
         self.capsule.half_height() + self.capsule.radius
     }

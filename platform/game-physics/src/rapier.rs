@@ -3,7 +3,7 @@
 //! Everything that affects the simulation is walked in id order, never in hash
 //! order, so that results repeat.
 
-use crate::character::Character;
+use crate::character::{self, Character};
 use crate::joint::Joint;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
@@ -120,7 +120,7 @@ pub(crate) struct Rapier {
     pub(crate) owners: HashMap<ColliderHandle, Id>,
     /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
     pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
-    pub(crate) characters: BTreeMap<Id, Character>,
+    pub(crate) characters: BTreeMap<Id, Character<ColliderHandle>>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
     pub(crate) next_joint: u64,
@@ -956,7 +956,7 @@ impl Rapier {
         self.events = std::mem::take(&mut self.removed);
         self.rapier.integration_parameters.dt = dt;
         self.move_kinematics(dt);
-        self.step_characters(dt);
+        character::step_characters(self, dt);
         self.step_vehicles(dt);
         self.note_motion();
 
@@ -977,7 +977,7 @@ impl Rapier {
         for ((a, b), sensor) in std::mem::take(&mut self.recheck) {
             self.events.push(ContactEvent::End { a, b, sensor });
         }
-        self.character_contacts();
+        character::character_contacts(self);
         self.break_joints();
         // Threads may report pairs in any order; each pair's own events keep
         // theirs.
