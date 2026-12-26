@@ -171,6 +171,18 @@ pub(super) fn pack_direction(v: Vec3) -> u32 {
     snorm(x) | snorm(z) << 16
 }
 
+/// What [`pack_direction`] has packed.
+pub(super) fn unpack_direction(packed: u32) -> Vec3 {
+    let snorm = |half: u32| (f32::from(half as u16 as i16) / 32767.0).max(-1.0);
+    let (x, z) = (snorm(packed & 0xffff), snorm(packed >> 16));
+    let y = 1.0 - x.abs() - z.abs();
+    if y < 0.0 {
+        let (a, b) = (1.0 - z.abs(), 1.0 - x.abs());
+        return unit([a.copysign(x), y, b.copysign(z)], [0.0, 1.0, 0.0]);
+    }
+    unit([x, y, z], [0.0, 1.0, 0.0])
+}
+
 pub(super) fn pack_tangent([x, y, z, w]: [f32; 4]) -> u32 {
     pack_direction([x, y, z]) & !1 | u32::from(w < 0.0)
 }

@@ -521,9 +521,11 @@ fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
             "occlusion" => quality.occlusion = false,
             "bloom" => quality.bloom = false,
             "lamp-shadows" => quality.lamp_shadows = 0,
+            "simpler-models" => quality.models = 0,
             _ => {
                 return Err(format!(
-                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows"
+                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows, \
+                     simpler-models"
                 ));
             }
         }

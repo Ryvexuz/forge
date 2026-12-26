@@ -8,6 +8,7 @@ use super::governor::Governor;
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
 use super::lamps::{self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile};
+use super::levels::Sight;
 use super::light::{
     CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
 };
@@ -1100,7 +1101,9 @@ impl SceneRenderer {
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
-        let (placed, solids) = self.models.gather(&ctx, frame.models);
+        let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
+        let sight = Sight::new(&view, size.1 as f32, self.quality.models);
+        let (placed, solids) = self.models.gather(&ctx, frame.models, &sight);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
         if placed.iter().any(|d| d.through)
             && let Some(targets) = &self.targets
@@ -1121,7 +1124,6 @@ impl SceneRenderer {
         targets.overlay.update(queue, frame.overlay);
 
         // ---- What to draw ----
-        let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let mut moving: Vec<Item> = frame
             .instances
             .iter()

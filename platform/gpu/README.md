@@ -5,6 +5,60 @@ Node `1.2` GPU abstraction (`groups/shell/gpu`, `wgpu`):
 - Buffer upload/readback, compute shader dispatch (`prefix_sum.wgsl`, `matmul.wgsl`), and render pipeline (`triangles.wgsl`)
 - Pure std CPU references (`reference`) and dual-backend parity harness (`examples/parity.rs`)
 
+## Simpler versions of models
+
+Every model gets up to nine simpler versions of itself while it loads, with
+[meshoptimizer](https://github.com/zeux/meshoptimizer), and nobody has to ask for them or look after them.
+Versions are further lists of triangles over the same vertices. Each says how far it strays from the model, and
+a picture takes the simplest one that strays by less than `Quality::models` says: one pixel at `high`. The same
+one is drawn for depth and shadows, so that a surface never shades itself.
+
+- What bends keeps the rings it bends at. The way joints and morph targets move a vertex counts like a place it
+  is at, so an elbow stays round although the arm was straight when it was made simpler.
+- Pictures move no further on the surface than the surface itself, and light may fall a little differently only
+  as far as the shape changes.
+- Parts with different materials meet at vertices that stay, so no gaps open between them.
+- A part that is smaller than what may stray goes away altogether.
+- Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
+  the one before. Plants have [their own](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-the-ground).
+
+`cargo run --release --example model_levels MODEL.glb` draws a model with and without them at the distances
+where they take over, and says what they save and how much the pictures differ.
+
+A field of 2,500 machines of the Foundry, 1920 × 1080, `high`, on a Radeon 740M (best of four rounds of 80
+pictures, taken in turns while other programs were compiling):
+
+| | With | Without |
+|---|---|---|
+| Triangles in the picture | 1.88 million | 10.66 million |
+| Draws in all passes | 482 | 133 |
+| Solid surfaces | 9.2 ms | 13.9 ms |
+| Depth | 3.4 ms | 4.4 ms |
+| Shadows of the sun, middle | 3.1 ms | 2.8 ms |
+| Whole picture | 19.9 ms | 24.2 ms |
+
+The card ran at a lower clock in the rounds with them: tone mapping, which is the same work in both, took
+0.75 ms there and 0.59 ms without. The pictures differ by 0.35 of 255 on
+average, and 1.5 % of their pixels by more than 8.
+
+| Model | Triangles | 380 pixels high | 60 to 80 pixels high |
+|---|---|---|---|
+| Foundry's furnace | 19,608 | 6,549 | 1,747 |
+| Foundry's breaker | 6,102 | | 1,988 |
+| Foundry's colossus | 5,420 | | 1,955 |
+
+It takes 20 to 650 ms for each model, on the thread that loads it.
+
+| | Made | Chosen by | Joints and morph targets |
+|---|---|---|---|
+| Here | For every model as it loads | The error in pixels, 0.5 to 2.5 by quality | Count |
+| [Godot](https://docs.godotengine.org/en/stable/tutorials/3d/mesh_lod.html) | When a scene is imported, with the same library | The error in pixels, 1 at first | Its manual warns of faults in skinned models |
+| [Unity](https://docs.unity3d.com/6000.3/Documentation/Manual/lod/mesh-lod-introduction.html) | When a model is imported, if asked for | The size on the screen | Do not count, and the finest version is always the one that is bent |
+| [Unreal](https://dev.epicgames.com/documentation/en-us/unreal-engine/static-mesh-automatic-lod-generation-in-unreal-engine) | For each model, by percentages or a group | The size on the screen, computed from the error | A tool of its own |
+
+Unreal's Nanite goes further for things that are large and near: it chooses for every group of about a hundred
+triangles by itself. Here a model is one piece, so one that somebody stands in has all its triangles.
+
 ## Decals and tracks
 
 `gpu::scene::Decal` is a box that lays a picture onto the surfaces in it, and `Track` draws one out along a

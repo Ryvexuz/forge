@@ -4,6 +4,7 @@
 //! and O(dirty chunks) mutable terrain/mesh refitting.
 
 pub mod cluster;
+pub mod coarser;
 pub mod dag;
 pub mod mutable;
 pub mod optimize;
@@ -14,9 +15,10 @@ mod trig;
 pub mod voxel;
 
 pub use cluster::{
-    BiomePropKind, Cluster, ClusterGroup, MAX_CLUSTER_TRIS, MAX_CLUSTER_VERTS,
-    ParametricSolidKind, SourceMesh, clusterize_mesh, clusterize_mesh_chunked, morton_code_3d,
+    BiomePropKind, Cluster, ClusterGroup, MAX_CLUSTER_TRIS, MAX_CLUSTER_VERTS, ParametricSolidKind,
+    SourceMesh, clusterize_mesh, clusterize_mesh_chunked, morton_code_3d,
 };
+pub use coarser::{Surface, welded};
 pub use dag::{CameraView, ClusterDag, CutConfig, CutSelection, DagLevel};
 pub use mutable::{DEFAULT_CHUNKS_X, DEFAULT_CHUNKS_Z, MutableClusterGrid, RefitStats};
 pub use quant::{

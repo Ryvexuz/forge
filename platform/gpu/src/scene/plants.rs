@@ -227,8 +227,8 @@ impl Shapes {
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
         models.shape(
             ctx,
-            0,
-            &Placed::new(model, IDENTITY),
+            (0, &Placed::new(model, IDENTITY)),
+            None,
             &mut parts,
             &mut solids,
         );
