@@ -40,7 +40,7 @@ impl Default for Average {
 
 /// Where a number comes from.
 #[derive(Clone, Debug, PartialEq)]
-enum From {
+enum Source {
     Fixed(Four),
     Row(Place),
     /// An earlier step, and where in its result: from which number on, and how many.
@@ -61,16 +61,16 @@ struct Step {
     how: String,
     picture: usize,
     /// Each with how many numbers it wants.
-    inputs: Vec<(From, usize)>,
+    inputs: Vec<(Source, usize)>,
 }
 
 /// The nodes in the order in which they are worked out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Steps {
     all: Vec<Step>,
-    color: Option<From>,
-    alpha: Option<From>,
-    glow: Option<From>,
+    color: Option<Source>,
+    alpha: Option<Source>,
+    glow: Option<Source>,
     cut: f32,
 }
 
@@ -329,8 +329,8 @@ pub(crate) fn steps(
 }
 
 impl Order<'_> {
-    fn input(&mut self, node: &Node, name: &str, usual: Usual, want: usize) -> From {
-        let nothing = From::Fixed([0.0; 4]);
+    fn input(&mut self, node: &Node, name: &str, usual: Usual, want: usize) -> Source {
+        let nothing = Source::Fixed([0.0; 4]);
         if let Some(wire) = node.wires.get(name) {
             let Some(from) = self.nodes.get(&wire.node).copied() else {
                 return nothing;
@@ -339,7 +339,7 @@ impl Order<'_> {
                 return nothing;
             };
             if from.kind == "own" {
-                return From::Own(port.name);
+                return Source::Own(port.name);
             }
             let whole = self.widths.get(&from.id).copied().unwrap_or(1);
             let have = gives(self.def, from, port, whole);
@@ -347,17 +347,17 @@ impl Order<'_> {
                 [b'.', letter, ..] => b"xyzw".iter().position(|l| l == letter).unwrap_or(0),
                 _ => 0,
             };
-            return From::Step(self.node(from), first, have);
+            return Source::Step(self.node(from), first, have);
         }
         let numbers = match (node.set.get(name).map(Value::numbers), usual) {
             (Some(numbers), _) => numbers,
             (None, Usual::Numbers(numbers)) => numbers,
             (None, Usual::Surface(text, _)) => {
                 return match text {
-                    "at.world" => From::World,
-                    "at.normal" => From::Normal,
-                    "(at.seconds * 12.0)" => From::Frame,
-                    _ => From::Uv,
+                    "at.world" => Source::World,
+                    "at.normal" => Source::Normal,
+                    "(at.seconds * 12.0)" => Source::Frame,
+                    _ => Source::Uv,
                 };
             }
             (None, Usual::Nothing) => return nothing,
@@ -365,7 +365,7 @@ impl Order<'_> {
         let mut four = [0.0; 4];
         let count = numbers.len().min(4);
         four[..count].copy_from_slice(&numbers[..count]);
-        From::Fixed(cast(four, count.max(1), want))
+        Source::Fixed(cast(four, count.max(1), want))
     }
 
     fn node(&mut self, node: &Node) -> usize {
@@ -377,7 +377,7 @@ impl Order<'_> {
         let inputs = match node.kind.as_str() {
             "parameter" => {
                 let place = (self.place)(node.text("name"));
-                vec![(place.map_or(From::Fixed([0.0; 4]), From::Row), whole)]
+                vec![(place.map_or(Source::Fixed([0.0; 4]), Source::Row), whole)]
             }
             _ => {
                 let all = inputs_of(node).into_iter().take(MOST);
@@ -420,20 +420,20 @@ impl Compiled {
             .map(|step| (does(step.word).unwrap_or(|i, _, _, _| i[0]), step))
             .collect();
         let mut done = vec![[0.0; 4]; all.len()];
-        let read = |from: &From, want: usize, at: &At, done: &[Four]| -> Four {
+        let read = |from: &Source, want: usize, at: &At, done: &[Four]| -> Four {
             match from {
-                From::Fixed(numbers) => *numbers,
-                From::Row(place) => {
+                Source::Fixed(numbers) => *numbers,
+                Source::Row(place) => {
                     let row = rows.get(place.row).copied().unwrap_or_default();
                     let part = each(|k| row.get(place.first + k).copied().unwrap_or(0.0));
                     cast(part, place.count, want)
                 }
-                From::Step(step, first, count) => {
+                Source::Step(step, first, count) => {
                     let all = done[*step];
                     let part = each(|k| all.get(first + k).copied().unwrap_or(0.0));
                     cast(part, *count, want)
                 }
-                From::Own(what) => match *what {
+                Source::Own(what) => match *what {
                     "color" => [own.color[0], own.color[1], own.color[2], 1.0],
                     "glow" => [own.glow[0], own.glow[1], own.glow[2], 1.0],
                     "normal" => at.normal,
@@ -441,10 +441,10 @@ impl Compiled {
                     "roughness" => [0.5; 4],
                     _ => [1.0; 4],
                 },
-                From::Uv => at.uv,
-                From::Normal => at.normal,
-                From::World => at.world,
-                From::Frame => [at.seconds * 12.0; 4],
+                Source::Uv => at.uv,
+                Source::Normal => at.normal,
+                Source::World => at.world,
+                Source::Frame => [at.seconds * 12.0; 4],
             }
         };
         let (mut color, mut glow, mut there) = ([0.0; 3], [0.0; 3], 0.0);

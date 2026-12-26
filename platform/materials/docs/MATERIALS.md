@@ -171,6 +171,11 @@ shaders of models before any light falls on the surface. So light, shadows, deca
 other material. The offset moves depth and shadows too. Shaders are made on another thread. Until they are there a thing
 keeps the look that it had.
 
+Bounced light needs only one colour and one glow for all of a surface. `Compiled::average` works the nodes out for 32 places
+without the graphics card, with other coordinates, directions and times each. A noise is chance there, a picture is its own
+average, and own code gives the average of its inputs. It follows the parameters of each thing. What is more than half gone
+or `blended` neither blocks that light nor passes it on.
+
 With `live` every number in a node can change without another shader, which is what editors use.
 
 ## The panel in Studio
