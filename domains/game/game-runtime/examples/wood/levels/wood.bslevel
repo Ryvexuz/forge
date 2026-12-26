@@ -13,6 +13,7 @@ world
   sun -0.55 -0.62 0.42 color 1 0.9 0.74 intensity 2.4 shadows
   fog 0.6 0.69 0.76 density 0.0022 start 30
   mist 0.005 height 6
+  look natural adapt 0.4 even 0.1 0.15
   navigation radius 0.4 height 1.8 climb 0.4 slope 45
 
 terrain

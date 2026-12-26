@@ -38,4 +38,6 @@ struct Globals {
     mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
                             // ends, and how many steps a ray takes at most
     mist: vec4<f32>,        // 1 when light hangs in the air
+    eyes: vec4<f32>,        // 1 when exposure follows the picture, and how much of the way to middle grey dark
+                            // and bright parts go
 };

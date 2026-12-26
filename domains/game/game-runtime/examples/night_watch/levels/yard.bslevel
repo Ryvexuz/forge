@@ -12,6 +12,7 @@ world
   mirrors 1
   sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows
   mist 0.015 height 6
+  look natural adapt 0.4 even 0.1 0.15
   navigation radius 0.45 height 1.8 climb 0.3 slope 45
 
 asset camera_script script "scripts/camera.luau"

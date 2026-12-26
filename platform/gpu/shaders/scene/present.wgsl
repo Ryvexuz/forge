@@ -3,6 +3,8 @@
 @group(0) @binding(2) var bloom: texture_2d<f32>;
 @group(0) @binding(3) var overlay: texture_2d<f32>;
 @group(0) @binding(4) var linear_clamp: sampler;
+@group(0) @binding(5) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
+@group(0) @binding(6) var around: texture_3d<f32>;          // from eyes_soften.wgsl
 
 // Khronos PBR Neutral, as in domains/render/render/shaders/pbr.wgsl. Base colours survive it.
 fn neutral(light: vec3<f32>) -> vec3<f32> {
@@ -36,6 +38,40 @@ fn film(light: vec3<f32>) -> vec3<f32> {
     let v = into * (light / 0.6);
     let bent = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
     return clamp(back * bent, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+const TOE: f32 = 0.025;
+
+// Middle grey stays, the dark gets darker as on film, and from half of what a screen can show on all light
+// bends towards white. Both parts have the same height and slope where they meet.
+fn shoulder(x: vec3<f32>) -> vec3<f32> {
+    let low = (1.0 + TOE / 0.18) * x * x / (x + TOE);
+    let bent = 1.0 - 0.457672 * exp(2.483 * (0.5 - x));
+    return select(low, bent, x > vec3<f32>(0.5));
+}
+
+// Halfway between bending each colour by itself, which turns bright fire yellow and then white, and bending
+// brightness alone, which keeps the colour of lamps and of cloth in the sun.
+fn natural(light: vec3<f32>) -> vec3<f32> {
+    let whole = light_in(light);
+    let dim = shoulder(vec3<f32>(whole)).x;
+    var kept = light * (dim / max(whole, 1e-6));
+    let peak = max(kept.r, max(kept.g, kept.b));
+    if (peak > 1.0) {
+        kept = dim + (kept - dim) * ((1.0 - dim) / (peak - dim));
+    }
+    return mix(shoulder(light), kept, 0.5);
+}
+
+// How many stops brighter a place gets for being in a dark part of the picture, or darker in a bright one.
+// What is around it at a similar brightness decides, so edges and what surfaces look like stay.
+fn evened(light: f32, uv: vec2<f32>) -> f32 {
+    let step = step_of(light);
+    let found = textureSampleLevel(around, linear_clamp, vec3<f32>(uv, step / 32.0), 0.0);
+    let base = mix(log2(max(light, 1e-6)), stops_of(found.r / max(found.g, 1e-6) + 0.5),
+        smoothstep(0.0, 0.002, found.g));
+    let off = MIDDLE - eyes.x - log2(max(g.post.x, 1e-6)) - base;
+    return clamp(off * select(g.eyes.z, g.eyes.y, off > 0.0), -4.0, 4.0);
 }
 
 fn encode(c: vec3<f32>) -> vec3<f32> {
@@ -95,8 +131,15 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     if (alpha < 1.0) {
         color = color / max(alpha, 1e-3);
     }
-    color = color + textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb * g.post.y;
+    var stops = 0.0;
+    if (any(g.eyes.yz != vec2<f32>(0.0))) {
+        stops = evened(light_in(color), in.uv);
+    }
+    color = (color + textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb * g.post.y) * exp2(stops);
     let off = in.uv - 0.5;
+    if (g.eyes.x > 0.5) {
+        color = color * exp2(eyes.x);
+    }
     color = color * g.post.x * (1.0 - g.finish.x * dot(off, off));
 
     let grey = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -107,6 +150,8 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     var shown: vec3<f32>;
     if (g.lens.w > 0.5) {
         shown = encode(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    } else if (g.tint.y > 1.5) {
+        shown = encode(natural(color));
     } else if (g.tint.y > 0.5) {
         shown = encode(film(color));
     } else {

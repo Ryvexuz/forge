@@ -292,6 +292,17 @@ impl LevelDocument {
             at_least_zero("fog colour", &fog.color)?;
             at_least_zero("fog density and start", &[fog.density, fog.start])?;
         }
+        let look = &world.look;
+        let shares = [look.adapt, look.even[0], look.even[1]];
+        if !shares.iter().all(|share| (0.0..=1.0).contains(share)) {
+            return Err(range("a look adapts and evens by shares from 0 to 1"));
+        }
+        let [down, up] = look.stops;
+        if !(-16.0..=0.0).contains(&down) || !(0.0..=16.0).contains(&up) {
+            return Err(range(
+                "a look goes from -16 to 0 stops down and from 0 to 16 up",
+            ));
+        }
         if let Some(mist) = &world.mist {
             at_least_zero("mist colour", &mist.color)?;
             at_least_zero("mist density and height", &[mist.density, mist.height])?;

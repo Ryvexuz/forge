@@ -267,8 +267,8 @@ pub struct Placed<'a> {
     /// the first node that has any, then those of the next. When empty the weights of the file
     /// apply.
     pub weights: &'a [f32],
-    /// Expected to stay where it is. Its far shadow is then kept from frame to frame and only
-    /// drawn again when something that is still changes. What moves has no shadow beyond a third
+    /// Expected to stay where it is. Its shadow is then kept from frame to frame, except close to the
+    /// eye, and drawn again only when it changes. What moves has no shadow beyond a third
     /// of [`Sun::shadow_distance`].
     pub still: bool,
     /// Linear. Multiplies the base colour of all its materials.
@@ -512,11 +512,42 @@ pub enum Tone {
     /// The ACES film curve in the fit of Stephen Hill, with middle grey kept in place. Softer in
     /// highlights and paler in deep colours.
     Film,
+    /// For scenes with lamps, fire and a sun: colours stay as they are up to half of what a screen can
+    /// show, and what is brighter keeps most of its colour while it goes towards white.
+    Natural,
+}
+
+/// How exposure follows the brightness of the picture, as eyes get used to the dark.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Adapt {
+    /// How far exposure goes on the way to an even brightness, from 0 to 1. At less than 1 a night still
+    /// looks darker than a day.
+    pub share: f32,
+    /// How far it may go down and up, in stops: each one doubles the light.
+    pub stops: [f32; 2],
+    /// Share of the way there in each second when it gets brighter, and when it gets darker. That
+    /// takes longer.
+    pub speeds: [f32; 2],
+}
+
+impl Default for Adapt {
+    fn default() -> Self {
+        Self {
+            share: 0.6,
+            stops: [-3.0, 2.0],
+            speeds: [3.0, 1.2],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub exposure: f32,
+    /// Changes exposure by how bright the picture is. Without it stays as it is.
+    pub adapt: Option<Adapt>,
+    /// How far dark and bright parts of the picture go on the way to middle grey, from 0 to 1. What
+    /// surfaces look like and edges stay.
+    pub even: [f32; 2],
     pub tone: Tone,
     pub bloom: f32,
     pub saturation: f32,
@@ -584,6 +615,8 @@ impl Default for Environment {
             },
             post: Post {
                 exposure: 1.0,
+                adapt: None,
+                even: [0.0; 2],
                 tone: Tone::Neutral,
                 bloom: 0.05,
                 saturation: 1.0,

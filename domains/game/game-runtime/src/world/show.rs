@@ -11,10 +11,10 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed, PointLight,
-    Post, SceneRenderer, Surrounded,
+    Adapt, Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed,
+    PointLight, Post, SceneRenderer, Surrounded, Tone,
 };
-use live_link::level_document::{LightKind, Sky, Terrain};
+use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 
 use super::crew::{Crew, Task};
 use super::decals::LoadedDecal;
@@ -620,6 +620,17 @@ fn environment(picture: &Picture<'_>) -> Environment {
         contrast: finishing.contrast,
         bloom: finishing.bloom,
         vignette: finishing.vignette,
+        tone: match picture.look.curve {
+            Curve::Neutral => Tone::Neutral,
+            Curve::Film => Tone::Film,
+            Curve::Natural => Tone::Natural,
+        },
+        adapt: (picture.look.adapt > 0.0).then_some(Adapt {
+            share: picture.look.adapt,
+            stops: picture.look.stops,
+            ..Adapt::default()
+        }),
+        even: picture.look.even,
         ..out.post
     };
     out

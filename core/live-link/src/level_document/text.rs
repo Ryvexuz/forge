@@ -13,12 +13,12 @@ use super::grips::{grip, grip_lines};
 use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
-    ComponentKind, Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held,
-    Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_CLEARINGS,
-    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Mist, Model, NavLink,
-    NavSize, NavVolume, Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode, Ragdoll,
-    ReverbShape, ReverbZone, Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value, Vehicle,
-    Walker, Wheel, WorldSettings,
+    ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Fog, GroundLayer,
+    Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, Look,
+    MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Mist,
+    Model, NavLink, NavSize, NavVolume, Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode,
+    Ragdoll, ReverbShape, ReverbZone, Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value,
+    Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -349,6 +349,22 @@ impl Writer {
         }
     }
 
+    fn look(&mut self, look: &Look) {
+        let usual = Look::default();
+        let curve = Curve::ALL.iter().find(|(curve, _)| *curve == look.curve);
+        let mut line = format!("look {}", curve.map_or("neutral", |(_, name)| name));
+        if look.adapt != usual.adapt {
+            line += &format!(" adapt {}", number(look.adapt));
+        }
+        if look.stops != usual.stops {
+            line += &format!(" stops {}", numbers(&look.stops));
+        }
+        if look.even != usual.even {
+            line += &format!(" even {}", numbers(&look.even));
+        }
+        self.line(&line);
+    }
+
     fn world(&mut self, world: &WorldSettings) {
         self.start("world");
         self.line(&format!("size {}", numbers(&world.size)));
@@ -401,6 +417,9 @@ impl Writer {
                 line += &format!(" color {}", numbers(&mist.color));
             }
             self.line(&line);
+        }
+        if world.look != Look::default() {
+            self.look(&world.look);
         }
         if let Some(parts) = &world.parts {
             let far = match parts.far > 0.0 {
@@ -1481,6 +1500,26 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
                 fog.start = line.parse("a distance")?;
             }
             world.fog = Some(fog);
+        }
+        "look" => {
+            let mut look = Look::default();
+            let name = line.word("a curve")?;
+            let known = Curve::ALL.iter().find(|(_, known)| *known == name);
+            let Some((curve, _)) = known else {
+                let names = Curve::ALL.map(|(_, name)| name).join(", ");
+                return Err(line.error(format!("a curve is one of {names}")));
+            };
+            look.curve = *curve;
+            if line.take("adapt") {
+                look.adapt = line.parse("a share")?;
+            }
+            if line.take("stops") {
+                look.stops = line.floats("a number of stops")?;
+            }
+            if line.take("even") {
+                look.even = line.floats("a share")?;
+            }
+            world.look = look;
         }
         "mist" => {
             let mut mist = Mist {

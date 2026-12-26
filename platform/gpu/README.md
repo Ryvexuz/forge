@@ -197,6 +197,34 @@ another place within them each time, and go on with what the frames before have 
   probes do not know about it.
 - Shadows of things thinner than a cell, about a hundredth of the picture, are soft.
 
+## Shadows of the sun that stay
+
+Three maps of 2,048 texels hold the shadows of the sun: up to a tenth, a third and all of
+`Sun::shadow_distance`. What stands still does not have to be drawn into them again and again
+(`src/scene/keep.rs`), as in the cached shadow maps of Unreal and of Unity's HDRP. The world, ground, plants and
+models with `Placed::still` count as still.
+
+- The middle map without what moves is kept in a texture of its own. Each frame puts it together again only
+  where something moved in this frame or the last one, and draws what moves on top.
+- When the eye moves on, what a map holds moves along by whole texels, and only the strips that come in are
+  drawn. When something comes, goes or moves that stood still, only the places around it are.
+- Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
+  by less than a texel in eight frames. The far map shows them at rest.
+- The nearest map is drawn anew in every frame.
+- A shadow that is kept has the level of detail that its model had when it was drawn. It can be a pixel off at
+  its edge when somebody comes nearer.
+
+On a Radeon 740M with 1920 × 1080 pixels, `high`, walking, the median of 120 pictures, two rounds each that
+differed by up to 7 %:
+
+| Middle map | Drawn anew | Kept |
+|---|---|---|
+| Foundry at night | 0.95 to 1.0 ms | 0.17 ms |
+| Wood | 1.8 to 1.9 ms | 0.29 ms |
+
+`tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
+renderer that has just started: at most 0.05 % of their pixels may differ.
+
 ## Corners, and small things in the sun
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
@@ -251,6 +279,27 @@ rays. Surfaces that are too rough send none.
 [Unreal's screen space reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine)
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
 world where the picture ends, which this renderer does not.
+
+## Exposure
+
+Light has no upper end, and a screen has. Three steps bring one to the other:
+
+- `Post::adapt` changes exposure by how bright the picture is. The brightness of every part of it, the middle
+  counting for more, goes into 32 steps of 0.6 stops each, and what is between the darkest tenth and the
+  brightest twelfth of them sets the goal. `share` is how far exposure goes towards it: with 0.6 a night is
+  still darker than a day. It takes about a second to get used to the light and three to get used to the dark.
+- `Post::even` brings dark and bright parts of one picture nearer to each other. The picture is cut into
+  32 × 18 tiles, each of which knows how bright it is at each of the 32 steps (a bilateral grid, Chen et al.
+  2007). A pixel is moved by what is around it at a similar brightness, not by its own, so that bricks keep
+  their joints and edges have no shine.
+- `Tone::Natural` leaves middle grey as it is, makes the dark darker, as film does (light of 0.025 to about
+  half), and bends what is brighter than half of what a screen can show towards white. Half of that is done for
+  each colour by itself, which turns bright fire yellow and then white, and half for the brightness alone,
+  which keeps the colour of a lamp. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 %
+  away from everything, which leaves nights black, and turns fire pink.
+
+`tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
+steps between surfaces stay when dark parts come up by two stops.
 
 ## Decals and tracks
 
