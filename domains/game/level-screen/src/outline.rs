@@ -21,6 +21,7 @@ pub fn icon(mark: Mark) -> Icon {
         Mark::Spawn => Icon::Flag,
         Mark::Walker => Icon::StepForward,
         Mark::NavLink | Mark::Joint => Icon::Link,
+        Mark::Path => Icon::Curve,
         Mark::Vehicle | Mark::Wheel => Icon::Wheel,
         Mark::NavVolume => Icon::Zone,
         Mark::Trigger | Mark::Collider => Icon::Zone,

@@ -108,8 +108,13 @@ impl SurfaceView {
         }
         self.asked = Some(asked);
         let [x, z] = near.unwrap_or_default().map(|n| n as f32 * FOLLOWS);
+        let mut level = session.editor.level().clone();
+        level.terrain = session
+            .editor
+            .shown_ground()
+            .map(|ground| (*ground).clone());
         let job = Job {
-            level: session.editor.level().clone(),
+            level,
             models: (session.models())
                 .map(|(name, model)| (name.to_owned(), model.solid.clone()))
                 .collect(),

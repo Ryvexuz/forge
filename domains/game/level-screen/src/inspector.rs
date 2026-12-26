@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes};
+use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes, Viewport};
 use game_editor::session::{Cast, Session};
 use live_link::level_document::{
     Animation, AssetKind, Body, Camera, Collider, Components, Effect, LevelDocument, Light,
@@ -27,6 +27,7 @@ mod breakable;
 mod level;
 mod moving;
 mod navigation;
+mod path;
 mod sequence;
 mod shape;
 mod values;
@@ -162,6 +163,8 @@ impl Seen {
 /// What rows need to show and change parts.
 struct Work<'a> {
     session: &'a mut Session,
+    /// What is in hand there.
+    viewport: &'a mut Viewport,
     steps: &'a mut Steps,
     ids: &'a [u64],
     parts: &'a [Components],
@@ -440,6 +443,7 @@ impl Inspector {
         &mut self,
         ui: &mut Ui,
         session: &mut Session,
+        viewport: &mut Viewport,
         commands: &mut CommandSet,
         files: &Files,
     ) -> Option<&'static str> {
@@ -456,7 +460,7 @@ impl Inspector {
             if session.editor.selection().is_empty() {
                 level::show(ui, session, &mut self.steps, &self.filter, files);
             } else {
-                picked = self.objects(ui, session, commands, files);
+                picked = self.objects(ui, session, viewport, commands, files);
             }
         });
         picked
@@ -466,6 +470,7 @@ impl Inspector {
         &mut self,
         ui: &mut Ui,
         session: &mut Session,
+        viewport: &mut Viewport,
         commands: &mut CommandSet,
         files: &Files,
     ) -> Option<&'static str> {
@@ -481,6 +486,7 @@ impl Inspector {
         } = self;
         let mut work = Work {
             session,
+            viewport,
             steps,
             ids: &seen.ids,
             parts: &seen.parts,
@@ -684,7 +690,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 19] = [
+    let sections: [(&str, Has, Take, Show); 23] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -777,6 +783,20 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.nav_volume.is_some(),
             |c| c.nav_volume = None,
             navigation::volume,
+        ),
+        ("Path", |c| c.path.is_some(), |c| c.path = None, path::path),
+        ("Road", path::has_road, path::take_road, path::road),
+        (
+            "Along the Path",
+            path::has_rows,
+            path::take_rows,
+            path::along,
+        ),
+        (
+            "Ride",
+            |c| c.rides.is_some(),
+            |c| c.rides = None,
+            path::rides,
         ),
         (
             "Script",
@@ -1249,7 +1269,7 @@ fn missing(
     if !work.all(|c| c.script.is_some()) {
         script_file(rows, work, "Script");
     }
-    let kinds: [(&'static str, bool); 14] = [
+    let kinds: [(&'static str, bool); 16] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // What breaks falls as its material says.
         (
@@ -1288,6 +1308,8 @@ fn missing(
         ("part_walker", work.all(|c| c.walker.is_some())),
         ("part_nav_link", work.all(|c| c.nav_link.is_some())),
         ("part_nav_volume", work.all(|c| c.nav_volume.is_some())),
+        ("part_path", work.all(|c| c.path.is_some())),
+        ("part_ride", work.all(|c| c.rides.is_some())),
     ];
     let entries: Vec<MenuEntry> = (kinds.iter())
         .filter(|(_, there)| !there)
@@ -1321,6 +1343,7 @@ pub fn add_part(
         "part_joint" => return editor.join_selected(shapes),
         "part_vehicle" => return editor.make_vehicles(shapes),
         "part_wheel" => return editor.make_wheels(shapes),
+        "part_ride" => return path::add_ride(editor),
         _ => {}
     }
     let ids: Vec<u64> = editor.selection().iter().copied().collect();
@@ -1348,6 +1371,9 @@ pub fn add_part(
         }
         "part_camera" => {
             parts.camera.get_or_insert(CAMERA);
+        }
+        "part_path" => {
+            parts.path.get_or_insert_with(path::new_path);
         }
         "part_start" => {
             parts.spawn.get_or_insert_with(|| "player".to_owned());

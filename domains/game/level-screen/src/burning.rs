@@ -93,7 +93,7 @@ pub struct Burning {
     /// By the object they hang on.
     going: BTreeMap<u64, Going>,
     things: Option<Things>,
-    ground: Option<(Terrain, Ground)>,
+    ground: Option<(Arc<Terrain>, Ground)>,
     /// Large ground where particles can hit it.
     around: GroundAround,
     /// The pictures of all effects, by path.
@@ -220,7 +220,8 @@ impl Burning {
         if places.is_empty() {
             self.things = None;
         } else {
-            self.around.follow(editor.level().terrain.as_ref(), &places);
+            self.around
+                .follow(editor.shown_ground().as_deref(), &places);
             let problems = self.around.take_problems();
             let problems = problems.iter().map(|why| format!("the ground: {why}"));
             self.problems.extend(problems);
@@ -360,11 +361,18 @@ impl Burning {
             return;
         }
         let editor = &session.editor;
-        let terrain = &editor.level().terrain;
-        if self.ground.as_ref().map(|(known, _)| known) != terrain.as_ref() {
-            let make = |terrain: &Terrain| (terrain.clone(), Ground::new(terrain));
-            let small = terrain.as_ref().filter(|terrain| terrain.file.is_none());
-            self.ground = small.map(make);
+        let terrain = editor.shown_ground();
+        let small = terrain.filter(|terrain| terrain.file.is_none());
+        let known = match (&self.ground, &small) {
+            (Some((known, _)), Some(now)) => Arc::ptr_eq(known, now),
+            (None, None) => true,
+            _ => false,
+        };
+        if !known {
+            self.ground = small.map(|terrain| {
+                let ground = Ground::new(&terrain);
+                (terrain, ground)
+            });
         }
         let things = editor.objects().filter_map(|id| {
             let collider = editor.collider(id)?;

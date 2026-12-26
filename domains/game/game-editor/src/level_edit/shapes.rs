@@ -100,10 +100,14 @@ impl Shapes for ModelShapes {
         self.0.get(asset).map_or(&[], |shape| &shape.limbs)
     }
 
-    fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
-        match self.0.get(&editor.model(id)?.asset) {
+    fn model_hit(&self, asset: &str, ray: DRay) -> Option<f64> {
+        match self.0.get(asset) {
             Some(shape) => shape.hit(ray),
             None => dray_aabb(ray, UNKNOWN, f64::INFINITY),
         }
+    }
+
+    fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
+        self.model_hit(&editor.model(id)?.asset, ray)
     }
 }

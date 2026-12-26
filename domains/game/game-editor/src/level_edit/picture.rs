@@ -2,12 +2,13 @@
 //! gives the renderer, too.
 
 use foundation::mat::DMat4;
+use foundation::transform::DTransform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Finishing, Picture, Rows, ShownLight, ShownModel, View as GameView};
-use live_link::level_document::WorldSettings;
+use live_link::level_document::{Light, WorldSettings};
 use viewport_tools::{Lens, View};
 
-use super::LevelEditor;
+use super::{LevelEditor, wide};
 
 /// Metres. Nearer than a player's camera, because editors look at small things
 /// from close up.
@@ -34,14 +35,20 @@ impl LevelEditor {
                 models.push(ShownModel::new(entity, &model.asset, rows(at.to_mat4())));
             }
             if let Some(light) = light {
-                lights.push(ShownLight {
-                    entity: Some(entity),
-                    kind: light.kind,
-                    position: at.translation.into(),
-                    direction: at.rotation.rotate_vec(-DVec3::Z).into(),
-                    color: Vec3::from_array(light.color) * light.intensity,
-                    shadows: light.shadows,
-                });
+                lights.push(shown_light(entity, light, at));
+            }
+        }
+        // Roads, and what stands along paths.
+        for thing in &self.laid().things {
+            if self.level().entities.contains_key(&thing.id) {
+                continue;
+            }
+            let at = wide(thing.at);
+            if let Some(model) = &thing.model {
+                models.push(ShownModel::new(thing.id, model, rows(at.to_mat4())));
+            }
+            if let Some(light) = &thing.light {
+                lights.push(shown_light(thing.id, light, at));
             }
         }
         // The renderer wants them in ascending order.
@@ -64,6 +71,17 @@ impl LevelEditor {
             effects: Vec::new(),
             finishing: Finishing::default(),
         })
+    }
+}
+
+fn shown_light(entity: u64, light: &Light, at: DTransform) -> ShownLight {
+    ShownLight {
+        entity: Some(entity),
+        kind: light.kind,
+        position: at.translation.into(),
+        direction: at.rotation.rotate_vec(-DVec3::Z).into(),
+        color: Vec3::from_array(light.color) * light.intensity,
+        shadows: light.shadows,
     }
 }
 

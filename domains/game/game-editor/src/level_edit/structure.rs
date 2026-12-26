@@ -124,6 +124,9 @@ impl LevelEditor {
                 for id in joints.flat_map(|joint| joint.links_mut()) {
                     *id = moved(*id, &new_ids);
                 }
+                for rides in super::moving::rides_mut(entity).into_iter().flatten() {
+                    rides.path = moved(rides.path, &new_ids);
+                }
                 let scenes = super::moving::sequences_mut(entity).into_iter();
                 for id in scenes.flat_map(|scene| scene.roles.values_mut()) {
                     *id = moved(*id, &new_ids);

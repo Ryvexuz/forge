@@ -49,6 +49,8 @@ pub fn all() -> CommandSet {
         new("add_ground", "Create", "Ground").icon(Icon::Grid),
         new("add_nav_link", "Create", "Nav Link").icon(Icon::Link),
         new("add_nav_volume", "Create", "Nav Volume").icon(Icon::Zone),
+        new("add_path", "Create", "Path").icon(Icon::Curve),
+        new("add_road", "Create", "Road").icon(Icon::Curve),
         new("new_graph", "Create", "Animation Graph for Object…").icon(Icon::Curve),
         new("edit_graph", "Edit", "Edit Animation Graph").icon(Icon::Curve),
         new("new_bank", "Create", "Sound Bank…").icon(Icon::Sound),
@@ -71,6 +73,10 @@ pub fn all() -> CommandSet {
         new("ground", "Tools", "Shape Ground")
             .icon(Icon::Curve)
             .shortcut(plain(Key::B))
+            .checked(false),
+        new("draw_path", "Tools", "Draw Path")
+            .icon(Icon::Link)
+            .shortcut(plain(Key::L))
             .checked(false),
         new("local", "Tools", "Use Own Axes")
             .icon(Icon::Object)
@@ -140,11 +146,13 @@ pub fn all() -> CommandSet {
         new("part_walker", "Add Part", "Walker").icon(Icon::StepForward),
         new("part_nav_link", "Add Part", "Nav Link").icon(Icon::Link),
         new("part_nav_volume", "Add Part", "Nav Volume").icon(Icon::Zone),
+        new("part_path", "Add Part", "Path").icon(Icon::Curve),
+        new("part_ride", "Add Part", "Ride Along a Path").icon(Icon::StepForward),
     ])
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 15] = [
+pub const CREATE: [&str; 17] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -156,6 +164,8 @@ pub const CREATE: [&str; 15] = [
     "add_ground",
     "add_nav_link",
     "add_nav_volume",
+    "add_path",
+    "add_road",
     "new_graph",
     "new_bank",
     "new_effect",
@@ -210,6 +220,7 @@ pub fn menus() -> Vec<Menu> {
                 Command("rotate"),
                 Command("scale"),
                 Command("ground"),
+                Command("draw_path"),
                 Separator,
                 Command("local"),
                 Command("snap"),
@@ -253,7 +264,7 @@ pub fn menus() -> Vec<Menu> {
 /// What also works while the keyboard belongs to the game.
 pub const PLAY: [&str; 3] = ["play", "pause", "step"];
 
-pub const TOOLBAR: [ToolbarItem; 21] = {
+pub const TOOLBAR: [ToolbarItem; 22] = {
     use ToolbarItem::{Icon, Separator, Text};
     [
         Icon("save"),
@@ -265,6 +276,7 @@ pub const TOOLBAR: [ToolbarItem; 21] = {
         Icon("rotate"),
         Icon("scale"),
         Icon("ground"),
+        Icon("draw_path"),
         Separator,
         Icon("local"),
         Icon("snap"),
