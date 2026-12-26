@@ -209,7 +209,7 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
     let sunny = dot(normal, g.sun_dir.xyz);
     if (sunny > 0.0 && max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0
         && is_open(pos, g.sun_dir.xyz, FAR)) {
-        light = light + g.sun_color.rgb * (sunny / PI);
+        light = light + g.sun_color.rgb * (sunny * under_clouds(pos) / PI);
     }
     // One lamp stands for all, chosen in proportion to what it gives when nothing is in its way.
     var total = 0.0;

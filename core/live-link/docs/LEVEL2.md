@@ -137,7 +137,7 @@ property NAME TYPE VALUE
 The lines of `world` that have several words:
 
 ```world
-sky-air DUST [density AIR] [clouds SHARE] [above METRES] [land R G B]
+sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METRES] [above METRES] [stars STRENGTH] [land R G B]
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
@@ -399,8 +399,11 @@ painted from `sky-top` and `sky-horizon`.
 has set. The `color` and `intensity` of the sun are then what it sends to the top of the air. What gets through
 to the level is less and redder the lower it stands, and clouds, shade and what is far away follow as well. A
 clear day has a `DUST` of 1, and at 10 it is hazy, with a white glow around the sun. `density` is how much air
-there is, 1 as on Earth, `clouds` the share of the sky behind clouds, 0.25 if nothing is said, `above` how high the
-level is over the sea and `land` the colour of the land around it. With a sun that is no line in `world` but a
+there is, 1 as on Earth, `above` how high the level is over the sea `stars` how bright they are at
+night, 1 as they look to eyes that are used to the dark, and `land` the colour of the land around it.
+`clouds` is the share of the sky behind clouds, 0.25 if nothing is said. They begin at a height of `clouds-from`
+metres in the level, 1200 if nothing is said, and the highest are `clouds-high` metres high, 1400 if nothing is said.
+They go with the `wind`, and their shade goes over the land. At the quality `low` they are flat. With a sun that is no line in `world` but a
 `light directional` of an entity, a script that turns the entity makes days and nights.
 [How it works and what it costs](../../../platform/gpu/README.md#computed-sky).
 

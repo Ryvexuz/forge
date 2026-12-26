@@ -144,3 +144,49 @@ fn a_bar_that_glows_shines_on_a_floor_as_placed_lamps_do() {
     println!("{worst:.2} off at most");
     assert!(worst < 0.2, "{worst}");
 }
+
+#[test]
+fn light_from_far_behind_a_low_step_has_no_holes() {
+    let _gpu = serial();
+    // Plates of iron that lie two centimetres higher than the rest of the floor, and a glowing bar behind them.
+    let iron = Surface {
+        base_color: [0.5; 3],
+        metallic: 0.5,
+        roughness: 0.5,
+        ..Surface::default()
+    };
+    let mut scene = capture(&World {
+        meshes: vec![
+            plane(30.0),
+            Mesh::cuboid([12.0, 0.01, 2.0]),
+            Mesh::cuboid([3.0, 0.2, 0.1]),
+        ],
+        materials: vec![iron.into(), glowing(20.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [0.0, 0.01, 2.0]).turned(0.3),
+            Instance::at(2, 1, [0.0, 0.5, -6.0]),
+        ],
+        ..World::default()
+    });
+    let mut env = dark();
+    env.bounce = 1.0;
+    let camera = Camera::look_at([0.0, 1.7, 14.0], [0.0; 3], 0.4);
+    let frame = Frame::new(camera, env);
+    for _ in 0..60 {
+        scene.capture(&frame, 64, 36).expect("render");
+    }
+    let image = scene.capture(&frame, 960, 540).expect("render");
+    // The side of the plates that faces the camera gets no light. It is three pixels high here, all else is lit.
+    let at = |x: u32, y: u32| f32::from(image.pixel(x, y)[1]);
+    let mut holes = 0;
+    for x in 360..600 {
+        let dark = (240..350).filter(|&y| {
+            let around = at(x, y - 8).min(at(x, y + 8));
+            around > 16.0 && at(x, y) < 0.8 * around
+        });
+        holes += dark.count().saturating_sub(4);
+    }
+    println!("{holes} pixels are holes");
+    assert!(holes < 5, "{holes}");
+}

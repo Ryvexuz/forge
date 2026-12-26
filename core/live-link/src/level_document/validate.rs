@@ -278,7 +278,7 @@ impl LevelDocument {
             return Err(range("mirrors is a share from 0 to 1"));
         }
         if let Some(air) = &world.sky.air {
-            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above])?;
+            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above, air.stars])?;
             if air.dust > 100.0 || air.density > 100.0 {
                 return Err(range(
                     "dust and air are at most 100 times those of a clear day",
@@ -286,6 +286,13 @@ impl LevelDocument {
             }
             if air.clouds > 1.0 {
                 return Err(range("clouds cover a share from 0 to 1"));
+            }
+            if !(100.0..=10_000.0).contains(&air.clouds_from)
+                || !(100.0..=10_000.0).contains(&air.clouds_high)
+            {
+                return Err(range(
+                    "clouds begin at 100 to 10000 metres and are as high as that",
+                ));
             }
             if air.above > 50_000.0 {
                 return Err(range("a level is at most 50000 metres above the sea"));

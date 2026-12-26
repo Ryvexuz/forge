@@ -10,6 +10,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "scene/bounce.rs"]
 mod bounce;
+#[path = "scene/clouds.rs"]
+mod clouds;
 #[path = "scene/decals.rs"]
 mod decals;
 #[path = "scene/eyes.rs"]
@@ -40,10 +42,10 @@ mod particles;
 mod pieces;
 #[path = "scene/plants.rs"]
 mod plants;
-#[path = "scene/temporal.rs"]
-mod temporal;
 #[path = "scene/sky.rs"]
 mod sky;
+#[path = "scene/temporal.rs"]
+mod temporal;
 #[path = "scene/views.rs"]
 mod views;
 
@@ -605,6 +607,7 @@ fn with_busy_frame<T>(draw: impl FnOnce(&Frame) -> T) -> T {
     ];
     let mut environment = Environment::default();
     environment.sky.clouds = Some(Clouds {
+        layer: None,
         color: [0.9; 3],
         cover: 0.6,
     });
@@ -1135,6 +1138,46 @@ fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
     let mut env = sunny(unit([0.0, 1.0, -1.0]), 2.0);
     env.sun.shadow_distance = 400.0;
     small_things_stand_in(env, &[], (0.2, 1));
+}
+
+#[test]
+fn the_shadow_of_a_low_step_has_no_gaps() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(40.0), Mesh::cuboid([5.0, 0.015, 2.0])],
+        materials: vec![grey(0.7, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [0.0, 0.015, -2.0]),
+        ],
+        ..World::default()
+    });
+    // Late in the day, so far away that the shadow is as thin as a line.
+    let mut env = sunny(unit([0.1, 0.2, -1.0]), 6.0);
+    env.sun.shadow_distance = 400.0;
+    env.post.occlusion = 1.0;
+    let mut worst = 0.0_f32;
+    for away in [6.0, 9.0, 12.0] {
+        let camera = Camera::look_at([0.0, 1.7, away], [0.0; 3], 0.5);
+        let image = scene
+            .capture(&Frame::new(camera, env), 640, 480)
+            .expect("render");
+        let lit = mean(&image, 200..440, 300..310)[0];
+        let column = |x: u32| {
+            let dark = (220..260).map(|y| (lit - mean(&image, x..x + 1, y..y + 1)[0]).max(0.0));
+            dark.sum::<f32>()
+        };
+        let dark: Vec<f32> = (200..440).map(column).collect();
+        let average = dark.iter().sum::<f32>() / dark.len() as f32;
+        let off = dark.iter().map(|v| (v - average).abs()).sum::<f32>() / dark.len() as f32;
+        println!(
+            "{away} m: {average:.0} dark, {:.3} off on average",
+            off / average
+        );
+        assert!(average > 0.1 * lit, "no shadow");
+        worst = worst.max(off / average);
+    }
+    assert!(worst < 0.05, "{worst}");
 }
 
 #[test]

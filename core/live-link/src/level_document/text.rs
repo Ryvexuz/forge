@@ -355,7 +355,10 @@ impl Writer {
         for (word, value, usual) in [
             ("density", air.density, usual.density),
             ("clouds", air.clouds, usual.clouds),
+            ("clouds-from", air.clouds_from, usual.clouds_from),
+            ("clouds-high", air.clouds_high, usual.clouds_high),
             ("above", air.above, usual.above),
+            ("stars", air.stars, usual.stars),
         ] {
             if value != usual {
                 line += &format!(" {word} {}", number(value));
@@ -1503,8 +1506,17 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             if line.take("clouds") {
                 air.clouds = line.parse("a share")?;
             }
+            if line.take("clouds-from") {
+                air.clouds_from = line.parse("a number of metres")?;
+            }
+            if line.take("clouds-high") {
+                air.clouds_high = line.parse("a number of metres")?;
+            }
             if line.take("above") {
                 air.above = line.parse("a number of metres")?;
+            }
+            if line.take("stars") {
+                air.stars = line.parse("a strength")?;
             }
             if line.take("land") {
                 air.land = line.floats("a colour")?;

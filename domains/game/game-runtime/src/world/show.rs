@@ -11,8 +11,8 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Adapt, Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed,
-    PointLight, Post, SceneRenderer, Surrounded, Tone,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama,
+    Placed, PointLight, Post, SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 
@@ -40,6 +40,8 @@ const UPLOADS: u64 = 4 << 20;
 /// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
 const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
+/// How much faster it blows where clouds are.
+const ALOFT: f32 = 2.0;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
@@ -608,6 +610,12 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.mirrors = mirrors;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
         cover: air.map_or(0.25, |air| air.clouds),
+        layer: air.map(|air| CloudLayer {
+            from: air.clouds_from,
+            high: air.clouds_high,
+            // It blows harder up there.
+            drift: [x, z].map(|v| v * ALOFT),
+        }),
         ..clouds
     });
     out.sky.air = air.map(|air| gpu::scene::Air {
@@ -615,6 +623,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         dust: air.dust,
         height: air.above,
         land: air.land,
+        stars: air.stars,
         ..gpu::scene::Air::default()
     });
     match picture.fog {

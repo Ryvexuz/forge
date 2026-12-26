@@ -411,6 +411,59 @@ fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut {
     return out;
 }
 
+// A number by chance for each cell, from 0 to 1 (Jarzynski and Olano 2020).
+fn by_chance(cell: vec3<i32>) -> vec4<f32> {
+    var v = vec4<u32>(vec3<u32>(cell + 4096), 7u) * 1664525u + 1013904223u;
+    v = v + v.yzxy * v.wxyz;
+    v = v ^ (v >> vec4<u32>(16u));
+    v = v + v.yzxy * v.wxyz;
+    return vec4<f32>(v >> vec4<u32>(8u)) / 16777216.0;
+}
+
+// The light of the stars that one sees with bare eyes, about 9000 of them all around. They are points, so each
+// spreads its light over a pixel or two however large the picture is.
+fn stars(dir: vec3<f32>) -> vec3<f32> {
+    let side = 44.0;
+    // The side of a cube around the eye, and the place on it.
+    let far = abs(dir);
+    var face = 0;
+    var at = dir.yz / far.x;
+    if (far.y > far.x && far.y >= far.z) {
+        face = 1;
+        at = dir.xz / far.y;
+    } else if (far.z > far.x) {
+        face = 2;
+        at = dir.xy / far.z;
+    }
+    let front = dir[face] > 0.0;
+    let spread = max(g.right.w * 0.8, 0.0004);
+    var light = vec3<f32>(0.0);
+    let cell = floor(at * side - 0.5);
+    for (var i = 0; i < 4; i = i + 1) {
+        let c = cell + vec2<f32>(f32(i & 1), f32(i >> 1u));
+        let dice = by_chance(vec3<i32>(vec2<i32>(c), face * 2 + i32(front)));
+        // In the middle half of the cell, so that four cells are enough to find it.
+        let place = (c + 0.25 + 0.5 * dice.xy) / side;
+        var to = vec3<f32>(select(-1.0, 1.0, front), place);
+        if (face == 1) {
+            to = to.yxz;
+        } else if (face == 2) {
+            to = to.yzx;
+        }
+        let off = distance(normalize(to), dir) / spread;
+        if (off > 3.0) {
+            continue;
+        }
+        // For each that is ten times as bright there are ten times as few.
+        let bright = 0.006 / (0.004 + dice.z);
+        let warm = mix(vec3<f32>(1.0, 0.78, 0.6), vec3<f32>(0.72, 0.84, 1.0), dice.w);
+        light = light + warm * (bright * exp(-off * off));
+    }
+    // One that covers more of the picture gives each part of it less.
+    let share = 0.0006 / spread;
+    return light * share * share * g.glow.w;
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let dir = normalize(in.ray);
@@ -426,7 +479,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let sky = air(dir);
     var shown = sky.rgb;
     var cover = 0.0;
-    if (g.cloud.w > 0.0 && dir.y > 0.015) {
+    if (!has_clouds() && g.cloud.w > 0.0 && dir.y > 0.015) {
         // Noise on a curved shell, which bounds foreshortening near the horizon.
         let k = 1.0 / (dir.y + 0.16);
         let at = dir.xz * k;
@@ -446,6 +499,19 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
             cover * 0.78);
     }
     var color = to_linear(shown);
+    var through = 1.0 - 0.9 * cover;
+    if (is_computed() && g.glow.w > 0.0 && dir.y > -g.below.w) {
+        // Eyes do not see them in front of a bright sky, and low down the air takes most of them.
+        let dim = clamp(1.0 - dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)) * 50.0, 0.0, 1.0);
+        if (dim > 0.0) {
+            color = color + stars(dir) * (dim * dim * smoothstep(0.0, 0.25, dir.y) * through);
+        }
+    }
+    if (has_clouds()) {
+        let clouds = clouds_along(dir);
+        color = color * clouds.a + clouds.rgb;
+        through = clouds.a;
+    }
 
     if (is_computed()) {
         // As large as it is. The land hides it.
@@ -454,7 +520,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let disc = 1.0 - smoothstep(g.haze.w - edge, g.haze.w + edge, off);
         let rim = sqrt(max(1.0 - off * off / (g.haze.w * g.haze.w), 0.0));
         let above = f32(dir.y > -g.below.w);
-        color = color + g.sun_color.rgb * (g.sun_color.w * disc * above * (0.4 + 0.6 * rim) * (1.0 - 0.9 * cover));
+        color = color + g.sun_color.rgb * (g.sun_color.w * disc * above * (0.4 + 0.6 * rim) * through);
     } else if (g.sun_color.w > 0.0) {
         // The disc is larger than life. Its light is what the bloom picks up.
         let off = distance(dir, g.sun_dir.xyz);
