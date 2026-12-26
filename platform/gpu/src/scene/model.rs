@@ -4,6 +4,7 @@ use super::{Rows, Vec3, cross, dot, sub, unit};
 use mediaio::image::{Image, SampleFormat};
 use mediaio::limits::DecodeLimits;
 use mediaio::{jpeg::decode_jpeg, png::decode_png};
+use picture_blocks::Kind;
 use scene::gltf::{GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo};
 use std::collections::BTreeMap;
 
@@ -565,11 +566,18 @@ pub(super) fn maps_of(m: &GlbMaterial) -> [Option<GlbTextureInfo>; 19] {
     ]
 }
 
-/// Which of [`maps_of`] hold colours, stored in sRGB. The rest are plain numbers.
-pub(super) const COLORED: [bool; 19] = {
-    let mut out = [false; 19];
-    (out[0], out[4], out[6], out[10], out[18]) = (true, true, true, true, true);
-    out
+/// What each of [`maps_of`] holds. Shaders read only the red channel of those that are single.
+pub(super) const KINDS: [Kind; 19] = {
+    use Kind::{Color, Numbers, Relief, Single};
+    [
+        Color, Numbers, Relief, Single, Color, // the core of glTF
+        Numbers, Color, // specular
+        Single, Numbers, Relief, // coat
+        Color, Numbers, // sheen
+        Single, Numbers, Numbers, // through, thickness, grain
+        Single, Numbers, // film
+        Numbers, Color, // leaf
+    ]
 };
 
 /// A copy in which every triangle has corners and a normal of its own, as glTF asks for when a

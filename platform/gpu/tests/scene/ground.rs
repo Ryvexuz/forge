@@ -5,7 +5,7 @@ use gpu::scene::{
     WIDE_TILE_POINTS, WideGround, WideTile, WideTileData,
 };
 
-fn hills(columns: u32, rows: u32, spacing: f32) -> Vec<f32> {
+pub(super) fn hills(columns: u32, rows: u32, spacing: f32) -> Vec<f32> {
     let height = |i: u32| {
         let x = (i % columns) as f32 * spacing;
         let z = (i / columns) as f32 * spacing;
@@ -14,7 +14,7 @@ fn hills(columns: u32, rows: u32, spacing: f32) -> Vec<f32> {
     (0..columns * rows).map(height).collect()
 }
 
-fn ground<'a>(columns: u32, rows: u32, spacing: f32, heights: &'a [f32]) -> Ground<'a> {
+pub(super) fn ground<'a>(columns: u32, rows: u32, spacing: f32, heights: &'a [f32]) -> Ground<'a> {
     Ground {
         center: [0.0; 3],
         size: [(columns - 1) as f32 * spacing, (rows - 1) as f32 * spacing],
@@ -35,7 +35,7 @@ fn flat(tint: Vec3) -> GroundLayer<'static> {
 }
 
 /// Mean and largest difference between two images, in steps of 255.
-fn gap(a: &CapturedImage, b: &CapturedImage) -> (f64, u8) {
+pub(super) fn gap(a: &CapturedImage, b: &CapturedImage) -> (f64, u8) {
     let each = a.rgba.iter().zip(&b.rgba).map(|(a, b)| a.abs_diff(*b));
     let sum: f64 = each.clone().map(f64::from).sum();
     (sum / a.rgba.len() as f64, each.max().unwrap_or(0))

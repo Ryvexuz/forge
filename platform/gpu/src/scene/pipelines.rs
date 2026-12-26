@@ -1387,32 +1387,6 @@ impl ModelPipelines {
             ..texture("model picture", extent(width, height, 1), format, levels)
         })
     }
-
-    /// Makes a texture with all its levels from RGBA pixels.
-    pub(super) fn upload(
-        &self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        (width, height): (u32, u32),
-        format: wgpu::TextureFormat,
-        rgba: &[u8],
-    ) -> wgpu::TextureView {
-        let made = Self::picture(&ctx.device, (width, height), format);
-        ctx.queue.write_texture(
-            made.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            extent(width, height, 1),
-        );
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        self.halve(ctx, layouts, &mut encoder, &made);
-        crate::submit(&ctx.queue, Some(encoder.finish()));
-        made.create_view(&Default::default())
-    }
 }
 
 /// Draw height fields.
