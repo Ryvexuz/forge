@@ -644,6 +644,12 @@ fn regained(f0: vec3<f32>, table: vec2<f32>) -> vec3<f32> {
     return 1.0 + f0 * (1.0 / max(table.x + table.y, 0.05) - 1.0);
 }
 
+// Share of what relief turns this way that the eye sees, against a surface without relief. What it turns away
+// from the eye lies behind what it turns towards it, and has no highlight to show.
+fn relief_seen(normal: vec3<f32>, face: vec3<f32>, view: vec3<f32>) -> f32 {
+    return clamp((dot(normal, view) + 0.02) / (max(dot(face, view), 0.0) + 0.02), 0.0, 1.0);
+}
+
 // Share of even light that leaves after more than one bounce.
 fn scattered_again(f0: vec3<f32>, table: vec2<f32>) -> vec3<f32> {
     let lost = 1.0 - table.x - table.y;
@@ -691,12 +697,12 @@ fn reflect_light(s: Lit, ray: Ray, boost: vec3<f32>) -> vec3<f32> {
 }
 
 // Highlight of the light nearby.
-fn nearby_shine(near: Nearby, s: Lit, boost: vec3<f32>) -> vec3<f32> {
+fn nearby_shine(near: Nearby, s: Lit, once: vec3<f32>, boost: vec3<f32>) -> vec3<f32> {
     var share = one_sided(near, s.alpha);
     if (share > 0.0) {
         // Probes see all but small things that glow.
-        let once = max(s.f0.r, max(s.f0.g, s.f0.b));
-        share = share * (1.0 - by_sight(sqrt(s.alpha), once) * near.wide);
+        let most = max(s.f0.r, max(s.f0.g, s.f0.b));
+        share = share * (1.0 - by_sight(sqrt(s.alpha), most) * near.wide);
     }
     let way = near.lean / max(length(near.lean), 1e-6);
     let n_dot_l = dot(s.normal, way);
@@ -708,8 +714,11 @@ fn nearby_shine(near: Nearby, s: Lit, boost: vec3<f32>) -> vec3<f32> {
     let h = normalize(way + s.view);
     let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
     let shine = ggx_d(s.normal, h, alpha) * smith_v(n_dot_l, s.n_dot_v, alpha);
+    // Seen edge on, a surface would send all of it on if it came from one point. What is wide looks no brighter
+    // in it than it is, times what the surface reflects of light from everywhere.
+    let bright = 1.0 / max(near.wide * max(n_dot_l, 0.4 * sqrt(near.wide)), 1e-4);
     // The light that arrives here has the cosine in it.
-    return near.light.rgb * f * boost * ((1.0 + dot(near.lean, s.normal)) * PI * share * shine);
+    return near.light.rgb * min(f * (PI * shine), once * bright) * boost * ((1.0 + dot(near.lean, s.normal)) * share);
 }
 
 // Angle between two directions over its sine, times their cross product (Heitz et al. 2016).

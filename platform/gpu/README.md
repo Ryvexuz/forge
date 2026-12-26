@@ -459,6 +459,38 @@ in the wood at noon. A frame that makes all at once, after a sudden change, does
 | [Unreal's volumetric clouds](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine) | Rays for each view at a quarter to all of its size, from materials that can be anything; shade from maps | The page gives no cost |
 | [Unity's volumetric clouds](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-realistic-clouds-volumetric-clouds.html) | Clouds with shade that one can fly through, in its high definition renderer | The page gives no cost |
 
+## Grass
+
+A meadow is a list of roots, about one for every blade that a level paints. The graphics card makes grass of
+them for each picture, after [Ghost of Tsushima](https://gdcvault.com/play/1027214):
+a compute pass (`grass.wgsl`) finds the roots in view, lets blades grow from them and writes one draw for each of
+eight rings around the eye.
+
+- Near the eye a root has up to four thin blades, and from where one is about two pixels wide, fewer and wider
+  ones. From 0.01 to 0.14 metres a pixel they send back as much light, within 25 %. Further out only some of the
+  roots have one.
+- Blades that are 150 pixels tall have seven rows of vertices, and those of less than nine pixels are one
+  triangle. All of them cover the same share of what the full shape would.
+- They stand in tufts that lean one way, bend in the wind, and some are dry.
+- Sun, lamps and bounced light are found once for a root. Only the nearest ring is lit for each pixel.
+- `Quality::plants` takes away roots and blades alike.
+- Grass casts no shadow, and the ground below it gets the light of open ground. What it knows of bounced light
+  is what the picture showed there last, or probes where something is in front.
+
+`tests/scene/plants.rs` checks how much light it sends back from near and far, and `tests/scene/temporal.rs` that it
+moves in the wind without a blur.
+
+On an integrated Radeon 740M at 1920 × 1080 with everything at `high`, growing takes 1.5 to 1.9 ms where grass fills the
+view. Drawing a field of it takes 5 to 6 ms more than the bare ground, and the same as the earlier grass that had
+one wide blade for each root. With temporal smoothing it is less than half of that. Nearly all of it is the cost
+of thin things in depth with four samples; the order in which the rings are drawn makes no difference.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | Roots from the level, blades from a compute pass, lit once a root | Shadows of blades, and grass that gives way to feet |
+| Ghost of Tsushima | Blades from a compute pass for tiles around the eye. Second-hand accounts say about 83,000 of them in 2.5 ms on a PlayStation 4 | The talk itself was not at hand to check that |
+| [Unreal's landscape grass](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Landscape/FGrassVariety) | Copies of meshes that the material of a landscape places | Blades that are made as they are needed; the page gives no cost |
+
 ## Exposure
 
 Light has no upper end, and a screen has. Three steps bring one to the other:

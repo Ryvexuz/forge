@@ -145,14 +145,14 @@ pub(super) fn meadows(blades: &[Blade]) -> Result<Vec<Meadow>, String> {
 pub(super) type DrawnBlade = [u32; 8];
 
 /// Rows of vertices over the root, for blades that are large in the picture and for smaller ones.
-pub(super) const ROWS: [u32; 3] = [4, 2, 1];
+pub(super) const ROWS: [u32; 4] = [7, 4, 2, 1];
 /// Which of them the blades of each ring around the eye have.
-const FORMS: [usize; 8] = [0, 0, 0, 1, 1, 1, 2, 2];
+const FORMS: [usize; 8] = [0, 1, 1, 1, 1, 2, 2, 3];
 /// So many pixels high the tallest blade is where a ring ends. grass.wgsl has the same numbers, and those
 /// after them.
 const RINGS: [f32; 7] = [150.0, 90.0, 55.0, 36.0, 24.0, 15.0, 9.0];
-/// Metres that a pixel shows where a root still has all its blades.
-const FINE: f32 = 0.0055;
+/// Half the width of a blade at a distance, in pixels.
+const WIDE: f32 = 1.1;
 /// Blades that a root has at most.
 const MOST: f32 = 4.0;
 /// How much taller than it is said to be a blade can come out, with how far it leans.
@@ -313,7 +313,8 @@ impl Grass {
         let mut room = [0_u64; 8];
         for patch in patches {
             let [near, far] = [patch.away, patch.away + patch.deep].map(|d| pixel(d).max(1e-6));
-            let many = (MOST * FINE / near).min(most).ceil() as u64;
+            let thin = 0.0024 + 0.009 * patch.tallest;
+            let many = (MOST * thin / (WIDE * near) + 0.2).min(most).ceil() as u64;
             let ring = |pixel: f32| RINGS.iter().filter(|r| patch.tallest < **r * pixel).count();
             for room in &mut room[ring(near)..=ring(far)] {
                 *room += u64::from(patch.count) * many;
@@ -398,7 +399,11 @@ impl Grass {
     }
 
     /// Draws what [`Grass::grow`] has found.
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass, forms: &[wgpu::RenderPipeline; 3]) {
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        forms: &[wgpu::RenderPipeline; ROWS.len()],
+    ) {
         let Some(room) = &self.room else { return };
         let size = size_of::<DrawnBlade>() as u64;
         for (ring, form) in FORMS.into_iter().enumerate() {

@@ -18,8 +18,8 @@ struct Job {
 @group(3) @binding(1) var<storage, read_write> draws: array<atomic<u32>, 32>;
 @group(3) @binding(2) var<uniform> job: Job;
 
-// Metres that a pixel shows where a root still has all its blades.
-const FINE: f32 = 0.0055;
+// Half the width of a blade at a distance, in pixels: there are as many as that leaves room for.
+const WIDE: f32 = 1.1;
 // Blades that a root has at most, at full quality.
 const ALL: f32 = 4.0;
 // Where a ring ends: so many pixels high the tallest blade is there.
@@ -112,18 +112,23 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     // How large a pixel is there decides how many blades stand for it, and how simple they are.
     let pixel = widened(dist) * g.right.w;
     // Beyond where one is left, only some of the roots have it.
-    let many = clamp(ALL * FINE / pixel, 0.3, job.most);
+    let thin = 0.0024 + 0.009 * size.y;
+    let many = clamp(ALL * thin / (WIDE * pixel), 0.05, job.most);
     var ring = 0u;
     for (var i = 0u; i < 7u; i = i + 1u) {
         ring = ring + u32(job.tallest < RINGS[i] * pixel);
     }
-    let half_width = (0.0024 + 0.009 * size.y) * pow(ALL / many, 0.75);
+    // Together they cover as much as all of them would. All but the first are 0.85 times as tall on average.
+    var half_width = thin * (0.15 + 0.85 * ALL) / min(many, 0.15 + 0.85 * many);
+    // Those seen from the side are wider than they are, see `blade_at`. This is by how much on average.
+    let least = min(LEAST * pixel / half_width, 1.0);
+    half_width = half_width / (sqrt(1.0 - least * least) + least * asin(least));
     let own = shape.x * 6.2832;
-    for (var i = 0u; f32(i) < many; i = i + 1u) {
+    for (var i = 0u; f32(i) < min(many + 0.2, job.most); i = i + 1u) {
         let luck = dice(vec3<u32>(roots[at], roots[at + 2u], i));
         let more = dice(vec3<u32>(roots[at + 2u], i, roots[at]));
-        // More come up as one gets nearer.
-        let there = smoothstep(0.0, 0.4, many - f32(i) - 0.6 * more.x);
+        // More come up as one gets nearer, together as much of them as there should be.
+        let there = smoothstep(0.0, 0.4, many - f32(i) - more.x + 0.2);
         if (there <= 0.0) {
             continue;
         }
@@ -150,7 +155,7 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
             foot_bits.x, foot_bits.y, foot_bits.z,
             pack4x8unorm(vec4<f32>(fract(yaw / 6.2832 + 1.0), shape.y, 0.5 + 0.5 * min(leans, 1.0), sun)),
             pack4x8unorm(vec4<f32>(tint.rgb * sqrt(dry * shade), 1.0)),
-            pack2x16float(vec2<f32>(height, half_width * (0.75 + 0.5 * luck.y) * there)),
+            pack2x16float(vec2<f32>(height, half_width * (0.75 + 0.5 * luck.y))),
             ambient, lit);
     }
 }

@@ -453,7 +453,7 @@ pub(super) struct Pipelines {
     pub shape: [wgpu::RenderPipeline; 2],
     /// Edges of meshes, where the graphics card can draw them.
     pub wire: Option<wgpu::RenderPipeline>,
-    pub blades: [wgpu::RenderPipeline; 3],
+    pub blades: [wgpu::RenderPipeline; ROWS.len()],
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
     pub resolve: wgpu::RenderPipeline,
@@ -467,7 +467,7 @@ pub(super) struct Pipelines {
 
 pub(super) struct Adding {
     /// Where blades of grass were in the last picture.
-    pub blades: [wgpu::RenderPipeline; 3],
+    pub blades: [wgpu::RenderPipeline; ROWS.len()],
     pub past: wgpu::RenderPipeline,
     pub upscale: wgpu::RenderPipeline,
 }
@@ -534,6 +534,7 @@ pub(super) const SHADERS: [(&str, &str); 38] = [
             "light.wgsl",
             "mirrors.wgsl",
             "bright.wgsl",
+            "blade.wgsl",
             "grass.wgsl"
         ),
     ),
@@ -1139,12 +1140,12 @@ impl Pipelines {
             blades: ROWS.map(|rows| {
                 Recipe {
                     label: "grass",
-                    vertex: if rows > 2 {
+                    vertex: if rows > 4 {
                         "vs_blade"
                     } else {
                         "vs_blade_small"
                     },
-                    fragment: Some(if rows > 2 {
+                    fragment: Some(if rows > 4 {
                         "fs_blade"
                     } else {
                         "fs_blade_small"

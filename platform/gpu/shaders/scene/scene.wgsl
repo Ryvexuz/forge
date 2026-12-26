@@ -33,7 +33,7 @@ struct MeshOut {
     // The depth pass has to land on exactly the same values.
     @invariant @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,      // as in model.wgsl
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) material: u32,

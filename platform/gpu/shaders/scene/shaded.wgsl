@@ -32,7 +32,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
     let roughness = sqrt(s.alpha);
     let table = split_at(roughness, s.n_dot_v).xy;
-    let boost = regained(s.f0, table);
+    let boost = regained(s.f0, table) * relief_seen(s.normal, b.face, s.view);
 
     let near = nearby(clip, pos);
     let turn = turn_at(clip.xy);
@@ -70,5 +70,5 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
     return color + mirror * once + around * (again + s.albedo * (1.0 - plain))
-        + nearby_shine(near, s, boost) * open;
+        + nearby_shine(near, s, once, boost) * open;
 }

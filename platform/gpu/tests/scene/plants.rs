@@ -586,6 +586,65 @@ fn grass_comes_in_patches_and_thins_with_distance() {
     assert_eq!(poor, [2560, counts[2].min(2560), 0]);
 }
 
+/// Far away a root has fewer blades, which are wider by as much.
+#[test]
+fn far_grass_covers_as_much_with_fewer_blades() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(60.0)],
+        materials: vec![grey(0.0, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let light: [f32; 256] = std::array::from_fn(|value| super::bounce::light_of(value as f32));
+    let blades: Vec<Blade> = (0..6400)
+        .map(|i| Blade {
+            root: [
+                (i % 80) as f32 * 0.4 - 16.0 + 0.13 * (i % 3) as f32,
+                0.0,
+                (i / 80) as f32 * 0.4 - 16.0 + 0.11 * (i % 7) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.3 * (i as f32 * 1.7).sin(),
+            color: [0.1, 0.6, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 1000.0, 1.0).unwrap();
+    let mut worst = 0.0_f32;
+    // Pixels of 0.01 to 0.14 metres. In a game they get that large at 170 metres.
+    for (away, sides) in [
+        (12.0_f32, &[640, 320, 160][..]),
+        (25.0, &[640, 320, 160]),
+        (45.0, &[640, 320]),
+    ] {
+        // From all sides, and from so high up that hardly any blade hides another.
+        let mut look = |side: u32| {
+            let mut share = 0.0;
+            for turn in 0..8 {
+                let (sin, cos) = (turn as f32 * 0.8).sin_cos();
+                let camera = looking([away * sin, 0.8 * away, away * cos], [0.0; 3]);
+                let frame = Frame {
+                    meadows: &[&meadow],
+                    ..Frame::new(camera, day())
+                };
+                let image = scene.capture(&frame, side, side).expect("capture");
+                let green = |p: &[u8; 4]| light[usize::from(p[1])] - light[usize::from(p[0])];
+                let all = image.rgba.as_chunks::<4>().0.iter().map(green);
+                share += all.sum::<f32>() / (8 * side * side) as f32;
+            }
+            share
+        };
+        let fine = look(1280);
+        for &side in sides {
+            let coarse = look(side);
+            println!("{away} m: {coarse:.4} with {side} pixels, {fine:.4} with 1280");
+            worst = worst.max((coarse / fine - 1.0).abs());
+        }
+    }
+    assert!(worst < 0.25, "{worst}");
+}
+
 /// A field with 100 roots on each square metre. With `PICTURES` set to a folder it is also saved there.
 #[test]
 #[ignore = "measures"]

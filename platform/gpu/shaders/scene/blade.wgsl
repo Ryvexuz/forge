@@ -5,6 +5,8 @@
 
 // Rows of vertices over the root, the last of which is the tip.
 override blade_rows: f32 = 4.0;
+// Half the width of a blade at least, in pixels.
+const LEAST: f32 = 0.55;
 
 // How far it leans at the tip, by itself and in the wind of that moment.
 fn blade_lean(root: vec3<f32>, shape: vec4<f32>, seconds: f32) -> vec3<f32> {
@@ -23,7 +25,9 @@ fn blade_across(shape: vec4<f32>) -> vec3<f32> {
 // How far up a vertex is, and which side of the blade it is on. The last one is the tip.
 fn blade_vertex(index: u32, rows: f32) -> vec2<f32> {
     let along = f32(index / 2u) / rows;
-    let wide = (0.65 + 0.7 * along) * (1.0 - along * along * along);
+    // Fewer rows cut off more of the shape. They cover as much with this.
+    let whole = select(select(select(1.0, 1.025, rows < 7.0), 1.15, rows < 4.0), 2.12, rows < 2.0);
+    let wide = whole * (0.65 + 0.7 * along) * (1.0 - along * along * along);
     return vec2<f32>(along, select(1.0, -1.0, (index & 1u) == 0u) * wide);
 }
 
@@ -31,7 +35,7 @@ fn blade_at(root: vec3<f32>, shape: vec4<f32>, size: vec2<f32>, vertex: vec2<f32
     -> vec3<f32> {
     let across = blade_across(shape);
     // Never much thinner than a pixel, so that far blades and those seen from the side do not sparkle.
-    let least = widened(looks_away(distance(g.eye.xyz, root))) * g.right.w * 0.55;
+    let least = widened(looks_away(distance(g.eye.xyz, root))) * g.right.w * LEAST;
     let side = normalize(g.right.xyz);
     let faces = dot(across, side);
     let wide = across * size.y

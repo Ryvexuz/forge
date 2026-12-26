@@ -74,8 +74,10 @@ struct ModelOut {
     // The depth pass has to land on exactly the same values.
     @invariant @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) tangent: vec4<f32>,
+    // At an outline the middle of a pixel can lie beside the triangle. Taken there, a normal would turn away
+    // from the eye, and mirror the sky.
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
+    @location(2) @interpolate(perspective, centroid) tangent: vec4<f32>,
     @location(3) uv: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
@@ -421,7 +423,10 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let near = nearby(in.clip, in.world);
     let mirror_dir = reflect(-s.view, mirror_normal);
     let table = split_at(roughness, s.n_dot_v).xy;
-    let boost = regained(s.f0, table);
+    var boost = regained(s.f0, table);
+    if (!has(LEAF)) {
+        boost = boost * relief_seen(s.normal, smooth_normal, s.view);
+    }
     var color = vec3<f32>(0.0);
     var fuzz_light = vec3<f32>(0.0);
     var coat_light = vec3<f32>(0.0);
@@ -523,7 +528,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         glossy = same * same;
     }
     color = color + mirror * once + around * again + s.albedo * left * around
-        + nearby_shine(near, s, boost * glossy) * open;
+        + nearby_shine(near, s, once, boost * glossy) * open;
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
@@ -566,7 +571,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect,
             narrowed(c.n_dot_v, open, coat_rough), once);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
-            + coat * (coat_light + glow * once + nearby_shine(near, c, vec3<f32>(1.0)) * open);
+            + coat * (coat_light + glow * once + nearby_shine(near, c, once, vec3<f32>(1.0)) * open);
     }
     return vec4<f32>(stored(hazed(color, in.world) * alpha, in.clip.xy), alpha);
 }

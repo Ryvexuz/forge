@@ -1090,6 +1090,106 @@ fn mirrored_models_keep_their_outside() {
     assert!(apart < as_is.rgba.len() / 100, "{apart} values apart");
 }
 
+/// A trunk with bright walls further back on both sides, which only its outline mirrors.
+#[test]
+fn the_outline_of_a_trunk_shines_no_more_than_the_light_on_it() {
+    let _gpu = serial();
+    let sides = 24;
+    let mut trunk = Mesh::default();
+    for side in 0..=sides {
+        let round = side as f32 / sides as f32;
+        let (z, x) = (2.0 * PI * round).sin_cos();
+        for (y, down) in [(1.5, 0.0), (-1.5, 1.0)] {
+            let mut corner = Vertex::new([0.3 * x, y, 0.3 * z], [x, 0.0, z]);
+            corner.uv = [round, down];
+            trunk.vertices.push(corner);
+        }
+        if side < sides {
+            let a = 2 * side;
+            trunk.indices.extend([a, a + 2, a + 1, a + 2, a + 3, a + 1]);
+        }
+    }
+    let texels: Vec<[u8; 4]> = (0..256 * 256)
+        .map(|i| {
+            let (x, y) = ((i % 256) as f32, (i / 256) as f32);
+            let lean = 0.7 * ((x + 6.0 * (y * 0.1).sin()) * PI / 4.0).sin();
+            let to = |v: f32| (v * 127.5 + 127.5).round() as u8;
+            [to(lean), 128, to((1.0 - lean * lean).sqrt()), 255]
+        })
+        .collect();
+    let mut wall = grey(0.0, 1.0);
+    wall.surface.emissive = [20.0; 3];
+    let mut scene = capture(&World {
+        meshes: vec![Mesh::cuboid([3.0, 3.0, 0.1])],
+        materials: vec![wall],
+        instances: vec![
+            Instance::at(0, 0, [6.0, 0.0, -5.0]),
+            Instance::at(0, 0, [-6.0, 0.0, -5.0]),
+        ],
+        ..World::default()
+    });
+    exactly(&mut scene);
+    let mut env = dark();
+    env.bounce = 1.0;
+    let camera = Camera::look_at([0.0, 0.0, 4.0], [0.0; 3], 0.4);
+    let light: [f32; 256] = std::array::from_fn(|value| super::bounce::light_of(value as f32));
+    let shines = |scene: &mut SceneCapture, depth: f32| {
+        let material = format!(
+            r#"{{"normalTexture":{{"index":0,"scale":{depth:?}}},"pbrMetallicRoughness":{{
+            "baseColorFactor":[0.05,0.05,0.05,1],"metallicFactor":0,"roughnessFactor":0.9}}}}"#
+        );
+        let mut file = File::new(&trunk, &material);
+        file.image(256, &texels, 9729);
+        let trunk = scene.renderer_mut().add_model(&file.read()).expect("model");
+        let models = [Placed::new(trunk, HERE)];
+        let frame = Frame {
+            models: &models,
+            backdrop: Backdrop::Clear,
+            ..Frame::new(camera, env)
+        };
+        for _ in 0..60 {
+            scene.capture(&frame, 64, 64).expect("render");
+        }
+        let image = scene.capture(&frame, 512, 512).expect("render");
+        scene.renderer_mut().remove_model(trunk);
+        move |x: u32, y: u32| light[usize::from(image.pixel(x, y)[1])]
+    };
+    // What a sum over the light of both walls says about a smooth trunk.
+    let smooth = shines(&mut scene, 0.0);
+    let mut brightest = 0.0_f32;
+    for x in [339_u32, 345, 349] {
+        let across = ((x as f32 + 0.5) / 256.0 - 1.0) * 0.2_f32.tan();
+        let ray = unit([across, 0.0, -1.0]);
+        let b = 4.0 * ray[2];
+        let far = -b - (b * b - 16.0 + 0.09).sqrt();
+        let p = [ray[0] * far, 0.0, 4.0 + ray[2] * far];
+        let (n, v) = (unit(p), ray.map(|c| -c));
+        let expected = over_all(n, v, |l| {
+            let far = (-4.9 - p[2]) / l[2].min(-1e-6);
+            let (x, y) = ((p[0] + l[0] * far).abs(), (l[1] * far).abs());
+            if l[2] < 0.0 && (3.0..9.0).contains(&x) && y < 3.0 {
+                20.0 * reflect(n, v, l, [0.05; 3], 0.0, 0.9)[0]
+            } else {
+                0.0
+            }
+        });
+        let got = (250..262).map(|y| smooth(x, y)).sum::<f32>() / 12.0;
+        println!("column {x}: {got:.3}, and {expected:.3} by the sum");
+        assert!((0.4..1.1).contains(&(got / expected)), "{got} {expected}");
+        brightest = brightest.max(expected);
+    }
+    // Grooves turn some of it to the walls and some away from the eye, which does not see that then.
+    let grooved = shines(&mut scene, 1.0);
+    let mut seen: Vec<f32> = (40..472)
+        .flat_map(|y| (161..181).chain(331..351).map(move |x| (x, y)))
+        .map(|(x, y)| grooved(x, y))
+        .collect();
+    seen.sort_by(f32::total_cmp);
+    let spots = seen[seen.len() * 99 / 100];
+    println!("the brightest spots with grooves: {spots:.3}");
+    assert!(spots < 1.1 * brightest, "{spots} {brightest}");
+}
+
 #[test]
 fn the_film_curve_gives_its_published_colours() {
     let _gpu = serial();
