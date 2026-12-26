@@ -310,8 +310,25 @@ pub fn discover_dx12_compiler() -> wgpu::Dx12Compiler {
     discover_dx12_compiler_from_choice(env_choice.as_deref())
 }
 
-pub(crate) fn wgpu_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
-    let shader_compiler = discover_dx12_compiler();
+/// Whether a DX12 adapter has to use FXC because no compiler was asked for in
+/// `WGPU_DX12_COMPILER`. Microsoft's software renderer spends over an hour on the first
+/// dispatch of the path tracer as DXC compiles it, and seconds as FXC does.
+#[must_use]
+pub fn dx12_needs_fxc(
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    name: &str,
+    choice: Option<&str>,
+) -> bool {
+    backend == wgpu::Backend::Dx12
+        && is_software_adapter_info(device_type, name)
+        && choice.is_none_or(|c| c.trim().is_empty())
+}
+
+pub(crate) fn wgpu_instance_descriptor(
+    backends: wgpu::Backends,
+    shader_compiler: wgpu::Dx12Compiler,
+) -> wgpu::InstanceDescriptor {
     let mut flags = wgpu::InstanceFlags::from_env_or_default();
     // Under DX12 DynamicDxc, `InstanceFlags::DEBUG` injects `DXC_ARG_SKIP_OPTIMIZATIONS` (-Od),
     // which causes unoptimized DXIL alloca/control-flow blowup in `d3d10warp.dll`.
@@ -595,8 +612,12 @@ pub(crate) fn default_desktop_backends() -> wgpu::Backends {
 }
 
 pub(crate) fn shared_wgpu_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    wgpu_instance_with(backends, discover_dx12_compiler())
+}
+
+fn wgpu_instance_with(backends: wgpu::Backends, compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
     ensure_vulkan_naga_spv_filter();
-    wgpu::Instance::new(wgpu_instance_descriptor(backends))
+    wgpu::Instance::new(wgpu_instance_descriptor(backends, compiler))
 }
 
 /// Options governing [`GpuContext`] creation and shared-context compatibility matching.
@@ -829,10 +850,7 @@ impl GpuContext {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ctx, surf) = Self::init_locked(
             options,
-            Some(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(raw_display_handle),
-                raw_window_handle,
-            }),
+            Some((raw_display_handle, raw_window_handle)),
             false,
         )?;
         Ok((ctx, surf.expect("surface requested")))
@@ -840,7 +858,7 @@ impl GpuContext {
 
     fn init_locked(
         options: GpuContextOptions,
-        surface_target: Option<wgpu::SurfaceTargetUnsafe>,
+        window: Option<(wgpu::rwh::RawDisplayHandle, wgpu::rwh::RawWindowHandle)>,
         force_software_fallback: bool,
     ) -> Result<(Self, Option<wgpu::Surface<'static>>), GpuError> {
         let env_backends = wgpu::Backends::from_env();
@@ -860,26 +878,43 @@ impl GpuContext {
                 (default_desktop_backends(), false, BackendKind::Vulkan)
             };
 
-        let instance = shared_wgpu_instance(backends);
-        let surface = match surface_target {
-            Some(target) => {
-                // SAFETY: caller upholds SurfaceTargetUnsafe validity.
-                let surf = unsafe { instance.create_surface_unsafe(target) }
-                    .map_err(|e| GpuError::RequestDevice(format!("create_surface failed: {e}")))?;
-                Some(surf)
-            }
-            None => None,
+        let open = |compiler: wgpu::Dx12Compiler| {
+            let instance = wgpu_instance_with(backends, compiler);
+            let surface = match window {
+                Some((raw_display_handle, raw_window_handle)) => {
+                    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                        raw_display_handle: Some(raw_display_handle),
+                        raw_window_handle,
+                    };
+                    // SAFETY: the caller keeps both handles valid for as long as the surface.
+                    let surf = unsafe { instance.create_surface_unsafe(target) }.map_err(|e| {
+                        GpuError::RequestDevice(format!("create_surface failed: {e}"))
+                    })?;
+                    Some(surf)
+                }
+                None => None,
+            };
+            let adapter = select_adapter(
+                &instance,
+                backends,
+                explicit_backend_selection,
+                surface.as_ref(),
+                fallback_backend,
+                options.require_hardware,
+                force_software_fallback,
+            )?;
+            Ok::<_, GpuError>((instance, surface, adapter))
         };
 
-        let adapter = select_adapter(
-            &instance,
-            backends,
-            explicit_backend_selection,
-            surface.as_ref(),
-            fallback_backend,
-            options.require_hardware,
-            force_software_fallback,
-        )?;
+        let mut opened = open(discover_dx12_compiler())?;
+        let info = opened.2.get_info();
+        let choice = std::env::var("WGPU_DX12_COMPILER").ok();
+        if dx12_needs_fxc(info.backend, info.device_type, &info.name, choice.as_deref()) {
+            // The compiler belongs to the instance, so open everything again.
+            drop(opened);
+            opened = open(wgpu::Dx12Compiler::Fxc)?;
+        }
+        let (instance, surface, adapter) = opened;
 
         let raw_info = adapter.get_info();
         let adapter_info = summarize_adapter(fallback_backend, &raw_info);
