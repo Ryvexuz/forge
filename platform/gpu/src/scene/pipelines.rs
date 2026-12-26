@@ -22,8 +22,8 @@ pub(super) const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm
 /// Particles add up here before they go over the scene, so that rounding does not add up as well.
 pub(super) const VEIL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// Open share and view distance of screen-space occlusion.
-pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// Open share, view distance and what small things leave of the sun.
+pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const SAMPLES: u32 = 4;
 /// How far each pixel has come since the last picture, how much of the history holds, and distance.
 /// For things that move by themselves how far they have come and the distance they had.
@@ -93,12 +93,16 @@ impl<T> Each<T> {
 #[derive(Clone)]
 pub(super) struct Layouts {
     pub caster: wgpu::BindGroupLayout,
+    /// How a shadow map moves on, and what it held.
+    pub kept: wgpu::BindGroupLayout,
     pub frame: wgpu::BindGroupLayout,
     /// Just the globals. The depth pass cannot read the occlusion that is made from it.
     pub globals: wgpu::BindGroupLayout,
     pub world: wgpu::BindGroupLayout,
     /// For each [`Sampling`], like all others here that read what the scene pass draws to.
     pub distance: [wgpu::BindGroupLayout; 2],
+    /// Distances, each level of what [`Pipelines::nearest`] makes of them, and the globals.
+    pub nearest: wgpu::BindGroupLayout,
     pub occlusion: wgpu::BindGroupLayout,
     pub blur: wgpu::BindGroupLayout,
     pub resolve: [wgpu::BindGroupLayout; 2],
@@ -177,7 +181,7 @@ impl Layouts {
         // In the order of past.wgsl.
         let mut past = vec![uniform, depth(D2, false)];
         past.extend([image(D2); 4]);
-        past.push(filtering);
+        past.extend([filtering, storage]);
         let mut finish = vec![uniform];
         finish.extend([image(D2); 19]);
         finish.extend([filtering; 19]);
@@ -203,6 +207,7 @@ impl Layouts {
         };
         Self {
             caster: layout("light", &[uniform]),
+            kept: layout("kept shadows", &[uniform, depth(D2, false)]),
             // Rays that look for bounced light read the same as what they light.
             frame: self::layout(
                 device,
@@ -232,6 +237,9 @@ impl Layouts {
                     image(D2Array),
                     image(D2),
                     image(D2),
+                    texture(float(false), D2, false),
+                    image(D2),
+                    image(D3),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -240,13 +248,32 @@ impl Layouts {
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
             distance: both("distance", &|several| vec![uniform, depth(D2, several)]),
+            nearest: {
+                let level = wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: DISTANCE,
+                    view_dimension: D2,
+                };
+                let mut types = vec![texture(float(false), D2, false)];
+                types.extend([level; super::mirrors::LEVELS as usize]);
+                types.push(uniform);
+                self::layout(device, "nearest", wgpu::ShaderStages::COMPUTE, &types)
+            },
             occlusion: layout("occlusion", &[uniform, texture(float(false), D2, false)]),
             blur: layout("blur", &[image(D2)]),
             resolve: both("resolve", &|several| vec![plain(several), uniform]),
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
-                &[uniform, image(D2), image(D2), image(D2), filtering],
+                &[
+                    uniform,
+                    image(D2),
+                    image(D2),
+                    image(D2),
+                    filtering,
+                    storage,
+                    image(D3),
+                ],
             ),
             finish: layout("finish", &finish),
             holes: layout("holes", &[uniform, image(D2), filtering]),
@@ -266,7 +293,14 @@ impl Layouts {
             past: layout("past", &past),
             upscale: layout(
                 "upscale",
-                &[uniform, plain(false), plain(false), image(D2), filtering],
+                &[
+                    uniform,
+                    plain(false),
+                    plain(false),
+                    image(D2),
+                    filtering,
+                    storage,
+                ],
             ),
         }
     }
@@ -334,8 +368,9 @@ impl Recipe<'_> {
             constants: self.switches,
             ..Default::default()
         };
-        // A pass without colour can still have a fragment stage, to cut holes.
-        let targets = if self.fragment.is_some_and(|f| f.starts_with("fs_cut")) {
+        // A pass without colour can still have a fragment stage, to cut holes or write depth.
+        let colourless = |f: &str| f.starts_with("fs_cut") || f == "fs_keep";
+        let targets = if self.fragment.is_some_and(colourless) {
             &[]
         } else {
             &targets[..]
@@ -384,9 +419,13 @@ impl Recipe<'_> {
 pub(super) struct Pipelines {
     /// Empties one of several shadow maps in a texture.
     pub wipe: wgpu::RenderPipeline,
+    /// Fills a shadow map from another one.
+    pub keep: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub depth: wgpu::RenderPipeline,
     pub distance: wgpu::RenderPipeline,
+    /// How near everything is, for mirrors.
+    pub nearest: wgpu::ComputePipeline,
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
     /// Without decals, and with them.
@@ -420,7 +459,30 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 27] = [
+pub(super) const SHADERS: [(&str, &str); 35] = [
+    ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
+    (
+        "eyes tiles",
+        wgsl!("stops.wgsl", "eyes_rule.wgsl", "eyes_tiles.wgsl"),
+    ),
+    ("eyes soften", wgsl!("eyes_soften.wgsl")),
+    (
+        "eyes adapt",
+        wgsl!("stops.wgsl", "eyes_rule.wgsl", "eyes_adapt.wgsl"),
+    ),
+    ("mist deep", wgsl!("mist_deep.wgsl")),
+    (
+        "mist",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "mist.wgsl"
+        ),
+    ),
     (
         "scene",
         wgsl!(
@@ -430,6 +492,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
             "blade.wgsl",
@@ -474,6 +537,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
             "land.wgsl",
@@ -490,6 +554,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
             "wide.wgsl",
@@ -506,6 +571,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "puffs.wgsl"
         ),
     ),
@@ -576,6 +642,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "occlusion.wgsl"
         ),
     ),
+    ("nearest", wgsl!("globals.wgsl", "nearest.wgsl")),
     ("blur", wgsl!("fullscreen.wgsl", "blur.wgsl")),
     (
         "resolve",
@@ -590,7 +657,12 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
     ("bloom", wgsl!("fullscreen.wgsl", "bloom.wgsl")),
     (
         "present",
-        wgsl!("globals.wgsl", "fullscreen.wgsl", "present.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "fullscreen.wgsl",
+            "stops.wgsl",
+            "present.wgsl"
+        ),
     ),
     (
         "model",
@@ -601,6 +673,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "decals.wgsl",
             "packed.wgsl",
             "material.wgsl",
@@ -612,6 +685,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
         "cutout",
         wgsl!("globals.wgsl", "material.wgsl", "sway.wgsl", "cutout.wgsl"),
     ),
+    ("pieces", wgsl!("pieces.wgsl")),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
         "surroundings",
@@ -625,6 +699,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "rays.wgsl",
             "trace.wgsl"
         ),
@@ -638,6 +713,7 @@ pub(super) const SHADERS: [(&str, &str); 27] = [
             "lens.wgsl",
             "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "nearby.wgsl"
         ),
     ),
@@ -748,20 +824,24 @@ impl Pipelines {
             scene,
             shadow,
             distance,
+            nearest,
             occlusion,
             blur,
             resolve,
             bloom,
             present,
+            kept,
         ] = [
             "scene",
             "shadow",
             "distance",
+            "nearest",
             "occlusion",
             "blur",
             "resolve",
             "bloom",
             "present",
+            "sun kept",
         ]
         .map(|name| module(device, sampling, name));
 
@@ -865,8 +945,25 @@ impl Pipelines {
             }
         };
         let one = sampling == Sampling::One;
+        let filled =
+            depth_state(true, wgpu::CompareFunction::Always).map(|state| wgpu::DepthStencilState {
+                format: SHADOW,
+                ..state
+            });
         Self {
             adding: one.then(adding),
+            keep: Recipe {
+                label: "kept shadows",
+                layouts: &[&layouts.kept],
+                module: &kept,
+                vertex: "vs_full",
+                fragment: Some("fs_keep"),
+                buffers: &[],
+                depth: filled.clone(),
+                samples: 1,
+                ..mesh.clone()
+            }
+            .build(device),
             wipe: Recipe {
                 label: "shadow wipe",
                 layouts: &[&layouts.caster],
@@ -874,12 +971,7 @@ impl Pipelines {
                 vertex: "vs_wipe",
                 fragment: None,
                 buffers: &[],
-                depth: depth_state(true, wgpu::CompareFunction::Always).map(|state| {
-                    wgpu::DepthStencilState {
-                        format: SHADOW,
-                        ..state
-                    }
-                }),
+                depth: filled,
                 samples: 1,
                 ..mesh.clone()
             }
@@ -968,6 +1060,21 @@ impl Pipelines {
                 DISTANCE,
                 None,
             ),
+            nearest: {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("nearest"),
+                    bind_group_layouts: &[Some(&layouts.nearest)],
+                    immediate_size: 0,
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("nearest"),
+                    layout: Some(&layout),
+                    module: &nearest,
+                    entry_point: Some("cs_nearest"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            },
             occlusion: full(
                 "occlusion",
                 &layouts.occlusion,
@@ -1102,6 +1209,8 @@ pub(super) mod without {
     pub const SOFT_EDGES: u32 = 2;
     pub const DECALS: u32 = 4;
     pub const BOUNCE: u32 = 8;
+    /// What stands around in smooth surfaces.
+    pub const MIRRORS: u32 = 32;
     /// Surfaces that are not in the depth pass, or not alone at their pixel. All others find their
     /// bounced light where a pass has left it, and need not ask the probes.
     pub const UNSEEN: u32 = 16;
@@ -1401,6 +1510,14 @@ impl ModelPipelines {
         // same, and one of them is dropped.
         let built = recipe.build(device);
         self.made().entry(name).or_insert(built);
+    }
+
+    /// Draws the light of the scene at half the size.
+    pub(super) fn half(&self) -> &wgpu::RenderPipeline {
+        let (_, pipeline) = (self.halve.iter())
+            .find(|(format, _)| *format == self.light)
+            .expect("made with the rest");
+        pipeline
     }
 
     /// Fills all levels of a texture below the first by averaging the one above.

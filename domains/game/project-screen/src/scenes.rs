@@ -131,9 +131,12 @@ impl Painter {
         let view = look_at(extent.middle, extent.radius, [side; 2]);
         let picture = world::Picture {
             view: view.ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?,
+            lenses: Default::default(),
             sky: &sky,
             sun: Some(&sun),
             fog: None,
+            mist: None,
+            look: Default::default(),
             wind: [0.0; 3],
             models: Vec::new(),
             far: Vec::new(),
@@ -188,9 +191,12 @@ impl Painter {
         let view = look_at(DVec3::ZERO, radius, [side; 2]);
         let picture = world::Picture {
             view: view.ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?,
+            lenses: Default::default(),
             sky: &Sky::default(),
             sun: Some(&Sun::default()),
             fog: None,
+            mist: None,
+            look: Default::default(),
             wind: [0.0; 3],
             models: Vec::new(),
             far: Vec::new(),
@@ -345,9 +351,12 @@ impl Painter {
         let sky = level.world.sky.texture.as_deref().and_then(read);
         let picture = world::Picture {
             view,
+            lenses: Default::default(),
             sky: &level.world.sky,
             sun: level.world.sun.as_ref(),
             fog: level.world.fog.as_ref(),
+            mist: level.world.mist.as_ref(),
+            look: level.world.look,
             wind: level.world.wind,
             models: shown,
             far: Vec::new(),

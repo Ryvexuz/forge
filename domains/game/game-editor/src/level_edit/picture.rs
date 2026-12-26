@@ -25,6 +25,8 @@ impl LevelEditor {
             sky,
             sun,
             fog,
+            mist,
+            look,
             wind,
             ..
         } = &self.level.world;
@@ -68,9 +70,12 @@ impl LevelEditor {
                 near: NEAR,
                 far: FAR,
             },
+            lenses: Default::default(),
             sky,
             sun: sun.as_ref(),
             fog: fog.as_ref(),
+            mist: mist.as_ref(),
+            look: *look,
             wind: *wind,
             models,
             far: Vec::new(),

@@ -705,6 +705,9 @@ impl World {
             None => self.entities.next_to_base(who, place(base, next)),
         };
         self.put(who, local, leaps)?;
+        if leaps {
+            self.entities.leap(who);
+        }
         if let Some(now) = self.entities.get(who).map(Entity::world) {
             self.stream.moved(was.translation, now.translation);
             let (velocity, _) = pace(was, now);

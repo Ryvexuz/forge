@@ -11,10 +11,10 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed, PointLight,
-    Post, SceneRenderer, Surrounded,
+    Adapt, Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed,
+    PointLight, Post, SceneRenderer, Surrounded, Tone,
 };
-use live_link::level_document::{LightKind, Sky, Terrain};
+use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 
 use super::crew::{Crew, Task};
 use super::decals::LoadedDecal;
@@ -23,7 +23,7 @@ use super::game::Game;
 use super::greenery::Greenery;
 use super::marks::Marks;
 use super::models::{Model, Rows};
-use super::picture::Picture;
+use super::picture::{Lens, Picture};
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -88,6 +88,8 @@ pub struct Show {
     greenery: Greenery,
     /// Where the last picture was seen from.
     eye: Option<Vec3>,
+    /// What the last picture was seen through.
+    lens: Option<Lens>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
@@ -343,6 +345,7 @@ impl Show {
         self.floor.forget();
         self.greenery.forget();
         self.surrounded = false;
+        self.lens = None;
         self.stood.clear();
         self.puffs.forget();
         self.marks.forget();
@@ -388,6 +391,7 @@ impl Show {
                     glow: shown.glow,
                     takes: shown.takes,
                     paints: &shown.paints,
+                    key: key_of(shown.entity),
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -443,6 +447,9 @@ impl Show {
         }
         let view = &picture.view;
         self.eye = Some(view.eye);
+        let [_, now] = picture.lenses;
+        let before = self.lens.replace(now);
+        let cut = before.is_some_and(|before| !picture.lenses.contains(&before));
         let camera = Camera {
             eye: view.eye.to_array(),
             forward: view.forward.to_array(),
@@ -464,9 +471,16 @@ impl Show {
             stands: &self.greenery.stands(),
             meadows: &self.greenery.meadows(),
             lights: &self.lights,
+            cut,
             ..Frame::new(camera, environment)
         })
     }
+}
+
+/// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
+/// one, such as the pieces it broke into, is one model.
+const fn key_of(entity: EntityId) -> u64 {
+    entity.wrapping_add(1)
 }
 
 fn add_model(
@@ -483,6 +497,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         horizon,
         ambient,
         bounce,
+        mirrors,
         ..
     } = *picture.sky;
     let mut out = Environment::default();
@@ -509,6 +524,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.sky.haze = horizon;
     out.sky.ambient = ambient / SKY;
     out.bounce = bounce;
+    out.mirrors = mirrors;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
         cover: 0.25,
         ..clouds
@@ -524,6 +540,13 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
+    out.mist = picture.mist.map(|mist| gpu::scene::Mist {
+        density: mist.density,
+        height: (mist.height > 0.0).then_some(mist.height),
+        floor: mist.floor,
+        color: mist.color,
+        forward: mist.forward,
+    });
     let finishing = picture.finishing;
     out.post = Post {
         exposure: finishing.exposure,
@@ -531,6 +554,17 @@ fn environment(picture: &Picture<'_>) -> Environment {
         contrast: finishing.contrast,
         bloom: finishing.bloom,
         vignette: finishing.vignette,
+        tone: match picture.look.curve {
+            Curve::Neutral => Tone::Neutral,
+            Curve::Film => Tone::Film,
+            Curve::Natural => Tone::Natural,
+        },
+        adapt: (picture.look.adapt > 0.0).then_some(Adapt {
+            share: picture.look.adapt,
+            stops: picture.look.stops,
+            ..Adapt::default()
+        }),
+        even: picture.look.even,
         ..out.post
     };
     out

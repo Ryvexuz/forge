@@ -420,7 +420,8 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let at = vec2<f32>(atan2(to.z, to.x) / (2.0 * PI) + 0.5,
             clamp(0.5 - asin(clamp(to.y, -1.0, 1.0)) / PI, edge, 1.0 - edge));
         let light = textureSampleLevel(panorama, tiled, at, 0.0).rgb * g.surround.z;
-        return vec4<f32>(stored(light, in.clip.xy), 1.0);
+        let mist = mist_at(g.eye.xyz + dir * 2.0 * MIST_FAR);
+        return vec4<f32>(stored(light * mist.a + mist.rgb, in.clip.xy), 1.0);
     }
     let sky = air(dir);
     var shown = sky.rgb;
@@ -455,5 +456,6 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let core = to_linear(mix(g.glow.rgb, vec3<f32>(1.0), 0.6)) * g.sun_color.w;
         color = color + core * (disc + corona * 0.06) * (1.0 - 0.75 * cover);
     }
-    return vec4<f32>(stored(color, in.clip.xy), 1.0);
+    let mist = mist_at(g.eye.xyz + dir * 2.0 * MIST_FAR);
+    return vec4<f32>(stored(color * mist.a + mist.rgb, in.clip.xy), 1.0);
 }

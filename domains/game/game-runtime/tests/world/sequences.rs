@@ -407,8 +407,9 @@ fn looks_change_over_those_of_scripts_and_what_stays_is_saved() {
     }
 }
 
-#[test]
-fn the_camera_cuts_at_once_and_goes_over_where_it_says() {
+/// Three cameras: one high above, one that is somewhere else at once in the middle of its time, and one
+/// that the picture goes over to.
+fn cameras(name: &str) -> (Folder, Game) {
     let cuts = r#""roles": [
         { "name": "A", "position": [0, 2, [[0, 10, "linear"], [1, 9, "hold"], [1.5, -20, "linear"], [2, -21]]] },
         { "name": "B", "position": [20, 2, 0] }],
@@ -418,7 +419,47 @@ fn the_camera_cuts_at_once_and_goes_over_where_it_says() {
          entity 3 \"B\"\nentity 4 \"Eye\"\n  position 0 50 0\n  camera fov 60 near 0.1 far 500 active\n",
         scene(&[("A", 2), ("B", 3)])
     );
-    let (_folder, mut game) = game("cuts", &[("scene", json(4.0, "back", cuts))], &body);
+    game(name, &[("scene", json(4.0, "back", cuts))], &body)
+}
+
+/// What has added up in a picture must not be seen after a cut, and has to stay for all else.
+#[test]
+fn the_renderer_hears_of_every_cut() {
+    let (_folder, mut game) = cameras("heard");
+    let mut show = Show::default();
+    let mut cut = |game: &Game| show.frame(&game.picture(), 0.0, |frame| frame.cut);
+    wait(&mut game, 2);
+    assert!(!cut(&game), "there is nothing before the first");
+    tell(&mut game, "Scene", "play");
+    step(&mut game);
+    let mut cuts = Vec::new();
+    let mut last = 0.0;
+    for _ in 0..600 {
+        game.frame(1.0 / 144.0).unwrap();
+        let now = time(&game).unwrap_or(4.0);
+        if cut(&game) {
+            cuts.push((last, now));
+        }
+        last = now;
+    }
+    // Going over to B at 2 is none.
+    assert_eq!(cuts.len(), 3, "{cuts:?}");
+    for ((before, after), at) in cuts.into_iter().zip([0.2, 1.5, 3.5]) {
+        assert!(
+            before < at + 1e-6 && after > at - 1e-6 && after < at + 0.05,
+            "{at}: {before} {after}"
+        );
+    }
+    let level = game.level_name().to_owned();
+    game.start_level(&level).unwrap();
+    assert!(cut(&game), "the level starts over");
+    step(&mut game);
+    assert!(!cut(&game));
+}
+
+#[test]
+fn the_camera_cuts_at_once_and_goes_over_where_it_says() {
+    let (_folder, mut game) = cameras("cuts");
     wait(&mut game, 2);
     assert_eq!(game.picture().view.eye, Vec3::new(0.0, 50.0, 0.0));
     tell(&mut game, "Scene", "play");

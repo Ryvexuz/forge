@@ -7,6 +7,7 @@
 @group(0) @binding(4) var solid: texture_2d<f32>;       // `color` without glass and particles, the same
 @group(0) @binding(5) var was: texture_2d<f32>;         // what this pass has found last time
 @group(0) @binding(6) var smoothly: sampler;
+@group(0) @binding(7) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
 
 const FAR: f32 = 65000.0;
 // How much less in each picture something counts as thin that no sample meets any more, and how much
@@ -81,8 +82,9 @@ fn fs_past(in: Quad) -> @location(0) vec4<f32> {
         thin = max(thin, keep * stays * (known - FADES - FASTER * min(length(way * size), 1.0)));
         // Glass and particles have no depth and go their own ways.
         if (textureDimensions(solid).x > 1u) {
-            let gap = abs(compressed(textureLoad(color, pixel, 0).rgb)
-                - compressed(textureLoad(solid, pixel, 0).rgb));
+            let shown = exposure();
+            let gap = abs(compressed(textureLoad(color, pixel, 0).rgb * shown)
+                - compressed(textureLoad(solid, pixel, 0).rgb * shown));
             keep = keep * (1.0 - 0.9 * smoothstep(0.02, 0.2, max(gap.r, max(gap.g, gap.b))));
             thin = min(thin, keep);
         }

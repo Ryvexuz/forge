@@ -15,6 +15,7 @@
 
 @group(0) @binding(21) var near_light: texture_2d<f32>;     // both from nearby.wgsl
 @group(0) @binding(22) var near_lean: texture_2d<f32>;
+@group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
 @group(0) @binding(12) var<storage, read> lights: array<Light>;
 @group(0) @binding(13) var<storage, read> cells: array<u32>;
 @group(0) @binding(14) var<storage, read> tiles: array<LampTile>;
@@ -30,6 +31,7 @@ const SPECIAL_LAMPS: u32 = 1u;  // panels, and lamps with shadow maps
 const SOFT_EDGES: u32 = 2u;     // shadows whose edge widens with distance
 const DECALS: u32 = 4u;
 const BOUNCE: u32 = 8u;
+const MIRRORS: u32 = 32u;       // what stands around in smooth surfaces
 const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or not alone at their pixel
 
 fn lacks(what: u32) -> bool {
@@ -81,8 +83,14 @@ fn lamps_at(pos: vec3<f32>) -> Walk {
     return Walk(first, first, first + words, cells[first]);
 }
 
-// Its place in `lights`, or -1 after the last.
+// Its place in `lights`, or -1 after the last. What glows is not among them, see nearby.wgsl.
 fn next_lamp(walk: ptr<function, Walk>) -> i32 {
+    let i = next_light(walk);
+    return select(i, -1, i >= i32(g.cells.w));
+}
+
+// The same for all of them.
+fn next_light(walk: ptr<function, Walk>) -> i32 {
     while ((*walk).bits == 0u) {
         (*walk).word = (*walk).word + 1u;
         if ((*walk).word >= (*walk).last) {
@@ -132,10 +140,36 @@ fn haze_at(pos: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(to_linear(air(dir).rgb), amount);
 }
 
+// Light that hangs in the air is known this many metres far, in slices that get thicker with distance.
+const MIST_FAR: f32 = 128.0;
+
+fn mist_metres(part: f32) -> f32 {
+    return 2.0 * (exp(log(1.0 + 0.5 * MIST_FAR) * part) - 1.0);
+}
+
+fn mist_part(metres: f32) -> f32 {
+    return log(1.0 + 0.5 * max(metres, 0.0)) / log(1.0 + 0.5 * MIST_FAR);
+}
+
+// Light that the air between the eye and a place sends to the eye, and the share it lets through.
+fn mist_at(pos: vec3<f32>) -> vec4<f32> {
+    if (g.mist.x <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let ray = pos - g.eye.xyz;
+    let z = dot(ray, g.forward.xyz);
+    let across = vec2<f32>(dot(ray, g.right.xyz) / dot(g.right.xyz, g.right.xyz),
+        -dot(ray, g.up.xyz) / dot(g.up.xyz, g.up.xyz)) / max(z, 1e-3);
+    // Each texel knows what adds up to the far side of its cell.
+    let deep = mist_part(z) - 0.5 / f32(textureDimensions(mist_sum).z);
+    return textureSampleLevel(mist_sum, clamped, vec3<f32>(across * 0.5 + 0.5, deep), 0.0);
+}
+
 // Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
 fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let haze = haze_at(pos);
-    return mix(color, haze.rgb, haze.a);
+    let mist = mist_at(pos);
+    return mix(color, haze.rgb, haze.a) * mist.a + mist.rgb;
 }
 
 // ---- Shadows ------------------------------------------------------------------------------------
@@ -463,19 +497,40 @@ fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
     return (light.rgb * open + g.ground.rgb * light.a) * g.ground.w;
 }
 
-// What a surface mirrors. A rough one shows the light around, and a smooth one the sky as far as it is
-// open.
-fn reflected_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
-    roughness: f32, known: Indirect) -> vec3<f32> {
-    let sky = reflected(dir, roughness, known.open);
-    if (!is_bounced()) {
-        return sky;
+// Share of the light nearby that `nearby_shine` reflects as if it came from one place, which is so as far
+// as most of it comes from one side: from something that glows, or a sunlit wall. Mirrors show those on
+// smooth surfaces.
+fn one_sided(near: Nearby, alpha: f32) -> f32 {
+    if (!is_bounced() || !near.known) {
+        return 0.0;
     }
-    let around = surrounding_near(near, pos, face, dir, view, known);
-    let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
-    let open = clamp(brightness(around) / brightness(even), 0.0, 1.0);
-    let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
-    return around * mix(vec3<f32>(1.0), sky / even, detail);
+    let share = smoothstep(0.35, 0.85, length(near.lean)) * near.light.w;
+    if (!lacks(MIRRORS) && g.mirrors.x > 0.0) {
+        return share * mix(1.0, smoothstep(0.08, 0.16, alpha), g.mirrors.x);
+    }
+    return share;
+}
+
+// What a surface mirrors. A rough one shows the light around, and a smooth one the sky as far as it is
+// open, and what stands around where that is in the picture. `shut` is what corners and gaps keep away
+// from it, and `once` how much of it goes to the eye.
+fn reflected_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
+    roughness: f32, known: Indirect, shut: f32, once: vec3<f32>) -> vec3<f32> {
+    let scene = mirrored_scene(pos, face, dir, roughness, max(once.r, max(once.g, once.b)));
+    if (scene.share >= 1.0) {
+        return scene.light;
+    }
+    var other = reflected(dir, roughness, known.open);
+    if (is_bounced()) {
+        let around = surrounding_near(near, pos, face, dir, view, known);
+        let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
+        let open = clamp(brightness(around) / brightness(even), 0.0, 1.0);
+        let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
+        other = around * mix(vec3<f32>(1.0), other / even, detail);
+        // The rest is in `nearby_shine`.
+        other = other * (1.0 - one_sided(near, roughness * roughness));
+    }
+    return mix(other * shut, scene.light, scene.share);
 }
 
 // For something small, such as a blade of grass: what is known at the pixel that shows its place, if that
@@ -488,7 +543,8 @@ fn surrounding_seen(pos: vec3<f32>, dir: vec3<f32>, known: Indirect) -> vec3<f32
             let texel = vec2<i32>(at * vec2<f32>(textureDimensions(near_lean)));
             let lean = textureLoad(near_lean, texel, 0);
             if (abs(lean.w - clip.w) < 0.1 * clip.w) {
-                let near = Nearby(1.0, true, textureLoad(near_light, texel, 0), lean.xyz);
+                let way = lean.xyz / max(length(lean.xyz), 1.0);
+                let near = Nearby(1.0, 1.0, true, textureLoad(near_light, texel, 0), way, 1.0);
                 return surrounding_near(near, pos, dir, dir, dir, known);
             }
         }
@@ -503,15 +559,17 @@ fn brightness(color: vec3<f32>) -> f32 {
 // What passes have found for one pixel in four.
 struct Nearby {
     open: f32,          // share of the surroundings that corners and gaps leave open
+    sun: f32,           // share of the sun that small things leave
     known: bool,        // whether the light belongs to this place
     light: vec4<f32>,   // see nearby.wgsl
     lean: vec3<f32>,
+    wide: f32,          // how much of the view what it leans to takes up, 1 for a quarter of all there is
 };
 
 // Blends the four texels around where all of them are as far away as this, and takes the one that
 // fits best at edges, so that nothing bleeds across them (Jansen and Bavoil 2011).
 fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
-    var out = Nearby(1.0, false, vec4<f32>(0.0), vec3<f32>(0.0));
+    var out = Nearby(1.0, 1.0, false, vec4<f32>(0.0), vec3<f32>(0.0), 1.0);
     let shut = g.finish.y > 0.0;
     if (!shut && !is_bounced()) {
         return out;
@@ -540,11 +598,17 @@ fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
         at = (floor(clip.xy * 0.5 - 0.5) + 0.5 + step) / size;
     }
     if (shut) {
-        out.open = mix(1.0, textureSampleLevel(occlusion, clamped, at, 0.0).r, g.finish.y);
+        let found = textureSampleLevel(occlusion, clamped, at, 0.0);
+        out.open = mix(1.0, found.r, g.finish.y);
+        out.sun = found.b;
     }
     if (is_bounced()) {
         out.light = textureSampleLevel(near_light, clamped, at, 0.0);
-        out.lean = textureSampleLevel(near_lean, clamped, at, 0.0).xyz;
+        // What is longer than one says how narrow the source is.
+        let lean = textureSampleLevel(near_lean, clamped, at, 0.0).xyz;
+        let long = max(length(lean), 1.0);
+        out.lean = lean / long;
+        out.wide = clamp(2.0 - long, 0.0, 1.0);
         // Leaves often have only pixels next to them that are a little nearer or further. Those will do.
         out.known = lacks(UNSEEN) || least < 6.0;
     }
@@ -636,6 +700,23 @@ fn reflect_light(s: Lit, ray: Ray, boost: vec3<f32>) -> vec3<f32> {
         out = out + f * boost * (shine * n_dot_l * ray.focus);
     }
     return out;
+}
+
+// Highlight of the light nearby.
+fn nearby_shine(near: Nearby, s: Lit, boost: vec3<f32>) -> vec3<f32> {
+    let share = one_sided(near, s.alpha);
+    let way = near.lean / max(length(near.lean), 1e-6);
+    let n_dot_l = dot(s.normal, way);
+    if (share <= 0.0 || n_dot_l <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    // The wider it is, the wider the highlight: their variances add up.
+    let alpha = min(sqrt(s.alpha * s.alpha + 0.8 * near.wide), 1.0);
+    let h = normalize(way + s.view);
+    let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
+    let shine = ggx_d(s.normal, h, alpha) * smith_v(n_dot_l, s.n_dot_v, alpha);
+    // The light that arrives here has the cosine in it.
+    return near.light.rgb * f * boost * ((1.0 + dot(near.lean, s.normal)) * PI * share * shine);
 }
 
 // Angle between two directions over its sine, times their cross product (Heitz et al. 2016).

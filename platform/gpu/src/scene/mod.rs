@@ -47,19 +47,25 @@ mod bounce;
 mod capture;
 mod decals;
 mod describe;
+mod eyes;
+mod glows;
 mod governor;
 mod grass;
 mod ground;
 mod impostor;
+mod keep;
 mod lamps;
 mod levels;
 mod light;
 mod lighter;
 mod loading;
 mod marks;
+mod mirrors;
+mod mist;
 mod model;
 mod models;
 mod particles;
+mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;
@@ -76,11 +82,11 @@ pub use decals::{
     TrackPoint,
 };
 pub use describe::{
-    Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
-    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Paint, Panel, Particle,
-    ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch,
-    RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone,
-    Vertex, World,
+    Adapt, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog,
+    Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
+    Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality,
+    RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface, SurfaceTexture,
+    Surrounded, Tone, Vertex, World,
 };
 pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};

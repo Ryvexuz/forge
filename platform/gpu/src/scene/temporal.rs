@@ -201,7 +201,7 @@ impl Temporal {
 }
 
 /// The matrix of a view for places counted from `eye`, so that nothing is lost far from the origin.
-fn around(view: &View, eye: Vec3) -> [f32; 16] {
+pub(super) fn around(view: &View, eye: Vec3) -> [f32; 16] {
     let gap = sub(eye, view.eye);
     let rows = [
         view.right.map(|v| v / view.tan[0]),

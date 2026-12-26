@@ -1,4 +1,5 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
+use super::super::glows::{self, Panels, Patch, Spot};
 use super::super::levels::Level;
 use super::super::model::{Model, Picture, maps_of, moved, stretch};
 use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
@@ -6,6 +7,7 @@ use super::tree::{Node, Span, grow};
 use bytemuck::{Pod, Zeroable};
 use scene::gltf::{GlbAlphaMode, GlbTextureInfo, GlbWrap};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// How far it may stray from the model: as a part of its radius, and in metres.
 const STRAYS: (f32, f32) = (0.02, 0.08);
@@ -36,6 +38,10 @@ pub(super) struct Triangle {
 pub(in super::super) struct Shape {
     pub(super) nodes: Vec<Node>,
     pub(super) triangles: Vec<Triangle>,
+    /// Lamps for what glows of itself and is small. The triangles themselves are dark then.
+    pub(in super::super) glows: Vec<Patch>,
+    /// The same if all of it glowed.
+    evenly: OnceLock<Vec<Patch>>,
 }
 
 /// Three numbers with nine bits each and the exponent that they share, as graphics cards have them.
@@ -53,6 +59,12 @@ pub(super) fn pack_light(light: Vec3) -> u32 {
     let part = |v: f32| (v * (9.0 - exponent as f32).exp2()).round().min(511.0) as u32;
     let [r, g, b] = light.map(part);
     r | g << 9 | b << 18 | ((exponent + 15) as u32) << 27
+}
+
+/// What [`pack_light`] has packed.
+fn unpack_light(bits: u32) -> Vec3 {
+    let scale = ((bits >> 27) as f32 - 24.0).exp2();
+    [0, 9, 18].map(|shift| (bits >> shift & 511) as f32 * scale)
 }
 
 pub(super) fn pack_color(color: Vec3, there: f32) -> u32 {
@@ -242,7 +254,29 @@ impl Shape {
                 });
             }
         }
-        Self::new(&triangles)
+        let shining: Vec<usize> = (0..triangles.len())
+            .filter(|i| triangles[*i].glow != 0)
+            .collect();
+        let spots: Vec<Spot> = (shining.iter())
+            .map(|i| triangles[*i].spot(unpack_light(triangles[*i].glow)))
+            .collect();
+        let Panels { all, covered, .. } = glows::patches(&spots, true);
+        for (i, _) in shining.iter().zip(covered).filter(|(_, covered)| *covered) {
+            triangles[*i].glow = 0;
+        }
+        let shape = Self::new(&triangles)?;
+        Some(Self {
+            glows: all,
+            ..shape
+        })
+    }
+
+    /// Lamps for all of it, each as bright as one, whatever its size.
+    pub(in super::super) fn evenly(&self) -> &[Patch] {
+        self.evenly.get_or_init(|| {
+            let spots: Vec<Spot> = self.triangles.iter().map(|t| t.spot([1.0; 3])).collect();
+            glows::patches(&spots, false).all
+        })
     }
 
     /// White, for its materials to colour. The back of a triangle counts as the inside of something.
@@ -300,11 +334,13 @@ impl Shape {
         (!nodes.is_empty()).then(|| Self {
             nodes,
             triangles: order.iter().map(|i| triangles[*i as usize]).collect(),
+            glows: Vec::new(),
+            evenly: OnceLock::new(),
         })
     }
 
     /// The box around it where `rows` put it.
-    pub(super) fn span(&self, rows: &Rows) -> Span {
+    pub(in super::super) fn span(&self, rows: &Rows) -> Span {
         let Node { low, high, .. } = self.nodes[0];
         let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
         let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
@@ -319,6 +355,14 @@ impl Shape {
 }
 
 impl Triangle {
+    fn spot(&self, light: Vec3) -> Spot {
+        Spot {
+            corners: [self.a, self.b, self.c],
+            light,
+            both: self.both > 0,
+        }
+    }
+
     fn span(&self) -> Span {
         let all = [self.a, self.b, self.c];
         let pick = |pick: fn(f32, f32) -> f32| -> Vec3 {

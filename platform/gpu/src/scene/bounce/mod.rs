@@ -83,6 +83,8 @@ pub(super) struct Setting<'a> {
     pub eye: Vec3,
     pub environment: &'a Environment,
     pub lights: &'a [PointLight],
+    /// Those that stand for what glows.
+    pub glows: &'a [PointLight],
     pub things: Vec<Placed<'a>>,
     /// Middle and half the size of everything that light should fall on.
     pub boxes: Vec<(Vec3, Vec3)>,
@@ -813,6 +815,7 @@ impl Works {
             eye,
             environment,
             lights,
+            glows,
             things,
             boxes,
             turns,
@@ -864,12 +867,15 @@ impl Works {
             let away = sub(light.position, eye);
             dot(away, away).sqrt() - light.range
         };
-        let mut lamps: Vec<PointLight> = (lights.iter())
-            .filter(|l| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far)
-            .copied()
-            .collect();
-        lamps.sort_by(|a, b| gap(a).total_cmp(&gap(b)));
-        lamps.truncate(LAMPS);
+        let mut lamps: Vec<PointLight> = Vec::new();
+        for some in [lights, glows] {
+            let first = lamps.len();
+            let shining =
+                |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
+            lamps.extend(some.iter().filter(shining));
+            lamps[first..].sort_by(|a, b| gap(a).total_cmp(&gap(b)));
+            lamps.truncate(LAMPS);
+        }
         let packed: Vec<PackedLight> = lamps
             .iter()
             .map(|l| pack(l, l.shadow.then_some((0, 0.0))))

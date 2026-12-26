@@ -1,3 +1,9 @@
+// How much brighter a picture is shown than its light is. What adds up is kept as light, so it does not
+// trail when this changes, but how different two of them look depends on it.
+fn exposure() -> f32 {
+    return max(g.post.x * select(1.0, exp2(eyes.x), g.eyes.x > 0.5), 1e-6);
+}
+
 // Light from nothing to endless as numbers below one, so that one bright sample does not outweigh all
 // others, and brightness apart from colour.
 fn compressed(c: vec3<f32>) -> vec3<f32> {

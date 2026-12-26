@@ -9,7 +9,9 @@ world
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.3
   bounce 1
+  mirrors 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
+  look natural adapt 0.4 even 0.1 0.15
 
 asset camera script "scripts/camera.luau"
   sha256 0b3df45fee8cae78be0707ce1e2b9f54d122a95ec590fbbe67d392d580b6e958

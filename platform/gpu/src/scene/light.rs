@@ -1,4 +1,5 @@
 //! Fits the shadow cascades to the camera.
+use super::keep::{Rect, Shift};
 use super::{Vec3, cross, dot, unit};
 
 /// Texels along one side of a cascade.
@@ -6,9 +7,9 @@ pub(super) const MAP_SIZE: u32 = 2048;
 pub(super) const CASCADES: usize = 3;
 /// Where each cascade ends, as a share of the shadow distance.
 const ENDS: [f32; CASCADES] = [0.10, 0.32, 1.0];
-/// The last cascade holds only what never moves. It is this much larger than it has to be, and
-/// moves in steps of the same size, so most frames can keep it.
-const SLACK: f32 = 0.125;
+/// What stands still is kept in all but the first. They are this much larger than they have to be, and
+/// move in steps of the same size, so most frames find all of it there.
+const SLACK: [f32; CASCADES] = [0.0, 0.0625, 0.125];
 
 /// Camera values the renderer works with.
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +77,33 @@ impl View {
             && outside(self.right, self.tan[0]) < radius
             && outside(self.up, self.tan[1]) < radius
     }
+
+    /// Planes around all it sees. What is further behind one than its radius is not seen.
+    pub(super) fn planes(&self) -> [[f32; 4]; 6] {
+        let plane = |n: Vec3, off: f32| [n[0], n[1], n[2], off - dot(n, self.eye)];
+        let towards = |axis: Vec3, sign: f32, tan: f32| {
+            if self.parallel {
+                return plane(axis.map(|v| v * sign), tan);
+            }
+            let long = tan.hypot(1.0);
+            let n = std::array::from_fn(|k| (self.forward[k] * tan + axis[k] * sign) / long);
+            plane(n, 0.0)
+        };
+        let ahead = if self.parallel { PARALLEL_REACH_M } else { 0.0 };
+        let [x, y] = self.tan;
+        [
+            towards(self.right, 1.0, x),
+            towards(self.right, -1.0, x),
+            towards(self.up, 1.0, y),
+            towards(self.up, -1.0, y),
+            plane(self.forward, ahead),
+            NO_PLANE,
+        ]
+    }
 }
+
+/// Nothing is behind it.
+const NO_PLANE: [f32; 4] = [0.0, 0.0, 0.0, 1e30];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Cascade {
@@ -85,8 +112,10 @@ pub(super) struct Cascade {
     pub texel: f32,
     axes: [Vec3; 3],
     center: [f32; 2],
-    reach: f32,
-    floor: f32,
+    /// How far it goes from the center to its sides.
+    reach: [f32; 2],
+    /// From the lowest to the highest point along the sun.
+    range: [f32; 2],
 }
 
 impl Cascade {
@@ -113,20 +142,86 @@ impl Cascade {
             texel: 2.0 * reach / size as f32,
             axes,
             center,
-            reach,
-            floor: lo,
+            reach: [reach; 2],
+            range: [lo, hi],
         }
     }
 
     /// How far from its middle it goes.
     pub(super) const fn reaches(&self) -> f32 {
-        self.reach
+        self.reach[0]
     }
 
     /// Whether a sphere can cast a shadow onto anything in this cascade.
     pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
-        (0..2).all(|k| (dot(center, self.axes[k]) - self.center[k]).abs() < self.reach + radius)
-            && dot(center, self.axes[2]) + radius > self.floor
+        (0..2).all(|k| (dot(center, self.axes[k]) - self.center[k]).abs() < self.reach[k] + radius)
+            && dot(center, self.axes[2]) + radius > self.range[0]
+    }
+
+    /// The texels that the shadow of a sphere can touch, if it is not all beside the map.
+    pub(super) fn texels(&self, center: Vec3, radius: f32, size: u32) -> Option<Rect> {
+        if radius < 0.0 {
+            return None;
+        }
+        let at = |k: usize, sign: f32| {
+            let off = (dot(center, self.axes[k]) - self.center[k]) * sign;
+            let side = |edge: f32| (off + edge + self.reach[k]) / self.texel;
+            // One more for how edges are rounded.
+            let low = (side(-radius) - 1.0).floor().clamp(0.0, size as f32);
+            let high = (side(radius) + 1.0).ceil().clamp(0.0, size as f32);
+            [low as u32, high as u32]
+        };
+        let ([left, right], [top, bottom]) = (at(0, 1.0), at(1, -1.0));
+        (left < right && top < bottom).then_some(Rect([left, top, right, bottom]))
+    }
+
+    /// The same for the things in some of its texels.
+    pub(super) fn part(&self, Rect([left, top, right, bottom]): Rect, size: u32) -> Self {
+        let half = |a: u32, b: u32| 0.5 * (b - a) as f32 * self.texel;
+        let off = |a: u32, b: u32| (0.5 * (a + b) as f32 - 0.5 * size as f32) * self.texel;
+        Self {
+            center: [
+                self.center[0] + off(left, right),
+                self.center[1] - off(top, bottom),
+            ],
+            reach: [half(left, right), half(top, bottom)],
+            ..*self
+        }
+    }
+
+    /// Where to find what this one holds once the map is that one, if both have texels in common.
+    pub(super) fn shift_to(&self, next: &Self, size: u32) -> Option<Shift> {
+        if self.axes != next.axes || self.reach != next.reach {
+            return None;
+        }
+        let by = |k: usize| ((next.center[k] - self.center[k]) / self.texel).round();
+        let (x, y) = (by(0), -by(1));
+        if x.abs().max(y.abs()) >= size as f32 {
+            return None;
+        }
+        let ([low, high], [next_low, next_high]) = (self.range, next.range);
+        Some(Shift {
+            texels: [x as i32, y as i32],
+            scale: (high - low) / (next_high - next_low),
+            offset: (next_high - high) / (next_high - next_low),
+        })
+    }
+
+    /// Planes around all it holds, as [`View::planes`].
+    pub(super) fn planes(&self) -> [[f32; 4]; 6] {
+        let side = |k: usize, sign: f32| {
+            let [x, y, z] = self.axes[k].map(|v| v * sign);
+            [x, y, z, self.reach[k] - sign * self.center[k]]
+        };
+        let [x, y, z] = self.axes[2];
+        [
+            side(0, 1.0),
+            side(0, -1.0),
+            side(1, 1.0),
+            side(1, -1.0),
+            [x, y, z, -self.range[0]],
+            NO_PLANE,
+        ]
     }
 }
 
@@ -365,21 +460,22 @@ pub(super) fn cascades(
         let k2 = view.tan[0] * view.tan[0] + view.tan[1] * view.tan[1];
         let ahead = (0.5 * (start + end) * (1.0 + k2)).min(end);
         let radius = ((end - ahead).powi(2) + end * end * k2).sqrt();
-        let last = i == CASCADES - 1;
-        let radius = (radius * 16.0).ceil() / 16.0 * if last { 1.0 + SLACK } else { 1.0 };
+        let radius = (radius * 16.0).ceil() / 16.0 * (1.0 + SLACK[i]);
         // Room for the filter at the border.
         let reach = radius * (1.0 + 12.0 / size as f32);
         let texel = 2.0 * reach / size as f32;
-        let step = if last {
-            texel * (0.5 * SLACK * size as f32).floor()
-        } else {
-            texel
-        };
+        let step = texel * (0.5 * SLACK[i] * size as f32).floor().max(1.0);
         // Whole steps keep every caster on the same samples as the camera travels.
         let middle: Vec3 = std::array::from_fn(|k| view.eye[k] + view.forward[k] * ahead);
         let center = [0, 1].map(|k| (dot(middle, axes[k]) / step).round() * step);
 
-        Cascade::new(axes, center, reach, if last { still } else { all }, size)
+        Cascade::new(
+            axes,
+            center,
+            reach,
+            if i == CASCADES - 1 { still } else { all },
+            size,
+        )
     })
 }
 

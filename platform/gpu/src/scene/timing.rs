@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Two for each pass. Passes beyond that many go without, which only many outlines can cause.
-const MARKS: u32 = 64;
+const MARKS: u32 = 128;
 const BYTES: u64 = MARKS as u64 * 8;
 
 /// What a pass of the frame is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Bounce,
+    Mist,
+    Pieces,
     LampShadows,
     /// The far shadows of the sun, the middle ones and the near ones.
     FarShadow,
@@ -48,8 +50,10 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 14] = [
+    pub const PARTS: [&str; 16] = [
         "bounced light",
+        "light in the air",
+        "pieces of large models",
         "shadows of lamps",
         "shadows of the sun, far",
         "shadows of the sun, middle",

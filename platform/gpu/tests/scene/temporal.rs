@@ -2,8 +2,9 @@
 use super::models::{File, HERE, at, ball, factors};
 use super::*;
 use gpu::scene::{
-    Backdrop, Blend, Display, Line, Meadow, Model, Outline, Particle, ParticleBatch, ParticleLook,
-    Placed, Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
+    Adapt, Backdrop, Blend, Display, Line, Meadow, Model, ModelId, Outline, Particle,
+    ParticleBatch, ParticleLook, Placed, Post, Rows, Smoothing, Stand, StandCopy, StandLevel,
+    StandPatch,
 };
 
 const SIZE: (u32, u32) = (240, 160);
@@ -614,4 +615,155 @@ fn views_that_cannot_add_up_have_samples_instead() {
     };
     let samples = run(Smoothing::Samples);
     assert_eq!(samples, run(Smoothing::Temporal));
+}
+
+/// A clip of a view that goes to the side at a metre a second past something fast, drawn `dimmed` so many
+/// stops and shown as much brighter again by `post`.
+fn dimmed(
+    scene: &mut SceneCapture,
+    model: ModelId,
+    stops: f32,
+    post: impl Fn(&mut Post, u32),
+    count: u32,
+) -> Vec<CapturedImage> {
+    let less = (-stops).exp2();
+    (0..count)
+        .map(|i| {
+            let t = i as f32 * STEP;
+            let mut env = day();
+            env.sun.color = env.sun.color.map(|v| v * less);
+            env.sky.ambient *= less;
+            env.sky.disc = 0.0;
+            env.sky.glow_strength = 0.0;
+            post(&mut env.post, i);
+            // Nobody says that it moves, so that its trail has to be found out.
+            let models = [Placed::new(model, at([5.0 * t - 1.0, 0.0, 0.0]))];
+            let frame = Frame {
+                time: t,
+                cut: i == 0,
+                models: &models,
+                ..Frame::new(view(t), env)
+            };
+            shot(scene, &frame)
+        })
+        .collect()
+}
+
+#[test]
+fn a_night_that_eyes_are_used_to_adds_up_as_a_day_does() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let model = striped(|_, _| {});
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    add_up(&mut scene, 0.77);
+    let day = dimmed(&mut scene, model, 0.0, |_, _| {}, 16);
+    let used_to_it = |post: &mut Post, _| {
+        post.adapt = Some(Adapt {
+            stops: [6.0; 2],
+            ..Adapt::default()
+        });
+    };
+    let night = dimmed(&mut scene, model, 6.0, used_to_it, 16);
+    // The sky behind is painted, and no part of this.
+    let ground = |image: &CapturedImage| CapturedImage {
+        height: 60,
+        rgba: image.rgba[(SIZE.0 * (SIZE.1 - 60) * 4) as usize..].to_vec(),
+        ..*image
+    };
+    let off = apart(&ground(&day[15]), &ground(&night[15]));
+    println!("{off} between day and night");
+    assert!(off < 1.0, "{off}");
+}
+
+#[test]
+fn a_change_of_exposure_is_seen_at_once() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let model = striped(|_, _| {});
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    add_up(&mut scene, 0.77);
+    let from = |start: u32| {
+        move |post: &mut Post, i: u32| post.exposure = if i >= start { 0.25 } else { 1.0 }
+    };
+    let changed = dimmed(&mut scene, model, 0.0, from(12), 14);
+    let always = dimmed(&mut scene, model, 0.0, from(0), 14);
+    let before = apart(&changed[11], &always[11]);
+    for i in [12, 13] {
+        let off = apart(&changed[i], &always[i]);
+        println!("{off} at {i}, {before} before");
+        assert!(before > 20.0 && off < 1.0, "{i}: {off} {before}");
+    }
+}
+
+#[test]
+fn light_goes_out_and_eyes_get_used_to_it_as_fast_with_time_as_with_samples() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let model = striped(|_, _| {});
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    let both = [Smoothing::Temporal, Smoothing::Samples].map(|smoothing| {
+        add_up(&mut scene, 1.0);
+        scene.renderer_mut().set_quality(quality(smoothing));
+        (0..40)
+            .map(|i| {
+                let mut env = day();
+                // Somebody puts out most of the light.
+                let less = if i < 10 { 1.0 } else { 0.05 };
+                env.sun.color = env.sun.color.map(|v| v * less);
+                env.sky.ambient *= less;
+                env.post.adapt = Some(Adapt::default());
+                let models = [Placed::new(model, HERE)];
+                let frame = Frame {
+                    time: i as f32 * STEP,
+                    cut: i == 0,
+                    models: &models,
+                    ..Frame::new(view(0.0), env)
+                };
+                let image = shot(&mut scene, &frame);
+                mean(&image, 0..SIZE.0, 100..SIZE.1)[1]
+            })
+            .collect::<Vec<_>>()
+    });
+    let [with, without] = &both;
+    println!("{with:.1?}\n{without:.1?}");
+    // It got dark, and exposure is on its way back up.
+    assert!(without[10] < 0.5 * without[9] && without[39] > 1.3 * without[10]);
+    for (i, (a, b)) in with.iter().zip(without).enumerate() {
+        // Nothing thin goes on glowing in the light that is gone, which was 15 in the first picture.
+        assert!((a - b).abs() < 1.5, "{i}: {a} {b}");
+    }
+}
+
+#[test]
+fn mirrors_show_the_same_with_time_as_with_samples() {
+    let _gpu = serial();
+    let mut world = lattice();
+    world.materials[0].surface.metallic = 1.0;
+    world.materials[0].surface.roughness = 0.05;
+    world.materials[0].surface.base_color = [0.9; 3];
+    let mut scene = capture(&world);
+    let mut last = |smoothing, scale, mirrors: f32| {
+        add_up(&mut scene, scale);
+        scene.renderer_mut().set_quality(quality(smoothing));
+        clip(&mut scene, 24, |scene, i| {
+            let mut env = day();
+            env.mirrors = mirrors;
+            let frame = Frame {
+                time: i as f32 * STEP,
+                cut: i == 0,
+                ..Frame::new(view(0.01 * i as f32), env)
+            };
+            shot(scene, &frame)
+        })
+    };
+    let right = last(Smoothing::Samples, 1.0, 1.0);
+    let without = apart(&last(Smoothing::Samples, 1.0, 0.0), &right);
+    let plain = {
+        let [a, b] = [(Smoothing::Temporal, 1.0), (Smoothing::Samples, 1.0)]
+            .map(|(smoothing, scale)| last(smoothing, scale, 0.0));
+        apart(&a, &b)
+    };
+    let with = apart(&last(Smoothing::Temporal, 1.0, 1.0), &right);
+    println!("{with} with time, {plain} where nothing is mirrored, {without} without mirrors");
+    assert!(with < plain + 0.25 * without, "{with} {plain} {without}");
 }

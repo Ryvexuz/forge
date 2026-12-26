@@ -6,6 +6,7 @@
 use super::bounce;
 use super::describe::is_finite;
 use super::impostor::{SIDES, facing, side_for};
+use super::keep::{Ball, Patch};
 use super::light::{Cascade, Tile, View};
 use super::model::{IDENTITY, moved, sphere, stretch};
 use super::models::{Drawn, ModelBatch, Models, Placement, halves};
@@ -319,8 +320,8 @@ pub(super) struct Planted {
     pub deep: Vec<ModelBatch>,
     /// What of that is near enough to see it sway.
     pub swaying: Vec<ModelBatch>,
-    /// In the shadow maps that follow the eye.
-    pub near: Vec<Vec<ModelBatch>>,
+    /// In the nearest shadow map.
+    pub near: Vec<ModelBatch>,
     /// How many copies are in view.
     pub copies: u32,
 }
@@ -377,15 +378,14 @@ fn in_reach(stand: &Stand, view: &View) -> bool {
 }
 
 impl Shapes {
-    /// What the eye sees of the stands, and the shadows of that in `near`. `height` is that of the
-    /// picture in pixels, and `sways` how far away one still sees plants sway from one picture to the
-    /// next.
+    /// What the eye sees of the stands, and their shadows in the nearest map, `near`. `height` is that of the
+    /// picture in pixels, and `sways` how far away one still sees plants sway from one picture to the next.
     pub(super) fn seen(
         &self,
         stands: &[Stand],
         view: &View,
         (height, sways): (f32, f32),
-        (sun, near): (Vec3, &[Cascade]),
+        (sun, near): (Vec3, Option<&Cascade>),
         rows: &mut Vec<Placement>,
     ) -> Planted {
         // How many pixels a metre takes one metre away.
@@ -396,7 +396,7 @@ impl Shapes {
             sharp
         };
         let mut lit = self.heap();
-        let mut dark: Vec<Heap> = near.iter().map(|_| self.heap()).collect();
+        let mut dark = self.heap();
         let mut copies = 0;
         let mut order: Vec<(f32, &Stand)> = stands
             .iter()
@@ -410,10 +410,8 @@ impl Shapes {
         for (_, stand) in order {
             let patch = stand.patch;
             let in_view = view.sees(patch.center, patch.radius);
-            let within: Vec<usize> = (0..near.len())
-                .filter(|i| stand.shadows && near[*i].holds(patch.center, patch.radius))
-                .collect();
-            if !in_view && within.is_empty() {
+            let near = near.filter(|map| stand.shadows && map.holds(patch.center, patch.radius));
+            if !in_view && near.is_none() {
                 continue;
             }
             let levels: Vec<usize> = (stand.levels.iter())
@@ -422,18 +420,13 @@ impl Shapes {
             let flat = stand.flat.map(|model| self.slot(model));
             for copy in &patch.copies {
                 let away = view.looks_away(copy.center);
-                let limit = stand.reach * (0.7 + 0.3 * copy.luck);
-                let grow = if view.parallel {
-                    1.0
-                } else {
-                    ((limit - away) / (0.1 * limit)).min(1.0)
-                };
+                let grow = grown(stand, copy, view);
                 if grow <= 0.0 {
                     continue;
                 }
                 let visible = in_view && view.sees(copy.center, copy.radius);
-                let shades = |i: &&usize| near[**i].holds(copy.center, copy.radius);
-                if !visible && !within.iter().any(|i| shades(&i)) {
+                let near = near.filter(|map| map.holds(copy.center, copy.radius));
+                if !visible && near.is_none() {
                     continue;
                 }
                 copies += u32::from(visible);
@@ -461,54 +454,81 @@ impl Shapes {
                 // Shadows show less than the picture does, and one leaf over another costs as much.
                 // Leaf by leaf are those of what stands in the nearest map, but not of what stands
                 // before it and may have its crown all over it.
-                let mut shadow = None;
+                let Some(map) = near else { continue };
                 let deep = -dot(copy.center, sun);
-                let beside = away - copy.radius < near.first().map_or(0.0, Cascade::reaches);
-                for i in within.iter().filter(shades) {
-                    let real = *i == 0 && level.is_some() && beside || flat.is_none();
-                    let heap = &mut dark[*i];
-                    if real {
+                let beside = away - copy.radius < map.reaches();
+                match flat {
+                    Some(flat) if level.is_none() || !beside => {
+                        let (side, rows) = copy.flat(sun, grow, PUSHED);
+                        dark.put(flat + side, deep, copy.placement(rows));
+                    }
+                    _ => {
                         let place = copy.grown(grow);
-                        heap.put(levels[levels.len() - 1], deep, copy.placement(place));
-                    } else if let Some(flat) = flat {
-                        let (side, placement) = *shadow.get_or_insert_with(|| {
-                            let (side, rows) = copy.flat(sun, grow, PUSHED);
-                            (side, copy.placement(rows))
-                        });
-                        heap.put(flat + side, deep, placement);
+                        dark.put(levels[levels.len() - 1], deep, copy.placement(place));
                     }
                 }
             }
         }
-        for heap in dark.iter_mut().chain([&mut lit]) {
+        for heap in [&mut dark, &mut lit] {
             heap.sort();
         }
         let [lit, deep, swaying] = self.batch(&lit, sways, rows);
+        let [_, near, _] = self.batch(&dark, 0.0, rows);
         Planted {
             lit,
             deep,
             swaying,
-            near: dark
-                .iter()
-                .map(|heap| {
-                    let [_, solids, _] = self.batch(heap, 0.0, rows);
-                    solids
-                })
-                .collect(),
+            near,
             copies,
         }
     }
 
-    /// Shadows in a map that outlives the frame, so they are the same wherever the eye is.
-    pub(super) fn far(
+    /// Shadows at a middle distance, in one part of the map. What is too far away for the eye to see it at
+    /// all has none.
+    pub(super) fn middle(
         &self,
         stands: &[Stand],
-        sun: Vec3,
-        map: &Cascade,
+        view: &View,
+        (sun, map): (Vec3, &Cascade),
         rows: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let mut heap = self.heap();
-        for stand in stands.iter().filter(|stand| falls_in(stand, map)) {
+        let stands = (stands.iter()).filter(|stand| shades(stand, map) && in_reach(stand, view));
+        for stand in stands {
+            let flat = stand.flat.map(|model| self.slot(model));
+            let Some(last) = stand.levels.last().map(|level| self.slot(level.model)) else {
+                continue;
+            };
+            let copies = stand.patch.copies.iter();
+            for copy in copies.filter(|copy| map.holds(copy.center, copy.radius)) {
+                let grow = grown(stand, copy, view);
+                if grow <= 0.0 {
+                    continue;
+                }
+                let deep = -dot(copy.center, sun);
+                if let Some(flat) = flat {
+                    let (side, rows) = copy.flat(sun, grow, PUSHED);
+                    heap.put(flat + side, deep, copy.placement(rows));
+                } else {
+                    heap.put(last, deep, copy.placement(copy.grown(grow)));
+                }
+            }
+        }
+        heap.sort();
+        let [_, solids, _] = self.batch(&heap, 0.0, rows);
+        solids
+    }
+
+    /// Shadows in a part of a map that outlives the frame, so they are the same wherever the eye is. `reach`
+    /// is that of the whole map.
+    pub(super) fn far(
+        &self,
+        stands: &[Stand],
+        (sun, map, reach): (Vec3, &Cascade, f32),
+        rows: &mut Vec<Placement>,
+    ) -> Vec<ModelBatch> {
+        let mut heap = self.heap();
+        for stand in (stands.iter()).filter(|stand| falls_in(stand, map, reach)) {
             let copies = stand.patch.copies.iter();
             let copies = copies.filter(|copy| map.holds(copy.center, copy.radius));
             if let Some(flat) = stand.flat.map(|model| self.slot(model)) {
@@ -544,23 +564,46 @@ impl Shapes {
     }
 }
 
-/// Whether it has a shadow in the map for what is far away.
-fn falls_in(stand: &Stand, map: &Cascade) -> bool {
-    // What ends before the map does would leave its shadow behind.
-    stand.shadows
-        && !stand.patch.is_empty()
-        && stand.reach * 0.7 > map.reaches()
-        && map.holds(stand.patch.center, stand.patch.radius)
+/// How much of its size a plant has left at the end of its reach, at zero or less nothing.
+fn grown(stand: &Stand, copy: &Copy, view: &View) -> f32 {
+    if view.parallel {
+        return 1.0;
+    }
+    let limit = stand.reach * (0.7 + 0.3 * copy.luck);
+    ((limit - view.looks_away(copy.center)) / (0.1 * limit)).min(1.0)
 }
 
-/// Names all that [`Shapes::far`] draws.
-pub(super) fn far_names(stands: &[Stand], map: &Cascade) -> Vec<(u64, Option<ModelId>)> {
-    let stands = stands.iter().filter(|stand| falls_in(stand, map));
+/// Whether it has a shadow in this map.
+fn shades(stand: &Stand, map: &Cascade) -> bool {
+    let patch = stand.patch;
+    stand.shadows && !patch.is_empty() && map.holds(patch.center, patch.radius)
+}
+
+/// Whether it has one in the map for what is far away, `reach` metres wide to each side.
+fn falls_in(stand: &Stand, map: &Cascade, reach: f32) -> bool {
+    // What ends before the map does would leave its shadow behind.
+    stand.reach * 0.7 > reach && shades(stand, map)
+}
+
+/// Names all that has a shadow in a map, and says where it is. `far` as in [`Shapes::far`].
+pub(super) fn names(stands: &[Stand], map: &Cascade, far: bool) -> (Vec<Patch>, Vec<Ball>) {
+    let stands = stands.iter().filter(|stand| {
+        if far {
+            falls_in(stand, map, map.reaches())
+        } else {
+            shades(stand, map)
+        }
+    });
     let model = |stand: &Stand| {
         let last = stand.levels.last().map(|level| level.model);
         stand.flat.or(last)
     };
-    stands.map(|stand| (stand.patch.id, model(stand))).collect()
+    stands
+        .map(|stand| {
+            let patch = stand.patch;
+            ((patch.id, model(stand)), (patch.center, patch.radius))
+        })
+        .unzip()
 }
 
 /// The stands that a lamp shines on, and which model of each throws the shadow.

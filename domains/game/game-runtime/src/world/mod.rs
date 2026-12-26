@@ -97,7 +97,7 @@ pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
 pub use overlay::{Overlay, draw_paint};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
 pub use picture::{
-    Finishing, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
+    Finishing, Lens, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
 };
 pub use project::{LoadedLevel, Project, is_level};
 pub use refresh::refresh;

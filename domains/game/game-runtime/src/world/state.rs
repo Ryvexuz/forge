@@ -89,6 +89,8 @@ pub(super) enum Moment {
 #[derive(Debug)]
 pub struct World {
     pub(super) level: Rc<LoadedLevel>,
+    /// How many levels were there before, counting each time that one started over.
+    entered: u32,
     pub(super) entities: Entities,
     pub(super) bodies: Bodies,
     pub(super) animations: Animations,
@@ -190,6 +192,7 @@ impl World {
             files,
             crew,
             level,
+            entered: 0,
             entities: Entities::default(),
             animations: Animations::new(),
             sequences: Sequences::default(),
@@ -229,6 +232,11 @@ impl World {
         Ok((world, scripts))
     }
 
+    /// How many levels were there before this one, counting each time that one started over.
+    pub(super) const fn entered(&self) -> u32 {
+        self.entered
+    }
+
     /// Particles go on by one step.
     pub(super) fn step_effects(&mut self) {
         let air = effects::air(&self.level.document.world);
@@ -238,6 +246,7 @@ impl World {
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
+        self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());

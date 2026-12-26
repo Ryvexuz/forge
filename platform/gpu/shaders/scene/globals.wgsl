@@ -31,14 +31,19 @@ struct Globals {
                             // 1 without light
     surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown
     cells: vec4<f32>,       // from the logarithm of the distance to the slice: factor and offset;
-                            // words of each cell
+                            // words of each cell, and the first lamp that stands for something that glows
     decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
     probes: array<vec4<f32>, 3>,    // where the lowest probe of each grid is, in steps, and the metres of a step
     bounced: vec4<f32>,     // how much of the light that falls on them surfaces pass on, or nothing without probes
-    // For pictures that add up over time, see past.wgsl.
-    before: mat4x4<f32>,    // from metres around the eye to where the last picture showed them
+    // Where the last picture had things, for mirrors and for pictures that add up over time.
+    before: mat4x4<f32>,    // from metres around the eye to the clip space of the last picture
     shift: vec4<f32>,       // how far this picture is moved in clip space, a number that moves noise,
                             // levels of textures that are added to what the picture asks for
     past: vec4<f32>,        // seconds at the last picture, how long a pixel is for textures, 1 when the
-                            // last picture is of use, how much the result is sharpened
+                            // last picture is of use to add to
+    mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
+                            // ends, and how many steps a ray takes at most
+    mist: vec4<f32>,        // 1 when light hangs in the air
+    eyes: vec4<f32>,        // 1 when exposure follows the picture, and how much of the way to middle grey dark
+                            // and bright parts go
 };
