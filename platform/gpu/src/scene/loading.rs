@@ -4,6 +4,7 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
+use super::levels;
 use super::model::{COLORED, Model, Part, Picture, maps_of};
 use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pipelines::{Layouts, ModelPipelines};
@@ -113,6 +114,24 @@ impl LoadedModel {
         let own: u64 = self.pieces.iter().map(|piece| piece.bytes).sum();
         let pictures = self.pictures().iter().map(|picture| picture.bytes_left());
         own + pictures.sum::<u64>()
+    }
+
+    /// How far each version of the model strays from it, in its own units, and how many triangles
+    /// that version has. The model itself is the first. Versions are what is drawn where the model is
+    /// small in the picture, see [`super::Quality::models`].
+    #[must_use]
+    pub fn versions(&self) -> Vec<(f32, u32)> {
+        let Some(model) = &self.shelved else {
+            return Vec::new();
+        };
+        let all = model.parts.iter().map(|part| part.geometry.indices);
+        let simpler = model.levels.iter().map(|level| {
+            let parts = level.parts.iter().map(|(_, indices)| indices);
+            (level.error, parts.sum::<u32>() / 3)
+        });
+        std::iter::once((0.0, all.sum::<u32>() / 3))
+            .chain(simpler)
+            .collect()
     }
 
     fn pictures(&self) -> &[Arc<Shared>] {
@@ -326,7 +345,15 @@ impl ModelLoader {
             Usage::VERTEX | bent,
         );
         let looks = buffer("model looks", cast_slice(&model.looks), Usage::VERTEX);
-        let indices = buffer("model indices", cast_slice(&model.indices), Usage::INDEX);
+        let mut triangles = model.indices.clone();
+        let mut levels = levels::make(model, &mut triangles);
+        if size_of_val(&triangles[..]) as u64 > self.ctx.limits.max_buffer_size {
+            // It goes without rather than not at all.
+            levels.clear();
+            triangles.truncate(model.indices.len());
+        }
+        let traced = super::bounce::Shape::of_model(model, &triangles, &levels).map(Arc::new);
+        let indices = buffer("model indices", cast_slice(&triangles), Usage::INDEX);
         let bending = bending.then(|| {
             [
                 buffer("skin", cast_slice(&skin), Usage::STORAGE),
@@ -352,6 +379,8 @@ impl ModelLoader {
                 indices: indices.buffer,
                 solids: solids(&model.parts, &materials),
                 parts: model.parts.clone(),
+                levels,
+                traced,
                 materials,
                 pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),
@@ -469,7 +498,7 @@ impl ModelLoader {
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
             ways.push(self.sampler(way));
         }
-        let (packed, features) = pack_finish(material);
+        let (packed, features) = pack_finish(material, model.flat);
         let uniform = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("finish"),
             contents: cast_slice(&packed),

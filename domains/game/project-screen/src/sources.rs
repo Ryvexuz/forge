@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use asset_db::catalog::check_path;
 use studio_ui::Icon;
@@ -19,10 +20,12 @@ pub struct FileGrid<'a> {
     pub previews: Option<&'a Previews>,
     /// Edge of the pictures on the screen.
     pub pixels: f32,
+    pub wrong: &'a BTreeMap<String, String>,
 }
 
-fn icon(row: &Row) -> Icon {
+fn icon(row: &Row, wrong: &BTreeMap<String, String>) -> Icon {
     match row {
+        Row::File(entry) if wrong.contains_key(&entry.path) => Icon::Error,
         Row::Folder(_) => Icon::Folder,
         Row::File(entry) => FileKind::of(&entry.path).icon(),
     }
@@ -44,7 +47,7 @@ impl GridSource for FileGrid<'_> {
         }
     }
     fn icon(&self, item: usize) -> Icon {
-        icon(&self.listed.rows[item])
+        icon(&self.listed.rows[item], self.wrong)
     }
     fn can_rename(&self, _: usize) -> bool {
         true
@@ -112,6 +115,7 @@ pub struct FileTable<'a> {
     pub listed: &'a Listed,
     pub project: &'a Project,
     pub now: u64,
+    pub wrong: &'a BTreeMap<String, String>,
 }
 
 impl TableSource for FileTable<'_> {
@@ -145,7 +149,7 @@ impl TableSource for FileTable<'_> {
         }
     }
     fn icon(&self, row: usize) -> Option<Icon> {
-        Some(icon(&self.listed.rows[row]))
+        Some(icon(&self.listed.rows[row], self.wrong))
     }
     fn can_edit(&self, _: usize, column: usize) -> bool {
         column == 0

@@ -189,3 +189,35 @@ fn a_character_walks_over_the_borders_of_tiles_without_a_stutter() {
         }
     }
 }
+
+#[test]
+fn posts_on_a_tile_stop_what_rolls_and_go_with_it() {
+    let mut w = world();
+    ground(&mut w, |_, _| 0.0);
+    // At 6, 0, 4 on the whole.
+    let post = Post {
+        at: v(2.0, 0.0, 0.0),
+        radius: 0.3,
+        height: 3.0,
+    };
+    let with = tile(|_, _| 0.0, [0, 0], None).with_posts(&[post]).unwrap();
+    w.put_ground_tile(GROUND, key([0, 0]), &with, middle([0, 0]))
+        .unwrap();
+    close(down(&w, 6.0, 4.0).unwrap().point.y, 3.0, 1e-3);
+    close(down(&w, 6.5, 4.0).unwrap().point.y, 0.0, 1e-3);
+    let mut roller = dynamic(ball(0.4), 5.0, v(2.0, 0.4, 4.0));
+    roller.velocity = v(4.0, 0.0, 0.0);
+    w.add(1, &roller).unwrap();
+    for _ in 0..180 {
+        w.step(DT).unwrap();
+        assert!(w.body(1).unwrap().transform.translation.x < 5.4);
+    }
+    assert!(w.take_ground_tile(GROUND, key([0, 0])).unwrap());
+    assert!(down(&w, 6.0, 4.0).is_none());
+    let bad = Post {
+        radius: -1.0,
+        ..post
+    };
+    let tile = tile(|_, _| 0.0, [0, 0], None);
+    assert!(tile.with_posts(&[bad]).is_err());
+}

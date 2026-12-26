@@ -44,6 +44,9 @@ enum Clip {
     Failed,
 }
 
+/// A sample below this is no sound: -80 dB.
+const SILENT: f32 = 1.0e-4;
+
 /// What goes on in the music system, which may have to wait for files.
 enum Score {
     Music(MusicRequest),
@@ -561,6 +564,7 @@ impl Speaker {
                 local_states: &voice.states,
                 seed_override: Some(voice.seed),
                 direction: voice.facing.to_array(),
+                start: voice.start,
             };
             let pos = voice.at.map(Vec3::to_array);
             let base_reverb_send = sys
@@ -570,6 +574,10 @@ impl Speaker {
                 .map_or(0.0, |e| e.reverb_send);
             let inst_id =
                 sys.play_with_options(&voice.sound, now_frame, pos, &opts, &mut self.engine)?;
+            if sys.instance_voices(inst_id).is_empty() {
+                // It is over by the time that it begins with.
+                return Ok(());
+            }
             self.active.insert(
                 handle,
                 ActiveHandle::Event {
@@ -595,16 +603,20 @@ impl Speaker {
             },
             ..Source3D::default()
         };
+        let looping = LoopRegion::new(0, clip.frames() as u64).filter(|_| voice.looping);
+        let start = clip.frame_at(voice.start, looping);
+        if start >= clip.frames() as u64 {
+            // It is over by then.
+            return Ok(());
+        }
         let vid = self.engine.alloc_voice_id();
         let mut params = PlayParams::new(vid);
         params.bus = BUS;
         params.gain = voice.volume;
         params.pitch = voice.pitch;
         params.spatial = voice.at.map(place);
-        params.loop_region = voice
-            .looping
-            .then(|| LoopRegion::new(0, clip.frames() as u64))
-            .flatten();
+        params.loop_region = looping;
+        params.start_offset_frames = start;
         self.active.insert(
             handle,
             ActiveHandle::Plain {
@@ -834,6 +846,45 @@ fn decode(bytes: &[u8], path: &Path, rate: Option<u32>) -> Result<Arc<SoundData>
     Ok(match rate {
         Some(rate) => clip.at_rate(rate, true),
         None => clip,
+    })
+}
+
+/// Why nobody could hear a sound, an event or music of the level that is played now.
+pub(super) fn is_mute(game: &Game, name: &str) -> Option<String> {
+    let level = &game.world().level;
+    let banks = &level.banks;
+    let events = banks.merged_events.iter().flat_map(|bank| &bank.events);
+    let mut files: BTreeSet<String> = events
+        .filter(|(event, _)| *event == name)
+        .flat_map(|(_, event)| event.required_paths())
+        .collect();
+    let segments = banks.music.segments_of(name);
+    let segments = segments
+        .iter()
+        .filter_map(|id| banks.music.segments.get(id));
+    files.extend(
+        segments
+            .flat_map(|segment| &segment.layers)
+            .map(|l| l.sound.clone()),
+    );
+    if files.is_empty() {
+        files.insert(name.to_owned());
+    }
+    // It may be from the level before.
+    let mut known = files
+        .iter()
+        .filter_map(|file| Some((file, level.document.assets.get(file)?)));
+    known.find_map(|(file, asset)| {
+        let path = game.project().root.join(&asset.path);
+        let bytes = game.world().files.bytes(&level.document, file);
+        let clip = bytes.and_then(|bytes| decode(&bytes, &path, None));
+        match clip {
+            Ok(clip) => {
+                let loud = clip.samples().iter().any(|sample| sample.abs() > SILENT);
+                (!loud).then(|| format!("there is nothing in the sound `{file}`"))
+            }
+            Err(error) => Some(unplayable(file, &error)),
+        }
     })
 }
 

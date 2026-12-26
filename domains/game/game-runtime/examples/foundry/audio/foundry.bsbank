@@ -484,7 +484,7 @@
    "volume_db": 0,
    "pitch_st": 0,
    "concurrency": "calls",
-   "sound": "../sounds/horn_1.wav"
+   "sound": "../sounds/horn_1.ogg"
   },
   "arrive": {
    "bus": "effects",
@@ -528,7 +528,7 @@
     "rolloff": 1.0
    },
    "virtual": "disabled",
-   "sound": "../sounds/colossus_1.wav"
+   "sound": "../sounds/colossus_1.ogg"
   },
   "won": {
    "bus": "effects",
@@ -536,7 +536,7 @@
    "volume_db": 0,
    "pitch_st": 0,
    "concurrency": "calls",
-   "sound": "../sounds/won_1.wav"
+   "sound": "../sounds/won_1.ogg"
   },
   "lost": {
    "bus": "effects",
@@ -544,7 +544,7 @@
    "volume_db": 0,
    "pitch_st": 0,
    "concurrency": "calls",
-   "sound": "../sounds/lost_1.wav"
+   "sound": "../sounds/lost_1.ogg"
   },
   "warn": {
    "bus": "interface",
@@ -739,7 +739,7 @@
     "rolloff": 1.0
    },
    "virtual": "disabled",
-   "sound": "../sounds/big_boom_1.wav"
+   "sound": "../sounds/big_boom_1.ogg"
   },
   "wall_falls": {
    "bus": "effects",
@@ -788,7 +788,7 @@
     "rolloff": 1.0
    },
    "virtual": "disabled",
-   "sound": "../sounds/furnace_hit_1.wav"
+   "sound": "../sounds/furnace_hit_1.ogg"
   },
   "scrap": {
    "bus": "effects",
@@ -849,7 +849,7 @@
     "rolloff": 1.0
    },
    "virtual": "disabled",
-   "sound": "../sounds/bell_1.wav"
+   "sound": "../sounds/bell_1.ogg"
   },
   "ui_press": {
    "bus": "interface",
@@ -880,7 +880,7 @@
    "priority": 60,
    "loop": true,
    "virtual": "play_when_silent",
-   "sound": "../sounds/yard_air_1.wav"
+   "sound": "../sounds/yard_air_1.ogg"
   },
   "furnace": {
    "bus": "effects",
@@ -898,11 +898,11 @@
     "layers": [
      {
       "name": "low",
-      "sound": "../sounds/furnace_low_1.wav"
+      "sound": "../sounds/furnace_low_1.ogg"
      },
      {
       "name": "high",
-      "sound": "../sounds/furnace_high_1.wav"
+      "sound": "../sounds/furnace_high_1.ogg"
      }
     ]
    },
@@ -958,7 +958,7 @@
     "layers": [
      {
       "name": "air",
-      "sound": "../sounds/music_air.wav",
+      "sound": "../sounds/music_air.ogg",
       "gain": 1.0,
       "param": "danger",
       "curve": [
@@ -978,7 +978,7 @@
      },
      {
       "name": "bass",
-      "sound": "../sounds/music_bass.wav",
+      "sound": "../sounds/music_bass.ogg",
       "gain": 1.0,
       "param": "danger",
       "curve": [
@@ -1002,7 +1002,7 @@
      },
      {
       "name": "drums",
-      "sound": "../sounds/music_drums.wav",
+      "sound": "../sounds/music_drums.ogg",
       "gain": 1.0,
       "param": "danger",
       "curve": [
@@ -1026,7 +1026,7 @@
      },
      {
       "name": "strings",
-      "sound": "../sounds/music_strings.wav",
+      "sound": "../sounds/music_strings.ogg",
       "gain": 1.0,
       "param": "danger",
       "curve": [
@@ -1050,7 +1050,7 @@
      },
      {
       "name": "horns",
-      "sound": "../sounds/music_horns.wav",
+      "sound": "../sounds/music_horns.ogg",
       "gain": 1.0,
       "param": "danger",
       "curve": [

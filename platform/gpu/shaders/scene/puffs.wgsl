@@ -64,8 +64,10 @@ fn around(out: ptr<function, PuffOut>, pos: vec3<f32>, right: vec3<f32>, up: vec
         lamps = lamps + lights[i].color.rgb
             * (local_light(lights[i], pos, toward, 1.0).power * 0.5 / PI);
     }
-    let above = hemisphere(vec3<f32>(0.0, 1.0, 0.0), 1.0);
-    let under = hemisphere(vec3<f32>(0.0, -1.0, 0.0), 1.0);
+    let up_there = vec3<f32>(0.0, 1.0, 0.0);
+    let open = Indirect(vec3<f32>(0.0), 1.0);
+    let above = surrounding(pos, up_there, up_there, up_there, open);
+    let under = surrounding(pos, -up_there, -up_there, -up_there, open);
     let middle = 0.5 * (above + under) + lamps;
     let slope = 0.5 * (above - under);
     let side = (*out).side;

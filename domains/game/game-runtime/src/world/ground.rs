@@ -61,6 +61,8 @@ mod tests {
             surface: "grass".into(),
             layers: Vec::new(),
             mix: None,
+            plants: Vec::new(),
+            clearings: Vec::new(),
             heightfield: Some(TerrainHeightfield {
                 ncols: 3,
                 nrows: 2,

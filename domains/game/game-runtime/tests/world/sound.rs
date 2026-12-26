@@ -21,7 +21,12 @@ pub fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
 }
 
 fn wav_sine_at(rate: u32, freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
-    let data_bytes = (frames * 2) as u32;
+    let wave = |i: usize| amp * (TAU * freq_hz * (i as f32) / (rate as f32)).sin();
+    wav_of(rate, (0..frames).map(wave))
+}
+
+fn wav_of(rate: u32, samples: impl ExactSizeIterator<Item = f32>) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
@@ -36,8 +41,7 @@ fn wav_sine_at(rate: u32, freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
-    for i in 0..frames {
-        let s = amp * (TAU * freq_hz * (i as f32) / (rate as f32)).sin();
+    for s in samples {
         let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
         out.extend_from_slice(&q.to_le_bytes());
     }
@@ -886,4 +890,127 @@ fn banks_and_music_of_a_world_in_parts_are_read_when_they_are_needed() {
         problems[0].contains("sound `m800` cannot be played"),
         "{problems:?}"
     );
+}
+
+/// Half a second each, so that what is heard says where in the file it is.
+const TONES: [f32; 4] = [300.0, 600.0, 1_200.0, 2_400.0];
+
+/// A game with a cutscene that has a plain sound at 0.5 s and an event of a bank, which loops, at
+/// 2 s. Both begin in the middle of the same file.
+fn scene_with_sounds(name: &str, more: &str, script: &str) -> (Folder, Game) {
+    let folder = Folder::new(name);
+    let half = SR as usize / 2;
+    let wave = |i: usize| 0.4 * (TAU * TONES[i / half] * i as f32 / SR as f32).sin();
+    folder.write("audio/tones.wav", &wav_of(SR, (0..4 * half).map(wave)));
+    let bank = r#"{ "version": 1, "events": { "hum": { "sound": "tones", "loop": true } } }"#;
+    folder.write("audio/main.bsbank", bank.as_bytes());
+    let scene = format!(
+        r#"{{ "format": "sequence", "version": 1, "length": 4, "sounds": [
+            {{ "at": 0.5, "sound": "../audio/tones.wav", "start": 1 }},
+            {{ "at": 2, "sound": "../audio/main.bsbank", "event": "hum", "start": 1.5, "length": 1 }}
+        ]{more} }}"#
+    );
+    folder.write("scenes/scene.bsseq", scene.as_bytes());
+    folder.write("scripts/play.luau", script.as_bytes());
+    let assets = [
+        ("tones", "audio/tones.wav"),
+        ("main", "audio/main.bsbank"),
+        ("scene", "scenes/scene.bsseq"),
+        ("play", "scripts/play.luau"),
+    ];
+    let body = "entity 1 \"Scene\"\n  script play\n  sequence scene\n\
+                entity 2 \"Camera\"\n  camera fov 60 near 0.1 far 100 active\n";
+    let level = folder.level("scene", &assets, body);
+    let game = Game::new(Project::open(&level).unwrap(), GameOptions::default()).unwrap();
+    (folder, game)
+}
+
+/// What is heard with the time of the cutscene at the end of each step.
+fn listen(game: &mut Game, steps: usize) -> Vec<(f64, Vec<f32>)> {
+    let mut speaker = offline_speaker(0.0);
+    let heard = (0..steps).map(|_| {
+        let pcm = render_steps(game, &mut speaker, 1);
+        let now = game_script::SequenceHost::sequence(game.world(), 1);
+        (now.map_or(-1.0, |now| now.time), pcm)
+    });
+    heard.collect()
+}
+
+/// Which of the tones is heard between two times of the cutscene, if any.
+#[track_caller]
+fn tone(heard: &[(f64, Vec<f32>)], from: f64, to: f64) -> Option<f32> {
+    let inside = heard.iter().filter(|(time, _)| *time > from && *time < to);
+    let pcm: Vec<f32> = inside.flat_map(|(_, pcm)| pcm).copied().collect();
+    assert!(pcm.len() > 4_000, "nothing from {from} to {to}");
+    if rms(&pcm) < 1e-3 {
+        return None;
+    }
+    let loud = TONES.map(|tone| goertzel_left(&pcm, tone));
+    let most = loud.into_iter().fold(0.0, f64::max);
+    let clear = loud.iter().filter(|mag| **mag > 0.2 * most).count();
+    assert_eq!(clear, 1, "one of them from {from} to {to}: {loud:?}");
+    TONES
+        .into_iter()
+        .zip(loud)
+        .find(|(_, mag)| *mag == most)
+        .map(|(tone, _)| tone)
+}
+
+#[test]
+fn sounds_of_a_cutscene_begin_where_it_says() {
+    let script = "function start() entity:play_sequence() end";
+    let (_folder, mut game) = scene_with_sounds("scene-sounds", "", script);
+    let heard = listen(&mut game, 235);
+    for (from, to, wanted) in [
+        (0.05, 0.45, None),
+        (0.55, 0.95, Some(1_200.0)),
+        (1.05, 1.45, Some(2_400.0)),
+        // The file is over.
+        (1.55, 1.95, None),
+        (2.05, 2.45, Some(2_400.0)),
+        // It loops from the beginning of the file, not from where it began.
+        (2.55, 2.95, Some(300.0)),
+        (3.1, 3.8, None),
+    ] {
+        assert_eq!(tone(&heard, from, to), wanted, "from {from} to {to}");
+    }
+}
+
+#[test]
+fn whoever_comes_into_a_cutscene_later_hears_the_rest_of_its_sounds() {
+    // It begins in the middle of the first sound, and jumps into the middle of the other one.
+    let script = "local jumped = false\n\
+        function start() entity:play_sequence({ from = 0.75 }) end\n\
+        function fixed_update()\n  local now = entity.sequence_time\n  \
+        if not jumped and now and now > 1.3 then\n    jumped = true\n    \
+        entity.sequence_time = 2.3\n  end\nend";
+    let (_folder, mut game) = scene_with_sounds("scene-later", "", script);
+    let heard = listen(&mut game, 120);
+    for (from, to, wanted) in [
+        (0.76, 0.96, Some(1_200.0)),
+        (1.05, 1.28, Some(2_400.0)),
+        (2.34, 2.46, Some(2_400.0)),
+        (2.55, 2.95, Some(300.0)),
+        (3.1, 3.4, None),
+    ] {
+        assert_eq!(tone(&heard, from, to), wanted, "from {from} to {to}");
+    }
+
+    // While it stands still nothing is heard of a sound that it jumped into. It comes when it goes on.
+    let script = "local t = 0\n\
+        function start() entity:play_sequence({ from = 0.7, speed = 0 }) end\n\
+        function fixed_update()\n  t += 1\n  if t == 30 then entity.sequence_speed = 1 end\nend";
+    let (_folder, mut game) = scene_with_sounds("scene-waits", "", script);
+    let heard = listen(&mut game, 60);
+    assert_eq!(tone(&heard, 0.69, 0.701), None);
+    assert_eq!(tone(&heard, 0.73, 0.96), Some(1_200.0));
+}
+
+#[test]
+fn sounds_that_are_switched_off_in_a_cutscene_are_silent() {
+    let script = "function start() entity:play_sequence() end";
+    let off = r#", "off": ["sounds"]"#;
+    let (_folder, mut game) = scene_with_sounds("scene-off", off, script);
+    let heard = listen(&mut game, 230);
+    assert_eq!(tone(&heard, 0.0, 3.8), None);
 }

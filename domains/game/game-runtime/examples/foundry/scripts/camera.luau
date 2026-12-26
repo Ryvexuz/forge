@@ -40,7 +40,7 @@ function frame_update(dt)
 	view.at = if view.at and vector.magnitude(view.at - at) < 3 then view.at + (at - view.at) * (1 - math.exp(-dt * 26)) else at
 	local pivot = view.at + vector.create(0, if worker:get("down") then 1.1 else settings.height, 0) + right * settings.side
 	local hit = world.raycast(pivot, -ahead, settings.distance + 0.3, worker)
-	local far = if hit and not hit.entity:has_tag("machine") then math.max(0.5, hit.distance - 0.3) else settings.distance
+	local far = if hit and not mates.is_iron(hit.entity) then math.max(0.5, hit.distance - 0.3) else settings.distance
 	view.far = if far < view.far then far else view.far + (far - view.far) * math.min(1, dt * 5)
 	local t = world.time() * 31
 	local shake = view.shake * view.shake * 0.12

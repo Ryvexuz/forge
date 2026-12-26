@@ -15,6 +15,8 @@ pub enum FileKind {
     Script,
     Animation,
     Effect,
+    Decal,
+    Mind,
     Sequence,
     Menu,
     Texts,
@@ -24,7 +26,7 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Picture,
         Self::Model,
         Self::Material,
@@ -35,6 +37,8 @@ impl FileKind {
         Self::Script,
         Self::Animation,
         Self::Effect,
+        Self::Decal,
+        Self::Mind,
         Self::Sequence,
         Self::Menu,
         Self::Texts,
@@ -67,6 +71,8 @@ impl FileKind {
             Self::Script => "Script",
             Self::Animation => "Animation",
             Self::Effect => "Effect",
+            Self::Decal => "Decal",
+            Self::Mind => "Mind",
             Self::Sequence => "Cutscene",
             Self::Menu => "Menu",
             Self::Texts => "Texts",
@@ -87,6 +93,8 @@ impl FileKind {
             Self::Script => Icon::Script,
             Self::Animation => Icon::Curve,
             Self::Effect => Icon::Sparks,
+            Self::Decal => Icon::Image,
+            Self::Mind => Icon::Tree,
             Self::Sequence => Icon::Camera,
             Self::Menu => Icon::Select,
             Self::Texts | Self::Font => Icon::Letter,
@@ -112,6 +120,8 @@ impl FileKind {
             Self::Script => &["luau", "lua"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
+            Self::Decal => &["bsdecal"],
+            Self::Mind => &["bsmind"],
             Self::Sequence => &["bsseq"],
             Self::Menu => &["bsui"],
             Self::Texts => &["bswords"],

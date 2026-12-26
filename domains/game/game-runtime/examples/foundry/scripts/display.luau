@@ -250,7 +250,7 @@ end
 -- A sign over the head of friends, and over the last machines of a wave, so that nobody has to search.
 local function marks(rules)
 	local few = rules:get("phase") == "fight" and rules:get("left") <= 3
-	for _, one in if few then mates.machines() else {} do
+	for _, one in if few then world.find_all("machine") else {} do
 		ui.show("mark" .. one.id, ui.column { align = "center", through = true,
 			ui.row { width = 16, height = 16, radius = 8, background = "#ff4a2a", border = 3, border_color = "#1a0a06" } }, { on = one, at = vector.create(0, (one:get("middle") or 1) + 1.1, 0), layer = -1 })
 	end

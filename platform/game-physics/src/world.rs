@@ -11,6 +11,7 @@ use crate::vehicle::Vehicle;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use rapier3d::parry::partitioning::{Bvh, BvhBuildStrategy};
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,6 +40,7 @@ pub(crate) enum Kind {
 /// A body's motion: nothing for one that is fixed.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Moving {
+    position: Pose,
     velocity: Vector,
     spin: Vector,
     centre: Vector,
@@ -124,8 +126,8 @@ pub struct World {
     pub(crate) entities: BTreeMap<Id, Entity>,
     /// Which entity a collider belongs to. Only ever looked up.
     pub(crate) owners: HashMap<ColliderHandle, Id>,
-    /// The tiles of ground that comes in tiles.
-    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], ColliderHandle>>,
+    /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
+    pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
     pub(crate) characters: BTreeMap<Id, Character>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
@@ -330,30 +332,37 @@ impl World {
         self.refresh(collider);
     }
 
-    /// Puts a collider on a body, so that Rapier sweeps the body only if it
-    /// was made `continuous`.
+    /// Puts a collider on a body, so that Rapier never sweeps a compound that
+    /// was not made `continuous`.
     ///
-    /// Rapier also sweeps any other fast dynamic body against everything fixed,
-    /// and a compound casts each of its parts at all that the whole body passes,
-    /// which took a fifth of a second for one chunk of a wall. Which bodies are
-    /// fast is judged by the thinnest shape they were ever given at the moment
-    /// of attaching, so a shape that is never swept goes on first.
+    /// Rapier sweeps any fast dynamic body against everything fixed, which
+    /// keeps single shapes from passing through thin ground and walls. But it
+    /// casts each part of a compound at all that the whole body passes, which
+    /// took a fifth of a second for one chunk of a wall; [`World::hold_back`]
+    /// looks after those instead. Which bodies are fast is judged by the
+    /// thinnest shape they were given at the moment of attaching, so a shape
+    /// that is never swept goes on first.
     fn attach(&mut self, body: RigidBodyHandle, collider: ColliderBuilder) -> ColliderHandle {
         let mut collider = collider.build();
         let unswept = self
             .rapier
             .bodies
             .get(body)
-            .is_some_and(|b| b.is_dynamic() && !b.is_ccd_enabled());
-        if !unswept {
-            return self.rapier.insert_collider(collider, Some(body));
-        }
-        let shape = collider.shared_shape().clone();
-        collider.set_shape(UNSWEPT.clone());
+            .is_some_and(|b| b.is_dynamic() && !b.is_ccd_enabled())
+            && collider.shape().as_compound().is_some();
+        let shape = unswept.then(|| {
+            let shape = collider.shared_shape().clone();
+            collider.set_shape(UNSWEPT.clone());
+            shape
+        });
         let handle = self.rapier.insert_collider(collider, Some(body));
-        if let Some(collider) = self.rapier.colliders.get_mut(handle) {
+        if let Some(shape) = shape
+            && let Some(collider) = self.rapier.colliders.get_mut(handle)
+        {
             collider.set_shape(shape);
         }
+        // Rapier adds the mass of a collider to what the body weighed, which
+        // would count one that was just taken off until the next step.
         if let Some(body) = self.rapier.bodies.get_mut(body) {
             body.recompute_mass_properties_from_colliders(&self.rapier.colliders);
         }
@@ -603,7 +612,7 @@ impl World {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
         self.part(id);
         let tiles = self.grounds.remove(&id).unwrap_or_default();
-        let mut colliders: Vec<ColliderHandle> = tiles.into_values().collect();
+        let mut colliders: Vec<ColliderHandle> = tiles.into_values().flatten().flatten().collect();
         if entity.parts.is_empty() {
             colliders.push(entity.collider);
         } else {
@@ -1013,6 +1022,7 @@ impl World {
                 CollisionEvent::Stopped(a, b, _) => self.ended(a, b),
             }
         }
+        self.hold_back();
         for ((a, b), sensor) in std::mem::take(&mut self.recheck) {
             self.events.push(ContactEvent::End { a, b, sensor });
         }
@@ -1022,6 +1032,118 @@ impl World {
         // theirs.
         self.events.sort_by_key(ContactEvent::pair);
         Ok(())
+    }
+
+    /// Stops bodies that crossed fixed things in the last step by putting each
+    /// back along its way, keeping its velocity, so the contacts of the next
+    /// step stop it and report the blow.
+    ///
+    /// Ground and walls made of triangles have no inside to push a body out of,
+    /// so the middle of no body may cross one, however slowly: rubble squeezed
+    /// under something heavy sinks too gently for any sweep. A heightfield
+    /// holds only what goes down through it, so that what is under the ground
+    /// can come out. A compound that is not swept also has the middle of every
+    /// part kept from crossing anything fixed.
+    fn hold_back(&mut self) {
+        let surfaces: Vec<&Collider> = self
+            .rapier
+            .colliders
+            .iter()
+            .filter(|(_, c)| {
+                (c.shape().as_heightfield().is_some() || c.shape().as_trimesh().is_some())
+                    && !c.is_sensor()
+                    && c.parent()
+                        .and_then(|body| self.rapier.bodies.get(body))
+                        .is_none_or(RigidBody::is_fixed)
+            })
+            .map(|(_, c)| c)
+            .collect();
+        // A level's ground can be hundreds of tiles: too many to try each on every body.
+        let bounds: Vec<Aabb> = surfaces.iter().map(|c| c.compute_aabb()).collect();
+        let index = Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds);
+        let mut moves = Vec::new();
+        for (handle, body) in self.rapier.bodies.iter() {
+            if !body.is_dynamic() || body.is_sleeping() {
+                continue;
+            }
+            let Some(&own) = body.colliders().first() else {
+                continue;
+            };
+            let Some(collider) = self.rapier.colliders.get(own) else {
+                continue;
+            };
+            let Some(before) = self.before.get(handle.into_raw_parts().0 as usize) else {
+                continue;
+            };
+            let mut reach = 1.0_f32;
+            // How far along its way a body may go that meets something at `met`.
+            let short_of = |met: f32, travel: f32| (met - 0.01).max(0.0) / travel;
+
+            let (from, to) = (before.centre, body.center_of_mass());
+            let travel = (to - from).length();
+            if travel > 0.0 {
+                let path = Aabb::new(from.min(to), from.max(to));
+                let ray = Ray::new(from, (to - from) / travel);
+                for near in index.intersect_aabb(&path) {
+                    let surface = surfaces[near as usize];
+                    let groups = collider.collision_groups();
+                    if !groups.test(surface.collision_groups())
+                        || (surface.shape().as_heightfield().is_some()
+                            && ray.dir.dot(surface.rotation() * Vector::Y) > 0.0)
+                    {
+                        continue;
+                    }
+                    let met = surface
+                        .shape()
+                        .cast_ray(surface.position(), &ray, travel, true);
+                    if let Some(met) = met
+                        && met > 0.0
+                    {
+                        reach = reach.min(short_of(met, travel));
+                    }
+                }
+            }
+
+            let (was, now) = (before.position, *body.position());
+            if !body.is_ccd_enabled()
+                && let Some(compound) = collider.shape().as_compound()
+            {
+                let far = 0.5 * collider.shape().ccd_thickness();
+                let local = collider.position_wrt_parent().copied().unwrap_or_default();
+                let filter = rapier3d::prelude::QueryFilter::only_fixed()
+                    .exclude_sensors()
+                    .groups(collider.collision_groups());
+                let pipeline = self.rapier.query_pipeline_with_filter(filter);
+                for (place, part) in compound.shapes() {
+                    let middle = local * (*place * part.compute_local_aabb().center());
+                    let (from, to) = (was * middle, now * middle);
+                    let travel = (to - from).length();
+                    if travel <= far {
+                        continue;
+                    }
+                    let ray = Ray::new(from, (to - from) / travel);
+                    // A ray from inside a solid meets it at once: nothing to keep.
+                    if let Some((_, met)) = pipeline.cast_ray(&ray, travel, true)
+                        && met > 0.0
+                    {
+                        reach = reach.min(short_of(met, travel));
+                    }
+                }
+            }
+
+            if reach < 1.0 {
+                let centre = was.inverse() * before.centre;
+                let turn = was.rotation.slerp(now.rotation, reach);
+                let middle = before.centre.lerp(body.center_of_mass(), reach);
+                moves.push((handle, own, Pose::from_parts(middle - turn * centre, turn)));
+            }
+        }
+        for (handle, collider, to) in moves {
+            if let Some(body) = self.rapier.bodies.get_mut(handle) {
+                body.set_position(to, true);
+            }
+            self.refresh(collider);
+        }
     }
 
     fn note_motion(&mut self) {
@@ -1035,6 +1157,7 @@ impl World {
                 self.before.resize(index + 1, Moving::default());
             }
             self.before[index] = Moving {
+                position: *body.position(),
                 velocity: body.linvel(),
                 spin: body.angvel(),
                 centre: body.center_of_mass(),

@@ -1,6 +1,8 @@
 # Through the menus with the mouse, the keyboard and a gamepad.
 wait 20
 expect open title
+# The music, in five Vorbis files.
+expect heard works
 
 # Mouse: how to play, and back.
 press "How to play"

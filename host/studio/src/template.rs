@@ -34,7 +34,7 @@ const FIRST_LEVEL: [File; 3] = first_level![
 ];
 const FIRST_LEVEL_SHARED: [File; 3] = example![".luaurc", "models/floor.glb", "models/player.glb"];
 
-const KEY_AND_DOOR: [File; 25] = example![
+const KEY_AND_DOOR: [File; 29] = example![
     ".luaurc",
     "levels/gate.bslevel",
     "levels/input.toml",
@@ -46,6 +46,10 @@ const KEY_AND_DOOR: [File; 25] = example![
     "models/key.glb",
     "models/player.glb",
     "models/wall.glb",
+    "rehearsals/german.txt",
+    "rehearsals/lose.txt",
+    "rehearsals/together.txt",
+    "rehearsals/win.txt",
     "scripts/camera.luau",
     "scripts/door.luau",
     "scripts/exit.luau",

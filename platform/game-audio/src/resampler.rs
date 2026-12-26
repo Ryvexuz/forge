@@ -60,6 +60,15 @@ impl LoopRegion {
     pub const fn len_frames(self) -> u64 {
         self.end_frame - self.start_frame
     }
+
+    /// Where a loop is that has gone on up to `frame`.
+    #[must_use]
+    pub const fn wrap(self, frame: u64) -> u64 {
+        match frame.checked_sub(self.end_frame) {
+            Some(over) => self.start_frame + over % self.len_frames(),
+            None => frame,
+        }
+    }
 }
 
 /// Zeroth-order modified Bessel function of the first kind `I_0(x)` via power series.

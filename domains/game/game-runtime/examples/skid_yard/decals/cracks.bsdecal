@@ -1,0 +1,15 @@
+{
+  "format": "decal",
+  "version": 1,
+  "color": "cracks.png",
+  "normal": "cracks_normal.png",
+  "grid": [2, 2],
+  "size": [1, 1],
+  "size_spread": 0.25,
+  "depth": 0.4,
+  "turned": true,
+  "roughness": 0.9,
+  "on": ["world"],
+  "most": 128,
+  "fade": 4
+}

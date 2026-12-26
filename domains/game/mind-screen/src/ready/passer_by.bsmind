@@ -1,0 +1,40 @@
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "apart": 2,
+        "do": "find",
+        "key": "spot",
+        "within": [
+          8,
+          40
+        ]
+      },
+      {
+        "counts": "success",
+        "do": "go",
+        "limit": 60,
+        "to": "spot"
+      },
+      {
+        "children": [
+          {
+            "do": "nothing",
+            "name": "Go on"
+          },
+          {
+            "do": "wait",
+            "name": "Stand around",
+            "seconds": 6,
+            "spread": 4
+          }
+        ],
+        "do": "random"
+      }
+    ],
+    "do": "all",
+    "name": "Passer-By"
+  },
+  "version": 1
+}

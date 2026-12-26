@@ -31,4 +31,7 @@ struct Globals {
     surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown
     cells: vec4<f32>,       // from the logarithm of the distance to the slice: factor and offset;
                             // words of each cell
+    decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
+    probes: array<vec4<f32>, 3>,    // where the lowest probe of each grid is, in steps, and the metres of a step
+    bounced: vec4<f32>,     // how much of the light that falls on them surfaces pass on, or nothing without probes
 };

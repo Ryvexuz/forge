@@ -7,8 +7,8 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_physics::{
-    BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent, Hit, Mesh,
-    QueryFilter, Shape as Solid, World as Physics,
+    BodySpec, BodyState, BodyType, CharacterMotion, CharacterSpec, Config, ContactEvent,
+    GroundTile, Hit, Mesh, Post, QueryFilter, Shape as Solid, World as Physics,
 };
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit, Shove};
 use live_link::level_document::{Body, Collider, Falling, Shape};
@@ -89,15 +89,13 @@ impl Bodies {
 
     /// Adds the terrain, which belongs to an entity of its own.
     pub fn add_ground(&mut self, id: EntityId, ground: &Ground) -> Result<(), String> {
-        let shape = Solid::Heightfield {
-            heights: ground.heights.clone(),
-            columns: ground.columns,
-            size: Vec3::new(ground.size, 1.0, ground.size),
-        };
-        let spec = BodySpec::new(shape, BodyType::Static, Vec3::ZERO);
-        self.physics.add(id, &spec).map_err(|e| e.to_string())?;
-        self.kinds.insert(id, Body::Static);
-        Ok(())
+        let shown = |e: game_physics::Error| e.to_string();
+        let size = [ground.size; 2];
+        let tile = GroundTile::new(&ground.heights, ground.columns, size, |_, _| false);
+        let tile = tile.map_err(shown)?;
+        self.add_wide_ground(id)?;
+        let put = self.physics.put_ground_tile(id, [0; 2], &tile, Vec3::ZERO);
+        put.map_err(shown)
     }
 
     /// The same for ground that comes in tiles.
@@ -123,6 +121,18 @@ impl Bodies {
             put.map_err(shown)?;
         }
         Ok(())
+    }
+
+    /// Puts other posts on the ground, with places counted from `at`.
+    pub fn put_posts(
+        &mut self,
+        id: EntityId,
+        key: Key,
+        posts: &[Post],
+        at: Vec3,
+    ) -> Result<(), String> {
+        let put = self.physics.put_posts(id, key, posts, at);
+        put.map_err(|e| e.to_string())
     }
 
     /// Place and velocity of everything that would fall without ground, also pieces of broken things

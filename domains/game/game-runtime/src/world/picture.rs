@@ -1,5 +1,8 @@
 //! What one frame shows, as plain data. Nothing here knows how it is drawn.
 
+use std::collections::BTreeSet;
+
+use decals::On;
 use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -8,11 +11,13 @@ use game_script::EntityId;
 use live_link::level_document::{Camera, Fog, LightKind, Sky, Sun};
 use vfx::Running;
 
+use super::decals::{ShownDecal, ShownTrack, hung};
 use super::effects::LoadedEffect;
 use super::game::Game;
 use super::look::lit;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
+use gpu::scene::Paint;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -39,6 +44,10 @@ pub struct ShownModel<'a> {
     pub tint: [f32; 3],
     /// Linear light that its surface gives off besides that of its materials.
     pub glow: [f32; 3],
+    /// Which decals it takes, as bits of [`decals::On`].
+    pub takes: u8,
+    /// Those of its materials that differ from that.
+    pub paints: Vec<Paint>,
 }
 
 impl<'a> ShownModel<'a> {
@@ -51,6 +60,8 @@ impl<'a> ShownModel<'a> {
             pose: None,
             tint: [1.0; 3],
             glow: [0.0; 3],
+            takes: On::WORLD,
+            paints: Vec::new(),
         }
     }
 }
@@ -105,6 +116,8 @@ pub struct Picture<'a> {
     pub sky: &'a Sky,
     pub sun: Option<&'a Sun>,
     pub fog: Option<&'a Fog>,
+    /// Metres per second. Where the level has none, plants still move in a breeze.
+    pub wind: [f32; 3],
     /// In ascending entity order.
     pub models: Vec<ShownModel<'a>>,
     /// Stand-ins for what is too far away to be loaded, by name, and where they are.
@@ -112,11 +125,15 @@ pub struct Picture<'a> {
     pub lights: Vec<ShownLight>,
     /// Particles light their surroundings with `lights`.
     pub effects: Vec<ShownEffect<'a>>,
+    /// Marks on things, such as bullet holes.
+    pub decals: Vec<ShownDecal<'a>>,
+    /// What wheels and feet leave behind.
+    pub tracks: Vec<ShownTrack<'a>>,
     pub finishing: Finishing,
 }
 
-/// From a place, along the way it faces.
-fn looking(at: Transform) -> View {
+/// From a place, along the way it faces, with a usual lens.
+pub fn looking(at: Transform) -> View {
     View {
         eye: at.translation,
         forward: forward(at.rotation),
@@ -127,7 +144,8 @@ fn looking(at: Transform) -> View {
     }
 }
 
-fn seen_by(camera: &Camera, at: Transform) -> View {
+/// What a camera sees that stands like this.
+pub fn seen_by(camera: &Camera, at: Transform) -> View {
     View {
         fov_y: camera.fov.to_radians(),
         near: camera.near,
@@ -138,7 +156,7 @@ fn seen_by(camera: &Camera, at: Transform) -> View {
 
 impl View {
     /// The view this part of the way to another one.
-    fn mixed(&self, to: &Self, part: f32) -> Self {
+    pub fn mixed(&self, to: &Self, part: f32) -> Self {
         let turn = |view: &Self| {
             let right = view.forward.cross(view.up).normalize();
             Quat::from_mat3(Mat3::from_cols(right, view.up, view.forward * -1.0))
@@ -184,6 +202,18 @@ impl View {
 }
 
 impl World {
+    /// Vehicles with all that hangs on them, such as doors and wheels, but not who sits in them.
+    fn of_vehicles(&self) -> BTreeSet<EntityId> {
+        // Nothing asks where there are no decals.
+        let all = self
+            .entities
+            .iter()
+            .filter(|_| !self.level.decals.is_empty());
+        let vehicles = all.filter(|(_, thing)| thing.components.vehicle.is_some());
+        let parts = vehicles.flat_map(|(id, _)| self.entities.subtree(id));
+        parts.filter(|&id| self.animation(id).is_none()).collect()
+    }
+
     /// Where the picture is taken from: the camera of a cutscene, or that of the game.
     /// `part` is how far it is on the way from the step before to the last one.
     pub(super) fn view(&self, part: f32) -> View {
@@ -248,10 +278,12 @@ impl Game {
         let settings = &world.level.document.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut hanging = Vec::new();
         let mut broken = world.bodies.pieces(part);
+        let vehicles = world.of_vehicles();
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
-            if parts.model.is_none() && parts.light.is_none() {
+            if parts.model.is_none() && parts.light.is_none() && parts.decal.is_none() {
                 continue;
             }
             let pieces = broken.remove(&entity);
@@ -259,7 +291,16 @@ impl Game {
                 continue;
             }
             let at = thing.drawn(part);
-            let (tint, glow) = world.looks.colors(entity);
+            let (tint, glow) = world.colors(entity);
+            let takes = match world.animation(entity) {
+                _ if vehicles.contains(&entity) => On::VEHICLES,
+                Some(_) => On::CHARACTERS,
+                None => On::WORLD,
+            };
+            // What is cut out of a model has the same materials, and one more.
+            let paints = parts.model.as_ref().map_or_else(Vec::new, |model| {
+                world.paints(entity, &model.asset, (tint, glow))
+            });
             if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
@@ -271,6 +312,8 @@ impl Game {
                     }),
                     tint,
                     glow,
+                    takes,
+                    paints,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -280,7 +323,14 @@ impl Game {
                     pose: world.animation(entity).map(|moves| moves.shown(part)),
                     tint,
                     glow,
+                    takes,
+                    paints,
                 });
+            }
+            if let Some(own) = &parts.decal
+                && let Some(loaded) = world.level.decals.get(&own.asset)
+            {
+                hanging.push(hung(own, loaded, at, tint));
             }
             let light = parts.light.as_ref();
             if let Some(light) = light.and_then(|light| lit(world.looks.get(entity), light)) {
@@ -303,15 +353,23 @@ impl Game {
         });
         let effects: Vec<_> = effects.collect();
         lights.extend(lamps_of(&effects));
+        let (mut decals, tracks) = world.decals.shown(|entity| {
+            let thing = world.entities.get(entity)?;
+            (!world.is_hidden(entity)).then(|| thing.drawn(part))
+        });
+        decals.append(&mut hanging);
         Picture {
             view: self.view(),
             sky: &settings.sky,
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
+            wind: settings.wind,
             models,
             far: world.far.shown().collect(),
             lights,
             effects,
+            decals,
+            tracks,
             finishing: world.sight.now(),
         }
     }
@@ -350,7 +408,7 @@ fn overview([width, _, depth]: [f32; 3]) -> View {
     }
 }
 
-fn rows(at: Transform) -> Rows {
+pub(super) fn rows(at: Transform) -> Rows {
     let [x, y, z] = [
         Vec3::X * at.scale.x,
         Vec3::Y * at.scale.y,

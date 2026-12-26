@@ -179,6 +179,8 @@ number here.
   undone.
 - **Player's Language**, in the bar with Play, is what the game shows when it is played in Studio. The
   menu editor has the same choice for the screen that is open, and its texts can have a key.
+- In the cutscene editor **Text Key** and **Name Key** make a line one of these texts. The 3D view shows it
+  in the player's language.
 
 ## Compared with others
 

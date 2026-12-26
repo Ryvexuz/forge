@@ -19,6 +19,8 @@ IRON = Look("iron", (1, 1, 1), 1, 1, "iron", 1.3)
 DARK = Look("dark iron", (0.42, 0.43, 0.48), 1, 1, "iron", 1.3)
 BLACK = Look("soot", (0.035, 0.034, 0.038), 0.75, 0.2)
 STEEL = Look("steel", (0.62, 0.63, 0.66), 1, 1, "metal", 0.6)
+# Scripts let it glow by this name.
+BARREL = Look("barrel", (0.62, 0.63, 0.66), 1, 1, "metal", 0.6)
 BRASS = Look("brass", (0.95, 0.60, 0.22), 1, 1, "metal", 0.6)
 COPPER = Look("copper", (0.88, 0.40, 0.22), 1, 1, "metal", 0.6)
 SETTS = Look("setts", (1, 1, 1), 1, 0, "setts", 3.4)
@@ -892,16 +894,8 @@ def rivet_gun():
         m.cylinder((0.16, 1.05, -0.50), (0.16, 1.13, -0.50), 0.03, LEATHER, 8)
         m.cylinder((0.16, 1.25, -0.16), (0.16, 1.25, -0.36), 0.038, COPPER, 12, bevel=0.01)
         m.box((0.16, 1.22, -0.44), (0.02, 0.012, 0.10), SIGNAL, 0.004)
-    return m
-
-
-def rivet_barrel():
-    """A part of its own, because only the barrel gets hot."""
-    m = Model()
-    m.node("barrel")
-    with m.at(-vec(JOINTS_AT["gun"])):
-        m.cylinder((0.16, 1.18, -0.40), (0.16, 1.18, -0.70), 0.036, STEEL, 12)
-        m.cylinder((0.16, 1.18, -0.66), (0.16, 1.18, -0.78), 0.052, DARK, 12, bevel=0.01)
+        m.cylinder((0.16, 1.18, -0.40), (0.16, 1.18, -0.70), 0.036, BARREL, 12)
+        m.cylinder((0.16, 1.18, -0.66), (0.16, 1.18, -0.78), 0.052, BARREL, 12, bevel=0.01)
         for z in (-0.46, -0.52, -0.58):
             m.cylinder((0.16, 1.18, z), (0.16, 1.18, z - 0.025), 0.054, BRASS, 12)
     return m
@@ -1331,7 +1325,7 @@ MODELS = {
     "worker_2": lambda: worker((0.42, 0.20, 0.03), (1.0, 0.55, 0.08)),
     "worker_3": lambda: worker((0.13, 0.27, 0.08), (0.35, 1.0, 0.25)),
     "worker_4": lambda: worker((0.27, 0.10, 0.32), (0.85, 0.30, 1.0)),
-    "rivet_gun": rivet_gun, "rivet_barrel": rivet_barrel, "hod": hod,
+    "rivet_gun": rivet_gun, "hod": hod,
     "scrapper": scrapper, "breaker": breaker, "spitter": spitter, "colossus": colossus, "slag_ball": slag_ball, "furnace_solid": furnace_solid,
     "scrap": scrap, "wreck_a": lambda: wreck(0), "wreck_b": lambda: wreck(1), "wreck_c": lambda: wreck(2),
     "wreck_d": lambda: wreck(3),

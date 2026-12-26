@@ -14,11 +14,11 @@ use game_physics::VehicleMotion;
 use game_script::space::{place, unplace};
 use game_script::{
     AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
-    ClockHost, Contact, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost, GraphMotion,
-    GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel, LookHost,
-    MeetHost, Menu, MusicRequest, NavHost, NetRules, PlayerId, PlayerInfo, Ray, RayHit,
-    ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue, SequenceHost, Shove,
-    Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo, WordHost,
+    ClockHost, Contact, DecalHost, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost,
+    GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
+    LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlantHost, PlayerId,
+    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
+    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo, WordHost,
 };
 use gpu::scene::Quality;
 use live_link::level_document::{
@@ -32,6 +32,7 @@ use super::breaking::{News, Recipe};
 use super::carry::Reach;
 use super::clock::Clock;
 use super::crew::Crew;
+use super::decals::Decals;
 use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
@@ -42,6 +43,7 @@ use super::look::{LOOK, Looks};
 use super::looks;
 use super::meet::Meet;
 use super::memory::Memory;
+use super::minds::Minds;
 use super::models::{Animation, Animations, GraphEvent, GraphSaid, Mark, Rig};
 use super::net::apart::Apart;
 use super::net::party::{
@@ -50,12 +52,14 @@ use super::net::party::{
 };
 use super::net::past::Past;
 use super::net::state::{Motion, MotionBody};
+use super::planted::Planted;
+use super::plants;
 use super::project::{Files, LoadedLevel};
 use super::saves::Saves;
 use super::screen::Screen;
 use super::sequences::Sequences;
 use super::sight::Sight;
-use super::solid::{SolidGround, could_fall};
+use super::solid::{SolidGround, could_fall, lots};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::walk::Walk;
@@ -63,6 +67,8 @@ use super::walk::Walk;
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
 /// and that no graph has.
 const SHAPE: &str = "\u{2}";
+/// And a tag that a script gave or took away is one with this before it.
+const TAG: &str = "\u{4}";
 
 /// Length of a step in seconds.
 pub const STEP: f64 = 1.0 / 60.0;
@@ -97,6 +103,8 @@ pub struct World {
     pub(super) quality: Quality,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
+    pub(super) decals: Decals,
+    pub(super) planted: Planted,
     pub(super) looks: Looks,
     pub(super) lives: Lives,
     pub(super) moment: Moment,
@@ -113,6 +121,7 @@ pub struct World {
     pub(super) solid: Option<SolidGround>,
     pub(super) far: Far,
     pub(super) walk: Walk,
+    pub(super) minds: Minds,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
     /// What scripts are still to hear about things that broke.
@@ -179,6 +188,7 @@ impl World {
             solid: None,
             far: Far::new(level.document.world.parts, &level.map),
             walk: Walk::new(&level.document, walk_threads),
+            minds: Minds::new(seed),
             files,
             crew,
             level,
@@ -193,6 +203,8 @@ impl World {
             quality: Quality::default(),
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
+            decals: Decals::default(),
+            planted: Planted::default(),
             looks: Looks::default(),
             lives: Lives::default(),
             moment: Moment::Step,
@@ -232,6 +244,7 @@ impl World {
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());
+        self.minds.restart();
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(
             Vec3::from_array(level.document.world.gravity),
@@ -248,6 +261,7 @@ impl World {
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
+        self.decals.restart();
         self.looks.clear();
         self.lives.clear();
         self.clock.restart();
@@ -292,6 +306,7 @@ impl World {
             next: self.next_id,
             layers: self.stream.layers.clone(),
             gone: self.stream.gone.clone(),
+            felled: self.planted.felled.clone(),
             groups,
         };
         self.saves.keep_level(&self.level.name, Some(memory));
@@ -299,6 +314,7 @@ impl World {
 
     /// Prepares a new level to be as the saved game has it.
     fn recall(&mut self) {
+        let mut felled = Vec::new();
         if let Some(memory) = self
             .saves
             .level(&self.level.name)
@@ -306,7 +322,9 @@ impl World {
         {
             self.next_id = memory.next.max(FIRST_RUNTIME_ENTITY_ID);
             self.stream.recall(&self.level.document, memory);
+            felled.clone_from(&memory.felled);
         }
+        self.planted = Planted::new(&self.level, felled);
     }
 
     pub(super) fn add_ground(&mut self, level: &LoadedLevel) -> Result<(), String> {
@@ -323,13 +341,37 @@ impl World {
             let added = match (&level.ground, &level.land) {
                 (Some(ground), _) => self.bodies.add_ground(TERRAIN_ENTITY, ground),
                 (None, Some(land)) => {
-                    let size = level.document.terrain.as_ref().map_or(1.0, |t| t.size);
-                    self.solid = Some(SolidGround::new(land.clone(), size));
+                    let terrain = level.document.terrain.as_ref();
+                    let size = terrain.map_or(1.0, |t| t.size);
+                    let grove = self.planted.grove.clone();
+                    self.solid = Some(SolidGround::new(land.clone(), size, grove));
                     self.bodies.add_wide_ground(TERRAIN_ENTITY)
                 }
                 (None, None) => Ok(()),
             };
+            let added = added.and_then(|()| match self.solid {
+                Some(_) => Ok(()),
+                None => self.replant_solid(&plants::Area::ALL),
+            });
             added.map_err(|e| format!("the terrain: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Puts what stands in the way in an area into the physics again.
+    pub(super) fn replant_solid(&mut self, area: &plants::Area) -> Result<(), String> {
+        let Some(grove) = &self.planted.grove else {
+            return Ok(());
+        };
+        if let Some(solid) = &mut self.solid {
+            for (key, posts, at) in solid.replant(grove.clone(), area, &self.crew)? {
+                self.bodies.put_posts(TERRAIN_ENTITY, key, &posts, at)?;
+            }
+            return Ok(());
+        }
+        for (key, _, lot) in lots(grove.size(), area) {
+            let posts = grove.posts(&lot)?;
+            (self.bodies).put_posts(TERRAIN_ENTITY, key, &posts, Vec3::ZERO)?;
         }
         Ok(())
     }
@@ -395,6 +437,9 @@ impl World {
         }
         if parts.vehicle.is_some() {
             self.bodies.vehicles.add(id);
+        }
+        if self.thinks(id) {
+            self.minds.add(id, parts);
         }
         let joint = parts.joint.clone();
         let sequence = parts.sequence.clone();
@@ -712,7 +757,11 @@ impl World {
 
     /// Plays one step of all animation graphs, and returns what their clips mark.
     pub(super) fn step_graphs(&mut self) -> Result<Vec<(EntityId, GraphEvent)>, String> {
+        self.rise_when_free()?;
         self.pose_limp()?;
+        if self.party.side.server {
+            self.looks.clock += 1.0;
+        }
         for animation in self.animations.values_mut() {
             animation.advance(STEP);
         }
@@ -846,6 +895,7 @@ impl World {
                     volume: (0.2 + broke.area.sqrt()).min(1.0),
                     pitch: 1.0,
                     looping: false,
+                    start: 0.0,
                     params: Vec::new(),
                     states: Vec::new(),
                     seed: 0,
@@ -898,6 +948,13 @@ impl World {
     }
 
     /// Whether there is a level of this name without anything wrong.
+    /// How many seconds a clip of an entity's figure takes.
+    pub(super) fn clip_length(&self, id: EntityId, clip: &str) -> Result<f64, String> {
+        let (asset, rig) = rig_of(&self.assets, self.known(id)?)?;
+        let length = rig.clip_length(clip);
+        length.ok_or_else(|| format!("model `{asset}` has no clip `{clip}`"))
+    }
+
     pub(super) fn can_play(&self, name: &str) -> Result<(), String> {
         match self.levels.get(name) {
             None => Err(format!("there is no level `{name}`")),
@@ -1029,6 +1086,7 @@ impl World {
             self.effects.entity_gone(id);
             self.looks.forget(id);
             self.lives.forget(id);
+            self.minds.forget(id);
             self.walk_removed(id);
         }
     }
@@ -1092,6 +1150,10 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn minds(&mut self) -> Option<&mut dyn MindHost> {
+        Some(self)
+    }
+
     fn meeting(&mut self) -> Option<&mut dyn MeetHost> {
         Some(self)
     }
@@ -1124,6 +1186,14 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn decals(&mut self) -> Option<&mut dyn DecalHost> {
+        Some(self)
+    }
+
+    fn plants(&mut self) -> Option<&mut dyn PlantHost> {
+        Some(self)
+    }
+
     fn carrying(&mut self) -> Option<&mut dyn CarryHost> {
         Some(self)
     }
@@ -1142,6 +1212,14 @@ impl GameHost for World {
 
     fn name(&self, entity: EntityId) -> Option<String> {
         Some(self.entities.get(entity)?.name.clone())
+    }
+
+    fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String> {
+        let known = self.known(entity)?;
+        if known.components.tags.contains(tag) == on {
+            return Ok(());
+        }
+        self.set_graph_value(entity, &format!("{TAG}{tag}"), GraphValue::Switch(on), true)
     }
 
     fn has_tag(&self, entity: EntityId, tag: &str) -> bool {
@@ -1280,6 +1358,9 @@ impl GameHost for World {
         let Some(found) = self.entities.get_mut(entity) else {
             return Ok(());
         };
+        if found.properties.get(key) != value.as_ref() {
+            self.minds.changed(entity, key);
+        }
         match value {
             Some(value) => found.properties.insert(key.to_owned(), value),
             None => found.properties.remove(key),
@@ -1338,9 +1419,18 @@ impl GameHost for World {
             return;
         };
         self.stream.destroyed(entity, found.parent.is_none());
+        for id in self.entities.subtree(entity) {
+            self.release(id);
+        }
         if self.party.tells() && !self.is_local(entity) && self.exists(entity) {
             let root = self.entities.outermost(entity);
             self.party.news.gone.push((entity, root));
+        }
+        // On a guest it may only have gone out of sight.
+        if self.party.side.server || self.is_local(entity) {
+            for id in self.entities.subtree(entity) {
+                self.decals.entity_gone(id);
+            }
         }
         self.take_out(entity);
     }
@@ -1600,6 +1690,9 @@ impl GameHost for World {
         let animation = self.animations.get_mut(&entity);
         if let Some(look) = name.strip_prefix(LOOK) {
             self.wear(entity, look, value)?;
+        } else if let Some(tag) = name.strip_prefix(TAG) {
+            let on = value == GraphValue::Switch(true);
+            self.entities.set_tag(entity, tag, on);
         } else if let Some(shape) = name.strip_prefix(SHAPE) {
             let weight = match value {
                 GraphValue::Number(weight) => Some(weight as f32),
@@ -1623,7 +1716,8 @@ impl GameHost for World {
             let given = GivenValue {
                 value,
                 at: self.party.step,
-                steered: self.party.steering,
+                // Only the server gives tags, also in `control`.
+                steered: self.party.steering && !name.starts_with(TAG),
             };
             let values = self.party.graph_values.entry(entity).or_default();
             let same = values.get(name).is_some_and(|old| {

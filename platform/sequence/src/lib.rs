@@ -13,10 +13,10 @@ mod def;
 mod file;
 mod run;
 
-pub use curve::{Curve, Ease, Handle, Key};
+pub use curve::{Curve, Ease, Handle, Key, Past, Then};
 pub use def::{
-    ClipDef, CutDef, Ends, FileUse, HoldDef, LineDef, MAX_KEYS, MAX_SECONDS, MarkDef, Moves,
-    RoleDef, SequenceDef, ShotDef, SoundDef, ValueDef,
+    Blend, ClipDef, CutDef, Ends, FileUse, Fill, HoldDef, LineDef, MAX_KEYS, MAX_SECONDS, MarkDef,
+    Moves, NoteDef, RoleDef, RoleTrack, SequenceDef, ShotDef, SoundDef, Track, ValueDef,
 };
 pub use file::{MAX_FILE_BYTES, SEQUENCE_FORMAT, SEQUENCE_VERSION};
-pub use run::{ClipNow, Happening, Held, PartNow, Playhead, Sequence, View};
+pub use run::{ClipNow, Happening, Held, PartNow, Playhead, Sequence, SoundNow, View};

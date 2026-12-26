@@ -176,6 +176,12 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     let side = select(-1.0, 1.0, front);
     b.face = upright * side;
     b.normal = normalize(upright + sum.bend * whole) * side;
-    let color = shaded(b, pos, in.clip);
+    var m = Marked(b.base, 0.0, b.roughness, b.normal, vec3<f32>(0.0));
+    mark(&m, pos, dx, dy, b.face, u32(g.decals.w));
+    b.base = m.base;
+    b.metalness = m.metalness;
+    b.roughness = m.roughness;
+    b.normal = m.normal;
+    let color = shaded(b, pos, in.clip) + m.glow;
     return vec4<f32>(stored(hazed(color, pos), in.clip.xy), 1.0);
 }

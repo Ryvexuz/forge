@@ -307,6 +307,8 @@ fn a_brush_shapes_the_ground_under_the_mouse() {
                 heightfield: None,
                 stamps: Vec::new(),
                 layers: Vec::new(),
+                plants: Vec::new(),
+                clearings: Vec::new(),
                 mix: None,
                 file: None,
                 land: None,

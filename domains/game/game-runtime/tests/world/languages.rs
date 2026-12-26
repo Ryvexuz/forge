@@ -3,13 +3,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use game_runtime::world::{
-    Game, GameOptions, LanguageChoice, Overlay, Package, Player, Project, Saves, Show, Source,
-    check_words, export, export_words, import_and_save, rehearse, smoke, words_report,
+    Cover, CoverScreen, Game, GameOptions, LanguageChoice, Overlay, Package, Player, Project,
+    Saves, Show, Source, check_words, export, export_words, import_and_save, rehearse, smoke,
+    words_report,
 };
 use game_script::{GameHost as _, ScriptValue};
 use gpu::scene::SceneCapture;
+use words::{Book, Language, Table};
 
 use crate::sound::{goertzel_left, offline_speaker, render_steps, wav_sine};
 use crate::support::{Folder, step, wait};
@@ -293,6 +296,26 @@ fn lines_of_cutscenes_are_in_the_language() {
     assert_eq!(read(&game), ["Guard: Halt!", "..."]);
     game.set_language(Some("de")).unwrap();
     assert_eq!(read(&game), ["Wache: Stehen bleiben!", "..."]);
+    // An editor shows the same without a game.
+    let table = |json: &str| Table::from_json(json).unwrap();
+    let book = Arc::new(Book::new([table(EN), table(DE)]).unwrap());
+    let german = Language::new("de").unwrap();
+    let live = |key: &str| words::live(key, &Default::default());
+    let shown = |who: Option<String>, text: &str| {
+        let cover = Cover {
+            lines: vec![(who, text.to_owned())],
+            ..Cover::default()
+        };
+        let mut screen = CoverScreen::default();
+        assert!(screen.speak(&book, Some(&german)));
+        assert!(!screen.speak(&book, Some(&german)), "it speaks it already");
+        screen.show(&cover, [1280.0, 720.0]);
+        screen.paint().0.clone()
+    };
+    let expected = shown(None, "Wache: Stehen bleiben!");
+    assert!(!expected.quads.is_empty());
+    assert_eq!(shown(Some(live("guard")), &live("guard.halt")), expected);
+
     let project = Project::open(&level).unwrap();
     let (problems, _) = check_words(&project).unwrap();
     let undefined = problems.iter().filter(|p| p.trouble.is_error()).count();

@@ -57,15 +57,9 @@ function mates.standing(worker)
 	return not worker:get("down")
 end
 
--- Those that still go on. What lies there and is about to burst keeps its tag.
-function mates.machines()
-	local out = {}
-	for _, machine in world.find_all("machine") do
-		if (machine:get("hp") or 1) > 0 then
-			table.insert(out, machine)
-		end
-	end
-	return out
+-- Those that go on have the tag `machine`, and those that lie there and are about to burst `broken`.
+function mates.is_iron(thing)
+	return thing:has_tag("machine") or thing:has_tag("broken")
 end
 
 -- Harm to all people and machines around a point.
@@ -77,7 +71,7 @@ function mates.splash(at, reach, people, machines, by)
 		end
 	end
 	if machines > 0 then
-		for _, machine in mates.machines() do
+		for _, machine in world.find_all("machine") do
 			local far = vector.magnitude(machine.position + vector.create(0, 0.9, 0) - at)
 			if far < reach then
 				machine:send("hit", { amount = machines * (1 - 0.6 * far / reach), at = machine.position, by = by, blast = true })

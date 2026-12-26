@@ -9,6 +9,7 @@ description = "The files of a project as a screen of Studio: folders, pictures, 
 
 [dependencies]
 asset-db = { path = "../../../core/asset-db" }
+decals = { path = "../../../platform/decals" }
 foundation = { path = "../../../core/foundation" }
 game-audio = { path = "../../../platform/game-audio" }
 game-runtime = { path = "../game-runtime" }

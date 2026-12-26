@@ -1,7 +1,8 @@
 //! Effects to begin with.
 
-use std::io::ErrorKind;
 use std::path::Path;
+
+use foundation::free_file::write_beside;
 
 use crate::EffectDef;
 
@@ -48,21 +49,7 @@ impl ReadyMade {
     pub fn bring(&self, folder: &Path) -> Result<EffectDef, String> {
         let mut effect = EffectDef::from_json(self.text)?;
         for (name, bytes) in self.pictures {
-            let mut free = (*name).to_owned();
-            let (stem, ending) = name.rsplit_once('.').unwrap_or((name, "png"));
-            for number in 2.. {
-                let file = folder.join(&free);
-                match std::fs::read(&file) {
-                    Ok(there) if there == *bytes => break,
-                    Ok(_) => free = format!("{stem}_{number}.{ending}"),
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        let wrote = std::fs::write(&file, bytes);
-                        wrote.map_err(|e| format!("{}: {e}", file.display()))?;
-                        break;
-                    }
-                    Err(error) => return Err(format!("{}: {error}", file.display())),
-                }
-            }
+            let free = write_beside(folder, name, bytes)?;
             for emitter in &mut effect.emitters {
                 let trail = emitter.trail.as_mut().map(|trail| &mut trail.look);
                 for look in [Some(&mut emitter.look), trail].into_iter().flatten() {

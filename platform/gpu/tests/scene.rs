@@ -8,8 +8,14 @@ use gpu::scene::{
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "scene/bounce.rs"]
+mod bounce;
+#[path = "scene/decals.rs"]
+mod decals;
 #[path = "scene/ground.rs"]
 mod ground;
+#[path = "scene/levels.rs"]
+mod levels;
 #[path = "scene/lights.rs"]
 mod lights;
 #[path = "scene/marks.rs"]
@@ -18,6 +24,8 @@ mod marks;
 mod models;
 #[path = "scene/particles.rs"]
 mod particles;
+#[path = "scene/plants.rs"]
+mod plants;
 #[path = "scene/views.rs"]
 mod views;
 
@@ -1025,6 +1033,7 @@ fn edges_are_antialiased_and_transparent_things_blend() {
             mesh: 0,
             material,
             transform,
+            takes: 255,
         }
     };
     let mut env = dark();

@@ -9,6 +9,9 @@ use crate::carry::drawn;
 use crate::sequences::write;
 use crate::support::stick;
 
+/// How long that sound is, in seconds.
+const BOOTS: f64 = 0.1;
+
 const SCENE: &str = r#"{ "format": "sequence", "version": 1, "length": 6, "ends": "ENDS",
     "roles": [
         { "name": "Hero", "position": [[[0, 0, "linear"], [6, 12]], 0.9, 4] },
@@ -127,7 +130,9 @@ fn everybody_sees_the_same_and_plays_on_afterwards() {
     for (n, heard) in [(0, 1), (1, 1), (late, 0)] {
         let sounds = table.guests[n].take_sounds().into_iter();
         let boots = sounds.filter(|sound| {
-            matches!(sound, game_runtime::world::SoundCommand::Start(_, voice) if voice.sound == "boots" || voice.sound.ends_with("boots.wav"))
+            // Whoever comes later gets the rest of a sound, and of this one nothing is left.
+            matches!(sound, game_runtime::world::SoundCommand::Start(_, voice)
+                if (voice.sound == "boots" || voice.sound.ends_with("boots.wav")) && voice.start < BOOTS)
         });
         assert_eq!(boots.count(), heard, "guest {n}");
     }

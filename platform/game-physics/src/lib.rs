@@ -40,7 +40,7 @@ mod vehicle;
 mod world;
 
 pub use gap::{hull_faces, hull_gaps, shape_gap, shape_ray};
-pub use ground::GroundTile;
+pub use ground::{GroundTile, Post};
 pub use mesh::{Mesh, Prepared};
 pub use shape::ReadyShape;
 pub use types::*;

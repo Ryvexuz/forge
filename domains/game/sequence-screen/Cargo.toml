@@ -1,0 +1,21 @@
+[package]
+name = "sequence-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for cutscenes as a panel of Studio: tracks on a timeline, keys, curves and a preview in the level"
+
+[dependencies]
+foundation = { path = "../../../core/foundation" }
+game-audio = { path = "../../../platform/game-audio" }
+game-runtime = { path = "../game-runtime" }
+live-link = { path = "../../../core/live-link" }
+sequence = { path = "../../../platform/sequence" }
+sound-screen = { path = "../sound-screen" }
+studio-ui = { path = "../../../platform/ui" }
+words = { path = "../../../platform/words" }
+
+[lints]
+workspace = true

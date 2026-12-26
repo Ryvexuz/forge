@@ -9,6 +9,7 @@ use live_link::land::{Land, LandTile, TILE, TILE_POINTS, TileId};
 use navigation::{Geometry, Sorter};
 
 use super::super::crew::Task;
+use super::super::plants::Area;
 use super::super::solid::Key;
 use super::{Laid, sort};
 
@@ -110,6 +111,17 @@ impl Raster {
         geometry
     }
 
+    /// Where a piece is.
+    pub fn area(self, piece: Piece) -> Area {
+        let [x, z] = piece.map(|n| {
+            [n, n + 1].map(|n| {
+                let cells = (self.tiles * TILE) as f64;
+                (f64::from(n) * CELLS as f64 / cells - 0.5) * f64::from(self.size)
+            })
+        });
+        Area { x, z }
+    }
+
     /// Height of a tile's ground at a place on it.
     fn height(self, tile: &LandTile, [column, row]: Key, at: Vec3) -> f32 {
         let along = |v: f32, tile: u32| {
@@ -150,13 +162,14 @@ fn cut(land: &Land, raster: Raster, key: Key, sorters: &[Sorter]) -> Result<Cut,
     let [column, row] = key.map(|n| n as usize);
     let level = 0;
     let tile = land.tile(TileId { level, column, row })?;
-    let pieces = pieces_of(key).map(|piece| (piece, raster.cut(&tile, piece)));
-    let pieces = pieces.filter(|(_, geometry)| !geometry.triangles.is_empty());
-    let pieces = pieces.map(|(piece, geometry)| Ok((piece, sort(sorters, geometry)?)));
-    Ok(Cut {
-        pieces: pieces.collect::<Result<_, String>>()?,
-        tile,
-    })
+    let mut pieces = VecDeque::new();
+    for piece in pieces_of(key) {
+        let geometry = raster.cut(&tile, piece);
+        if !geometry.triangles.is_empty() {
+            pieces.push_back((piece, sort(sorters, geometry)?));
+        }
+    }
+    Ok(Cut { pieces, tile })
 }
 
 /// What to do next about large ground.
@@ -187,6 +200,16 @@ impl Wide {
             cutting: None,
             going: None,
         }
+    }
+
+    pub fn raster(&self) -> Raster {
+        self.raster
+    }
+
+    /// The pieces that are in the surfaces, or some of which may be.
+    pub fn pieces(&self) -> impl Iterator<Item = Piece> {
+        let going = self.going.iter().map(|(key, _)| key);
+        self.there.keys().chain(going).copied().flat_map(pieces_of)
     }
 
     /// Whether the surfaces have the ground at a place, or there is none.

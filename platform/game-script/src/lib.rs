@@ -12,6 +12,7 @@ mod api;
 mod breaking;
 mod carry;
 mod clock;
+mod decals;
 mod fault;
 mod forces;
 pub mod headless;
@@ -22,8 +23,10 @@ mod language;
 mod limp;
 mod look;
 mod meet;
+mod minds;
 mod nav;
 mod net;
+mod plants;
 mod runtime;
 mod sequence;
 mod shared;
@@ -36,6 +39,7 @@ pub use aim::{AimHost, Goal, How, Mark};
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
 pub use carry::CarryHost;
 pub use clock::ClockHost;
+pub use decals::{DecalHost, DecalRequest, TrackRequest};
 pub use fault::{Fault, FaultKind};
 pub use host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
@@ -46,10 +50,12 @@ pub use host::{
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport, WheelReport};
 pub use language::{LanguageInfo, WordHost};
 pub use limp::{Blow, Fall, LimbHit, LimpHost, LyingOn, Push};
-pub use look::{EffectChange, LightChange, LightNow, Look, LookHost};
+pub use look::{Coloring, EffectChange, LightChange, LightNow, Look, LookHost};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
+pub use minds::{MindHost, Sensed, TaskState};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
+pub use plants::{PlantFound, PlantHost};
 pub use runtime::{
     Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,
 };
@@ -57,6 +63,12 @@ pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
 pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
+pub use vm::{HOOKS, REMOVED, required_path, requires};
+
+/// Whether the game calls the function of a script with this name by itself.
+pub fn is_hook(name: &str) -> bool {
+    vm::HOOKS.contains(&name)
+}
 
 /// Type definitions of the script API for editors, in the format `luau-lsp` reads.
 pub const TYPE_DEFINITIONS: &str = include_str!("../types/forge.d.luau");

@@ -70,6 +70,12 @@ pub struct Languages {
     own: Arc<BTreeMap<Language, Instead>>,
 }
 
+/// The texts of a project together with what the engine says.
+pub(super) fn with_engine(book: Book) -> Arc<Book> {
+    let book = book.with_base(OWN.iter().cloned());
+    Arc::new(book.expect("the engine has one file for each language"))
+}
+
 impl Default for Languages {
     fn default() -> Self {
         Self::new(Book::default(), BTreeMap::new())
@@ -78,9 +84,8 @@ impl Default for Languages {
 
 impl Languages {
     fn new(book: Book, own: BTreeMap<Language, Instead>) -> Self {
-        let book = book.with_base(OWN.iter().cloned());
         Self {
-            book: Arc::new(book.expect("the engine has one file for each language")),
+            book: with_engine(book),
             own: Arc::new(own),
         }
     }

@@ -10,8 +10,14 @@
 //!   [`SceneRenderer::set_ground_mix`].
 //! - A [`WideGround`] is ground of many kilometres. The graphics card only has the tiles near the
 //!   eye, which a [`TileLoader`] prepares on another thread.
+//! - A [`StandPatch`] has the places of hundreds of trees, stones or tufts, all copies of one model,
+//!   and a [`Meadow`] is a patch of blades of grass. Both sway in the wind, and get simpler and then
+//!   vanish with distance.
 //! - A [`Panorama`] is a picture of the surroundings that lights the scene, set with
 //!   [`SceneRenderer::set_panorama`].
+//! - A [`DecalPicture`] is what a [`Decal`] or a [`Track`] lays onto the surfaces in its reach, such as
+//!   dirt, cracks or the marks of tyres. It changes the material before light falls on it, so it is in
+//!   shadow where the surface is. What light shines through takes none of them.
 //! - A [`World`] is one batch of generated meshes and materials, replaced as a whole by
 //!   [`SceneRenderer::load`].
 //!
@@ -31,19 +37,25 @@
 //! adapters, and the overlay stays at full size.
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
+mod bounce;
 mod capture;
+mod decals;
 mod describe;
 mod governor;
 mod grass;
 mod ground;
+mod impostor;
 mod lamps;
+mod levels;
 mod light;
+mod lighter;
 mod loading;
 mod marks;
 mod model;
 mod models;
 mod particles;
 mod pipelines;
+mod plants;
 mod renderer;
 mod surroundings;
 mod texture;
@@ -52,18 +64,24 @@ mod wide;
 mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
+pub use decals::{
+    Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
+    TrackPoint,
+};
 pub use describe::{
     Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
-    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Panel, Particle, ParticleBatch,
-    ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch, RibbonPoint, Sky,
-    Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Paint, Panel, Particle,
+    ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch,
+    RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
+pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
 pub use lamps::MAX_LIGHTS;
 pub use loading::{LoadedModel, ModelLoader};
 pub use model::{Model, Picture};
 pub use models::ModelId;
 pub use particles::PictureId;
+pub use plants::{Stand, StandCopy, StandLevel, StandPatch};
 pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use surroundings::Panorama;
 pub use texture::{Texture, noise};

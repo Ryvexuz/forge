@@ -26,7 +26,7 @@ struct MeshIn {
     @location(4) row_x: vec4<f32>,
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
-    @location(7) material: u32,
+    @location(7) material: u32,     // and in the last eight bits the layers of decals that it takes
 };
 
 struct MeshOut {
@@ -37,6 +37,7 @@ struct MeshOut {
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) material: u32,
+    @location(5) @interpolate(flat) takes: u32,
 };
 
 fn place(in: MeshIn) -> vec3<f32> {
@@ -67,7 +68,8 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     out.normal = turned * sign(dot(x, cross(y, z)));
     out.uv = in.uv;
     out.color = vec4<f32>(in.color.rgb * in.color.rgb, in.color.a);
-    out.material = in.material;
+    out.material = in.material & 0xffffffu;
+    out.takes = in.material >> 24u;
     return out;
 }
 
@@ -270,7 +272,16 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         && info.y <= 0.0);
     b.face = vertex_normal * side;
     b.normal = normalize(b.face + look.bend);
-    let color = shaded(b, in.world, in.clip) + look.emissive * in.color.rgb;
+    var m = Marked(b.base, b.metalness, b.roughness, b.normal, look.emissive * in.color.rgb);
+    // Where light passes through there is no surface for them to lie on.
+    if (info.z >= 1.0) {
+        mark(&m, in.world, at.pos_dx, at.pos_dy, b.face, in.takes);
+        b.base = m.base;
+        b.metalness = m.metalness;
+        b.roughness = m.roughness;
+        b.normal = m.normal;
+    }
+    let color = shaded(b, in.world, in.clip) + m.glow;
     return vec4<f32>(stored(hazed(color, in.world) * info.z, in.clip.xy), info.z);
 }
 
@@ -289,12 +300,13 @@ fn vs_blade(
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
     @location(2) tint: vec4<f32>,
+    @location(3) size: vec2<f32>,       // reach and height
 ) -> BladeOut {
     let along = f32(index / 2u) * 0.5;
     let edge = select(1.0, -1.0, (index & 1u) == 0u) * (1.0 - along);
     let dist = looks_away(distance(g.eye.xyz, root));
     // Every blade has its own reach, so a meadow thins with distance instead of ending.
-    let reach = 16.0 + 26.0 * fract(shape.x * 7.31 + shape.w * 3.17);
+    let reach = size.x * (0.38 + 0.62 * shape.w);
     if (dist > reach) {
         // Behind the far side of the clip volume, so nothing more is spent on it.
         var none: BladeOut;
@@ -305,13 +317,13 @@ fn vs_blade(
     let grow = smoothstep(reach, reach * 0.72, dist);
     let yaw = shape.x * 6.2832;
     let across = vec3<f32>(cos(yaw), 0.0, sin(yaw));
-    let tall = shape.y * grow;
+    let tall = size.y * grow;
     let gust = sin(g.eye.w * 1.7 + root.x * 0.35 + root.z * 0.22)
         + 0.5 * sin(g.eye.w * 3.9 + root.x * 1.3 - root.z * 0.9);
     let lean = vec3<f32>(-across.z, 0.0, across.x) * (shape.z * 2.0 - 1.0) * 0.6
-        + vec3<f32>(g.air.y, 0.0, g.air.z) * (0.1 * gust + 0.05);
+        + vec3<f32>(g.air.y, 0.0, g.air.z) * ((0.1 * gust + 0.05) * shape.y);
     // Never much thinner than a pixel, so far blades do not sparkle.
-    let width = max(0.012 + 0.022 * shape.y, widened(dist) * g.right.w * 0.55) * step(0.001, grow);
+    let width = max(0.012 + 0.022 * min(size.y, 1.0), widened(dist) * g.right.w * 0.55) * step(0.001, grow);
     let bend = along * along;
     let pos = root + across * edge * width
         + vec3<f32>(lean.x * bend, along - 0.25 * bend * dot(lean, lean), lean.z * bend) * tall;
@@ -324,7 +336,8 @@ fn vs_blade(
     let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
     let sun = g.sun_color.rgb * (lit / PI)
         * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
-    var color = sun + (hemisphere(up, indirect.open) + indirect.bounce) * (0.45 + 0.55 * along);
+    let even = surrounding_seen(root, up, indirect);
+    var color = sun + even * (0.45 + 0.55 * along);
     var walk = lamps_at(root);
     for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
         let ray = local_light(lights[i], root, up, 1.0);
@@ -369,7 +382,8 @@ fn vs_sprite(
     if (color.a > 0.0) {
         let up = vec3<f32>(0.0, 1.0, 0.0);
         let sun = g.sun_color.rgb * (sunlight(at.xyz, up, -1.0) * 0.55 / PI);
-        rgb = rgb * select(sun + hemisphere(up, 1.0), vec3<f32>(1.0), is_flat()) * color.a;
+        let even = surrounding(at.xyz, up, up, up, Indirect(vec3<f32>(0.0), 1.0));
+        rgb = rgb * select(sun + even, vec3<f32>(1.0), is_flat()) * color.a;
     }
     var out: SpriteOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);

@@ -71,7 +71,7 @@ public:
     }
 };
 
-struct BodyLine { int shape; float mass; Vec3 p; Quat q; };
+struct BodyLine { int shape; float mass; Vec3 p; Quat q; Vec3 v = Vec3::sZero(); Vec3 w = Vec3::sZero(); };
 struct SwingLine { int a, b; Vec3 p, axis; float swing, lo, hi; };
 struct HingeLine { int a, b; Vec3 p, axis; float lo, hi; };
 struct WheelLine { Vec3 p; float radius, width, rest, travel; int steer, drive; };
@@ -151,6 +151,12 @@ int main(int argc, char **argv) {
             float mass, px, py, pz, qx, qy, qz, qw;
             in >> shape >> mass >> px >> py >> pz >> qx >> qy >> qz >> qw;
             bodies.push_back({shape, mass, Vec3(px, py, pz), Quat(qx, qy, qz, qw).Normalized()});
+        } else if (kind == "vel") {
+            size_t i;
+            float x, y, z, a, b, c;
+            in >> i >> x >> y >> z >> a >> b >> c;
+            bodies[i].v = Vec3(x, y, z);
+            bodies[i].w = Vec3(a, b, c);
         } else if (kind == "swing") {
             SwingLine s;
             float px, py, pz, ax, ay, az;
@@ -189,7 +195,7 @@ int main(int argc, char **argv) {
     BroadFilter broad_filter;
     PairFilter pair_filter;
     PhysicsSystem system;
-    system.Init(count, 0, std::max(4096u, count * 16), std::max(4096u, count * 8), broad, broad_filter, pair_filter);
+    system.Init(count, 0, std::max(4096u, count * 32), std::max(4096u, count * 16), broad, broad_filter, pair_filter);
     system.SetGravity(Vec3(0, -9.81f, 0));
     PhysicsSettings tuning = system.GetPhysicsSettings();
     tuning.mNumVelocitySteps = uint(std::atoi(argv[3]));
@@ -210,6 +216,8 @@ int main(int argc, char **argv) {
             dynamic ? EMotionType::Dynamic : EMotionType::Static, dynamic ? MOVING_LAYER : STATIC_LAYER);
         settings.mFriction = 0.5f;
         settings.mRestitution = 0.0f;
+        settings.mLinearVelocity = b.v;
+        settings.mAngularVelocity = b.w;
         settings.mLinearDamping = 0.0f;
         settings.mAngularDamping = 0.0f;
         settings.mAllowSleeping = false;

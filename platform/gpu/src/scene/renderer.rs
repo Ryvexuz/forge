@@ -1,26 +1,28 @@
 //! Device resources and the frame graph.
+use super::bounce::{self, Bounce};
+use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
     Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World, is_finite,
 };
 use super::governor::Governor;
-use super::grass::{self, Patch};
+use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
-use super::lamps::{
-    self, CELL_BYTES, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile,
-};
+use super::lamps::{self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile};
+use super::levels::Sight;
 use super::light::{
     CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
 };
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
-use super::models::{Drawn, ModelBatch, ModelId, Models, Shelved};
+use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SAMPLES, SHADOW,
-    Stage, source,
+    Stage, source, without,
 };
+use super::plants;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
@@ -71,6 +73,9 @@ struct Globals {
     lens: Vec4,
     surround: Vec4,
     cells: Vec4,
+    decals: Vec4,
+    probes: [Vec4; 3],
+    bounced: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -164,11 +169,21 @@ fn pack_material(m: &Material) -> PackedMaterial {
     out
 }
 
+/// What the shaders of a shadow map know of it.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Caster {
+    matrix: [f32; 16],
+    /// Seconds, and the wind along x and z.
+    air: Vec4,
+}
+
 /// What casts a shadow in one shadow map.
 #[derive(Default)]
 struct Casters {
     world: Vec<Batch>,
     models: Vec<ModelBatch>,
+    plants: Vec<ModelBatch>,
     ground: Vec<GroundBatch>,
 }
 
@@ -273,8 +288,12 @@ struct Loaded {
     meshes: Vec<Vec<(Shape, Vec3, f32, Vec3)>>,
     glass: Vec<bool>,
     items: Vec<Item>,
-    grass: Option<wgpu::Buffer>,
-    patches: Vec<Patch>,
+    /// What bounced light meets of each mesh, and in which colour and glow for each material. Nothing
+    /// for one that light passes through.
+    traced: Vec<Option<Arc<bounce::Shape>>>,
+    tones: Vec<Option<[Vec3; 2]>>,
+    placed: Vec<Instance>,
+    grass: Vec<Meadow>,
     volume: [Vec4; 2],
     bindings: wgpu::BindGroup,
 }
@@ -299,6 +318,10 @@ struct Targets {
     /// Whether `frame` reads the panorama or the painted sky.
     surrounded: bool,
     frame: wgpu::BindGroup,
+    /// The same for passes that make what `frame` reads.
+    before: wgpu::BindGroup,
+    /// Bounced light, while there is any.
+    nearby: Option<bounce::Nearby>,
     distance_from: wgpu::BindGroup,
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
@@ -441,10 +464,18 @@ pub struct SceneStats {
     pub draws: u32,
     /// Grass blades in view.
     pub blades: u32,
+    /// Copies of [`super::Stand`]s in view.
+    pub plants: u32,
     /// Shadow maps of local lights that were drawn. The others stayed as they were.
     pub lamp_maps: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
     pub loads: u64,
+    /// Shaders that would draw the same faster are still being compiled.
+    pub compiling: bool,
+    /// Decals and pieces of tracks in view.
+    pub decals: u32,
+    /// Points of tracks that went to the graphics card for this frame.
+    pub track_points: u32,
 }
 
 /// Draws a [`World`] through the camera of a [`Frame`]. See the [module documentation](super).
@@ -457,6 +488,9 @@ pub struct SceneRenderer {
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// All lights, which of them each cell of the view needs, and their shadow maps.
     lights: [wgpu::Buffer; 3],
+    /// All decals in view and the points of tracks.
+    decal_rows: wgpu::Buffer,
+    decals: Decals,
     lamp_shadows: LampShadows,
     shadow_all: wgpu::TextureView,
     shadow_layers: Vec<wgpu::TextureView>,
@@ -467,10 +501,13 @@ pub struct SceneRenderer {
     split_sum: wgpu::TextureView,
     loaded: Loaded,
     models: Models,
+    grass: Grass,
     grounds: Grounds,
+    bounce: Bounce,
     marks: Marks,
     particles: Particles,
     quality: Quality,
+    waits: bool,
     blurrer: Blurrer,
     painted: Surroundings,
     /// The sky and the direction of the sun that are in `painted`.
@@ -488,6 +525,7 @@ pub struct SceneRenderer {
     far_shadow: Option<Cascade>,
     far_models: Vec<(ModelId, Rows)>,
     far_grounds: Vec<(GroundId, u64)>,
+    far_plants: Vec<(u64, Option<ModelId>)>,
     timer: Option<Timer>,
     governor: Governor,
     /// How many there were.
@@ -527,17 +565,18 @@ impl SceneRenderer {
         let globals = uniform("globals", size_of::<Globals>() as u64);
         let lights = [
             (MAX_LIGHTS * size_of::<PackedLight>()) as u64,
-            CELL_BYTES,
+            CELL_WORDS * 4,
             (MAX_TILES * size_of::<PackedTile>()) as u64,
         ];
-        let lights = lights.map(|size| {
+        let stored = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("lights"),
+                label: Some(label),
                 size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
-        });
+        };
+        let lights = lights.map(|size| stored("lights", size));
         let shadow = device.create_texture(&wgpu::TextureDescriptor {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ..texture(
@@ -603,7 +642,7 @@ impl SceneRenderer {
             cast_slice(&split_sum_table()),
         );
         let nothing = upload(&texture("nothing", extent(1, 1, 1), HDR, 1), &[0; 8]);
-        let loaded = upload_world(&ctx, &layouts, &World::default());
+        let loaded = upload_world(&ctx, &layouts, &World::default(), Vec::new());
         let anisotropy = if compact { 2 } else { 4 };
         let models = ModelPipelines::new(device, &layouts, light);
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
@@ -624,6 +663,8 @@ impl SceneRenderer {
                 ..Default::default()
             }),
             shadow_layers,
+            decal_rows: stored("decals", DECAL_BYTES),
+            decals: Decals::new(device),
             clamped,
             tiled: sampler("tiled", wgpu::AddressMode::Repeat, None, anisotropy),
             shadow_cmp: sampler("shadow", edge, Some(wgpu::CompareFunction::LessEqual), 1),
@@ -631,7 +672,9 @@ impl SceneRenderer {
             split_sum,
             loaded,
             models: Models::new(device, loader, source("pose")),
+            grass: Grass::default(),
             grounds: Grounds::default(),
+            bounce: Bounce::new(device),
             marks: Marks::new(format),
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx),
@@ -639,6 +682,7 @@ impl SceneRenderer {
             panorama: None,
             blurrer,
             quality: Quality::HIGH,
+            waits: false,
             nothing,
             targets: None,
             instances: Stream::new("instances"),
@@ -649,6 +693,7 @@ impl SceneRenderer {
             far_shadow: None,
             far_models: Vec::new(),
             far_grounds: Vec::new(),
+            far_plants: Vec::new(),
             timer: Timer::new(&ctx),
             governor: Governor::default(),
             frames: 0,
@@ -688,6 +733,14 @@ impl SceneRenderer {
         self.quality = quality;
     }
 
+    /// Whether a frame waits for the shaders that draw it fastest. Otherwise, as at first, they are
+    /// compiled on the side when the lamps or the quality change, and general ones that are slower
+    /// and may round differently draw until then. A [`super::SceneCapture`] waits, so that its
+    /// images do not depend on how fast that goes.
+    pub const fn set_wait_for_shaders(&mut self, wait: bool) {
+        self.waits = wait;
+    }
+
     /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Without
     /// timestamp queries the scale stays where it is.
     pub fn set_budget(&mut self, gpu_ms: f64) {
@@ -715,7 +768,9 @@ impl SceneRenderer {
     pub fn load(&mut self, world: &World) -> Result<(), GpuError> {
         self.check()?;
         validate(world).map_err(GpuError::InvalidInput)?;
-        self.loaded = guarded(&self.ctx, || upload_world(&self.ctx, &self.layouts, world))?;
+        let grass = grass::meadows(&world.grass).map_err(GpuError::InvalidInput)?;
+        let upload = || upload_world(&self.ctx, &self.layouts, world, grass);
+        self.loaded = guarded(&self.ctx, upload)?;
         self.far_shadow = None;
         self.lamp_shadows.forget();
         self.stats.loads += 1;
@@ -807,6 +862,26 @@ impl SceneRenderer {
     /// Frees a picture. Its id is never used again, and removing it twice does nothing.
     pub fn remove_picture(&mut self, id: PictureId) {
         self.particles.remove(id);
+    }
+
+    /// Uploads a picture for decals and tracks. It takes memory for 512 by 512 texels, up to three
+    /// times: for its colour, its light, and its relief together with how rough and metallic it is.
+    pub fn add_decal_picture(
+        &mut self,
+        picture: &DecalPicture,
+    ) -> Result<DecalPictureId, GpuError> {
+        self.check()?;
+        let ctx = self.ctx.clone();
+        let id = guarded(&ctx, || self.decals.add(&ctx, picture))?;
+        // The textures may be others now.
+        self.targets = None;
+        id.map_err(GpuError::InvalidInput)
+    }
+
+    /// Frees a picture. Decals that still show it are left out. Its id is never used again, and
+    /// removing it twice does nothing.
+    pub fn remove_decal_picture(&mut self, id: DecalPictureId) {
+        self.decals.remove(id);
     }
 
     /// Uploads a ground. Show it with [`Frame::grounds`].
@@ -1002,6 +1077,9 @@ impl SceneRenderer {
         for id in frame.grounds {
             self.grounds.check(*id).map_err(GpuError::InvalidInput)?;
         }
+        for stand in frame.stands {
+            plants::check(stand, &self.models).map_err(GpuError::InvalidInput)?;
+        }
         for i in frame.instances {
             if i.mesh as usize >= self.loaded.meshes.len()
                 || i.material as usize >= self.loaded.glass.len()
@@ -1026,6 +1104,19 @@ impl SceneRenderer {
         let inner = [size.0, size.1].map(|v| ((f64::from(v) * share).round() as u32).max(1));
         let inner = (inner[0], inner[1]);
         let surrounded = frame.environment.sky.panorama.is_some();
+        let bounces = frame.environment.bounce > 0.0
+            && self.quality.bounce > 0
+            && frame.display == Display::Lit
+            && frame.camera.parallel.is_none();
+        let changed = if bounces {
+            self.bounce.begin(&self.ctx, &self.layouts.frame)
+        } else {
+            self.bounce.end(&self.ctx.device)
+        };
+        if changed {
+            // They hold on to the old one.
+            self.targets = None;
+        }
         if self
             .targets
             .as_ref()
@@ -1037,7 +1128,10 @@ impl SceneRenderer {
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
-        let (placed, solids) = self.models.gather(&ctx, frame.models);
+        let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
+        let sight = Sight::new(&view, size.1 as f32, self.quality.models);
+        let (placed, solids) = self.models.gather(&ctx, frame.models, &sight);
+        let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
         if placed.iter().any(|d| d.through)
             && let Some(targets) = &self.targets
             && targets.behind.is_none()
@@ -1057,7 +1151,6 @@ impl SceneRenderer {
         targets.overlay.update(queue, frame.overlay);
 
         // ---- What to draw ----
-        let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let mut moving: Vec<Item> = frame
             .instances
             .iter()
@@ -1092,7 +1185,9 @@ impl SceneRenderer {
         let ball = |d: &Drawn| (d.center, d.radius);
         let steady = solids.iter().filter(|d| d.still);
         let still = loaded.items.iter().filter(casts).map(sphere);
-        let still = depth_range(still.chain(steady.map(ball)).chain(land()), sun);
+        let growing = plants::shading(frame.stands, view.eye, shadow_distance);
+        let still = still.chain(steady.map(ball)).chain(growing.clone());
+        let still = depth_range(still.chain(land()), sun);
         let moved = moving.iter().filter(casts).map(sphere);
         let moved = depth_range(moved.chain(solids.iter().map(ball)), sun);
         let all = [still[0].min(moved[0]), still[1].max(moved[1])];
@@ -1106,10 +1201,62 @@ impl SceneRenderer {
             let models = solids.iter().map(|d| (d.center, d.radius, d.half));
             let pieces = spreads.iter().flat_map(|s| &s.pieces);
             let ground = pieces.map(|p| (p.center, p.radius, p.half));
-            let all: Vec<_> = world.chain(models).chain(ground).collect();
+            let plants = growing.map(|(center, radius)| (center, radius, [radius; 3]));
+            let all: Vec<_> = world.chain(models).chain(ground).chain(plants).collect();
             one_cascade(&view, sun, &all, map_size)
         } else {
             cascades(&view, sun, shadow_distance, still, all, map_size)
+        };
+
+        let rule = if bounces {
+            self.grounds.trace(frame.grounds);
+            let ground = self.grounds.traced(frame.grounds);
+            let ground = ground.map(|shape| bounce::Placed {
+                shape,
+                transform: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                tint: [1.0; 3],
+                glow: [0.0; 3],
+            });
+            let world = loaded.placed.iter().chain(frame.instances).filter_map(|i| {
+                let [tint, glow] = (*loaded.tones.get(i.material as usize)?)?;
+                Some(bounce::Placed {
+                    shape: loaded.traced[i.mesh as usize].as_ref()?,
+                    transform: i.transform,
+                    tint,
+                    glow,
+                })
+            });
+            let shown = frame.models.iter().filter(|p| p.visible);
+            let models = shown.filter_map(|p| {
+                Some(bounce::Placed {
+                    shape: self.models.traced(p.model)?,
+                    transform: p.transform,
+                    tint: p.tint,
+                    glow: p.glow,
+                })
+            });
+            let (plants, crowns): (Vec<_>, Vec<_>) =
+                plants::traced(frame.stands, &self.models, view.eye).unzip();
+            let boxes = loaded.items.iter().chain(&moving);
+            let boxes = boxes.map(|i| (i.center, i.half)).chain(crowns);
+            let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
+            let pieces = spreads.iter().flat_map(|s| &s.pieces);
+            let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
+            let setting = bounce::Setting {
+                eye: view.eye,
+                environment: &frame.environment,
+                lights: frame.lights,
+                things: ground.chain(world).chain(models).chain(plants).collect(),
+                boxes: boxes.collect(),
+                turns: self.quality.bounce as usize,
+            };
+            self.bounce.prepare(&ctx, setting, self.waits)
+        } else {
+            bounce::Rule::default()
         };
 
         let still_models: Vec<_> = frame
@@ -1123,6 +1270,11 @@ impl SceneRenderer {
             self.far_shadow = None;
             self.far_models = still_models;
             self.far_grounds = still_grounds.clone();
+        }
+        let far_plants = plants::far_names(frame.stands, &maps[CASCADES - 1]);
+        if self.far_plants != far_plants {
+            self.far_shadow = None;
+            self.far_plants = far_plants;
         }
 
         let mut nearest: Vec<_> = frame
@@ -1169,6 +1321,30 @@ impl SceneRenderer {
             });
             packed.push(lamps::pack(light, shadow));
         }
+        let mut lacks = 0;
+        if !packed.iter().any(PackedLight::special) {
+            lacks |= without::SPECIAL_LAMPS;
+        }
+        if !self.quality.soft_shadows {
+            lacks |= without::SOFT_EDGES;
+        }
+        let listed = if wire {
+            [0.0; 4]
+        } else {
+            let into = [&self.lights[1], &self.decal_rows];
+            let lists = (frame.decals, frame.tracks);
+            self.decals.list(queue, into, &view, lists)
+        };
+        let decals = listed[2] > 0.0;
+        if !decals {
+            lacks |= without::DECALS;
+        }
+        if !bounces {
+            lacks |= without::BOUNCE;
+        }
+        let gpu = (&ctx.device, &self.layouts);
+        let all = placed.iter().chain(&shapes.list);
+        let compiling = self.models.fit(gpu, lacks, all, self.waits);
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches);
         let [all, bits, maps_of] = &self.lights;
@@ -1205,6 +1381,9 @@ impl SceneRenderer {
                 for model in models.iter().filter(|d| map.view.holds(d.center, d.radius)) {
                     model.sign(frame.models, &mut hash);
                 }
+                for name in plants::lamp_names(frame.stands, &map.view) {
+                    name.hash(&mut hash);
+                }
                 for spread in &spreads {
                     let mut pieces = spread.pieces.iter();
                     if pieces.any(|p| map.view.holds(p.center, p.radius)) {
@@ -1221,8 +1400,13 @@ impl SceneRenderer {
         let mut stream = Vec::new();
         let mut rows = Vec::new();
         let mut pieces = Vec::new();
-        let gpu = (&ctx.device, &self.layouts);
         let last = CASCADES - 1;
+        let near_maps = if lit { &maps[..last] } else { &[] };
+        let mut planted = {
+            let shades = (sun, near_maps);
+            let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
+            shapes.seen(frame.stands, &view, fine, shades, &mut rows)
+        };
         let shadow_draws: Vec<Option<Casters>> = maps
             .iter()
             .enumerate()
@@ -1250,9 +1434,14 @@ impl SceneRenderer {
                         Stage::Shadow,
                         &solids,
                         models,
-                        false,
+                        Order::Toward(sun),
                         &mut rows,
                     ),
+                    plants: if i == last {
+                        shapes.far(frame.stands, sun, map, &mut rows)
+                    } else {
+                        std::mem::take(&mut planted.near[i])
+                    },
                     ground: Grounds::batch(&spreads, |c, r| map.holds(c, r), &mut pieces),
                 })
             })
@@ -1275,9 +1464,10 @@ impl SceneRenderer {
                         Stage::Shadow,
                         &solids,
                         models.map(|(at, _)| at),
-                        false,
+                        Order::From(tile.eye),
                         &mut rows,
                     ),
+                    plants: shapes.lamp(frame.stands, tile, &mut rows),
                     ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
                 }
             })
@@ -1286,28 +1476,43 @@ impl SceneRenderer {
         let items = || loaded.items.iter().chain(&moving).filter(visible);
         let solid = batch(items().filter(casts), &mut stream);
         let ground = Grounds::batch(&spreads, |c, r| view.sees(c, r), &mut pieces);
+        let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
         let (scene_stage, mesh_pipeline) = match &self.pipelines.wire {
             Some(pipeline) if wire => (Stage::Wire, pipeline),
-            _ => (Stage::Scene, &self.pipelines.mesh),
+            _ => (Stage::Scene, &self.pipelines.mesh[usize::from(decals)]),
         };
         let solid_models =
             self.models
-                .batch(gpu, scene_stage, &placed, seen(upright), false, &mut rows);
+                .batch(gpu, scene_stage, &placed, seen(upright), near, &mut rows);
         let deep_models = {
             let seen = seen_by(&solids, &view, |_| true);
             self.models
-                .batch(gpu, Stage::Depth, &solids, seen, false, &mut rows)
+                .batch(gpu, Stage::Depth, &solids, seen, near, &mut rows)
         };
         let clear_models = self.models.batch(
             gpu,
             scene_stage,
             &placed,
             seen(|d| d.through),
-            false,
+            near,
             &mut rows,
         );
+        for casters in shadow_draws.iter().flatten().chain(&tile_draws) {
+            let (list, shadows) = (&shapes.list, &casters.plants);
+            self.models.need(gpu, Stage::Shadow, list, shadows);
+        }
+        self.models
+            .need(gpu, scene_stage, &shapes.list, &planted.lit);
+        self.models
+            .need(gpu, Stage::Depth, &shapes.list, &planted.deep);
+        let grass = if wire {
+            Vec::new()
+        } else {
+            let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
+            self.grass.gather(&ctx, &view, self.quality.plants, meadows)
+        };
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
         for outline in frame.outlines {
             let of = |d: &Drawn| outline.models.contains(&(d.of as usize));
@@ -1323,7 +1528,7 @@ impl SceneRenderer {
                 models: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
                     let chosen = chosen.iter().copied();
                     self.models
-                        .batch(gpu, stage, &placed, chosen, false, &mut rows)
+                        .batch(gpu, stage, &placed, chosen, near, &mut rows)
                 }),
                 world: batch(items.into_iter(), &mut stream),
                 area,
@@ -1375,9 +1580,14 @@ impl SceneRenderer {
                 });
                 runs.push(VeilBatch {
                     world: append(world, &mut stream),
-                    models: self
-                        .models
-                        .batch(gpu, scene_stage, &placed, models, true, &mut rows),
+                    models: self.models.batch(
+                        gpu,
+                        scene_stage,
+                        &placed,
+                        models,
+                        Order::AsGiven,
+                        &mut rows,
+                    ),
                     cloud,
                 });
             }
@@ -1398,6 +1608,10 @@ impl SceneRenderer {
             .collect();
         self.sprites.write(&self.ctx, &sprites);
         let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
+        globals.decals = listed;
+        globals.decals[3] = f32::from(frame.ground_takes);
+        globals.probes = rule.grids;
+        globals.bounced = rule.bounced;
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -1436,7 +1650,7 @@ impl SceneRenderer {
         while self.casters.len() < CASCADES + renewed.len() {
             let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cascade"),
-                size: 64,
+                size: size_of::<Caster>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1444,8 +1658,19 @@ impl SceneRenderer {
             let group = bind(&ctx.device, "cascade", &self.layouts.caster, &matrix);
             self.casters.push((buffer, group));
         }
-        for ((buffer, _), matrix) in self.casters.iter().zip(matrices) {
-            queue.write_buffer(buffer, 0, cast_slice(matrix));
+        for (i, ((buffer, _), matrix)) in self.casters.iter().zip(matrices).enumerate() {
+            // The other maps outlive the frame, so nothing moves in them.
+            let [x, z] = frame.environment.wind;
+            let air = if i < CASCADES - 1 {
+                [frame.time, x, z, 0.0]
+            } else {
+                [0.0; 4]
+            };
+            let caster = Caster {
+                matrix: *matrix,
+                air,
+            };
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&caster));
         }
 
         // ---- Passes ----
@@ -1463,6 +1688,7 @@ impl SceneRenderer {
         self.grounds
             .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
+        self.bounce.run(&mut encoder, &targets.before, stamps);
         let p = &self.pipelines;
         let models = &self.models;
         let draws = std::cell::Cell::new(0);
@@ -1476,10 +1702,16 @@ impl SceneRenderer {
                 models.draw(pass, stage, list, batches, placements);
             }
         };
+        let draw_plants = |pass: &mut wgpu::RenderPass, stage, batches: &[ModelBatch]| {
+            if let Some(placements) = &self.placements.buffer {
+                draws.set(draws.get() + batches.len() as u32);
+                models.draw(pass, stage, &shapes.list, batches, placements);
+            }
+        };
         let draw_ground = |pass: &mut wgpu::RenderPass, stage, batches: &[GroundBatch]| {
             draws.set(draws.get() + batches.len() as u32);
             let pieces = self.pieces.buffer.as_ref();
-            self.grounds.draw(pass, stage, batches, pieces);
+            self.grounds.draw(pass, stage, batches, pieces, decals);
         };
         let draw_all = |pass: &mut wgpu::RenderPass, batches: &[Batch]| {
             let Some(instances) = &self.instances.buffer else {
@@ -1533,6 +1765,7 @@ impl SceneRenderer {
                 pass.set_pipeline(&p.shadow);
                 draw_all(&mut pass, &casters.world);
                 draw_models(&mut pass, Stage::Shadow, &casters.models);
+                draw_plants(&mut pass, Stage::Shadow, &casters.plants);
                 draw_ground(&mut pass, Stage::Shadow, &casters.ground);
             }
         }
@@ -1560,6 +1793,7 @@ impl SceneRenderer {
             pass.set_bind_group(0, &self.casters[i].1, &[]);
             draw_all(&mut pass, &casters.world);
             draw_models(&mut pass, Stage::Shadow, &casters.models);
+            draw_plants(&mut pass, Stage::Shadow, &casters.plants);
             draw_ground(&mut pass, Stage::Shadow, &casters.ground);
         }
 
@@ -1578,6 +1812,7 @@ impl SceneRenderer {
             if !wire {
                 draw_all(&mut pass, &solid);
                 draw_models(&mut pass, Stage::Depth, &deep_models);
+                draw_plants(&mut pass, Stage::Depth, &planted.deep);
                 draw_ground(&mut pass, Stage::Depth, &ground);
             }
         }
@@ -1602,11 +1837,17 @@ impl SceneRenderer {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let enc = &mut encoder;
+        let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
+        let part = Part::Occlusion;
+        if shades || gathers.is_some() {
+            let (from, to) = (&targets.distance_from, &targets.distance);
+            full(enc, "distance", &p.distance, from, to, part, clear);
+        }
+        if let Some(nearby) = gathers {
+            self.bounce.gather(enc, &targets.before, nearby, stamps);
+        }
         if shades {
             let [rough, smooth] = &targets.occlusion;
-            let (from, to) = (&targets.distance_from, &targets.distance);
-            let part = Part::Occlusion;
-            full(enc, "distance", &p.distance, from, to, part, clear);
             let from = &targets.occlusion_from;
             full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
             let from = &targets.blur_from;
@@ -1665,21 +1906,18 @@ impl SceneRenderer {
                 sky(&mut pass);
             }
             // Grass first: it hides ground that would be expensive to shade.
-            if let (Some(grass), false) = (&loaded.grass, wire) {
+            if !grass.is_empty() {
                 pass.set_pipeline(&p.blade);
-                pass.set_vertex_buffer(0, grass.slice(..));
-                for patch in &loaded.patches {
-                    let away = view.looks_away(patch.center);
-                    let near = away < grass::REACH_M + patch.radius;
-                    if near && view.sees(patch.center, patch.radius) {
-                        pass.draw(0..5, patch.blades.clone());
-                        blades += patch.blades.len() as u32;
-                    }
+                for (buffer, count) in &grass {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..5, 0..*count);
+                    blades += count;
                 }
             }
             pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
             draw_models(&mut pass, scene_stage, &solid_models);
+            draw_plants(&mut pass, scene_stage, &planted.lit);
             draw_ground(&mut pass, scene_stage, &ground);
             if wire {
                 draw_models(&mut pass, scene_stage, &clear_models);
@@ -1851,14 +2089,21 @@ impl SceneRenderer {
             .chain(&clear_models)
             .chain(veiled_models)
             .map(|b| Models::triangles(&placed, b));
+        let plants = planted.lit.iter();
+        let plant_triangles = plants.map(|b| Models::triangles(&shapes.list, b));
         self.stats = SceneStats {
             triangles: solid.iter().chain(veiled).map(triangles).sum::<u64>()
                 + model_triangles.sum::<u64>()
+                + plant_triangles.sum::<u64>()
                 + ground.iter().map(GroundBatch::triangles).sum::<u64>(),
             draws: draws.get(),
             blades,
+            plants: planted.copies,
             lamp_maps: renewed.len() as u32,
             loads: self.stats.loads,
+            compiling,
+            decals: listed[2] as u32,
+            track_points: if wire { 0 } else { self.decals.sent },
         };
     }
 
@@ -1907,6 +2152,7 @@ impl SceneRenderer {
         let globals = self.globals.as_entire_binding();
         let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
+        let nearby = self.bounce.nearby(device, half, &distance);
         Targets {
             size,
             inner,
@@ -1914,7 +2160,9 @@ impl SceneRenderer {
             mask: None,
             layers: [None, None],
             surrounded,
-            frame: self.frame_group(&occlusion[1], &self.nothing, surrounded),
+            frame: self.frame_group(&occlusion[1], &self.nothing, nearby.as_ref(), surrounded),
+            before: self.frame_group(&self.nothing, &self.nothing, None, surrounded),
+            nearby,
             occlusion_from: bind(
                 device,
                 "occlusion",
@@ -1984,11 +2232,15 @@ impl SceneRenderer {
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
+        nearby: Option<&bounce::Nearby>,
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
+        let [colors, details] = &self.decals.views();
+        let nothing = [&self.nothing; 2];
+        let [light, lean] = nearby.map_or(nothing, |near| near.views.each_ref());
         bind(
             &self.ctx.device,
             "frame",
@@ -2009,6 +2261,14 @@ impl SceneRenderer {
                 self.lights[0].as_entire_binding(),
                 self.lights[1].as_entire_binding(),
                 self.lights[2].as_entire_binding(),
+                self.decal_rows.as_entire_binding(),
+                TextureView(colors),
+                TextureView(details),
+                TextureView(&self.bounce.views[0]),
+                TextureView(&self.bounce.views[1]),
+                TextureView(&self.bounce.views[2]),
+                TextureView(light),
+                TextureView(lean),
             ],
         )
     }
@@ -2034,7 +2294,8 @@ impl SceneRenderer {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        let group = self.frame_group(&targets.occlusion[1], &whole, targets.surrounded);
+        let near = targets.nearby.as_ref();
+        let group = self.frame_group(&targets.occlusion[1], &whole, near, targets.surrounded);
         (Some((copy, first)), group)
     }
 }
@@ -2088,7 +2349,8 @@ impl Loaded {
 fn pack_instance(instance: &Instance) -> PackedInstance {
     PackedInstance {
         transform: instance.transform,
-        material: instance.material,
+        // Eight bits are for the decals that it takes.
+        material: instance.material | u32::from(instance.takes) << 24,
     }
 }
 
@@ -2192,7 +2454,7 @@ fn chunks_of(vertices: &[Vertex], indices: &[u32]) -> Vec<Vec<[u32; 3]>> {
     cells.into_values().collect()
 }
 
-fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
+fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World, grass: Vec<Meadow>) -> Loaded {
     let device = &ctx.device;
     let buffer = |label, bytes: &[u8], usage| {
         // Buffers cannot be empty.
@@ -2266,7 +2528,6 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
     let [ox, oy, oz] = grid.origin;
     let present = f32::from(u8::from(world.light_volume.is_some()));
 
-    let (blades, patches) = grass::pack(&world.grass);
     let mut loaded = Loaded {
         vertices: buffer(
             "vertices",
@@ -2277,9 +2538,18 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
         meshes,
         glass: world.materials.iter().map(|m| m.opacity < 1.0).collect(),
         items: Vec::new(),
-        grass: (!blades.is_empty())
-            .then(|| buffer("grass", cast_slice(&blades), wgpu::BufferUsages::VERTEX)),
-        patches,
+        traced: world
+            .meshes
+            .iter()
+            .map(|mesh| bounce::Shape::of_mesh(mesh).map(Arc::new))
+            .collect(),
+        tones: world
+            .materials
+            .iter()
+            .map(|m| tone_of(m, &world.textures))
+            .collect(),
+        placed: world.instances.clone(),
+        grass,
         volume: [
             [ox, oy, oz, 1.0 / grid.spacing],
             [nx as f32, ny as f32, nz as f32, present],
@@ -2302,6 +2572,25 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
         .flat_map(|i| loaded.items(i))
         .collect();
     loaded
+}
+
+/// Colour and glow of a material on the whole, or nothing for one that is seen through.
+fn tone_of(material: &Material, textures: &[Texture]) -> Option<[Vec3; 2]> {
+    let surface = &material.surface;
+    let picture = surface.texture.and_then(|t| textures.get(t.index as usize));
+    let picture = picture.map_or([1.0; 3], Texture::mean);
+    let color = std::array::from_fn(|k| {
+        let own = surface.base_color[k];
+        let accent = surface.accent.map_or(own, |accent| accent[k]);
+        0.5 * (own + accent) * picture[k]
+    });
+    // Only parts of it glow.
+    let glows = if surface.emissive_below.is_some() {
+        0.0
+    } else {
+        1.0
+    };
+    (material.opacity >= 1.0).then(|| [color, surface.emissive.map(|v| v * glows)])
 }
 
 /// Colour and detail arrays, one layer per texture.
@@ -2547,6 +2836,9 @@ fn pack_globals(
             [cos, sin, p.strength, 1.0]
         }),
         cells,
+        decals: [0.0; 4],
+        probes: [[0.0; 4]; 3],
+        bounced: [0.0; 4],
     }
 }
 
@@ -2731,7 +3023,8 @@ mod tests {
                 unreachable!()
             };
             for i in b.instances.clone() {
-                assert_eq!(stream[i as usize].material, first);
+                // The number of the material, and above it that it takes all decals.
+                assert_eq!(stream[i as usize].material, first | 0xff << 24);
             }
         }
         assert_eq!(

@@ -57,6 +57,7 @@ impl Painter {
     pub fn small(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
         match FileKind::of(path) {
             FileKind::Effect => self.effect(root, path, edge),
+            FileKind::Decal => self.decal(root, path, edge),
             FileKind::Level => self.level(root, path, edge),
             FileKind::Menu => self.menu(root, path, edge),
             _ => self.model(root, path, edge),

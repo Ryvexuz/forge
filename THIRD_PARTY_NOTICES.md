@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `85` workspace crates, `474` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `93` workspace crates, `474` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -517,14 +517,16 @@ All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL l
 | `oidn` | `2.5.1` | `Apache-2.0` | `dynamic-permissive` | `shared/native/oidn-2.5.1` | `f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f` | `doc/LICENSE.txt`, `doc/third-party-programs.txt` |
 | `embree` | `4.5.0` | `Apache-2.0` | `dynamic-permissive` | `shared/native/embree-4.5.0` | `06771c1463008e2fac2c9ae165902de302946f70b1b0fd21f91c55a4c88683f6` | `share/doc/Embree_superbuild/LICENSE.txt`, `share/doc/Embree_superbuild/third-party-programs.txt`, `share/doc/Embree_superbuild/third-party-programs-TBB.txt` |
 
-### Vendored C++ Headers
+### Vendored C++ Sources
 
-Unmodified, compiled into `platform/clip-pack`. Their licence texts are next to them.
+Unmodified, compiled into `platform/clip-pack` and `platform/script-check`. Their licence texts are
+next to them.
 
 | Library | Version | SPDX License | Copyright | Repository | Path |
 |---|---|---|---|---|---|
 | Animation Compression Library | `2.2.0` | `MIT` | 2017 Nicholas Frechette & Animation Compression Library contributors | https://github.com/nfrechette/acl | `platform/clip-pack/vendor/acl` |
 | Realtime Math | `2.4.0` | `MIT` | 2018 Nicholas Frechette | https://github.com/nfrechette/rtm | `platform/clip-pack/vendor/rtm` |
+| Luau | `0.748` | `MIT` | 2019-2024 Roblox Corporation; 1994-2019 Lua.org, PUC-Rio | https://github.com/luau-lang/luau | `platform/script-check/vendor/luau` |
 
 ### FFmpeg Zero-GPL Codec Verification (`ffmpeg-lgpl`)
 
