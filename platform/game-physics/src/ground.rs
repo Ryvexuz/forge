@@ -1,5 +1,6 @@
 //! Ground of many tiles that come and go, all under one id.
 
+use crate::cover::{Cover, Laid, Surface};
 use crate::shape::{positive, vector};
 use crate::types::{BodySpec, BodyType, Error, Id, Shape};
 use crate::world::World;
@@ -26,6 +27,8 @@ pub struct Post {
 #[derive(Clone)]
 pub struct GroundTile {
     shape: SharedShape,
+    size: [f32; 2],
+    cover: Cover,
     posts: Option<SharedShape>,
 }
 
@@ -68,8 +71,29 @@ impl GroundTile {
         field.set_flags(HeightFieldFlags::FIX_INTERNAL_EDGES);
         Ok(Self {
             shape: SharedShape::new(field),
+            size: [size.x, size.z],
+            cover: Cover::Even(Surface::default()),
             posts: None,
         })
+    }
+
+    /// The tile is like this everywhere.
+    pub fn with_surface(mut self, surface: Surface) -> Result<Self, Error> {
+        surface.check()?;
+        self.cover = Cover::Even(surface);
+        Ok(self)
+    }
+
+    /// The tile is not the same everywhere. `points` reach from edge to edge like the heights, with
+    /// `columns` values along x for each row, but there can be fewer or more of them. Between them
+    /// it is mixed.
+    ///
+    /// What touches such a tile costs more: Rapier asks at each contact, and works out all contacts
+    /// anew in every step, also of what hardly moves. With 2,000 boxes awake on it, a step took 14 ms
+    /// in place of 7 ms on an AMD Ryzen 7 7445HS.
+    pub fn with_surfaces(mut self, columns: usize, points: Vec<Surface>) -> Result<Self, Error> {
+        self.cover = Cover::new(columns, points)?;
+        Ok(self)
     }
 
     /// Puts these on the tile, at places counted from its middle.
@@ -120,8 +144,17 @@ impl World {
         }
         let body = self.ground_body(id)?;
         self.take_ground_tile(id, key)?;
-        let shapes = [Some(&tile.shape), tile.posts.as_ref()];
-        let colliders = shapes.map(|shape| Some(self.ground_collider(id, body, shape?, at)));
+        let ground = self.ground_collider(id, body, &tile.shape, at, &tile.cover);
+        let laid = Laid {
+            cover: tile.cover.clone(),
+            middle: at,
+            size: tile.size,
+        };
+        self.covers.insert(ground, laid);
+        let usual = Cover::Even(Surface::default());
+        let posts = tile.posts.as_ref();
+        let posts = posts.map(|shape| self.ground_collider(id, body, shape, at, &usual));
+        let colliders = [Some(ground), posts];
         if let Some(tiles) = self.grounds.get_mut(&id) {
             tiles.insert(key, colliders);
         }
@@ -149,7 +182,8 @@ impl World {
         if let Some(old) = tiles.get_mut(&key).and_then(|tile| tile[1].take()) {
             self.take_ground_collider(id, old);
         }
-        let new = shape.map(|shape| self.ground_collider(id, body, &shape, at));
+        let usual = Cover::Even(Surface::default());
+        let new = shape.map(|shape| self.ground_collider(id, body, &shape, at, &usual));
         if let Some(tiles) = self.grounds.get_mut(&id) {
             let tile = tiles.entry(key).or_default();
             tile[1] = new;
@@ -169,16 +203,16 @@ impl World {
         body: RigidBodyHandle,
         shape: &SharedShape,
         at: Vec3,
+        cover: &Cover,
     ) -> ColliderHandle {
         let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
         let collider = ColliderBuilder::new(shape.clone())
             // Nothing moves it, and Rapier would add its mass up.
             .density(0.0)
             .translation(vector(at))
-            .friction(usual.friction)
-            .restitution(usual.bounce)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .collision_groups(self.groups(usual.layer));
+        let collider = cover.onto(collider);
         let collider = self.rapier.insert_collider(collider, Some(body));
         self.owners.insert(collider, id);
         collider
@@ -215,6 +249,7 @@ impl World {
         }
         self.rapier.remove_collider(collider);
         self.owners.remove(&collider);
+        self.covers.remove(&collider);
     }
 
     /// Whether something touches a tile of the ground other than `except`.

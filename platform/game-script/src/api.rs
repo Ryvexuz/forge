@@ -7,7 +7,7 @@ use std::rc::Rc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use live_link::level_document::is_identifier;
+use live_link::level_document::{GroundLayer, is_identifier};
 use mlua::{
     AnyUserData, Error, Function, Lua, MetaMethod, MultiValue, Table, UserDataFields,
     UserDataMethods, Value, Variadic, Vector,
@@ -758,6 +758,11 @@ fn world(lib: &Library<'_>) -> Result<()> {
             raycast(lua, s, |host| host.raycast(ray))
         },
     )?;
+    lib.add("ground_material", |lua, s, at: Vector| {
+        let at = vec3("the place", at)?;
+        let layer = s.host(|host| host.ground_material(at, None))?;
+        layer.map(|layer| material(lua, &layer)).transpose()
+    })?;
     lib.add(
         "load_around",
         |_, s, (name, center, reach): (String, Value, Option<f64>)| {
@@ -835,12 +840,42 @@ pub(crate) fn raycast(
     let Some(hit) = shared.host(cast)? else {
         return Ok(None);
     };
-    let table = lua.create_table_with_capacity(0, 4)?;
+    let table = lua.create_table_with_capacity(0, 5)?;
     table.raw_set("entity", entity(lua, hit.entity)?)?;
     table.raw_set("point", vector(hit.point))?;
     table.raw_set("normal", vector(hit.normal))?;
     table.raw_set("distance", hit.distance)?;
+    set_material(lua, shared, &table, hit.point, hit.entity)?;
     Ok(Some(table))
+}
+
+/// Says in the table of a touch what the ground is like there, if it was the ground.
+pub(crate) fn set_material(
+    lua: &Lua,
+    shared: &Shared,
+    table: &Table,
+    at: Vec3,
+    of: EntityId,
+) -> Result<()> {
+    match shared.host(|host| host.ground_material(at, Some(of)))? {
+        Some(layer) => table.raw_set("material", material(lua, &layer)?),
+        None => Ok(()),
+    }
+}
+
+fn material(lua: &Lua, layer: &GroundLayer) -> Result<Table> {
+    let table = lua.create_table_with_capacity(0, 7)?;
+    table.raw_set("name", layer.name.as_str())?;
+    table.raw_set("friction", layer.friction)?;
+    table.raw_set("bounce", layer.bounce)?;
+    table.raw_set("grip", layer.tyre_grip())?;
+    let names = [&layer.step, &layer.hit, &layer.dust];
+    for (key, name) in ["step", "hit", "dust"].into_iter().zip(names) {
+        if let Some(name) = name {
+            table.raw_set(key, name.as_str())?;
+        }
+    }
+    Ok(table)
 }
 
 fn parse_number_map(table: Option<Table>) -> Result<Vec<(String, f32)>> {

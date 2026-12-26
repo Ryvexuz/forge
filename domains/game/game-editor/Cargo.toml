@@ -13,6 +13,7 @@ decals = { path = "../../../platform/decals" }
 materials = { path = "../../../platform/materials" }
 foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
+mediaio = { path = "../../../platform/mediaio" }
 minds = { path = "../../../platform/minds" }
 game-runtime = { path = "../game-runtime" }
 game-script = { path = "../../../platform/game-script" }

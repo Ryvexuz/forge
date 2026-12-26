@@ -4,14 +4,16 @@
 //! one of those is missing, time stands still until it is there.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use foundation::vec::Vec3;
-use game_physics::{GroundTile, Post};
+use game_physics::{GroundTile, Post, Surface};
 use live_link::land::{Land, TILE, TILE_POINTS, TileId};
 use live_link::level_document::{Body, Terrain};
 
 use super::crew::{Crew, Task};
 use super::plants::{Area, Grove};
+use super::touch::cover_tile;
 
 /// Tiles that are nearer to a player than this many metres come before they are needed.
 const AHEAD: f32 = 160.0;
@@ -43,6 +45,8 @@ pub struct SolidGround {
     size: f32,
     /// What stands on it.
     grove: Option<Grove>,
+    /// How each of its layers answers to a touch.
+    surfaces: Arc<[Surface]>,
     there: BTreeSet<Key>,
     coming: BTreeMap<Key, Task<Result<GroundTile, String>>>,
     /// Those that something stands on already.
@@ -75,6 +79,7 @@ pub type Arrived = Vec<(Key, GroundTile, Vec3)>;
 fn build(
     land: &Land,
     grove: Option<&Grove>,
+    surfaces: &[Surface],
     [column, row]: Key,
     side: f32,
 ) -> Result<GroundTile, String> {
@@ -90,6 +95,7 @@ fn build(
         .collect();
     let shape = GroundTile::new(&heights, TILE + 1, [side; 2], |x, z| tile.is_hole(x, z));
     let shape = shape.map_err(|e| e.to_string())?;
+    let shape = cover_tile(shape, surfaces, &tile)?;
     let Some(grove) = grove else {
         return Ok(shape);
     };
@@ -141,10 +147,17 @@ impl SolidGround {
             land,
             size,
             grove,
+            surfaces: Arc::default(),
             there: BTreeSet::new(),
             coming: BTreeMap::new(),
             needed: BTreeSet::new(),
         }
+    }
+
+    /// The layers of the ground, in the order of its file, are like this to touch.
+    pub fn with_surfaces(mut self, surfaces: Vec<Surface>) -> Self {
+        self.surfaces = surfaces.into();
+        self
     }
 
     /// Metres along a side of a tile.
@@ -226,7 +239,8 @@ impl SolidGround {
             return;
         }
         let (land, grove, side) = (self.land.clone(), self.grove.clone(), self.side());
-        let task = crew.run(move || build(&land, grove.as_ref(), key, side));
+        let surfaces = self.surfaces.clone();
+        let task = crew.run(move || build(&land, grove.as_ref(), &surfaces, key, side));
         self.coming.insert(key, task);
     }
 
@@ -490,7 +504,7 @@ mod tests {
         // The cell from column 130 and row 11 on.
         patch.holes[21 + 10] = true;
         land.put(&patch).unwrap();
-        let tile = build(&land, None, [1, 0], 128.0).unwrap();
+        let tile = build(&land, None, &[], [1, 0], 128.0).unwrap();
         let mut world = game_physics::World::new(game_physics::Config::default()).unwrap();
         world.add_ground(1).unwrap();
         world

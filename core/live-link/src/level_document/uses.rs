@@ -14,6 +14,8 @@ impl LevelDocument {
         for layer in self.terrain.iter().flat_map(|ground| &ground.layers) {
             out.extend(layer.texture.as_deref());
             out.extend(layer.normal.as_deref());
+            let names = [&layer.step, &layer.hit, &layer.dust];
+            out.extend(names.into_iter().flatten().map(String::as_str));
         }
         for plant in self.terrain.iter().flat_map(|ground| &ground.plants) {
             out.extend(plant.model.as_deref());

@@ -843,7 +843,11 @@ fn heard(
         let breaks = parts.breakable.iter().filter_map(|b| b.sound.clone());
         own.chain(breaks.map(|sound| (sound, None)))
     });
-    sounds.collect()
+    let layers = document.terrain.iter().flat_map(|ground| &ground.layers);
+    let ground = layers.flat_map(|layer| [&layer.step, &layer.hit].into_iter().flatten());
+    sounds
+        .chain(ground.map(|sound| (sound.clone(), None)))
+        .collect()
 }
 
 /// The models that an animation graph takes clips from, by their path as written in the graph.

@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 mod character;
+mod cover;
 mod gap;
 mod ground;
 mod joint;
@@ -39,6 +40,7 @@ mod types;
 mod vehicle;
 mod world;
 
+pub use cover::Surface;
 pub use gap::{hull_faces, hull_gaps, shape_gap, shape_ray};
 pub use ground::{GroundTile, Post};
 pub use mesh::{Mesh, Prepared};

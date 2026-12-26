@@ -8,6 +8,7 @@
 mod engine;
 mod tyre;
 
+use crate::cover::grip_on;
 use crate::shape::{finite, vec3, vector};
 use crate::types::{
     Error, Id, VehicleInput, VehicleMotion, VehicleSpec, VehicleState, WheelSpec, WheelState,
@@ -20,8 +21,6 @@ use tyre::{Touch, Ways};
 const PARTS: usize = 4;
 /// Mass of a wheel in parts of that of the vehicle.
 const WHEEL_MASS: f32 = 0.015;
-/// Friction of a collider on which tyres hold as `grip` says.
-const USUAL_FRICTION: f32 = 0.5;
 /// Resistance of a rolling tyre in parts of its load.
 const ROLLS: f32 = 0.01;
 /// Load that the hand brake can hold, in parts of the weight.
@@ -65,7 +64,7 @@ struct Ground {
     /// How the tyre slides over the ground, along and across.
     slides: Ways,
     /// What the tyres hold here in parts of what they usually do.
-    friction: f32,
+    grip: f32,
 }
 
 fn wheel_ok(w: &WheelSpec) -> bool {
@@ -391,7 +390,10 @@ impl World {
                     moves: body.map_or(Vector::ZERO, |body| body.velocity_at_point(at)),
                     load: 0.0,
                     slides: Ways::default(),
-                    friction: known.friction() / USUAL_FRICTION,
+                    grip: match self.covers.get(&collider) {
+                        Some(cover) => cover.at(at.x, at.z).grip,
+                        None => grip_on(known.friction()),
+                    },
                 })
             });
             if wheel.ground.is_none() {
@@ -674,7 +676,7 @@ impl Vehicle {
             across: runs.dot(across),
         };
         let answers = [along, across].map(|way| chassis.answers(way, at));
-        let most = self.spec.grip * ground.friction * ground.load * part;
+        let most = self.spec.grip * ground.grip * ground.load * part;
         let across_stops = -runs.across / answers[1];
 
         // A wheel that the brake holds pulls with all that the brake can bear.

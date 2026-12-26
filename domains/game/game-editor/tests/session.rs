@@ -9,12 +9,14 @@ use foundation::quat::Quat;
 use foundation::rng::Rng;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
+use game_editor::heights::{self, UNREAL};
 use game_editor::level_edit::{Shapes as _, Viewport};
 use game_editor::session::Session;
 use game_runtime::world::{GameOptions, Picture, STEP};
 use game_script::GameHost as _;
+use live_link::land::Rect;
 use live_link::level_document::{
-    Body, Collider, Components, Entity, LevelDocument, Shape, Terrain,
+    Body, Collider, Components, Entity, GroundLayer, LayerMix, LevelDocument, Shape, Terrain,
 };
 use viewport_tools::Side;
 
@@ -461,6 +463,164 @@ fn large_ground_is_made_saved_and_played() {
     fs::write(&file, b"nothing").unwrap();
     let broken = folder.open();
     assert_eq!(broken.problems().len(), 1, "{:?}", broken.problems());
+}
+
+fn without_ground(session: &mut Session) {
+    let bare = session.editor.edit("Remove Ground", |tx| {
+        *tx.terrain() = None;
+        Ok(())
+    });
+    bare.unwrap();
+}
+
+/// Hills that need all 16 bits.
+fn hills(x: usize, z: usize) -> u16 {
+    let wave = (x as f64 * 0.05).sin() * (z as f64 * 0.031).cos();
+    (32_768.0 + 30_000.0 * wave) as u16
+}
+
+fn raw(side: usize) -> Vec<u8> {
+    let points = (0..side * side).map(|i| hills(i % side, i / side));
+    points.flat_map(u16::to_le_bytes).collect()
+}
+
+#[test]
+fn heights_come_and_go_as_pictures() {
+    let folder = Folder::new("heights");
+    let mut session = folder.open();
+    without_ground(&mut session);
+    let [first, again, png] = ["a.r16", "b.raw", "c.png"].map(|name| folder.0.join(name));
+    fs::write(&first, raw(65)).unwrap();
+    let import = |session: &mut Session, path: &Path| {
+        let new = session.heights_from(path, UNREAL).run()?;
+        let note = new.note.clone();
+        session.take_heights(new).map_err(|e| e.to_string())?;
+        Ok::<_, String>(note)
+    };
+    import(&mut session, &first).unwrap();
+    let ground = session.editor.level().terrain.clone().unwrap();
+    assert_eq!(ground.size, 64.0);
+    let field = ground.heightfield.as_ref().unwrap();
+    assert_eq!((field.ncols, field.nrows), (65, 65));
+    // As Unreal has it: 32768 is zero, and 128 more are a metre.
+    let wanted = (f64::from(hills(7, 40)) - 32_768.0) / 128.0;
+    assert!((f64::from(field.heights[40 * 65 + 7]) - wanted).abs() < 1e-4);
+
+    // The same numbers come out in both kinds of file, and go in again.
+    let export = |session: &Session, path: &Path, range| {
+        let export = session.heights_to(path, range).unwrap();
+        export.run()
+    };
+    export(&session, &again, UNREAL).unwrap();
+    assert_eq!(fs::read(&again).unwrap(), raw(65));
+    export(&session, &png, UNREAL).unwrap();
+    import(&mut session, &png).unwrap();
+    let after = session.editor.level().terrain.clone().unwrap();
+    assert_eq!(after.heightfield, ground.heightfield);
+
+    // What does not fit is not cut off.
+    let error = export(&session, &again, [-10.0, 10.0]).unwrap_err();
+    assert!(error.contains("more than from black to white"), "{error}");
+    assert_eq!(fs::read(&again).unwrap(), raw(65));
+    let span = heights::span(session.editor.level().terrain.as_ref().unwrap()).unwrap();
+    export(&session, &again, span).unwrap();
+    let ends = fs::read(&again).unwrap();
+    let ends = ends.chunks(2).map(|v| u16::from_le_bytes([v[0], v[1]]));
+    assert_eq!(ends.clone().min(), Some(0));
+    assert_eq!(ends.max(), Some(u16::MAX));
+
+    for (name, bytes, problem) in [
+        ("odd.r16", vec![0; 9], "no square"),
+        ("wide.r16", vec![0; 12], "no square"),
+        ("not.png", vec![0; 12], "not.png"),
+        ("not.tif", vec![0; 8], ".png, .r16 or .raw"),
+    ] {
+        let path = folder.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        let error = import(&mut session, &path).unwrap_err();
+        assert!(error.contains(problem), "{name}: {error}");
+    }
+    let new = session.heights_from(&first, UNREAL).run().unwrap();
+    session.editor.undo();
+    let late = session.take_heights(new).unwrap_err().to_string();
+    assert!(late.contains("has changed since"), "{late}");
+}
+
+#[test]
+fn a_large_picture_makes_large_ground_and_keeps_its_layers() {
+    let folder = Folder::new("heights-wide");
+    let mut session = folder.open();
+    without_ground(&mut session);
+    let path = folder.0.join("hills.r16");
+    // Grass on the left, rock on the right.
+    let mut small = Terrain::flat(1200.0);
+    small.layers = ["Grass", "Rock"].map(GroundLayer::new).to_vec();
+    small.mix = Some(LayerMix {
+        ncols: 2,
+        nrows: 2,
+        shares: vec![255, 0, 0, 255, 255, 0, 0, 255],
+    });
+    let put = session.editor.edit("Ground", |tx| {
+        *tx.terrain() = Some(small);
+        Ok(())
+    });
+    put.unwrap();
+    // 10 tiles of 128 cells, and one point more.
+    let side = 1281;
+    fs::write(&path, raw(side)).unwrap();
+    let new = session.heights_from(&path, UNREAL).run().unwrap();
+    session.take_heights(new).unwrap();
+    let scratch = fs::read_dir(folder.0.join(".broadsword"));
+    let left = scratch.into_iter().flatten().flatten();
+    assert!(left.count() == 0, "nothing stays behind");
+    let ground = session.editor.level().terrain.clone().unwrap();
+    let land = ground.land.as_ref().unwrap();
+    assert_eq!((ground.size, land.tiles(), land.layers()), (1200.0, 10, 2));
+    for [x, z] in [[0, 0], [700, 300], [1280, 1280]] {
+        let wanted = (f64::from(hills(x, z)) - 32_768.0) / 128.0;
+        let height = land.height([x as f64, z as f64]).unwrap();
+        // Large ground keeps its heights in steps of 2 mm.
+        assert!((height - wanted).abs() < 0.0011, "{height} {wanted}");
+    }
+    let shares = |x: usize| {
+        let rect = Rect {
+            columns: x..=x,
+            rows: 9..=9,
+        };
+        land.patch(rect).unwrap().shares
+    };
+    assert_eq!([shares(0), shares(1280)], [[255, 0], [0, 255]]);
+    assert_eq!(shares(640), [128, 127]);
+    session.save(false).unwrap();
+    assert_eq!(folder.open().problems(), []);
+
+    // Out again, and in from a picture with fewer points, evenly spread.
+    let out = folder.0.join("out.png");
+    session.heights_to(&out, UNREAL).unwrap().run().unwrap();
+    let file = fs::File::open(&out).unwrap();
+    let picture = mediaio::grey16::read_png(file, side).unwrap();
+    assert_eq!(picture.width, side);
+    let far = (0..side * side)
+        .map(|i| picture.values[i].abs_diff(hills(i % side, i / side)))
+        .max();
+    assert!(far <= Some(1), "{far:?}");
+    let slope = |i: usize| (((i % 101) * 600) as u16).to_le_bytes();
+    fs::write(&path, (0..101 * 101).flat_map(slope).collect::<Vec<_>>()).unwrap();
+    let new = session.heights_from(&path, [0.0, 65.535]).run().unwrap();
+    assert!(new.note.contains("spread over the 1281"), "{}", new.note);
+    session.take_heights(new).unwrap();
+    let height = |session: &Session, x: f64| session.editor.ground_at([[x, 5.0]])[0].y;
+    for x in [-599.0, -300.0, 1.5, 450.0] {
+        let wanted = (x + 600.0) / 1200.0 * 60.0;
+        assert!((height(&session, x) - wanted).abs() < 0.01);
+    }
+    let layers = session.editor.level().terrain.as_ref().unwrap();
+    assert_eq!(layers.land.as_ref().unwrap().layers(), 2);
+    // It is in the file once it is saved, and the step before can be taken back.
+    session.save(false).unwrap();
+    assert!((height(&folder.open(), 1.5) - 30.075).abs() < 0.01);
+    assert!(session.editor.undo());
+    assert!((height(&session, 0.0) - 60.0 / 2.0).abs() > 0.5);
 }
 
 /// Menus and the like that no object names are in the level for its scripts.

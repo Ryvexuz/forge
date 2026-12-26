@@ -40,4 +40,5 @@ mod sound;
 mod support;
 mod tags;
 mod time;
+mod touch;
 mod walk;

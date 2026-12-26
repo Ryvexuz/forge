@@ -47,6 +47,33 @@ impl Ground {
     }
 }
 
+/// The cell of a grid that a place is in, and where in it.
+pub(super) fn cell_of(at: f64, size: f64, cells: usize) -> (usize, f32) {
+    let along = (at / size + 0.5) * cells as f64;
+    let cell = along.floor().clamp(0.0, (cells - 1) as f64);
+    (cell as usize, (along - cell).clamp(0.0, 1.0) as f32)
+}
+
+/// Height on the triangles that physics and the picture have, with a slope that has no edges
+/// between them.
+pub(super) fn surface([a, b, c, d]: [f32; 4], u: f32, v: f32, cell: [f32; 2]) -> (f32, [f32; 2]) {
+    // a and d are in the first row, b and c in the next.
+    let height = if u + v <= 1.0 {
+        a + (d - a) * u + (b - a) * v
+    } else {
+        c + (b - c) * (1.0 - u) + (d - c) * (1.0 - v)
+    };
+    let along_x = (d - a) + ((c - b) - (d - a)) * v;
+    let along_z = (b - a) + ((c - d) - (b - a)) * u;
+    (height, [along_x / cell[0], along_z / cell[1]])
+}
+
+/// The same without the triangles.
+pub(super) fn blend([a, b, c, d]: [f32; 4], u: f32, v: f32) -> f32 {
+    let (first, next) = (a + (d - a) * u, b + (c - b) * u);
+    first + (next - first) * v
+}
+
 #[cfg(test)]
 mod tests {
     use live_link::level::SculptStamp;

@@ -1763,6 +1763,8 @@ fn plants_are_chosen_and_placed_in_the_ground_panel() {
     press(&mut h, "Add Plants");
     let grass = plants(&h)[0].clone();
     assert_eq!((grass.model.clone(), grass.on.clone()), (None, Some(layer)));
+    // The pointer is on the panel, whose rows go on below.
+    h.wheel(vec2(0.0, -6.0));
     fill(&mut h, Role::SpinButton, "One every", "0.5");
     assert_eq!(plants(&h)[0].every, 0.5);
     // The least and the most push each other along.
@@ -1770,12 +1772,84 @@ fn plants_are_chosen_and_placed_in_the_ground_panel() {
     assert_eq!(plants(&h)[0].size, [0.6, 0.6]);
 
     // What grows on a layer stays there when it gets another name.
+    h.wheel(vec2(0.0, 60.0));
     fill(&mut h, Role::TextInput, "Name", "Moss");
     assert_eq!(plants(&h)[0].on.as_deref(), Some("Moss"));
     h.key_with(ctrl(), Key::Z);
     h.key_with(ctrl(), Key::Z);
     assert_eq!(plants(&h)[0].size, grass.size, "each change is one step");
     assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+}
+
+#[test]
+fn a_layer_gets_what_it_is_like_to_touch() {
+    let folder = Folder::new("touch-panel");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops"}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Ground");
+    until(&mut h, "Add Layer", |h| {
+        h.try_find(Role::Button, "Add Layer").is_some()
+    });
+    h.click(Role::Button, "Add Layer");
+    let layer = |h: &Screen| level(h).terrain.as_ref().unwrap().layers[0].clone();
+    fill(&mut h, Role::SpinButton, "Friction", "0.25");
+    assert_eq!((layer(&h).friction, layer(&h).grip), (0.25, None));
+    assert_eq!(layer(&h).tyre_grip(), 0.5, "tyres go by the friction");
+    fill(&mut h, Role::SpinButton, "Tyre grip", "0.3");
+    assert_eq!(layer(&h).grip, Some(0.3));
+    fill(&mut h, Role::SpinButton, "Tyre grip", "0.5");
+    assert_eq!(layer(&h).grip, None, "as the friction says");
+    h.click(Role::ComboBox, "Dust");
+    h.type_text("drops");
+    h.key(Key::Enter);
+    let dust = layer(&h).dust.unwrap_or_else(|| panic!("{}", text(&h)));
+    assert_eq!(level(&h).assets[&dust].path, "drops.bsfx");
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(layer(&h).dust, None);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+}
+
+#[test]
+fn heights_are_read_and_written_beside_the_editor() {
+    let folder = Folder::new("heights-panel");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    let (from, to) = (folder.0.join("a.r16"), folder.0.join("b"));
+    // Goes up along x, 100 steps for each point.
+    let numbers = (0..33 * 33).flat_map(|i| ((i % 33) as u16 * 100).to_le_bytes());
+    std::fs::write(&from, numbers.collect::<Vec<_>>()).unwrap();
+    h.state.screen.heights_from(&from);
+    until(&mut h, "the heights", |h| level(h).terrain.is_some());
+    assert!(
+        text(&h).contains("33 x 33 points from a.r16"),
+        "{}",
+        text(&h)
+    );
+    let ground = level(&h).terrain.clone().unwrap();
+    let field = ground.heightfield.as_ref().unwrap();
+    assert_eq!((ground.size, field.ncols), (32.0, 33));
+    // Black is 256 m below zero, as in Unreal, and white as far above it.
+    assert!((field.heights[32] - (-256.0 + 3200.0 / 128.0)).abs() < 0.001);
+
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Ground");
+    until(&mut h, "Fit", |h| h.try_find(Role::Button, "Fit").is_some());
+    h.click(Role::Button, "Fit");
+    h.state.screen.heights_to(to);
+    let png = folder.0.join("b.png");
+    until(&mut h, "the picture", |_| png.exists());
+    let picture = std::fs::File::open(&png).unwrap();
+    let picture = mediaio::grey16::read_png(picture, 100).unwrap();
+    assert_eq!((picture.values[0], picture.values[32]), (0, u16::MAX));
+
+    std::fs::write(&from, b"odd").unwrap();
+    h.state.screen.heights_from(&from);
+    until(&mut h, "what is wrong", |h| text(h).contains("no square"));
+    assert_eq!(level(&h).terrain.as_ref(), Some(&ground));
 }
 
 /// A model of one triangle twice, with two materials that have names.
