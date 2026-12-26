@@ -316,6 +316,10 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
         glow = m.glow;
     }
+    if (!has(GRAPH)) {
+        glow = glow + finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way,
+            map_at(finish.maps[4], in.uv), g.shift.w).rgb;
+    }
     s.alpha = steady(rough, s.normal);
     let roughness = sqrt(s.alpha);
     var baked_open = mix(1.0, textureSampleBias(occlusion_map, occlusion_way,
@@ -381,6 +385,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         c.albedo = vec3<f32>(0.0);
         c.f0 = vec3<f32>(0.04);
         c.f90 = 1.0;
+        c.more = 0.0;
+        c.gloss = 1.0;
     }
 
     var fuzz = vec3<f32>(0.0);
@@ -420,12 +426,17 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Lights ----
     let turn = turn_at(in.clip.xy);
-    let near = nearby(in.clip, in.world);
-    let mirror_dir = reflect(-s.view, mirror_normal);
+    let gaps = gaps_near(in.clip, in.world);
     let table = split_at(roughness, s.n_dot_v).xy;
-    var boost = regained(s.f0, table);
+    let mirror_dir = reflect(-s.view, mirror_normal);
+    // What the surface layer sends back does not reach the matte body below it.
+    let plain_once = plain_f0 * table.x + factor * table.y;
+    let plain_all = plain_once + scattered_again(plain_f0, table);
+    let left = 1.0 - max(plain_all.r, max(plain_all.g, plain_all.b));
+    s.more = regained(table);
+    s.gloss = 1.0;
     if (!has(LEAF)) {
-        boost = boost * relief_seen(s.normal, smooth_normal, s.view);
+        s.gloss = relief_seen(s.normal, smooth_normal, s.view);
     }
     var color = vec3<f32>(0.0);
     var fuzz_light = vec3<f32>(0.0);
@@ -448,14 +459,14 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
-                turn) * near.sun;
+                turn) * gaps.sun;
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {
                 continue;
             }
             light = lights[i].color.rgb
-                * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn, near.lamps));
+                * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn, gaps.lamps));
         }
         if (has(GRAIN)) {
             let h = normalize(ray.shine + s.view);
@@ -463,16 +474,18 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             color = color + light * (1.0 - f) * s.albedo * (max(dot(s.normal, ray.matte), 0.0) / PI);
             let lean = dot(s.normal, ray.shine);
             if (lean > 0.0) {
-                color = color + light * f * boost
+                color = color + light * f * gain(s)
                     * (grain_shine(s, ray.shine, h, t, b, along, lean) * lean * ray.focus);
             }
         } else if (!has(LEAF)) {
-            color = color + light * reflect_light(s, ray, boost);
+            color = color + light * reflect_light(s, ray);
         } else if (faces(s.normal, ray)) {
             // The more the light comes from ahead, the fewer leaves have it and the eye on the same
             // side, and only those are glossy.
             let same = 0.5 + 0.5 * dot(s.view, ray.shine);
-            color = color + light * reflect_light(s, ray, boost * same * same);
+            var few = ray;
+            few.focus = ray.focus * same * same;
+            color = color + light * reflect_light(s, few);
         }
         if (has(LEAF)) {
             color = color + light * leaf * (max(-dot(s.normal, ray.matte), 0.0) / PI);
@@ -489,50 +502,44 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             if (i >= 0) {
                 ray = local_light(lights[i], in.world, reflect(-c.view, c.normal), c.alpha);
             }
-            coat_light = coat_light + light * reflect_light(c, ray, vec3<f32>(1.0));
+            coat_light = coat_light + light * reflect_light(c, ray);
         }
         continuing {
             i = -1;
             if (!simple) {
-                i = next_lamp(&walk);
+                i = next_lamp_on(&walk);
             }
             break if i < 0;
         }
     }
     if (simple) {
-        var lamps = vec3<f32>(0.0);
-        for (var k = next_lamp(&walk); k >= 0; k = next_lamp(&walk)) {
-            lamps = lamps + plain_lamp(k, s, in.world, mirror_dir, boost);
+        for (var k = next_lamp_on(&walk); k >= 0; k = next_lamp_on(&walk)) {
+            color = color + gaps.lamps * plain_lamp(k, s, in.world, mirror_dir);
         }
-        color = color + lamps * near.lamps;
     }
 
     // ---- Surroundings ----
-    let indirect = baked(in.world, smooth_normal);
-    let open = min(baked_open, near.open);
-    let even = surrounding_near(near, in.world, smooth_normal, s.normal, s.view, indirect);
-    let around = even * open;
-    let shut = narrowed(s.n_dot_v, open, roughness);
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
     let once = s.f0 * table.x + s.f90 * table.y;
-    let mirror = reflected_near(near, in.world, smooth_normal, lobe, s.view, roughness, indirect,
-        shut, once);
+    let shown = shown_in(in.world, smooth_normal, lobe, s.view, roughness, once);
+    let near = nearby(gaps, in.world, smooth_normal, s.view);
+    let indirect = baked(in.world, smooth_normal);
+    let open = min(baked_open, gaps.open);
+    let mirror = reflected_near(shown, near, lobe, roughness, indirect,
+        narrowed(s.n_dot_v, open, roughness));
+    let around = surrounding_near(near, s.normal, indirect) * open;
     let again = scattered_again(s.f0, table);
-    // What the surface layer sends back does not reach the matte body below it.
-    let plain_once = plain_f0 * table.x + factor * table.y;
-    let plain_all = plain_once + scattered_again(plain_f0, table);
-    let left = 1.0 - max(plain_all.r, max(plain_all.g, plain_all.b));
     var glossy = 1.0;
     if (has(LEAF)) {
         let same = 0.5 + 0.5 * dot(s.view, near.lean / max(length(near.lean), 1e-6));
         glossy = same * same;
     }
     color = color + mirror * once + around * again + s.albedo * left * around
-        + nearby_shine(near, s, once, boost * glossy) * open;
+        + nearby_shine(near, s, once, gain(s) * glossy) * open;
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
-            * surrounding_near(near, in.world, -smooth_normal, -s.normal, s.view, indirect);
+            * surrounding_near(near, -s.normal, indirect);
     }
     if (has(THROUGH)) {
         let thickness = finish.body.x * in.scale * textureSampleBias(thickness_map, thickness_way,
@@ -552,10 +559,6 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         color = color + beyond.rgb * passed * matte * (share_through * left);
     }
     color = color + glow;
-    if (!has(GRAPH)) {
-        color = color + finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way,
-            map_at(finish.maps[4], in.uv), g.shift.w).rgb;
-    }
 
     if (has(SHEEN)) {
         let share = split_at(fuzz_rough, s.n_dot_v).z;
@@ -568,8 +571,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let coat_mirror = reflect(-c.view, c.normal);
         let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
         let once = c.f0 * shine.x + shine.y;
-        let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect,
-            narrowed(c.n_dot_v, open, coat_rough), once);
+        let glow = reflected_near(shown_in(in.world, smooth_normal, coat_lobe, c.view, coat_rough, once), near,
+            coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * once + nearby_shine(near, c, once, vec3<f32>(1.0)) * open);
     }

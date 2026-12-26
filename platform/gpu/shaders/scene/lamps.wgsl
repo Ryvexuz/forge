@@ -14,7 +14,6 @@ struct Light {
 struct Walk {
     first: u32,
     word: u32,
-    last: u32,
     bits: u32,
 };
 
@@ -31,10 +30,10 @@ fn cell_at(pos: vec3<f32>, rule: vec2<f32>, grid: vec2<f32>) -> u32 {
 fn lamps_at(pos: vec3<f32>) -> Walk {
     let words = u32(g.cells.z);
     if (words == 0u) {
-        return Walk(0u, 0u, 0u, 0u);
+        return Walk(0u, 0u, 0u);
     }
     let first = cell_at(pos, g.cells.xy, vec2<f32>(16.0, 9.0)) * words;
-    return Walk(first, first, first + words, cells[first]);
+    return Walk(first, first, cells[first]);
 }
 
 // Its place in `lights`, or -1 after the last. What glows is not among them, see nearby.wgsl.
@@ -47,7 +46,7 @@ fn next_lamp(walk: ptr<function, Walk>) -> i32 {
 fn next_light(walk: ptr<function, Walk>) -> i32 {
     while ((*walk).bits == 0u) {
         (*walk).word = (*walk).word + 1u;
-        if ((*walk).word >= (*walk).last) {
+        if ((*walk).word >= (*walk).first + u32(g.cells.z)) {
             return -1;
         }
         (*walk).bits = cells[(*walk).word];

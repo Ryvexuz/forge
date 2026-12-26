@@ -33,43 +33,45 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
     let roughness = sqrt(s.alpha);
     let table = split_at(roughness, s.n_dot_v).xy;
-    let boost = regained(s.f0, table) * relief_seen(s.normal, b.face, s.view);
+    s.more = regained(table);
+    s.gloss = relief_seen(s.normal, b.face, s.view);
 
-    let near = nearby(clip, pos);
+    let gaps = gaps_near(clip, pos);
     let turn = turn_at(clip.xy);
     var lit = 0.0;
     let facing = dot(b.face, g.sun_dir.xyz);
     let shines = max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0;
     if (shines && ((facing > -0.05 && faces(s.normal, sun_ray())) || b.thin > 0.0)) {
-        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * near.sun * b.sun;
+        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * gaps.sun * b.sun;
     }
     let sun = g.sun_color.rgb * lit;
-    var color = sun * reflect_light(s, sun_ray(), boost);
+    var color = sun * reflect_light(s, sun_ray());
     // Light through leaves is spread evenly and takes their colour twice.
     let behind = clamp(0.35 - 0.65 * dot(s.normal, g.sun_dir.xyz), 0.0, 1.0);
     color = color + sun * s.albedo * sqrt(max(b.base, vec3<f32>(0.0))) * (b.thin * behind / PI);
     let mirror_dir = reflect(-s.view, s.normal);
     var walk = lamps_at(pos);
-    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
+    for (var i = next_lamp_on(&walk); i >= 0; i = next_lamp_on(&walk)) {
         let light = lights[i];
         let ray = local_light(light, pos, mirror_dir, s.alpha);
         if (ray.power > 0.0 && faces(s.normal, ray)) {
-            let reach = ray.power * lamplight(light, pos, b.face, turn, near.lamps);
-            color = color + light.color.rgb * reach * reflect_light(s, ray, boost);
+            let reach = ray.power * lamplight(light, pos, b.face, turn, gaps.lamps);
+            color = color + light.color.rgb * reach * reflect_light(s, ray);
         }
     }
 
-    let indirect = baked(pos, b.face);
-    let open = b.open * near.open;
-    let even = surrounding_near(near, pos, b.face, s.normal, s.view, indirect);
-    let around = even * open;
     let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
     let once = s.f0 * table.x + table.y;
-    let mirror = reflected_near(near, pos, b.face, lobe, s.view, roughness, indirect,
-        narrowed(s.n_dot_v, open, roughness), once);
+    let shown = shown_in(pos, b.face, lobe, s.view, roughness, once);
+    let near = nearby(gaps, pos, b.face, s.view);
+    let indirect = baked(pos, b.face);
+    let open = b.open * gaps.open;
+    let mirror = reflected_near(shown, near, lobe, roughness, indirect,
+        narrowed(s.n_dot_v, open, roughness));
+    let around = surrounding_near(near, s.normal, indirect) * open;
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
     return color + mirror * once + around * (again + s.albedo * (1.0 - plain))
-        + nearby_shine(near, s, once, boost) * open;
+        + nearby_shine(near, s, once, gain(s)) * open;
 }

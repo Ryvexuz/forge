@@ -447,8 +447,7 @@ pub(super) struct Pipelines {
     pub nearest: wgpu::ComputePipeline,
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
-    /// Without decals, and with them.
-    pub mesh: [wgpu::RenderPipeline; 2],
+    pub mesh: Fitted,
     pub glass: wgpu::RenderPipeline,
     /// The shape of meshes for an outline, and what is seen of it.
     pub shape: [wgpu::RenderPipeline; 2],
@@ -887,15 +886,88 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
-/// How a surface that the depth pass has is drawn without decals, and with them.
-fn with_and_without(recipe: &Recipe, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
-    [without::DECALS, 0].map(|lacks| {
-        Recipe {
-            switches: &[("without", f64::from(lacks | without::UNSEEN))],
-            ..recipe.clone()
+/// Something to do while pictures go on without it.
+pub(super) type Task = Box<dyn FnOnce() + Send>;
+
+type Make = dyn Fn(u32) -> wgpu::RenderPipeline + Send + Sync;
+
+/// Draws a kind of surface that the depth pass has. There is a pipeline that can do everything, and ones
+/// that have only what a picture needs.
+pub(super) struct Fitted {
+    general: wgpu::RenderPipeline,
+    made: Arc<Mutex<BTreeMap<u32, wgpu::RenderPipeline>>>,
+    make: Arc<Make>,
+}
+
+impl Fitted {
+    fn new(recipe: &Recipe, device: &wgpu::Device) -> Self {
+        let (device, module) = (device.clone(), recipe.module.clone());
+        let layouts: Vec<_> = recipe.layouts.iter().copied().cloned().collect();
+        let buffers: Vec<_> = (recipe.buffers.iter())
+            .map(|b| (b.array_stride, b.step_mode, b.attributes.to_vec()))
+            .collect();
+        let [label, vertex] = [recipe.label, recipe.vertex].map(str::to_owned);
+        let fragment = recipe.fragment.map(str::to_owned);
+        let depth = recipe.depth.clone();
+        let (strip, format, blend, samples) =
+            (recipe.strip, recipe.format, recipe.blend, recipe.samples);
+        let (cull, front) = (recipe.cull, recipe.front);
+        let make = move |without: u32| {
+            let layouts: Vec<_> = layouts.iter().collect();
+            let buffers: Vec<_> = (buffers.iter())
+                .map(
+                    |(array_stride, step_mode, attributes)| wgpu::VertexBufferLayout {
+                        array_stride: *array_stride,
+                        step_mode: *step_mode,
+                        attributes,
+                    },
+                )
+                .collect();
+            Recipe {
+                label: &label,
+                layouts: &layouts,
+                module: &module,
+                vertex: &vertex,
+                fragment: fragment.as_deref(),
+                buffers: &buffers,
+                strip,
+                format,
+                blend,
+                depth: depth.clone(),
+                samples,
+                cull,
+                front,
+                switches: &[("without", f64::from(without | without::UNSEEN))],
+                wire: false,
+            }
+            .build(&device)
+        };
+        Self {
+            general: make(0),
+            made: Arc::default(),
+            make: Arc::new(make),
         }
-        .build(device)
-    })
+    }
+
+    /// The one that lacks what `without` names, or the general one while that is being made. They draw the same.
+    pub(super) fn get(&self, without: u32) -> wgpu::RenderPipeline {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.get(&without).unwrap_or(&self.general).clone()
+    }
+
+    /// Makes that one, if it is missing.
+    pub(super) fn job(&self, without: u32) -> Option<Task> {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if made.contains_key(&without) {
+            return None;
+        }
+        let (made, make) = (self.made.clone(), self.make.clone());
+        Some(Box::new(move || {
+            let pipeline = make(without);
+            let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
+            made.insert(without, pipeline);
+        }))
+    }
 }
 
 fn wires(device: &wgpu::Device) -> bool {
@@ -1178,7 +1250,7 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
-            mesh: with_and_without(&mesh, device),
+            mesh: Fitted::new(&mesh, device),
             distance: full(
                 "distance",
                 &layouts.distance[sampling as usize],
@@ -1357,6 +1429,8 @@ pub(super) mod without {
     /// Shadows whose edge widens with distance.
     pub const SOFT_EDGES: u32 = 2;
     pub const DECALS: u32 = 4;
+    /// Any that shine on surfaces by themselves.
+    pub const LAMPS: u32 = 64;
     pub const BOUNCE: u32 = 8;
     /// What stands around in smooth surfaces.
     pub const MIRRORS: u32 = 32;
@@ -1816,7 +1890,7 @@ pub(super) struct GroundPipelines {
     shadow: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
-    scene: [wgpu::RenderPipeline; 2],
+    pub scene: Fitted,
     /// Shadow and depth of pieces with holes.
     holed: Option<[wgpu::RenderPipeline; 2]>,
 }
@@ -1898,23 +1972,24 @@ impl GroundPipelines {
             shadow: shadow.build(device),
             depth: depth.build(device),
             wire: wires(device).then(|| scene.clone().wire().build(device)),
-            scene: with_and_without(&scene, device),
+            scene: Fitted::new(&scene, device),
         }
     }
 
-    pub(super) const fn get(
+    /// `without` as in [`Fitted::get`].
+    pub(super) fn get(
         &self,
         stage: Stage,
         holed: bool,
-        decals: bool,
-    ) -> Option<&wgpu::RenderPipeline> {
+        without: u32,
+    ) -> Option<wgpu::RenderPipeline> {
         match (stage, &self.holed) {
-            (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow),
-            (Stage::Depth, Some([_, depth])) if holed => Some(depth),
-            (Stage::Shadow, _) => Some(&self.shadow),
-            (Stage::Depth, _) => Some(&self.depth),
-            (Stage::Scene, _) => Some(&self.scene[decals as usize]),
-            (Stage::Wire, _) => self.wire.as_ref(),
+            (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow.clone()),
+            (Stage::Depth, Some([_, depth])) if holed => Some(depth.clone()),
+            (Stage::Shadow, _) => Some(self.shadow.clone()),
+            (Stage::Depth, _) => Some(self.depth.clone()),
+            (Stage::Scene, _) => Some(self.scene.get(without)),
+            (Stage::Wire, _) => self.wire.clone(),
             (Stage::MarkAll | Stage::MarkSeen | Stage::Moved, _) => None,
         }
     }

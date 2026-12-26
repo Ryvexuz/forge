@@ -12,20 +12,25 @@ fn is_computed() -> bool {
     return g.tint.w > 0.5;
 }
 
-// The computed sky along a unit direction, without the sun itself.
-fn computed(dir: vec3<f32>) -> vec3<f32> {
+// The computed sky at this height above the horizontal in radians, towards `way` as seen from above.
+fn computed_at(height: f32, way: vec2<f32>) -> vec3<f32> {
     let size = vec2<f32>(textureDimensions(panorama));
     let dip = g.below.w;
-    let height = asin(clamp(dir.y, -1.0, 1.0)) + dip;
+    let above = height + dip;
     let half = 0.5 * size.y;
-    var line = half - 0.5 - sqrt(clamp(height / (1.5707963 + dip), 0.0, 1.0)) * (half - 1.0);
-    if (height < 0.0) {
-        line = half + 0.5 + sqrt(clamp(-height / (1.5707963 - dip), 0.0, 1.0)) * (half - 1.0);
+    var line = half - 0.5 - sqrt(clamp(above / (1.5707963 + dip), 0.0, 1.0)) * (half - 1.0);
+    if (above < 0.0) {
+        line = half + 0.5 + sqrt(clamp(-above / (1.5707963 - dip), 0.0, 1.0)) * (half - 1.0);
     }
-    let flat = max(length(dir.xz) * length(g.sun_dir.xz), 1e-6);
-    let around = clamp(dot(dir.xz, g.sun_dir.xz) / flat, -1.0, 1.0);
+    let flat = max(length(way) * length(g.sun_dir.xz), 1e-6);
+    let around = clamp(dot(way, g.sun_dir.xz) / flat, -1.0, 1.0);
     let across = 0.5 + sqrt(0.5 - 0.5 * around) * (size.x - 1.0);
     return textureSampleLevel(panorama, tiled, vec2<f32>(across, line) / size, 0.0).rgb * g.glow.rgb;
+}
+
+// The same along a unit direction, without the sun itself.
+fn computed(dir: vec3<f32>) -> vec3<f32> {
+    return computed_at(asin(clamp(dir.y, -1.0, 1.0)), dir.xz);
 }
 
 // Clouds in display space, brighter towards the sun by `scatter`.

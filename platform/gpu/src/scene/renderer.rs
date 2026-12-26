@@ -1577,6 +1577,9 @@ impl SceneRenderer {
         if !packed[..first_glowing].iter().any(PackedLight::special) {
             lacks |= without::SPECIAL_LAMPS;
         }
+        if first_glowing == 0 {
+            lacks |= without::LAMPS;
+        }
         if !self.quality.soft_shadows {
             lacks |= without::SOFT_EDGES;
         }
@@ -1599,7 +1602,11 @@ impl SceneRenderer {
         }
         let gpu = (&ctx.device, &self.layouts);
         let all = placed.iter().chain(&shapes.list);
-        let compiling = self.models.fit(gpu, lacks, all, self.waits) || self.models.graphs.busy();
+        let meshes = !(loaded.items.is_empty() && moving.is_empty());
+        let meshes = meshes.then(|| p.mesh.job(lacks)).flatten();
+        let others = self.grounds.jobs(lacks).chain(meshes).collect();
+        let compiling =
+            self.models.fit(gpu, lacks, all, others, self.waits) || self.models.graphs.busy();
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches, first_glowing);
         let [all, bits, maps_of] = &self.lights;
@@ -1774,9 +1781,10 @@ impl SceneRenderer {
         let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
+        let fitted = p.mesh.get(lacks);
         let (scene_stage, mesh_pipeline) = match &p.wire {
             Some(pipeline) if wire => (Stage::Wire, pipeline),
-            _ => (Stage::Scene, &p.mesh[usize::from(decals)]),
+            _ => (Stage::Scene, &fitted),
         };
         let solid_models = self.models.batch(
             gpu,
@@ -2117,7 +2125,7 @@ impl SceneRenderer {
         let draw_ground = |pass: &mut wgpu::RenderPass, stage, batches: &[GroundBatch]| {
             draws.set(draws.get() + batches.len() as u32);
             let pieces = self.pieces.buffer.as_ref();
-            self.grounds.draw(pass, stage, batches, pieces, decals);
+            self.grounds.draw(pass, stage, batches, pieces, lacks);
         };
         let draw_all = |pass: &mut wgpu::RenderPass, batches: &[Batch]| {
             let Some(instances) = &self.instances.buffer else {

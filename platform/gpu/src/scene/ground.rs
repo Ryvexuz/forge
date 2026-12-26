@@ -3,7 +3,7 @@
 use super::describe::is_finite;
 use super::light::View;
 use super::model::Picture;
-use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage};
+use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage, Task};
 use super::renderer::{bind, extent, texture};
 use super::texture::half;
 use super::wide::{
@@ -798,6 +798,12 @@ fn piece_indices() -> Vec<u16> {
 const PIECE_INDICES: u32 = PIECE * PIECE * 6;
 
 impl Grounds {
+    /// Makes what draws grounds with only what a picture needs, as far as it is missing.
+    pub(super) fn jobs(&self, without: u32) -> impl Iterator<Item = Task> {
+        let kinds = [self.grid.get(), self.wide.get()].into_iter().flatten();
+        kinds.filter_map(move |kind| kind.scene.job(without))
+    }
+
     /// Has what draws grounds made for pictures with so many samples.
     pub(super) fn set_sampling(
         &mut self,
@@ -1386,7 +1392,7 @@ impl Grounds {
         stage: Stage,
         batches: &[GroundBatch],
         stream: Option<&wgpu::Buffer>,
-        decals: bool,
+        without: u32,
     ) {
         let (Some(tools), Some(stream), false) = (&self.tools, stream, batches.is_empty()) else {
             return;
@@ -1395,11 +1401,11 @@ impl Grounds {
         pass.set_index_buffer(tools.indices.slice(..), wgpu::IndexFormat::Uint16);
         for batch in batches {
             let tools = if batch.wide { &self.wide } else { &self.grid };
-            let pipeline = (tools.get()).and_then(|t| t.get(stage, batch.holed, decals));
+            let pipeline = (tools.get()).and_then(|t| t.get(stage, batch.holed, without));
             let (Some(ground), Some(pipeline)) = (self.get(batch.id), pipeline) else {
                 continue;
             };
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&pipeline);
             match stage {
                 Stage::Scene | Stage::Wire => pass.set_bind_group(2, &ground.whole, &[]),
                 _ => pass.set_bind_group(1, &ground.shape, &[]),

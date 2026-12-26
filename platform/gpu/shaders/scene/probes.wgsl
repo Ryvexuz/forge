@@ -97,24 +97,24 @@ struct Sighted {
 
 // What is seen from a place on grid `i` in one direction, as `probe_grid`.
 fn sight_grid(i: i32, at: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, lift: vec3<f32>) -> Sighted {
-    let lowest = vec3<i32>(floor(g.probes[i].xyz));
+    // Written to hold few values at a time, as this is where a surface needs the most registers.
     let lifted = at + lift;
     let base = clamp(floor(lifted), vec3<f32>(0.0), vec3<f32>(PROBE_CELLS - 2));
-    let part = clamp(lifted - base, vec3<f32>(0.0), vec3<f32>(1.0));
+    let first = vec3<i32>(floor(g.probes[i].xyz)) + vec3<i32>(base);
+    let part = lifted - base;
     let squares = vec2<f32>(vec2<i32>(PROBE_CELLS.x * PROBE_CELLS.y, PROBE_CELLS.z)) * 16.0;
     var sum = vec4<f32>(0.0);
     var far = 0.0;
     var total = 0.0;
     for (var k = 0; k < 8; k = k + 1) {
         let step = vec3<i32>(k & 1, (k >> 1u) & 1, k >> 2u);
-        let near = select(1.0 - part, part, step == vec3<i32>(1));
+        let near = clamp(select(1.0 - part, part, step == vec3<i32>(1)), vec3<f32>(0.0), vec3<f32>(1.0));
         let share = near.x * near.y * near.z;
         if (share < 0.01) {
             continue;
         }
-        let probe = base + vec3<f32>(step);
-        let square = probe_square(lowest + vec3<i32>(probe)) * 16.0 + 1.0;
-        let gap = lifted - probe;
+        let square = probe_square(first + step) * 16.0 + 1.0;
+        let gap = part - vec3<f32>(step);
         let away = length(gap);
         let seen = textureSampleLevel(probe_reach, clamped, (square + unfolded(gap) * 14.0) / squares, i, 0.0).rg;
         var weight = share;

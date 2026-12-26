@@ -55,7 +55,7 @@ fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
     var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     let first = u32(g.cells.w);
     var walk = lamps_at(pos);
-    if (walk.word + first / 32u >= walk.last) {
+    if (first / 32u >= u32(g.cells.z)) {
         return out;
     }
     walk.word = walk.word + first / 32u;

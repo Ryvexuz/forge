@@ -5,7 +5,7 @@ use super::levels::{Level, Sight, choose};
 use super::loading::{ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
-use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage};
+use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task};
 use super::renderer::bind;
 use super::texture::half;
 use super::timing::Stamps;
@@ -1129,21 +1129,23 @@ impl Models {
         out
     }
 
-    /// Has pipelines made for what a picture does without. Until they are there, general ones draw
-    /// it. Says whether some are missing, which never happens with `wait`.
+    /// Has pipelines made for what a picture does without, and does `others` at the same time. Until they
+    /// are there, general ones draw it. Says whether some are missing, which never happens with `wait`.
     pub(super) fn fit<'a>(
         &mut self,
         (device, layouts): (&wgpu::Device, &Layouts),
         without: u32,
         all: impl Iterator<Item = &'a Drawn> + Clone,
+        others: Vec<Task>,
         wait: bool,
     ) -> bool {
         let pipelines = self.loader.pipelines();
         pipelines.set_without(without);
         let missing = |pipelines: &ModelPipelines| pipelines.missing(all.clone().map(|d| d.key));
         let mut keys = missing(pipelines);
-        if keys.is_empty() || (self.tailor.busy() && !wait) {
-            return !keys.is_empty();
+        let done = keys.is_empty() && others.is_empty();
+        if done || (self.tailor.busy() && !wait) {
+            return !done;
         }
         self.tailor.wait();
         let (pipelines, device, layouts) = (pipelines.clone(), device.clone(), layouts.clone());
@@ -1153,6 +1155,9 @@ impl Models {
         let work = move || {
             for key in keys {
                 pipelines.need(&device, &layouts, Stage::Scene, key);
+            }
+            for job in others {
+                job();
             }
         };
         if wait {
