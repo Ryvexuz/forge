@@ -104,6 +104,8 @@ pub struct Entity {
     stepped: Option<Transform>,
     /// Next to the parent, when it came into being.
     start: Transform,
+    /// How often it was somewhere else at once.
+    leaps: u32,
     /// Where it is drawn away from where it is, after the step before and now. A correction by the
     /// server fades out like this.
     slide: [Slide; 2],
@@ -117,6 +119,11 @@ pub struct Entity {
 impl Entity {
     pub fn world(&self) -> Transform {
         self.world
+    }
+
+    /// How often it was somewhere else at once, as in a [leap](Entities::leap).
+    pub const fn leaps(&self) -> u32 {
+        self.leaps
     }
 
     /// Next to what it moves along with.
@@ -319,6 +326,7 @@ impl Entities {
                     by_frame: false,
                     stepped: None,
                     start: entity.transform,
+                    leaps: 0,
                     slide: [Slide::NONE; 2],
                     roll: None,
                     components: entity.components,
@@ -354,6 +362,7 @@ impl Entities {
             by_frame: false,
             stepped: None,
             start: Transform::IDENTITY,
+            leaps: 0,
             slide: [Slide::NONE; 2],
             roll: None,
             components: Components::default(),
@@ -587,6 +596,16 @@ impl Entities {
             if let Some(entity) = self.all.get_mut(&id) {
                 entity.before = entity.world;
                 entity.slide = [Slide::NONE; 2];
+            }
+        }
+    }
+
+    /// The same, and whoever looks through its eyes sees a cut.
+    pub fn leap(&mut self, id: EntityId) {
+        self.arrive(id);
+        for id in self.riders(id) {
+            if let Some(entity) = self.all.get_mut(&id) {
+                entity.leaps = entity.leaps.wrapping_add(1);
             }
         }
     }

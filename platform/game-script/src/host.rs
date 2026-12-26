@@ -375,6 +375,11 @@ pub trait GameHost {
     fn set_quality(&mut self, _level: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Chooses how edges get smooth on this computer: `temporal` or `samples`. With `None` the quality
+    /// says it.
+    fn set_smoothing(&mut self, _way: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
     /// How many milliseconds the graphics card may take for a picture before it gets fewer pixels.
     /// `None` is no limit.
     fn set_gpu_time(&mut self, _ms: Option<f64>) -> Result<(), String> {
@@ -624,6 +629,11 @@ pub trait GameHost {
 
     /// Pausing, the speed of time and the end of the program. Without it time always goes on.
     fn clock(&mut self) -> Option<&mut dyn crate::ClockHost> {
+        None
+    }
+
+    /// Texts in several languages, for the `text` library. A game with only one answers `None`.
+    fn words(&mut self) -> Option<&mut dyn crate::WordHost> {
         None
     }
 

@@ -6,8 +6,10 @@ use project_screen::{Notice, OpenFile, Pick};
 use sound_screen::Sounds;
 use studio_ui::Context;
 use studio_ui::controls::toast::ToastKind;
+use words_screen::FOLDER;
 
 use crate::beside::Editor;
+use crate::texts::opened_as;
 use crate::{LevelScreen, Next, Request, beside};
 
 /// When [`LevelScreen::say_what_is_open`] was last right.
@@ -118,9 +120,22 @@ impl LevelScreen {
             Editor::Effect(effect) => (effect.effect().pictures().into_iter())
                 .filter_map(|picture| resolve_uri(folder, picture))
                 .collect(),
+            Editor::Words(words) => {
+                let tables = words.book().tables();
+                let files = |table: &words::Table| {
+                    let own = format!("{path}/{}.{}", table.language, words::ENDING);
+                    std::iter::once(own)
+                        .chain(table.fonts.clone())
+                        .collect::<Vec<_>>()
+                };
+                tables.flat_map(files).collect()
+            }
             Editor::Script(script) => game_script::requires(path, script.text()),
             Editor::Decal(decal) => (decal.decal().pictures())
                 .filter_map(|picture| resolve_uri(folder, picture))
+                .collect(),
+            Editor::Material(material) => (material.material().files().into_iter())
+                .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),
             Editor::Mind(mind) => (mind.mind().files().into_iter())
                 .filter_map(|file| resolve_uri(folder, file))
@@ -145,7 +160,12 @@ impl LevelScreen {
                 .find(|(from, _)| from == path)
                 .map(|(_, to)| to.as_str())
         };
-        let changed = |path: &str| moved.changed.iter().any(|changed| changed == path);
+        let changed = |path: &str| {
+            let mut touched =
+                (moved.changed.iter()).chain(moved.moved.iter().map(|(from, _)| from));
+            moved.changed.iter().any(|changed| changed == path)
+                || path == FOLDER && touched.any(|file| opened_as(file) == FOLDER)
+        };
         let open: Vec<String> = (self.beside.all())
             .map(|(path, _)| path.to_owned())
             .collect();

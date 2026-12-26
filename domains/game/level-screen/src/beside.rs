@@ -1,9 +1,10 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects, decals, minds, menus, scripts and
-//! cutscenes.
+//! panel: animation graphs, sound banks, particle effects, decals, materials, minds, menus, texts,
+//! scripts and cutscenes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use decal_screen::DecalScreen;
 use effect_screen::EffectScreen;
@@ -12,6 +13,7 @@ use game_editor::session::Session;
 use game_runtime::world::Game;
 use graph_screen::GraphScreen;
 use live_link::level_document::AssetKind;
+use material_screen::MaterialScreen;
 use menu_screen::{Available, MenuScreen};
 use mind_screen::MindScreen;
 use preview_stage::{Scene, Sheet};
@@ -19,11 +21,14 @@ use script_screen::{ScriptScreen, Scripts, Wish};
 use sequence_screen::{Around, SequenceScreen};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
+use words::Book;
+use words_screen::{FOLDER, WordsScreen};
 
 use crate::cutscene::{LevelStage, Staging};
 use crate::graphs;
 use crate::inspector::Files;
 use crate::thinking::Thinking;
+use crate::wearing::Wearing;
 
 const PANEL: &str = "file:";
 
@@ -33,8 +38,11 @@ pub enum Editor {
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
     Decal(Box<DecalScreen>),
+    Material(Box<MaterialScreen>),
     Mind(Box<MindScreen>),
     Menu(Box<MenuScreen>),
+    /// Of all languages at once.
+    Words(Box<WordsScreen>),
     Script(Box<ScriptScreen>),
     Sequence(Box<SequenceScreen>),
 }
@@ -44,7 +52,10 @@ pub struct Level<'a> {
     pub session: &'a mut Session,
     pub viewport: &'a mut Viewport,
     pub staging: &'a mut Staging,
+    pub wearing: &'a Wearing,
     pub scripts: &'a mut Scripts,
+    /// The texts of the game.
+    pub words: &'a Arc<Book>,
     /// The one that plays now.
     pub game: Option<&'a Game>,
 }
@@ -55,6 +66,7 @@ impl Level<'_> {
             session: self.session,
             viewport: self.viewport,
             staging: self.staging,
+            wearing: self.wearing,
             file,
         }
     }
@@ -68,8 +80,10 @@ macro_rules! each {
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
             Editor::Decal($screen) => $call,
+            Editor::Material($screen) => $call,
             Editor::Mind($screen) => $call,
             Editor::Menu($screen) => $call,
+            Editor::Words($screen) => $call,
             Editor::Script($screen) => $call,
             Editor::Sequence($screen) => $call,
         }
@@ -78,6 +92,10 @@ macro_rules! each {
 
 impl Editor {
     fn open(session: &Session, path: &str) -> Result<Self, String> {
+        if path == FOLDER {
+            let screen = WordsScreen::open(session.root(), session.path())?;
+            return Ok(Self::Words(Box::new(screen)));
+        }
         Ok(match kind_of(path) {
             Some(AssetKind::Animation) => {
                 let mut screen = GraphScreen::open(session.root(), path)?;
@@ -92,6 +110,9 @@ impl Editor {
             }
             Some(AssetKind::Decal) => {
                 Self::Decal(Box::new(DecalScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Material) => {
+                Self::Material(Box::new(MaterialScreen::open(session.root(), path)?))
             }
             Some(AssetKind::Mind) => Self::Mind(Box::new(MindScreen::open(session.root(), path)?)),
             Some(AssetKind::Screen) => {
@@ -135,11 +156,15 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) | Self::Mind(_) | Self::Script(_) | Self::Sequence(_) => {
-                None
-            }
+            Self::Bank(_)
+            | Self::Menu(_)
+            | Self::Mind(_)
+            | Self::Words(_)
+            | Self::Script(_)
+            | Self::Sequence(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
             Self::Decal(decal) => decal.trial().scene(),
+            Self::Material(material) => material.trial().scene(),
         }
     }
 
@@ -180,6 +205,9 @@ pub fn path_of(panel: &str) -> Option<&str> {
 }
 
 pub fn icon_of(path: &str) -> Icon {
+    if path == FOLDER {
+        return Icon::Letter;
+    }
     kind_of(path).map_or(Icon::File, crate::inspector::file_icon)
 }
 
@@ -231,6 +259,14 @@ impl Beside {
         Ok(())
     }
 
+    /// The texts of the game, if they are open.
+    pub fn words(&self) -> Option<&Arc<Book>> {
+        match self.open.get(FOLDER)? {
+            Editor::Words(words) => Some(words.book()),
+            _ => None,
+        }
+    }
+
     /// What there is to see in the small 3D views of this frame.
     pub fn scenes(&self) -> impl Iterator<Item = (&str, Scene<'_>)> {
         self.showing.iter().filter_map(|path| {
@@ -245,6 +281,17 @@ impl Beside {
             let sheet = self.open.get(path)?.sheet()?;
             Some((path.as_str(), sheet))
         })
+    }
+
+    /// The scripts that are open.
+    pub fn scripts(&mut self) -> BTreeMap<String, &mut ScriptScreen> {
+        let open = self.open.iter_mut().filter_map(|(path, editor)| {
+            let Editor::Script(script) = editor else {
+                return None;
+            };
+            Some((path.clone(), &mut **script))
+        });
+        open.collect()
     }
 
     pub fn close(&mut self, path: &str) {
@@ -289,12 +336,18 @@ impl Beside {
         }
     }
 
-    /// Cutscenes that nobody sees any more stop, and paths of shots that somebody wants to see.
+    /// Cutscenes that nobody sees any more stop, and paths of shots and materials that somebody
+    /// wants to see.
     pub fn after(&mut self, level: &mut Level<'_>) -> Vec<String> {
         let mut wanted = Vec::new();
         for (path, editor) in &mut self.open {
-            let Editor::Sequence(sequence) = editor else {
-                continue;
+            let sequence = match editor {
+                Editor::Sequence(sequence) => sequence,
+                Editor::Material(material) => {
+                    wanted.extend(material.take_wanted());
+                    continue;
+                }
+                _ => continue,
             };
             wanted.extend(sequence.take_wanted());
             if !self.showing.contains(path) {
@@ -329,9 +382,18 @@ impl Beside {
         self.showing.insert(path.to_owned());
         ui.push_id(path, |ui| match editor {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
+            Editor::Words(words) => words.show(ui, of(AssetKind::Font)),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
             Editor::Script(script) => script.show(ui, level.scripts),
             Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
+            Editor::Material(material) => {
+                let files = material_screen::Files {
+                    pictures: of(AssetKind::Texture),
+                    models: of(AssetKind::Model),
+                    materials: of(AssetKind::Material),
+                };
+                material.show(ui, &files, picture);
+            }
             Editor::Mind(mind) => {
                 self.thinking
                     .show(ui, mind, level.session, of(AssetKind::Mind), level.game);
@@ -340,6 +402,7 @@ impl Beside {
                 let available = Available {
                     pictures: of(AssetKind::Texture),
                     fonts: of(AssetKind::Font),
+                    words: Some(level.words),
                 };
                 menu.show(ui, available, picture);
             }
@@ -363,6 +426,7 @@ impl Beside {
                             banks: of(AssetKind::SoundBank),
                             models: of(AssetKind::Model),
                             prefabs: &prefabs,
+                            words: Some(level.words),
                             sound_names: Some(&names),
                         },
                         stage: &mut level.stage(path),

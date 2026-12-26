@@ -300,13 +300,22 @@ pub fn signature(ctx: &Context, id: Id, place: Rect, help: &SignatureHelp) {
     });
 }
 
-/// What something is, and what is wrong with it. Returns where that shows.
-pub fn hover(ctx: &Context, id: Id, place: Rect, hover: Option<&Hover>, marks: &[&Mark]) -> Rect {
+/// What something is, what it is worth now, and what is wrong with it. Returns where that shows.
+pub fn hover(
+    ctx: &Context,
+    id: Id,
+    place: Rect,
+    (hover, worth): (Option<&Hover>, Option<&str>),
+    marks: &[&Mark],
+) -> Rect {
     let lines = |text: &str, wide: usize| {
         let lines = text.lines().map(|line| line.chars().count() / wide + 1);
         lines.sum::<usize>() as f32 * 18.0
     };
     let mut height = 12.0 + marks.iter().map(|mark| lines(&mark.text, 70)).sum::<f32>();
+    if let Some(worth) = worth {
+        height += lines(worth, 60);
+    }
     if let Some(hover) = hover {
         height += lines(&hover.text, 60) + lines(&hover.documentation, 70);
     }
@@ -314,6 +323,10 @@ pub fn hover(ctx: &Context, id: Id, place: Rect, hover: Option<&Hover>, marks: &
     floating(ctx, id, (at, vec2(WIDTH, height)), |ui| {
         ui.set_max_width(WIDTH);
         let p = Palette::of(ui);
+        if let Some(worth) = worth {
+            let text = RichText::new(worth).font(theme::mono()).color(p.success);
+            ui.add(Label::new(text).wrap());
+        }
         for mark in marks {
             let color = match mark.severity {
                 script_check::Severity::Unused => p.text_weak,

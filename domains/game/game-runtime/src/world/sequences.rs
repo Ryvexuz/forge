@@ -91,6 +91,8 @@ struct Play {
     clips: BTreeMap<ClipKey, Option<Arc<SampledClip>>>,
     /// Sounds that end before their time, by when. The others are there until then for a skip.
     sounds: Vec<(u64, f64, f32)>,
+    /// How fast they are heard. 0 while it stands still.
+    pace: f64,
     /// How fast it leads entities, for when it lets them go.
     paces: BTreeMap<EntityId, Vec3>,
     /// When it was where, for other players.
@@ -235,6 +237,7 @@ impl Play {
             rests: BTreeMap::new(),
             clips: BTreeMap::new(),
             sounds: Vec::new(),
+            pace: 0.0,
             paces: BTreeMap::new(),
             since: (0, from),
         }
@@ -550,12 +553,14 @@ impl World {
             at: None,
             on,
             volume: sound.volume,
-            pitch: 1.0,
+            // Faster is higher, as on a tape, so that words stay with the lips.
+            pitch: play.head.speed as f32,
             looping: false,
             start: f64::from(sound.start) + gone,
             params: Vec::new(),
             states: Vec::new(),
-            seed: 0,
+            // After a pause it goes on with the same recording of those that chance picks from.
+            seed: seed_of(play.number, name, began),
             // The others play this too.
             everyone: false,
         };
@@ -569,13 +574,27 @@ impl World {
     }
 
     /// After a jump, what was heard elsewhere ends, and what is heard here begins in the middle.
+    /// The same goes for a pause. Sounds take on the speed of the cutscene.
     fn catch_up(&mut self, play: &mut Play) {
-        if play.jumps {
+        if play.over {
+            return;
+        }
+        // Nothing plays backwards.
+        let pace = play.head.speed.max(0.0);
+        let old = std::mem::replace(&mut play.pace, pace);
+        if play.jumps || pace == 0.0 && old > 0.0 {
             self.hush(play, true);
             play.misses = true;
         }
-        // Nothing is heard while it stands still, and nothing plays backwards.
-        if play.head.speed <= 0.0 || play.over || !std::mem::take(&mut play.misses) {
+        if pace == 0.0 {
+            return;
+        }
+        if pace != old {
+            for (handle, ..) in &play.sounds {
+                self.sounds.pace(*handle, pace as f32);
+            }
+        }
+        if !std::mem::take(&mut play.misses) {
             return;
         }
         let sequence = play.sequence.clone();
@@ -705,6 +724,9 @@ impl World {
             None => self.entities.next_to_base(who, place(base, next)),
         };
         self.put(who, local, leaps)?;
+        if leaps {
+            self.entities.leap(who);
+        }
         if let Some(now) = self.entities.get(who).map(Entity::world) {
             self.stream.moved(was.translation, now.translation);
             let (velocity, _) = pace(was, now);
@@ -1153,6 +1175,15 @@ impl World {
     fn wrong_in(&mut self, play: &Play, why: &str) {
         self.complain(&format!("sequence `{}`: {why}", play.name));
     }
+}
+
+/// Names a sound of one cutscene that plays. Never 0, which leaves it to chance.
+fn seed_of(number: u64, sound: &str, began: f64) -> u64 {
+    let mut hash = Fnv1a64Hasher::new();
+    hash.update(&number.to_le_bytes());
+    hash.update(sound.as_bytes());
+    hash.update(&began.to_bits().to_le_bytes());
+    hash.finish().max(1)
 }
 
 impl SequenceHost for World {

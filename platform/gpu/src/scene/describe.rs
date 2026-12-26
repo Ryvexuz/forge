@@ -278,11 +278,18 @@ pub struct Placed<'a> {
     pub glow: [f32; 3],
     /// For materials that differ from the rest of the model.
     pub paints: &'a [Paint],
+    /// Materials made of nodes that it wears in place of those of its model. Tint, glow and decals
+    /// go on top of them as well.
+    pub dresses: &'a [super::Dress<'a>],
     /// Otherwise it is not there, and neither is its shadow.
     pub visible: bool,
     /// The layers of decals that may lie on it, a bit for each, as in [`super::Decal::on`]. All of
     /// them unless it says otherwise. What is blended, unlit or lets light through never takes any.
     pub takes: u8,
+    /// Names what this shows, so that the next picture knows how it has moved and
+    /// [`Smoothing::Temporal`] keeps it sharp on its way. No two in a frame may have the same. Zero is
+    /// for what never moves.
+    pub key: u64,
 }
 
 impl Placed<'_> {
@@ -297,8 +304,10 @@ impl Placed<'_> {
             tint: [1.0; 3],
             glow: [0.0; 3],
             paints: &[],
+            dresses: &[],
             visible: true,
             takes: u8::MAX,
+            key: 0,
         }
     }
 }
@@ -960,9 +969,39 @@ pub enum Backdrop {
     Clear,
 }
 
+/// How the edges of things get smooth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Smoothing {
+    /// Four samples of the shape of things for each pixel. Every picture stands alone. When the scene
+    /// is drawn at less than full size, it gets soft.
+    #[default]
+    Samples,
+    /// One sample for each pixel, in another place for each picture, and pictures add up. It also smooths
+    /// what goes on within surfaces and finds the detail that a scene lacks which is drawn at less than
+    /// full size. What moves takes a few pictures to get as sharp as what stands still.
+    ///
+    /// A wire frame, a parallel view, a picture without backdrop and those of a
+    /// [`super::SceneCapture`] have four samples all the same.
+    Temporal,
+}
+
+impl Smoothing {
+    /// Names for menus.
+    pub const WAYS: [(&'static str, Self); 2] =
+        [("samples", Self::Samples), ("temporal", Self::Temporal)];
+
+    /// The way with this name.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        let mut ways = Self::WAYS.into_iter();
+        ways.find(|(n, _)| *n == name).map(|(_, way)| way)
+    }
+}
+
 /// Parts of a picture that cost time and that it can do without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quality {
+    pub smoothing: Smoothing,
     /// Shadows get softer with distance from what casts them. Otherwise they all have the same
     /// narrow edge.
     pub soft_shadows: bool,
@@ -1002,6 +1041,7 @@ pub struct Quality {
 
 impl Quality {
     pub const LOW: Self = Self {
+        smoothing: Smoothing::Samples,
         soft_shadows: false,
         occlusion: false,
         bloom: false,
@@ -1016,6 +1056,7 @@ impl Quality {
         mist: 64,
     };
     pub const MEDIUM: Self = Self {
+        smoothing: Smoothing::Samples,
         soft_shadows: false,
         occlusion: true,
         bloom: true,
@@ -1080,6 +1121,10 @@ pub struct Frame<'a> {
     pub environment: Environment,
     /// Seconds. Drives wind and clouds. The same time gives the same image.
     pub time: f32,
+    /// The camera has jumped, so nothing of the last picture is of use to this one: not what has added
+    /// up, nor what is in mirrors, nor how bright it was. A renderer also finds that out by itself when
+    /// the view turns or goes much farther than anybody moves.
+    pub cut: bool,
     pub backdrop: Backdrop,
     pub display: Display,
     pub models: &'a [Placed<'a>],
@@ -1114,6 +1159,7 @@ impl Frame<'_> {
             camera,
             environment,
             time: 0.0,
+            cut: false,
             backdrop: Backdrop::Sky,
             display: Display::Lit,
             models: &[],

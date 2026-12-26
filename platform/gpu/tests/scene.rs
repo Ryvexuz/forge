@@ -16,6 +16,8 @@ mod decals;
 mod eyes;
 #[path = "scene/glows.rs"]
 mod glows;
+#[path = "scene/graphs.rs"]
+mod graphs;
 #[path = "scene/ground.rs"]
 mod ground;
 #[path = "scene/kept.rs"]
@@ -38,6 +40,8 @@ mod particles;
 mod pieces;
 #[path = "scene/plants.rs"]
 mod plants;
+#[path = "scene/temporal.rs"]
+mod temporal;
 #[path = "scene/sky.rs"]
 mod sky;
 #[path = "scene/views.rs"]

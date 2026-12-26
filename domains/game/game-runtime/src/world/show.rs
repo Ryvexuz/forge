@@ -22,8 +22,9 @@ use super::floor::Floor;
 use super::game::Game;
 use super::greenery::Greenery;
 use super::marks::Marks;
+use super::materials::{LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
-use super::picture::Picture;
+use super::picture::{Lens, Picture};
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -79,6 +80,12 @@ impl Look {
     }
 }
 
+/// A material that is not as the level has it, with its pictures.
+type Tried = (
+    Arc<LoadedMaterial>,
+    BTreeMap<String, Arc<gpu::scene::Picture>>,
+);
+
 /// What the renderer has of a level, and room for what changes in every frame.
 #[derive(Default)]
 pub struct Show {
@@ -88,6 +95,8 @@ pub struct Show {
     greenery: Greenery,
     /// Where the last picture was seen from.
     eye: Option<Vec3>,
+    /// What the last picture was seen through.
+    lens: Option<Lens>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
@@ -95,6 +104,9 @@ pub struct Show {
     lights: Vec<PointLight>,
     puffs: Puffs,
     marks: Marks,
+    wardrobe: Wardrobe,
+    /// Materials that somebody edits while the game goes on, by asset name.
+    tried: BTreeMap<String, Tried>,
     notes: Vec<String>,
 }
 
@@ -103,6 +115,9 @@ impl Show {
     /// player has chosen.
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
         renderer.set_quality(game.quality());
+        for (name, fault) in self.wardrobe.faults(renderer) {
+            self.notes.push(format!("material `{name}`: {fault}"));
+        }
         let level = &game.world().level;
         let known = self.level.take();
         let world = game.world();
@@ -129,7 +144,7 @@ impl Show {
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
         }
-        let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
+        let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
         self.set_ground(terrain.as_ref(), file, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
@@ -149,16 +164,55 @@ impl Show {
         Ok(())
     }
 
+    /// Shows a material of the level like this from now on, and with `None` as the level has it.
+    /// `pictures` are by the names in [`LoadedMaterial::pictures`]. Somebody who drags a number may
+    /// call this in every frame.
+    pub fn try_on(&mut self, name: &str, material: Option<Tried>, renderer: &mut SceneRenderer) {
+        let Some(tried) = material else {
+            if self.tried.remove(name).is_some() {
+                self.level = None;
+            }
+            return;
+        };
+        // Before the first picture of a level there is nothing to change.
+        if self.level.is_some() {
+            let picture = |name: &str| tried.1.get(name);
+            let failed = self.wardrobe.put(name, &tried.0, picture, renderer);
+            for (name, error) in failed {
+                self.notes.push(format!("texture `{name}`: {error}"));
+            }
+        }
+        self.tried.insert(name.to_owned(), tried);
+    }
+
+    /// The names of materials that are shown another way than the level has them.
+    pub fn tried(&self) -> impl Iterator<Item = &str> {
+        self.tried.keys().map(String::as_str)
+    }
+
     /// The pictures of the level's particles, of which those without one are soft dots, and of its
-    /// decals.
+    /// decals and materials, and these materials.
     fn sync_pictures(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) {
         let effects = level.effects.values();
         let puffs: BTreeSet<&String> = effects.flat_map(|e| e.pictures.values()).collect();
         let decals = level.decals.values().map(|decal| &**decal);
         let marks = decals.clone().flat_map(|d| d.pictures.iter().flatten());
-        let names: BTreeSet<&String> = puffs.iter().copied().chain(marks).collect();
+        let tried = &self.tried;
+        let materials = level.materials.iter().map(|(name, material)| {
+            let tried = tried.get(name);
+            (name.as_str(), tried.map_or(material, |(tried, _)| tried))
+        });
+        let worn = materials
+            .clone()
+            .flat_map(|(_, m)| m.pictures.iter().flatten());
+        let names: BTreeSet<&String> = puffs.iter().copied().chain(marks).chain(worn).collect();
         let mut pictures = BTreeMap::new();
         for name in names {
+            let given = tried.values().find_map(|(_, pictures)| pictures.get(name));
+            if let Some(given) = given {
+                pictures.insert(name.as_str(), given.clone());
+                continue;
+            }
             let bytes = level.textures.get(name);
             let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
                 .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
@@ -174,6 +228,7 @@ impl Show {
         let mut failed = self.puffs.set_pictures(known, renderer);
         let picture = |name: &str| pictures.get(name);
         failed.extend(self.marks.set_pictures(decals, picture, renderer));
+        failed.extend(self.wardrobe.set(materials, picture, renderer));
         for (name, error) in failed {
             self.notes.push(format!("texture `{name}`: {error}"));
         }
@@ -200,6 +255,23 @@ impl Show {
     ) -> Vec<(String, String)> {
         self.level = None;
         self.marks.set_pictures(decals, picture, renderer)
+    }
+
+    /// The same for `materials`, by their names in [`ShownDress::material`](super::ShownDress).
+    /// Things look as they did until the shaders of a material are there.
+    pub fn set_materials<'a>(
+        &mut self,
+        materials: impl Iterator<Item = (&'a str, &'a Arc<LoadedMaterial>)>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        self.level = None;
+        self.wardrobe.set(materials, picture, renderer)
+    }
+
+    /// The materials that the renderer has, to ask how far they have come.
+    pub fn wardrobe(&mut self) -> &mut Wardrobe {
+        &mut self.wardrobe
     }
 
     /// Uploads the models that the renderer does not have yet and frees those not used any more.
@@ -343,9 +415,11 @@ impl Show {
         self.floor.forget();
         self.greenery.forget();
         self.surrounded = false;
+        self.lens = None;
         self.stood.clear();
         self.puffs.forget();
         self.marks.forget();
+        self.wardrobe.forget();
     }
 
     /// What is in the level but not in the picture.
@@ -367,10 +441,18 @@ impl Show {
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
         let before = std::mem::take(&mut self.stood);
+        let mut dresses = Vec::new();
+        let mut worn = Vec::new();
+        for shown in &picture.models {
+            let from = dresses.len();
+            dresses.extend(self.wardrobe.dresses(&shown.dresses));
+            worn.push(from..dresses.len());
+        }
         let mut models: Vec<Placed> = picture
             .models
             .iter()
-            .filter_map(|shown| {
+            .zip(worn)
+            .filter_map(|(shown, worn)| {
                 // An editor may still be reading it.
                 let id = self.models.get(shown.model)?.1.id()?;
                 let images = match before.get(&shown.entity) {
@@ -388,6 +470,8 @@ impl Show {
                     glow: shown.glow,
                     takes: shown.takes,
                     paints: &shown.paints,
+                    dresses: &dresses[worn],
+                    key: key_of(shown.entity),
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -443,6 +527,9 @@ impl Show {
         }
         let view = &picture.view;
         self.eye = Some(view.eye);
+        let [_, now] = picture.lenses;
+        let before = self.lens.replace(now);
+        let cut = before.is_some_and(|before| !picture.lenses.contains(&before));
         let camera = Camera {
             eye: view.eye.to_array(),
             forward: view.forward.to_array(),
@@ -464,9 +551,16 @@ impl Show {
             stands: &self.greenery.stands(),
             meadows: &self.greenery.meadows(),
             lights: &self.lights,
+            cut,
             ..Frame::new(camera, environment)
         })
     }
+}
+
+/// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
+/// one, such as the pieces it broke into, is one model.
+const fn key_of(entity: EntityId) -> u64 {
+    entity.wrapping_add(1)
 }
 
 fn add_model(

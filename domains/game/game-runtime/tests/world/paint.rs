@@ -11,7 +11,7 @@ use crate::support::{Folder, glb, start, wait};
 
 /// Two white squares side by side that look along z: the left one of the material `shell` and the
 /// right one of `barrel`.
-fn squares() -> Vec<u8> {
+pub fn squares() -> Vec<u8> {
     let corners = |x: f32| {
         [
             [x, 0.0, 0.0],

@@ -12,6 +12,8 @@ mod api;
 mod breaking;
 mod carry;
 mod clock;
+#[cfg(feature = "debugger")]
+pub mod debug;
 mod decals;
 mod fault;
 mod forces;
@@ -19,6 +21,7 @@ pub mod headless;
 mod host;
 mod interface;
 mod joints;
+mod language;
 mod limp;
 mod look;
 mod meet;
@@ -47,8 +50,9 @@ pub use host::{
     StingerRequest, WarpTo,
 };
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport, WheelReport};
+pub use language::{LanguageInfo, WordHost};
 pub use limp::{Blow, Fall, LimbHit, LimpHost, LyingOn, Push};
-pub use look::{Coloring, EffectChange, LightChange, LightNow, Look, LookHost};
+pub use look::{Coloring, EffectChange, LightChange, LightNow, Look, LookHost, MaterialChange};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use minds::{MindHost, Sensed, TaskState};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};

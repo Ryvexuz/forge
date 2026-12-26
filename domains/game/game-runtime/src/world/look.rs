@@ -5,17 +5,21 @@
 //! saved games, and along with a thing whose part of the world is put away.
 //!
 //! Tint and glow are of the whole model or of one of its materials, and can take their time. Every
-//! computer works out for itself how far they are, from the step in which they began.
+//! computer works out for itself how far they are, from the step in which they began. So do the
+//! parameters of the materials of nodes that a model wears.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use game_script::{Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost};
+use game_script::{
+    Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost, MaterialChange,
+};
 use gpu::scene::Paint;
-use live_link::level_document::{Effect, Light, LightKind};
+use live_link::level_document::{self as level, Effect, Light, LightKind};
 use vfx::Tuning;
 
 use super::effects::tuning_of;
 use super::entities::Entity;
+use super::materials::{LoadedMaterial, ShownDress};
 use super::models::Model;
 use super::state::{STEP, World};
 
@@ -75,11 +79,16 @@ const SCENE_NAMES: [(&str, usize, usize); 13] = [
     ("effect.opacity", OPACITY, 1),
 ];
 
+/// Values of cutscenes begin with this if they are a parameter of what a model wears.
+pub const SCENE_MATERIAL: &str = "material.";
+
 /// A look that a cutscene can change by its name there.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SceneLook {
-    place: usize,
-    count: usize,
+#[derive(Clone, Debug)]
+pub(super) enum SceneLook {
+    /// A place in [`NAMES`], and how many follow each other.
+    Place(usize, usize),
+    /// A parameter of the materials that a model wears.
+    Material(String),
 }
 
 /// The names of the looks that a cutscene can change, and how many numbers each of them has.
@@ -97,6 +106,8 @@ pub struct SceneDress {
     pub tint: [f32; 3],
     pub glow: [f32; 3],
     pub effect: Option<Tuning>,
+    /// Parameters of the materials that it wears.
+    pub values: Vec<gpu::scene::GraphValue>,
 }
 
 impl SceneDress {
@@ -107,9 +118,16 @@ impl SceneDress {
         values: impl IntoIterator<Item = (&'a str, &'a [f32])>,
     ) -> Self {
         let mut worn = Worn::default();
+        let mut given = Vec::new();
         for (name, value) in values {
-            if let Some(look) = SceneLook::named(name).filter(|look| look.count == value.len()) {
-                worn.follow(look, Some(value));
+            match SceneLook::named(name) {
+                Some(SceneLook::Place(place, count)) if count == value.len() => {
+                    worn.follow(place, count, Some(value));
+                }
+                Some(SceneLook::Material(name)) => {
+                    given.push(gpu::scene::GraphValue::new(&name, value));
+                }
+                _ => {}
             }
         }
         Self {
@@ -118,14 +136,18 @@ impl SceneDress {
             tint: worn.color(TINT, [1.0; 3]),
             glow: worn.color(GLOW, [0.0; 3]),
             effect: effect.map(|effect| worn.tune(tuning_of(effect))),
+            values: given,
         }
     }
 }
 
 impl SceneLook {
     pub fn named(name: &str) -> Option<Self> {
+        if let Some(parameter) = name.strip_prefix(SCENE_MATERIAL) {
+            return Some(Self::Material(parameter.to_owned()));
+        }
         let known = SCENE_NAMES.iter().find(|(known, ..)| *known == name);
-        known.map(|&(_, place, count)| Self { place, count })
+        known.map(|&(_, place, count)| Self::Place(place, count))
     }
 }
 
@@ -138,9 +160,11 @@ const SINCE: usize = 7;
 
 /// Whether a name with [`LOOK`] says how a colour gets to where it goes. Nothing keeps that.
 pub(super) fn is_on_the_way(name: &str) -> bool {
-    let look = name.strip_prefix(LOOK);
-    look.and_then(channel_of)
-        .is_some_and(|(_, channel, _)| channel >= 3)
+    let Some(look) = name.strip_prefix(LOOK) else {
+        return false;
+    };
+    let color = channel_of(look).is_some_and(|(_, channel, _)| channel >= 3);
+    color || value_of(look).is_some_and(|(channel, ..)| channel >= DYE_FROM)
 }
 
 /// Tint or glow, the place in [`CHANNELS`], and the material or nothing.
@@ -196,6 +220,55 @@ impl Coat {
     }
 }
 
+/// Names of values are `value `, the place in [`Dye`], a space, the parameter, a colon and the
+/// material of the model or nothing.
+const VALUE: &str = "value ";
+/// Names of materials are `wear `, the asset or nothing for the model's own, a colon and the
+/// material of the model or nothing. One of them at most is on for each.
+const WEAR: &str = "wear ";
+
+/// A parameter of a material that scripts gave: its numbers, those that it comes from, the seconds
+/// that this takes and the step in which it began.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Dye([Option<f64>; 10]);
+const DYE_FROM: usize = 4;
+const DYE_SECONDS: usize = 8;
+const DYE_SINCE: usize = 9;
+
+impl Dye {
+    fn seconds(&self) -> f64 {
+        self.0[DYE_SECONDS].unwrap_or(0.0)
+    }
+
+    /// `clock` is in steps. Nothing if it is as usual.
+    fn now(&self, usual: [f32; 4], clock: f64) -> Option<[f32; 4]> {
+        let of = |first: usize| -> [f32; 4] {
+            std::array::from_fn(|i| self.0[first + i].map_or(usual[i], |value| value as f32))
+        };
+        let goal = of(0);
+        let passed = (clock - self.0[DYE_SINCE].unwrap_or(f64::MIN)) * STEP;
+        if self.seconds() <= 0.0 || passed >= self.seconds() {
+            return self.0[..DYE_FROM]
+                .iter()
+                .any(Option::is_some)
+                .then_some(goal);
+        }
+        let part = (passed / self.seconds()).max(0.0) as f32;
+        let from = of(DYE_FROM);
+        Some(std::array::from_fn(|i| {
+            from[i] + (goal[i] - from[i]) * part
+        }))
+    }
+}
+
+/// The place in [`Dye`], the parameter, and the material of the model or nothing.
+fn value_of(name: &str) -> Option<(usize, &str, &str)> {
+    let (channel, name) = name.strip_prefix(VALUE)?.split_once(' ')?;
+    let (parameter, part) = name.split_once(':')?;
+    let channel = channel.parse().ok().filter(|channel| *channel < 10)?;
+    Some((channel, parameter, part))
+}
+
 /// What was changed about one entity, by the place in [`NAMES`]. Colours of models that scripts
 /// change are in [`Coat`] instead.
 #[derive(Clone, Copy, Debug, Default)]
@@ -203,7 +276,7 @@ pub(super) struct Worn([Option<f32>; NAMES.len()]);
 
 impl Worn {
     /// Does what a cutscene says of a look, or with `None` takes it back.
-    fn follow(&mut self, SceneLook { place, count }: SceneLook, value: Option<&[f32]>) {
+    fn follow(&mut self, place: usize, count: usize, value: Option<&[f32]>) {
         for at in 0..count {
             self.0[place + at] = value.map(|value| match place {
                 // Between on and off it is what is nearer.
@@ -288,6 +361,13 @@ pub(super) struct Looks {
     scenes: BTreeMap<EntityId, Worn>,
     /// Tints and glows by scripts, for each material or for all, which is `""`.
     coats: BTreeMap<EntityId, BTreeMap<(usize, String), Coat>>,
+    /// Materials by scripts, for each material of the model or for all, which is `""`. One without
+    /// a name is the model's own.
+    outfits: BTreeMap<EntityId, BTreeMap<String, String>>,
+    /// Parameters by scripts, by the material of the model or `""`, and by their names.
+    dyes: BTreeMap<EntityId, BTreeMap<(String, String), Dye>>,
+    /// Those by cutscenes.
+    scene_dyes: BTreeMap<EntityId, BTreeMap<String, Vec<f32>>>,
     /// The step that is shown, unless the server counts them.
     pub clock: f64,
 }
@@ -301,6 +381,9 @@ impl Looks {
         self.worn.remove(&entity);
         self.scenes.remove(&entity);
         self.coats.remove(&entity);
+        self.outfits.remove(&entity);
+        self.dyes.remove(&entity);
+        self.scene_dyes.remove(&entity);
     }
 
     pub fn get(&self, entity: EntityId) -> Option<Worn> {
@@ -408,6 +491,25 @@ impl World {
             };
             return Ok(());
         }
+        if let Some((channel, parameter, part)) = value_of(name) {
+            let dyes = self.looks.dyes.entry(entity).or_default();
+            let key = (part.to_owned(), parameter.to_owned());
+            let dye = dyes.entry(key).or_default();
+            dye.0[channel] = match value {
+                GraphValue::Number(value) => Some(value),
+                _ => None,
+            };
+            return Ok(());
+        }
+        if let Some((material, part)) = name.strip_prefix(WEAR).and_then(|n| n.split_once(':')) {
+            let outfit = self.looks.outfits.entry(entity).or_default();
+            if let GraphValue::Number(_) = value {
+                outfit.insert(part.to_owned(), material.to_owned());
+            } else if outfit.get(part).is_some_and(|worn| worn == material) {
+                outfit.remove(part);
+            }
+            return Ok(());
+        }
         let place = NAMES.iter().position(|known| *known == name);
         let place = place.ok_or_else(|| format!("nothing looks like `{name}`"))?;
         let worn = self.looks.worn.entry(entity).or_default();
@@ -436,7 +538,21 @@ impl World {
         look: SceneLook,
         value: Option<&[f32]>,
     ) -> Result<(), String> {
-        let SceneLook { place, count } = look;
+        let (place, count) = match look {
+            SceneLook::Place(place, count) => (place, count),
+            SceneLook::Material(parameter) => {
+                let Some(value) = value else {
+                    if let Some(dyes) = self.looks.scene_dyes.get_mut(&entity) {
+                        dyes.remove(&parameter);
+                    }
+                    return Ok(());
+                };
+                self.wearing(entity, None, &parameter, value)?;
+                let dyes = self.looks.scene_dyes.entry(entity).or_default();
+                dyes.insert(parameter, value.to_vec());
+                return Ok(());
+            }
+        };
         if let Some(value) = value {
             let known = self.known(entity)?;
             let parts = &known.components;
@@ -454,7 +570,7 @@ impl World {
             }
         }
         let worn = self.looks.scenes.entry(entity).or_default();
-        worn.follow(look, value);
+        worn.follow(place, count, value);
         if worn.0.iter().all(Option::is_none) {
             self.looks.scenes.remove(&entity);
         }
@@ -469,14 +585,27 @@ impl World {
         look: SceneLook,
         stays: bool,
     ) -> Result<(), String> {
-        let places = look.place..look.place + look.count;
+        let (place, count) = match look {
+            SceneLook::Place(place, count) => (place, count),
+            SceneLook::Material(ref parameter) => {
+                let dyes = self.looks.scene_dyes.get_mut(&entity);
+                let last = dyes.and_then(|dyes| dyes.remove(parameter));
+                return match last {
+                    Some(last) if stays => {
+                        self.dye(entity, None, parameter, Some(&last), 0.0, true)
+                    }
+                    _ => Ok(()),
+                };
+            }
+        };
+        let places = place..place + count;
         let scene = self.looks.scenes.get(&entity).copied().unwrap_or_default();
         self.set_scene_look(entity, look, None)?;
         match stays {
             true => {
-                if let TINT | GLOW = look.place {
+                if let TINT | GLOW = place {
                     // It is there at once.
-                    self.stop_fading(entity, look.place, "", true)?;
+                    self.stop_fading(entity, place, "", true)?;
                 }
                 let changes = places.map(|place| (place, scene.0[place]));
                 self.dress(entity, changes.collect(), true)
@@ -502,15 +631,7 @@ impl LookHost for World {
         if let Look::Tint(coloring) | Look::Glow(coloring) = &look {
             let model = parts.model.as_ref().ok_or_else(|| lacks("model"))?;
             if let Some(material) = &coloring.material {
-                let name = &model.asset;
-                let model = self.assets.model(name);
-                let model = model.ok_or_else(|| format!("model `{name}` is not loaded"))?;
-                if materials_named(model, material).next().is_none() {
-                    let known = names_of(model);
-                    return Err(format!(
-                        "model `{name}` has no material `{material}`, {known}"
-                    ));
-                }
+                self.has_part(&model.asset, material)?;
             }
             let what = if matches!(look, Look::Tint(_)) {
                 TINT
@@ -518,6 +639,21 @@ impl LookHost for World {
                 GLOW
             };
             return self.paint(entity, what, coloring, everyone);
+        }
+        match &look {
+            Look::Material { asset, part } => {
+                return self.put_on_material(entity, asset.as_deref(), part.as_deref(), everyone);
+            }
+            Look::Parameter(MaterialChange {
+                name,
+                numbers,
+                part,
+                seconds,
+            }) => {
+                let (part, numbers) = (part.as_deref(), numbers.as_deref());
+                return self.dye(entity, part, name, numbers, *seconds, everyone);
+            }
+            _ => {}
         }
         // What a script does not say stays as it is.
         let said = |place: usize, value: Option<f32>| value.map(|value| (place, Some(value)));
@@ -547,7 +683,7 @@ impl LookHost for World {
                 );
             }
             // These are done.
-            Look::Tint(_) | Look::Glow(_) => {}
+            Look::Tint(_) | Look::Glow(_) | Look::Material { .. } | Look::Parameter(_) => {}
             Look::Effect(effect) => {
                 if parts.effect.is_none() {
                     return Err(lacks("effect of its own"));
@@ -594,14 +730,15 @@ impl LookHost for World {
 }
 
 /// Its materials of this name, which several can have.
-fn materials_named<'a>(model: &'a Model, name: &'a str) -> impl Iterator<Item = u32> + 'a {
+/// The numbers of the materials of a model that have a name.
+pub fn materials_named<'a>(model: &'a Model, name: &'a str) -> impl Iterator<Item = u32> + 'a {
     let all = (0..).zip(&model.document.materials);
     all.filter(move |(_, material)| material.name.as_deref() == Some(name))
         .map(|(index, _)| index)
 }
 
 /// For messages.
-fn names_of(model: &Model) -> String {
+pub(super) fn names_of(model: &Model) -> String {
     let all = model.document.materials.iter();
     let names: BTreeSet<&str> = all.filter_map(|m| m.name.as_deref()).collect();
     if names.is_empty() {
@@ -682,6 +819,237 @@ impl World {
     ) -> Result<(), String> {
         for (place, value) in changes {
             self.put_on(entity, NAMES[place], value.map(f64::from), everyone)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a model wears by the names of its materials: as the level says, or else as scripts do.
+fn outfit<'a>(
+    model: &'a level::Model,
+    scripts: Option<&'a BTreeMap<String, String>>,
+) -> BTreeMap<&'a str, &'a str> {
+    let all = model.materials.iter().chain(scripts.into_iter().flatten());
+    all.map(|(part, material)| (part.as_str(), material.as_str()))
+        .collect()
+}
+
+impl World {
+    /// Whether a model has a material of this name.
+    fn has_part(&self, name: &str, part: &str) -> Result<(), String> {
+        let model = self.assets.model(name);
+        let model = model.ok_or_else(|| format!("model `{name}` is not loaded"))?;
+        if materials_named(model, part).next().is_some() {
+            return Ok(());
+        }
+        let known = names_of(model);
+        Err(format!("model `{name}` has no material `{part}`, {known}"))
+    }
+
+    /// What a model wears in place of its materials. `cut` is for one in pieces, which has another
+    /// material for its inside, and that stays.
+    pub(super) fn dresses<'a>(
+        &'a self,
+        entity: EntityId,
+        model: &'a level::Model,
+        cut: bool,
+    ) -> Vec<ShownDress<'a>> {
+        let scripts = self.looks.outfits.get(&entity);
+        if model.materials.is_empty() && scripts.is_none_or(BTreeMap::is_empty) {
+            return Vec::new();
+        }
+        let Some(file) = self.assets.model(&model.asset) else {
+            return Vec::new();
+        };
+        let outfit = outfit(model, scripts);
+        let dyes = self.looks.dyes.get(&entity);
+        let all = outfit.get("").copied().unwrap_or_default();
+        // By the number of the material: what it wears, and its name.
+        let mut parts = BTreeMap::new();
+        for (part, material) in outfit.iter().filter(|(part, _)| !part.is_empty()) {
+            parts.extend(materials_named(file, part).map(|index| (index, (*material, *part))));
+        }
+        // One that keeps its own material does not get that of all others.
+        let bare = parts.values().any(|(material, _)| material.is_empty());
+        let one_by_one = cut || bare;
+        if !all.is_empty() {
+            for (part, _) in dyes.into_iter().flat_map(BTreeMap::keys) {
+                for index in materials_named(file, part) {
+                    parts.entry(index).or_insert((all, part));
+                }
+            }
+            if one_by_one {
+                for index in 0..file.document.materials.len() as u32 {
+                    parts.entry(index).or_insert((all, ""));
+                }
+            }
+        }
+        let rest = (!all.is_empty() && !one_by_one).then_some((None, (all, "")));
+        let parts = parts.into_iter().map(|(index, worn)| (Some(index), worn));
+        (rest.into_iter().chain(parts))
+            .filter(|(_, (material, _))| !material.is_empty())
+            .map(|(index, (material, part))| ShownDress {
+                part: index,
+                material,
+                values: match self.level.materials.get(material) {
+                    Some(loaded) => self.dyed(entity, part, loaded),
+                    None => Vec::new(),
+                },
+            })
+            .collect()
+    }
+
+    /// The parameters of a material that are not as in its file, on one material of a model.
+    fn dyed(
+        &self,
+        entity: EntityId,
+        part: &str,
+        material: &LoadedMaterial,
+    ) -> Vec<gpu::scene::GraphValue> {
+        let dyes = self.looks.dyes.get(&entity).into_iter().flatten();
+        let clock = self.look_clock();
+        // What is said about this one comes after what is said about all.
+        let dyes = dyes.filter(|((of, _), _)| of.is_empty() || of == part);
+        let dyes = dyes.filter_map(|((_, parameter), dye)| {
+            let (usual, count) = material.usual(parameter)?;
+            let now = dye.now(usual, clock)?;
+            Some(gpu::scene::GraphValue::new(parameter, &now[..count]))
+        });
+        let scene = self.looks.scene_dyes.get(&entity).into_iter().flatten();
+        let scene = scene.map(|(parameter, value)| gpu::scene::GraphValue::new(parameter, value));
+        dyes.chain(scene).collect()
+    }
+
+    /// The materials that a thing wears and that have this parameter, for one material of its model
+    /// or for all.
+    fn wearing(
+        &self,
+        entity: EntityId,
+        part: Option<&str>,
+        parameter: &str,
+        numbers: &[f32],
+    ) -> Result<Vec<&LoadedMaterial>, String> {
+        let known = self.known(entity)?;
+        let model = known.components.model.as_ref();
+        let model = model.ok_or_else(|| format!("`{}` has no model", known.name))?;
+        let outfit = outfit(model, self.looks.outfits.get(&entity));
+        let worn: Vec<&str> = match part {
+            Some(part) => {
+                self.has_part(&model.asset, part)?;
+                let one = outfit.get(part).or_else(|| outfit.get(""));
+                one.copied().into_iter().collect()
+            }
+            None => outfit.into_values().collect(),
+        };
+        let worn = worn.into_iter().filter_map(|name| {
+            let material = self.level.materials.get(name)?;
+            Some((name, &**material))
+        });
+        let mut found = Vec::new();
+        let mut wrong = None;
+        for (name, material) in worn {
+            match material.takes(parameter, numbers) {
+                Ok(()) => found.push(material),
+                Err(why) => wrong = wrong.or(Some(format!("`{name}` has {why}"))),
+            }
+        }
+        match (found.is_empty(), wrong) {
+            (false, _) => Ok(found),
+            (true, Some(wrong)) => Err(wrong),
+            (true, None) => Err(format!(
+                "`{}` wears no material of nodes there, so it has no parameters",
+                known.name
+            )),
+        }
+    }
+
+    /// Puts a material on a model or on one of its materials. An empty name is for the model's own,
+    /// and `None` for what the level has there.
+    fn put_on_material(
+        &mut self,
+        entity: EntityId,
+        asset: Option<&str>,
+        part: Option<&str>,
+        everyone: bool,
+    ) -> Result<(), String> {
+        let known = self.known(entity)?;
+        let model = known.components.model.as_ref();
+        let model = model.ok_or_else(|| format!("`{}` has no model", known.name))?;
+        if let Some(part) = part {
+            self.has_part(&model.asset, part)?;
+        }
+        if let Some(asset) = asset.filter(|asset| !asset.is_empty())
+            && !self.level.materials.contains_key(asset)
+        {
+            return Err(format!("the level has no material `{asset}`"));
+        }
+        let part = part.unwrap_or_default();
+        let name = |asset: &str| format!("{WEAR}{asset}:{part}");
+        let before = self.looks.outfits.get(&entity);
+        let before = before.and_then(|outfit| outfit.get(part)).cloned();
+        if before.as_deref() == asset {
+            return Ok(());
+        }
+        if let Some(before) = before {
+            self.put_on(entity, &name(&before), None, everyone)?;
+        }
+        match asset {
+            Some(asset) => self.put_on(entity, &name(asset), Some(1.0), everyone),
+            None => Ok(()),
+        }
+    }
+
+    /// Gives a parameter of what a thing wears another value, at once or bit by bit.
+    fn dye(
+        &mut self,
+        entity: EntityId,
+        part: Option<&str>,
+        parameter: &str,
+        numbers: Option<&[f32]>,
+        seconds: f32,
+        everyone: bool,
+    ) -> Result<(), String> {
+        // Whether it is there matters also for going back.
+        let probe = numbers.unwrap_or(&[0.0]);
+        let materials = self.wearing(entity, part, parameter, probe)?;
+        let usual = materials.iter().find_map(|m| m.usual(parameter));
+        let (usual, count) = usual.unwrap_or_default();
+        let part = part.unwrap_or_default();
+        let mut goal = [None; DYE_FROM];
+        match numbers {
+            // Gray, and as much alpha as before.
+            Some([one]) => goal[..count.min(3)].fill(Some(f64::from(*one))),
+            Some(all) => {
+                for (goal, value) in goal.iter_mut().zip(all) {
+                    *goal = Some(f64::from(*value));
+                }
+            }
+            None => {}
+        }
+        let dyes = self.looks.dyes.get(&entity);
+        let key = (part.to_owned(), parameter.to_owned());
+        let old = dyes.and_then(|dyes| dyes.get(&key)).copied();
+        let old = old.unwrap_or_default();
+        let name = |channel: usize| format!("{VALUE}{channel} {parameter}:{part}");
+        if seconds > 0.0 {
+            // Whoever says it in every step does not begin anew each time.
+            if old.0[..DYE_FROM] == goal && old.seconds() > 0.0 {
+                return Ok(());
+            }
+            let clock = self.look_clock();
+            let from = old.now(usual, clock).unwrap_or(usual);
+            for (i, from) in from.into_iter().enumerate().take(count) {
+                let from = Some(f64::from(from));
+                self.put_on(entity, &name(DYE_FROM + i), from, everyone)?;
+            }
+            let seconds = Some(f64::from(seconds));
+            self.put_on(entity, &name(DYE_SECONDS), seconds, everyone)?;
+            self.put_on(entity, &name(DYE_SINCE), Some(clock), everyone)?;
+        } else if old.seconds() > 0.0 {
+            self.put_on(entity, &name(DYE_SECONDS), Some(0.0), everyone)?;
+        }
+        for (i, goal) in goal.into_iter().enumerate().take(count) {
+            self.put_on(entity, &name(i), goal, everyone)?;
         }
         Ok(())
     }

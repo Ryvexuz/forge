@@ -485,9 +485,12 @@ impl Canvas {
             && part.part == Part::Label
             && part.text.len() <= 1
         {
-            let text = part.text.first().map(|piece| piece.text.clone());
+            let text = part.text.first().map_or("", |piece| &piece.text);
             *work.chosen = Chosen::Parts(vec![part.id]);
-            self.writing = Some((part.id, text.unwrap_or_default(), true));
+            // One with a key belongs to all languages, and the properties have its key.
+            if !words::is_live(text) {
+                self.writing = Some((part.id, text.to_owned(), true));
+            }
         }
     }
 

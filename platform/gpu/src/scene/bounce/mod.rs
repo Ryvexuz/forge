@@ -8,10 +8,10 @@
 mod shape;
 mod tree;
 
-pub(super) use shape::{Shape, mean};
+pub(super) use shape::{Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
-use super::pipelines::{HDR, layout, source};
+use super::pipelines::{HDR, Sampling, layout, source};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
@@ -736,7 +736,7 @@ impl Works {
                     });
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some(name),
-                        source: wgpu::ShaderSource::Wgsl(source(name).into()),
+                        source: wgpu::ShaderSource::Wgsl(source(Sampling::Four, name).into()),
                     });
                     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some(entry),

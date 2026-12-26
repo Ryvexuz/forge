@@ -1,7 +1,8 @@
 //! Large models that are only as fine as each piece of them has to be.
 use super::models::{File, HERE, at, factors};
 use super::*;
-use gpu::scene::{ModelId, Placed, Quality};
+use gpu::scene::{Dress, ModelId, Placed, Quality, Smoothing};
+use materials::{MaterialFile, compile};
 
 const SIZE: (u32, u32) = (640, 360);
 
@@ -150,6 +151,49 @@ fn copies_of_a_large_model_each_have_their_own_pieces() {
 }
 
 #[test]
+fn a_large_model_has_its_pieces_in_a_material_of_nodes() {
+    let _gpu = serial();
+    let mut shown = Shown::new();
+    // The same as its own, and one that lifts every point.
+    let [same, lifted] = ["", r#", "offset": [0, 0.05, 0]"#].map(|more| {
+        let set = format!(r#""color": [0.6, 0.6, 0.6], "roughness": 0.8{more}"#);
+        let text = format!(
+            r#"{{ "format": "material", "version": 1, "output": {{ "set": {{ {set} }} }} }}"#
+        );
+        let Ok(MaterialFile::Nodes(def)) = MaterialFile::from_json(&text) else {
+            panic!("{text}");
+        };
+        let compiled = compile(&def, false).unwrap();
+        shown.scene.renderer_mut().add_graph(compiled.into(), &[])
+    });
+    let place = |dresses| Placed {
+        dresses,
+        ..Placed::new(shown.id, HERE)
+    };
+    let dress = |graph| {
+        [Dress {
+            material: None,
+            graph,
+            values: &[],
+        }]
+    };
+    let (same, lifted) = (dress(same), dress(lifted));
+    let (own, same, lifted) = ([place(&[])], [place(&same)], [place(&lifted)]);
+    let eye = [0.55, 0.45, 0.7].map(|v| v * 1.5);
+    let (all, most) = shown.draw(eye, 0, &own);
+    let (file, few) = shown.draw(eye, 100, &own);
+    let (nodes, as_few) = shown.draw(eye, 100, &same);
+    assert_eq!(few, as_few);
+    assert!(few * 3 < most, "{few} of {most}");
+    let (mean, many) = apart(&file, &nodes);
+    assert!(mean < 0.1 && many < 1e-3, "{mean} {many}");
+    // Nodes that move points count on having all of them.
+    let (moved, count) = shown.draw(eye, 100, &lifted);
+    assert_eq!(count, most);
+    assert!(apart(&all, &moved).0 > 1.0);
+}
+
+#[test]
 fn more_than_there_is_room_for_becomes_coarser() {
     let _gpu = serial();
     let mut shown = Shown::new();
@@ -230,4 +274,40 @@ fn time_of_large_models() {
             );
         }
     }
+}
+
+#[test]
+fn a_large_model_that_moves_is_followed_when_pictures_add_up() {
+    let _gpu = serial();
+    let mut shown = Shown::new();
+    let renderer = shown.scene.renderer_mut();
+    renderer.set_stills(false);
+    let mut last = |smoothing, key: u64| {
+        shown.scene.renderer_mut().set_quality(Quality {
+            smoothing,
+            ..Quality::HIGH
+        });
+        let all = (0..24).map(|i| {
+            let time = i as f32 / 60.0;
+            // Two metres a second to the side.
+            let models = [Placed {
+                key,
+                ..Placed::new(shown.id, at([2.0 * time - 0.8, 0.0, 0.0]))
+            }];
+            let camera = Camera::look_at([0.0, 0.4, 3.0], [0.0; 3], 0.9);
+            let frame = Frame {
+                time,
+                cut: i == 0,
+                models: &models,
+                ..Frame::new(camera, sunny(unit([0.7, 0.6, 0.5]), 3.0))
+            };
+            (shown.scene.capture(&frame, SIZE.0, SIZE.1)).expect("capture")
+        });
+        all.last().expect("some pictures")
+    };
+    let right = last(Smoothing::Samples, 0);
+    let (known, _) = apart(&last(Smoothing::Temporal, 7), &right);
+    let (unknown, _) = apart(&last(Smoothing::Temporal, 0), &right);
+    println!("{known} when it is followed, {unknown} when not");
+    assert!(known < 0.8 * unknown, "{known} {unknown}");
 }

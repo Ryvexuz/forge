@@ -32,6 +32,18 @@ fn build(scene: &Scene, iterations: usize) -> Sim {
     let mut world = PhysicsWorld::new();
     world.gravity = Vector::new(0.0, GRAVITY, 0.0);
     world.integration_parameters.dt = scene.dt;
+    // As game-physics does: only the padding changes with the unit.
+    let lengths = &mut world.integration_parameters;
+    lengths.length_unit = scene.unit;
+    for length in [
+        &mut lengths.normalized_allowed_linear_error,
+        &mut lengths.normalized_max_corrective_velocity,
+        &mut lengths.normalized_prediction_distance,
+        &mut lengths.normalized_max_linear_velocity,
+        &mut lengths.normalized_contact_recycle_distance,
+    ] {
+        *length /= scene.unit;
+    }
     // 0 keeps Rapier's defaults. Anything else is what rigid-body's Rapier backend sets:
     // that many solver iterations and Coulomb friction.
     if iterations != 0 {
@@ -44,7 +56,7 @@ fn build(scene: &Scene, iterations: usize) -> Sim {
         let body = if b.mass == 0.0 {
             RigidBodyBuilder::fixed()
         } else {
-            RigidBodyBuilder::dynamic().can_sleep(false)
+            RigidBodyBuilder::dynamic().can_sleep(scene.sleep.is_some())
         };
         let collider = match &scene.shapes[b.shape] {
             Shape::Box(h) => ColliderBuilder::cuboid(h[0], h[1], h[2]),
@@ -65,7 +77,15 @@ fn build(scene: &Scene, iterations: usize) -> Sim {
             collider.mass(b.mass)
         };
         let body = body.pose(pose).linvel(v(b.velocity)).angvel(v(b.spin));
-        handles.push(world.insert(body, collider).0);
+        let handle = world.insert(body, collider).0;
+        if let Some([speed, after]) = scene.sleep
+            && b.mass > 0.0
+        {
+            let activation = world.bodies[handle].activation_mut();
+            activation.normalized_linear_threshold = speed / scene.unit;
+            activation.time_until_sleep = after;
+        }
+        handles.push(handle);
     }
     if !scene.mesh_vertices.is_empty() {
         let vertices = scene.mesh_vertices.iter().map(|p| v(*p)).collect();
@@ -164,6 +184,27 @@ impl Sim {
         self.world.step();
     }
 
+    fn blow(&mut self, blow: &scene::Blow) {
+        for &handle in &self.handles {
+            let body = &mut self.world.bodies[handle];
+            let p = body.translation();
+            if let Some(gain) = blow.gain([p.x, p.y, p.z])
+                && body.is_dynamic()
+            {
+                let linvel = body.linvel() + v(gain);
+                body.set_linvel(linvel, true);
+            }
+        }
+    }
+
+    fn awake(&self) -> usize {
+        self.handles
+            .iter()
+            .map(|&h| &self.world.bodies[h])
+            .filter(|b| b.is_dynamic() && !b.is_sleeping())
+            .count()
+    }
+
     fn poses(&self) -> Vec<(V3, Q4)> {
         self.handles
             .iter()
@@ -258,20 +299,31 @@ fn run(name: &str, threads: usize, iterations: usize, poses_path: &str) {
     let mut times = Vec::with_capacity(scene.steps as usize);
     write_poses(&mut out, &sim.poses());
     let budget = Instant::now();
+    let mut awake_at_blow = 0;
     for step in 1..=scene.steps {
+        for blow in scene.blows.iter().filter(|b| b.step == step) {
+            awake_at_blow = sim.awake();
+            sim.blow(blow);
+        }
         let start = Instant::now();
         sim.step();
         times.push(start.elapsed().as_secs_f64() * 1000.0);
         if step % scene.sample_every == 0 {
             write_poses(&mut out, &sim.poses());
         }
-        // Keep one run near a minute; a truncated run says so in its output.
-        if budget.elapsed().as_secs() >= 60 {
+        // A run that is cut short says so in its output.
+        if budget.elapsed().as_secs() >= 180 {
             break;
         }
     }
     out.flush().expect("flush poses");
     let peak = memory_kb("VmHWM:");
+    if let Some(line) = scene::phases(&scene.blows, &times) {
+        println!(
+            "{line} awake_at_blow={awake_at_blow} awake_at_end={}",
+            sim.awake()
+        );
+    }
     let done = times.len();
     times.sort_by(f64::total_cmp);
     let mean = times.iter().sum::<f64>() / done as f64;

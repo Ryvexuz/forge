@@ -1,0 +1,17 @@
+{
+  "format": "game-words",
+  "language": "en",
+  "source": true,
+  "texts": {
+    "door.locked": {
+      "note": "Shown for two seconds when a player walks against the door.",
+      "text": "The door is locked. Find the key."
+    },
+    "lost.again": "Try again",
+    "lost.caught": "A guard caught you.",
+    "lost.time": "Time is up.",
+    "won.again": "Play again",
+    "won.escaped": "You escaped with {seconds, plural, one {# second} other {# seconds}} left."
+  },
+  "version": 1
+}

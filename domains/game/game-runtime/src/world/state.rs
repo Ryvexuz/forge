@@ -18,9 +18,9 @@ use game_script::{
     GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
     LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlantHost, PlayerId,
     PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
-    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
+    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo, WordHost,
 };
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
@@ -37,6 +37,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::languages::Spoken;
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
 use super::looks;
@@ -89,16 +90,21 @@ pub(super) enum Moment {
 #[derive(Debug)]
 pub struct World {
     pub(super) level: Rc<LoadedLevel>,
+    /// How many levels were there before, counting each time that one started over.
+    entered: u32,
     pub(super) entities: Entities,
     pub(super) bodies: Bodies,
     pub(super) animations: Animations,
     pub(super) sequences: Sequences,
     pub(super) input: Input,
     pub(super) screen: Screen,
+    pub(super) spoken: Spoken,
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    /// When a player has chosen one. Otherwise the quality says it.
+    pub(super) smoothing: Option<Smoothing>,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
@@ -157,6 +163,7 @@ pub(super) struct Setup {
     /// Threads that work on navigation. The game is the same with any number.
     pub walk_threads: usize,
     pub meet: Meet,
+    pub spoken: Spoken,
 }
 
 impl World {
@@ -173,6 +180,7 @@ impl World {
             seed,
             walk_threads,
             meet,
+            spoken,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -188,14 +196,17 @@ impl World {
             files,
             crew,
             level,
+            entered: 0,
             entities: Entities::default(),
             animations: Animations::new(),
             sequences: Sequences::default(),
             input,
             screen: Screen::default(),
+            spoken,
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            smoothing: None,
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
@@ -219,11 +230,17 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
+        world.speak(world.spoken.first())?;
         world.screen.enter(&world.level)?;
         world.recall();
         let scripts = world.fill()?;
         world.walk_begin()?;
         Ok((world, scripts))
+    }
+
+    /// How many levels were there before this one, counting each time that one started over.
+    pub(super) const fn entered(&self) -> u32 {
+        self.entered
     }
 
     /// Particles go on by one step.
@@ -235,6 +252,7 @@ impl World {
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
+        self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());
@@ -245,6 +263,10 @@ impl World {
             level.map.crowd,
         )?;
         self.level = level;
+        if self.level.instead() != self.files.instead() {
+            // It was read before the player chose another language.
+            self.level = Rc::new(self.level.with_files(&self.files)?);
+        }
         self.entities = Entities::default();
         self.animations.clear();
         self.sequences.clear();
@@ -1152,6 +1174,10 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn words(&mut self) -> Option<&mut dyn WordHost> {
+        Some(self)
+    }
+
     fn clock(&mut self) -> Option<&mut dyn ClockHost> {
         Some(self)
     }
@@ -1566,6 +1592,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_smoothing(&mut self, way: Option<&str>) -> Result<(), String> {
+        self.smoothing = way.map(looks::smoothing).transpose()?;
         Ok(())
     }
 

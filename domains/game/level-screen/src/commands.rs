@@ -33,6 +33,9 @@ pub fn all() -> CommandSet {
             .shortcut(plain(Key::Delete)),
         new("select_all", "Edit", "Select All").shortcut(ctrl(Key::A)),
         new("select_none", "Edit", "Select Nothing").shortcut(ctrl_shift(Key::A)),
+        new("find_scripts", "Edit", "Find in Scripts…")
+            .icon(Icon::Search)
+            .shortcut(ctrl_shift(Key::F)),
         new("group", "Edit", "Group").shortcut(ctrl(Key::G)),
         new("to_top", "Edit", "Move Out of Group").shortcut(ctrl_shift(Key::G)),
         new("prefab_make", "Prefab", "Make Prefab…"),
@@ -57,10 +60,12 @@ pub fn all() -> CommandSet {
         new("new_script", "Create", "Script…").icon(Icon::Script),
         new("edit_script", "Edit", "Edit Script").icon(Icon::Script),
         new("new_decal", "Create", "Decal…").icon(Icon::Image),
+        new("new_material", "Create", "Material…").icon(Icon::Material),
         new("new_mind", "Create", "Mind…").icon(Icon::Tree),
         new("new_menu", "Create", "Menu or Display…").icon(Icon::Select),
         new("edit_effect", "Edit", "Edit Particle Effect").icon(Icon::Sparks),
         new("edit_decal", "Edit", "Edit Decal").icon(Icon::Image),
+        new("edit_material", "Edit", "Edit Material").icon(Icon::Material),
         new("edit_mind", "Edit", "Edit Mind").icon(Icon::Tree),
         new("new_sequence", "Create", "Cutscene…").icon(Icon::Camera),
         new("edit_sequence", "Edit", "Edit Cutscene").icon(Icon::Camera),
@@ -120,6 +125,8 @@ pub fn all() -> CommandSet {
         new("panel_properties", "View", "Properties"),
         new("panel_ground", "View", "Ground"),
         new("panel_messages", "View", "Messages"),
+        new("texts", "View", "Texts and Languages").icon(Icon::Letter),
+        new("panel_debugger", "View", "Debugger"),
         new("rescan", "View", "Look for New Files"),
         new("palette", "View", "Find Command…")
             .icon(Icon::Search)
@@ -134,6 +141,16 @@ pub fn all() -> CommandSet {
         new("step", "Play", "One Step")
             .icon(Icon::StepForward)
             .shortcut(plain(Key::F7)),
+        new("pause_script", "Play", "Pause in Script")
+            .icon(Icon::Pause)
+            .shortcut(shift(Key::F6)),
+        // It has the key of Play while a script stands still.
+        new("go_on", "Play", "Continue").icon(Icon::Play),
+        new("step_over", "Play", "Step Over").shortcut(plain(Key::F10)),
+        new("step_into", "Play", "Step Into").shortcut(plain(Key::F11)),
+        new("step_out", "Play", "Step Out").shortcut(shift(Key::F11)),
+        new("stop_at_errors", "Play", "Stop at Errors").checked(false),
+        new("clear_stops", "Play", "Remove All Breakpoints"),
         new("part_collider", "Add Part", "Physics Shape").icon(Icon::Zone),
         new("part_falling", "Add Part", "Falling").icon(Icon::Zone),
         new("part_breakable", "Add Part", "Breaking").icon(Icon::Grid),
@@ -153,7 +170,7 @@ pub fn all() -> CommandSet {
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 19] = [
+pub const CREATE: [&str; 20] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -170,6 +187,7 @@ pub const CREATE: [&str; 19] = [
     "new_bank",
     "new_effect",
     "new_decal",
+    "new_material",
     "new_mind",
     "new_menu",
     "new_sequence",
@@ -203,6 +221,7 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("select_all"),
                 Command("select_none"),
+                Command("find_scripts"),
                 Separator,
                 Command("group"),
                 Command("to_top"),
@@ -211,6 +230,7 @@ pub fn menus() -> Vec<Menu> {
                 Command("edit_bank"),
                 Command("edit_effect"),
                 Command("edit_decal"),
+                Command("edit_material"),
                 Command("edit_mind"),
                 Command("edit_sequence"),
                 Submenu(Menu::new(
@@ -256,19 +276,46 @@ pub fn menus() -> Vec<Menu> {
                         "panel_properties",
                         "panel_ground",
                         "panel_messages",
+                        "panel_debugger",
                         "panels",
                     ]),
                 )),
+                Command("texts"),
                 Command("rescan"),
                 Command("palette"),
             ],
         ),
-        Menu::new("Play", list(&PLAY)),
+        Menu::new(
+            "Play",
+            [
+                Command("play"),
+                Command("pause"),
+                Command("step"),
+                Separator,
+                Command("pause_script"),
+                Command("go_on"),
+                Command("step_over"),
+                Command("step_into"),
+                Command("step_out"),
+                Separator,
+                Command("stop_at_errors"),
+                Command("clear_stops"),
+            ],
+        ),
     ]
 }
 
 /// What also works while the keyboard belongs to the game.
-pub const PLAY: [&str; 3] = ["play", "pause", "step"];
+pub const PLAY: [&str; 8] = [
+    "play",
+    "pause",
+    "step",
+    "pause_script",
+    "go_on",
+    "step_over",
+    "step_into",
+    "step_out",
+];
 
 pub const TOOLBAR: [ToolbarItem; 21] = {
     use ToolbarItem::{Icon, Separator, Text};

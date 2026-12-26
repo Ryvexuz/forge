@@ -67,7 +67,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 |---|---|
 | `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sky-air`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -83,7 +83,7 @@ is refused at `friction`, because `friction` comes before `offset`, and the mess
 holds for every line of the format.
 
 ```components
-model ASSET [animation "CLIP" | graph ASSET]
+model ASSET [animation "CLIP" | graph ASSET] [material MATERIAL [on "PART"]] ...
 collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
 falling [drag D] [spin-drag D] [gravity G] [center X Y Z] [hold AXES] [hold-turn AXES]
 breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
@@ -115,7 +115,7 @@ property NAME TYPE VALUE
 
 | Line | What to know |
 |---|---|
-| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph |
+| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph. `material` puts a [material of nodes](../../../platform/materials/docs/MATERIALS.md) on all of the model, and with `on` in place of the material of that name in the model's file. There can be several, one for each name |
 | `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
 | `falling` | How something `dynamic` moves, where it differs. `drag` and `spin-drag` slow it down, in parts of its speed per second. `gravity` is 1 without the word, 0 floats and less rises. `center` is where its weight is, next to its middle: low makes it hard to tip over. `hold` and `hold-turn` with some of `x y z` keep it from moving along or turning about these axes of the world |
 | `breakable` | See [Breaking](#breaking) |

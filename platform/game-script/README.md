@@ -68,6 +68,68 @@ file:
 luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-luaurc=.luaurc scripts
 ```
 
+Ctrl+Shift+F searches all scripts of the project, open or not, and replaces what it found in one
+go. Below each place shows what its line becomes, and a tick decides whether it does. Files that are
+open and not saved are changed in the editor only. The last replacement can be taken back as a whole,
+unless a file changed since. More than 5000 places are not replaced at once, and with nothing to put
+there, which takes the text away, no preview shows.
+
+Shift+Alt+F puts a script in order: how far lines stand in, the spaces between words and signs, and
+empty lines. Only white space changes, which is checked before anything is written, and a script
+with something left open stays as it is. Unlike StyLua it never breaks or joins lines, changes no
+quotes, has no settings, and does the whole script, not a part of it and not by itself when saving.
+
+## Looking into a running script
+
+A click beside the number of a line, or F9, sets a breakpoint. Shift+F9 gives it a condition, such as
+`other.name == "Guard"`. The menu of the text has two more: *Passes Before Breakpoint* lets the first
+ones go by, and *Write Instead of Stopping* puts a line into the messages, in which `{…}` is worked
+out: `speed is {entity.velocity}`. Shift+F6 or **Pause in Script** stops at whatever runs next.
+
+A game that is played in the level editor stops in that line, in the middle of its step, and the
+editor goes on: it shows the line, and under Debugger who called whom, the locals, what is declared
+around the function, and the global names of the script. Tables and entities unfold. A double click
+or F2 on a value changes it: what is typed is an expression, such as `health / 2`. Settings
+can be changed that way too, though scripts only read them. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes on, F10 goes to the next
+line, F11 into a function that is called there and Shift+F11 out of the one it is in. Shift+F5 ends
+the game. **Stop at Errors** stops where a script is about to fail. Tasks and modules stop like
+everything else.
+
+While the game runs, or with **Breakpoints** pressed, the panel lists all breakpoints, with how often
+scripts came by. A tick switches one off without losing it. Studio keeps them for the next time, also
+after a crash, and finds their lines again if somebody changed the files meanwhile.
+
+Breakpoints move with their lines while somebody writes, and are there again in the next game. A line
+that is not saved yet has an empty circle, because the game cannot know it. A script that is saved
+while it stands still is taken over when it goes on. The step goes on where it was, as if nothing had
+happened: time, limits and random numbers do not count while somebody looks, unless an expression
+itself changes something.
+
+Worth knowing:
+
+- Luau turns locals that never change into their values. A file that has a breakpoint when the game
+  loads it keeps them, and runs slower. Others lack them until the game is started again.
+- Luau gives each function its own copy of a local that no code ever assigns to. Changing it by hand
+  changes that copy, and other functions keep the old value.
+- A breakpoint on the `function` line of a function stops while the file is loaded, and not when the
+  function is called.
+- A condition costs about 8 µs each time the line is reached, so one in a loop with thousands of
+  passes slows the game down. Without a breakpoint the Foundry plays within 2 % of a game that has no
+  debugger, and within 5 % with Stop at Errors (`debugger_bench` of `game-runtime`, on a busy
+  computer).
+- At an error only the inner script can be looked at. It cannot go on from there.
+- What a script prints in a step shows when the step is over.
+- Others in the same game wait for a host that stands still, and lose it after a while.
+
+Not there, though other editors have it: choosing which line comes next, going back in time,
+breakpoints that follow a file to a new name, breakpoints on a value that changes, and debugging a
+game that runs outside of the editor. While the editor is open, breakpoints in a closed script stay
+at their number if another program changes the file.
+
+This is behind the feature `debugger` of `game-script` and `game-runtime`. Build a game for players
+without it: `cargo build --release -p game-runtime`. Together with the editor in one build it would
+be switched on for both, and do nothing.
+
 ## Order
 
 One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending id.
@@ -135,6 +197,11 @@ How things look can change while the game goes on:
   top of what the whole has. With `{ seconds = 2 }` it gets there bit by bit from the colour of now. Saying the
   same again does not start it anew, so that may be in `fixed_update`. How strong a glow should be depends on
   the time of day; `docs/WORLD.md` of `game-runtime` has a table.
+- `entity:set_material("rust")` puts a [material of nodes](../materials/docs/MATERIALS.md) on a model, and
+  `entity:set_material("rust", { on = "barrel" })` in place of one of its materials. `""` is the model's own.
+  `entity:set_material_value("amount", 1, { seconds = 3 })` changes a parameter of what it wears, for this
+  thing alone: a number, a vector, or a list with the fourth number of a colour. Different things can wear the
+  same material with different values.
 - `entity:set_effect({ on = false })` changes the effect that the level gave to the entity.
 
 What is left out of a table stays as it is, and a call without a value goes back to what the level has. What
@@ -166,6 +233,7 @@ or `attempt to call a nil value`.
 | `loadstring(text)` | A function in a table |
 | `game.Workspace`, `Instance.new`, `script.Parent` | `world.find`, `world.spawn` with a prefab, `entity.parent`. This is Luau, not Roblox |
 | pausing by hand | `game.pause()`, see below |
+| `if language == "de" then` | `text.get("key")`, see below |
 
 What is there of the language: `math`, `string`, `table`, `utf8`, `bit32`, `buffer`, `coroutine` and `vector`.
 
@@ -214,6 +282,34 @@ world.picture({ exposure = 0 }, 0.5)                        -- fades to black; w
   takes another one, so ask when you show it, and again in `frame_update` if it stays on the screen.
   `input.gamepad()` is `"xbox"`, `"playstation"`, `"nintendo"`, `"other"` or nil. Together with `control`,
   which is the same everywhere, it chooses a picture.
+
+## Texts in several languages
+
+A text has a key, and each language of the game a file with a text for it: see
+[WORDS.md](../words/docs/WORDS.md).
+
+```lua
+ui.text("chest", text.get("chest.found", { count = 3, what = text.get("item.coin") }))
+quest:set("goal", text.get("quest.bring_key"))              -- a property, for other players too
+print(text.get("item.coin"))                                -- the log has the words
+
+ui.label { text.format("{part, number, percent}", { part = done }) }   -- 50%, 50 % or ٥٠٪
+
+for _, language in text.languages() do                      -- a menu for it
+    add_choice(language.name, function() text.set_language(language.code) end)
+end
+```
+
+- **What `text.get` gives is a string that knows its key and values.** It becomes words where somebody
+  reads it, so it can be joined to others, kept in a property, saved, and sent to other players: each sees
+  their own language, and what is on the screen follows when the language changes.
+- Do not look into it. `#`, `string.sub` and `string.upper` see the key. `text.plain` gives the finished
+  words of the player here, for showing something letter by letter.
+- `text.get`, `text.format` and `text.has` are the same everywhere and may decide things. `text.plain` and
+  `text.language` are about one computer, so they do not work in `control` and on a server without a player.
+- `text.set_language` counts for this player in all sessions. Without a code the language of the computer
+  is used, and the one the game was written in if there is no text in that.
+- A key without a text shows itself, and the log says so once.
 
 ## Playing together
 

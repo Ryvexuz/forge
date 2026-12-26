@@ -683,6 +683,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
+    crate::language::library(&Library::new(lua, shared, "text")?)?;
     game(&Library::new(lua, shared, "game")?)?;
     let together = Library::new(lua, shared, "net")?;
     net::library(&together)?;
@@ -1259,6 +1260,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
         s.host(|host| host.set_quality(&level))?
             .map_err(Error::runtime)
     })?;
+    lib.add("set_smoothing", |_, s, way: Option<String>| {
+        s.need_running("game.set_smoothing")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_smoothing(way.as_deref()))?
+            .map_err(Error::runtime)
+    })?;
     lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
         s.need_running("game.set_gpu_time")?;
         if s.is_replay() {
@@ -1338,7 +1347,7 @@ fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 "{} #{}: {}",
                 s.script.borrow(),
                 s.entity.get(),
-                text(values)?
+                crate::language::finished(&s, text(values)?)?
             );
             s.host(|host| host.log(level, &line))
         })?;

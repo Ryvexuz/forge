@@ -228,3 +228,98 @@ fn undo_and_the_other_keys_belong_to_the_script() {
         "the level is as it was"
     );
 }
+
+#[test]
+fn all_scripts_are_searched_and_changed_at_once() {
+    let folder = Folder::new("search");
+    let read = |path: &str| fs::read_to_string(folder.0.join(path)).unwrap();
+    let (player, door) = ("scripts/player.luau", read(DOOR));
+    let before = read(player);
+    let mut h = open(&folder);
+    // One script is open, and has a change that is not saved.
+    h.state.open_file(DOOR);
+    h.settle();
+    h.type_text("-- settings here");
+    h.key(Key::Enter);
+    h.key_with(
+        Modifiers {
+            shift: true,
+            ..Modifiers::CTRL
+        },
+        Key::F,
+    );
+    h.type_text("settings");
+    h.settle();
+    let count = |text: &str| text.matches("settings").count();
+    let all = |h: &Screen| {
+        let rows = h.nodes().iter().filter(|node| node.role == Role::Button);
+        rows.filter(|node| node.name.starts_with("Place ")).count()
+    };
+    // The list shows the first of them, and says how many there are.
+    assert!(shows(&h, "Script scripts/camera.luau"));
+    assert!(shows(&h, " places in 6 scripts"), "{}", h.tree_text());
+    assert!(shows(&h, "-- settings here"), "what is not saved counts");
+    assert!(all(&h) > 0);
+    assert!(h.unnamed_controls().is_empty());
+
+    h.click(Role::TextInput, "Replace in scripts with");
+    h.type_text("options");
+    h.click(Role::Button, "Replace in All Scripts");
+    h.settle();
+    assert!(shows(&h, "1 script had other changes"), "{}", h.tree_text());
+    assert_eq!(count(&read(player)), 0);
+    assert_eq!(read(player), before.replace("settings", "options"));
+    assert_eq!(read(DOOR), door, "it is not saved");
+    let text = |h: &mut Screen| match h.state.editor_of(DOOR) {
+        Some(Editor::Script(script)) => script.text().to_owned(),
+        _ => panic!("no script"),
+    };
+    assert!(text(&mut h).starts_with("-- options here"));
+    assert_eq!(count(&text(&mut h)), 0);
+    assert!(!h.state.session().editor.is_dirty());
+    // The level knows what is in the files now, so it can be played.
+    h.key(Key::F5);
+    until(&mut h, "the game", |h| h.state.game().is_some());
+    h.key(Key::F5);
+
+    h.click(Role::Button, "Undo Replacing");
+    h.settle();
+    assert_eq!(read(player), before);
+    assert!(text(&mut h).starts_with("-- settings here"));
+    assert!(shows(&h, "The scripts are as they were"));
+
+    // By a pattern, without the one place that is left out.
+    h.key_with(
+        Modifiers {
+            shift: true,
+            ..Modifiers::CTRL
+        },
+        Key::F,
+    );
+    h.type_text(r"local (settings) = (\w+)");
+    h.click(Role::CheckBox, "Pattern");
+    h.settle();
+    assert!(shows(&h, "6 places in 6 scripts"), "{}", h.tree_text());
+    h.click(Role::TextInput, "Replace in scripts with");
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("local $1 = own.$2");
+    h.settle();
+    // What comes of it shows below each place that is ticked.
+    let after = "becomes  local settings = own.parameters({ offset";
+    assert!(shows(&h, after), "{}", h.tree_text());
+    h.click(Role::CheckBox, "Replace in line 3 of scripts/camera.luau");
+    h.settle();
+    assert!(!shows(&h, after), "{}", h.tree_text());
+    assert!(shows(&h, "5 of 6 places in 6 scripts"), "{}", h.tree_text());
+    assert!(h.unnamed_controls().is_empty());
+    let camera = read("scripts/camera.luau");
+    h.click(Role::Button, "Replace in All Scripts");
+    h.settle();
+    assert_eq!(read("scripts/camera.luau"), camera);
+    let new = read(player);
+    assert!(
+        new.contains("local settings = own.parameters({"),
+        "{}",
+        h.tree_text()
+    );
+}

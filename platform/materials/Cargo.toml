@@ -1,0 +1,13 @@
+[package]
+name = "materials"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Materials made of connected nodes: their files, what the nodes are, and the shader text that comes out."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

@@ -16,7 +16,7 @@ use destruction_kit::{
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_physics::{BodySpec, BodyType, Config, Shape, World};
-use scene::{Body, Scene};
+use scene::{Blow, Body, Scene};
 use std::sync::Arc;
 
 const DT: f32 = 1.0 / 60.0;
@@ -55,7 +55,7 @@ fn main() {
     breaking.update(&mut world, DT).expect("update");
 
     let mut scene =
-        Scene::read("run 0.016666668 300 30\nbox 100 0.5 100\nbody 0 0 0 -0.5 0 0 0 0 1")
+        Scene::read("run 0.016666668 900 30\nbox 100 0.5 100\nbody 0 0 0 -0.5 0 0 0 0 1")
             .expect("ground line");
     for cluster in breaking.clusters(&world) {
         let [piece] = cluster.pieces[..] else {
@@ -109,6 +109,15 @@ fn main() {
             ],
         });
     }
+    // As the game has them, and a blow into the middle once the pile lies.
+    scene.unit = 0.25;
+    scene.sleep = Some([0.2, 0.3]);
+    scene.blows.push(Blow {
+        step: 361,
+        at: [0.0, 0.3, 1.5],
+        radius: 4.0,
+        speed: 6.0,
+    });
     println!("{} bodies", scene.bodies.len());
     std::fs::write(path, scene.write()).expect("write");
 }

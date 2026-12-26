@@ -9,14 +9,15 @@ use std::time::{Duration, Instant};
 use foundation::hash::Fnv1a64Hasher;
 use game_script::{
     EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ReloadReport, ScriptLimits,
-    ScriptRuntime, ScriptValue,
+    ScriptRuntime, ScriptValue, WordHost as _,
 };
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 use window_input::desktop::DesktopEvent;
 
 use super::costs::{CostReport, Costs, Lap};
 use super::crew::Task;
 use super::input::{ActionState, Input};
+use super::languages::{LanguageChoice, Spoken, engine_text};
 use super::looks;
 use super::meet::{Company, Doors, Meet};
 use super::models::GraphEvent;
@@ -72,6 +73,12 @@ pub struct GameOptions {
     pub walk_threads: usize,
     /// Lets scripts host and join while the game runs.
     pub doors: Option<Box<dyn Doors>>,
+    /// What the player reads. Without a choice that is the language the texts are written in
+    /// first.
+    pub language: LanguageChoice,
+    /// Who may stop the scripts.
+    #[cfg(feature = "debugger")]
+    pub debugger: Option<Rc<game_script::debug::Debugger>>,
 }
 
 impl Default for GameOptions {
@@ -85,6 +92,9 @@ impl Default for GameOptions {
             walk_threads: std::thread::available_parallelism()
                 .map_or(1, |all| (all.get() / 3).clamp(1, 4)),
             doors: None,
+            language: LanguageChoice::default(),
+            #[cfg(feature = "debugger")]
+            debugger: None,
         }
     }
 }
@@ -144,8 +154,12 @@ impl Game {
             smooth,
             walk_threads,
             doors,
+            language,
+            #[cfg(feature = "debugger")]
+            debugger,
         } = options;
-        let files = Arc::new(project.files());
+        let spoken = Spoken::new(project.languages.clone(), language);
+        let files = Arc::new(project.files_in(&spoken.first()));
         let linked = !matches!(role, Role::Alone);
         let level = project.loader(&project.first, files.clone(), linked)?;
         let level = Rc::new(level.run()?);
@@ -175,6 +189,7 @@ impl Game {
             seed,
             walk_threads,
             meet: Meet::new(doors),
+            spoken,
         };
         let (world, scripts) = World::new(level.clone(), setup)?;
         let mut game = Self {
@@ -195,6 +210,10 @@ impl Game {
             costs: None,
             loading: None,
         };
+        #[cfg(feature = "debugger")]
+        if let Some(debugger) = debugger {
+            game.scripts.set_debugger(debugger);
+        }
         game.add_scripts(&level)?;
         start_scripts(&mut game.scripts, scripts);
         game.begin_level()?;
@@ -456,6 +475,7 @@ impl Game {
             };
             view?.project(at, width / height)
         });
+        self.world.report_missing_words();
     }
 
     /// How far the picture is on the way from the step before to the last one.
@@ -731,11 +751,12 @@ impl Game {
         self.world.saves.write()
     }
 
-    /// The first win or loss since the level started.
+    /// The first win or loss since the level started, with the words in the language of the player.
     pub fn outcome(&self) -> Outcome {
+        let words = self.world.reader();
         match &self.world.outcome {
-            Some(LevelRequest::Win(message)) => Outcome::Won(message.clone()),
-            Some(LevelRequest::Lose(message)) => Outcome::Lost(message.clone()),
+            Some(LevelRequest::Win(message)) => Outcome::Won(words.show(message).into_owned()),
+            Some(LevelRequest::Lose(message)) => Outcome::Lost(words.show(message).into_owned()),
             _ => Outcome::Playing,
         }
     }
@@ -750,26 +771,34 @@ impl Game {
         }
     }
 
-    /// What the player should know about the connection, if there is something.
+    /// What the player should know about the connection, if there is something, in the language of
+    /// the player.
     pub fn notice(&self) -> Option<String> {
+        let say = |key| Some(self.world.engine_word(key, []));
         if self.loading.is_some() {
-            return Some("Loading...".to_owned());
+            return say("loading");
         }
         match self.connection() {
             // The game goes on until then, and its menu says what it wants.
             Connection::Joining if self.company.is_joining() => None,
-            Connection::Joining => Some("Connecting...".to_owned()),
-            Connection::Ended(why) => Some(format!("The connection has ended: {why}")),
+            Connection::Joining => say("connecting"),
+            Connection::Ended(why) => {
+                let why = engine_text("why.", &why).unwrap_or(why);
+                Some(self.world.engine_word("ended", [("why", why)]))
+            }
             Connection::Playing => {
                 let silent = match &self.line {
                     // Until the server has said how things are, they are as the level starts.
                     Line::Client(client) if !client.is_playing() => {
-                        return Some("Connecting...".to_owned());
+                        return say("connecting");
                     }
                     Line::Client(client) => client.silence(),
                     _ => Duration::ZERO,
                 };
-                (silent > SILENT).then(|| "Waiting for the server...".to_owned())
+                match silent > SILENT {
+                    true => say("waiting"),
+                    false => None,
+                }
             }
             Connection::Alone | Connection::Hosting => None,
         }
@@ -865,13 +894,28 @@ impl Game {
         &mut self.world
     }
 
-    /// How much work a picture is, as `game.set_quality` in a script says.
+    /// Shows everything in another language from now on and remembers that, as `text.set_language`
+    /// in a script does. `None` goes by the language of the computer.
+    pub fn set_language(&mut self, code: Option<&str>) -> Result<(), String> {
+        self.world.set_language(code)
+    }
+
+    /// How much work a picture is, as `game.set_quality` and `game.set_smoothing` in a script say.
     pub fn quality(&self) -> Quality {
-        self.world.quality
+        let quality = self.world.quality;
+        Quality {
+            smoothing: self.world.smoothing.unwrap_or(quality.smoothing),
+            ..quality
+        }
     }
 
     pub fn set_quality(&mut self, quality: Quality) {
         self.world.quality = quality;
+    }
+
+    /// Without one the quality says how edges get smooth.
+    pub fn set_smoothing(&mut self, way: Option<Smoothing>) {
+        self.world.smoothing = way;
     }
 
     /// How long the GPU may take for one picture in a window, as `game.set_gpu_time` in a script

@@ -90,7 +90,11 @@ impl File {
         self.count - 1
     }
 
-    fn attribute<const N: usize>(&mut self, name: &str, values: impl Iterator<Item = [f32; N]>) {
+    pub(super) fn attribute<const N: usize>(
+        &mut self,
+        name: &str,
+        values: impl Iterator<Item = [f32; N]>,
+    ) {
         let at = self.floats(values);
         let comma = if self.attributes.is_empty() { "" } else { "," };
         write!(self.attributes, r#"{comma}"{name}":{at}"#).unwrap();
@@ -108,7 +112,7 @@ impl File {
         .unwrap();
     }
 
-    fn target(&mut self, moves: impl Iterator<Item = Vec3>) {
+    pub(super) fn target(&mut self, moves: impl Iterator<Item = Vec3>) {
         let at = self.floats(moves);
         self.targets = format!(r#","targets":[{{"POSITION":{at}}}]"#);
     }
@@ -129,7 +133,7 @@ impl File {
     }
 
     /// An image of four texels, clamped and not filtered, as texture 0.
-    fn picture(&mut self, texels: [[u8; 4]; 4]) {
+    pub(super) fn picture(&mut self, texels: [[u8; 4]; 4]) {
         self.image(2, &texels, 9728);
     }
 

@@ -8,8 +8,8 @@ use super::renderer::{
     PackedInstance, PackedSprite, PackedVertex, bind, color_target, extent, texture,
 };
 use crate::GpuContext;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -25,6 +25,70 @@ pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Open share, view distance and what small things leave of the sun.
 pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const SAMPLES: u32 = 4;
+/// How far each pixel has come since the last picture, how much of the history holds, and distance.
+/// For things that move by themselves how far they have come and the distance they had.
+pub(super) const WAY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// What has added up, and how much that is.
+pub(super) const HISTORY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Samples that a pixel of the scene has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Sampling {
+    #[default]
+    Four,
+    /// In a different place for each picture, and pictures add up.
+    One,
+}
+
+impl Sampling {
+    pub(super) const fn count(self) -> u32 {
+        match self {
+            Self::Four => SAMPLES,
+            Self::One => 1,
+        }
+    }
+}
+
+/// Something for each [`Sampling`], made when it is first needed.
+pub(super) struct Each<T> {
+    now: Sampling,
+    made: [Option<T>; 2],
+}
+
+impl<T> Default for Each<T> {
+    fn default() -> Self {
+        Self {
+            now: Sampling::default(),
+            made: [None, None],
+        }
+    }
+}
+
+impl<T> Each<T> {
+    /// Switches to one of them.
+    pub(super) const fn set(&mut self, sampling: Sampling) {
+        self.now = sampling;
+    }
+
+    pub(super) const fn sampling(&self) -> Sampling {
+        self.now
+    }
+
+    pub(super) fn get(&self) -> Option<&T> {
+        self.made[self.now as usize].as_ref()
+    }
+
+    /// Makes the present one if that has not happened yet.
+    pub(super) fn need(&mut self, make: impl FnOnce(Sampling) -> T) -> &T {
+        let now = self.now;
+        self.made[now as usize].get_or_insert_with(|| make(now))
+    }
+
+    /// Whether there is one for either.
+    pub(super) fn is_used(&self) -> bool {
+        self.made.iter().any(Option::is_some)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Layouts {
@@ -35,30 +99,36 @@ pub(super) struct Layouts {
     /// Just the globals. The depth pass cannot read the occlusion that is made from it.
     pub globals: wgpu::BindGroupLayout,
     pub world: wgpu::BindGroupLayout,
-    pub distance: wgpu::BindGroupLayout,
+    /// For each [`Sampling`], like all others here that read what the scene pass draws to.
+    pub distance: [wgpu::BindGroupLayout; 2],
     /// Distances, each level of what [`Pipelines::nearest`] makes of them, and the globals.
     pub nearest: wgpu::BindGroupLayout,
     pub occlusion: wgpu::BindGroupLayout,
     pub blur: wgpu::BindGroupLayout,
-    pub resolve: wgpu::BindGroupLayout,
+    pub resolve: [wgpu::BindGroupLayout; 2],
     pub bloom: wgpu::BindGroupLayout,
     pub present: wgpu::BindGroupLayout,
     /// The material of a model part, and as much of it as a depth pass needs.
     pub finish: wgpu::BindGroupLayout,
     pub holes: wgpu::BindGroupLayout,
+    /// What the nodes of a material can change without other shaders.
+    pub values: wgpu::BindGroupLayout,
     /// The shape of a ground, and the same together with its layers.
     pub land_shape: wgpu::BindGroupLayout,
     pub land: wgpu::BindGroupLayout,
     /// The same for ground that comes in tiles.
     pub wide_shape: wgpu::BindGroupLayout,
     pub wide: wgpu::BindGroupLayout,
-    pub mark: wgpu::BindGroupLayout,
+    pub mark: [wgpu::BindGroupLayout; 2],
     /// The look, numbers and order of particles.
     pub puffs: wgpu::BindGroupLayout,
     /// A layer of particles, and what tells which surface each of its pixels lies in front of.
-    pub veil: wgpu::BindGroupLayout,
+    pub veil: [wgpu::BindGroupLayout; 2],
     /// The same with the samples of the scene.
-    pub veiled: wgpu::BindGroupLayout,
+    pub veiled: [wgpu::BindGroupLayout; 2],
+    /// How pictures add up.
+    pub past: wgpu::BindGroupLayout,
+    pub upscale: wgpu::BindGroupLayout,
 }
 
 pub(super) fn layout(
@@ -110,6 +180,10 @@ impl Layouts {
         let layout = |label, types: &[wgpu::BindingType]| {
             layout(device, label, wgpu::ShaderStages::VERTEX_FRAGMENT, types)
         };
+        // In the order of past.wgsl.
+        let mut past = vec![uniform, depth(D2, false)];
+        past.extend([image(D2); 4]);
+        past.extend([filtering, storage]);
         let mut finish = vec![uniform];
         finish.extend([image(D2); 19]);
         finish.extend([filtering; 19]);
@@ -120,13 +194,19 @@ impl Layouts {
         wide.extend([image(D2Array); 3]);
         wide.extend([image(D2); 2 * MAX_GROUND_LAYERS]);
         let plain = |multisampled| texture(float(false), D2, multisampled);
-        let veiled = [
-            uniform,
-            plain(false),
-            depth(D2, false),
-            depth(D2, true),
-            plain(true),
-        ];
+        // With several samples, and with one.
+        let both = |label, types: &dyn Fn(bool) -> Vec<wgpu::BindingType>| {
+            [true, false].map(|several| layout(label, &types(several)))
+        };
+        let veiled = |several| {
+            vec![
+                uniform,
+                plain(false),
+                depth(D2, false),
+                depth(D2, several),
+                plain(several),
+            ]
+        };
         Self {
             caster: layout("light", &[uniform]),
             kept: layout("kept shadows", &[uniform, depth(D2, false)]),
@@ -170,7 +250,7 @@ impl Layouts {
                 "world",
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
-            distance: layout("distance", &[uniform, depth(D2, true)]),
+            distance: both("distance", &|several| vec![uniform, depth(D2, several)]),
             nearest: {
                 let level = wgpu::BindingType::StorageTexture {
                     access: wgpu::StorageTextureAccess::WriteOnly,
@@ -187,7 +267,7 @@ impl Layouts {
                 layout("occlusion", &types)
             },
             blur: layout("blur", &[image(D2)]),
-            resolve: layout("resolve", &[texture(float(false), D2, true), uniform]),
+            resolve: both("resolve", &|several| vec![plain(several), uniform]),
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
@@ -203,20 +283,39 @@ impl Layouts {
             ),
             finish: layout("finish", &finish),
             holes: layout("holes", &[uniform, image(D2), filtering]),
+            values: layout(
+                "graph values",
+                &[wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                }],
+            ),
             land_shape: layout("ground shape", &land[..2]),
             land: layout("ground", &land),
             wide_shape: layout("wide ground shape", &wide[..2]),
             wide: layout("wide ground", &wide),
-            mark: layout(
-                "mark",
-                &[uniform, depth(D2, true), uniform, image(D2), filtering],
-            ),
+            mark: both("mark", &|several| {
+                vec![uniform, depth(D2, several), uniform, image(D2), filtering]
+            }),
             puffs: layout(
                 "particles",
                 &[uniform, storage, storage, image(D2), depth(D2, false)],
             ),
-            veil: layout("veil", &veiled[..4]),
-            veiled: layout("veiled", &veiled),
+            veil: both("veil", &|several| veiled(several)[..4].to_vec()),
+            veiled: both("veiled", &veiled),
+            past: layout("past", &past),
+            upscale: layout(
+                "upscale",
+                &[
+                    uniform,
+                    plain(false),
+                    plain(false),
+                    image(D2),
+                    filtering,
+                    storage,
+                ],
+            ),
         }
     }
 }
@@ -358,18 +457,33 @@ pub(super) struct Pipelines {
     pub shrink: wgpu::RenderPipeline,
     pub grow: wgpu::RenderPipeline,
     pub present: wgpu::RenderPipeline,
+    /// What pictures that add up need in place of `resolve`.
+    pub adding: Option<Adding>,
+}
+
+pub(super) struct Adding {
+    /// Where blades of grass were in the last picture.
+    pub blade: wgpu::RenderPipeline,
+    pub past: wgpu::RenderPipeline,
+    pub upscale: wgpu::RenderPipeline,
 }
 
 macro_rules! wgsl {
     ($($file:literal),+) => { concat!($(include_str!(concat!("../../shaders/scene/", $file)), "\n"),+) };
 }
 
-/// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 33] = [
+/// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
+pub(super) const SHADERS: [(&str, &str); 36] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
-    ("eyes tiles", wgsl!("stops.wgsl", "eyes_tiles.wgsl")),
+    (
+        "eyes tiles",
+        wgsl!("stops.wgsl", "eyes_rule.wgsl", "eyes_tiles.wgsl"),
+    ),
     ("eyes soften", wgsl!("eyes_soften.wgsl")),
-    ("eyes adapt", wgsl!("stops.wgsl", "eyes_adapt.wgsl")),
+    (
+        "eyes adapt",
+        wgsl!("stops.wgsl", "eyes_rule.wgsl", "eyes_adapt.wgsl"),
+    ),
     ("mist deep", wgsl!("mist_deep.wgsl")),
     (
         "mist",
@@ -397,7 +511,38 @@ pub(super) const SHADERS: [(&str, &str); 33] = [
             "mirrors.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
+            "blade.wgsl",
             "scene.wgsl"
+        ),
+    ),
+    (
+        "moved",
+        wgsl!(
+            "globals.wgsl",
+            "lens.wgsl",
+            "sway.wgsl",
+            "blade.wgsl",
+            "way.wgsl",
+            "moved.wgsl"
+        ),
+    ),
+    (
+        "past",
+        wgsl!(
+            "globals.wgsl",
+            "lens.wgsl",
+            "fullscreen.wgsl",
+            "light_scale.wgsl",
+            "past.wgsl"
+        ),
+    ),
+    (
+        "upscale",
+        wgsl!(
+            "globals.wgsl",
+            "fullscreen.wgsl",
+            "light_scale.wgsl",
+            "upscale.wgsl"
         ),
     ),
     (
@@ -555,6 +700,9 @@ pub(super) const SHADERS: [(&str, &str); 33] = [
             "packed.wgsl",
             "material.wgsl",
             "sway.wgsl",
+            "relief.wgsl",
+            "graph.wgsl",
+            "graph_none.wgsl",
             "model.wgsl"
         ),
     ),
@@ -599,17 +747,79 @@ pub(super) const SHADERS: [(&str, &str); 33] = [
     ),
 ];
 
-fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {
+/// What comes before and after the text of a material made of nodes: in the shader for colours, and
+/// in those for depth with each [`Sampling`].
+pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
+    macro_rules! depth {
+        ($samples:literal) => {
+            [
+                wgsl!(
+                    $samples,
+                    "globals.wgsl",
+                    "packed.wgsl",
+                    "material.wgsl",
+                    "sway.wgsl",
+                    "relief.wgsl",
+                    "graph.wgsl"
+                ),
+                wgsl!("way.wgsl", "graph_depth.wgsl"),
+            ]
+        };
+    }
+    [
+        [
+            wgsl!(
+                "globals.wgsl",
+                "stored.wgsl",
+                "air.wgsl",
+                "lens.wgsl",
+                "probes.wgsl",
+                "lamps.wgsl",
+                "light.wgsl",
+                "mirrors.wgsl",
+                "decals.wgsl",
+                "packed.wgsl",
+                "material.wgsl",
+                "sway.wgsl",
+                "relief.wgsl",
+                "graph.wgsl"
+            ),
+            wgsl!("model.wgsl"),
+        ],
+        depth!("samples.wgsl"),
+        depth!("single.wgsl"),
+    ]
+}
+
+/// The modules that read or draw to what the scene pass does.
+const SAMPLED: [&str; 8] = [
+    "scene",
+    "cutout",
+    "veil",
+    "veiled",
+    "veil depth",
+    "marks",
+    "distance",
+    "resolve",
+];
+
+fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(name),
-        source: wgpu::ShaderSource::Wgsl(source(name).into()),
+        source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
     })
 }
 
 /// The text of a module in [`SHADERS`].
-pub(super) fn source(name: &str) -> &'static str {
+pub(super) fn source(sampling: Sampling, name: &str) -> String {
     let found = SHADERS.iter().find(|(label, _)| *label == name);
-    found.unwrap_or_else(|| panic!("no shader {name}")).1
+    let text = found.unwrap_or_else(|| panic!("no shader {name}")).1;
+    let first = match sampling {
+        _ if !SAMPLED.contains(&name) => "",
+        Sampling::Four => wgsl!("samples.wgsl"),
+        Sampling::One => wgsl!("single.wgsl"),
+    };
+    [first, text].concat()
 }
 
 // Depth is reversed: one at the near plane, zero at infinity.
@@ -665,12 +875,22 @@ fn mark_depth(stage: Stage) -> Option<wgpu::DepthStencilState> {
     depth_state(false, if seen { GreaterEqual } else { Always })
 }
 
+/// What draws the shape for an outline reads. With one sample for each pixel the shape has more than
+/// the scene, so it cannot be drawn against its depth and looks that up.
+const fn shape_layout(layouts: &Layouts, sampling: Sampling) -> &wgpu::BindGroupLayout {
+    match sampling {
+        Sampling::Four => &layouts.globals,
+        Sampling::One => &layouts.distance[1],
+    }
+}
+
 impl Pipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
         light: wgpu::TextureFormat,
         target: wgpu::TextureFormat,
+        sampling: Sampling,
     ) -> Self {
         let [
             scene,
@@ -695,7 +915,7 @@ impl Pipelines {
             "present",
             "sun kept",
         ]
-        .map(|name| module(device, name));
+        .map(|name| module(device, sampling, name));
 
         use wgpu::VertexStepMode::{Instance, Vertex};
         const fn stride<T>() -> u64 {
@@ -737,13 +957,18 @@ impl Pipelines {
             blend: None,
             // The depth pass has already kept the nearest surface.
             depth: depth(false, wgpu::CompareFunction::GreaterEqual),
-            samples: SAMPLES,
+            samples: sampling.count(),
             cull: None,
             front: wgpu::FrontFace::Ccw,
             switches: &[],
             wire: false,
         };
-        let full = |label, layout, module, fragment, format, blend| {
+        let full = |label: &str,
+                    layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    fragment: &str,
+                    format: wgpu::TextureFormat,
+                    blend: Option<wgpu::BlendState>| {
             Recipe {
                 label,
                 layouts: &[layout],
@@ -763,12 +988,42 @@ impl Pipelines {
             }
             .build(device)
         };
+        let adding = || {
+            let [moved, past, upscale] =
+                ["moved", "past", "upscale"].map(|name| module(device, sampling, name));
+            Adding {
+                blade: Recipe {
+                    label: "way of grass",
+                    layouts: &[&layouts.globals],
+                    module: &moved,
+                    vertex: "vs_blade",
+                    fragment: Some("fs_moved"),
+                    buffers: &blades,
+                    strip: true,
+                    format: WAY,
+                    depth: depth(false, wgpu::CompareFunction::Equal),
+                    ..mesh.clone()
+                }
+                .build(device),
+                past: full("past", &layouts.past, &past, "fs_past", WAY, None),
+                upscale: full(
+                    "upscale",
+                    &layouts.upscale,
+                    &upscale,
+                    "fs_upscale",
+                    HISTORY,
+                    None,
+                ),
+            }
+        };
+        let one = sampling == Sampling::One;
         let filled =
             depth_state(true, wgpu::CompareFunction::Always).map(|state| wgpu::DepthStencilState {
                 format: SHADOW,
                 ..state
             });
         Self {
+            adding: one.then(adding),
             keep: Recipe {
                 label: "kept shadows",
                 layouts: &[&layouts.kept],
@@ -818,7 +1073,7 @@ impl Pipelines {
             shape: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
                 Recipe {
                     label: "mesh shape",
-                    layouts: &[&layouts.globals],
+                    layouts: &[shape_layout(layouts, sampling)],
                     vertex: "vs_depth",
                     fragment: Some(if stage == Stage::MarkAll {
                         "fs_mark_all"
@@ -827,7 +1082,8 @@ impl Pipelines {
                     }),
                     format: MASK,
                     blend: mark_blend(stage),
-                    depth: mark_depth(stage),
+                    depth: mark_depth(stage).filter(|_| !one),
+                    samples: SAMPLES,
                     ..mesh.clone()
                 }
                 .build(device)
@@ -870,7 +1126,7 @@ impl Pipelines {
             mesh: with_and_without(&mesh, device),
             distance: full(
                 "distance",
-                &layouts.distance,
+                &layouts.distance[sampling as usize],
                 &distance,
                 "fs_distance",
                 DISTANCE,
@@ -909,7 +1165,7 @@ impl Pipelines {
             ),
             resolve: full(
                 "resolve",
-                &layouts.resolve,
+                &layouts.resolve[sampling as usize],
                 &resolve,
                 "fs_resolve",
                 light,
@@ -952,7 +1208,7 @@ impl Pipelines {
 }
 
 /// Which sides of a triangle show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Faces {
     pub both: bool,
     /// The transform turns triangles inside out.
@@ -960,7 +1216,7 @@ pub(super) struct Faces {
 }
 
 /// What sets the pipelines of one model part apart from those of another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ModelKey {
     /// The bits of `features` in model.wgsl.
     pub features: u32,
@@ -969,6 +1225,24 @@ pub(super) struct ModelKey {
     /// Its texture has holes.
     pub cut: bool,
     pub faces: Faces,
+    pub graph: GraphKey,
+}
+
+/// Which nodes a material is made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct GraphKey {
+    /// Zero for the materials that come with models.
+    pub module: u32,
+    /// They move points or cut holes, so passes without colours need them too.
+    pub shapes: bool,
+}
+
+/// The shaders of a material made of nodes.
+#[derive(Clone)]
+pub(super) struct GraphModules {
+    pub model: wgpu::ShaderModule,
+    /// For each [`Sampling`]. They also find how far things have come.
+    pub depth: [wgpu::ShaderModule; 2],
 }
 
 /// The passes that draw models.
@@ -982,20 +1256,30 @@ pub(super) enum Stage {
     /// All of the shape for an outline, and what is seen of it.
     MarkAll,
     MarkSeen,
+    /// Where it was in the last picture.
+    Moved,
 }
 
 /// Shares of a pixel that a shape covers, and that is seen of it.
 pub(super) const MASK: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+
+/// What names a pipeline of a model.
+type Made = (Stage, Sampling, ModelKey);
 
 /// Pipelines for models, made when a model first needs them, and what turns pictures into
 /// textures. Copies share what one of them has made, also on other threads.
 #[derive(Clone)]
 pub(super) struct ModelPipelines {
     model: wgpu::ShaderModule,
-    cutout: wgpu::ShaderModule,
+    /// For each [`Sampling`].
+    cutout: [wgpu::ShaderModule; 2],
+    moved: wgpu::ShaderModule,
     bloom: wgpu::ShaderModule,
     light: wgpu::TextureFormat,
-    made: Arc<Mutex<BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>>>,
+    made: Arc<Mutex<BTreeMap<Made, wgpu::RenderPipeline>>>,
+    graphs: Arc<Mutex<BTreeMap<u32, GraphModules>>>,
+    /// Whether pictures have one sample for each pixel.
+    one: Arc<AtomicBool>,
     /// What the last picture did without. New models get pipelines for that as well.
     without: Arc<AtomicU32>,
     /// Average a texture into the next level, in linear light, sRGB and that of the scene.
@@ -1007,6 +1291,9 @@ pub(super) struct ModelPipelines {
 const BLENDED: u32 = 4;
 const THROUGH: u32 = 256;
 const UNLIT: u32 = 8;
+const RELIEF: u32 = 1;
+const TANGENTS: u32 = 2;
+const GRAPH: u32 = 2048;
 
 /// Bits of `without` in light.wgsl.
 pub(super) mod without {
@@ -1030,11 +1317,14 @@ impl ModelPipelines {
         light: wgpu::TextureFormat,
     ) -> Self {
         let mut out = Self {
-            model: module(device, "model"),
-            cutout: module(device, "cutout"),
-            bloom: module(device, "bloom"),
+            model: module(device, Sampling::Four, "model"),
+            cutout: [Sampling::Four, Sampling::One].map(|s| module(device, s, "cutout")),
+            moved: module(device, Sampling::One, "moved"),
+            bloom: module(device, Sampling::Four, "bloom"),
             light,
             made: Arc::default(),
+            graphs: Arc::default(),
+            one: Arc::default(),
             without: Arc::new(AtomicU32::new(without::SPECIAL_LAMPS | without::DECALS)),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1092,6 +1382,27 @@ impl ModelPipelines {
         self.without.store(without, Ordering::Relaxed);
     }
 
+    pub(super) fn set_sampling(&self, sampling: Sampling) {
+        self.one.store(sampling == Sampling::One, Ordering::Relaxed);
+    }
+
+    fn sampling(&self) -> Sampling {
+        if self.one.load(Ordering::Relaxed) {
+            Sampling::One
+        } else {
+            Sampling::Four
+        }
+    }
+
+    /// Names a pipeline by what makes a difference to it.
+    fn name(&self, stage: Stage, key: ModelKey) -> Made {
+        let sampling = match stage {
+            Stage::Shadow => Sampling::Four,
+            _ => self.sampling(),
+        };
+        (stage, sampling, Self::relevant(stage, key))
+    }
+
     /// The key of the pipeline that has only what the picture needs.
     pub(super) fn fitted(&self, key: ModelKey) -> ModelKey {
         let mut without = self.without.load(Ordering::Relaxed);
@@ -1103,6 +1414,7 @@ impl ModelPipelines {
 
     /// Those of `keys` that have no fitted pipeline to draw the scene with yet, each once.
     pub(super) fn missing(&self, keys: impl Iterator<Item = ModelKey>) -> Vec<ModelKey> {
+        let sampling = self.sampling();
         let made = self.made();
         let (mut last, mut out) = (None, Vec::new());
         for key in keys {
@@ -1111,7 +1423,7 @@ impl ModelPipelines {
                 continue;
             }
             let fitted = Self::relevant(Stage::Scene, self.fitted(key));
-            if !made.contains_key(&(Stage::Scene, fitted)) && !out.contains(&fitted) {
+            if !made.contains_key(&(Stage::Scene, sampling, fitted)) && !out.contains(&fitted) {
                 out.push(fitted);
             }
         }
@@ -1122,6 +1434,11 @@ impl ModelPipelines {
     const fn relevant(stage: Stage, key: ModelKey) -> ModelKey {
         let features = match stage {
             Stage::Scene => key.features,
+            // Edges show what moves points.
+            Stage::Wire => key.features & GRAPH,
+            Stage::Moved => 0,
+            // Holes may come from the way a relief bends.
+            _ if key.graph.shapes && key.cut => key.features & (RELIEF | TANGENTS),
             _ => 0,
         };
         let without = match stage {
@@ -1139,18 +1456,40 @@ impl ModelPipelines {
         ModelKey {
             features,
             without,
-            cut: key.cut && !matches!(stage, Stage::Wire),
+            cut: key.cut && !matches!(stage, Stage::Wire | Stage::Moved),
             faces,
+            graph: match stage {
+                Stage::Scene | Stage::Wire => key.graph,
+                _ if key.graph.shapes => key.graph,
+                _ => GraphKey {
+                    module: 0,
+                    shapes: false,
+                },
+            },
+        }
+    }
+
+    pub(super) fn add_graph(&self, id: u32, modules: GraphModules) {
+        let mut graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+        graphs.insert(id, modules);
+    }
+
+    /// Drops the shaders and pipelines of all others.
+    pub(super) fn keep_graphs(&self, used: &BTreeSet<u32>) {
+        let mut graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = graphs.len();
+        graphs.retain(|id, _| used.contains(id));
+        if graphs.len() < before {
+            let kept = |key: &ModelKey| key.graph.module == 0 || used.contains(&key.graph.module);
+            self.made().retain(|(.., key), _| kept(key));
         }
     }
 
     pub(super) fn get(&self, stage: Stage, key: ModelKey) -> Option<wgpu::RenderPipeline> {
-        self.made()
-            .get(&(stage, Self::relevant(stage, key)))
-            .cloned()
+        self.made().get(&self.name(stage, key)).cloned()
     }
 
-    fn made(&self) -> MutexGuard<'_, BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>> {
+    fn made(&self) -> MutexGuard<'_, BTreeMap<Made, wgpu::RenderPipeline>> {
         self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1161,10 +1500,11 @@ impl ModelPipelines {
         stage: Stage,
         key: ModelKey,
     ) {
-        let key = Self::relevant(stage, key);
-        if self.made().contains_key(&(stage, key)) {
+        let name = self.name(stage, key);
+        if self.made().contains_key(&name) {
             return;
         }
+        let (_, sampling, key) = name;
         use wgpu::VertexStepMode::{Instance, Vertex};
         let buffer = |array_stride, step_mode, attributes| wgpu::VertexBufferLayout {
             array_stride,
@@ -1195,10 +1535,26 @@ impl ModelPipelines {
             ("features", f64::from(key.features)),
             ("without", f64::from(key.without)),
         ];
+        let nodes = match key.graph.module {
+            0 => None,
+            id => {
+                let graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(modules) = graphs.get(&id) else {
+                    return;
+                };
+                Some(modules.clone())
+            }
+        };
+        let whole = [
+            &layouts.frame,
+            &layouts.world,
+            &layouts.finish,
+            &layouts.values,
+        ];
         let scene = Recipe {
             label: "models",
-            layouts: &[&layouts.frame, &layouts.world, &layouts.finish],
-            module: &self.model,
+            layouts: &whole[..3 + usize::from(nodes.is_some())],
+            module: nodes.as_ref().map_or(&self.model, |nodes| &nodes.model),
             vertex: "vs_model",
             fragment: Some("fs_model"),
             buffers: &buffers,
@@ -1213,28 +1569,64 @@ impl ModelPipelines {
             } else {
                 depth_state(false, GreaterEqual)
             },
-            samples: SAMPLES,
+            samples: sampling.count(),
             cull: (!key.faces.both).then_some(wgpu::Face::Back),
             front,
             switches: &switches,
             wire: false,
         };
+        let one = sampling == Sampling::One;
         let first = match stage {
             Stage::Shadow => &layouts.caster,
+            Stage::MarkAll | Stage::MarkSeen => shape_layout(layouts, sampling),
             _ => &layouts.globals,
         };
+        let reliefs = [("features", f64::from(key.features))];
         let holed = [first, &layouts.holes];
+        let noded = [first, &layouts.finish, &layouts.values];
+        let before = wgpu::vertex_attr_array![9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
+        // Nodes that move points also want to know what is there, which has the places after 0.
+        let was = match nodes {
+            Some(_) => wgpu::vertex_attr_array![12 => Float32x3],
+            None => wgpu::vertex_attr_array![1 => Float32x3],
+        };
+        let moved = [
+            buffers[0].clone(),
+            buffer(12, Vertex, &was),
+            buffers[3].clone(),
+            buffer(size_of::<Placement>() as u64, Instance, &before),
+            buffers[1].clone(),
+            buffers[2].clone(),
+        ];
         let recipe = match stage {
             Stage::Scene => scene,
             Stage::Wire => scene.wire(),
+            Stage::Moved => Recipe {
+                label: "ways of models",
+                layouts: if nodes.is_some() { &noded } else { &holed[..1] },
+                module: (nodes.as_ref()).map_or(&self.moved, |nodes| &nodes.depth[1]),
+                vertex: "vs_moved",
+                fragment: Some("fs_moved"),
+                buffers: if nodes.is_some() { &moved } else { &moved[..4] },
+                format: WAY,
+                blend: None,
+                // The scene pass has left its depth there.
+                depth: depth_state(false, Equal),
+                switches: &[],
+                ..scene
+            },
             _ => Recipe {
                 label: match stage {
                     Stage::Shadow => "model shadows",
                     Stage::Depth => "model depth",
                     _ => "model shape",
                 },
-                layouts: &holed[..1 + usize::from(key.cut)],
-                module: &self.cutout,
+                layouts: match nodes {
+                    Some(_) => &noded,
+                    None => &holed[..1 + usize::from(key.cut)],
+                },
+                module: &nodes.as_ref().map_or(&self.cutout, |nodes| &nodes.depth)
+                    [sampling as usize],
                 format: MASK,
                 blend: mark_blend(stage),
                 vertex: match (stage, key.cut) {
@@ -1255,17 +1647,21 @@ impl ModelPipelines {
                 depth: match stage {
                     Stage::Shadow => shadow_state(),
                     Stage::Depth => depth_state(true, Greater),
-                    _ => mark_depth(stage),
+                    _ => mark_depth(stage).filter(|_| !one),
                 },
-                samples: if stage == Stage::Shadow { 1 } else { SAMPLES },
-                switches: &[],
+                samples: match stage {
+                    Stage::Shadow => 1,
+                    Stage::Depth => sampling.count(),
+                    _ => SAMPLES,
+                },
+                switches: if nodes.is_some() { &reliefs } else { &[] },
                 ..scene
             },
         };
         // This takes long, so nobody has to wait for the list meanwhile. Two threads may make the
         // same, and one of them is dropped.
         let built = recipe.build(device);
-        self.made().entry((stage, key)).or_insert(built);
+        self.made().entry(name).or_insert(built);
     }
 
     /// Draws the light of the scene at half the size.
@@ -1376,7 +1772,7 @@ impl GroundPipelines {
         device: &wgpu::Device,
         layouts: &Layouts,
         light: wgpu::TextureFormat,
-        wide: bool,
+        (wide, sampling): (bool, Sampling),
     ) -> Self {
         let (names, shape, whole) = if wide {
             let names = ["wide ground", "wide depth"];
@@ -1384,7 +1780,7 @@ impl GroundPipelines {
         } else {
             (["ground", "land depth"], &layouts.land_shape, &layouts.land)
         };
-        let [ground, depth] = names.map(|name| module(device, name));
+        let [ground, depth] = names.map(|name| module(device, sampling, name));
         let piece = wgpu::vertex_attr_array![0 => Uint32x3];
         let buffers = [wgpu::VertexBufferLayout {
             array_stride: size_of::<Piece>() as u64,
@@ -1402,7 +1798,7 @@ impl GroundPipelines {
             format: light,
             blend: None,
             depth: depth_state(false, wgpu::CompareFunction::GreaterEqual),
-            samples: SAMPLES,
+            samples: sampling.count(),
             cull: None,
             front: wgpu::FrontFace::Ccw,
             switches: &[],
@@ -1464,7 +1860,7 @@ impl GroundPipelines {
             (Stage::Depth, _) => Some(&self.depth),
             (Stage::Scene, _) => Some(&self.scene[decals as usize]),
             (Stage::Wire, _) => self.wire.as_ref(),
-            (Stage::MarkAll | Stage::MarkSeen, _) => None,
+            (Stage::MarkAll | Stage::MarkSeen | Stage::Moved, _) => None,
         }
     }
 }
@@ -1486,13 +1882,14 @@ impl PuffPipelines {
         device: &wgpu::Device,
         layouts: &Layouts,
         light: wgpu::TextureFormat,
+        sampling: Sampling,
     ) -> Self {
-        let puffs = module(device, "puffs");
-        let veil = module(device, "veil");
-        let (veiled, depths) = (module(device, "veiled"), module(device, "veil depth"));
+        let [puffs, veil, veiled, depths] =
+            ["puffs", "veil", "veiled", "veil depth"].map(|name| module(device, sampling, name));
+        let which = sampling as usize;
         let over = Recipe {
             label: "veil",
-            layouts: &[&layouts.veil],
+            layouts: &[&layouts.veil[which]],
             module: &veil,
             vertex: "vs_full",
             fragment: None,
@@ -1501,7 +1898,7 @@ impl PuffPipelines {
             format: light,
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             depth: depth_state(false, wgpu::CompareFunction::Always),
-            samples: SAMPLES,
+            samples: sampling.count(),
             cull: None,
             front: wgpu::FrontFace::Ccw,
             switches: &[],
@@ -1551,7 +1948,7 @@ impl PuffPipelines {
             veils: [[full, full_edges], [half, half_edges]],
             veiled: sizes(Recipe {
                 label: "veiled",
-                layouts: &[&layouts.veiled],
+                layouts: &[&layouts.veiled[which]],
                 module: &veiled,
                 fragment: Some("fs_veiled"),
                 blend: None,
@@ -1561,7 +1958,7 @@ impl PuffPipelines {
             }),
             depths: sizes(Recipe {
                 label: "layer depth",
-                layouts: &[&layouts.distance],
+                layouts: &[&layouts.distance[which]],
                 module: &depths,
                 fragment: Some("fs_cut_to_layer"),
                 blend: None,
@@ -1585,8 +1982,9 @@ impl MarkPipelines {
         device: &wgpu::Device,
         layouts: &Layouts,
         target: wgpu::TextureFormat,
+        sampling: Sampling,
     ) -> Self {
-        let marks = module(device, "marks");
+        let marks = module(device, sampling, "marks");
         let line = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let buffers = [wgpu::VertexBufferLayout {
             array_stride: size_of::<Line>() as u64,
@@ -1595,7 +1993,7 @@ impl MarkPipelines {
         }];
         let lines = Recipe {
             label: "lines",
-            layouts: &[&layouts.mark],
+            layouts: &[&layouts.mark[sampling as usize]],
             module: &marks,
             vertex: "vs_line",
             fragment: Some("fs_line"),

@@ -11,6 +11,8 @@ broadsword-game --level game/levels/gate.bslevel                       play in a
 broadsword-game --level game/levels/gate.bslevel --slot second         continue another saved game
 broadsword-game --level game/levels/gate.bslevel --smoke-frames 300    check without a window
 broadsword-game --level game/levels/gate.bslevel --export out/game     write a package
+broadsword-game --level game/levels/gate.bslevel --language de         play in German
+broadsword-game --level game/levels/gate.bslevel --check-words         look for mistakes in texts
 broadsword-game --level game/levels/gate.bslevel --host                play and let others join
 broadsword-game --level game/levels/gate.bslevel --server              let others join, no window
 broadsword-game --level game/levels/gate.bslevel --join <address>      play in the game of another
@@ -209,7 +211,10 @@ end
   never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
 - `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
 - A sound begins at its `start`. When a cutscene begins or jumps into the middle of one, what is left of it is heard,
-  in the same round if it is an event that loops. While it stands still or goes backwards no sound begins.
+  in the same round if it is an event that loops. While it stands still or goes backwards nothing is heard, and then it
+  goes on where the cutscene is. At another speed sounds are faster and higher or slower and lower, as on a tape, so
+  that words stay with the lips. Unity's Timeline does the same with the speed of a clip. In Unreal's Sequencer the play
+  rate leaves sound waves as fast as they are, and they come out of step.
 - A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
   the same names.
 - What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).
@@ -348,6 +353,13 @@ whole list of what waits in a pause and what goes on.
 says how. `ui.text` and `ui.menu` are short ways to a line of text and a plain list. Pictures are textures
 of the level and fonts are `font` assets. [Overlay](../src/world/overlay.rs) draws all of it.
 
+## Languages
+
+Texts are in `words/<language>.bswords` below the project folder, and files of a language in
+`words/<language>/`; [WORDS.md](../../../../platform/words/docs/WORDS.md) describes both.
+[languages.rs](../src/world/languages.rs) reads them when the project opens and changes them while the
+game runs. Levels do not list them, so players of one game can have different languages.
+
 ## Saved games
 
 `save.set` writes `saves/<slot>.bssave` in `broadsword-games/<game>` below `~/.local/share` or
@@ -466,6 +478,20 @@ Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Crea
 the level editor, or a double click on a `.bsui` file. A script opens one with `ui.open`;
 [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md) has the rest.
 
+## Materials of nodes
+
+A `.bsmat` file ([format](../../../../platform/materials/docs/MATERIALS.md)) says what a surface looks like as nodes with
+wires between them. The level puts one on a model, or in place of the material of a name:
+`model crate material rusty on "Lid"`. What it is an instance of and its pictures are assets of the level as well.
+
+Scripts put another one on with `entity:set_material`, and `entity:set_material_value("rust", 0.8, { seconds = 2 })` changes
+a parameter for this thing alone. All players see that, and saved games keep it. A cutscene has the parameters as values
+such as `material.rust`. A thing that needs its own numbers is drawn by itself, and those with the same ones together.
+
+Its shaders are made on other threads. Until they are there the thing looks as it would without the material, and a
+mistake is said once with the name of its node. While the game runs in Studio, what is changed in the panel of a material
+shows at once, before it is saved.
+
 ## Files for scripts
 
 A script can use only files that the level lists. Those that an object names are listed by themselves.
@@ -481,8 +507,8 @@ plays a level by a list of instructions, without a window and as fast as the com
 testing a game after every change, and for whoever cannot sit in front of it: a program, or a build
 server. A script error or an expectation that is not met ends it with the line, the step and the
 reason. The last line that it prints has a checksum of the world; the same rehearsal gives the same.
-Nothing is saved. The example game has [three](../../../../platform/game-script/examples/key_and_door/rehearsals):
-one that wins, one that loses and tries again, and one for two players over a bad line.
+Nothing is saved. The example game has [four](../../../../platform/game-script/examples/key_and_door/rehearsals):
+one that wins, one that loses and tries again, one for two players over a bad line, and one in German.
 
 There is one instruction on a line. Quotes hold names with spaces together, and `#` begins a remark. A
 step is 1/60 s.
@@ -504,10 +530,13 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
+| `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors` |
+| `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `picture gate.png after 30` | Plays 30 steps with a picture of each, as in a window, and saves the last. With `temporal` smoothing they add up, while a plain `picture` stands alone |
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
@@ -600,6 +629,7 @@ of a game sets both, and so does the command line:
 | Script | Command line | |
 |---|---|---|
 | `game.set_quality("medium")` | `--quality medium` | `low`, `medium`, `high` or `best`. `high` at first |
+| `game.set_smoothing("samples")` | `--smoothing samples` | `temporal` or `samples`, see [below](#smooth-edges). At first, and after `nil`, the quality says it |
 | `game.set_gpu_time(12)` | `--gpu-time 12` | Milliseconds from 1 to 1000. 8 at first, which is half of the time at 60 Hz |
 | `game.set_gpu_time(nil)` | `--gpu-time unlimited` | Every picture has all its pixels |
 
@@ -644,13 +674,25 @@ Where the time goes at three places in that wave and in a level with almost noth
 | Tone and what lies on top | 0.7 | 0.7 | 0.7 | 0.6 |
 | All of it | 13.4 | 11.7 | 14.4 | 2.8 |
 
+### Smooth edges
+
+- `temporal` takes one sample for each pixel, in another place for each picture, and lets pictures add up. When
+  the scene has fewer pixels than the window, it brings back detail that is otherwise lost, on leaves, grass and
+  far floors above all. It takes the card longer.
+- `samples` takes four samples of the edges, and every picture stands alone. It is the sharper one while the
+  camera moves and the scene has all its pixels, and thin wires flicker less. All levels of quality start
+  with it.
+
+[How it works, what it costs and how both compare](../../../../platform/gpu/README.md#smooth-edges-and-pictures-made-larger).
+A game has nothing to do for it. A plain `picture` of a rehearsal always has four samples.
+
 To measure a game of your own, use `measure` with `quality` and `gpu-time` in a [rehearsal](#rehearsals). A
 graphics card lowers its clock when it has little to do, and then the same work takes about twice as long, so
 only compare numbers from the same kind of run.
 
 ## Packages
 
-A package has the levels, exactly the assets they list, `input.toml`, `network.toml` if the game has
+A package has the levels, exactly the assets they list, the languages with their files, `input.toml`, `network.toml` if the game has
 one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
 file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
 those that changed.

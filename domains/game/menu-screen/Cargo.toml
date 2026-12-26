@@ -14,6 +14,7 @@ gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
+words = { path = "../../../platform/words" }
 
 [lints]
 workspace = true

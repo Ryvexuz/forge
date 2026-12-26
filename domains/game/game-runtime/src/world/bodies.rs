@@ -63,12 +63,20 @@ impl std::fmt::Debug for Bodies {
     }
 }
 
+/// Threads that step the physics: half of the computer's, which leaves the rest to drawing and
+/// walkers, and no more than six, past which a large pile gains little. The game is the same with
+/// any number.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |all| (all.get() / 2).clamp(1, 6))
+}
+
 impl Bodies {
     /// `room` is how many there will be, as far as anybody knows.
     pub fn new(gravity: Vec3, room: usize) -> Result<Self, String> {
         let mut config = Config {
             gravity,
             room,
+            threads: threads(),
             ..Config::default()
         };
         config.layers.set(CRUMBS, CHARACTERS, false);
@@ -805,6 +813,7 @@ impl Bodies {
         self.limps.after_step(&mut self.physics);
         self.breaking.step(&mut self.physics, seconds)?;
         let broke = self.breaking.broke().iter().map(|broke| broke.entity);
+        let broke = broke.chain(self.breaking.came_apart());
         self.joints.after_step(&self.physics, broke);
         Ok(out)
     }

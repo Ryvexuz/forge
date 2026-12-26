@@ -80,11 +80,13 @@ pub(super) fn gathered(all: &[Rect], size: u32) -> Vec<Rect> {
 /// Everything in the maps that does not move, by names that change when it does.
 #[derive(Clone, Default)]
 pub(super) struct Still {
-    pub models: Vec<(ModelId, Rows)>,
+    pub models: Vec<Name>,
     pub grounds: Vec<(GroundId, u64)>,
     pub plants: Vec<Patch>,
 }
 
+/// A model, where it is, and what else its shadow depends on.
+pub(super) type Name = (ModelId, Rows, u64);
 /// Where something is, and how far it goes.
 pub(super) type Ball = (Vec3, f32);
 /// A patch of plants, and the model that casts their shadow.
@@ -158,9 +160,13 @@ impl Kept {
         if self.still.models != still.models {
             let now = models();
             let old = self.still.models.iter().zip(&self.models);
-            let old = old.map(|((id, at), ball)| ((*id, at.map(|r| r.map(f32::to_bits))), *ball));
+            let old = old.map(|((id, at, more), ball)| {
+                ((*id, at.map(|r| r.map(f32::to_bits)), *more), *ball)
+            });
             let new = still.models.iter().zip(&now);
-            let new = new.map(|((id, at), ball)| ((*id, at.map(|r| r.map(f32::to_bits))), *ball));
+            let new = new.map(|((id, at, more), ball)| {
+                ((*id, at.map(|r| r.map(f32::to_bits)), *more), *ball)
+            });
             places.extend(changed(old, new));
             self.models = now;
         }
@@ -226,6 +232,20 @@ impl Kept {
             places: gathered(&rects, size),
         }
     }
+}
+
+/// The names of the still models of a frame. What a material made of nodes does to a shadow is in them.
+pub(super) fn named(placed: &[Placed], solids: &[Drawn]) -> Vec<Name> {
+    let mut stamps: HashMap<u32, u64> = HashMap::new();
+    for part in solids.iter().filter(|part| part.still && part.stamp != 0) {
+        let all = stamps.entry(part.of).or_default();
+        // In whichever order they come.
+        *all = all.wrapping_add(part.stamp);
+    }
+    let still = (0..).zip(placed).filter(|(_, p)| p.still && p.visible);
+    still
+        .map(|(at, p)| (p.model, p.transform, stamps.get(&at).copied().unwrap_or(0)))
+        .collect()
 }
 
 /// Balls around the still models of a frame. Those of which nothing casts a shadow have none.
@@ -361,7 +381,7 @@ mod tests {
         let at = |x: f32| {
             let mut rows = IDENTITY;
             rows[0][3] = x;
-            (ModelId::test(0), rows)
+            (ModelId::test(0), rows, 0)
         };
         let still = |all: &[f32]| Still {
             models: all.iter().map(|x| at(*x)).collect(),

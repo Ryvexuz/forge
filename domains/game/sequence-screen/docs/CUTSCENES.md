@@ -122,9 +122,39 @@ Every command is also in a menu, and everything that can be seen on the timeline
   Colours have a colour field in the properties, and `visible`, `light` and `effect` a switch. Both make keys at the
   playhead. The keys of a switch hold until the next one.
 - Fade, bars and lines show while you look through the camera of the cutscene.
+- A line, and the name of who says it, can be a [text of the game's languages](../../../../platform/words/docs/WORDS.md):
+  **Text Key** and **Name Key** in the properties choose one. The timeline then shows the key, and the 3D view the line in
+  the **Player's Language** of the level.
 - Sounds that come from a role are heard from there, by whoever looks at the level or by the camera of the cutscene.
   Echoes and walls in between are left to the game.
 
 ## How fast it is
 
-Measured with `examples/sequence_bench.rs`; the numbers are at the end of this file.
+Measured with `examples/sequence_bench.rs` on a cutscene of 200 roles with 48,600 keys, a file of 3.2 MB, in a window of
+1920 × 1080 points. A number is a whole frame of the panel on one thread, without drawing its triangles. It is a release
+build on a laptop (Ryzen 7 7445HS) that built other things at the same time, on 25 December 2026. Each cell has the
+lowest and the highest of three runs.
+
+| | Middle, ms | 99 of 100, ms | Slowest, ms |
+|---|---|---|---|
+| First frames | 3.9 to 8.7 |  | 9.2 to 13.4 |
+| Nothing happens | 5.2 to 5.4 | 8.4 to 8.9 | 8.8 to 9.7 |
+| The pointer goes over the tracks | 4.4 to 5.5 | 7.1 to 9.5 | 9.4 to 10.6 |
+| Scrolling through the tracks | 5.0 to 5.5 | 7.5 to 9.8 | 8.7 to 12.7 |
+| Zooming in and out | 2.3 to 2.4 | 4.0 to 6.7 | 6.4 to 7.3 |
+| Opening all tracks | 2.5 to 2.9 |  | 3.9 to 6.8 |
+| Scrolling with all tracks open | 2.7 to 3.9 | 4.5 to 9.1 | 5.6 to 20.6 |
+| Playing | 2.8 to 5.1 | 4.5 to 10.9 | 4.8 to 18.2 |
+| Dragging the playhead | 2.2 to 5.9 | 4.2 to 7.8 | 4.8 to 9.6 |
+| Choosing everything | 3.0 to 17.4 |  | 7.6 to 39.0 |
+| Moving everything by a frame | 14.1 to 29.8 | 17.8 to 43.3 | 20.3 to 47.3 |
+| Undoing and redoing that | 4.6 to 10.0 | 7.2 to 14.0 | 7.7 to 14.1 |
+| Opening the curves of everything | 11.9 to 29.2 |  | 15.1 to 31.4 |
+| The curves of everything | 13.2 to 21.4 | 18.6 to 35.1 | 20.8 to 37.2 |
+| Nothing chosen | 12.3 to 17.2 | 15.0 to 21.1 | 15.1 to 23.3 |
+
+A frame at 60 pictures a second has 16.7 ms. Only what touches all 48,600 keys at once goes over that often. Scrolling
+and playing had a single frame over it in one run each. Opening the file took 25 to 42 ms.
+
+Saving took 0.8 to 4.5 s, and the window waits for it. That was the disk: it was so busy that writing 3.2 MB of
+nothing and waiting until they are safe took 2.2 to 6.9 s in the same minutes.

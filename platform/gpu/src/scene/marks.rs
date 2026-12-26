@@ -1,6 +1,6 @@
 //! Lines, grids and outlines over the finished picture.
 use super::light::View;
-use super::pipelines::{Layouts, MASK, MarkPipelines, SAMPLES};
+use super::pipelines::{Each, Layouts, MASK, MarkPipelines, SAMPLES, Sampling};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Grid, Line, Outline, Vec3, dot, sub};
 use crate::GpuContext;
@@ -51,11 +51,11 @@ impl Mask {
         }
     }
 
-    /// Starts to draw a shape against the depth of the scene.
+    /// Starts to draw a shape against the depth of the scene, if that has as many samples.
     pub(super) fn begin<'a>(
         &self,
         encoder: &'a mut wgpu::CommandEncoder,
-        depth: &wgpu::TextureView,
+        depth: Option<&wgpu::TextureView>,
     ) -> wgpu::RenderPass<'a> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shape"),
@@ -68,8 +68,8 @@ impl Mask {
                     store: wgpu::StoreOp::Discard,
                 },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
+            depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
                 depth_ops: None,
                 stencil_ops: None,
             }),
@@ -128,7 +128,7 @@ pub(super) fn covered(
 /// Draws the marks of a frame.
 pub(super) struct Marks {
     /// Made with the first mark.
-    pipelines: Option<MarkPipelines>,
+    pipelines: Each<MarkPipelines>,
     format: wgpu::TextureFormat,
     lines: Stream,
     /// One for each kind of mark in a frame.
@@ -136,13 +136,17 @@ pub(super) struct Marks {
 }
 
 impl Marks {
-    pub(super) const fn new(format: wgpu::TextureFormat) -> Self {
+    pub(super) fn new(format: wgpu::TextureFormat) -> Self {
         Self {
-            pipelines: None,
+            pipelines: Each::default(),
             format,
             lines: Stream::new("lines"),
             settings: Vec::new(),
         }
+    }
+
+    pub(super) const fn set_sampling(&mut self, sampling: Sampling) {
+        self.pipelines.set(sampling);
     }
 
     /// Uploads one set of settings and binds it.
@@ -172,7 +176,7 @@ impl Marks {
         bind(
             &ctx.device,
             "mark",
-            &layouts.mark,
+            &layouts.mark[self.pipelines.sampling() as usize],
             &[
                 canvas.globals.as_entire_binding(),
                 TextureView(canvas.depth),
@@ -210,7 +214,7 @@ impl Marks {
         let format = self.format;
         let pipelines = self
             .pipelines
-            .get_or_insert_with(|| MarkPipelines::new(&ctx.device, layouts, format));
+            .need(|sampling| MarkPipelines::new(&ctx.device, layouts, format, sampling));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lines"),
             color_attachments: &[Some(color_target(canvas.target, wgpu::LoadOp::Load))],
@@ -252,7 +256,7 @@ impl Marks {
         let format = self.format;
         let pipelines = self
             .pipelines
-            .get_or_insert_with(|| MarkPipelines::new(&ctx.device, layouts, format));
+            .need(|sampling| MarkPipelines::new(&ctx.device, layouts, format, sampling));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("outline"),
             color_attachments: &[Some(color_target(canvas.target, wgpu::LoadOp::Load))],
@@ -292,8 +296,8 @@ mod tests {
 
     #[test]
     fn the_shader_has_the_same_layout() {
-        let source = super::super::pipelines::source("marks");
-        let module = wgpu::naga::front::wgsl::parse_str(source).expect("marks");
+        let source = super::super::pipelines::source(Sampling::Four, "marks");
+        let module = wgpu::naga::front::wgsl::parse_str(&source).expect("marks");
         let span = module.types.iter().find_map(|(_, t)| match &t.inner {
             wgpu::naga::TypeInner::Struct { span, .. } if t.name.as_deref() == Some("Mark") => {
                 Some(*span as usize)

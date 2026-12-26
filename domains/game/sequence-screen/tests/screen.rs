@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use game_audio::{AudioEngine, EngineConfig};
 use sequence::{
@@ -14,6 +15,7 @@ use studio_ui::accesskit::{Action, Role, Toggled};
 use studio_ui::egui::Event;
 use studio_ui::harness::{Harness, Node};
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Theme, pos2, vec2};
+use words::{Book, Table};
 
 struct Folder(PathBuf);
 
@@ -205,6 +207,9 @@ fn open_with(folder: &Folder, size: [f32; 2], scale: f32) -> Screen {
     let sequences = known(&[PATH, "scenes/end.bsseq"]);
     let sounds = known(&["sounds/bell.wav"]);
     let prefabs = known(&["soldier"]);
+    let texts = r#"{ "format": "game-words", "version": 1, "language": "en", "source": true,
+        "texts": { "guard": "Guard", "guard.halt": "Halt! Who goes there?" } }"#;
+    let words = Arc::new(Book::new([Table::from_json(texts).unwrap()]).unwrap());
     Harness::with(size, scale, Theme::Dark, state, move |ui, state| {
         let mut around = Around {
             stage: &mut state.level,
@@ -212,6 +217,7 @@ fn open_with(folder: &Folder, size: [f32; 2], scale: f32) -> Screen {
                 sequences: &sequences,
                 sounds: &sounds,
                 prefabs: &prefabs,
+                words: Some(&words),
                 ..Files::default()
             },
             active: true,
@@ -1210,6 +1216,38 @@ fn a_clip_says_what_is_around_it() {
         undo(&mut h);
     }
     assert_eq!(film(&h), scene());
+}
+
+#[test]
+fn a_line_can_be_a_text_of_the_languages() {
+    let folder = folder("keyed-line", &scene());
+    let mut h = open(&folder);
+    let line = |h: &Screen| film(h).lines[0].clone();
+    let live = |key: &str| words::live(key, &BTreeMap::new());
+    let choose = |h: &mut Screen, slot: &str, key: &str| {
+        h.click(Role::ComboBox, slot);
+        h.frame();
+        h.type_text(key);
+        h.key(Key::Enter);
+        h.settle();
+    };
+    h.click(Role::ListBoxOption, "Line Halt");
+    choose(&mut h, "Text Key", "guard.halt");
+    assert_eq!(line(&h).text, live("guard.halt"));
+    // The timeline says which one it is, and nobody types over it.
+    bar(&h, "Line guard.halt");
+    assert!(h.try_find(Role::TextInput, "Text").is_none());
+    choose(&mut h, "Name Key", "guard");
+    assert_eq!(line(&h).who, Some(live("guard")));
+    h.state.screen.save().unwrap();
+    let file = fs::read_to_string(folder.0.join(PATH)).unwrap();
+    assert!(file.contains(r#""key": "guard.halt""#), "{file}");
+    // Without the key the words of the source stay.
+    h.click(Role::Button, "Clear Text Key");
+    h.settle();
+    assert_eq!(line(&h).text, "Halt! Who goes there?");
+    undo(&mut h);
+    assert_eq!(line(&h).text, live("guard.halt"));
 }
 
 #[test]

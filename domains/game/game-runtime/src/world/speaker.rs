@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
@@ -33,6 +34,8 @@ const NEAR: f32 = 1.0;
 const FADE: u32 = 480;
 /// A sound that has to be read first and is later than this is left out, unless it goes on and on.
 const LATE: Duration = Duration::from_millis(500);
+/// A command is this late only when there was no output to carry it out.
+const AWAY: Duration = Duration::from_millis(50);
 /// How long a sound that was read stays without being played.
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -67,7 +70,26 @@ enum ActiveHandle {
     },
 }
 
+/// Lets the sounds of a game be heard.
 pub struct Speaker {
+    output: Output,
+    occlusion_enabled: bool,
+    idle: Duration,
+}
+
+/// Takes a while to open, when it is that of the computer.
+enum Output {
+    Opening {
+        engine: Receiver<Result<AudioEngine, String>>,
+        /// What the game asks for meanwhile, and when.
+        asked: Vec<(SoundCommand, Instant)>,
+    },
+    Open(Box<Player>),
+    /// There is none, as was said.
+    Missing,
+}
+
+struct Player {
     engine: AudioEngine,
     level: Option<Rc<LoadedLevel>>,
     clips: BTreeMap<String, Clip>,
@@ -87,34 +109,47 @@ pub struct Speaker {
 }
 
 impl Speaker {
-    /// Uses the computer's audio output.
-    pub fn live() -> Result<Self, String> {
-        let mut cfg = EngineConfig::default();
-        cfg.mixer.reverb.wet_level = 0.0;
-        let engine = AudioEngine::new_live(cfg);
-        Ok(Self::new(engine.map_err(|e| e.to_string())?))
+    /// Uses the computer's audio output. It can take more than a second to open, so that is done
+    /// beside the game. What began meanwhile is heard from where it is by then.
+    #[must_use]
+    pub fn live() -> Self {
+        let (done, wait) = channel();
+        std::thread::spawn(move || {
+            let mut cfg = EngineConfig::default();
+            cfg.mixer.reverb.wet_level = 0.0;
+            // Nobody waits any more if the game is over.
+            let _ = done.send(AudioEngine::new_live(cfg).map_err(|e| e.to_string()));
+        });
+        Self::opening(wait)
     }
 
-    /// Uses an engine that is set up already, such as an offline one.
-    pub fn new(engine: AudioEngine) -> Self {
+    /// Uses an engine that comes later.
+    #[must_use]
+    pub fn opening(engine: Receiver<Result<AudioEngine, String>>) -> Self {
+        let asked = Vec::new();
         Self {
-            engine,
-            level: None,
-            clips: BTreeMap::new(),
-            waiting: BTreeMap::new(),
-            scores: VecDeque::new(),
-            banks: LevelSoundBanks::default(),
-            events: None,
-            music: None,
-            linked: false,
-            active: BTreeMap::new(),
+            output: Output::Opening { engine, asked },
             occlusion_enabled: true,
             idle: IDLE,
         }
     }
 
-    pub fn engine_mut(&mut self) -> &mut AudioEngine {
-        &mut self.engine
+    /// Uses an engine that is set up already, such as an offline one.
+    #[must_use]
+    pub fn new(engine: AudioEngine) -> Self {
+        Self {
+            output: Output::Open(Box::new(Player::new(engine))),
+            occlusion_enabled: true,
+            idle: IDLE,
+        }
+    }
+
+    /// `None` as long as it is being opened, and without one.
+    pub fn engine_mut(&mut self) -> Option<&mut AudioEngine> {
+        match &mut self.output {
+            Output::Open(player) => Some(&mut player.engine),
+            Output::Opening { .. } | Output::Missing => None,
+        }
     }
 
     /// Enables or disables physics raycast sound occlusion (enabled by default).
@@ -131,13 +166,106 @@ impl Speaker {
     /// Carries out what the game asked for since the last frame, as heard from `view`. Returns what
     /// could not be played. The game goes on without it.
     pub fn play(&mut self, game: &mut Game, view: &View) -> Vec<String> {
+        let mut commands = Vec::new();
+        for command in game.take_sounds() {
+            commands.push((command, Instant::now()));
+        }
+        if let Output::Opening { engine, asked } = &mut self.output {
+            for (command, at) in commands {
+                keep(asked, command, at);
+            }
+            commands = std::mem::take(asked);
+            let opened = match engine.try_recv() {
+                Ok(opened) => opened,
+                Err(TryRecvError::Empty) => {
+                    *asked = commands;
+                    return Vec::new();
+                }
+                Err(TryRecvError::Disconnected) => Err("it did not open".to_owned()),
+            };
+            match opened {
+                Ok(engine) => self.output = Output::Open(Box::new(Player::new(engine))),
+                Err(error) => {
+                    self.output = Output::Missing;
+                    return vec![format!("there is no sound: {error}")];
+                }
+            }
+        }
+        let Output::Open(player) = &mut self.output else {
+            return Vec::new();
+        };
+        player.occlusion_enabled = self.occlusion_enabled;
+        player.idle = self.idle;
+        player.play(game, view, commands)
+    }
+}
+
+/// Remembers a command for later. What ended before anybody could hear it is forgotten.
+fn keep(asked: &mut Vec<(SoundCommand, Instant)>, command: SoundCommand, at: Instant) {
+    match command {
+        SoundCommand::StopAll => asked.clear(),
+        SoundCommand::Stop(ended) | SoundCommand::StopFade(ended, _) => {
+            asked.retain(|(command, _)| match command {
+                SoundCommand::Start(handle, _)
+                | SoundCommand::Move(handle, ..)
+                | SoundCommand::Pitch(handle, _) => *handle != ended,
+                _ => true,
+            });
+        }
+        SoundCommand::Pitch(handle, pitch) => {
+            for (known, since) in asked.iter_mut() {
+                if let SoundCommand::Start(started, voice) = known
+                    && *started == handle
+                {
+                    // As far as it came at its old pace.
+                    voice.start += (at - *since).as_secs_f64() * f64::from(voice.pitch);
+                    (voice.pitch, *since) = (pitch, at);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    asked.push((command, at));
+}
+
+impl Player {
+    fn new(engine: AudioEngine) -> Self {
+        Self {
+            engine,
+            level: None,
+            clips: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            scores: VecDeque::new(),
+            banks: LevelSoundBanks::default(),
+            events: None,
+            music: None,
+            linked: false,
+            active: BTreeMap::new(),
+            occlusion_enabled: true,
+            idle: IDLE,
+        }
+    }
+
+    /// `commands` come with when the game gave them.
+    fn play(
+        &mut self,
+        game: &mut Game,
+        view: &View,
+        commands: Vec<(SoundCommand, Instant)>,
+    ) -> Vec<String> {
         let mut problems = Vec::new();
-        let commands = game.take_sounds();
         let level = &game.world().level;
-        let known = self.level.as_ref();
-        if known.is_none_or(|known| !Rc::ptr_eq(known, level)) {
-            self.level = Some(level.clone());
-            problems = self.read(game);
+        let known = self.level.replace(level.clone());
+        match known {
+            Some(known) if Rc::ptr_eq(&known, level) => {}
+            Some(known)
+                if Arc::ptr_eq(&known.document, &level.document)
+                    && known.instead() != level.instead() =>
+            {
+                problems = self.change_language(game, &known);
+            }
+            _ => problems = self.read(game),
         }
 
         let listener = Listener {
@@ -154,8 +282,8 @@ impl Speaker {
         failed(self.engine.set_listener(listener));
 
         let now_frame = self.engine.frame();
-        for command in commands {
-            failed(self.carry_out(game, command, now_frame));
+        for (command, since) in commands {
+            failed(self.carry_out(game, command, since, now_frame));
         }
         for error in self.collect(game, now_frame) {
             problems.push(error);
@@ -207,16 +335,8 @@ impl Speaker {
         let level = &game.world().level;
         self.banks = level.banks.clone();
         let mut problems = Vec::new();
-        for (name, bytes) in &level.sounds {
-            let path = game.project().root.join(&level.document.assets[name].path);
-            let clip = match decode(bytes, &path, self.rate_of(name)) {
-                Ok(clip) => Clip::Ready(clip, Instant::now()),
-                Err(error) => {
-                    problems.push(unplayable(name, &error));
-                    Clip::Failed
-                }
-            };
-            self.clips.insert(name.clone(), clip);
+        for name in level.sounds.keys() {
+            problems.extend(self.decode(game, name));
         }
 
         let seed = game.seed();
@@ -239,6 +359,35 @@ impl Speaker {
                 problems.extend(done.err().map(|error| error.to_string()));
             }
             self.music = Some(music);
+        }
+        problems
+    }
+
+    /// Gets a sound ready that the level brings along. Returns what is wrong with it.
+    fn decode(&mut self, game: &Game, name: &str) -> Option<String> {
+        let world = game.world();
+        let bytes = world.level.sounds.get(name)?;
+        let path = world.files.path(&world.level.document.assets[name]);
+        let (clip, problem) = match decode(bytes, &path, self.rate_of(name)) {
+            Ok(clip) => (Clip::Ready(clip, Instant::now()), None),
+            Err(error) => (Clip::Failed, Some(unplayable(name, &error))),
+        };
+        self.clips.insert(name.to_owned(), clip);
+        problem
+    }
+
+    /// Takes the sounds that the language of the player has of its own. What plays goes on, and
+    /// music does not start over.
+    fn change_language(&mut self, game: &Game, before: &LoadedLevel) -> Vec<String> {
+        let level = &game.world().level;
+        let (old, new) = (before.instead(), level.instead());
+        let assets = level.document.assets.iter();
+        let other = assets.filter(|(_, asset)| old.get(&asset.path) != new.get(&asset.path));
+        let mut problems = Vec::new();
+        for (name, _) in other {
+            // Those that are not there are read when somebody wants to hear them.
+            self.clips.remove(name);
+            problems.extend(self.decode(game, name));
         }
         problems
     }
@@ -266,7 +415,7 @@ impl Speaker {
         let Some(asset) = document.assets.get(name) else {
             return;
         };
-        let path = game.project().root.join(&asset.path);
+        let path = files.path(asset);
         let (wanted, rate) = (name.to_owned(), self.rate_of(name));
         let task = world.crew.run(move || {
             let bytes = files.bytes(&document, &wanted)?;
@@ -375,10 +524,16 @@ impl Speaker {
         &mut self,
         game: &Game,
         command: SoundCommand,
+        since: Instant,
         now_frame: u64,
     ) -> Result<(), game_audio::AudioError> {
         match command {
-            SoundCommand::Start(handle, voice) => {
+            SoundCommand::Start(handle, mut voice) => {
+                // While the output was being opened it went on unheard.
+                let late = since.elapsed();
+                if late > AWAY {
+                    voice.start += late.as_secs_f64() * f64::from(voice.pitch);
+                }
                 if self.have(game, &self.files_of(&voice.sound)) {
                     return self.start(handle, &voice, now_frame);
                 }
@@ -412,6 +567,20 @@ impl Speaker {
                 }
                 _ => Ok(()),
             },
+            SoundCommand::Pitch(handle, pitch) => {
+                if let Some((voice, _)) = self.waiting.get_mut(&handle) {
+                    voice.pitch = pitch;
+                }
+                match (self.active.get(&handle), &mut self.events) {
+                    (Some(ActiveHandle::Plain { voice_id, .. }), _) => {
+                        self.engine.set_voice_pitch(*voice_id, pitch)
+                    }
+                    (Some(ActiveHandle::Event { inst_id, .. }), Some(events)) => {
+                        events.set_instance_pitch(*inst_id, pitch, &mut self.engine)
+                    }
+                    _ => Ok(()),
+                }
+            }
             SoundCommand::Stop(handle) => self.stop_handle(handle, Some(FADE)),
             SoundCommand::StopFade(handle, secs) => {
                 let frames = self.secs_to_frames(Some(secs));

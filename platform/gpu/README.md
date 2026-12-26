@@ -159,6 +159,97 @@ and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
 
+## Smooth edges and pictures made larger
+
+`Smoothing::Samples` takes four samples of the shape of things for each pixel, and every picture stands alone.
+`Smoothing::Temporal` takes one, in another place for each picture, and pictures add up at the full size of the
+target. All levels of quality start with samples, and a player can choose.
+
+- Everything that moves says where it was: things, joints, morph targets, plants and grass in the wind, and the
+  camera. Things need a `Placed::key` for that. Zero is for what never moves.
+- What was hidden in the last picture starts afresh. What the samples around a pixel do not bear out is pulled to
+  the nearest colour that they do, except where they have just missed a wire or another thin thing. Thin is what
+  is nearer than both of its sides.
+- Particles and glass have no depth, so the colour they add says where the last picture counts for little.
+- A view that is only drawn when something changes, as in an editor, should call `set_stills(true)`. What has
+  gone would stay in it, as no later picture comes to fade it.
+- The first picture and one after `Frame::cut` stand alone, and so does one after the camera has jumped. A cut also ends
+  what mirrors, light in the air and exposure know of the last picture. When the
+  scene gets more or fewer pixels to keep to its time, what has added up stays.
+- The same sequence always gives the same pictures. A `SceneCapture` has four samples unless it is asked to
+  go through a sequence.
+
+The method is written for this renderer from what is published: how to add pictures up
+([Karis 2014](https://advances.realtimerendering.com/s2014/)), how to tell what no longer holds
+([Salvi 2016](https://developer.nvidia.com/gdc-2016)), and the
+[documentation of FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2). It has none of their code.
+
+`cargo run --release --example smoothing` plays the same clips of a yard with trees, grass, wires, leaves and
+rolling balls both ways and compares them with 16 samples at twice the size. This is how far they are off at
+1280 × 720, of 255, and how much more they change between pictures than they should. On a Radeon 740M the
+left one took 13.4 ms and the right one 12.7 ms:
+
+| | Samples, 819 × 461 | | Temporal, 768 × 432 | |
+|---|---|---|---|---|
+| | Off by | Flicker | Off by | Flicker |
+| Nothing moves but the wind | 10.9 | 2.9 | **8.5** | 2.9 |
+| The camera moves slowly | 11.1 | 12.6 | **10.2** | **11.5** |
+| It walks | 10.6 | 14.6 | 10.5 | 14.5 |
+| Balls roll past fast | 10.9 | **3.4** | **9.1** | 4.2 |
+| The camera goes sideways fast | **11.0** | **14.5** | 11.8 | 15.9 |
+
+What it is not good at:
+
+- With all pixels and a camera that moves, four samples are closer: 6.6 against 8.3 when it moves slowly, and
+  6.6 against 9.1 when it moves fast.
+- A wire a third of a pixel wide looks dotted in places while the camera moves.
+- The edge of something fast shows small steps at 0.6 of the size, and a surface that moves fast a faint grid.
+  Sparks are a little dimmer.
+
+What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds. Rounds were taken in turns while other programs
+were compiling, which slows the card down by about half, so compare only within a line. The yard with nothing
+that moves:
+
+| | Samples | Temporal | Finding the way back | From samples to pixels |
+|---|---|---|---|---|
+| The yard, all pixels | 29.8 | 30.7 | 3.2 | 1.3 → 2.3 |
+| 0.77 of its size | 24.4 | 24.9 | 2.2 | 1.0 → 2.4 |
+| 0.6 of its size | 18.4 | 18.7 | 1.4 | 0.7 → 2.5 |
+
+Depth and solid surfaces get cheaper. A scene with little in it saves less than the new steps cost.
+
+The same in games that go on meanwhile, with everything that moves or sways followed, light in the air, kept
+shadows and mirrors. 50 pictures each, two rounds of both in turns, at quality `high`:
+
+| | Samples | Temporal | Finding the way back | From samples to pixels | Bloom |
+|---|---|---|---|---|---|
+| The level "wood", all pixels | 33.5 | 31.0 | 2.3 | 0.6 → 1.7 | 1.1 → 1.5 |
+| 0.5 of its size | 16.7 | 17.9 | 0.7 | 0.2 → 1.5 | 0.6 → 1.5 |
+| The last wave of Foundry, all pixels | 30.7 | 30.3 | 1.4 | 1.2 → 2.0 | 1.2 → 1.7 |
+| 0.5 of its size | 14.5 | 17.1 | 0.4 | 0.4 → 2.0 | 0.7 → 1.8 |
+
+Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
+There temporal costs more than samples, as its last steps work on all pixels of the screen.
+
+The two fragment passes of [Snapdragon GSR 2](https://github.com/SnapdragonStudios/snapdragon-gsr) (BSD-3-Clause)
+were tried in place of these on the same clips, with colours compressed first because its limits are made for 0
+to 1. They took about as long, and were further off in every clip at 960 × 540:
+
+| 0.6 of the size, off by | Still | Slow | Walk | Fast balls | Sideways |
+|---|---|---|---|---|---|
+| Four samples | 12.5 | 12.6 | 12.0 | 12.5 | 12.6 |
+| GSR 2 | 11.5 | 13.5 | 13.1 | 12.2 | 14.5 |
+| Here | 9.0 | 10.9 | 11.1 | 9.7 | 12.4 |
+
+| | Pictures add up at | Thin things | Particles and glass | Time its makers name |
+|---|---|---|---|---|
+| Here | The full size | Found by depth, for everything | Found by the colour they add | |
+| [Unreal's TSR](https://dev.epicgames.com/documentation/en-us/unreal-engine/temporal-super-resolution-in-unreal-engine) | The full size, or twice that at its highest levels | [Found](https://dev.epicgames.com/documentation/en-us/unreal-engine/thin-geometry-detection-with-temporal-super-resolution), on by itself with Nanite foliage only | A layer of their own, or a node in the material | 1.5 ms in Fortnite on current consoles |
+| [Unity's STP](https://docs.unity3d.com/Manual/urp/stp/stp-upscaler.html) | Its manual does not say | Its manual does not say | Its manual does not say | |
+| [Godot](https://docs.godotengine.org/en/latest/tutorials/3d/resolution_scaling.html), with AMD's [FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2) | The full size | Found by brightness | A mask that the game draws | 1.3 ms on an RX 590 for 1080p at 1.5 times |
+
+These were not run side by side with this renderer, so nothing here says whose picture is better.
+
 ## Things that glow
 
 Probes are too far from each other for the light of a lit window, a hot bar or a screen: few of their rays meet
@@ -390,3 +481,42 @@ The other engines publish limits but no times that this could be compared with:
 | [Godot](https://docs.godotengine.org/en/4.2/tutorials/3d/using_decals.html) | Lists for each cell | 512 in view, shared with lights and probes, can be raised. 8 for each mesh in the Mobile renderer |
 | [Unity HDRP](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/HDRP-Asset.html) | Buffers, and lists for each cell for what is transparent | A setting of the project |
 | [Unreal](https://dev.epicgames.com/documentation/en-us/unreal-engine/decal-actors-in-unreal-engine) | Buffers | None that its manual names. The cost grows with the size on the screen and with the material |
+
+## Materials of nodes
+
+What a thing wears in place of its own material comes from the crate
+[`materials`](../materials/docs/MATERIALS.md), which turns nodes into a few functions. They go into the shaders of
+models before any light falls on the surface, so nothing after that knows about them.
+
+On a Radeon 740M at 1920 × 1080, one surface that fills the whole picture, against the same with a material of a
+model (`cargo run --release --example graph_cost`). Lowest and highest of three runs, while other programs were
+compiling:
+
+| Material | More time on the GPU | Until it shows the first time |
+|---|---|---|
+| Only numbers | -0.6 to 0 ms | 0.3 to 0.5 s |
+| `pulsing_lines` | -0.3 to 0.4 ms | 0.3 to 0.5 s |
+| `water`, two noises that move | 1.4 to 1.6 ms | 0.4 to 0.6 s |
+| `dissolve`, also while depth is drawn | 2.8 to 3.1 ms | 0.3 to 0.5 s |
+| `snowed_on` | 2.9 to 3.9 ms | 0.4 to 0.6 s |
+| `rusty_metal` | 4.7 to 5.4 ms | 0.3 to 0.6 s |
+| `wet_stone`, cells and a noise in three layers | 5.2 to 6.0 ms | 0.4 to 0.6 s |
+| `lava` | 4.7 to 5.9 ms | 0.4 to 0.7 s |
+
+A difference of half a millisecond is the clock of the card, not the material. `hologram` is see-through and draws no
+depth, so it cannot be compared. Noise is what costs, and a picture of it is cheaper where one will do. Turning the
+nodes into text takes less than half a millisecond, and checking it 9 to 29 ms on another thread. The times until it
+shows are for shaders that the driver has never seen (`MESA_SHADER_CACHE_DISABLE=true`).
+
+A hundred balls. Those of one material in the last column are from a single run:
+
+| | GPU, ms | Preparing on the CPU, ms | Draws | Until all shaders are there |
+|---|---|---|---|---|
+| With the material of the model | 7.6 to 9.1 | 0.7 to 1.1 | 4 | |
+| In one material | 7.6 to 8.9 | 0.6 to 1.1 | 4 | 0.6 s |
+| In one with other numbers on each | 7.7 to 9.4 | 0.9 to 1.4 | 103 | 0.7 s |
+| In a hundred instances of one | 8.2 to 8.8 | 1.0 to 1.7 | 103 | 1.0 s |
+| In a hundred different shaders | 9.5 to 9.9 | 1.6 to 2.1 | 139 | 18 to 19 s, and 1.5 s if the driver has seen them |
+
+Pictures go on meanwhile, and each thing changes as soon as its own shaders are there. Things that wear the same with the
+same numbers are drawn together, and others one by one.

@@ -211,6 +211,17 @@ pub(crate) struct Shared {
     /// Replicated values that changed, with the old value.
     pub changes: RefCell<Vec<(EntityId, String, Option<ScriptValue>)>>,
     pub screens: RefCell<Screens>,
+    #[cfg(feature = "debugger")]
+    pub debugger: RefCell<Option<Rc<crate::debug::Debugger>>>,
+}
+
+/// See [`Shared::keep`].
+#[cfg(feature = "debugger")]
+pub(crate) struct Kept {
+    work: u32,
+    started: Instant,
+    stop: Option<(FaultKind, Error)>,
+    rng: Rng,
 }
 
 impl Shared {
@@ -245,6 +256,8 @@ impl Shared {
             calls: RefCell::new(Vec::new()),
             changes: RefCell::new(Vec::new()),
             screens: RefCell::new(Screens::default()),
+            #[cfg(feature = "debugger")]
+            debugger: RefCell::default(),
         }
     }
 
@@ -301,6 +314,10 @@ impl Shared {
         self.work.set(work);
         self.call_started.set(Instant::now());
         self.stop.replace(None);
+        #[cfg(feature = "debugger")]
+        if let Some(debugger) = &*self.debugger.borrow() {
+            debugger.enter();
+        }
     }
 
     /// What went wrong in a call, if anything. A limit that was hit counts even if the script
@@ -311,6 +328,32 @@ impl Shared {
             (None, Err(error)) => Some((None, error)),
             (None, Ok(())) => None,
         }
+    }
+
+    /// The script stood still for so long, which does not count.
+    #[cfg(feature = "debugger")]
+    pub fn forget_time(&self, time: Duration) {
+        self.call_started.set(self.call_started.get() + time);
+    }
+
+    /// Lets code of the editor run without a trace in the limits and the random numbers. Give what
+    /// comes back to [`Self::put_back`].
+    #[cfg(feature = "debugger")]
+    pub fn keep(&self) -> Kept {
+        Kept {
+            work: self.work.replace(0),
+            started: self.call_started.replace(Instant::now()),
+            stop: self.stop.take(),
+            rng: self.rng.borrow().clone(),
+        }
+    }
+
+    #[cfg(feature = "debugger")]
+    pub fn put_back(&self, kept: Kept) {
+        self.work.set(kept.work);
+        self.call_started.set(kept.started);
+        self.stop.replace(kept.stop);
+        self.rng.replace(kept.rng);
     }
 
     /// How long the call has been running.
@@ -439,6 +482,9 @@ impl Shared {
         thread: Thread,
         args: Vec<Value>,
     ) -> mlua::Result<Option<MultiValue>> {
+        #[cfg(feature = "debugger")]
+        let out = crate::debug::resume(&thread, args)?;
+        #[cfg(not(feature = "debugger"))]
         let out: MultiValue = thread.resume(MultiValue::from_vec(args))?;
         if !thread.is_resumable() {
             return Ok(Some(out));

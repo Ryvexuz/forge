@@ -184,6 +184,17 @@ declare extern type Entity with
 	function set_tint(self, tint: vector?, options: ColorOptions?): ()
 	-- Linear light that the surface of its model gives off, besides that of its materials.
 	function set_glow(self, glow: vector?, options: ColorOptions?): ()
+	-- Puts a material of nodes on its model, `on` one of the materials that the model has or on all
+	-- that wear nothing else. "" is for the model's own, and without one it is as the level has it.
+	function set_material(self, material: string?, options: { on: string? }?): ()
+	-- Gives a parameter of what its model wears another value, and without one that of the material.
+	-- One number is also a gray. It gets there in some `seconds`, usually at once.
+	function set_material_value(
+		self,
+		name: string,
+		value: (number | vector | { number })?,
+		options: { on: string?, seconds: number? }?
+	): ()
 	-- Changes the effect that the level gave it. What is left out stays, and without a table it is
 	-- as the level has it. While `on` is false, no new particles appear.
 	function set_effect(self, change: OwnEffectChange?): ()
@@ -560,6 +571,29 @@ declare save: {
 	get: (key: string, default: any?) -> any,
 }
 
+-- Texts in the language of each player, from the files in the folder `words` of the project.
+declare text: {
+	-- A text by its key, with values for the places in it: text.get("chest.found", { count = 3 }).
+	-- The result is an ordinary string that knows its key. It becomes words where somebody reads it:
+	-- on a screen, in a menu or as a subtitle, in the language of each player, and follows when that
+	-- changes. Join it to others, save it and send it as it is. Values may be such texts, too.
+	get: (key: string, values: { [string]: string | number | boolean | { any } }?) -> string,
+	-- The same for a message that needs no translation:
+	-- text.format("{part, number, percent}", { part = 0.5 }) is 50% or 50 %.
+	format: (message: string, values: { [string]: string | number | boolean | { any } }?) -> string,
+	has: (key: string) -> boolean,
+	-- The finished words for the player here, to count or change their letters. This and the next do
+	-- not work in `control`, and differ from one computer to the other.
+	plain: (text: string) -> string,
+	-- The language now, such as "de".
+	language: () -> string,
+	-- `done` is the share of all texts that it has, from 0 to 1.
+	languages: () -> { { code: string, name: string, done: number } },
+	-- Shows everything in this language from now on, and remembers it. Without one it is that of the
+	-- computer.
+	set_language: (code: string?) -> (),
+}
+
 declare game: {
 	win: (message: string?) -> (),
 	lose: (message: string?) -> (),
@@ -580,6 +614,10 @@ declare game: {
 	quit: () -> (),
 	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
 	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
+	-- How edges get smooth on this computer. "temporal" adds up pictures over time, so it also finds
+	-- detail when a picture is drawn with fewer pixels. "samples" looks at each pixel four times and
+	-- leaves nothing behind what moves. nil is what the quality says.
+	set_smoothing: (way: ("temporal" | "samples")?) -> (),
 	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
 	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
 	set_gpu_time: (ms: number?) -> (),

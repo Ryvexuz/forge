@@ -6,11 +6,16 @@ rust-version.workspace = true
 publish = false
 description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta snapshot replication, and standalone portable build bundler (Node 4.1)."
 
+[features]
+# Lets an editor stop scripts in the middle of a step. Games for players are built without it.
+debugger = ["game-script/debugger"]
+
 [dependencies]
 adaptive-geom = { path = "../../../core/adaptive-geom" }
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
 decals = { path = "../../../platform/decals" }
+materials = { path = "../../../platform/materials" }
 destruction-kit = { path = "../../../platform/destruction-kit" }
 foundation = { path = "../../../core/foundation" }
 game-audio = { path = "../../../platform/game-audio" }
@@ -28,6 +33,7 @@ sequence = { path = "../../../platform/sequence" }
 text = { path = "../../../platform/text" }
 vfx = { path = "../../../platform/vfx" }
 window-input = { path = "../../../platform/window-input" }
+words = { path = "../../../platform/words" }
 rapier3d = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
@@ -38,6 +44,10 @@ audio-device = { path = "../../../platform/audio-device" }
 [[bin]]
 name = "broadsword-game"
 path = "src/bin/broadsword_game.rs"
+
+[[example]]
+name = "debugger_bench"
+required-features = ["debugger"]
 
 [lints]
 workspace = true

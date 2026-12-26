@@ -64,7 +64,8 @@ impl Governor {
         self.scale
     }
 
-    pub(super) fn observe(&mut self, times: GpuTimes) {
+    /// `steady_ms` is what of the work on the finished picture takes as long at any size.
+    pub(super) fn observe(&mut self, times: GpuTimes, steady_ms: f64) {
         let Some(budget) = self.budget_ms else {
             return;
         };
@@ -74,7 +75,7 @@ impl Governor {
         }
         // The maps of the sun shrink with the picture, and about a quarter of their time does not.
         let sun: f64 = SUN.map(|part| times.part_ms[part as usize]).iter().sum();
-        let fixed = times.shadow_ms - 0.75 * sun;
+        let fixed = times.shadow_ms - 0.75 * sun + steady_ms;
         self.fixed_ms += fixed;
         self.sized_ms += times.total_ms - fixed;
         let window = if self.trial_from.is_some() {
@@ -144,11 +145,14 @@ mod tests {
             for _ in 0..frames {
                 let sized = self.full * f64::from(governor.scale()).powi(2);
                 let clock = ((self.shadow + sized) / 12.0).clamp(0.33, 1.0);
-                governor.observe(GpuTimes {
-                    shadow_ms: self.shadow / clock,
-                    total_ms: (self.shadow + sized) / clock,
-                    ..GpuTimes::default()
-                });
+                governor.observe(
+                    GpuTimes {
+                        shadow_ms: self.shadow / clock,
+                        total_ms: (self.shadow + sized) / clock,
+                        ..GpuTimes::default()
+                    },
+                    0.0,
+                );
                 if used.last() != Some(&governor.scale()) {
                     used.push(governor.scale());
                 }

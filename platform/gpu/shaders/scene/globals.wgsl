@@ -27,7 +27,8 @@ struct Globals {
     volume_origin: vec4<f32>,   // w: 1 / spacing
     volume_size: vec4<f32>, // w: 1 when there is a volume
     post: vec4<f32>,        // exposure, bloom, saturation, contrast
-    finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB, 1 when enlarged
+    finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB, 1 when enlarged and
+                            // -1 when pictures add up, whose alpha is how much has
     lens: vec4<f32>,        // 1 for a parallel view, how far away it looks, half its depth,
                             // 1 without light
     surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown
@@ -36,7 +37,12 @@ struct Globals {
     decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
     probes: array<vec4<f32>, 3>,    // where the lowest probe of each grid is, in steps, and the metres of a step
     bounced: vec4<f32>,     // how much of the light that falls on them surfaces pass on, or nothing without probes
-    before: mat4x4<f32>,    // what `view_proj` was for the last picture
+    // Where the last picture had things, for mirrors and for pictures that add up over time.
+    before: mat4x4<f32>,    // from metres around the eye to the clip space of the last picture
+    shift: vec4<f32>,       // how far this picture is moved in clip space, a number that moves noise,
+                            // levels of textures that are added to what the picture asks for
+    past: vec4<f32>,        // seconds at the last picture, how long a pixel is for textures, 1 when the
+                            // last picture is of use to add to
     mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
                             // ends, and how many steps a ray takes at most
     mist: vec4<f32>,        // 1 when light hangs in the air

@@ -89,7 +89,7 @@ fn spot(h: &Screen, line: u32, column: u32) -> Pos2 {
     let row = h
         .ctx
         .fonts_mut(|fonts| fonts.row_height(&studio_ui::theme::mono()));
-    let gutter = (3.0 * letter + 20.0).round();
+    let gutter = (16.0 + 3.0 * letter + 20.0).round();
     let height = (row + 3.0).round();
     let x = gutter + (column as f32 + 0.3) * letter;
     area.min + vec2(x, (line as f32 + 0.5) * height)
@@ -367,6 +367,68 @@ fn a_new_script_has_nothing_wrong() {
         .iter()
         .filter(|one| one.severity != script_screen::Severity::Unused);
     assert_eq!(bad.count(), 0, "{:?}", h.state.scripts.problems());
+}
+
+#[test]
+fn breakpoints_stay_with_their_lines() {
+    let files = [("a.luau", "local a = 1\n\nprint(a)\nprint(a + 1)\n")];
+    let folder = Folder::new("stops", &files);
+    let mut h = open(&folder, &files);
+    let list = |h: &Screen| -> Vec<(u32, Option<String>)> {
+        let stops = h.state.scripts.stops.of("a.luau").iter();
+        stops.map(|one| (one.line, one.condition.clone())).collect()
+    };
+    // Beside the number of the line. The caret stays where it is.
+    let beside = |h: &Screen, line: u32| {
+        let left = h.find(Role::MultilineTextInput, "a.luau").rect.left();
+        Pos2::new(left + 8.0, spot(h, line, 0).y)
+    };
+    h.click_at(beside(&h, 2));
+    assert_eq!(list(&h), [(3, None)]);
+    assert!(shows(&h, "Line 1, column 1"));
+    h.click_at(beside(&h, 3));
+    h.click_at(beside(&h, 2));
+    assert_eq!(list(&h), [(4, None)]);
+    h.key_with(CTRL, Key::End);
+    h.key(Key::ArrowUp);
+    h.key_with(SHIFT, Key::F9);
+    h.type_text("a == 1");
+    h.key(Key::Enter);
+    assert_eq!(list(&h), [(4, Some("a == 1".to_owned()))]);
+    assert!(shows(&h, "Breakpoint if a == 1"), "{}", h.tree_text());
+
+    // Lines above move it here. The game has the file, in which it stays until that is written.
+    h.key_with(CTRL, Key::Home);
+    h.key(Key::Enter);
+    h.type_text("local b = 2");
+    h.key(Key::F9);
+    assert!(
+        shows(&h, "Breakpoint, once this is saved"),
+        "{}",
+        h.tree_text()
+    );
+    assert_eq!(list(&h).len(), 1);
+    assert_eq!(list(&h)[0].0, 4);
+    h.state.screen.save().unwrap();
+    h.settle();
+    let lines: Vec<u32> = list(&h).iter().map(|one| one.0).collect();
+    assert_eq!(lines, [2, 5]);
+    while h.state.screen.undo_label().is_some() {
+        h.key_with(CTRL, Key::Z);
+    }
+    assert!(h.state.screen.is_dirty());
+    assert_eq!(text(&h), files[0].1);
+
+    // An editor that is opened anew has them, and so has one when somebody else changes them.
+    h.state.screen = ScriptScreen::open(&folder.0, "a.luau").unwrap();
+    h.settle();
+    h.key_with(CTRL, Key::G);
+    h.type_text("5");
+    h.key(Key::Enter);
+    assert!(shows(&h, "Breakpoint if a == 1"), "{}", h.tree_text());
+    h.state.scripts.stops.clear();
+    h.settle();
+    assert!(!shows(&h, "Breakpoint"), "{}", h.tree_text());
 }
 
 #[test]

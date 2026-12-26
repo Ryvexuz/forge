@@ -18,6 +18,8 @@
 //! - A [`DecalPicture`] is what a [`Decal`] or a [`Track`] lays onto the surfaces in its reach, such as
 //!   dirt, cracks or the marks of tyres. It changes the material before light falls on it, so it is in
 //!   shadow where the surface is. What light shines through takes none of them.
+//! - A material made of nodes, from the crate `materials`, is what a thing wears in place of the
+//!   materials of its model, as its [`Dress`]. [`SceneRenderer::add_graph`] takes it.
 //! - A [`World`] is one batch of generated meshes and materials, replaced as a whole by
 //!   [`SceneRenderer::load`].
 //!
@@ -36,6 +38,12 @@
 //! with the overlay on top. [`SceneRenderer::set_budget`] trades scene resolution for speed on slow
 //! adapters, and the overlay stays at full size.
 //!
+//! With [`Smoothing::Temporal`] there is one sample for each pixel instead, in another place for each
+//! picture. In the place of the resolve comes how far everything has moved since the last picture,
+//! what of that picture still holds, and then a picture at full size that the new samples add to.
+//! That takes a sequence of pictures: give what moves a [`Placed::key`], and say with [`Frame::cut`]
+//! when the camera jumps. The same sequence always gives the same pictures.
+//!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod bounce;
 mod capture;
@@ -44,6 +52,7 @@ mod describe;
 mod eyes;
 mod glows;
 mod governor;
+mod graphs;
 mod grass;
 mod ground;
 mod impostor;
@@ -65,6 +74,7 @@ mod plants;
 mod renderer;
 mod sky;
 mod surroundings;
+mod temporal;
 mod texture;
 mod timing;
 mod wide;
@@ -79,9 +89,10 @@ pub use describe::{
     Adapt, Air, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing,
     Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
     Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality,
-    RibbonBatch, RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone,
-    Vertex, World,
+    RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface, SurfaceTexture,
+    Surrounded, Tone, Vertex, World,
 };
+pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};
 pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
 pub use lamps::MAX_LIGHTS;

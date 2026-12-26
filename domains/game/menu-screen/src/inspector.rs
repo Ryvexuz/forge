@@ -1,6 +1,7 @@
 //! The properties of the chosen parts, of a look or of the whole screen.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use asset_db::catalog::{relative_uri, resolve_uri};
 use game_ui::{Align, Color, Ease, Fill, Justify, Node, Part, PartDef, PieceDef, Prop, ScreenDef};
@@ -13,6 +14,7 @@ use studio_ui::controls::number::{NumberField, NumberSpec};
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
 use studio_ui::units::Unit;
 use studio_ui::{Edit, Icon, Palette, RichText, ScrollArea, Ui, theme};
+use words::{Book, Message, Reader};
 
 use crate::document::Document;
 use crate::parts::{get, get_mut, kind_name, title};
@@ -27,6 +29,8 @@ pub struct Work<'a> {
     /// Paths of the textures and fonts in the project.
     pub pictures: &'a [String],
     pub fonts: &'a [String],
+    /// The texts of the game in all its languages.
+    pub words: &'a Arc<Book>,
     /// Where the first chosen part is in its parent, and how large the parent
     /// is, in units.
     pub place: Option<([f32; 4], [f32; 2])>,
@@ -163,7 +167,10 @@ const MOTION: &[Row] = &[
     row("ease", "Changes run", Show::Words(Ease::WORDS)),
 ];
 
-const OTHERS: &[Row] = &[row("through", "Clicks go through", Show::Flag)];
+const OTHERS: &[Row] = &[
+    row("through", "Clicks go through", Show::Flag),
+    row("mirror", "Turns with language", Show::Flag),
+];
 
 /// The states in the order that people think of them.
 const STATES: [(&str, &str); 8] = [
@@ -191,7 +198,7 @@ fn plain(name: &str) -> Option<Value> {
         "align" => "stretch".into(),
         "justify" | "text_align" => "start".into(),
         "wrap" | "clip" | "italic" | "through" => false.into(),
-        "text_wrap" => true.into(),
+        "text_wrap" | "mirror" => true.into(),
         "background" => "#0000".into(),
         "border_color" | "accent" | "color" => "#fff".into(),
         "outline_color" => "#000".into(),
@@ -700,9 +707,7 @@ fn content(rows: &mut Rows<'_, '_>, group: &mut Group<'_, '_>, now: &PartDef) {
                     Some(Value::Text(text)) => text,
                     _ => String::new(),
                 };
-                let mut values = [text];
-                let edit = rows.text(label, &mut values, None);
-                let [text] = values;
+                let (edit, text) = words_or_key(rows, label, &text, group.work.words);
                 group.apply(label, name, edit, Some(Value::Text(text)));
             }
             let whole = || NumberSpec::whole().range(1.0, 1e4);
@@ -778,21 +783,90 @@ fn fit(rows: &mut Rows<'_, '_>, group: &mut Group<'_, '_>, now: &PartDef) {
     }
 }
 
+/// Rows for words that stand in the screen, or for the key of a text that every language has and
+/// its values. Gives back what the text is now.
+fn words_or_key(
+    rows: &mut Rows<'_, '_>,
+    label: &str,
+    text: &str,
+    book: &Arc<Book>,
+) -> (Edit, String) {
+    let slot = format!("{label} key");
+    let keys = |rows: &mut Rows<'_, '_>, now: Option<&str>| {
+        let source = book.table(book.source());
+        let available: Vec<&str> = (source.iter())
+            .flat_map(|table| table.texts.keys().map(String::as_str))
+            .collect();
+        let spec = AssetSpec {
+            kind: "text",
+            icon: Icon::Letter,
+            available: &available,
+        };
+        let mut values = [now.map(str::to_owned)];
+        let edit = rows.asset(&slot, &mut values, spec);
+        let [to] = values;
+        (edit, to)
+    };
+    let Some((key, mut values)) = words::taken_apart(text) else {
+        let mut all = [text.to_owned()];
+        let edit = rows.text(label, &mut all, None);
+        let [text] = all;
+        if !edit.any() && !book.is_empty() {
+            let (picked, key) = keys(rows, None);
+            if let Some(key) = key.filter(|_| picked.any()) {
+                return (picked, words::live(&key, &BTreeMap::new()));
+            }
+        }
+        return (edit, text);
+    };
+    let (edit, to) = keys(rows, Some(&key));
+    if edit.any() {
+        let text = match to {
+            // The same words, for this screen alone.
+            None => Reader::new(book.clone(), None).show(text).into_owned(),
+            Some(key) => words::live(&key, &values),
+        };
+        return (edit, text);
+    }
+    let source = book.table(book.source());
+    let message = source.and_then(|table| Message::read(&table.texts.get(&key)?.text).ok());
+    let mut done = Edit::NONE;
+    for name in message.iter().flat_map(Message::values) {
+        let mut now = [match values.get(name) {
+            Some(words::Value::Number(number)) => number.to_string(),
+            Some(words::Value::Text(text)) => text.clone(),
+            _ => String::new(),
+        }];
+        let edit = rows.text(&format!("{label} {{{name}}}"), &mut now, None);
+        if edit.any() {
+            let [now] = now;
+            // Half of a number, such as `1.`, stays as it was typed.
+            let value = match now.parse::<f64>() {
+                Ok(number) if number.to_string() == now => words::Value::Number(number),
+                _ => words::Value::Text(now),
+            };
+            values.insert(name.to_owned(), value);
+            done = edit;
+        }
+    }
+    (done, words::live(&key, &values))
+}
+
 /// The words of a label. Several pieces can have looks of their own.
 fn pieces(rows: &mut Rows<'_, '_>, group: &mut Group<'_, '_>, now: &PartDef) {
     let Of::Parts(ids) = &group.of else {
         return;
     };
     let ids = ids.clone();
+    let book = group.work.words;
     let document = &mut *group.work.document;
     if now.text.len() <= 1 {
         let text = now.text.first().map_or("", |piece| &piece.text);
-        let mut values = [text.to_owned()];
-        let edit = rows.text("Words", &mut values, None);
+        let (edit, text) = words_or_key(rows, "Words", text, book);
         document.apply("Text", edit, |screen| {
             for id in &ids {
                 if let Some(part) = get_mut(screen, *id) {
-                    set_text(part, &values[0]);
+                    set_text(part, &text);
                 }
             }
             Ok(())
@@ -801,12 +875,11 @@ fn pieces(rows: &mut Rows<'_, '_>, group: &mut Group<'_, '_>, now: &PartDef) {
         let id = now.id;
         for (at, piece) in now.text.iter().enumerate() {
             let label = format!("Piece {}", at + 1);
-            let mut values = [piece.text.clone()];
-            let edit = rows.text(&label, &mut values, None);
+            let (edit, text) = words_or_key(rows, &label, &piece.text, book);
             document.apply("Text", edit, |screen| {
                 let piece = get_mut(screen, id).and_then(|part| part.text.get_mut(at));
                 if let Some(piece) = piece {
-                    values[0].clone_into(&mut piece.text);
+                    text.clone_into(&mut piece.text);
                 }
                 Ok(())
             });

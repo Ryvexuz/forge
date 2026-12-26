@@ -1,5 +1,5 @@
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var depth: texture_depth_multisampled_2d;
+@group(0) @binding(1) var depth: Depths;
 
 // Distance along the view for one pixel in four. A small texture of its own spares the occlusion
 // taps from jumping around in the large multisampled one.
