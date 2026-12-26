@@ -494,7 +494,7 @@ fn surrounding_seen(pos: vec3<f32>, dir: vec3<f32>, known: Indirect) -> vec3<f32
             let texel = vec2<i32>(at * vec2<f32>(textureDimensions(near_lean)));
             let lean = textureLoad(near_lean, texel, 0);
             if (abs(lean.w - clip.w) < 0.1 * clip.w) {
-                let near = Nearby(1.0, true, textureLoad(near_light, texel, 0), lean.xyz);
+                let near = Nearby(1.0, 1.0, true, textureLoad(near_light, texel, 0), lean.xyz);
                 return surrounding_near(near, pos, dir, dir, dir, known);
             }
         }
@@ -509,6 +509,7 @@ fn brightness(color: vec3<f32>) -> f32 {
 // What passes have found for one pixel in four.
 struct Nearby {
     open: f32,          // share of the surroundings that corners and gaps leave open
+    sun: f32,           // share of the sun that small things leave
     known: bool,        // whether the light belongs to this place
     light: vec4<f32>,   // see nearby.wgsl
     lean: vec3<f32>,
@@ -517,7 +518,7 @@ struct Nearby {
 // Blends the four texels around where all of them are as far away as this, and takes the one that
 // fits best at edges, so that nothing bleeds across them (Jansen and Bavoil 2011).
 fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
-    var out = Nearby(1.0, false, vec4<f32>(0.0), vec3<f32>(0.0));
+    var out = Nearby(1.0, 1.0, false, vec4<f32>(0.0), vec3<f32>(0.0));
     let shut = g.finish.y > 0.0;
     if (!shut && !is_bounced()) {
         return out;
@@ -546,7 +547,9 @@ fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
         at = (floor(clip.xy * 0.5 - 0.5) + 0.5 + step) / size;
     }
     if (shut) {
-        out.open = mix(1.0, textureSampleLevel(occlusion, clamped, at, 0.0).r, g.finish.y);
+        let found = textureSampleLevel(occlusion, clamped, at, 0.0);
+        out.open = mix(1.0, found.r, g.finish.y);
+        out.sun = found.b;
     }
     if (is_bounced()) {
         out.light = textureSampleLevel(near_light, clamped, at, 0.0);

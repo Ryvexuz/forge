@@ -1009,6 +1009,99 @@ fn occlusion_darkens_corners_but_not_open_ground() {
     assert!((around(&shaded, open) - around(&plain, open)).abs() < 3.0);
 }
 
+/// A long step up from flat ground hides a share of the sky that is known exactly.
+#[test]
+fn occlusion_is_as_strong_as_the_corner_makes_it() {
+    let _gpu = serial();
+    let high = 0.3;
+    let mut scene = capture(&World {
+        meshes: vec![plane(20.0), Mesh::cuboid([10.0, 0.5 * high, 0.5])],
+        materials: vec![grey(0.7, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [0.0, 0.5 * high, -0.5]),
+        ],
+        ..World::default()
+    });
+    let mut env = uniform(0.5);
+    let camera = Camera::look_at([0.0, 2.0, 2.0], [0.0, 0.0, 0.4], 0.7);
+    let plain = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    env.post.occlusion = 1.0;
+    let shaded = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    let (f, up) = (unit([0.0, -2.0, -1.6]), unit([0.0, 1.6, -2.0]));
+    let linear = |v: f32| (v / 255.0).powf(2.2);
+    let mut worst = 0.0_f32;
+    for x in [0.06, 0.12, 0.2, 0.35, 0.6, 0.9] {
+        let rel = [0.0, -2.0, x - 2.0];
+        let row = 240.0 - dot(rel, up) / dot(rel, f) * 240.0 / 0.35_f32.tan();
+        let row = row as u32;
+        let at = |image: &CapturedImage| linear(mean(image, 280..360, row..row + 1)[0]);
+        let open = at(&shaded) / at(&plain);
+        let exact = 0.5 + 0.5 * x / x.hypot(high);
+        println!("{x} from the step: {open:.3} open, {exact:.3} would be right");
+        worst = worst.max((open - exact).abs());
+    }
+    assert!(worst < 0.04, "{worst} off");
+}
+
+/// A slab five centimetres high, too thin for shadow maps that reach far, and a ball beside it that must
+/// not shade itself.
+#[test]
+fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::cuboid([0.5, 0.025, 0.5]),
+            Mesh::sphere(0.3, 64),
+        ],
+        materials: vec![grey(0.7, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [-0.5, 0.025, -0.5]),
+            Instance::at(2, 0, [0.6, 0.3, 0.0]),
+        ],
+        ..World::default()
+    });
+    let mut env = sunny(unit([0.0, 1.0, -1.0]), 2.0);
+    env.sun.shadow_distance = 400.0;
+    let camera = Camera::look_at([0.0, 2.0, 2.0], [0.0, 0.0, 0.4], 0.7);
+    let plain = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    env.post.occlusion = 1.0;
+    let shaded = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    let (f, up) = (unit([0.0, -2.0, -1.6]), unit([0.0, 1.6, -2.0]));
+    let row = |y: f32, z: f32| {
+        let rel = [0.0, y - 2.0, z - 2.0];
+        (240.0 - dot(rel, up) / dot(rel, f) * 240.0 / 0.35_f32.tan()) as u32
+    };
+    let at = |image: &CapturedImage, y, z| mean(image, 180..260, row(y, z)..row(y, z) + 1)[0];
+    let lit = at(&plain, 0.0, 0.5);
+    let near = (at(&plain, 0.0, 0.02), at(&shaded, 0.0, 0.02));
+    println!(
+        "lit {lit:.0}, behind the slab {:.0} before, {:.0} now",
+        near.0, near.1
+    );
+    assert!(near.1 < 0.2 * lit, "no shadow behind the slab");
+    for (y, z) in [(0.0, 0.12), (0.0, 0.5), (0.05, -0.1), (0.05, -0.3)] {
+        let (a, b) = (at(&plain, y, z), at(&shaded, y, z));
+        assert!((a - b).abs() < 0.03 * lit, "{y} {z}: {a} became {b}");
+    }
+    // The ball: where the sun shines on it, it stays as it was.
+    let (mut lost, mut seen) = (0, 0);
+    for (x, y) in (100..400).flat_map(|y| (400..560).map(move |x| (x, y))) {
+        let (a, b) = (
+            f32::from(plain.pixel(x, y)[0]),
+            f32::from(shaded.pixel(x, y)[0]),
+        );
+        if a > 0.5 * lit {
+            seen += 1;
+            lost += i32::from(b < 0.9 * a);
+        }
+    }
+    println!("{lost} of {seen} lit pixels got darker around the ball");
+    assert!(seen > 10_000 && lost * 100 < seen, "{lost} of {seen}");
+}
+
 #[test]
 fn edges_are_antialiased_and_transparent_things_blend() {
     let _gpu = serial();

@@ -403,6 +403,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Lights ----
     let turn = turn_at(in.clip.xy);
+    let near = nearby(in.clip, in.world);
     let mirror_dir = reflect(-s.view, mirror_normal);
     let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
@@ -427,7 +428,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
-                turn);
+                turn) * near.sun;
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {
@@ -487,7 +488,6 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Surroundings ----
     let indirect = baked(in.world, smooth_normal);
-    let near = nearby(in.clip, in.world);
     let open = min(baked_open, near.open);
     let even = surrounding_near(near, in.world, smooth_normal, s.normal, s.view, indirect);
     let around = even * open;

@@ -34,12 +34,13 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
 
+    let near = nearby(clip, pos);
     let turn = turn_at(clip.xy);
     var lit = 0.0;
     let facing = dot(b.face, g.sun_dir.xyz);
     let shines = max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0;
     if (shines && ((facing > -0.05 && faces(s.normal, sun_ray())) || b.thin > 0.0)) {
-        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn);
+        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * near.sun;
     }
     let sun = g.sun_color.rgb * lit;
     var color = sun * reflect_light(s, sun_ray(), boost);
@@ -58,7 +59,6 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     }
 
     let indirect = baked(pos, b.face);
-    let near = nearby(clip, pos);
     let open = b.open * near.open;
     let even = surrounding_near(near, pos, b.face, s.normal, s.view, indirect);
     let around = even * open;

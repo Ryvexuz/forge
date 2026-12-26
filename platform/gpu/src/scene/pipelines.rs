@@ -22,8 +22,8 @@ pub(super) const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm
 /// Particles add up here before they go over the scene, so that rounding does not add up as well.
 pub(super) const VEIL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// Open share and view distance of screen-space occlusion.
-pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// Open share, view distance and what small things leave of the sun.
+pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const SAMPLES: u32 = 4;
 
 #[derive(Clone)]

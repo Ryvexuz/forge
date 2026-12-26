@@ -154,6 +154,23 @@ and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
 
+## Corners, and small things in the sun
+
+Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
+each pixel in four looks in two directions how high things rise to both sides of it, up to 1.5 metres away, and
+works out how much of its surroundings is left ([Jimenez et al. 2016](https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf)).
+On the ground in front of a step this is 0.03 off from what geometry says at most, with 1 for an open place. The
+method before it was up to 0.18 off, always too bright.
+
+The same pass follows a short way towards the sun, 0.25 metres and more with the distance. It finds what shadow
+maps are too coarse for: feet on the ground, and the shadow of a slab five centimetres high.
+
+- Only what is in the picture counts, and things are taken to be about as thick as they look.
+- Lamps have no such short shadows, only those of their maps.
+
+On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
+method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well.
+
 ## Mirrors
 
 With `Environment::mirrors` smooth surfaces show what stands around them: a wet yard the lamps and walls, and
