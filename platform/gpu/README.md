@@ -207,19 +207,29 @@ What it is not good at:
   Sparks are a little dimmer.
 
 What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds. Rounds were taken in turns while other programs
-were compiling, which slows the card down by about half, so compare only within a line:
+were compiling, which slows the card down by about half, so compare only within a line. The yard with nothing
+that moves:
 
 | | Samples | Temporal | Finding the way back | From samples to pixels |
 |---|---|---|---|---|
 | The yard, all pixels | 29.8 | 30.7 | 3.2 | 1.3 → 2.3 |
 | 0.77 of its size | 24.4 | 24.9 | 2.2 | 1.0 → 2.4 |
 | 0.6 of its size | 18.4 | 18.7 | 1.4 | 0.7 → 2.5 |
-| The level "wood", all pixels | 23.6 | 20.1 | 0.9 | 0.7 → 1.6 |
-| A wave of Foundry, all pixels | 18.4 | 18.0 | 1.4 | 1.4 → 1.8 |
-| The same, 0.5 of its size | 7.5 | 9.0 | 0.4 | 0.4 → 1.5 |
 
-Depth and solid surfaces get cheaper. A scene with little in it saves less than the new steps cost. In the two
-games things that move by themselves were not followed yet, which costs a little more.
+Depth and solid surfaces get cheaper. A scene with little in it saves less than the new steps cost.
+
+The same in games that go on meanwhile, with everything that moves or sways followed, light in the air, kept
+shadows and mirrors. 50 pictures each, two rounds of both in turns, at quality `high`:
+
+| | Samples | Temporal | Finding the way back | From samples to pixels | Bloom |
+|---|---|---|---|---|---|
+| The level "wood", all pixels | 33.5 | 31.0 | 2.3 | 0.6 → 1.7 | 1.1 → 1.5 |
+| 0.5 of its size | 16.7 | 17.9 | 0.7 | 0.2 → 1.5 | 0.6 → 1.5 |
+| The last wave of Foundry, all pixels | 30.7 | 30.3 | 1.4 | 1.2 → 2.0 | 1.2 → 1.7 |
+| 0.5 of its size | 14.5 | 17.1 | 0.4 | 0.4 → 2.0 | 0.7 → 1.8 |
+
+Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
+There temporal costs more than samples, as its last steps work on all pixels of the screen.
 
 The two fragment passes of [Snapdragon GSR 2](https://github.com/SnapdragonStudios/snapdragon-gsr) (BSD-3-Clause)
 were tried in place of these on the same clips, with colours compressed first because its limits are made for 0
