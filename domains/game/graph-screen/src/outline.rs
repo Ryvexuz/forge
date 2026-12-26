@@ -13,6 +13,7 @@ use studio_ui::{Icon, Response, ScrollArea, Ui};
 use crate::canvas::to_file;
 use crate::document::Document;
 use crate::figure::Trial;
+use crate::inspector::search;
 use crate::{Chosen, first_kind};
 
 /// A part of the graph on its way to the canvas, where it becomes a state.
@@ -40,6 +41,7 @@ pub fn show(
             parameters(ui, document, &graph, chosen);
             clips(ui, document, trial, &graph, chosen);
             spaces(ui, document, &graph, chosen);
+            searches(ui, document, trial, &graph, chosen);
         });
 }
 
@@ -260,6 +262,43 @@ fn spaces(ui: &mut Ui, document: &mut Document, graph: &GraphDef, chosen: &mut C
             Ok(())
         });
         *chosen = Chosen::BlendSpace(name);
+    }
+}
+
+/// What figures find by themselves in recordings.
+fn searches(
+    ui: &mut Ui,
+    document: &mut Document,
+    trial: &Trial,
+    graph: &GraphDef,
+    chosen: &mut Chosen,
+) {
+    let (open, button) = heading(ui, "Searches", "Add Search");
+    for found in graph.searches.iter().filter(|_| open) {
+        let tail = match found.clips.len() {
+            1 => "1 clip".to_owned(),
+            many => format!("{many} clips"),
+        };
+        let on = *chosen == Chosen::Search(found.name.clone());
+        let response = line(ui, Icon::Search, "Search", &found.name, &tail, on);
+        if response.clicked() {
+            *chosen = Chosen::Search(found.name.clone());
+        }
+        carry(&response, MotionDef::Search(found.name.clone()));
+    }
+    if button.clicked() {
+        if graph.clips.is_empty() {
+            document.problem = Some("add clips first, for it to look through".into());
+            return;
+        }
+        let name = graph.free_name(Part::Search("search"));
+        let joints = trial.rig().map(|rig| rig.joint_names().map(str::to_owned));
+        let joints: Vec<String> = joints.into_iter().flatten().collect();
+        document.edit("Add Search", |graph| {
+            search::add_to(graph, &name, &joints);
+            Ok(())
+        });
+        *chosen = Chosen::Search(name);
     }
 }
 

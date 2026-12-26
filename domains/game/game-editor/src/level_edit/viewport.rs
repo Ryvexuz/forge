@@ -11,7 +11,7 @@ use foundation::quat::DQuat;
 use foundation::transform::DTransform;
 use foundation::vec::DVec3;
 use viewport_tools::{
-    Camera, Catch, Drag, Gizmo, Handle, Mode, Region, Shape, Snap, Up, View, into_object,
+    Camera, Catch, Drag, Gizmo, Handle, Lens, Mode, Region, Shape, Snap, Up, View, into_object,
 };
 
 use super::{Brush, EditError, LevelEditor, Limb, Tool, wide};
@@ -98,9 +98,40 @@ struct Press {
     action: Action,
 }
 
+/// Another camera than that of the view, such as one of a cutscene.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Eye {
+    pub at: DVec3,
+    pub forward: DVec3,
+    pub up: DVec3,
+    /// Vertical field of view in radians.
+    pub fov_y: f64,
+}
+
+/// Somebody moves the camera that a view looks through.
+#[derive(Debug, Clone, Copy)]
+struct Pilot {
+    camera: Camera,
+    gesture: u64,
+    /// Whether it moved since this was last asked.
+    news: bool,
+    /// It was the wheel, which nobody lets go of.
+    wheel: bool,
+}
+
+/// Apart from the gestures of the level and the tokens of the screens.
+const FLIGHTS: u64 = 1 << 61;
+
 /// One 3D view of a level.
 pub struct Viewport {
     pub camera: Camera,
+    /// Looks through this instead of `camera`.
+    pub through: Option<Eye>,
+    /// Whether the mouse may move what it looks through, see [`Self::take_flight`]. Otherwise it
+    /// moves nothing then.
+    pub pilots: bool,
+    pilot: Option<Pilot>,
+    flights: u64,
     pub gizmo: Gizmo,
     /// The steps to use while snapping.
     pub steps: Snap,
@@ -126,6 +157,10 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             camera: Camera::new(Up::Y),
+            through: None,
+            pilots: false,
+            pilot: None,
+            flights: 0,
             gizmo: Gizmo::default(),
             steps: Snap {
                 distance: 0.5,
@@ -161,6 +196,10 @@ impl Viewport {
 
     /// `None` only if the camera has been given unusable values.
     pub fn view(&self) -> Option<View> {
+        if let Some(eye) = &self.through {
+            let lens = Lens::Perspective { fov_y: eye.fov_y };
+            return View::look_at(eye.at, eye.at + eye.forward, eye.up, lens, self.size);
+        }
         self.camera.view(self.size)
     }
 
@@ -251,6 +290,71 @@ impl Viewport {
         )
     }
 
+    /// Gives somebody the camera that the view looks through. `false` if nobody may move it.
+    fn board(&mut self, wheel: bool) -> bool {
+        let Some(eye) = self.through else {
+            self.pilot = None;
+            return true;
+        };
+        if !self.pilots {
+            return false;
+        }
+        // One turn of the wheel after another is one movement.
+        let goes_on = |pilot: &Pilot| {
+            let off = (pilot.camera.eye() - eye.at).length();
+            wheel && pilot.wheel && off < 1e-3 * eye.at.length().max(1.0)
+        };
+        if !self.pilot.as_ref().is_some_and(goes_on) {
+            self.flights += 1;
+            let mut camera =
+                Camera::standing(self.camera.up, eye.at, eye.forward, self.camera.distance());
+            camera.fov_y = eye.fov_y;
+            self.pilot = Some(Pilot {
+                camera,
+                gesture: FLIGHTS | self.flights,
+                news: false,
+                wheel,
+            });
+        }
+        true
+    }
+
+    fn steer(&mut self, change: impl FnOnce(&mut Camera, [f64; 2])) {
+        match &mut self.pilot {
+            Some(pilot) if self.through.is_some() => {
+                change(&mut pilot.camera, self.size);
+                pilot.news = true;
+            }
+            _ => change(&mut self.camera, self.size),
+        }
+    }
+
+    /// Move the camera by world units to the right, up towards the sky, and forward, as while it
+    /// is [`Self::flying`].
+    pub fn fly(&mut self, by: [f64; 3]) {
+        if by != [0.0; 3] {
+            self.steer(|camera, _| camera.fly(by));
+        }
+    }
+
+    /// Where somebody moved the camera that the view looks through, if they did since this was
+    /// last asked, and a number that is the same for everything that is one movement.
+    pub fn take_flight(&mut self) -> Option<(Eye, u64)> {
+        let through = self.through?;
+        let pilot = self.pilot.as_mut()?;
+        if !std::mem::take(&mut pilot.news) {
+            return None;
+        }
+        let view = pilot.camera.view(self.size)?;
+        let eye = Eye {
+            at: view.eye(),
+            forward: view.forward(),
+            up: view.up(),
+            ..through
+        };
+        Some((eye, pilot.gesture))
+    }
+
     // --- Input -------------------------------------------------------------
 
     /// The primary button selects and drags handles, or orbits with Alt held.
@@ -267,6 +371,10 @@ impl Viewport {
     ) -> Result<(), EditError> {
         self.cursor = Some(cursor);
         if self.press.is_some() {
+            return Ok(());
+        }
+        let moves = !matches!(button, Button::Primary) || keys.alt;
+        if moves && !self.board(false) {
             return Ok(());
         }
         let action = match button {
@@ -338,9 +446,9 @@ impl Viewport {
         let by = [cursor[0] - press.last[0], cursor[1] - press.last[1]];
         press.last = cursor;
         match &mut press.action {
-            Action::Orbit => self.camera.orbit(by),
-            Action::Pan => self.camera.pan(by, self.size),
-            Action::Look => self.camera.look(by),
+            Action::Orbit => self.steer(|camera, _| camera.orbit(by)),
+            Action::Pan => self.steer(|camera, size| camera.pan(by, size)),
+            Action::Look => self.steer(|camera, _| camera.look(by)),
             Action::Click { extend } => {
                 if apart(press.from, cursor) > SLIP {
                     press.action = Action::Rectangle {
@@ -416,6 +524,11 @@ impl Viewport {
             Some(Action::Handle(_)) => editor.cancel_drag(),
             Some(Action::Sculpt) => editor.cancel_stroke(),
             Some(Action::Hold(hold)) => hold.take_back(editor),
+            Some(Action::Orbit | Action::Pan | Action::Look) => {
+                if let Some(pilot) = self.pilot.take().filter(|_| self.through.is_some()) {
+                    editor.cancel_by_hand(pilot.gesture);
+                }
+            }
             _ => {}
         }
         self.hover = None;
@@ -430,9 +543,10 @@ impl Viewport {
                 action: Action::Handle(_) | Action::Hold(_),
                 ..
             })
-        ) {
+        ) && self.board(true)
+        {
             self.clicked = None;
-            self.camera.zoom(steps, cursor, self.size);
+            self.steer(|camera, size| camera.zoom(steps, cursor, size));
         }
     }
 
@@ -602,6 +716,10 @@ fn held(tool: Tool, keys: Keys) -> Tool {
         },
         Tool::Hole { open } => Tool::Hole {
             open: open != keys.shift,
+        },
+        Tool::Clear { plant, grow } => Tool::Clear {
+            plant,
+            grow: grow != keys.shift,
         },
         _ if keys.ctrl => Tool::Smooth { rate: 4.0 },
         Tool::Raise { rate } if keys.shift => Tool::Raise { rate: -rate },

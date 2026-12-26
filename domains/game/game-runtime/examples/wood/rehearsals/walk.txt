@@ -1,0 +1,10 @@
+# To the first mushroom, then through the grass and among the trees.
+wait 10
+expect there Mushroom
+go Walker 20.6 42 by camera
+wait 5
+expect gone Mushroom#5
+expect Walker y > -2.6
+hold shift
+go Walker 0 0 by camera
+expect Walker y < 5

@@ -8,18 +8,28 @@ publish = false
 description = "The level editor as a screen of Studio: objects, 3D view, properties, project files and ground tools"
 
 [dependencies]
+animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
+# A stack for the game, on which a script can stand still.
+corosensei = "0.3"
+decal-screen = { path = "../decal-screen" }
+decals = { path = "../../../platform/decals" }
 effect-screen = { path = "../effect-screen" }
 foundation = { path = "../../../core/foundation" }
 game-editor = { path = "../game-editor" }
-game-runtime = { path = "../game-runtime" }
-game-script = { path = "../../../platform/game-script" }
+game-runtime = { path = "../game-runtime", features = ["debugger"] }
+game-script = { path = "../../../platform/game-script", features = ["debugger"] }
 graph-screen = { path = "../graph-screen" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 menu-screen = { path = "../menu-screen" }
+mind-screen = { path = "../mind-screen" }
+minds = { path = "../../../platform/minds" }
 preview-stage = { path = "../preview-stage" }
 project-screen = { path = "../project-screen" }
+script-screen = { path = "../script-screen" }
+sequence = { path = "../../../platform/sequence" }
+sequence-screen = { path = "../sequence-screen" }
 sound-screen = { path = "../sound-screen" }
 studio-ui = { path = "../../../platform/ui" }
 vfx = { path = "../../../platform/vfx" }

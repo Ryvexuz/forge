@@ -1,0 +1,17 @@
+[package]
+name = "script-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for game scripts as a panel of Studio, and the scripts of a project with what is wrong in them"
+
+[dependencies]
+game-script = { path = "../../../platform/game-script", features = ["debugger"] }
+script-check = { path = "../../../platform/script-check" }
+regex = "1"
+studio-ui = { path = "../../../platform/ui" }
+
+[lints]
+workspace = true

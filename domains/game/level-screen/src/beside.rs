@@ -1,20 +1,29 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects and menus.
+//! panel: animation graphs, sound banks, particle effects, decals, minds, menus, scripts and
+//! cutscenes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use decal_screen::DecalScreen;
 use effect_screen::EffectScreen;
+use game_editor::level_edit::Viewport;
 use game_editor::session::Session;
+use game_runtime::world::Game;
 use graph_screen::GraphScreen;
 use live_link::level_document::AssetKind;
 use menu_screen::{Available, MenuScreen};
+use mind_screen::MindScreen;
 use preview_stage::{Scene, Sheet};
+use script_screen::{ScriptScreen, Scripts, Wish};
+use sequence_screen::{Around, SequenceScreen};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
 
+use crate::cutscene::{LevelStage, Staging};
 use crate::graphs;
 use crate::inspector::Files;
+use crate::thinking::Thinking;
 
 const PANEL: &str = "file:";
 
@@ -23,7 +32,32 @@ pub enum Editor {
     Graph(Box<GraphScreen>),
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
+    Decal(Box<DecalScreen>),
+    Mind(Box<MindScreen>),
     Menu(Box<MenuScreen>),
+    Script(Box<ScriptScreen>),
+    Sequence(Box<SequenceScreen>),
+}
+
+/// The level behind the open files, for those that show themselves in it.
+pub struct Level<'a> {
+    pub session: &'a mut Session,
+    pub viewport: &'a mut Viewport,
+    pub staging: &'a mut Staging,
+    pub scripts: &'a mut Scripts,
+    /// The one that plays now.
+    pub game: Option<&'a Game>,
+}
+
+impl Level<'_> {
+    fn stage<'a>(&'a mut self, file: &'a str) -> LevelStage<'a> {
+        LevelStage {
+            session: self.session,
+            viewport: self.viewport,
+            staging: self.staging,
+            file,
+        }
+    }
 }
 
 /// Calls the same function of every kind of editor.
@@ -33,7 +67,11 @@ macro_rules! each {
             Editor::Graph($screen) => $call,
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
+            Editor::Decal($screen) => $call,
+            Editor::Mind($screen) => $call,
             Editor::Menu($screen) => $call,
+            Editor::Script($screen) => $call,
+            Editor::Sequence($screen) => $call,
         }
     };
 }
@@ -52,8 +90,18 @@ impl Editor {
             Some(AssetKind::Effect) => {
                 Self::Effect(Box::new(EffectScreen::open(session.root(), path)?))
             }
+            Some(AssetKind::Decal) => {
+                Self::Decal(Box::new(DecalScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Mind) => Self::Mind(Box::new(MindScreen::open(session.root(), path)?)),
             Some(AssetKind::Screen) => {
                 Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Script) => {
+                Self::Script(Box::new(ScriptScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Sequence) => {
+                Self::Sequence(Box::new(SequenceScreen::open(session.root(), path)?))
             }
             _ => return Err(format!("`{path}` has no editor here")),
         })
@@ -87,8 +135,11 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) => None,
+            Self::Bank(_) | Self::Menu(_) | Self::Mind(_) | Self::Script(_) | Self::Sequence(_) => {
+                None
+            }
             Self::Effect(effect) => effect.trial().scene(),
+            Self::Decal(decal) => decal.trial().scene(),
         }
     }
 
@@ -107,6 +158,15 @@ impl Editor {
 
 fn kind_of(path: &str) -> Option<AssetKind> {
     game_editor::session::kind_of(path)
+}
+
+/// The names that the level has for sounds, with their paths.
+pub fn sound_names(session: &Session) -> BTreeMap<String, String> {
+    let assets = session.editor.level().assets.iter();
+    let sounds = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
+    sounds
+        .map(|(name, asset)| (name.clone(), asset.path.clone()))
+        .collect()
 }
 
 /// The panel for a file.
@@ -143,6 +203,8 @@ pub struct Beside {
     pub pictures: BTreeMap<String, TextureId>,
     /// The files that were shown in this frame.
     pub showing: BTreeSet<String>,
+    /// What the minds can name.
+    thinking: Thinking,
 }
 
 impl Beside {
@@ -185,6 +247,17 @@ impl Beside {
         })
     }
 
+    /// The scripts that are open.
+    pub fn scripts(&mut self) -> BTreeMap<String, &mut ScriptScreen> {
+        let open = self.open.iter_mut().filter_map(|(path, editor)| {
+            let Editor::Script(script) = editor else {
+                return None;
+            };
+            Some((path.clone(), &mut **script))
+        });
+        open.collect()
+    }
+
     pub fn close(&mut self, path: &str) {
         self.open.remove(path);
     }
@@ -200,21 +273,65 @@ impl Beside {
         open.try_for_each(Editor::save)
     }
 
+    /// Where scripts lead, and from which one.
+    pub fn take_wishes(&mut self) -> Vec<(String, Wish)> {
+        let wishes = self.open.iter_mut().filter_map(|(path, editor)| {
+            let Editor::Script(script) = editor else {
+                return None;
+            };
+            Some((path.clone(), script.take_wish()?))
+        });
+        wishes.collect()
+    }
+
     /// Another program may have changed files.
     pub fn refresh(&mut self) {
         self.open.values_mut().for_each(Editor::refresh);
     }
 
     /// Nothing is heard any more, because the game plays now.
-    pub fn quiet(&mut self) {
-        for editor in self.open.values_mut() {
-            if let Editor::Bank(bank) = editor {
-                bank.trial().stop();
+    pub fn quiet(&mut self, level: &mut Level<'_>) {
+        for (path, editor) in &mut self.open {
+            match editor {
+                Editor::Bank(bank) => bank.trial().stop(),
+                Editor::Sequence(sequence) => sequence.quiet(&mut level.stage(path)),
+                _ => {}
             }
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, path: &str, session: &Session, files: &Files) {
+    /// Cutscenes that nobody sees any more stop, and paths of shots that somebody wants to see.
+    pub fn after(&mut self, level: &mut Level<'_>) -> Vec<String> {
+        let mut wanted = Vec::new();
+        for (path, editor) in &mut self.open {
+            let Editor::Sequence(sequence) = editor else {
+                continue;
+            };
+            wanted.extend(sequence.take_wanted());
+            if !self.showing.contains(path) {
+                sequence.quiet(&mut level.stage(path));
+            }
+        }
+        wanted
+    }
+
+    /// The cutscene in this file, if one is open.
+    pub fn sequence(&self, path: &str) -> Option<&SequenceScreen> {
+        match self.open.get(path)? {
+            Editor::Sequence(sequence) => Some(sequence),
+            _ => None,
+        }
+    }
+
+    /// `active` says whether somebody works in it.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        level: &mut Level<'_>,
+        files: &Files,
+        active: bool,
+    ) {
         let Some(editor) = self.open.get_mut(path) else {
             return;
         };
@@ -224,6 +341,12 @@ impl Beside {
         ui.push_id(path, |ui| match editor {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
+            Editor::Script(script) => script.show(ui, level.scripts),
+            Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
+            Editor::Mind(mind) => {
+                self.thinking
+                    .show(ui, mind, level.session, of(AssetKind::Mind), level.game);
+            }
             Editor::Menu(menu) => {
                 let available = Available {
                     pictures: of(AssetKind::Texture),
@@ -232,14 +355,31 @@ impl Beside {
                 menu.show(ui, available, picture);
             }
             Editor::Bank(bank) => {
-                let assets = session.editor.level().assets.iter();
-                let sounds = assets.filter(|(_, asset)| asset.kind == AssetKind::Sound);
-                let names = sounds.map(|(name, asset)| (name.clone(), asset.path.clone()));
                 let sounds = Sounds {
                     files: of(AssetKind::Sound),
-                    names: &names.collect(),
+                    names: &sound_names(level.session),
                 };
                 bank.show(ui, sounds);
+            }
+            Editor::Sequence(sequence) => {
+                let known = level.session.editor.level();
+                let prefabs: Vec<String> = known.prefabs.keys().cloned().collect();
+                let names = sound_names(level.session);
+                sequence.show(
+                    ui,
+                    &mut Around {
+                        files: sequence_screen::Files {
+                            sequences: of(AssetKind::Sequence),
+                            sounds: of(AssetKind::Sound),
+                            banks: of(AssetKind::SoundBank),
+                            models: of(AssetKind::Model),
+                            prefabs: &prefabs,
+                            sound_names: Some(&names),
+                        },
+                        stage: &mut level.stage(path),
+                        active,
+                    },
+                );
             }
         });
     }

@@ -1,0 +1,22 @@
+# Off with spinning wheels, round the wall with the hand brake, and some shots.
+wait 30
+hold w
+wait 100
+hold a
+hold space
+wait 70
+let go space
+let go w
+wait 40
+let go a
+hold s
+wait 60
+let go s
+expect Car speed < 12
+aim 0 1.4 -2
+hold mouse:left
+wait 90
+let go mouse:left
+expect Car holes > 8
+tap mouse:right
+wait 60

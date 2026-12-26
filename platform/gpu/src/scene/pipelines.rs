@@ -9,6 +9,7 @@ use super::renderer::{
 };
 use crate::GpuContext;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -33,6 +34,8 @@ pub(super) struct Layouts {
     pub globals: wgpu::BindGroupLayout,
     pub world: wgpu::BindGroupLayout,
     pub distance: wgpu::BindGroupLayout,
+    /// Distances, each level of what [`Pipelines::nearest`] makes of them, and the globals.
+    pub nearest: wgpu::BindGroupLayout,
     pub occlusion: wgpu::BindGroupLayout,
     pub blur: wgpu::BindGroupLayout,
     pub resolve: wgpu::BindGroupLayout,
@@ -106,8 +109,8 @@ impl Layouts {
             layout(device, label, wgpu::ShaderStages::VERTEX_FRAGMENT, types)
         };
         let mut finish = vec![uniform];
-        finish.extend([image(D2); 17]);
-        finish.extend([filtering; 17]);
+        finish.extend([image(D2); 19]);
+        finish.extend([filtering; 19]);
         let mut land = vec![uniform, texture(float(false), D2, false)];
         land.extend([image(D2); 3 + 2 * MAX_GROUND_LAYERS]);
         let whole = texture(wgpu::TextureSampleType::Uint, D2Array, false);
@@ -124,8 +127,11 @@ impl Layouts {
         ];
         Self {
             caster: layout("light", &[uniform]),
-            frame: layout(
+            // Rays that look for bounced light read the same as what they light.
+            frame: self::layout(
+                device,
                 "frame",
+                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 &[
                     uniform,
                     filtering,
@@ -142,6 +148,16 @@ impl Layouts {
                     storage,
                     storage,
                     storage,
+                    storage,
+                    image(D2Array),
+                    image(D2Array),
+                    image(D2Array),
+                    image(D2Array),
+                    image(D2Array),
+                    image(D2),
+                    image(D2),
+                    texture(float(false), D2, false),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -150,6 +166,17 @@ impl Layouts {
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
             distance: layout("distance", &[uniform, depth(D2, true)]),
+            nearest: {
+                let level = wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: DISTANCE,
+                    view_dimension: D2,
+                };
+                let mut types = vec![texture(float(false), D2, false)];
+                types.extend([level; super::mirrors::LEVELS as usize]);
+                types.push(uniform);
+                self::layout(device, "nearest", wgpu::ShaderStages::COMPUTE, &types)
+            },
             occlusion: layout("occlusion", &[uniform, texture(float(false), D2, false)]),
             blur: layout("blur", &[image(D2)]),
             resolve: layout("resolve", &[texture(float(false), D2, true), uniform]),
@@ -204,8 +231,8 @@ struct Recipe<'a> {
     /// Triangles seen from this side are left out.
     cull: Option<wgpu::Face>,
     front: wgpu::FrontFace,
-    /// Switches in the shader, for those that have any.
-    features: Option<u32>,
+    /// Values of switches in the shader.
+    switches: &'a [(&'a str, f64)],
     /// Only the edges of triangles.
     wire: bool,
 }
@@ -236,9 +263,8 @@ impl Recipe<'_> {
             blend: self.blend,
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let features = self.features.map(|f| [("features", f64::from(f))]);
         let options = || wgpu::PipelineCompilationOptions {
-            constants: features.as_ref().map_or(&[], |f| &f[..]),
+            constants: self.switches,
             ..Default::default()
         };
         // A pass without colour can still have a fragment stage, to cut holes.
@@ -294,9 +320,12 @@ pub(super) struct Pipelines {
     pub shadow: wgpu::RenderPipeline,
     pub depth: wgpu::RenderPipeline,
     pub distance: wgpu::RenderPipeline,
+    /// How near everything is, for mirrors.
+    pub nearest: wgpu::ComputePipeline,
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
-    pub mesh: wgpu::RenderPipeline,
+    /// Without decals, and with them.
+    pub mesh: [wgpu::RenderPipeline; 2],
     pub glass: wgpu::RenderPipeline,
     /// The shape of meshes for an outline, and what is seen of it.
     pub shape: [wgpu::RenderPipeline; 2],
@@ -317,7 +346,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 21] = [
+pub(super) const SHADERS: [(&str, &str); 26] = [
     (
         "scene",
         wgsl!(
@@ -325,7 +354,10 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
+            "decals.wgsl",
             "shaded.wgsl",
             "scene.wgsl"
         ),
@@ -337,7 +369,10 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
+            "decals.wgsl",
             "shaded.wgsl",
             "land.wgsl",
             "ground_grid.wgsl",
@@ -351,7 +386,10 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
+            "decals.wgsl",
             "shaded.wgsl",
             "wide.wgsl",
             "ground_wide.wgsl",
@@ -365,7 +403,9 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
             "puffs.wgsl"
         ),
     ),
@@ -436,6 +476,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "occlusion.wgsl"
         ),
     ),
+    ("nearest", wgsl!("globals.wgsl", "nearest.wgsl")),
     ("blur", wgsl!("fullscreen.wgsl", "blur.wgsl")),
     (
         "resolve",
@@ -459,20 +500,51 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
+            "mirrors.wgsl",
+            "decals.wgsl",
             "packed.wgsl",
             "material.wgsl",
+            "sway.wgsl",
             "model.wgsl"
         ),
     ),
     (
         "cutout",
-        wgsl!("globals.wgsl", "material.wgsl", "cutout.wgsl"),
+        wgsl!("globals.wgsl", "material.wgsl", "sway.wgsl", "cutout.wgsl"),
     ),
+    ("pieces", wgsl!("pieces.wgsl")),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
         "surroundings",
         wgsl!("globals.wgsl", "air.wgsl", "surroundings.wgsl"),
+    ),
+    (
+        "trace",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "rays.wgsl",
+            "trace.wgsl"
+        ),
+    ),
+    ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
+    (
+        "nearby",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "nearby.wgsl"
+        ),
     ),
 ];
 
@@ -514,6 +586,17 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
+/// How a surface that the depth pass has is drawn without decals, and with them.
+fn with_and_without(recipe: &Recipe, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
+    [without::DECALS, 0].map(|lacks| {
+        Recipe {
+            switches: &[("without", f64::from(lacks | without::UNSEEN))],
+            ..recipe.clone()
+        }
+        .build(device)
+    })
+}
+
 fn wires(device: &wgpu::Device) -> bool {
     device
         .features()
@@ -542,6 +625,7 @@ impl Pipelines {
             scene,
             shadow,
             distance,
+            nearest,
             occlusion,
             blur,
             resolve,
@@ -551,6 +635,7 @@ impl Pipelines {
             "scene",
             "shadow",
             "distance",
+            "nearest",
             "occlusion",
             "blur",
             "resolve",
@@ -572,7 +657,8 @@ impl Pipelines {
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x2, 2 => Float32x2, 3 => Unorm8x4];
         let instance =
             wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32];
-        let blade = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4];
+        let blade =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2];
         let sprite = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let meshes = [
             buffer(stride::<PackedVertex>(), Vertex, &vertex),
@@ -601,7 +687,7 @@ impl Pipelines {
             samples: SAMPLES,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let full = |label, layout, module, fragment, format, blend| {
@@ -619,7 +705,7 @@ impl Pipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                features: None,
+                switches: &[],
                 wire: false,
             }
             .build(device)
@@ -716,7 +802,7 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
-            mesh: mesh.build(device),
+            mesh: with_and_without(&mesh, device),
             distance: full(
                 "distance",
                 &layouts.distance,
@@ -725,6 +811,21 @@ impl Pipelines {
                 DISTANCE,
                 None,
             ),
+            nearest: {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("nearest"),
+                    bind_group_layouts: &[Some(&layouts.nearest)],
+                    immediate_size: 0,
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("nearest"),
+                    layout: Some(&layout),
+                    module: &nearest,
+                    entry_point: Some("cs_nearest"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            },
             occlusion: full(
                 "occlusion",
                 &layouts.occlusion,
@@ -798,6 +899,8 @@ pub(super) struct Faces {
 pub(super) struct ModelKey {
     /// The bits of `features` in model.wgsl.
     pub features: u32,
+    /// What the picture does without, as in light.wgsl.
+    pub without: u32,
     /// Its texture has holes.
     pub cut: bool,
     pub faces: Faces,
@@ -828,6 +931,8 @@ pub(super) struct ModelPipelines {
     bloom: wgpu::ShaderModule,
     light: wgpu::TextureFormat,
     made: Arc<Mutex<BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>>>,
+    /// What the last picture did without. New models get pipelines for that as well.
+    without: Arc<AtomicU32>,
     /// Average a texture into the next level, in linear light, sRGB and that of the scene.
     halve: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     smooth: wgpu::Sampler,
@@ -836,6 +941,22 @@ pub(super) struct ModelPipelines {
 /// The bits of model.wgsl that change more than the shader.
 const BLENDED: u32 = 4;
 const THROUGH: u32 = 256;
+const UNLIT: u32 = 8;
+
+/// Bits of `without` in light.wgsl.
+pub(super) mod without {
+    /// Panels, and lamps with shadow maps.
+    pub const SPECIAL_LAMPS: u32 = 1;
+    /// Shadows whose edge widens with distance.
+    pub const SOFT_EDGES: u32 = 2;
+    pub const DECALS: u32 = 4;
+    pub const BOUNCE: u32 = 8;
+    /// What stands around in smooth surfaces.
+    pub const MIRRORS: u32 = 32;
+    /// Surfaces that are not in the depth pass, or not alone at their pixel. All others find their
+    /// bounced light where a pass has left it, and need not ask the probes.
+    pub const UNSEEN: u32 = 16;
+}
 
 impl ModelPipelines {
     pub(super) fn new(
@@ -849,6 +970,7 @@ impl ModelPipelines {
             bloom: module(device, "bloom"),
             light,
             made: Arc::default(),
+            without: Arc::new(AtomicU32::new(without::SPECIAL_LAMPS | without::DECALS)),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("halve"),
@@ -877,7 +999,7 @@ impl ModelPipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                features: None,
+                switches: &[],
                 wire: false,
             }
             .build(device);
@@ -894,16 +1016,51 @@ impl ModelPipelines {
     /// Makes what a part needs before it is first drawn.
     pub(super) fn prepare(&self, device: &wgpu::Device, layouts: &Layouts, key: ModelKey) {
         self.need(device, layouts, Stage::Scene, key);
+        self.need(device, layouts, Stage::Scene, self.fitted(key));
         if key.features & (BLENDED | THROUGH) == 0 {
             self.need(device, layouts, Stage::Depth, key);
             self.need(device, layouts, Stage::Shadow, key);
         }
     }
 
+    pub(super) fn set_without(&self, without: u32) {
+        self.without.store(without, Ordering::Relaxed);
+    }
+
+    /// The key of the pipeline that has only what the picture needs.
+    pub(super) fn fitted(&self, key: ModelKey) -> ModelKey {
+        let mut without = self.without.load(Ordering::Relaxed);
+        if key.features & (BLENDED | THROUGH) == 0 {
+            without |= without::UNSEEN;
+        }
+        ModelKey { without, ..key }
+    }
+
+    /// Those of `keys` that have no fitted pipeline to draw the scene with yet, each once.
+    pub(super) fn missing(&self, keys: impl Iterator<Item = ModelKey>) -> Vec<ModelKey> {
+        let made = self.made();
+        let (mut last, mut out) = (None, Vec::new());
+        for key in keys {
+            // Neighbours are often alike.
+            if last.replace(key) == Some(key) {
+                continue;
+            }
+            let fitted = Self::relevant(Stage::Scene, self.fitted(key));
+            if !made.contains_key(&(Stage::Scene, fitted)) && !out.contains(&fitted) {
+                out.push(fitted);
+            }
+        }
+        out
+    }
+
     /// Leaves out of a key what makes no difference to a stage.
     const fn relevant(stage: Stage, key: ModelKey) -> ModelKey {
         let features = match stage {
             Stage::Scene => key.features,
+            _ => 0,
+        };
+        let without = match stage {
+            Stage::Scene if key.features & UNLIT == 0 => key.without,
             _ => 0,
         };
         let faces = match stage {
@@ -916,6 +1073,7 @@ impl ModelPipelines {
         };
         ModelKey {
             features,
+            without,
             cut: key.cut && !matches!(stage, Stage::Wire),
             faces,
         }
@@ -968,6 +1126,10 @@ impl ModelPipelines {
             wgpu::FrontFace::Ccw
         };
         let blended = key.features & (BLENDED | THROUGH) != 0;
+        let switches = [
+            ("features", f64::from(key.features)),
+            ("without", f64::from(key.without)),
+        ];
         let scene = Recipe {
             label: "models",
             layouts: &[&layouts.frame, &layouts.world, &layouts.finish],
@@ -989,7 +1151,7 @@ impl ModelPipelines {
             samples: SAMPLES,
             cull: (!key.faces.both).then_some(wgpu::Face::Back),
             front,
-            features: Some(key.features),
+            switches: &switches,
             wire: false,
         };
         let first = match stage {
@@ -1031,7 +1193,7 @@ impl ModelPipelines {
                     _ => mark_depth(stage),
                 },
                 samples: if stage == Stage::Shadow { 1 } else { SAMPLES },
-                features: None,
+                switches: &[],
                 ..scene
             },
         };
@@ -1039,6 +1201,14 @@ impl ModelPipelines {
         // same, and one of them is dropped.
         let built = recipe.build(device);
         self.made().entry((stage, key)).or_insert(built);
+    }
+
+    /// Draws the light of the scene at half the size.
+    pub(super) fn half(&self) -> &wgpu::RenderPipeline {
+        let (_, pipeline) = (self.halve.iter())
+            .find(|(format, _)| *format == self.light)
+            .expect("made with the rest");
+        pipeline
     }
 
     /// Fills all levels of a texture below the first by averaging the one above.
@@ -1130,7 +1300,7 @@ pub(super) struct GroundPipelines {
     shadow: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
-    scene: wgpu::RenderPipeline,
+    scene: [wgpu::RenderPipeline; 2],
     /// Shadow and depth of pieces with holes.
     holed: Option<[wgpu::RenderPipeline; 2]>,
 }
@@ -1170,7 +1340,7 @@ impl GroundPipelines {
             samples: SAMPLES,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let of_light = [&layouts.caster, shape];
@@ -1212,17 +1382,22 @@ impl GroundPipelines {
             shadow: shadow.build(device),
             depth: depth.build(device),
             wire: wires(device).then(|| scene.clone().wire().build(device)),
-            scene: scene.build(device),
+            scene: with_and_without(&scene, device),
         }
     }
 
-    pub(super) const fn get(&self, stage: Stage, holed: bool) -> Option<&wgpu::RenderPipeline> {
+    pub(super) const fn get(
+        &self,
+        stage: Stage,
+        holed: bool,
+        decals: bool,
+    ) -> Option<&wgpu::RenderPipeline> {
         match (stage, &self.holed) {
             (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow),
             (Stage::Depth, Some([_, depth])) if holed => Some(depth),
             (Stage::Shadow, _) => Some(&self.shadow),
             (Stage::Depth, _) => Some(&self.depth),
-            (Stage::Scene, _) => Some(&self.scene),
+            (Stage::Scene, _) => Some(&self.scene[decals as usize]),
             (Stage::Wire, _) => self.wire.as_ref(),
             (Stage::MarkAll | Stage::MarkSeen, _) => None,
         }
@@ -1264,13 +1439,13 @@ impl PuffPipelines {
             samples: SAMPLES,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let sizes = |recipe: Recipe| {
-            [0, 1].map(|half| {
+            [0.0, 1.0].map(|half| {
                 Recipe {
-                    features: Some(half),
+                    switches: &[("features", half)],
                     ..recipe.clone()
                 }
                 .build(device)
@@ -1300,7 +1475,7 @@ impl PuffPipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                features: None,
+                switches: &[],
                 wire: false,
             }
             .build(device)
@@ -1367,7 +1542,7 @@ impl MarkPipelines {
             samples: 1,
             cull: None,
             front: wgpu::FrontFace::Ccw,
-            features: None,
+            switches: &[],
             wire: false,
         };
         let full = |label, fragment| {

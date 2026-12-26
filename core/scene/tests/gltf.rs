@@ -958,6 +958,8 @@ const LAMP: &str = r#"{
       "KHR_materials_sheen": { "sheenColorFactor": [0.1, 0.2, 0.3], "sheenRoughnessFactor": 0.6 },
       "KHR_materials_specular": { "specularColorFactor": [1, 0.5, 0], "specularTexture": { "index": 1 } },
       "KHR_materials_transmission": { "transmissionFactor": 0.9 },
+      "KHR_materials_diffuse_transmission": { "diffuseTransmissionFactor": 0.4,
+        "diffuseTransmissionColorFactor": [0.6, 1, 0.2], "diffuseTransmissionColorTexture": { "index": 1 } },
       "KHR_materials_volume": { "thicknessFactor": 0.2, "attenuationColor": [0.5, 0.6, 0.7] },
       "KHR_materials_anisotropy": { "anisotropyStrength": 0.8, "anisotropyRotation": 0.3 },
       "KHR_materials_iridescence": { "iridescenceFactor": 1, "iridescenceThicknessMaximum": 550 }
@@ -1059,6 +1061,9 @@ fn text_gltf_reads_its_other_files_and_extensions() {
     assert_eq!((specular.factor, specular.color), (1.0, [1.0, 0.5, 0.0]));
     assert_eq!(specular.texture.unwrap().index, 1);
     assert_eq!(m.transmission.unwrap().factor, 0.9);
+    let leaf = m.diffuse_transmission.unwrap();
+    assert_eq!((leaf.factor, leaf.color), (0.4, [0.6, 1.0, 0.2]));
+    assert!(leaf.texture.is_none() && leaf.color_texture.unwrap().index == 1);
     let volume = m.volume.unwrap();
     assert_eq!((volume.thickness, volume.attenuation_color), (0.2, [0.5, 0.6, 0.7]));
     assert!(volume.attenuation_distance.is_infinite());

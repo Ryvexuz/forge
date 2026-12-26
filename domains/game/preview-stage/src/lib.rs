@@ -13,7 +13,9 @@ mod sheet;
 pub use extent::{Extent, Floor, LOOK_STEP, extent};
 pub use sheet::{Sheet, SheetStage};
 
-use game_runtime::world::{self, Model, Show, ShownEffect, ShownModel, ShownPose, lamps_of};
+use game_runtime::world::{
+    self, Model, Show, ShownDecal, ShownEffect, ShownModel, ShownPose, ShownTrack, lamps_of,
+};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::{Sky, Sun, Terrain};
 use studio_ui::egui::WidgetInfo;
@@ -110,7 +112,9 @@ pub struct Scene<'a> {
     pub ground: Option<&'a Terrain>,
     pub figure: Option<Figure<'a>>,
     pub effects: Vec<ShownEffect<'a>>,
-    /// For the effects, by the names that they give them.
+    pub decals: Vec<ShownDecal<'a>>,
+    pub tracks: Vec<ShownTrack<'a>>,
+    /// For the effects and decals, by the names that they give them.
     pub pictures: Vec<(&'a str, &'a Arc<gpu::scene::Picture>)>,
 }
 
@@ -178,8 +182,17 @@ impl PreviewStage {
             let models = scene.figure.iter().map(|figure| (FIGURE, figure.model));
             let failed = self.show.set_models(models, &mut self.renderer);
             self.problems.extend(failed.into_iter().map(|(_, e)| e));
-            let pictures = scene.pictures.iter().copied();
-            let failed = self.show.set_pictures(pictures, &mut self.renderer);
+            let decals = scene.decals.iter().map(|shown| shown.decal);
+            let decals = decals.chain(scene.tracks.iter().map(|shown| shown.decal));
+            let picture = |name: &str| {
+                let mut all = scene.pictures.iter();
+                all.find(|(known, _)| *known == name)
+                    .map(|(_, picture)| *picture)
+            };
+            let mut failed = self.show.set_decals(decals, picture, &mut self.renderer);
+            let puffs = !scene.effects.is_empty();
+            let pictures = scene.pictures.iter().copied().filter(|_| puffs);
+            failed.extend(self.show.set_pictures(pictures, &mut self.renderer));
             let failed = failed.into_iter().map(|(name, e)| format!("{name}: {e}"));
             self.problems.extend(failed);
             if self.ground.as_ref() != scene.ground {
@@ -204,10 +217,13 @@ impl PreviewStage {
                 sky: &scene.sky,
                 sun: scene.sun.as_ref(),
                 fog: None,
+                wind: [0.0; 3],
                 models: models.collect(),
                 far: Vec::new(),
                 lights: lamps_of(&scene.effects).collect(),
                 effects: scene.effects.clone(),
+                decals: scene.decals.clone(),
+                tracks: scene.tracks.clone(),
                 finishing: world::Finishing::default(),
             };
             let target = self.target.view(output, size, "Preview");

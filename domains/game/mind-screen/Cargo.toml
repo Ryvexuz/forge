@@ -1,0 +1,18 @@
+[package]
+name = "mind-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for what characters do and when as a panel of Studio: the tree, its values, and what goes on in a running game"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+foundation = { path = "../../../core/foundation" }
+live-link = { path = "../../../core/live-link" }
+minds = { path = "../../../platform/minds" }
+studio-ui = { path = "../../../platform/ui" }
+
+[lints]
+workspace = true

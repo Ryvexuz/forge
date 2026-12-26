@@ -36,16 +36,88 @@ other players with the next message, and saved games keep it. A guest's script c
 on their own computer alone.
 
 `require("./lib/x")` starts at the file's folder, `require("lib/x")` at the project folder. Every
-module has to be in the asset table of the level.
+module has to be in the asset table of the level. The level editor puts it there when a script that
+requires it is used, saved or played.
 
-## Editor support
+## Checking and writing
 
-With the Luau Language Server, pass `types/forge.d.luau` as definition file and put a `.luaurc` like
-the one of `examples/key_and_door` in the project. Check a project without an editor:
+The level editor checks all scripts of a project while they are written, and lists what is wrong
+under Messages before anybody plays. It does so with Luau's own type checker, which `script-check`
+brings along with `types/forge.d.luau`. A game with mistakes in its scripts can still be played.
+
+How much counts as a mistake is up to the project. A script without types gets the mistakes that are
+certain: names that do not exist, functions called with the wrong things, settings of the wrong type,
+values that do not fit what the script itself declares. `--!strict` in the first lines, or
+`"languageMode": "strict"` in a `.luaurc` in the folder or above it, reports everything that types
+can tell, such as a value that may be `nil`. `--!nocheck` turns the check off for one script.
+`examples/key_and_door` is strict. The parameters of functions that the game calls, such as
+`on_trigger_enter(other)`, have their types without being written down.
+
+Scripts open in the level editor, beside the level: from Project Files, from the script of an object
+in its properties, or from a mistake under Messages. New Script makes one with a commented start and
+gives it to the object that is selected. Saving puts it into a game that is running. Besides the usual
+keys there are F12 for where a name is made, Shift+F12 for its uses, F2 to rename a local name,
+Ctrl+Space for suggestions, Ctrl+I to explain what is at the caret, F8 for the next mistake, Ctrl+D
+for one more caret at the next equal text, Ctrl+Alt+Up and Down for one more above or below, Ctrl+/ for
+comments and Ctrl+M to let Tab leave the text.
+
+Other editors can do the same with the Luau Language Server. Pass `types/forge.d.luau` as definition
+file:
 
 ```text
 luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-luaurc=.luaurc scripts
 ```
+
+Ctrl+Shift+F searches all scripts of the project, open or not, and replaces what it found in one
+go. Files that are open and not saved are changed in the editor only. The last replacement can be
+taken back as a whole, unless a file changed since. More than 5000 places are not replaced at once.
+There is no preview of each change, and files cannot be left out by name.
+
+Shift+Alt+F puts a script in order: how far lines stand in, the spaces between words and signs, and
+empty lines. Only white space changes, which is checked before anything is written, and a script
+with something left open stays as it is. Unlike StyLua it never breaks or joins lines, changes no
+quotes, has no settings, and does the whole script, not a part of it and not by itself when saving.
+
+## Looking into a running script
+
+A click beside the number of a line, or F9, sets a breakpoint. Shift+F9 gives it a condition, such as
+`other.name == "Guard"`. A game that is played in the level editor stops in that line, in the middle
+of its step, and the editor goes on: it shows the line, and under Debugger who called whom, the
+locals, what is declared around the function, and the global names of the script. Tables and entities
+unfold. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes
+on, F10 goes to the next line, F11 into a function that is called there and Shift+F11 out of the one
+it is in. Shift+F5 ends the game. **Stop at Errors** stops where a script is about to fail. Tasks and
+modules stop like everything else.
+
+Breakpoints move with their lines while somebody writes, and are there again in the next game. A line
+that is not saved yet has an empty circle, because the game cannot know it. A script that is saved
+while it stands still is taken over when it goes on. The step goes on where it was, as if nothing had
+happened: time, limits and random numbers do not count while somebody looks, unless an expression
+itself changes something.
+
+Worth knowing:
+
+- Luau turns locals that never change into their values. A file that has a breakpoint when the game
+  loads it keeps them, and runs slower. Others lack them until the game is started again.
+- A breakpoint on the `function` line of a function stops while the file is loaded, and not when the
+  function is called.
+- A condition costs about 8 µs each time the line is reached, so one in a loop with thousands of
+  passes slows the game down. Without a breakpoint the Foundry plays within 2 % of a game that has no
+  debugger, and within 5 % with Stop at Errors (`debugger_bench` of `game-runtime`, on a busy
+  computer).
+- At an error only the inner script can be looked at. It cannot go on from there.
+- What a script prints in a step shows when the step is over.
+- Others in the same game wait for a host that stands still, and lose it after a while.
+
+Not there, though other editors have it: breakpoints that write to the log or count, a button that
+stops the game wherever it is, changing a value by hand, choosing which line comes next, going back
+in time, a list of all breakpoints, breakpoints that are still there after the editor was closed, that
+follow a renamed file or a change another program makes, and debugging a game that runs outside of
+the editor.
+
+This is behind the feature `debugger` of `game-script` and `game-runtime`. Build a game for players
+without it: `cargo build --release -p game-runtime`. Together with the editor in one build it would
+be switched on for both, and do nothing.
 
 ## Order
 
@@ -92,6 +164,17 @@ unless the server passes `everyone = true`), and `audio.bus` / `audio.snapshot` 
 the entity is gone, and `effects.play("sparks", { at = hit.point, direction = hit.normal })` from a place.
 `amount`, `size`, `speed`, `tint` and `opacity` change them, also later with
 `effects.change(fire, { amount = 0.2 })`. Effects only show something, so scripts cannot ask about them.
+
+`decals.place("hole", { at = hit.point, normal = hit.normal, on = hit.entity })` leaves a mark on what
+a ray hit, and `decals.remove(mark)` lets it fade early. `decals.track("rubber")` starts a band that grows
+with `decals.extend(track, at, normal, strength)` until `decals.finish(track)`, such as the tracks of a
+tyre: `entity:wheels()` says where each one touches and how much it slips. Tracks are for the computer
+that draws them, so they belong into `frame_update`.
+
+`plants.near(hit.point, 1)` finds the trees and bushes that [grow](../../core/live-link/docs/LEVEL2.md#plants) there,
+the nearest first, each with its `kind`, `at`, `size` and `turn`. `plants.clear(tree.at, 0.1, tree.kind)` takes that
+one away and `plants.clear(camp, 8)` everything, grass as well, so that `world.spawn` can put a falling trunk in its
+place. What is gone stays gone for everybody who plays along, for walkers and in saved games that keep the level.
 
 How things look can change while the game goes on:
 
@@ -316,6 +399,43 @@ end
   ```
 
 `headless::HeadlessGame` has no ground: its walkers go straight to where they are sent.
+
+## Minds and senses
+
+A `mind` in the level gives a character a tree of what it does and when
+([MINDS.md](../minds/docs/MINDS.md)), and `senses` let it see and hear others by their tags. What a
+character knows are properties of its entity: scripts change what a mind decides by, and read what it
+found out. The senses set `target`, `target_seen`, `target_at` and `heard_at`.
+
+```lua
+-- The mind has { "do": "task", "task": "strike", "with": 10 }.
+function strike(damage)
+    entity:play_animation("strike", { loop = false })
+    task.wait(0.4)
+    local target = entity:get("target")
+    if not target then
+        return false -- the task has failed
+    end
+    target:send("hurt", damage)
+end
+
+function on_event(name, data)
+    if name == "sees" then
+        entity:play_sound("alarm")
+    end
+end
+```
+
+- A task of a mind is a global function. It goes on for as long as it waits, is stopped with the node,
+  and has failed if it returns `false`.
+- `on_event` hears `sees`, `loses` and `forgets` with the entity, and `hears` with
+  `{at = point, by = entity or nil}`.
+- `entity:make_noise(metres)` and `world.noise(point, metres, {by = entity})` make a noise that
+  carries so far, and half as far through something. It has nothing to do with sounds.
+- `entity:notice(other)` tells a character about somebody it did not see, such as who has hit it.
+- `entity:sensed()` lists who it knows of: `{entity, seen, at, ago}`.
+- `entity:use_mind(name)` has it go on with another mind of the level, or with none.
+  `entity:doing()` lists what its mind is at, for displays while you work on it.
 
 ## Things that break
 

@@ -1,0 +1,22 @@
+[package]
+name = "decal-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for decals as a panel of Studio: pictures, size, what takes them and how long they stay"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+decals = { path = "../../../platform/decals" }
+effect-screen = { path = "../effect-screen" }
+foundation = { path = "../../../core/foundation" }
+game-runtime = { path = "../game-runtime" }
+gpu = { path = "../../../platform/gpu" }
+live-link = { path = "../../../core/live-link" }
+preview-stage = { path = "../preview-stage" }
+studio-ui = { path = "../../../platform/ui" }
+
+[lints]
+workspace = true

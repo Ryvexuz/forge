@@ -17,6 +17,7 @@ pub fn icon(mark: Mark) -> Icon {
         Mark::Sun | Mark::Spot | Mark::Lamp => Icon::Light,
         Mark::Camera | Mark::Cutscene => Icon::Camera,
         Mark::Effect => Icon::Sparks,
+        Mark::Decal => Icon::Image,
         Mark::Sound => Icon::Sound,
         Mark::Spawn => Icon::Flag,
         Mark::Walker => Icon::StepForward,

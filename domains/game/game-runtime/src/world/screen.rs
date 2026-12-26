@@ -13,24 +13,23 @@ use live_link::level_document::AssetKind;
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
 
+use super::cover::put_cover;
 use super::input::{ActionState, Input};
 use super::project::{Files, LoadedLevel};
 use super::sequences::Cover;
 
 /// Units from the top to the bottom of a screen.
-const UNITS: f32 = 1080.0;
+pub(super) const UNITS: f32 = 1080.0;
 /// Names that scripts cannot use.
 const OWN: char = '\u{1}';
 const TEXTS: &str = "\u{1}texts";
 const NOTICE: &str = "\u{1}notice";
 const STATS: &str = "\u{1}stats";
-const SCENE: &str = "\u{1}scene";
-const LINES: &str = "\u{1}lines";
 /// Layers of what is no screen of a script.
-const BELOW: i32 = -1_000_000;
-const ABOVE: i32 = 1_000_000;
+pub(super) const BELOW: i32 = -1_000_000;
+pub(super) const ABOVE: i32 = 1_000_000;
 /// Keeps letters readable on any background.
-const SHADOW: Prop = Prop::TextShadow(Shadow {
+pub(super) const SHADOW: Prop = Prop::TextShadow(Shadow {
     color: [0.0, 0.0, 0.0, 0.6],
     offset: [0.0, 2.0],
     blur: 4.0,
@@ -468,65 +467,11 @@ impl Screen {
         self.notice = notice;
     }
 
-    /// Black bars, a colour over everything, and what somebody says in a cutscene. The first two are
-    /// behind what scripts show, and the lines are in front of it.
+    /// What a cutscene covers the picture with, or nothing any more.
     pub(super) fn set_cover(&mut self, cover: Option<Cover>) {
         let cover = cover.unwrap_or_default();
         let old = std::mem::replace(&mut self.cover, cover);
-        let Cover { fade, bars, lines } = &self.cover;
-        if (&old.fade, old.bars) != (fade, *bars) {
-            let mut parts = Vec::new();
-            let edges = |edges: [usize; 3]| edges.map(|edge| Prop::Edge(edge, Size::Units(0.0)));
-            let filled = |color: [f32; 4]| Prop::Background(Fill::plain(color));
-            if *bars > 0.0 {
-                for edge in [1, 3] {
-                    let bar = Node::new(Kind::Stack).with(edges([0, 2, edge]));
-                    let high = Prop::Height(Size::Share(bars / 2.0));
-                    parts.push(bar.with([high, filled([0.0, 0.0, 0.0, 1.0])]));
-                }
-            }
-            if fade.1 > 0.0 {
-                let all = Node::new(Kind::Stack).with(edges([0, 1, 2]));
-                let [r, g, b] = fade.0;
-                let color = filled([r, g, b, fade.1]);
-                parts.push(all.with([Prop::Edge(3, Size::Units(0.0)), color]));
-            }
-            match parts.is_empty() {
-                true => self.ui.close(SCENE),
-                false => {
-                    let node = Node::new(Kind::Stack).with([Prop::Through(true)]);
-                    self.ui.show(SCENE, node.holding(parts), layer(BELOW - 1));
-                }
-            }
-        }
-        if old.lines != *lines {
-            if lines.is_empty() {
-                self.ui.close(LINES);
-                return;
-            }
-            let rows = lines.iter().map(|(who, text)| {
-                let text = match who {
-                    Some(who) => format!("{who}: {text}"),
-                    None => text.clone(),
-                };
-                Node::text(&text).with([
-                    Prop::TextSize(0.04 * UNITS),
-                    Prop::TextAlign(TextAlign::Center),
-                    SHADOW,
-                ])
-            });
-            let column = Node::new(Kind::Column).with([
-                Prop::Edge(0, Size::Share(0.15)),
-                Prop::Edge(2, Size::Share(0.15)),
-                // In the middle of a usual black bar.
-                Prop::Edge(3, Size::Share(0.035)),
-                Prop::Align(Align::Center),
-                Prop::Gap([8.0; 2]),
-            ]);
-            let node = Node::new(Kind::Stack).with([Prop::Through(true)]);
-            let node = node.holding([column.holding(rows)]);
-            self.ui.show(LINES, node, layer(ABOVE - 1));
-        }
+        put_cover(&mut self.ui, &old, &self.cover);
     }
 
     /// How a cutscene covers the picture.
@@ -596,7 +541,7 @@ impl Screen {
     }
 }
 
-const fn layer(layer: i32) -> Options {
+pub(super) const fn layer(layer: i32) -> Options {
     Options {
         layer,
         modal: false,

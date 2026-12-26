@@ -29,6 +29,10 @@ pub enum AssetKind {
     Animation,
     /// A particle effect, such as fire or smoke.
     Effect,
+    /// A mark on things, such as a bullet hole or a poster.
+    Decal,
+    /// What a character does and when.
+    Mind,
     /// A cutscene: who moves how, with sounds, cameras and lines.
     Sequence,
     /// A menu or display that scripts open.
@@ -42,7 +46,7 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
@@ -50,6 +54,8 @@ impl AssetKind {
         Self::Script,
         Self::Animation,
         Self::Effect,
+        Self::Decal,
+        Self::Mind,
         Self::Sequence,
         Self::Screen,
         Self::Font,
@@ -66,6 +72,8 @@ impl AssetKind {
             Self::Script => "script",
             Self::Animation => "animation",
             Self::Effect => "effect",
+            Self::Decal => "decal",
+            Self::Mind => "mind",
             Self::Sequence => "sequence",
             Self::Screen => "screen",
             Self::Font => "font",
@@ -84,6 +92,8 @@ impl AssetKind {
             Self::Script => &["luau"],
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
+            Self::Decal => &["bsdecal"],
+            Self::Mind => &["bsmind"],
             Self::Sequence => &["bsseq"],
             Self::Screen => &["bsui"],
             Self::Font => &["ttf", "otf"],
@@ -96,7 +106,7 @@ impl AssetKind {
         match self {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
-            Self::Script | Self::Effect | Self::Screen => MIB,
+            Self::Script | Self::Effect | Self::Decal | Self::Mind | Self::Screen => MIB,
             Self::SoundBank | Self::Animation | Self::Sequence => 16 * MIB,
             // Fonts for Chinese and Japanese are the largest.
             Self::Font => 64 * MIB,

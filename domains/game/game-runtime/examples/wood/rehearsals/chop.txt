@@ -1,0 +1,10 @@
+# Walks up to the nearest oak and fells it.
+wait 10
+go Walker 16.1 55.3 by camera
+hold e
+wait 2
+let go e
+expect there Oak
+# It leans away from whoever did it, and then nothing holds it.
+wait 240
+expect Oak y < 0

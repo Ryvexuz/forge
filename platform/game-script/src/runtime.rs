@@ -8,17 +8,18 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::native::validate_relative_path;
 use foundation::rng::{Rng, SplitMix64};
 use foundation::vec::Vec3;
-use mlua::{Function, IntoLuaMulti, Lua, Table, Value};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
 
 use crate::api::{entity, entity_or_nil, from_lua, kind, to_lua, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
 use crate::interface::Handler;
+use crate::minds::TaskState;
 use crate::nav::WalkEvent;
 use crate::net::{self, Audience, Call, NetDeclaration, PlayerId};
 use crate::shared::{Action, Loading, Phase, ScriptLimits, Shared, Timer};
 use crate::value::ScriptValue;
-use crate::vm::{HOOKS, ScriptVm, Sources, compile, module_path};
+use crate::vm::{HOOKS, ScriptVm, Sources, compile, invoke, module_path};
 
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_PATH: usize = 200;
@@ -109,6 +110,7 @@ impl Hooks {
 /// What a script file left behind once it ran for one entity.
 struct Loaded {
     hooks: Hooks,
+    env: Option<Table>,
     persisted: Option<Table>,
     declared: BTreeMap<String, ScriptValue>,
     dropped: Vec<String>,
@@ -128,6 +130,8 @@ struct Instance {
     script: Rc<str>,
     params: BTreeMap<String, ScriptValue>,
     hooks: Hooks,
+    /// Its global variables.
+    env: Option<Table>,
     persisted: Option<Table>,
     /// State saved from a stopped script, for the day a reload repairs it, or from before the
     /// entity was put away.
@@ -214,6 +218,23 @@ impl ScriptRuntime {
         }
     }
 
+    /// Lets somebody stop the scripts that are loaded from now on.
+    #[cfg(feature = "debugger")]
+    pub fn set_debugger(&mut self, debugger: Rc<crate::debug::Debugger>) {
+        self.shared.debugger.replace(Some(debugger));
+    }
+
+    /// Takes over breakpoints that were set since the last time.
+    fn follow_debugger(&self) {
+        #[cfg(feature = "debugger")]
+        if self.shared.debugger.borrow().is_some() {
+            for vm in self.running_vms() {
+                // It only fails without memory, and the script notices that itself.
+                let _ = crate::debug::refresh(&vm.lua);
+            }
+        }
+    }
+
     /// Forgets every entity, timer and event and starts again at time zero. Scripts stay.
     pub fn restart(&mut self, seed: u64) {
         let limits = self.shared.limits;
@@ -223,7 +244,10 @@ impl ScriptRuntime {
         self.runaways.clear();
         self.warned.clear();
         self.arrivals.clear();
-        self.shared = Rc::new(Shared::new(limits));
+        let shared = Rc::new(Shared::new(limits));
+        #[cfg(feature = "debugger")]
+        shared.debugger.swap(&self.shared.debugger);
+        self.shared = shared;
         self.seed = seed;
     }
 
@@ -365,6 +389,7 @@ impl ScriptRuntime {
                 script: Rc::from(binding.script),
                 params: binding.params,
                 hooks: Hooks::default(),
+                env: None,
                 persisted: None,
                 kept: None,
                 returns: false,
@@ -437,6 +462,8 @@ impl ScriptRuntime {
         }
         self.shared.timers.borrow_mut().remove_entities(entities);
         self.shared.screens.borrow_mut().leave(entities);
+        let mut watched = self.shared.watched.borrow_mut();
+        watched.retain(|_, (entity, _)| !entities.contains(entity));
         let mut nets = self.shared.nets.borrow_mut();
         for id in entities {
             nets.remove(id);
@@ -467,6 +494,7 @@ impl ScriptRuntime {
     /// Order: new scripts load and start, contacts, screens, events, timers, `fixed_update`, and last
     /// `on_destroy`. Within each part entities go by ascending id.
     pub fn fixed_update(&mut self, host: &mut dyn GameHost, dt: f64, contacts: &[Contact]) {
+        self.follow_debugger();
         let shared = self.shared.clone();
         shared.lend(host, || self.step(dt, contacts));
     }
@@ -483,6 +511,7 @@ impl ScriptRuntime {
         if !self.has_control(entity) {
             return;
         }
+        self.follow_debugger();
         let shared = self.shared.clone();
         let before = shared.time.replace(time);
         shared.replay.set(replay);
@@ -529,6 +558,7 @@ impl ScriptRuntime {
         (time, dt): (f64, f64),
         contacts: &[Contact],
     ) {
+        self.follow_debugger();
         let shared = self.shared.clone();
         shared.time.set(time);
         shared.lend(host, || {
@@ -641,6 +671,7 @@ impl ScriptRuntime {
     ///
     /// `dt` is how far the time of the game went, and `real` how long the frame took.
     pub fn frame_update(&mut self, host: &mut dyn GameHost, dt: f64, real: f64) {
+        self.follow_debugger();
         let shared = self.shared.clone();
         shared.lend(host, || {
             self.renew_work();
@@ -649,6 +680,66 @@ impl ScriptRuntime {
             }
             shared.close_screens();
         });
+    }
+
+    /// Runs a function of an entity's script as a task, which may wait. `None` if there is no such
+    /// function or no script that runs. Whoever gets [`TaskState::Running`] has to ask for its end
+    /// with [`Self::task_state`] or stop it with [`Self::end_task`].
+    pub fn begin_task(
+        &mut self,
+        host: &mut dyn GameHost,
+        entity: EntityId,
+        name: &str,
+        with: Option<&ScriptValue>,
+    ) -> Option<TaskState> {
+        let env = self.instances.get(&entity)?.env.clone()?;
+        let Ok(Value::Function(function)) = env.raw_get::<Value>(name) else {
+            return None;
+        };
+        let shared = self.shared.clone();
+        let mut state = TaskState::Over(false);
+        shared.lend(host, || {
+            let phase = self.usual_phase(entity);
+            self.call(entity, phase, "mind", |_, lua| {
+                let args = with.map(|value| to_lua(lua, value)).transpose()?;
+                let id = shared.timers.borrow_mut().new_id();
+                let thread = lua.create_thread(function)?;
+                let args = args.into_iter().collect();
+                state = match shared.run_task(id, thread, args)? {
+                    Some(result) => TaskState::Over(succeeded(&result)),
+                    None => {
+                        shared.watched.borrow_mut().insert(id, (entity, None));
+                        TaskState::Running(id)
+                    }
+                };
+                Ok(())
+            });
+        });
+        Some(state)
+    }
+
+    /// How a task goes that [`Self::begin_task`] began. Once it is over it is forgotten.
+    pub fn task_state(&self, id: u64) -> TaskState {
+        let mut watched = self.shared.watched.borrow_mut();
+        match watched.get(&id) {
+            // Its script has stopped or is gone.
+            Some((_, None)) if !self.shared.timers.borrow().waits(id) => {}
+            Some((_, None)) => return TaskState::Running(id),
+            Some((_, Some(good))) => {
+                let good = *good;
+                watched.remove(&id);
+                return TaskState::Over(good);
+            }
+            None => {}
+        }
+        watched.remove(&id);
+        TaskState::Over(false)
+    }
+
+    /// Stops a task where it waits.
+    pub fn end_task(&mut self, entity: EntityId, id: u64) {
+        self.shared.watched.borrow_mut().remove(&id);
+        self.shared.timers.borrow_mut().cancel(id, entity);
     }
 
     /// Everything that went wrong since the last call. The host's log has it too.
@@ -821,7 +912,8 @@ impl ScriptRuntime {
             let Some(spec) = self.shared.run_of(&call) else {
                 continue;
             };
-            let run = |_: &Hooks, lua: &Lua| spec.run.call::<()>(net::arguments(lua, &call)?);
+            let run =
+                |_: &Hooks, lua: &Lua| invoke::<()>(lua, &spec.run, net::arguments(lua, &call)?);
             let Some(player) = call.from else {
                 self.call(call.entity, Phase::Client, "call", run);
                 continue;
@@ -1114,7 +1206,15 @@ impl ScriptRuntime {
                 continue;
             }
             self.call(entity, phase, "task", |_, lua| match action {
-                Action::Resume(thread) => shared.run_task(id, thread, Vec::new()).map(|_| ()),
+                Action::Resume(thread) => {
+                    let result = shared.run_task(id, thread, Vec::new())?;
+                    if let Some(result) = result
+                        && let Some(end) = shared.watched.borrow_mut().get_mut(&id)
+                    {
+                        end.1 = Some(succeeded(&result));
+                    }
+                    Ok(())
+                }
                 Action::Call(function, args) => shared
                     .run_task(id, lua.create_thread(function)?, args)
                     .map(|_| ()),
@@ -1206,7 +1306,7 @@ impl ScriptRuntime {
         args: impl FnOnce(&Lua) -> mlua::Result<A>,
     ) -> bool {
         self.call(id, phase, hook, |hooks, lua| match hooks.get(hook) {
-            Some(function) => function.call::<()>(args(lua)?),
+            Some(function) => invoke(lua, function, args(lua)?),
             None => Ok(()),
         })
     }
@@ -1292,6 +1392,7 @@ impl ScriptRuntime {
         instance.stopped = true;
         instance.kept = kept;
         instance.hooks = Hooks::default();
+        instance.env = None;
         instance.persisted = None;
         (self.shared.timers.borrow_mut()).remove_entities(&BTreeSet::from([id]));
         self.shared
@@ -1440,7 +1541,8 @@ impl ScriptRuntime {
             return Err(failed(kind, error));
         }
         let (hooks, mut warnings) = globals
-            .map_or_else(|| Ok(Default::default()), |env| find_hooks(&env, script))
+            .as_ref()
+            .map_or_else(|| Ok(Default::default()), |env| find_hooks(env, script))
             .map_err(|error| failed(None, error))?;
         let declared = loading.declared.unwrap_or_default();
         for key in instance
@@ -1457,6 +1559,7 @@ impl ScriptRuntime {
         dropped.extend(loading.kept.unwrap_or_default().into_keys());
         Ok(Loaded {
             hooks,
+            env: globals,
             persisted: loading.persisted,
             declared,
             dropped,
@@ -1471,6 +1574,7 @@ impl ScriptRuntime {
             return;
         };
         instance.hooks = loaded.hooks;
+        instance.env = loaded.env;
         instance.persisted = loaded.persisted;
         instance.kept = None;
         instance.stopped = false;
@@ -1517,6 +1621,11 @@ impl ScriptRuntime {
         }
         Some((state, lost))
     }
+}
+
+/// A task that returns `false` has failed.
+fn succeeded(result: &MultiValue) -> bool {
+    !matches!(result.front(), Some(Value::Boolean(false)))
 }
 
 /// Collects the hooks among the global variables of a script, and warns about likely mistakes.

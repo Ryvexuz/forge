@@ -128,6 +128,10 @@ impl LevelEditor {
     /// Join two selected objects to each other, or each selected one to the world, as one step.
     /// Whatever cannot fall yet becomes something that can.
     pub fn join_selected(&mut self, shapes: &impl Shapes) -> Result<(), EditError> {
+        self.as_authored(|editor| editor.join_here(shapes))
+    }
+
+    fn join_here(&mut self, shapes: &impl Shapes) -> Result<(), EditError> {
         let ids: Vec<u64> = self.selection().iter().copied().collect();
         let (ids, to) = match ids[..] {
             // What falls hangs on what does not. Of two alike, the newer one hangs on the older.
@@ -165,6 +169,10 @@ impl LevelEditor {
     /// Make every selected object a vehicle, as one step. What is right below it and called a
     /// wheel becomes one. If there is none, it gets four.
     pub fn make_vehicles(&mut self, shapes: &impl Shapes) -> Result<(), EditError> {
+        self.as_authored(|editor| editor.vehicles_here(shapes))
+    }
+
+    fn vehicles_here(&mut self, shapes: &impl Shapes) -> Result<(), EditError> {
         let ids: Vec<u64> = self.selection().iter().copied().collect();
         let own = |id: &u64| {
             let entity = self.level().entities.get(id);
@@ -259,6 +267,10 @@ impl LevelEditor {
 
     /// Give every selected object a wheel, as large as its model.
     pub fn make_wheels(&mut self, shapes: &impl Shapes) -> Result<(), EditError> {
+        self.as_authored(|editor| editor.wheels_here(shapes))
+    }
+
+    fn wheels_here(&mut self, shapes: &impl Shapes) -> Result<(), EditError> {
         let ids: Vec<u64> = self.selection().iter().copied().collect();
         self.change_components("Add Part", None, &ids, |_, parts| {
             if parts.wheel.is_none() {

@@ -13,6 +13,8 @@ use studio_ui::{
 use super::{Work, add, at, note, seconds};
 use crate::figure::Trial;
 
+mod warps;
+
 /// Which of the two lists of a clip.
 #[derive(Clone, Copy, PartialEq)]
 enum Marks {
@@ -67,6 +69,10 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
             .toggle(rows, "Repeats", clip.looping, |graph, on| {
                 change(graph, name, |clip| clip.looping = on);
             });
+        work.document
+            .toggle(rows, "Mirrored", clip.mirror, |graph, on| {
+                change(graph, name, |clip| clip.mirror = on);
+            });
         if let Some(length) = length {
             note(rows, &format!("{length:.2} seconds long"));
         }
@@ -83,6 +89,9 @@ pub fn show(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, graph: &GraphDef, name
     rows.section("Steps", |rows| {
         note(rows, "Clips with the same steps are blended step by step.");
         marks(rows, work, clip, Marks::Steps, length);
+    });
+    rows.section("Stretches", |rows| {
+        warps::show(rows, work, graph, clip, length);
     });
 }
 
@@ -232,7 +241,7 @@ fn strip(ui: &mut Ui, work: &mut Work<'_>, clip: &ClipDef, which: Marks, length:
     let line = Stroke::new(1.0, p.border);
     ui.painter().rect_stroke(bar, 2.0, line, StrokeKind::Inside);
     if let Some(now) = playing(work.trial, &clip.name) {
-        let x = area.left() + area.width() * now as f32;
+        let x = x_of(now);
         let line = Stroke::new(1.0, p.success);
         ui.painter().vline(x, bar.y_range(), line);
     }
@@ -286,15 +295,9 @@ fn strip(ui: &mut Ui, work: &mut Work<'_>, clip: &ClipDef, which: Marks, length:
     }
 }
 
-/// How far a clip is that a state plays right now.
+/// How many seconds into a clip a state is that plays it right now.
 fn playing(trial: &Trial, clip: &str) -> Option<f64> {
-    let moves = trial.animation()?;
     let graph = trial.tried_graph()?;
-    graph.machines.iter().find_map(|machine| {
-        let running = moves.blending(&machine.name);
-        let (name, _, phase) = running.last()?;
-        let state = machine.states.iter().find(|state| state.name == *name)?;
-        let plays = animation_core::graph_def::MotionDef::Clip(clip.to_owned());
-        (state.motion == plays).then_some(*phase)
-    })
+    let mut all = graph.machines.iter().filter_map(|m| trial.playing(&m.name));
+    all.find(|(name, _)| *name == clip).map(|(_, time)| time)
 }

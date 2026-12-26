@@ -22,6 +22,7 @@ use live_link::level_document::{
 };
 use viewport_tools::Change;
 
+mod acting;
 mod hanging;
 mod land;
 mod marks;
@@ -37,6 +38,7 @@ mod structure;
 mod terrain;
 mod viewport;
 
+pub use acting::{Act, Acted, ByHand, Look, Posed};
 pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE};
@@ -44,7 +46,7 @@ pub use paint::ShapeRule;
 pub use paths::NewPath;
 pub use shapes::{Limb, ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
-pub use viewport::{Button, Drawing, Keys, PathMark, PathMarkKind, Shapes, Viewport};
+pub use viewport::{Button, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport};
 
 /// Undo steps kept, and roughly how much memory they may hold.
 const MAX_STEPS: usize = 1000;
@@ -383,6 +385,10 @@ struct Dragged {
     /// From the world into the parent's space.
     into_parent: DMat4,
     parent_turn: DQuat,
+    /// A cutscene leads it, so the level stays as it is.
+    led: bool,
+    /// Where somebody had put it before that, and in which movement.
+    by_hand: Option<(Transform, u64)>,
 }
 
 pub struct LevelEditor {
@@ -395,6 +401,8 @@ pub struct LevelEditor {
     base: u64,
     saved: Option<u64>,
     drag: Option<Vec<Dragged>>,
+    /// What the drag is for things that a cutscene leads.
+    gesture: u64,
     stroke: Option<terrain::Stroke>,
     revision: u64,
     /// Counts everything that happens to the level, drags and strokes included.
@@ -402,6 +410,9 @@ pub struct LevelEditor {
     ground_shown: Mutex<paths::ShownGround>,
     laid: Arc<ShownPaths>,
     figures: BTreeMap<String, Arc<Joints>>,
+    act: Act,
+    act_changes: u64,
+    hands: acting::Hands,
 }
 
 impl LevelEditor {
@@ -416,12 +427,16 @@ impl LevelEditor {
             base: 0,
             saved: Some(0),
             drag: None,
+            gesture: 0,
             stroke: None,
             revision: 0,
             moment: 0,
             ground_shown: Mutex::default(),
             laid: Arc::default(),
             figures: BTreeMap::new(),
+            act: Act::default(),
+            act_changes: 0,
+            hands: acting::Hands::default(),
         })
     }
 
@@ -479,6 +494,12 @@ impl LevelEditor {
         self.local(id).is_some()
     }
 
+    /// An entity of the level, or one that is only there for a cutscene.
+    fn entity(&self, id: u64) -> Option<&Entity> {
+        let guest = || self.act.guests.get(&id);
+        self.level.entities.get(&id).or_else(guest)
+    }
+
     /// The prefab part behind `id`: its instance, node number, node and
     /// override. `None` for entities of the level itself.
     fn part(&self, id: u64) -> Option<(u64, u32, &PrefabNode, Option<&Override>)> {
@@ -486,7 +507,7 @@ impl LevelEditor {
         if id <= MAX_AUTHORED_ENTITY_ID || prefab_child_id(owner, node) != id {
             return None;
         }
-        let Content::Instance(instance) = &self.level.entities.get(&owner)?.content else {
+        let Content::Instance(instance) = &self.entity(owner)?.content else {
             return None;
         };
         let part = self.level.prefabs.get(&instance.prefab)?.nodes.get(&node)?;
@@ -496,13 +517,13 @@ impl LevelEditor {
 
     /// Every entity, and every part that a prefab adds.
     pub fn objects(&self) -> impl Iterator<Item = u64> + '_ {
-        let entities = self.level.entities.keys();
+        let entities = self.level.entities.keys().chain(self.act.guests.keys());
         entities.flat_map(|&id| self.with_parts(id))
     }
 
     /// An entity and the parts that its prefab adds.
     fn with_parts(&self, id: u64) -> impl Iterator<Item = u64> + use<'_> {
-        let nodes = match self.level.entities.get(&id).map(|entity| &entity.content) {
+        let nodes = match self.entity(id).map(|entity| &entity.content) {
             Some(Content::Instance(instance)) => self.level.prefabs.get(&instance.prefab),
             _ => None,
         };
@@ -519,7 +540,7 @@ impl LevelEditor {
 
     /// The object above `id`.
     pub fn parent(&self, id: u64) -> Option<u64> {
-        if let Some(entity) = self.level.entities.get(&id) {
+        if let Some(entity) = self.entity(id) {
             return entity.parent;
         }
         let (owner, _, part, _) = self.part(id)?;
@@ -545,7 +566,7 @@ impl LevelEditor {
         kind: ComponentKind,
         get: impl Fn(&Components) -> Option<&T>,
     ) -> Option<&T> {
-        let (components, change) = match self.level.entities.get(&id).map(|e| &e.content) {
+        let (components, change) = match self.entity(id).map(|e| &e.content) {
             Some(Content::Own(components)) => (components.as_ref(), None),
             Some(Content::Instance(instance)) => {
                 let nodes = &self.level.prefabs.get(&instance.prefab)?.nodes;
@@ -563,7 +584,10 @@ impl LevelEditor {
 
     /// Placement relative to the parent.
     pub fn local(&self, id: u64) -> Option<Transform> {
-        if let Some(entity) = self.level.entities.get(&id) {
+        if let Some(at) = self.acted_local(id) {
+            return Some(at);
+        }
+        if let Some(entity) = self.entity(id) {
             return Some(entity.transform);
         }
         let (_, _, part, change) = self.part(id)?;
@@ -676,6 +700,8 @@ impl LevelEditor {
                     world,
                     into_parent,
                     parent_turn: space.rotation,
+                    led: self.is_led(id),
+                    by_hand: self.hands.at(id),
                 });
             }
         }
@@ -683,6 +709,7 @@ impl LevelEditor {
             return false;
         }
         self.drag = Some(dragged);
+        self.gesture = self.hands.gesture();
         true
     }
 
@@ -698,6 +725,10 @@ impl LevelEditor {
             return;
         };
         for item in &dragged {
+            if item.led {
+                self.put_by_hand(item.id, item.after(change), self.gesture);
+                continue;
+            }
             let original = self.original(item.id);
             Self::write_local(&mut self.level, item.id, original, item.after(change));
         }
@@ -711,8 +742,19 @@ impl LevelEditor {
     }
 
     pub fn cancel_drag(&mut self) {
+        if self.drag.is_some() && self.cancel_by_hand(self.gesture) {
+            for item in self.drag.iter().flatten() {
+                self.hands.put_back(item.id, item.by_hand);
+            }
+        }
+        self.drop_drag();
+    }
+
+    /// What a drag did to the level is not kept.
+    fn drop_drag(&mut self) {
         self.moment += u64::from(self.drag.is_some());
-        for item in self.drag.take().into_iter().flatten() {
+        let dragged = self.drag.take().into_iter().flatten();
+        for item in dragged.filter(|item| !item.led) {
             let original = self.original(item.id);
             Self::write_local(&mut self.level, item.id, original, item.local);
         }
@@ -720,10 +762,14 @@ impl LevelEditor {
 
     /// Keep the drag as one undo step.
     pub fn finish_drag(&mut self, label: &str) -> Result<(), EditError> {
-        let ends: Vec<_> = (self.drag.iter().flatten())
+        let own = self.drag.iter().flatten().filter(|item| !item.led);
+        let ends: Vec<_> = own
             .filter_map(|item| Some((item.id, self.original(item.id), self.local(item.id)?)))
             .collect();
-        self.cancel_live();
+        self.drop_drag();
+        if ends.is_empty() {
+            return Ok(());
+        }
         self.edit(label, |tx| {
             for (id, original, to) in ends {
                 tx.keep_entity(original.map_or(id, |(owner, ..)| owner));
@@ -861,8 +907,9 @@ impl LevelEditor {
     /// a slider that is let go with Escape. `false` if the last step has
     /// another token.
     pub fn take_back(&mut self, token: u64) -> bool {
+        let led = self.cancel_by_hand(token);
         let Some(step) = self.undo.pop_if(|last| last.token == Some(token)) else {
-            return false;
+            return led;
         };
         self.swap_step(step);
         true

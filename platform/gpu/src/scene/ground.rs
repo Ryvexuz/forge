@@ -116,6 +116,16 @@ impl Region {
         self.columns as usize * self.rows as usize
     }
 
+    /// Where it starts and ends, from 0 to 1 across a grid of so many points.
+    fn shares(&self, columns: u32, rows: u32) -> [[f32; 2]; 2] {
+        let share = |at: u32, count: u32| at as f32 / (count.max(2) - 1) as f32;
+        let end = [self.column + self.columns - 1, self.row + self.rows - 1];
+        [
+            [share(self.column, columns), share(self.row, rows)],
+            [share(end[0], columns), share(end[1], rows)],
+        ]
+    }
+
     /// One point more on each side that has one.
     fn grown(&self, columns: u32, rows: u32) -> Self {
         let column = self.column.saturating_sub(1);
@@ -526,9 +536,81 @@ enum Body {
     Wide(Box<Wide>),
 }
 
+/// Cells along the sides of a part of the ground as bounced light meets it, and how many cells it has
+/// on the whole. Where it would have more, one stands for several.
+const TRACED: (u32, u32) = (32, 1 << 16);
+
+/// What the ground is made of on the whole.
+struct Tones {
+    /// The colour of each layer.
+    layers: Vec<Vec3>,
+    /// Columns, rows and colours of the mix, or one colour for everything.
+    size: [u32; 2],
+    colors: Vec<Vec3>,
+}
+
+impl Tones {
+    fn new(layers: &[GroundLayer], mix: Option<&GroundMix>) -> Self {
+        let tone = |layer: &GroundLayer| {
+            let picture = layer.color.map_or([1.0; 3], super::bounce::mean);
+            std::array::from_fn(|k| picture[k] * layer.tint[k])
+        };
+        let layers: Vec<Vec3> = layers.iter().map(tone).collect();
+        let first = layers.first().copied().unwrap_or([0.5; 3]);
+        let size = mix.map_or([1, 1], |mix| [mix.columns, mix.rows]);
+        let mut out = Self {
+            layers,
+            size,
+            colors: vec![first; size[0] as usize * size[1] as usize],
+        };
+        if let Some(mix) = mix {
+            let region = Region {
+                column: 0,
+                row: 0,
+                columns: mix.columns,
+                rows: mix.rows,
+            };
+            out.put(region, mix.shares);
+        }
+        out
+    }
+
+    fn put(&mut self, region: Region, shares: &[u8]) {
+        let count = self.layers.len().max(1);
+        let rows = shares.chunks_exact(region.columns as usize * count);
+        for (row, shares) in (region.row..).zip(rows) {
+            let from = (row * self.size[0] + region.column) as usize;
+            for (color, shares) in self.colors[from..]
+                .iter_mut()
+                .zip(shares.chunks_exact(count))
+            {
+                let all: f32 = shares.iter().map(|s| f32::from(*s)).sum::<f32>().max(1.0);
+                *color = [0.0; 3];
+                for (share, layer) in shares.iter().zip(&self.layers) {
+                    for (sum, tone) in color.iter_mut().zip(layer) {
+                        *sum += tone * f32::from(*share) / all;
+                    }
+                }
+            }
+        }
+    }
+
+    /// At a place from 0 to 1 across the ground and down it.
+    fn at(&self, place: [f32; 2]) -> Vec3 {
+        let [x, y] = std::array::from_fn(|k| {
+            let last = self.size[k] - 1;
+            ((place[k] * last as f32).round().max(0.0) as u32).min(last)
+        });
+        self.colors[(y * self.size[0] + x) as usize]
+    }
+}
+
 /// Ground whose points are all on the card.
 struct Grid {
     field: Field,
+    tones: Tones,
+    /// What bounced light meets of it, part by part. `None` where that is not known any more.
+    traced: Vec<Option<Arc<super::bounce::Shape>>>,
     /// Columns, rows and layers of the mix.
     mix: Option<(u32, u32, usize)>,
     heights: wgpu::Texture,
@@ -536,6 +618,77 @@ struct Grid {
     shares: [wgpu::Texture; 2],
     /// Textures whose smaller levels are out of date.
     stale: Vec<wgpu::Texture>,
+}
+
+impl Grid {
+    /// How many of its cells stand together, and how many parts there are.
+    fn traced_size(shape: &Shape) -> (u32, [u32; 2]) {
+        let mut step = 1;
+        let cells = |step: u32| [shape.columns, shape.rows].map(|n| (n - 1).div_ceil(step));
+        while cells(step)[0] * cells(step)[1] > TRACED.1 {
+            step *= 2;
+        }
+        (step, cells(step).map(|n| n.div_ceil(TRACED.0)))
+    }
+
+    /// Forgets the parts that hold cells between these shares of the ground.
+    fn untrace(&mut self, low: [f32; 2], high: [f32; 2]) {
+        let (step, [across, down]) = Self::traced_size(&self.field.shape);
+        let cells = [self.field.shape.columns - 1, self.field.shape.rows - 1];
+        let part = |place: f32, k: usize, off: f32, count: u32| {
+            let cell = place * cells[k] as f32 + off;
+            ((cell.max(0.0) as u32) / (step * TRACED.0)).min(count - 1)
+        };
+        for y in part(low[1], 1, -1.0, down)..=part(high[1], 1, 1.0, down) {
+            for x in part(low[0], 0, -1.0, across)..=part(high[0], 0, 1.0, across) {
+                self.traced[(y * across + x) as usize] = None;
+            }
+        }
+    }
+
+    fn trace(&mut self, budget: &mut usize) {
+        let (step, [across, _]) = Self::traced_size(&self.field.shape);
+        let Self {
+            field,
+            tones,
+            traced,
+            ..
+        } = self;
+        let Field { shape, heights } = field;
+        let [dx, dz] = shape.spacing();
+        let last = [shape.columns - 1, shape.rows - 1];
+        let start = [0, 2].map(|k| shape.center[k]);
+        let start = [
+            start[0] - 0.5 * shape.size[0],
+            start[1] - 0.5 * shape.size[1],
+        ];
+        for (i, part) in (0..).zip(traced).filter(|(_, part)| part.is_none()) {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let cells = [i % across, i / across].map(|n| n * TRACED.0);
+            let cells: [Range<u32>; 2] = std::array::from_fn(|k| {
+                cells[k]..(cells[k] + TRACED.0).min(last[k].div_ceil(step))
+            });
+            let corner = |x: u32, y: u32| {
+                let [x, y] = [(x * step).min(last[0]), (y * step).min(last[1])];
+                let height = heights[(y * shape.columns + x) as usize];
+                [
+                    start[0] + x as f32 * dx,
+                    shape.center[1] + height,
+                    start[1] + y as f32 * dz,
+                ]
+            };
+            let color = |at: Vec3| {
+                tones.at([
+                    (at[0] - start[0]) / shape.size[0],
+                    (at[2] - start[1]) / shape.size[1],
+                ])
+            };
+            *part = super::bounce::Shape::of_cells(cells, corner, color).map(Arc::new);
+        }
+    }
 }
 
 /// Ground that comes in tiles.
@@ -831,6 +984,8 @@ impl Grounds {
         }
         check_heights(heights)?;
         ground.field.put(region, heights);
+        let [low, high] = region.shares(columns, rows);
+        ground.untrace(low, high);
         write(&ctx.queue, &ground.heights, region, cast_slice(heights));
         let around = region.grown(columns, rows);
         let slopes = ground.field.slopes(around);
@@ -861,6 +1016,9 @@ impl Grounds {
                 shares.len()
             ));
         }
+        ground.tones.put(region, shares);
+        let [low, high] = region.shares(columns, rows);
+        ground.untrace(low, high);
         for (texture, bytes) in ground.shares.iter().zip(split_shares(shares, layers)) {
             if texture.width() == columns && texture.height() == rows {
                 write(&ctx.queue, texture, region, &bytes);
@@ -965,6 +1123,11 @@ impl Grounds {
             whole: cover.bind(device, &layouts.land, &data, &views),
             body: Body::Grid(Box::new(Grid {
                 mix: ground.mix.map(|m| (m.columns, m.rows, count)),
+                tones: Tones::new(ground.layers, ground.mix.as_ref()),
+                traced: {
+                    let (_, [across, down]) = Grid::traced_size(&field.shape);
+                    vec![None; (across * down) as usize]
+                },
                 field,
                 heights,
                 slopes,
@@ -1031,6 +1194,31 @@ impl Grounds {
                 upload(layer(i).and_then(|l| l.normal), Format::Rgba8Unorm)
             }),
         }
+    }
+
+    /// Finds out what bounced light meets of these, a few parts at a time after changes.
+    pub(super) fn trace(&mut self, ids: &[GroundId]) {
+        let mut budget = 4;
+        for id in ids {
+            if let Ok(ground) = self.get_mut(*id)
+                && let Body::Grid(grid) = &mut ground.body
+            {
+                let mut all = usize::MAX;
+                let is_new = grid.traced.iter().all(Option::is_none);
+                grid.trace(if is_new { &mut all } else { &mut budget });
+            }
+        }
+    }
+
+    pub(super) fn traced(
+        &self,
+        ids: &[GroundId],
+    ) -> impl Iterator<Item = &Arc<super::bounce::Shape>> {
+        let bodies = ids.iter().filter_map(|id| Some(&self.get(*id)?.body));
+        bodies.flat_map(|body| match body {
+            Body::Grid(grid) => grid.traced.iter().flatten(),
+            Body::Wide(_) => [].iter().flatten(),
+        })
     }
 
     /// Changes whenever the shadow of any of these does.
@@ -1182,6 +1370,7 @@ impl Grounds {
         stage: Stage,
         batches: &[GroundBatch],
         stream: Option<&wgpu::Buffer>,
+        decals: bool,
     ) {
         let (Some(tools), Some(stream), false) = (&self.tools, stream, batches.is_empty()) else {
             return;
@@ -1190,7 +1379,9 @@ impl Grounds {
         pass.set_index_buffer(tools.indices.slice(..), wgpu::IndexFormat::Uint16);
         for batch in batches {
             let tools = if batch.wide { &self.wide } else { &self.grid };
-            let pipeline = tools.as_ref().and_then(|t| t.get(stage, batch.holed));
+            let pipeline = tools
+                .as_ref()
+                .and_then(|t| t.get(stage, batch.holed, decals));
             let (Some(ground), Some(pipeline)) = (self.get(batch.id), pipeline) else {
                 continue;
             };

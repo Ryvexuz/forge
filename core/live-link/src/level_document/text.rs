@@ -13,12 +13,13 @@ use super::grips::{grip, grip_lines};
 use super::paths::part;
 use super::scene::role;
 use super::{
-    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Effect, Entity, Falling, Fog, GroundLayer, Held, Joint,
-    LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, NavLink, NavSize, NavVolume, Override, Parts,
-    Path, Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbShape, ReverbZone, Rides, Script,
-    Sequence, Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
+    ComponentKind, Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held,
+    Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_CLEARINGS,
+    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Model, NavLink,
+    NavSize, NavVolume, Override, Parts, Path, Plant, Prefab, PrefabInstance, PrefabNode, Ragdoll,
+    ReverbShape, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value,
+    Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -151,6 +152,19 @@ impl Writer {
             }
             self.line(&line);
         }
+        if let Some(decal) = &c.decal {
+            let mut line = format!("decal {}", decal.asset);
+            if decal.size != 1.0 {
+                let _ = write!(line, " size {}", number(decal.size));
+            }
+            if decal.picture != 0 {
+                let _ = write!(line, " picture {}", decal.picture);
+            }
+            if decal.tint != [1.0; 4] {
+                let _ = write!(line, " tint {}", numbers(&decal.tint));
+            }
+            self.line(&line);
+        }
         if let Some(sound) = &c.sound {
             let mut line = format!("sound {}", sound.asset);
             if let Some(event) = &sound.event {
@@ -262,6 +276,12 @@ impl Writer {
         if let Some(group) = &c.spawn {
             self.line(&format!("spawn {group}"));
         }
+        if let Some(mind) = &c.mind {
+            self.line(&format!("mind {mind}"));
+        }
+        if let Some(senses) = &c.senses {
+            self.line(&senses.write());
+        }
         if let Some(script) = &c.script {
             self.line(&format!("script {}", script.asset));
             self.values("param", &script.params);
@@ -342,6 +362,12 @@ impl Writer {
         self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
         if let Some(texture) = &world.sky.texture {
             self.line(&format!("sky-texture {texture}"));
+        }
+        if world.sky.bounce != 0.0 {
+            self.line(&format!("bounce {}", number(world.sky.bounce)));
+        }
+        if world.sky.mirrors != 0.0 {
+            self.line(&format!("mirrors {}", number(world.sky.mirrors)));
         }
         if let Some(sun) = &world.sun {
             self.line(&format!(
@@ -438,6 +464,12 @@ impl Writer {
                 }
             }
             self.line(&line);
+        }
+        for plant in &terrain.plants {
+            self.line(&plant.write());
+        }
+        for clearing in &terrain.clearings {
+            self.line(&clearing.write());
         }
         if let Some(mix) = &terrain.mix {
             self.line(&format!("mix {} {}", mix.ncols, mix.nrows));
@@ -606,6 +638,10 @@ impl<'a> Line<'a> {
             };
             Err(self.error(format!("`{word}` is expected here{instead}")))
         }
+    }
+
+    pub(super) fn has_more(&mut self) -> bool {
+        self.tokens.peek().is_some()
     }
 
     /// Takes the next word if it is `word`.
@@ -871,6 +907,19 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
             c.effect = Some(effect);
         }
+        "decal" => {
+            let mut decal = Decal::new(line.name("a decal asset")?);
+            if line.take("size") {
+                decal.size = line.parse("a size")?;
+            }
+            if line.take("picture") {
+                decal.picture = line.parse("the number of a picture")?;
+            }
+            if line.take("tint") {
+                decal.tint = line.floats("a tint")?;
+            }
+            c.decal = Some(decal);
+        }
         "sound" => {
             let mut sound = Sound {
                 asset: line.name("a sound asset or event")?,
@@ -1004,6 +1053,8 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "rides" => c.rides = Some(Rides::read(line)?),
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
+        "mind" => c.mind = Some(line.name("a mind asset")?),
+        "senses" => c.senses = Some(Senses::read(line)?),
         "script" => {
             c.script = Some(Script {
                 asset: line.name("a script asset")?,
@@ -1011,7 +1062,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             });
         }
         "tags" => {
-            while line.tokens.peek().is_some() {
+            while line.has_more() {
                 let tag = line.name("a tag")?;
                 if !c.tags.insert(tag.clone()) {
                     return Err(line.error(format!("tag `{tag}` is given twice")));
@@ -1149,6 +1200,8 @@ fn repeats(key: &str) -> bool {
             | "stamp"
             | "row"
             | "layer"
+            | "plant"
+            | "clear"
             | "mix-row"
             | "without"
             | "navigation"
@@ -1368,6 +1421,8 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
         "sky-top" => world.sky.top = line.floats("a colour")?,
         "sky-horizon" => world.sky.horizon = line.floats("a colour")?,
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
+        "bounce" => world.sky.bounce = line.parse("a strength")?,
+        "mirrors" => world.sky.mirrors = line.parse("a strength")?,
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),
         "sun" => {
             let mut sun = Sun {
@@ -1558,6 +1613,18 @@ fn ground_line(
                 layer.normal = Some(line.name("a texture asset")?);
             }
             terrain.layers.push(layer);
+        }
+        "plant" => {
+            if terrain.plants.len() == MAX_PLANTS {
+                return Err(line.error(format!("a level has at most {MAX_PLANTS} kinds of plants")));
+            }
+            terrain.plants.push(Plant::read(line)?);
+        }
+        "clear" => {
+            if terrain.clearings.len() == MAX_CLEARINGS {
+                return Err(line.error(format!("a level has at most {MAX_CLEARINGS} clearings")));
+            }
+            terrain.clearings.push(Clearing::read(line)?);
         }
         "mix" => {
             let columns: usize = line.parse("a column count")?;

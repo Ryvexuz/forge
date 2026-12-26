@@ -206,6 +206,8 @@ pub struct Instance {
     pub material: u32,
     /// Rows of the affine matrix from mesh to world space.
     pub transform: [[f32; 4]; 3],
+    /// As in [`Placed::takes`].
+    pub takes: u8,
 }
 
 impl Instance {
@@ -216,6 +218,7 @@ impl Instance {
             mesh,
             material,
             transform,
+            takes: u8::MAX,
         }
     }
 
@@ -277,6 +280,9 @@ pub struct Placed<'a> {
     pub paints: &'a [Paint],
     /// Otherwise it is not there, and neither is its shadow.
     pub visible: bool,
+    /// The layers of decals that may lie on it, a bit for each, as in [`super::Decal::on`]. All of
+    /// them unless it says otherwise. What is blended, unlit or lets light through never takes any.
+    pub takes: u8,
 }
 
 impl Placed<'_> {
@@ -292,6 +298,7 @@ impl Placed<'_> {
             glow: [0.0; 3],
             paints: &[],
             visible: true,
+            takes: u8::MAX,
         }
     }
 }
@@ -308,7 +315,7 @@ pub struct Soup {
 pub struct Blade {
     pub root: [f32; 3],
     pub yaw: f32,
-    /// Metres, up to one.
+    /// Metres.
     pub height: f32,
     /// -1 to 1.
     pub lean: f32,
@@ -496,6 +503,14 @@ pub struct Environment {
     pub post: Post,
     /// Metres per second along x and z. Moves grass.
     pub wind: [f32; 2],
+    /// How much of the light that falls on them surfaces pass on to others: one as they are, less for
+    /// a darker look. With zero light does not bounce, and the sky lights everything evenly as far as
+    /// [`LightVolume`] does not know better.
+    pub bounce: f32,
+    /// How much of what stands around smooth surfaces mirror, from 0 to 1. They find it in the picture
+    /// before this one. What is not in that, and with zero everything, they mirror as the light around
+    /// or the sky.
+    pub mirrors: f32,
 }
 
 impl Default for Environment {
@@ -542,6 +557,8 @@ impl Default for Environment {
                 occlusion: 1.0,
             },
             wind: [0.8, 0.5],
+            bounce: 0.0,
+            mirrors: 0.0,
         }
     }
 }
@@ -866,6 +883,19 @@ pub struct Quality {
     /// How many shadow maps of lamps are drawn again in one frame because something in them has
     /// moved. The others wait their turn. A lamp that shines all around has six.
     pub lamp_updates: u32,
+    /// Percent of the blades of grass that are drawn. Models of plants also get simpler that much
+    /// nearer. None of them goes away.
+    pub plants: u32,
+    /// Hundredths of a pixel by which models may stray from their shape in the picture. Those that
+    /// are small in it are drawn with fewer triangles that way, and so are the far sides of large
+    /// ones. With zero every one has all.
+    pub models: u32,
+    /// How many probes look around in each frame where light bounces, see [`Environment::bounce`].
+    /// Each sends 64 rays. More of them follow changes sooner. With zero light does not bounce.
+    pub bounce: u32,
+    /// How many steps a smooth surface may take to find what it mirrors, see [`Environment::mirrors`].
+    /// With fewer it finds less of what is far from it. With zero it does not look.
+    pub mirrors: u32,
 }
 
 impl Quality {
@@ -876,6 +906,10 @@ impl Quality {
         sun_shadows: 1024,
         lamp_shadows: 256,
         lamp_updates: 2,
+        plants: 40,
+        models: 250,
+        bounce: 0,
+        mirrors: 0,
     };
     pub const MEDIUM: Self = Self {
         soft_shadows: false,
@@ -884,16 +918,27 @@ impl Quality {
         sun_shadows: 1536,
         lamp_shadows: 512,
         lamp_updates: 6,
+        plants: 70,
+        models: 150,
+        bounce: 96,
+        mirrors: 0,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
         sun_shadows: 2048,
         lamp_shadows: 1024,
         lamp_updates: 24,
+        plants: 100,
+        models: 100,
+        bounce: 192,
+        mirrors: 64,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
         lamp_updates: u32::MAX,
+        models: 50,
+        bounce: 512,
+        mirrors: 128,
         ..Self::HIGH
     };
     /// Names for menus, from the fastest on.
@@ -929,12 +974,20 @@ pub struct Frame<'a> {
     pub display: Display,
     pub models: &'a [Placed<'a>],
     pub grounds: &'a [GroundId],
+    pub stands: &'a [super::Stand<'a>],
+    pub meadows: &'a [&'a super::Meadow],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
     pub sprites: &'a [Sprite],
     pub particles: &'a [ParticleBatch<'a>],
     pub ribbons: &'a [RibbonBatch<'a>],
+    /// All that there are, also those out of view. Tens of thousands are fine.
+    pub decals: &'a [super::Decal],
+    /// As in [`Placed::takes`], for every [`super::Ground`] and [`super::WideGround`]. Only the first
+    /// layer unless it says otherwise.
+    pub ground_takes: u8,
+    pub tracks: &'a [super::Track<'a>],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -955,12 +1008,17 @@ impl Frame<'_> {
             display: Display::Lit,
             models: &[],
             grounds: &[],
+            stands: &[],
+            meadows: &[],
             instances: &[],
             soups: &[],
             lights: &[],
             sprites: &[],
             particles: &[],
             ribbons: &[],
+            decals: &[],
+            ground_takes: 1,
+            tracks: &[],
             overlay: None,
             grid: None,
             lines: &[],

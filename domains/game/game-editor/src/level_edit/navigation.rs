@@ -78,6 +78,10 @@ impl LevelEditor {
     /// Give the selected objects a part of navigation, as one step. A level that had no
     /// navigation gets it, and a walker without a body gets a capsule that fits its size.
     pub fn add_navigation_part(&mut self, kind: NavKind) -> Result<(), EditError> {
+        self.as_authored(|editor| editor.navigation_part_here(kind))
+    }
+
+    fn navigation_part_here(&mut self, kind: NavKind) -> Result<(), EditError> {
         let ids: Vec<u64> = self.selection().iter().copied().collect();
         if ids.is_empty() {
             return Ok(());

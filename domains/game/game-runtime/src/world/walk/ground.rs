@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_physics::{Mesh, hull_faces};
+use game_physics::{Mesh, Post, hull_faces};
 use game_script::space::scaled;
 use live_link::level_document::{Body, Collider, NavLink, NavVolume, Shape};
 use navigation::{Geometry, Link, Volume};
@@ -239,6 +239,39 @@ pub(super) fn terrain(ground: &Ground, square: Option<Area>) -> Geometry {
         }
     }
     geometry
+}
+
+/// What stands on the ground, one body for each.
+pub(super) fn posts(posts: &[Post]) -> Geometry {
+    const SIDES: u32 = 8;
+    let mut out = Geometry {
+        solid: true,
+        ..Geometry::default()
+    };
+    for (body, post) in (0..).zip(posts) {
+        let first = out.vertices.len() as u32;
+        // As wide as the round trunk at the corners and between them on average.
+        let radius = post.radius * 1.04;
+        for y in [post.at.y - post.radius, post.at.y + post.height] {
+            for side in 0..SIDES {
+                let (sin, cos) = (side as f32 / SIDES as f32 * std::f32::consts::TAU).sin_cos();
+                let at = Vec3::new(post.at.x + cos * radius, y, post.at.z + sin * radius);
+                out.vertices.push(at);
+            }
+        }
+        for side in 0..SIDES {
+            let next = (side + 1) % SIDES;
+            let [a, b, c, d] = [side, next, next + SIDES, side + SIDES].map(|n| first + n);
+            out.triangles.extend([[a, d, c], [a, c, b]]);
+        }
+        for side in 2..SIDES {
+            let top = first + SIDES;
+            out.triangles.push([top, top + side, top + side - 1]);
+            out.triangles.push([first, first + side - 1, first + side]);
+        }
+        out.bodies.resize(out.triangles.len(), body);
+    }
+    out
 }
 
 /// The part of a triangle that lies over `area`, as a polygon wound the same way.

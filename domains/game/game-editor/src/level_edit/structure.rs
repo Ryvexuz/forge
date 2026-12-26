@@ -82,6 +82,10 @@ impl LevelEditor {
                 "a part of a prefab copy cannot be deleted on its own; unpack the copy first",
             );
         }
+        let guests = &self.act().guests;
+        if self.selection().iter().any(|id| guests.contains_key(id)) {
+            return refused("a cutscene made this for itself; it is nothing of the level");
+        }
         let gone = with_children(self.level(), self.selection().iter().copied());
         self.edit("Delete", |tx| {
             for &id in &gone {
@@ -151,6 +155,10 @@ impl LevelEditor {
     /// Put the selection below a new, empty object in the middle of it, and
     /// select that. Nothing moves in the world.
     pub fn group_selected(&mut self, name: &str) -> Result<u64, EditError> {
+        self.as_authored(|editor| editor.group_here(name))
+    }
+
+    fn group_here(&mut self, name: &str) -> Result<u64, EditError> {
         let ids = self.selected_roots();
         if ids.is_empty() {
             return refused("nothing is selected");
@@ -194,6 +202,10 @@ impl LevelEditor {
     /// Put the selection below `parent`, or at the top with `None`. Nothing
     /// moves in the world.
     pub fn reparent_selected(&mut self, parent: Option<u64>) -> Result<(), EditError> {
+        self.as_authored(|editor| editor.reparent_here(parent))
+    }
+
+    fn reparent_here(&mut self, parent: Option<u64>) -> Result<(), EditError> {
         let ids = self.selected_roots();
         if parent
             .into_iter()

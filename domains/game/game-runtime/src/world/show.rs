@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
@@ -16,8 +17,11 @@ use gpu::scene::{
 use live_link::level_document::{LightKind, Sky, Terrain};
 
 use super::crew::{Crew, Task};
+use super::decals::LoadedDecal;
 use super::floor::Floor;
 use super::game::Game;
+use super::greenery::Greenery;
+use super::marks::Marks;
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
@@ -32,6 +36,9 @@ const SETTLED: u8 = 60;
 /// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
 /// fraction of a millisecond for the slowest cards and 240 MB per second.
 const UPLOADS: u64 = 4 << 20;
+/// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
+const BREEZE: f32 = 4.0;
+const STORM: f32 = 3.0;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
@@ -78,6 +85,7 @@ pub struct Show {
     level: Option<Rc<LoadedLevel>>,
     models: BTreeMap<String, (Arc<Model>, Look)>,
     floor: Floor,
+    greenery: Greenery,
     /// Where the last picture was seen from.
     eye: Option<Vec3>,
     /// Whether a picture surrounds the level.
@@ -86,6 +94,7 @@ pub struct Show {
     stood: BTreeMap<EntityId, (Rows, u8)>,
     lights: Vec<PointLight>,
     puffs: Puffs,
+    marks: Marks,
     notes: Vec<String>,
 }
 
@@ -109,6 +118,9 @@ impl Show {
             }
         }
         if known.is_some_and(|known| Rc::ptr_eq(&known, level)) {
+            if let Some(cleared) = world.planted.cleared() {
+                self.greenery.clear(cleared, &mut self.notes);
+            }
             self.follow_ground(self.eye.unwrap_or_default(), renderer);
             self.level = Some(level.clone());
             return Ok(());
@@ -119,6 +131,9 @@ impl Show {
         }
         let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
         self.set_ground(terrain.as_ref(), file, renderer)?;
+        if let Some(cleared) = world.planted.cleared() {
+            self.greenery.clear(cleared, &mut self.notes);
+        }
         self.follow_ground(game.picture().view.eye, renderer);
         let sky = match &level.document.world.sky.texture {
             Some(name) => {
@@ -134,22 +149,32 @@ impl Show {
         Ok(())
     }
 
-    /// The pictures of the level's particles. Those without one are soft dots.
+    /// The pictures of the level's particles, of which those without one are soft dots, and of its
+    /// decals.
     fn sync_pictures(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) {
         let effects = level.effects.values();
-        let names: BTreeSet<&String> = effects.flat_map(|e| e.pictures.values()).collect();
-        let mut pictures = Vec::new();
+        let puffs: BTreeSet<&String> = effects.flat_map(|e| e.pictures.values()).collect();
+        let decals = level.decals.values().map(|decal| &**decal);
+        let marks = decals.clone().flat_map(|d| d.pictures.iter().flatten());
+        let names: BTreeSet<&String> = puffs.iter().copied().chain(marks).collect();
+        let mut pictures = BTreeMap::new();
         for name in names {
             let bytes = level.textures.get(name);
             let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
                 .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
             match read {
-                Ok(picture) => pictures.push((name.as_str(), Arc::new(picture))),
+                Ok(picture) => {
+                    pictures.insert(name.as_str(), Arc::new(picture));
+                }
                 Err(error) => self.notes.push(format!("texture `{name}`: {error}")),
             }
         }
         let known = pictures.iter().map(|(name, picture)| (*name, picture));
-        for (name, error) in self.puffs.set_pictures(known, renderer) {
+        let known = known.filter(|(name, _)| puffs.iter().any(|puff| puff == name));
+        let mut failed = self.puffs.set_pictures(known, renderer);
+        let picture = |name: &str| pictures.get(name);
+        failed.extend(self.marks.set_pictures(decals, picture, renderer));
+        for (name, error) in failed {
             self.notes.push(format!("texture `{name}`: {error}"));
         }
     }
@@ -163,6 +188,18 @@ impl Show {
     ) -> Vec<(String, String)> {
         self.level = None;
         self.puffs.set_pictures(pictures, renderer)
+    }
+
+    /// The same for the pictures of `decals`. `picture` finds them by the names in
+    /// [`LoadedDecal::pictures`]. A decal shows once all of its pictures are there.
+    pub fn set_decals<'a>(
+        &mut self,
+        decals: impl Iterator<Item = &'a LoadedDecal>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        self.level = None;
+        self.marks.set_pictures(decals, picture, renderer)
     }
 
     /// Uploads the models that the renderer does not have yet and frees those not used any more.
@@ -261,20 +298,27 @@ impl Show {
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
         self.level = None;
+        self.greenery.set(terrain, renderer);
         self.floor.set(terrain, file, renderer, &mut self.notes)
     }
 
-    /// Brings large ground to the graphics card where it is seen from `eye`, a little in each
-    /// frame. Returns whether that goes on, so that the next picture will be another one.
+    /// Brings large ground and what grows on it to the graphics card where it is seen from `eye`,
+    /// a little in each frame. The models of plants have to be there already or come later with
+    /// [`Self::set_models`]. Returns whether that goes on, so that the next picture will be another one.
     /// [`Self::sync`] does this for a game.
     pub fn follow_ground(&mut self, eye: Vec3, renderer: &mut SceneRenderer) -> bool {
-        match self.floor.follow(eye, renderer) {
-            Ok((changed, goes_on)) => changed || goes_on,
-            Err(error) => {
-                self.notes.push(format!("the ground: {error}"));
-                true
+        let models = &self.models;
+        let model = |name: &str| models.get(name).map(|(model, look)| (model, look.id()));
+        let mut budget = UPLOADS;
+        let grows = (self.greenery).follow(eye, model, renderer, &mut budget, &mut self.notes);
+        grows
+            | match self.floor.follow(eye, renderer) {
+                Ok((changed, goes_on)) => changed || goes_on,
+                Err(error) => {
+                    self.notes.push(format!("the ground: {error}"));
+                    true
+                }
             }
-        }
     }
 
     /// Surrounds the level with a picture, given as the bytes of its file.
@@ -297,9 +341,11 @@ impl Show {
         self.level = None;
         self.models.clear();
         self.floor.forget();
+        self.greenery.forget();
         self.surrounded = false;
         self.stood.clear();
         self.puffs.forget();
+        self.marks.forget();
     }
 
     /// What is in the level but not in the picture.
@@ -340,6 +386,7 @@ impl Show {
                     still: images >= SETTLED && pose.is_none(),
                     tint: shown.tint,
                     glow: shown.glow,
+                    takes: shown.takes,
                     paints: &shown.paints,
                     ..Placed::new(id, shown.place)
                 })
@@ -349,6 +396,7 @@ impl Show {
             let id = self.models.get(*name)?.1.id()?;
             Some(Placed {
                 still: true,
+                takes: On::WORLD,
                 ..Placed::new(id, *place)
             })
         }));
@@ -404,12 +452,17 @@ impl Show {
             parallel: None,
         };
         self.puffs.collect(&picture.effects, view);
+        self.marks.collect(&picture.decals, &picture.tracks);
         draw(&Frame {
             time: seconds,
             particles: &self.puffs.clouds(),
             ribbons: &self.puffs.trails(),
+            decals: &self.marks.decals,
+            tracks: &self.marks.tracks(),
             models: &models,
             grounds: self.floor.ids(),
+            stands: &self.greenery.stands(),
+            meadows: &self.greenery.meadows(),
             lights: &self.lights,
             ..Frame::new(camera, environment)
         })
@@ -429,9 +482,18 @@ fn environment(picture: &Picture<'_>) -> Environment {
         top,
         horizon,
         ambient,
+        bounce,
+        mirrors,
         ..
     } = *picture.sky;
     let mut out = Environment::default();
+    let [x, _, z] = picture.wind;
+    let speed = x.hypot(z);
+    if speed > 0.0 {
+        // The renderer counts a fresh breeze as 1.
+        let strength = (speed / BREEZE).min(STORM);
+        out.wind = [x, z].map(|v| v / speed * strength);
+    }
     match picture.sun {
         Some(sun) => {
             out.sun.direction = sun.direction.map(|v| -v);
@@ -447,6 +509,8 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.sky.horizon = horizon;
     out.sky.haze = horizon;
     out.sky.ambient = ambient / SKY;
+    out.bounce = bounce;
+    out.mirrors = mirrors;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
         cover: 0.25,
         ..clouds

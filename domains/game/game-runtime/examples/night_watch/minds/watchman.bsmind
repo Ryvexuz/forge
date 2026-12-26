@@ -1,0 +1,64 @@
+{
+  "format": "mind",
+  "version": 1,
+  "root": {
+    "children": [
+      {
+        "cooldown": 1.5,
+        "do": "task",
+        "name": "Catch",
+        "task": "catch",
+        "when": ["target_seen", "distance target < 1.4"]
+      },
+      {
+        "do": "go",
+        "name": "Chase",
+        "near": 1,
+        "speed": 4.2,
+        "to": "target",
+        "when": ["target_seen"]
+      },
+      {
+        "children": [
+          { "do": "go", "name": "Run to where they were", "speed": 3.6, "to": "target_at" },
+          {
+            "again": 3,
+            "children": [
+              { "around": "target_at", "do": "find", "key": "spot", "within": [2, 6] },
+              { "do": "go", "speed": 2.4, "to": "spot" },
+              { "do": "wait", "seconds": 1, "spread": 0.5 }
+            ],
+            "do": "all",
+            "name": "Search around it"
+          }
+        ],
+        "do": "all",
+        "name": "Search",
+        "when": ["target"]
+      },
+      {
+        "children": [
+          { "do": "face", "to": "heard_at" },
+          { "do": "wait", "seconds": 0.6 },
+          { "do": "go", "near": 1, "speed": 2, "to": "heard_at" },
+          { "do": "wait", "name": "Look at it", "seconds": 3, "spread": 1 },
+          { "do": "set", "key": "heard_at" }
+        ],
+        "do": "all",
+        "name": "Look what that was",
+        "when": ["heard_at"]
+      },
+      {
+        "children": [
+          { "around": "post", "do": "find", "key": "spot", "within": [2, 7] },
+          { "do": "go", "speed": 1.3, "to": "spot" },
+          { "do": "wait", "seconds": 2.5, "spread": 1.5 }
+        ],
+        "do": "all",
+        "name": "Go about"
+      }
+    ],
+    "do": "first",
+    "name": "Watchman"
+  }
+}

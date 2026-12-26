@@ -706,6 +706,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "corosensei"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6886a0c0f263965933c438626e7179139a62b978a33aa18281cbf0cd5a975f34"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "libc",
+ "scopeguard",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -806,6 +819,28 @@ dependencies = [
 
 [[package]]
 name = "debugger-profiler"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
+name = "decal-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "decals",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "live-link",
+ "preview-stage",
+ "studio-ui",
+]
+
+[[package]]
+name = "decals"
 version = "0.1.0"
 dependencies = [
  "foundation",
@@ -1502,11 +1537,13 @@ dependencies = [
  "agent-api",
  "animation-core",
  "asset-db",
+ "decals",
  "foundation",
  "game-runtime",
  "game-script",
  "game-ui",
  "live-link",
+ "minds",
  "sequence",
  "vfx",
  "viewport-tools",
@@ -1540,6 +1577,7 @@ dependencies = [
  "animation-core",
  "asset-db",
  "audio-device",
+ "decals",
  "destruction-kit",
  "foundation",
  "game-audio",
@@ -1550,6 +1588,7 @@ dependencies = [
  "gpu",
  "live-link",
  "mediaio",
+ "minds",
  "navigation",
  "rapier3d",
  "scene",
@@ -2172,7 +2211,11 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 name = "level-screen"
 version = "0.1.0"
 dependencies = [
+ "animation-core",
  "asset-db",
+ "corosensei",
+ "decal-screen",
+ "decals",
  "effect-screen",
  "foundation",
  "game-editor",
@@ -2183,8 +2226,13 @@ dependencies = [
  "graph-screen",
  "live-link",
  "menu-screen",
+ "mind-screen",
+ "minds",
  "preview-stage",
  "project-screen",
+ "script-screen",
+ "sequence",
+ "sequence-screen",
  "sound-screen",
  "studio-ui",
  "vfx",
@@ -2394,6 +2442,24 @@ dependencies = [
  "cc",
  "float-cmp",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mind-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "foundation",
+ "live-link",
+ "minds",
+ "studio-ui",
+]
+
+[[package]]
+name = "minds"
+version = "0.1.0"
+dependencies = [
+ "foundation",
 ]
 
 [[package]]
@@ -3298,6 +3364,7 @@ name = "project-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "decals",
  "foundation",
  "game-audio",
  "game-runtime",
@@ -3894,6 +3961,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "script-check"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "game-script",
+ "live-link",
+]
+
+[[package]]
+name = "script-screen"
+version = "0.1.0"
+dependencies = [
+ "game-script",
+ "regex",
+ "script-check",
+ "studio-ui",
+]
+
+[[package]]
 name = "sculpt"
 version = "0.1.0"
 dependencies = [
@@ -3941,6 +4027,19 @@ name = "sequence"
 version = "0.1.0"
 dependencies = [
  "foundation",
+]
+
+[[package]]
+name = "sequence-screen"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "game-audio",
+ "game-runtime",
+ "live-link",
+ "sequence",
+ "sound-screen",
+ "studio-ui",
 ]
 
 [[package]]
@@ -5327,6 +5426,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

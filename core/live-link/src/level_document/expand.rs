@@ -206,6 +206,7 @@ impl Override {
             breakable: _,
             light: _,
             effect: _,
+            decal: _,
             sound: _,
             reverb: _,
             camera: _,
@@ -222,6 +223,8 @@ impl Override {
             rides: _,
             sequence: _,
             spawn: _,
+            mind: _,
+            senses: _,
             script: _,
             tags: _,
             properties: _,
@@ -233,6 +236,7 @@ impl Override {
             breakable Breakable,
             light Light,
             effect Effect,
+            decal Decal,
             sound Sound,
             reverb Reverb,
             camera Camera,
@@ -248,7 +252,9 @@ impl Override {
             path Path,
             rides Rides,
             sequence Sequence,
-            spawn Spawn
+            spawn Spawn,
+            mind Mind,
+            senses Senses
         );
 
         self.params.clear();
@@ -308,6 +314,7 @@ impl Override {
         replace(&mut components.breakable, &set.breakable);
         replace(&mut components.light, &set.light);
         replace(&mut components.effect, &set.effect);
+        replace(&mut components.decal, &set.decal);
         replace(&mut components.sound, &set.sound);
         replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
@@ -324,6 +331,8 @@ impl Override {
         replace(&mut components.rides, &set.rides);
         replace(&mut components.sequence, &set.sequence);
         replace(&mut components.spawn, &set.spawn);
+        replace(&mut components.mind, &set.mind);
+        replace(&mut components.senses, &set.senses);
         replace(&mut components.script, &set.script);
         components.tags.extend(set.tags.iter().cloned());
         components.properties.extend(set.properties.clone());
@@ -342,6 +351,7 @@ impl Components {
             ComponentKind::Breakable => self.breakable = None,
             ComponentKind::Light => self.light = None,
             ComponentKind::Effect => self.effect = None,
+            ComponentKind::Decal => self.decal = None,
             ComponentKind::Sound => self.sound = None,
             ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
@@ -358,6 +368,8 @@ impl Components {
             ComponentKind::Rides => self.rides = None,
             ComponentKind::Sequence => self.sequence = None,
             ComponentKind::Spawn => self.spawn = None,
+            ComponentKind::Mind => self.mind = None,
+            ComponentKind::Senses => self.senses = None,
             ComponentKind::Script => self.script = None,
             ComponentKind::Tags => self.tags.clear(),
             ComponentKind::Properties => self.properties.clear(),

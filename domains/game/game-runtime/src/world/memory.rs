@@ -3,6 +3,7 @@
 //! ```text
 //! world "island" {"layers":{"night":false},"next":{"$entity":"1125899906842700"}}
 //! gone 12 57 103
+//! clear 14.5 -3 0.1 "Pine"
 //! group 20 {"at":{"$vec3":[4,0,1]}}
 //! missing 22
 //! entity 21 {"place":[4,0,1,1,0,0,0,1,1,1],"properties":true}
@@ -28,7 +29,7 @@ use game_script::{
     WalkTarget,
 };
 
-use live_link::level_document::{AtEnd, Joint, RideTurn, Rides};
+use live_link::level_document::{AtEnd, Clearing, Joint, MAX_CLEARING, RideTurn, Rides};
 
 use super::breaking::BrokenState;
 use super::entities::Tie;
@@ -51,6 +52,8 @@ pub struct Memory {
     pub layers: BTreeMap<String, bool>,
     /// Groups of the level that were destroyed.
     pub gone: BTreeSet<EntityId>,
+    /// Where plants were taken away.
+    pub felled: Vec<Clearing>,
     pub groups: BTreeMap<EntityId, Arc<Kept>>,
 }
 
@@ -65,6 +68,13 @@ impl Memory {
         let level = ScriptValue::Text(level.to_owned()).to_json()?;
         *out += &format!("world {level} {}\n", head.to_json()?);
         ids("gone", &self.gone, out);
+        for Clearing { at, radius, of } in &self.felled {
+            *out += &format!("clear {} {} {radius}", at[0], at[1]);
+            if let Some(of) = of {
+                *out += &format!(" {}", ScriptValue::Text(of.clone()).to_json()?);
+            }
+            *out += "\n";
+        }
         for (id, kept) in &self.groups {
             let head = map([
                 ("at", Some(ScriptValue::Vec3(kept.at.to_array()))),
@@ -116,6 +126,7 @@ impl Memory {
             next,
             layers: layers.collect::<Result<_, String>>()?,
             gone: BTreeSet::new(),
+            felled: Vec::new(),
             groups: BTreeMap::new(),
         })
     }
@@ -155,6 +166,12 @@ impl Reader {
         let numbers = |rest: &str| rest.split(' ').map(id).collect::<Result<Vec<_>, _>>();
         if word == "gone" {
             self.memory.gone.extend(numbers(rest)?);
+            return Ok(());
+        }
+        if word == "clear" {
+            self.memory
+                .felled
+                .push(clearing(rest).ok_or("it is damaged")?);
             return Ok(());
         }
         let (number, text) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -215,6 +232,22 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+fn clearing(text: &str) -> Option<Clearing> {
+    let mut words = text.splitn(4, ' ');
+    let mut number = || {
+        let number = words.next()?.parse::<f32>().ok()?;
+        number.is_finite().then_some(number)
+    };
+    let (at, radius) = ([number()?, number()?], number()?);
+    let of = match words.next().map(ScriptValue::from_json) {
+        None => None,
+        Some(Ok(ScriptValue::Text(of))) => Some(of),
+        Some(_) => return None,
+    };
+    let sound = radius > 0.0 && radius <= MAX_CLEARING;
+    sound.then_some(Clearing { at, radius, of })
 }
 
 /// Lines with the ids of entities, if there are any.
@@ -859,6 +892,13 @@ mod tests {
             next: (1 << 50) + 9,
             layers: BTreeMap::from([("night".to_owned(), true)]),
             gone: (1..2_500).collect(),
+            felled: [(0.1, Some("Dead \"Pine\"")), (4.0, None)]
+                .map(|(radius, of)| Clearing {
+                    at: [12.625, -0.3],
+                    radius,
+                    of: of.map(str::to_owned),
+                })
+                .to_vec(),
             groups: BTreeMap::from([(1 << 50, Arc::new(kept)), (3, Arc::default())]),
         };
         let mut lines = String::new();
@@ -875,6 +915,10 @@ mod tests {
         let mut damaged = Reader::new(head).unwrap();
         for line in [
             "gone x",
+            "clear 1 2",
+            "clear 1 2 0",
+            "clear 1 2 3 Pine",
+            "clear 1 NaN 3",
             "missing 4",
             "group 3",
             "group 3 {\"at\":4}",

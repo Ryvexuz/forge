@@ -28,6 +28,12 @@ scene:
     jolt_bench pile.scene <threads> 10 2 0.02 <poses-file>
     parity_bench judge pile.scene <poses-file>
 
+The file sets what the game sets: Rapier's length unit and when pieces fall
+asleep (Jolt gets the same sleep speed and time). Six seconds in, a blow throws
+what lies in the middle. A `phases` line gives mean, 99th-percentile and worst
+step in ms while the walls settle, in the two seconds from the blow, and in the
+last second at rest.
+
 ## Jolt
 
 Not part of the repository or of any build of it. Version 5.7.0, MIT licence,

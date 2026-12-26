@@ -1,0 +1,182 @@
+//! Fewer triangles for the same surface, over the vertices that it already has.
+use meshopt::{
+    SimplifyOptions, VertexDataAdapter, optimize_vertex_cache_in_place,
+    simplify_with_attributes_and_locks, typed_to_bytes,
+};
+use std::collections::HashMap;
+
+/// Triangles and what is known of their vertices.
+#[derive(Clone, Copy, Debug)]
+pub struct Surface<'a> {
+    pub indices: &'a [u32],
+    pub positions: &'a [[f32; 3]],
+    /// Of length one, for every vertex.
+    pub normals: &'a [[f32; 3]],
+    /// Where each vertex is in pictures, for every vertex.
+    pub uvs: &'a [[f32; 2]],
+    /// More that a vertex has and that must not stray either, such as how far a pose moves it. As many
+    /// numbers for every vertex, in the units of the positions, or none. At most 16 for each.
+    pub more: &'a [f32],
+    /// Vertices that stay where they are, or none. Those that other surfaces share, so that no gap
+    /// opens between them.
+    pub held: &'a [bool],
+}
+
+/// The same positions, with those no further from each other than half of `near` in one place. Without that the two
+/// sides of a seam that a program has rounded differently move apart, and a gap opens.
+#[must_use]
+pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
+    if near <= 0.0 || !near.is_finite() {
+        return positions.to_vec();
+    }
+    let cell = |p: &[f32; 3], off: f32| p.map(|v| (v / near + off).floor() as i64);
+    let mut kept: HashMap<[i64; 3], [f32; 3]> = HashMap::with_capacity(positions.len());
+    let one = |p: &[f32; 3]| {
+        // What is closer than half a cell is in this one or one of those towards that side.
+        let (low, high) = (cell(p, -0.5), cell(p, 0.5));
+        for corner in 0..8 {
+            let at = std::array::from_fn(|k| {
+                if corner >> k & 1 == 0 {
+                    low[k]
+                } else {
+                    high[k]
+                }
+            });
+            if let Some(there) = kept.get(&at)
+                && (0..3).all(|k| (there[k] - p[k]).abs() <= 0.5 * near)
+            {
+                return *there;
+            }
+        }
+        kept.insert(cell(p, 0.0), *p);
+        *p
+    };
+    positions.iter().map(one).collect()
+}
+
+/// How far a normal may turn where the surface moves as far as it may, as the length between the
+/// two.
+const TURN: f32 = 0.1;
+
+impl Surface<'_> {
+    /// Triangles that are nowhere further than about `error` from these, in the units of the
+    /// positions. What is painted on them moves no further than that either, and light falls on
+    /// them alike. There may be as many as before.
+    ///
+    /// # Panics
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    #[must_use]
+    pub fn coarser(&self, error: f32) -> Vec<u32> {
+        self.check();
+        let count = self.positions.len();
+        let extent = self.extent();
+        if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
+            return self.indices.to_vec();
+        }
+        // Weights turn a difference into a distance, as a part of the extent.
+        let turned = error / (TURN * extent);
+        let slid = self.length_of_uv() / extent;
+        let mut weights = vec![turned, turned, turned, slid, slid];
+        weights.resize(5 + self.more(), 1.0 / extent);
+        let attributes = self.attributes();
+        let none;
+        let held = if self.held.is_empty() {
+            none = vec![false; count];
+            &none
+        } else {
+            self.held
+        };
+        let adapter = VertexDataAdapter::new(typed_to_bytes(self.positions), 12, 0)
+            .expect("positions follow each other");
+        let mut out = simplify_with_attributes_and_locks(
+            self.indices,
+            &adapter,
+            &attributes,
+            &weights,
+            weights.len() * size_of::<f32>(),
+            held,
+            0,
+            error,
+            SimplifyOptions::ErrorAbsolute | SimplifyOptions::Permissive | SimplifyOptions::Prune,
+            None,
+        );
+        optimize_vertex_cache_in_place(&mut out, count);
+        out
+    }
+
+    /// # Panics
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    pub(crate) fn check(&self) {
+        let count = self.positions.len();
+        assert!(self.normals.len() == count && self.uvs.len() == count);
+        let more = self.more();
+        assert!(self.more.len() == more * count && more <= 16);
+        assert!(self.held.is_empty() || self.held.len() == count);
+        assert!(self.indices.iter().all(|i| (*i as usize) < count));
+    }
+
+    /// How many numbers more each vertex has.
+    fn more(&self) -> usize {
+        self.more.len() / self.positions.len().max(1)
+    }
+
+    /// Normals, places in pictures and the rest, for one vertex after the other.
+    pub(crate) fn attributes(&self) -> Vec<f32> {
+        let more = self.more();
+        let mut attributes = Vec::with_capacity(self.positions.len() * (5 + more));
+        for (i, ([x, y, z], [u, v])) in self.normals.iter().zip(self.uvs).enumerate() {
+            attributes.extend([x, y, z, u, v]);
+            attributes.extend(&self.more[i * more..][..more]);
+        }
+        attributes
+    }
+
+    /// How long the edges of its triangles are, more or less.
+    pub(crate) fn edge(&self) -> f32 {
+        let (area, _) = self.areas();
+        (area / (self.indices.len() / 3).max(1) as f64).sqrt() as f32
+    }
+
+    /// The longest side of the box around it.
+    pub(crate) fn extent(&self) -> f32 {
+        let side = |k: usize| {
+            let along = self.positions.iter().map(|p| p[k]);
+            let (lo, hi) = along.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            hi - lo
+        };
+        (0..3).map(side).fold(0.0, f32::max)
+    }
+
+    /// How long one unit of the pictures is on the surface.
+    pub(crate) fn length_of_uv(&self) -> f32 {
+        let (area, painted) = self.areas();
+        let length = (area / painted).sqrt();
+        if painted > 0.0 && length.is_finite() {
+            length as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Twice the area of its triangles, on the surface and in the pictures.
+    fn areas(&self) -> (f64, f64) {
+        let (mut area, mut painted) = (0.0_f64, 0.0_f64);
+        for corners in self.indices.as_chunks::<3>().0 {
+            let [a, b, c] = corners.map(|i| self.positions[i as usize]);
+            let (e, f): ([f32; 3], [f32; 3]) = (
+                std::array::from_fn(|k| b[k] - a[k]),
+                std::array::from_fn(|k| c[k] - a[k]),
+            );
+            let across = [
+                e[1] * f[2] - e[2] * f[1],
+                e[2] * f[0] - e[0] * f[2],
+                e[0] * f[1] - e[1] * f[0],
+            ];
+            area += f64::from(across.iter().map(|v| v * v).sum::<f32>().sqrt());
+            let [a, b, c] = corners.map(|i| self.uvs[i as usize]);
+            let turned = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            painted += f64::from(turned.abs());
+        }
+        (area, painted)
+    }
+}

@@ -15,7 +15,9 @@ use game_script::{
     AnimationRequest, Call, EntityId, GameHost as _, Goal, GraphValue, LevelRequest, Pedals,
     PlayerInfo, ScriptRuntime, ScriptValue, Side,
 };
-use live_link::level_document::{Body, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, entity_in_file};
+use live_link::level_document::{
+    Body, Clearing, FIRST_RUNTIME_ENTITY_ID, MAX_CLEARINGS, ResolvedEntity, entity_in_file,
+};
 
 use super::super::assets::Need;
 use super::super::effects::change_to;
@@ -34,8 +36,8 @@ use super::state::{
     read_motion, read_name, read_state,
 };
 use super::wire::{
-    BlowLine, Command, Commands, EffectLine, FromPlayer, FromServer, Loose, MAX_COMMANDS,
-    SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
+    BlowLine, Command, Commands, DecalLine, EffectLine, FromPlayer, FromServer, Loose,
+    MAX_COMMANDS, SnapshotHead, SoundLine, Steering, VERSION, clean_name, read_loose, start_loose,
 };
 use super::{JoinOptions, NetReport, fingerprint, identity, take_first};
 
@@ -47,6 +49,7 @@ const TRAIL: f64 = 90.0;
 const MOST_STATES: usize = 512;
 /// Calls and sounds that wait for their time or their entity.
 const MOST_WAITING: usize = 1024;
+const MOST_DECALS: usize = 2 * decals::MAX_MARKS as usize;
 /// How long a call waits for an entity that has not arrived.
 const CALL_WAITS: f64 = 120.0;
 /// Steps after which something that falls here is given back to a server that says nothing of it.
@@ -371,6 +374,9 @@ pub struct Client {
     calls: Vec<(f64, Call)>,
     sounds: Vec<SoundLine>,
     effects: Vec<EffectLine>,
+    decals: Vec<DecalLine>,
+    /// Places where plants go away, and when.
+    felled: Vec<(Step, Clearing)>,
     /// Blows that are still to come.
     blows: Vec<BlowLine>,
     /// Sounds that go on, by their handle at the server, with the one here.
@@ -432,6 +438,8 @@ impl Client {
             calls: Vec::new(),
             sounds: Vec::new(),
             effects: Vec::new(),
+            decals: Vec::new(),
+            felled: Vec::new(),
             blows: Vec::new(),
             fires: BTreeMap::new(),
             loops: BTreeMap::new(),
@@ -693,6 +701,28 @@ impl Client {
                     self.effects.push(line);
                 }
             }
+            FromServer::Decal(line) => {
+                // Those who come late hear of all at once.
+                if line.round == self.round && self.decals.len() < MOST_DECALS {
+                    self.decals.push(line);
+                }
+            }
+            FromServer::Clear {
+                round,
+                step,
+                places,
+            } => {
+                if round == self.round && self.felled.len() + places.len() <= MAX_CLEARINGS {
+                    self.felled
+                        .extend(places.into_iter().map(|place| (step, place)));
+                }
+            }
+            FromServer::RemoveDecal { round, handle } => {
+                if round == self.round {
+                    self.decals.retain(|line| line.handle != handle);
+                    world.decals.remove_told(handle);
+                }
+            }
             FromServer::Blow(line) => {
                 if line.round == self.round && self.blows.len() < MOST_WAITING {
                     self.blows.push(line);
@@ -762,6 +792,8 @@ impl Client {
         self.sounds.clear();
         self.loops.clear();
         self.effects.clear();
+        self.decals.clear();
+        self.felled.clear();
         self.blows.clear();
         self.fires.clear();
         self.stage = Stage::Playing;
@@ -1803,6 +1835,29 @@ impl Client {
                 && line.is_loop
             {
                 self.loops.insert(line.handle, (line, here));
+            }
+        }
+        self.decals.retain(|line| {
+            let age = view - f64::from(line.step);
+            // What it is on may still be out of sight. It shows up together with that.
+            if age >= 0.0
+                && let Some(loaded) = world.level.decals.get(&line.stuck.decal)
+            {
+                let (handle, stuck) = (line.handle, line.stuck.clone());
+                world.decals.told(handle, loaded, stuck, age * STEP);
+            }
+            age < 0.0
+        });
+        let now = self
+            .felled
+            .iter()
+            .take_while(|(step, _)| f64::from(*step) <= view);
+        let now = now.count();
+        for (_, place) in self.felled.drain(..now) {
+            if world.planted.felled.len() < MAX_CLEARINGS
+                && let Err(error) = world.clear_ground(place)
+            {
+                world.log(game_script::LogLevel::Error, &format!("plants: {error}"));
             }
         }
         self.blows.retain(|line| {

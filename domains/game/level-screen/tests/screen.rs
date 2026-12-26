@@ -1283,6 +1283,72 @@ fn particles_hit_large_ground_in_the_editor() {
 }
 
 #[test]
+fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
+    let folder = Folder::new("decal-panel");
+    let mut h = open(&folder);
+    pick_menu(&mut h, "Create", "Decal…");
+    h.click(Role::Button, "Make Decal");
+    assert!(folder.0.join("decal.bsdecal").exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    let key = (h.state.screen.session().editor.objects())
+        .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+        .expect("there is a key");
+    h.state.screen.session_mut().editor.select([key]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "decal");
+    h.click(Role::ComboBox, "Decal");
+    h.type_text("bsdecal");
+    h.key(Key::Enter);
+    let editor = &h.state.screen.session().editor;
+    let decal = editor.components(key).unwrap().into_owned().decal;
+    let decal = decal.unwrap_or_else(|| panic!("no decal\n{}", text(&h)));
+    assert_eq!(level(&h).assets[&decal.asset].path, "decal.bsdecal");
+    let sizes = |h: &Screen| -> Vec<f32> {
+        let shown = h.state.screen.hanging().shown();
+        shown.iter().map(|decal| decal.place.scale.x).collect()
+    };
+    // Its panel lies over the view, which draws nothing while nobody sees it.
+    h.click(Role::Tab, "The gate");
+    until(&mut h, "the decal", |h| sizes(h).len() == 1);
+    let before = sizes(&h)[0];
+
+    // What its panel says counts before it is saved.
+    let hash = level(&h).assets[&decal.asset].sha256.clone();
+    h.state.screen.session_mut().save(false).unwrap();
+    h.settle();
+    h.click(Role::Button, "Close decal.bsdecal");
+    assert!(h.state.screen.editor_of("decal.bsdecal").is_none());
+    h.click(Role::Button, "Edit Decal");
+    let dirty = |h: &mut Screen| {
+        let Some(Editor::Decal(screen)) = h.state.screen.editor_of("decal.bsdecal") else {
+            panic!("the decal is open");
+        };
+        screen.is_dirty()
+    };
+    // Tall enough for all of what the panel has.
+    h.resize([1440.0, 1300.0]);
+    h.settle();
+    fill(&mut h, Role::SpinButton, "Width", "3");
+    assert!(dirty(&mut h));
+    h.click(Role::Tab, "The gate");
+    until(&mut h, "the wider decal", |h| sizes(h)[0] > before * 1.5);
+    let wide = sizes(&h)[0];
+    h.click(Role::Tab, "decal.bsdecal");
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    assert!(!dirty(&mut h));
+    until(&mut h, "the level to know the file", |h| {
+        level(h).assets[&decal.asset].sha256 != hash
+    });
+    h.click(Role::Button, "Close decal.bsdecal");
+    until(&mut h, "the saved decal", |h| sizes(h) == [wide]);
+    let game = game_runtime::world::Project::open(&folder.level());
+    assert!(game.is_ok(), "{:?}", game.err());
+}
+
+#[test]
 fn a_menu_is_made_and_put_into_the_level_for_scripts() {
     let folder = Folder::new("menu-panel");
     let mut h = open(&folder);
@@ -1668,4 +1734,95 @@ fn a_child_of_a_figure_is_hung_on_one_of_its_joints() {
     h.click(Role::TreeItem, "Floor");
     let shows = h.nodes().iter().any(|node| node.name == "On joint");
     assert!(!shows, "the floor hangs on nothing");
+}
+
+#[test]
+fn a_mind_is_made_and_given_to_an_object_with_senses() {
+    let folder = Folder::new("mind-panel");
+    let mut h = open(&folder);
+    // Tall enough for all of what the object has.
+    h.resize([1440.0, 1500.0]);
+    pick_menu(&mut h, "Create", "Mind…");
+    h.click(Role::Button, "Make Mind");
+    assert!(folder.0.join("mind.bsmind").exists(), "{}", text(&h));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    let key = (h.state.screen.session().editor.objects())
+        .find(|&id| h.state.screen.session().editor.name(id) == Some("Key"))
+        .expect("there is a key");
+    h.state.screen.session_mut().editor.select([key]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "mind");
+    h.click(Role::ComboBox, "Mind");
+    h.type_text("bsmind");
+    h.key(Key::Enter);
+    let parts = |h: &Screen| {
+        let editor = &h.state.screen.session().editor;
+        editor.components(key).unwrap().into_owned()
+    };
+    let asset = parts(&h).mind;
+    let asset = asset.unwrap_or_else(|| panic!("no mind\n{}", text(&h)));
+    assert_eq!(level(&h).assets[&asset].path, "mind.bsmind");
+
+    let at = h.find(Role::TextInput, "Filter properties").rect.center();
+    h.click_at(at);
+    h.key_with(ctrl(), Key::A);
+    h.key(Key::Delete);
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Senses");
+    assert_eq!(parts(&h).senses, Some(Default::default()), "{}", text(&h));
+    fill(&mut h, Role::TextInput, "Filter properties", "senses");
+    fill(&mut h, Role::SpinButton, "Sees as far as", "35");
+    fill(&mut h, Role::TextInput, "Looks out for", "player, friend");
+    let senses = parts(&h).senses.unwrap();
+    assert_eq!((senses.sight, senses.of.len()), (35.0, 2));
+    // It has to look out for somebody.
+    fill(&mut h, Role::TextInput, "Looks out for", " ");
+    assert_eq!(parts(&h).senses.unwrap(), senses);
+
+    h.state.screen.session_mut().save(false).unwrap();
+    h.settle();
+    h.click(Role::Button, "Close mind.bsmind");
+    fill(&mut h, Role::TextInput, "Filter properties", "mind");
+    h.click(Role::Button, "Edit Mind");
+    assert!(matches!(
+        h.state.screen.editor_of("mind.bsmind"),
+        Some(Editor::Mind(_))
+    ));
+    let game = game_runtime::world::Project::open(&folder.level());
+    assert!(game.is_ok(), "{:?}", game.err());
+}
+
+#[test]
+fn plants_are_chosen_and_placed_in_the_ground_panel() {
+    let folder = Folder::new("plants");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Ground");
+    let plants = |h: &Screen| level(h).terrain.as_ref().unwrap().plants.clone();
+    let press = |h: &mut Screen, name: &str| {
+        until(h, name, |h| h.try_find(Role::Button, name).is_some());
+        h.click(Role::Button, name);
+    };
+    press(&mut h, "Add Layer");
+    let layer = level(&h).terrain.as_ref().unwrap().layers[0].name.clone();
+    press(&mut h, "Add Plants");
+    let grass = plants(&h)[0].clone();
+    assert_eq!((grass.model.clone(), grass.on.clone()), (None, Some(layer)));
+    fill(&mut h, Role::SpinButton, "One every", "0.5");
+    assert_eq!(plants(&h)[0].every, 0.5);
+    // The least and the most push each other along.
+    fill(&mut h, Role::SpinButton, "Height least", "0.6");
+    assert_eq!(plants(&h)[0].size, [0.6, 0.6]);
+
+    // What grows on a layer stays there when it gets another name.
+    fill(&mut h, Role::TextInput, "Name", "Moss");
+    assert_eq!(plants(&h)[0].on.as_deref(), Some("Moss"));
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(plants(&h)[0].size, grass.size, "each change is one step");
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
 }

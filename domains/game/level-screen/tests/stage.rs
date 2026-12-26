@@ -4,6 +4,7 @@
 //! With `LEVEL_SCREEN_PICTURES` set to a folder, the pictures are kept there.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -15,8 +16,8 @@ use gpu::{GpuContext, pollster, shared_context, wgpu};
 use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::{
-    BreakPattern, Breakable, Components, Content, Entity, Guide, Held, InRow, JointKind, Model,
-    PathRow, Terrain,
+    Asset, AssetKind, BreakPattern, Breakable, Camera, Components, Content, Entity, Guide, Held,
+    InRow, JointKind, LevelDocument, Model, PathRow, Script, Sequence, Terrain,
 };
 use studio_ui::egui::{Event, RawInput};
 use studio_ui::gpu_output::GpuOutput;
@@ -697,4 +698,246 @@ fn a_door_shows_how_far_it_opens_and_a_car_its_wheels() {
     let shown = window.settled();
     keep(&shown, "hinge");
     assert!(changed(&inside(&plain), &inside(&shown)) > 500);
+}
+
+/// The player walks aside, all red, and the door is gone.
+const SCENE: &str = r#"{
+  "format": "sequence", "version": 1, "length": 4,
+  "roles": [
+    {
+      "name": "Player", "position": [3, 0.91, 6], "turn": [0, 90, 0],
+      "clips": [{ "at": 0, "length": 4, "clip": "walk", "looping": true }]
+    },
+    { "name": "Door", "values": [{ "of": "visible", "parts": [0] }] }
+  ]
+}"#;
+
+/// Where the 3D view is above an open cutscene: left, top, width and height.
+const VIEW: [usize; 4] = [330, 110, 760, 300];
+
+/// That part of the window.
+fn view(image: &Image) -> Image {
+    let [left, top, width, height] = VIEW;
+    let rows = (top..top + height).map(|y| y * image.width + left);
+    let pixels = rows.flat_map(|row| image.pixels[row..row + width].iter().copied());
+    Image {
+        width,
+        height,
+        pixels: pixels.collect(),
+    }
+}
+
+/// What a cutscene says shows in the 3D view, and the level stays as it is.
+#[test]
+fn a_cutscene_shows_in_the_view() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-cutscene");
+    let mut level = LevelDocument::load_from_path(&folder.level()).unwrap();
+    let nothing = r#"{ "format": "sequence", "version": 1, "length": 4 }"#;
+    for (id, name, text) in [(90, "nothing", nothing), (91, "scene", SCENE)] {
+        let file = format!("{name}.bsseq");
+        std::fs::write(folder.0.join(&file), text).unwrap();
+        let asset = Asset::from_file(&folder.0, AssetKind::Sequence, &file).unwrap();
+        level.assets.insert(name.to_owned(), asset);
+        let mut scene = Sequence::new(name);
+        scene.roles = [("Player".to_owned(), 3), ("Door".to_owned(), 20)].into();
+        let parts = Components {
+            sequence: Some(scene),
+            ..Components::default()
+        };
+        level.entities.insert(id, Entity::new(name, parts));
+    }
+    level.save_to_path(&folder.level()).unwrap();
+    let mut window = Window::open(&folder);
+    window.settled();
+    window.screen.open_file("nothing.bsseq");
+    let before = window.settled();
+    keep(&before, "cutscene with nothing");
+    window.screen.open_file("scene.bsseq");
+    let after = window.settled();
+    keep(&after, "cutscene");
+    let other = changed(&view(&before), &view(&after));
+    assert!(other > 300, "somebody walks and the door is open: {other}");
+    let editor = &window.screen.session().editor;
+    assert!(!editor.is_dirty(), "the level is as it was");
+
+    window.screen.open_file("nothing.bsseq");
+    let back = window.settled();
+    let other = changed(&view(&before), &view(&back));
+    assert!(other < 20, "nothing is left of the other one: {other}");
+}
+
+/// Halfway from one camera to another, with everything that covers the picture.
+const FILM: &str = r#"{
+  "format": "sequence", "version": 1, "length": 4,
+  "roles": [
+    {
+      "name": "Player", "position": [[[0, -2], [1, 2]], 0.91, 6], "turn": [0, 90, 0],
+      "clips": [{ "at": 0, "length": 4, "clip": "walk", "looping": true }]
+    },
+    { "name": "Door", "values": [{ "of": "visible", "parts": [0] }] },
+    { "name": "High", "position": [0, 4, 11], "turn": [-15, 0, 0] },
+    { "name": "Low", "position": [6, 2, 10], "turn": [0, 40, 0] }
+  ],
+  "cuts": [{ "at": 0, "camera": "High" }, { "at": 0.3, "camera": "Low", "blend": 0.4 }],
+  "lines": [{ "at": 0, "length": 3, "who": "Guard", "text": "Who is there?" }],
+  "fade": 0.3, "fade_color": [0, 0, 0.8], "bars": 0.2
+}"#;
+
+/// Mean colours of squares in the 3D view, from left to right and top to bottom.
+fn squares(image: &Image) -> Vec<[i32; 3]> {
+    const SIDE: usize = 8;
+    let image = view(image);
+    let (across, down) = (image.width / SIDE, image.height / SIDE);
+    let mean = |square: usize| {
+        let (x, y) = (square % across * SIDE, square / across * SIDE);
+        let mut sum = [0; 3];
+        for at in 0..SIDE * SIDE {
+            let (x, y) = (x + at % SIDE, y + at / SIDE);
+            let pixel = image.pixels[y * image.width + x].to_array();
+            for (sum, part) in sum.iter_mut().zip(pixel) {
+                *sum += i32::from(part);
+            }
+        }
+        sum.map(|sum| sum / (SIDE * SIDE) as i32)
+    };
+    (0..across * down).map(mean).collect()
+}
+
+/// The picture that somebody works with is the one that players see.
+#[test]
+fn a_cutscene_looks_as_it_does_in_the_game() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-film");
+    // Nothing goes on but the cutscene.
+    let level = std::fs::read_to_string(folder.level()).unwrap();
+    let runs = |line: &&str| {
+        !["script ", "param ", "override "]
+            .iter()
+            .any(|word| line.trim_start().starts_with(word))
+    };
+    let level: Vec<&str> = level.lines().filter(runs).collect();
+    std::fs::write(folder.level(), level.join("\n") + "\n").unwrap();
+    let mut level = LevelDocument::load_from_path(&folder.level()).unwrap();
+    std::fs::write(folder.0.join("film.bsseq"), FILM).unwrap();
+    let script = "function start() entity:play_sequence({ from = 0.5, speed = 0 }) end";
+    std::fs::write(folder.0.join("scripts/film.luau"), script).unwrap();
+    for (name, kind, file) in [
+        ("film", AssetKind::Sequence, "film.bsseq"),
+        ("film_script", AssetKind::Script, "scripts/film.luau"),
+    ] {
+        let asset = Asset::from_file(&folder.0, kind, file).unwrap();
+        level.assets.insert(name.to_owned(), asset);
+    }
+    for id in [91, 92] {
+        let parts = Components {
+            camera: Some(Camera {
+                fov: 60.0 - (id - 91) as f32 * 20.0,
+                near: 0.1,
+                far: 500.0,
+                active: false,
+            }),
+            ..Components::default()
+        };
+        level
+            .entities
+            .insert(id, Entity::new(format!("Eye {id}"), parts));
+    }
+    let mut scene = Sequence::new("film");
+    let roles = [("Player", 3), ("Door", 20), ("High", 91), ("Low", 92)];
+    scene.roles = roles.map(|(role, id)| (role.to_owned(), id)).into();
+    let parts = Components {
+        sequence: Some(scene),
+        script: Some(Script {
+            asset: "film_script".to_owned(),
+            params: BTreeMap::new(),
+        }),
+        ..Components::default()
+    };
+    level.entities.insert(90, Entity::new("Film", parts));
+    level.save_to_path(&folder.level()).unwrap();
+
+    let mut window = Window::open(&folder);
+    window.settled();
+    window.screen.open_file("film.bsseq");
+    window.settled();
+    let command = |window: &mut Window, id: &str| {
+        let Some(Editor::Sequence(film)) = window.screen.editor_of("film.bsseq") else {
+            panic!("the cutscene is open");
+        };
+        film.command(id);
+        window.frame();
+    };
+    command(&mut window, "camera");
+    let early = window.settled();
+    for _ in 0..15 {
+        command(&mut window, "step_on");
+    }
+    let mine = window.settled();
+    keep(&mine, "film in the editor");
+    window.keys = vec![Key::F5];
+    let theirs = window.settled();
+    keep(&theirs, "film in the game");
+    let (game, _) = window.screen.game().expect("it runs");
+    assert_eq!(game.world().screen().cover().bars, 0.2);
+    let [early, mine, theirs] = [&early, &mine, &theirs].map(squares);
+    let other = |a: &[[i32; 3]], b: &[[i32; 3]]| {
+        let far = |(a, b): &(&[i32; 3], &[i32; 3])| (0..3).any(|c| (a[c] - b[c]).abs() > 10);
+        a.iter().zip(b).filter(far).count() as f64 / a.len() as f64
+    };
+    let (moment, before) = (other(&mine, &theirs), other(&early, &theirs));
+    assert!(
+        moment < 0.03 && before > 0.3,
+        "{moment} of the picture is not the same, {before} of an earlier one"
+    );
+}
+
+#[test]
+fn the_last_picture_stays_while_a_script_stands_still() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-halted");
+    let mut window = Window::open(&folder);
+    let panels = window.screen.arrangement();
+    window.keys = vec![Key::F5];
+    window.settled();
+    let player = "scripts/player.luau";
+    window.screen.open_file(player);
+    window.frame();
+    let Some(Editor::Script(script)) = window.screen.editor_of(player) else {
+        panic!("no script");
+    };
+    script.go_to(script_screen::Place::new(20, 0));
+    window.frame();
+    window.keys = vec![Key::F9];
+    window.frame();
+    // The game goes on in front, and stands still in the next step.
+    window.screen.arrange(&panels).unwrap();
+    let view = |window: &mut Window| {
+        let mut image = inside(&window.frame());
+        image.height = 380;
+        image.pixels.truncate(image.width * image.height);
+        image
+    };
+    view(&mut window);
+    assert!(window.screen.stands_still());
+    keep(&window.settled(), "halted-script");
+    window.screen.arrange(&panels).unwrap();
+    let still = view(&mut window);
+    keep(&window.settled(), "halted-game");
+    assert!(window.stage.picture().is_some());
+    assert_eq!(changed(&still, &view(&mut window)), 0, "nothing moves");
+
+    // One step later it looks almost the same, so this was the game and not something else.
+    window.keys = vec![Key::F10];
+    window.frame();
+    window.screen.arrange(&panels).unwrap();
+    let next = view(&mut window);
+    assert!(window.screen.stands_still());
+    assert_eq!(changed(&still, &next), 0, "still in the same step");
+    window.keys = vec![Key::F5];
+    window.frame();
+    window.screen.arrange(&panels).unwrap();
+    let next = view(&mut window);
+    let differs = changed(&still, &next);
+    assert!(differs < 20_000, "{differs}");
 }

@@ -74,6 +74,7 @@ public:
 struct BodyLine { int shape; float mass; Vec3 p; Quat q; Vec3 v = Vec3::sZero(); Vec3 w = Vec3::sZero(); };
 struct SwingLine { int a, b; Vec3 p, axis; float swing, lo, hi; };
 struct HingeLine { int a, b; Vec3 p, axis; float lo, hi; };
+struct BlowLine { int step; Vec3 at; float radius, speed; };
 struct WheelLine { Vec3 p; float radius, width, rest, travel; int steer, drive; };
 
 static long MemoryKb(const char *field) {
@@ -105,6 +106,8 @@ int main(int argc, char **argv) {
     std::vector<SwingLine> swings;
     std::vector<HingeLine> hinges;
     std::vector<WheelLine> wheels;
+    std::vector<BlowLine> blows;
+    float sleep_speed = 0, sleep_after = 0;
 
     std::ifstream file(argv[1]);
     if (!file) { std::fprintf(stderr, "cannot read %s\n", argv[1]); return 1; }
@@ -157,6 +160,14 @@ int main(int argc, char **argv) {
             in >> i >> x >> y >> z >> a >> b >> c;
             bodies[i].v = Vec3(x, y, z);
             bodies[i].w = Vec3(a, b, c);
+        } else if (kind == "sleep") {
+            in >> sleep_speed >> sleep_after;
+        } else if (kind == "blow") {
+            BlowLine b;
+            float x, y, z;
+            in >> b.step >> x >> y >> z >> b.radius >> b.speed;
+            b.at = Vec3(x, y, z);
+            blows.push_back(b);
         } else if (kind == "swing") {
             SwingLine s;
             float px, py, pz, ax, ay, az;
@@ -201,6 +212,11 @@ int main(int argc, char **argv) {
     tuning.mNumVelocitySteps = uint(std::atoi(argv[3]));
     tuning.mNumPositionSteps = uint(std::atoi(argv[4]));
     tuning.mPenetrationSlop = float(std::atof(argv[5]));
+    if (sleep_speed > 0) {
+        // Rapier sleeps below twice its sleep speed, so this does too.
+        tuning.mPointVelocitySleepThreshold = 2 * sleep_speed;
+        tuning.mTimeBeforeSleep = sleep_after;
+    }
     system.SetPhysicsSettings(tuning);
 
     Ref<JointedFilter> filter = new JointedFilter;
@@ -220,7 +236,7 @@ int main(int argc, char **argv) {
         settings.mAngularVelocity = b.w;
         settings.mLinearDamping = 0.0f;
         settings.mAngularDamping = 0.0f;
-        settings.mAllowSleeping = false;
+        settings.mAllowSleeping = sleep_speed > 0;
         if (dynamic) {
             settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
             settings.mMassPropertiesOverride.mMass = b.mass;
@@ -301,15 +317,42 @@ int main(int argc, char **argv) {
     write();
     const auto budget = std::chrono::steady_clock::now();
     uint errors = 0;
+    uint awake_at_blow = 0;
     for (int step = 1; step <= steps; ++step) {
+        for (const BlowLine &b : blows) {
+            if (b.step != step) continue;
+            awake_at_blow = system.GetNumActiveBodies(EBodyType::RigidBody);
+            for (const Body *body : handles) {
+                if (!body->IsDynamic()) continue;
+                const Vec3 away = Vec3(body->GetPosition()) - b.at;
+                const float far = away.Length();
+                if (far <= b.radius && far > 0) api.AddLinearVelocity(body->GetID(), away / far * b.speed);
+            }
+        }
         const auto start = std::chrono::steady_clock::now();
         errors |= uint(system.Update(dt, 1, &temp, jobs.get()));
         times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         if (step % sample == 0) write();
-        if (std::chrono::steady_clock::now() - budget >= std::chrono::seconds(60)) break;
+        if (std::chrono::steady_clock::now() - budget >= std::chrono::seconds(180)) break;
     }
     const long peak = MemoryKb("VmHWM:");
     const size_t done = times.size();
+    // Settling before the blow, the two seconds from it, and the last second.
+    if (!blows.empty() && done >= size_t(blows[0].step) + 179) {
+        const size_t at = size_t(blows[0].step) - 1;
+        auto phase = [&](const char *name, size_t from, size_t to) {
+            std::vector<double> part(times.begin() + from, times.begin() + to);
+            std::sort(part.begin(), part.end());
+            double total = 0;
+            for (double t : part) total += t;
+            std::printf(" %s_ms=%.2f/%.2f/%.2f", name, total / double(part.size()), part[part.size() * 99 / 100], part.back());
+        };
+        std::printf("phases mean/p99/worst");
+        phase("settle", 0, at);
+        phase("blow", at, at + 120);
+        phase("rest", done - 60, done);
+        std::printf(" awake_at_blow=%u awake_at_end=%u\n", awake_at_blow, system.GetNumActiveBodies(EBodyType::RigidBody));
+    }
     double sum = 0;
     for (double t : times) sum += t;
     std::sort(times.begin(), times.end());

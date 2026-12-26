@@ -109,6 +109,11 @@ impl Timers {
         self.next_id
     }
 
+    /// Whether a timer or a task still waits.
+    pub fn waits(&self, id: u64) -> bool {
+        self.keys.contains_key(&id)
+    }
+
     pub fn add(&mut self, due: f64, timer: Timer) {
         let key = (microseconds(due), self.next_age);
         self.next_age += 1;
@@ -184,6 +189,8 @@ pub(crate) struct Shared {
     pub stop: RefCell<Option<(FaultKind, Error)>>,
     pub rng: RefCell<Rng>,
     pub timers: RefCell<Timers>,
+    /// Tasks that somebody asks about, and whether they succeeded once they are over.
+    pub watched: RefCell<BTreeMap<u64, (EntityId, Option<bool>)>>,
     /// Sent events, with their target, for the next step.
     pub events: RefCell<Vec<(Option<EntityId>, Event)>>,
     /// Entities that go away at the end of this step.
@@ -204,6 +211,17 @@ pub(crate) struct Shared {
     /// Replicated values that changed, with the old value.
     pub changes: RefCell<Vec<(EntityId, String, Option<ScriptValue>)>>,
     pub screens: RefCell<Screens>,
+    #[cfg(feature = "debugger")]
+    pub debugger: RefCell<Option<Rc<crate::debug::Debugger>>>,
+}
+
+/// See [`Shared::keep`].
+#[cfg(feature = "debugger")]
+pub(crate) struct Kept {
+    work: u32,
+    started: Instant,
+    stop: Option<(FaultKind, Error)>,
+    rng: Rng,
 }
 
 impl Shared {
@@ -221,6 +239,7 @@ impl Shared {
             stop: RefCell::new(None),
             rng: RefCell::new(Rng::from_seed(0)),
             timers: RefCell::new(Timers::default()),
+            watched: RefCell::new(BTreeMap::new()),
             events: RefCell::new(Vec::new()),
             doomed: RefCell::new(BTreeSet::new()),
             spawned: RefCell::new(Vec::new()),
@@ -237,6 +256,8 @@ impl Shared {
             calls: RefCell::new(Vec::new()),
             changes: RefCell::new(Vec::new()),
             screens: RefCell::new(Screens::default()),
+            #[cfg(feature = "debugger")]
+            debugger: RefCell::default(),
         }
     }
 
@@ -293,6 +314,10 @@ impl Shared {
         self.work.set(work);
         self.call_started.set(Instant::now());
         self.stop.replace(None);
+        #[cfg(feature = "debugger")]
+        if let Some(debugger) = &*self.debugger.borrow() {
+            debugger.enter();
+        }
     }
 
     /// What went wrong in a call, if anything. A limit that was hit counts even if the script
@@ -303,6 +328,32 @@ impl Shared {
             (None, Err(error)) => Some((None, error)),
             (None, Ok(())) => None,
         }
+    }
+
+    /// The script stood still for so long, which does not count.
+    #[cfg(feature = "debugger")]
+    pub fn forget_time(&self, time: Duration) {
+        self.call_started.set(self.call_started.get() + time);
+    }
+
+    /// Lets code of the editor run without a trace in the limits and the random numbers. Give what
+    /// comes back to [`Self::put_back`].
+    #[cfg(feature = "debugger")]
+    pub fn keep(&self) -> Kept {
+        Kept {
+            work: self.work.replace(0),
+            started: self.call_started.replace(Instant::now()),
+            stop: self.stop.take(),
+            rng: self.rng.borrow().clone(),
+        }
+    }
+
+    #[cfg(feature = "debugger")]
+    pub fn put_back(&self, kept: Kept) {
+        self.work.set(kept.work);
+        self.call_started.set(kept.started);
+        self.stop.replace(kept.stop);
+        self.rng.replace(kept.rng);
     }
 
     /// How long the call has been running.
@@ -431,6 +482,9 @@ impl Shared {
         thread: Thread,
         args: Vec<Value>,
     ) -> mlua::Result<Option<MultiValue>> {
+        #[cfg(feature = "debugger")]
+        let out = crate::debug::resume(&thread, args)?;
+        #[cfg(not(feature = "debugger"))]
         let out: MultiValue = thread.resume(MultiValue::from_vec(args))?;
         if !thread.is_resumable() {
             return Ok(Some(out));

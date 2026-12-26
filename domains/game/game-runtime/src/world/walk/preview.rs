@@ -16,9 +16,12 @@ use navigation::NavMesh;
 
 use super::super::ground::Ground;
 use super::super::laid::{has_paths, lay_things};
+use super::super::map::Cell;
+use super::super::plants::{self, Grove};
+use super::super::solid::lots;
 use super::super::state::TERRAIN_ENTITY;
 use super::wide::{Piece, Raster};
-use super::{Change, NavDrawing, apply, areas_of, ground, meshes, square_source};
+use super::{Change, NavDrawing, POSTS, apply, areas_of, ground, meshes, planted, square_source};
 
 /// Large ground counts this far around the place that is looked at, in metres.
 const AROUND: f32 = 96.0;
@@ -50,6 +53,8 @@ pub struct NavPreview {
     /// Large ground, and the tile that each piece of it in the surfaces was cut from.
     raster: Option<Raster>,
     pieces: BTreeMap<Piece, Arc<LandTile>>,
+    /// Squares of small ground whose posts are in the surfaces.
+    lots: BTreeSet<Cell>,
 }
 
 impl NavPreview {
@@ -88,6 +93,7 @@ impl NavPreview {
             self.terrain = None;
             self.raster = None;
             self.pieces.clear();
+            self.lots.clear();
         }
         if self.sizes.is_empty() {
             return Ok(());
@@ -112,6 +118,15 @@ impl NavPreview {
                 .filter(|terrain| terrain.file.is_none())
                 .map(|terrain| Arc::new(ground::terrain(&Ground::new(terrain), None)));
             apply(&mut self.meshes, &Change::Source(TERRAIN_ENTITY, change))?;
+            let grows = |t: &Option<Terrain>| {
+                t.as_ref()
+                    .map(|t| (t.plants.clone(), t.layers.clone(), t.clearings.clone()))
+            };
+            self.plant(level.terrain.as_ref())?;
+            if grows(&level.terrain) != grows(&self.terrain) {
+                // Everything has to be cut again.
+                self.raster = None;
+            }
             self.terrain.clone_from(&level.terrain);
         }
         self.follow_land(level.terrain.as_ref(), near)?;
@@ -186,6 +201,25 @@ impl NavPreview {
         Ok(())
     }
 
+    /// What stands in the way on small ground.
+    fn plant(&mut self, terrain: Option<&Terrain>) -> Result<(), String> {
+        let small = terrain.filter(|terrain| terrain.file.is_none());
+        let grove = small.and_then(|terrain| Grove::new(terrain, None));
+        let mut lots_now = BTreeSet::new();
+        if let Some(grove) = &grove {
+            for (_, lot, area) in lots(grove.size(), &plants::Area::ALL) {
+                apply(&mut self.meshes, &planted(lot, &area, grove)?)?;
+                lots_now.insert(lot);
+            }
+        }
+        for lot in self.lots.difference(&lots_now) {
+            let change = Change::Source(square_source(*lot) | POSTS, None);
+            apply(&mut self.meshes, &change)?;
+        }
+        self.lots = lots_now;
+        Ok(())
+    }
+
     /// Keeps the pieces of large ground that are around a place.
     fn follow_land(&mut self, terrain: Option<&Terrain>, near: Vec3) -> Result<(), String> {
         let land: Option<(&Land, f32)> = terrain.and_then(|t| Some((t.land.as_ref()?, t.size)));
@@ -200,14 +234,14 @@ impl NavPreview {
             .collect();
         for piece in gone {
             self.pieces.remove(&piece);
-            apply(
-                &mut self.meshes,
-                &Change::Source(square_source(piece), None),
-            )?;
+            for id in [square_source(piece), square_source(piece) | POSTS] {
+                apply(&mut self.meshes, &Change::Source(id, None))?;
+            }
         }
         let (Some(raster), Some((land, _))) = (raster, land) else {
             return Ok(());
         };
+        let grove = terrain.and_then(|t| Grove::new(t, None));
         for piece in raster.pieces_around(near, AROUND) {
             let tile = land.tile(raster.tile_of(piece));
             let tile = tile.map_err(|why| format!("navigation: {why}"))?;
@@ -215,9 +249,16 @@ impl NavPreview {
             if old.is_some_and(|old| Arc::ptr_eq(old, &tile)) {
                 continue;
             }
-            let geometry = Some(raster.cut(&tile, piece)).filter(|g| !g.triangles.is_empty());
+            let geometry = raster.cut(&tile, piece);
+            let geometry = Some(geometry).filter(|g| !g.triangles.is_empty());
             let change = Change::Source(square_source(piece), geometry.map(Arc::new));
             apply(&mut self.meshes, &change)?;
+            if let Some(grove) = &grove {
+                apply(
+                    &mut self.meshes,
+                    &planted(piece, &raster.area(piece), grove)?,
+                )?;
+            }
             self.pieces.insert(piece, tile);
         }
         Ok(())

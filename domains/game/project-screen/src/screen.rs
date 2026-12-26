@@ -521,7 +521,10 @@ impl ProjectScreen {
         let pixels = LARGE * ui.pixels_per_point();
         let picture = (about.entry.as_ref().zip(self.previews.as_ref()))
             .map(|(entry, previews)| previews.picture(&project.catalog, entry, pixels));
-        let act = details::show(ui, project, about, picture, &mut self.new_label, now());
+        let act = {
+            let label = &mut self.new_label;
+            details::show(ui, project, about, picture, label, &self.wrong, now())
+        };
         match act {
             None => {}
             Some(Act::Go(path)) => self.reveal(&path),
@@ -597,11 +600,13 @@ impl ProjectScreen {
         (height, empty): (f32, &str),
         picked: &mut Vec<&'static str>,
     ) -> Option<usize> {
+        let wrong = self.wrong.clone();
         let source = FileGrid {
             listed,
             project,
             previews: self.previews.as_ref(),
             pixels: self.grid.size * ui.pixels_per_point(),
+            wrong: &wrong,
         };
         if let Some(path) = &self.rename_next
             && self.show_next.is_empty()
@@ -646,10 +651,12 @@ impl ProjectScreen {
         picked: &mut Vec<&'static str>,
     ) -> Option<usize> {
         let now = now();
+        let wrong = self.wrong.clone();
         let source = FileTable {
             listed,
             project,
             now,
+            wrong: &wrong,
         };
         if let Some(path) = &self.rename_next
             && self.show_next.is_empty()
@@ -764,7 +771,11 @@ impl ProjectScreen {
                     AssetKind::Animation
                     | AssetKind::SoundBank
                     | AssetKind::Effect
-                    | AssetKind::Screen,
+                    | AssetKind::Decal
+                    | AssetKind::Mind
+                    | AssetKind::Screen
+                    | AssetKind::Script
+                    | AssetKind::Sequence,
                 ),
             ) => Some(Pick::Edit(path)),
             (_, Some(_)) => Some(Pick::Place(path)),
@@ -879,18 +890,22 @@ impl ProjectScreen {
             return;
         };
         if self.as_list {
+            let wrong = self.wrong.clone();
             let source = FileTable {
                 listed,
                 project: &project,
                 now: 0,
+                wrong: &wrong,
             };
             self.table.edit(&source, row, 0);
         } else {
+            let wrong = self.wrong.clone();
             let source = FileGrid {
                 listed,
                 project: &project,
                 previews: None,
                 pixels: 0.0,
+                wrong: &wrong,
             };
             self.grid.rename(&source, row);
         }

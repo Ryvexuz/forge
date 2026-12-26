@@ -43,6 +43,15 @@ impl Texture {
         self.size
     }
 
+    /// Its colour on the whole, in linear light.
+    pub(super) fn mean(&self) -> Vec3 {
+        super::bounce::mean(&super::Picture {
+            width: self.size as u32,
+            height: self.size as u32,
+            rgba: self.color.as_flattened().to_vec(),
+        })
+    }
+
     /// Builds a texture from a height field. `depth` is the relief as a share of the tile width.
     fn generate(size: usize, depth: f32, texel: impl Fn(f32, f32) -> Texel) -> Self {
         let size = size.next_power_of_two();
