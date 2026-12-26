@@ -30,17 +30,9 @@ fn vs_blade(
     @builtin(vertex_index) index: u32,
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
-    @location(3) size: vec2<f32>,       // reach and height
+    @location(3) size: vec2<f32>,
 ) -> MovedOut {
-    let dist = looks_away(distance(g.eye.xyz, root));
-    // As in scene.wgsl.
-    let reach = size.x * (0.38 + 0.62 * shape.w);
-    if (dist > reach) {
-        var none: MovedOut;
-        none.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-        return none;
-    }
-    let grow = smoothstep(reach, reach * 0.72, dist);
-    return moved(blade_at(root, shape, size.y, index, grow, blade_lean(root, shape, g.eye.w)),
-        blade_at(root, shape, size.y, index, grow, blade_lean(root, shape, g.past.x)));
+    let vertex = blade_vertex(index, blade_rows);
+    return moved(blade_at(root, shape, size, vertex, blade_lean(root, shape, g.eye.w)),
+        blade_at(root, shape, size, vertex, blade_lean(root, shape, g.past.x)));
 }

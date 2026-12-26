@@ -776,7 +776,7 @@ impl SceneRenderer {
             split_sum,
             loaded,
             models: Models::new(device, loader, &text("pose"), &text("pieces")),
-            grass: Grass::default(),
+            grass: Grass::new(&ctx.device),
             grounds: Grounds::default(),
             bounce: Bounce::new(device),
             mist: mist::Air::new(device),
@@ -2319,7 +2319,17 @@ impl SceneRenderer {
             full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
 
-        let mut blades = 0;
+        let blades = grass.iter().map(|patch| patch.count).sum();
+        self.grass.grow(
+            &ctx,
+            enc,
+            &self.layouts,
+            [&targets.frame, &loaded.bindings],
+            &grass,
+            |away| globals.right[3] * if view.parallel { 1.0 } else { away },
+            self.quality.plants,
+            stamps,
+        );
         let backdrop = match frame.backdrop {
             Backdrop::Sky => clear,
             Backdrop::Clear => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2375,12 +2385,7 @@ impl SceneRenderer {
             }
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
-                pass.set_pipeline(&p.blade);
-                for (buffer, count, _) in &grass {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..5, 0..*count);
-                    blades += count;
-                }
+                self.grass.draw(&mut pass, &p.blades);
             }
             pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
@@ -2498,7 +2503,7 @@ impl SceneRenderer {
             (&self.temporal, &targets.turns, &p.adding)
         {
             // Depth, and what else has to be there, is final by now.
-            let moves = grass.iter().any(|(.., away)| *away < sways);
+            let moves = grass.iter().any(|patch| patch.away < sways);
             let moves = moves || !displaced.is_empty() || !swayers.is_empty();
             let ways = turns.movers.as_ref().filter(|_| moves && !wire);
             if let Some(ways) = ways {
@@ -2521,10 +2526,8 @@ impl SceneRenderer {
                     models.draw_moved(&mut pass, &shapes.list, &swayers, placements);
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
-                pass.set_pipeline(&adding.blade);
-                for (buffer, count, _) in grass.iter().filter(|(.., away)| *away < sways) {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..5, 0..*count);
+                if grass.iter().any(|patch| patch.away < sways) {
+                    self.grass.draw(&mut pass, &adding.blades);
                 }
             }
             use wgpu::BindingResource::{Sampler, TextureView};

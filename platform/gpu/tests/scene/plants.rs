@@ -2,8 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Meadow, Model, ModelId, Placed, Quality, Rows, Stand, StandCopy, StandLevel,
-    StandPatch,
+    Backdrop, Meadow, Model, ModelId, Placed, Quality, Rows, Smoothing, Stand, StandCopy,
+    StandLevel, StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -584,6 +584,96 @@ fn grass_comes_in_patches_and_thins_with_distance() {
         poor.push(scene.renderer_mut().stats().blades);
     }
     assert_eq!(poor, [2560, counts[2].min(2560), 0]);
+}
+
+/// A field with 100 roots on each square metre. With `PICTURES` set to a folder it is also saved there.
+#[test]
+#[ignore = "measures"]
+fn time_of_grass() {
+    let _gpu = serial();
+    let soil = Surface {
+        base_color: [0.16, 0.12, 0.07],
+        roughness: 1.0,
+        ..Surface::default()
+    };
+    let mut scene = capture(&World {
+        meshes: vec![plane(80.0)],
+        materials: vec![soil.into()],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let part = |v: f32| v.sin().mul_add(43758.547, 0.0).rem_euclid(1.0);
+    let patch = |n: i32| {
+        let blade = |i: i32| {
+            let luck = |k: f32| part((n * 14_400 + i) as f32 * 0.137 + k);
+            Blade {
+                root: [
+                    ((n % 10 - 5) * 12) as f32 + ((i % 120) as f32 + luck(1.0)) * 0.1,
+                    0.0,
+                    (-(n / 10) * 12) as f32 - ((i / 120) as f32 + luck(2.0)) * 0.1 + 6.0,
+                ],
+                yaw: luck(3.0) * 6.3,
+                height: 0.12 + 0.3 * luck(4.0),
+                lean: luck(5.0) * 2.0 - 1.0,
+                color: [0.2, 0.3, 0.07].map(|c| c * (0.55 + 0.45 * luck(6.0))),
+            }
+        };
+        Meadow::new(&(0..14_400).map(blade).collect::<Vec<_>>(), 60.0, 1.0).unwrap()
+    };
+    let meadows: Vec<Meadow> = (0..60).map(patch).collect();
+    let meadows: Vec<&Meadow> = meadows.iter().collect();
+    let mut env = Environment::default();
+    env.sun.direction = unit([0.6, 0.5, -0.5]);
+    env.sun.shadow_distance = 60.0;
+    let out = std::env::var("PICTURES").ok();
+    for (name, eye, to) in [
+        ("standing", [0.0, 1.65, 3.0], [0.0, 1.0, -5.0]),
+        ("low", [0.0, 0.5, 3.0], [1.0, 0.4, -5.0]),
+        ("down", [0.0, 1.65, 3.0], [0.0, 0.0, 1.5]),
+        ("down on nothing", [0.0, 1.65, 3.0], [0.0, 0.0, 1.5]),
+        ("standing, with time", [0.0, 1.65, 3.0], [0.0, 1.0, -5.0]),
+        ("down, with time", [0.0, 1.65, 3.0], [0.0, 0.0, 1.5]),
+    ] {
+        let camera = Camera {
+            fov_y: 1.0,
+            ..looking(eye, to)
+        };
+        let frame = Frame {
+            meadows: if name.ends_with("nothing") {
+                &[]
+            } else {
+                &meadows
+            },
+            ..Frame::new(camera, env)
+        };
+        let timed = name.ends_with("time");
+        let renderer = scene.renderer_mut();
+        renderer.set_stills(!timed);
+        renderer.set_quality(Quality {
+            smoothing: if timed {
+                Smoothing::Temporal
+            } else {
+                Smoothing::Samples
+            },
+            ..Quality::HIGH
+        });
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..40 {
+            last = Some(scene.capture(&frame, 1920, 1080).expect("render"));
+            times.extend(scene.renderer_mut().take_gpu_times());
+        }
+        times.sort_by(|a, b| a.total_ms.total_cmp(&b.total_ms));
+        let t = times[times.len() / 2];
+        println!(
+            "{name}: grown in {:.2}, solid {:.2}, of {:.2} ms",
+            t.part_ms[10], t.part_ms[11], t.total_ms
+        );
+        if let (Some(out), Some(image)) = (&out, last) {
+            let png = mediaio::export_rgba_png_bytes(image.width, image.height, &image.rgba);
+            std::fs::write(format!("{out}/grass_{name}.png"), png.unwrap()).unwrap();
+        }
+    }
 }
 
 #[test]

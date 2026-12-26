@@ -22,6 +22,7 @@ pub(super) enum Part {
     NearShadow,
     Depth,
     Occlusion,
+    Grass,
     Solid,
     /// Glass, particles and all else that is drawn over the solid scene.
     Clear,
@@ -51,7 +52,7 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 17] = [
+    pub const PARTS: [&str; 18] = [
         "bounced light",
         "light in the air",
         "clouds",
@@ -62,6 +63,7 @@ impl GpuTimes {
         "shadows of the sun, near",
         "depth",
         "ambient occlusion",
+        "blades of grass",
         "solid surfaces",
         "particles and glass",
         "ways since the last picture",
@@ -84,7 +86,7 @@ impl GpuTimes {
         Self {
             shadow_ms: sum(Part::LampShadows, Part::NearShadow),
             depth_ms: sum(Part::Depth, Part::Occlusion),
-            scene_ms: sum(Part::Solid, Part::Clear),
+            scene_ms: sum(Part::Grass, Part::Clear),
             post_ms: sum(Part::Past, Part::Marks),
             total_ms: done - start,
             part_ms,

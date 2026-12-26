@@ -291,59 +291,94 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
 struct BladeOut {
     // As in moved.wgsl.
     @invariant @builtin(position) clip: vec4<f32>,
-    @location(0) color: vec3<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,      // w: how far up
+    @location(3) even: vec4<f32>,       // w: how much of the sun gets there
+    @location(4) lamplight: vec3<f32>,
 };
 
-// A blade is lit at the root and the tip, which is ample for
-// something a few pixels wide.
-@vertex
-fn vs_blade(
-    @builtin(vertex_index) index: u32,
+// What grass.wgsl found.
+struct BladeIn {
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
     @location(2) tint: vec4<f32>,
-    @location(3) size: vec2<f32>,       // reach and height
-) -> BladeOut {
-    let along = f32(index / 2u) * 0.5;
-    let dist = looks_away(distance(g.eye.xyz, root));
-    // Every blade has its own reach, so a meadow thins with distance instead of ending.
-    let reach = size.x * (0.38 + 0.62 * shape.w);
-    if (dist > reach) {
-        // Behind the far side of the clip volume, so nothing more is spent on it.
-        var none: BladeOut;
-        none.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-        none.color = vec3<f32>(0.0);
-        return none;
-    }
-    let grow = smoothstep(reach, reach * 0.72, dist);
-    let tall = size.y * grow;
-    let lean = blade_lean(root, shape, g.eye.w);
-    let pos = blade_at(root, shape, size.y, index, grow, lean);
+    @location(3) size: vec2<f32>,
+    @location(4) light: vec2<u32>,
+};
 
-    let up = normalize(vec3<f32>(lean.x * along * 0.5, 1.0, lean.z * along * 0.5));
-    let lit = sunlight_at(root + vec3<f32>(0.0, tall * 0.6, 0.0));
-    let tip = tint.rgb * tint.rgb;
-    let albedo = tip * mix(0.28, 1.0, along);
-    let back = pow(max(dot(-toward_eye(root), g.sun_dir.xyz), 0.0), 2.0);
-    let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
-    let sun = g.sun_color.rgb * (lit / PI)
-        * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
-    let even = surrounding_seen(root, up, indirect);
-    var color = sun + even * (0.45 + 0.55 * along);
-    var walk = lamps_at(root);
-    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
-        let ray = local_light(lights[i], root, up, 1.0);
-        color = color + lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
-    }
-
+fn blade_out(index: u32, in: BladeIn) -> BladeOut {
+    let vertex = blade_vertex(index, blade_rows);
+    let lean = blade_lean(in.root, in.shape, g.eye.w);
+    let across = blade_across(in.shape);
+    let along = vec3<f32>(lean.x * 2.0 * vertex.x, 1.0 - 0.5 * vertex.x * dot(lean, lean),
+        lean.z * 2.0 * vertex.x);
     var out: BladeOut;
-    out.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    out.color = select(hazed(color * albedo, pos), albedo, is_flat());
+    out.world = blade_at(in.root, in.shape, in.size, vertex, lean);
+    out.clip = g.view_proj * vec4<f32>(out.world, 1.0);
+    // As round as a blade that folds along its middle looks.
+    out.normal = normalize(cross(across, along)) + across * (0.6 * sign(vertex.y));
+    out.color = vec4<f32>(in.tint.rgb * in.tint.rgb, vertex.x);
+    out.even = vec4<f32>(unpack_bright(in.light.x), in.shape.w);
+    out.lamplight = unpack_bright(in.light.y);
     return out;
+}
+
+@vertex
+fn vs_blade(@builtin(vertex_index) index: u32, in: BladeIn) -> BladeOut {
+    return blade_out(index, in);
+}
+
+fn blade_color(in: BladeOut) -> vec3<f32> {
+    let along = in.color.w;
+    let albedo = in.color.rgb * mix(0.5, 1.0, along);
+    if (is_flat()) {
+        return albedo;
+    }
+    let view = toward_eye(in.world);
+    var n = normalize(in.normal);
+    n = n * select(-1.0, 1.0, dot(n, view) >= 0.0);
+    // The blades around take light from the lower part.
+    let open = mix(0.12, 1.0, along * (2.0 - along));
+    // Light that went through the blades around lights both sides, much as if they lay flat.
+    let soft = normalize(n + vec3<f32>(0.0, 0.8, 0.0));
+    let slant = dot(soft, g.sun_dir.xyz);
+    let through = max(-dot(n, g.sun_dir.xyz), 0.0);
+    let sun = g.sun_color.rgb * (in.even.w * open);
+    // What comes through is more yellow than what comes back.
+    var color = albedo * (sun * (max(slant, 0.0) / PI)
+        + sun * vec3<f32>(1.0, 1.0, 0.5) * (0.75 * through / PI)
+        + in.even.rgb * open + in.lamplight * open);
+    // A shine like that of wax.
+    let half_way = normalize(view + g.sun_dir.xyz);
+    let n_dot_l = max(dot(n, g.sun_dir.xyz), 0.0);
+    let n_dot_v = max(dot(n, view), 0.05);
+    // One that shows a pixel or two would flash as it turns.
+    let alpha = min(0.22 + 12.0 * widened(looks_away(distance(g.eye.xyz, in.world))) * g.right.w, 0.6);
+    color = color + sun * (n_dot_l * ggx_d(n, half_way, alpha) * smith_v(n_dot_l, n_dot_v, alpha)
+        * schlick(vec3<f32>(0.035), dot(view, half_way)).g * along);
+    return hazed(color, in.world);
 }
 
 @fragment
 fn fs_blade(in: BladeOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(stored(blade_color(in), in.clip.xy), 1.0);
+}
+
+struct SmallBladeOut {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+// A blade that is few pixels wide is lit where its vertices are.
+@vertex
+fn vs_blade_small(@builtin(vertex_index) index: u32, in: BladeIn) -> SmallBladeOut {
+    let blade = blade_out(index, in);
+    return SmallBladeOut(blade.clip, blade_color(blade));
+}
+
+@fragment
+fn fs_blade_small(in: SmallBladeOut) -> @location(0) vec4<f32> {
     return vec4<f32>(stored(in.color, in.clip.xy), 1.0);
 }
 

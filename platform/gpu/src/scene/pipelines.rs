@@ -1,6 +1,6 @@
 //! Bind group layouts and pipelines. All of them are built once, with the renderer.
 use super::Line;
-use super::grass::PackedBlade;
+use super::grass::{DrawnBlade, ROWS};
 use super::ground::{MAX_GROUND_LAYERS, Piece};
 use super::model::PackedLook;
 use super::models::Placement;
@@ -248,8 +248,10 @@ impl Layouts {
                 ],
             ),
             globals: layout("globals", &[uniform]),
-            world: layout(
+            world: self::layout(
+                device,
                 "world",
+                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
             distance: both("distance", &|several| vec![uniform, depth(D2, several)]),
@@ -451,7 +453,7 @@ pub(super) struct Pipelines {
     pub shape: [wgpu::RenderPipeline; 2],
     /// Edges of meshes, where the graphics card can draw them.
     pub wire: Option<wgpu::RenderPipeline>,
-    pub blade: wgpu::RenderPipeline,
+    pub blades: [wgpu::RenderPipeline; 3],
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
     pub resolve: wgpu::RenderPipeline,
@@ -465,7 +467,7 @@ pub(super) struct Pipelines {
 
 pub(super) struct Adding {
     /// Where blades of grass were in the last picture.
-    pub blade: wgpu::RenderPipeline,
+    pub blades: [wgpu::RenderPipeline; 3],
     pub past: wgpu::RenderPipeline,
     pub upscale: wgpu::RenderPipeline,
 }
@@ -475,7 +477,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 37] = [
+pub(super) const SHADERS: [(&str, &str); 38] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -516,7 +518,23 @@ pub(super) const SHADERS: [(&str, &str); 37] = [
             "decals.wgsl",
             "shaded.wgsl",
             "blade.wgsl",
+            "bright.wgsl",
             "scene.wgsl"
+        ),
+    ),
+    (
+        "grass",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "bright.wgsl",
+            "grass.wgsl"
         ),
     ),
     (
@@ -950,8 +968,9 @@ impl Pipelines {
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x2, 2 => Float32x2, 3 => Unorm8x4];
         let instance =
             wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32];
-        let blade =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2];
+        let blade = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2, 4 => Uint32x2
+        ];
         let sprite = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let meshes = [
             buffer(stride::<PackedVertex>(), Vertex, &vertex),
@@ -961,7 +980,7 @@ impl Pipelines {
             buffer(stride::<PackedVertex>(), Vertex, &vertex[..1]),
             buffer(stride::<PackedInstance>(), Instance, &instance[..3]),
         ];
-        let blades = [buffer(stride::<PackedBlade>(), Instance, &blade)];
+        let blades = [buffer(stride::<DrawnBlade>(), Instance, &blade)];
         let sprites = [buffer(stride::<PackedSprite>(), Instance, &sprite)];
 
         let depth = depth_state;
@@ -1012,19 +1031,22 @@ impl Pipelines {
             let [moved, past, upscale] =
                 ["moved", "past", "upscale"].map(|name| module(device, sampling, name));
             Adding {
-                blade: Recipe {
-                    label: "way of grass",
-                    layouts: &[&layouts.globals],
-                    module: &moved,
-                    vertex: "vs_blade",
-                    fragment: Some("fs_moved"),
-                    buffers: &blades,
-                    strip: true,
-                    format: WAY,
-                    depth: depth(false, wgpu::CompareFunction::Equal),
-                    ..mesh.clone()
-                }
-                .build(device),
+                blades: ROWS.map(|rows| {
+                    Recipe {
+                        label: "way of grass",
+                        layouts: &[&layouts.globals],
+                        module: &moved,
+                        vertex: "vs_blade",
+                        fragment: Some("fs_moved"),
+                        buffers: &blades,
+                        strip: true,
+                        format: WAY,
+                        depth: depth(false, wgpu::CompareFunction::Equal),
+                        switches: &[("blade_rows", f64::from(rows))],
+                        ..mesh.clone()
+                    }
+                    .build(device)
+                }),
                 past: full("past", &layouts.past, &past, "fs_past", WAY, None),
                 upscale: full(
                     "upscale",
@@ -1114,16 +1136,27 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
-            blade: Recipe {
-                label: "grass",
-                vertex: "vs_blade",
-                fragment: Some("fs_blade"),
-                buffers: &blades,
-                strip: true,
-                depth: depth(true, wgpu::CompareFunction::Greater),
-                ..mesh.clone()
-            }
-            .build(device),
+            blades: ROWS.map(|rows| {
+                Recipe {
+                    label: "grass",
+                    vertex: if rows > 2 {
+                        "vs_blade"
+                    } else {
+                        "vs_blade_small"
+                    },
+                    fragment: Some(if rows > 2 {
+                        "fs_blade"
+                    } else {
+                        "fs_blade_small"
+                    }),
+                    buffers: &blades,
+                    strip: true,
+                    depth: depth(true, wgpu::CompareFunction::Greater),
+                    switches: &[("blade_rows", f64::from(rows))],
+                    ..mesh.clone()
+                }
+                .build(device)
+            }),
             sprite: Recipe {
                 label: "sprites",
                 vertex: "vs_sprite",

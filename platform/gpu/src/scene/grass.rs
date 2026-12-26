@@ -1,9 +1,11 @@
 //! Blades of grass, packed for the card in patches that can be culled.
 use super::describe::Blade;
 use super::light::View;
+use super::pipelines::{Layouts, Sampling, layout, source};
 use super::plants::next_id;
-use super::renderer::{tint, unorm8x4};
+use super::renderer::{bind, tint, unorm8x4};
 use super::texture::half;
+use super::timing::{Part, Stamps};
 use super::{Vec3, dot, sub};
 use crate::GpuContext;
 use std::collections::BTreeMap;
@@ -13,7 +15,7 @@ use wgpu::util::DeviceExt;
 const PATCH_M: f32 = 12.0;
 /// How far one sees the grass of a [`super::World`].
 const REACH_M: f32 = 42.0;
-/// The first blades vanish at this share of the reach. scene.wgsl has the same number.
+/// The first blades vanish at this share of the reach. grass.wgsl has the same number.
 const THINS: f32 = 0.38;
 /// Frames that the blades of a patch stay on the card while nobody sees them.
 const IDLE: u32 = 240;
@@ -31,6 +33,9 @@ pub struct Meadow {
     center: Vec3,
     radius: f32,
     reach: f32,
+    tallest: f32,
+    /// How far other blades grow from a root.
+    spread: f32,
 }
 
 impl Meadow {
@@ -82,9 +87,13 @@ impl Meadow {
             radius: if empty {
                 0.0
             } else {
-                0.5 * dot(span, span).sqrt() + tallest * 1.2
+                0.5 * dot(span, span).sqrt() + tallest * TALLER
             },
             reach,
+            tallest,
+            // As far as half of the way to the next root, more or less.
+            spread: (0.6 * (span[0] * span[2] / blades.len().max(1) as f32).sqrt())
+                .clamp(0.01, 0.12),
         })
     }
 
@@ -132,12 +141,102 @@ pub(super) fn meadows(blades: &[Blade]) -> Result<Vec<Meadow>, String> {
         .collect()
 }
 
-/// The blades that are on the card.
-#[derive(Default)]
-pub(super) struct Grass(BTreeMap<u64, (wgpu::Buffer, u32)>);
+/// One blade as `grass.wgsl` hands it on.
+pub(super) type DrawnBlade = [u32; 8];
+
+/// Rows of vertices over the root, for blades that are large in the picture and for smaller ones.
+pub(super) const ROWS: [u32; 3] = [4, 2, 1];
+/// Which of them the blades of each ring around the eye have.
+const FORMS: [usize; 8] = [0, 0, 0, 1, 1, 1, 2, 2];
+/// So many pixels high the tallest blade is where a ring ends. grass.wgsl has the same numbers, and those
+/// after them.
+const RINGS: [f32; 7] = [150.0, 90.0, 55.0, 36.0, 24.0, 15.0, 9.0];
+/// Metres that a pixel shows where a root still has all its blades.
+const FINE: f32 = 0.0055;
+/// Blades that a root has at most.
+const MOST: f32 = 4.0;
+/// How much taller than it is said to be a blade can come out, with how far it leans.
+const TALLER: f32 = 1.5;
+/// Blades of each ring that there is room for at most, 32 bytes each.
+const ROOM: u32 = 1 << 20;
+
+/// As in grass.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Job {
+    count: u32,
+    most: f32,
+    spread: f32,
+    tallest: f32,
+    first: [u32; 8],
+    room: [u32; 8],
+}
+
+/// A patch in view.
+pub(super) struct Patch {
+    roots: wgpu::BindGroup,
+    pub count: u32,
+    /// How far away the nearest blade is at least.
+    pub away: f32,
+    /// And how much further the last one can be.
+    deep: f32,
+    spread: f32,
+    tallest: f32,
+}
+
+struct Works {
+    grow: wgpu::ComputePipeline,
+    end: wgpu::ComputePipeline,
+}
+
+/// Where blades go before they are drawn.
+struct Room {
+    blades: wgpu::Buffer,
+    draws: wgpu::Buffer,
+    jobs: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    many: u32,
+    patches: u32,
+}
+
+/// The grass that is on the card.
+pub(super) struct Grass {
+    roots: BTreeMap<u64, (wgpu::BindGroup, u32)>,
+    layouts: [wgpu::BindGroupLayout; 2],
+    works: Option<Works>,
+    room: Option<Room>,
+    /// Where each ring begins.
+    first: [u32; 9],
+}
 
 impl Grass {
-    /// Finds what is in view of all patches, how many blades of each, and how far away they are. Sends
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let buffer = |ty, has_dynamic_offset| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size: None,
+        };
+        let storage = |read_only| buffer(wgpu::BufferBindingType::Storage { read_only }, false);
+        let numbers = buffer(wgpu::BufferBindingType::Uniform, true);
+        let compute = wgpu::ShaderStages::COMPUTE;
+        Self {
+            roots: BTreeMap::new(),
+            layouts: [
+                layout(device, "roots of grass", compute, &[storage(true)]),
+                layout(
+                    device,
+                    "blades of grass",
+                    compute,
+                    &[storage(false), storage(false), numbers],
+                ),
+            ],
+            works: None,
+            room: None,
+            first: [0; 9],
+        }
+    }
+
+    /// Finds what is in view of all patches, how many roots of each, and how far away they are. Sends
     /// those that the card does not have yet.
     pub(super) fn gather<'a>(
         &mut self,
@@ -145,8 +244,8 @@ impl Grass {
         view: &View,
         percent: u32,
         all: impl Iterator<Item = &'a Meadow>,
-    ) -> Vec<(wgpu::Buffer, u32, f32)> {
-        self.0.retain(|_, (_, idle)| {
+    ) -> Vec<Patch> {
+        self.roots.retain(|_, (_, idle)| {
             *idle += 1;
             *idle < IDLE
         });
@@ -158,23 +257,189 @@ impl Grass {
             if count == 0 {
                 continue;
             }
-            let (buffer, idle) = self.0.entry(meadow.id).or_insert_with(|| {
+            let (roots, idle) = self.roots.entry(meadow.id).or_insert_with(|| {
                 let buffer = ctx
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("grass"),
+                        label: Some("roots of grass"),
                         contents: bytemuck::cast_slice(&meadow.blades),
-                        usage: wgpu::BufferUsages::VERTEX,
+                        usage: wgpu::BufferUsages::STORAGE,
                     });
-                (buffer, 0)
+                let given = [buffer.as_entire_binding()];
+                (
+                    bind(&ctx.device, "roots of grass", &self.layouts[0], &given),
+                    0,
+                )
             });
             *idle = 0;
             let away = view.looks_away(meadow.center);
-            out.push((buffer.clone(), count, (away - meadow.radius).max(0.0)));
+            out.push(Patch {
+                roots: roots.clone(),
+                count,
+                away: (away - meadow.radius).max(0.0),
+                deep: 2.0 * meadow.radius,
+                spread: meadow.spread,
+                tallest: meadow.tallest,
+            });
         }
         // Near ones hide what is behind them.
-        out.sort_by(|(.., a), (.., b)| a.total_cmp(b));
+        out.sort_by(|a, b| a.away.total_cmp(&b.away));
         out
+    }
+
+    /// Finds the blades that a picture shows, and their light. `pixel` is how many metres one shows at a
+    /// distance, and `frame` and `world` are what the scene is drawn with.
+    #[expect(clippy::too_many_arguments, reason = "all of it is needed once")]
+    pub(super) fn grow(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        layouts: &Layouts,
+        [frame, world]: [&wgpu::BindGroup; 2],
+        patches: &[Patch],
+        pixel: impl Fn(f32) -> f32,
+        percent: u32,
+        stamps: Stamps,
+    ) {
+        if patches.is_empty() {
+            return;
+        }
+        let device = &ctx.device;
+        let works = self
+            .works
+            .get_or_insert_with(|| works(device, layouts, &self.layouts));
+        let most = (MOST * percent as f32 / 100.0).clamp(1.0, MOST);
+        // No more than this can come out of the shader.
+        let mut room = [0_u64; 8];
+        for patch in patches {
+            let [near, far] = [patch.away, patch.away + patch.deep].map(|d| pixel(d).max(1e-6));
+            let many = (MOST * FINE / near).min(most).ceil() as u64;
+            let ring = |pixel: f32| RINGS.iter().filter(|r| patch.tallest < **r * pixel).count();
+            for room in &mut room[ring(near)..=ring(far)] {
+                *room += u64::from(patch.count) * many;
+            }
+        }
+        let room = room.map(|room| room.min(u64::from(ROOM)) as u32);
+        for (ring, room) in room.iter().enumerate() {
+            self.first[ring + 1] = self.first[ring] + room;
+        }
+        let [first @ .., all] = self.first;
+        let step = (size_of::<Job>() as u32)
+            .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment);
+        let count = patches.len() as u32;
+        let had = self.room.take();
+        let made = had.filter(|had| had.many >= all && had.patches >= count);
+        let made = self.room.insert(made.unwrap_or_else(|| {
+            let (many, patches) = (all.next_power_of_two(), count.next_power_of_two());
+            let buffer = |label, size: u64, usage| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            use wgpu::BufferUsages as Usage;
+            let blades = u64::from(many) * size_of::<DrawnBlade>() as u64;
+            let blades = buffer("blades of grass", blades, Usage::STORAGE | Usage::VERTEX);
+            let draws = Usage::STORAGE | Usage::INDIRECT | Usage::COPY_DST;
+            let draws = buffer("draws of grass", 128, draws);
+            let jobs = u64::from(patches) * u64::from(step);
+            let jobs = buffer("patches of grass", jobs, Usage::UNIFORM | Usage::COPY_DST);
+            let job = wgpu::BufferBinding {
+                buffer: &jobs,
+                offset: 0,
+                size: std::num::NonZeroU64::new(size_of::<Job>() as u64),
+            };
+            let given = [
+                blades.as_entire_binding(),
+                draws.as_entire_binding(),
+                wgpu::BindingResource::Buffer(job),
+            ];
+            Room {
+                group: bind(device, "blades of grass", &self.layouts[1], &given),
+                blades,
+                draws,
+                jobs,
+                many,
+                patches,
+            }
+        }));
+        let mut jobs = vec![0_u8; patches.len() * step as usize];
+        for (patch, to) in patches.iter().zip(jobs.chunks_mut(step as usize)) {
+            let job = Job {
+                count: patch.count,
+                most,
+                spread: patch.spread,
+                tallest: patch.tallest,
+                first,
+                room,
+            };
+            to[..size_of::<Job>()].copy_from_slice(bytemuck::bytes_of(&job));
+        }
+        ctx.queue.write_buffer(&made.jobs, 0, &jobs);
+        let draws = FORMS.map(|form| [2 * ROWS[form] + 1, 0, 0, 0]);
+        ctx.queue
+            .write_buffer(&made.draws, 0, bytemuck::cast_slice(&draws));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("grass"),
+            timestamp_writes: stamps.compute(Part::Grass),
+        });
+        pass.set_pipeline(&works.grow);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, world, &[]);
+        for (i, patch) in (0..).zip(patches) {
+            pass.set_bind_group(2, &patch.roots, &[]);
+            pass.set_bind_group(3, &made.group, &[i * step]);
+            pass.dispatch_workgroups(patch.count.div_ceil(64), 1, 1);
+        }
+        pass.set_pipeline(&works.end);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    /// Draws what [`Grass::grow`] has found.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass, forms: &[wgpu::RenderPipeline; 3]) {
+        let Some(room) = &self.room else { return };
+        let size = size_of::<DrawnBlade>() as u64;
+        for (ring, form) in FORMS.into_iter().enumerate() {
+            let [from, to] = [ring, ring + 1].map(|at| u64::from(self.first[at]) * size);
+            if from < to {
+                pass.set_pipeline(&forms[form]);
+                pass.set_vertex_buffer(0, room.blades.slice(from..to));
+                pass.draw_indirect(&room.draws, ring as u64 * 16);
+            }
+        }
+    }
+}
+
+fn works(
+    device: &wgpu::Device,
+    layouts: &Layouts,
+    [roots, blades]: &[wgpu::BindGroupLayout; 2],
+) -> Works {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("grass"),
+        source: wgpu::ShaderSource::Wgsl(source(Sampling::One, "grass").into()),
+    });
+    let groups = [&layouts.frame, &layouts.world, roots, blades].map(Some);
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("grass"),
+        bind_group_layouts: &groups,
+        immediate_size: 0,
+    });
+    let pipeline = |entry| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
+    Works {
+        grow: pipeline("cs_grass"),
+        end: pipeline("cs_end"),
     }
 }
 
