@@ -47,6 +47,7 @@
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod bounce;
 mod capture;
+mod clouds;
 mod decals;
 mod decoded;
 mod describe;
@@ -87,11 +88,11 @@ pub use decals::{
     TrackPoint,
 };
 pub use describe::{
-    Adapt, Air, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing,
-    Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
-    Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality,
-    RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface, SurfaceTexture,
-    Surrounded, Tone, Vertex, World,
+    Adapt, Air, Backdrop, Blade, Blend, Camera, CloudLayer, Clouds, Cone, Cover, Display,
+    Environment, Facing, Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist,
+    Outline, Paint, Panel, Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post,
+    Projection, Quality, RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface,
+    SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
 pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};
 pub use grass::Meadow;

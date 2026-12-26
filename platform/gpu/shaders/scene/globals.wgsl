@@ -11,7 +11,8 @@ struct Globals {
     sun_color: vec4<f32>,   // w: disc radiance
     // Sky colours are in display space, where blends between them look even. With a computed sky `below` is the
     // colour of the land around, then how far below the horizon it ends, `haze` what each metre of air takes,
-    // then half the width of the sun, and `glow` the light of the sun above the air.
+    // then half the width of the sun, and `glow` the light of the sun above the air,
+    // then how bright stars are.
     zenith: vec4<f32>,
     horizon: vec4<f32>,
     below: vec4<f32>,
@@ -48,4 +49,9 @@ struct Globals {
     mist: vec4<f32>,        // 1 when light hangs in the air
     eyes: vec4<f32>,        // 1 when exposure follows the picture, and how much of the way to middle grey dark
                             // and bright parts go
+    // Clouds with depth, as `cloud_map.wgsl` reads them: 1 when there are any, which two pictures are shown and
+    // how much of the second; how far what the eye sees has moved since each, for a height of one; where the
+    // corners of the two pictures of their shade are; how far a ray of the sun goes sideways for each metre up,
+    // how much of the sun gets through on average, 1 / the width of those; and the heights that they are for.
+    clouds: array<vec4<f32>, 5>,
 };

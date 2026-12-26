@@ -59,10 +59,19 @@ impl Air {
         lost.map(|lost| (part * (-lost).exp()) as f32)
     }
 
-    /// What a metre of air at the sea takes of the light that goes through it.
-    pub(super) fn thickness(&self) -> Vec3 {
+    /// What a metre of air at the sea takes of the light that goes through it, and what the dust in it does.
+    pub(super) fn parts(&self) -> [Vec3; 2] {
         let [density, dust, _] = self.scales();
-        AIR.map(|air| ((air * density + DUST * dust) * 1e-3) as f32)
+        [
+            AIR.map(|air| (air * density * 1e-3) as f32),
+            [(DUST * dust * 1e-3) as f32; 3],
+        ]
+    }
+
+    /// Both together.
+    pub(super) fn thickness(&self) -> Vec3 {
+        let [air, dust] = self.parts();
+        std::array::from_fn(|k| air[k] + dust[k])
     }
 
     /// How far below the level of the eye the land ends, in radians.

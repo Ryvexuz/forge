@@ -1,5 +1,6 @@
 //! Device resources and the frame graph.
 use super::bounce::{self, Bounce};
+use super::clouds::{Clouds, Given, Weather};
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
@@ -102,6 +103,7 @@ struct Globals {
     mirrors: Vec4,
     mist: Vec4,
     eyes: Vec4,
+    clouds: [Vec4; 5],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -586,6 +588,7 @@ pub struct SceneRenderer {
     blurrer: Blurrer,
     painted: Surroundings,
     atmosphere: Atmosphere,
+    clouds: Clouds,
     /// The sky and the direction of the sun that are in `painted`.
     painted_as: Option<(Sky, Vec3, Vec3)>,
     panorama: Option<Surroundings>,
@@ -783,6 +786,7 @@ impl SceneRenderer {
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx, atmosphere.picture()),
             atmosphere,
+            clouds: Clouds::new(&ctx.device),
             painted_as: None,
             panorama: None,
             blurrer,
@@ -1275,6 +1279,19 @@ impl SceneRenderer {
             self.atmosphere.prepare(&self.ctx, air, up, sun.size);
         }
         let frame = &through;
+        let weather = weather(frame, above).filter(|_| self.quality.clouds > 0);
+        let all_clouds = if let Some(weather) = weather {
+            let source = || source(Sampling::Four, "clouds");
+            if self.clouds.fit(&self.ctx, source, self.quality.clouds) {
+                // They hold on to the old ones.
+                self.targets = None;
+            }
+            self.clouds
+                .turn(weather, frame.time, frame.camera.eye, self.stills)
+        } else {
+            self.clouds.rest();
+            false
+        };
         // A wire frame and a parallel view gain nothing from the ones before, and what adds up has no
         // room for how much shows of a backdrop.
         let alone = frame.display == Display::Wire
@@ -1946,6 +1963,7 @@ impl SceneRenderer {
         if let (Some(air), None) = (frame.environment.sky.air, frame.environment.sky.panorama) {
             compute_sky(&mut globals, &air, &frame.environment, above);
         }
+        globals.clouds = self.clouds.numbers();
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
         globals.air[3] = map_size as f32 / MAP_SIZE as f32;
         if !self.quality.occlusion {
@@ -1983,10 +2001,22 @@ impl SceneRenderer {
             disc: 0.0,
             ..frame.environment.sky
         };
+        if all_clouds {
+            // What they light needs them right away.
+            let given = Given {
+                globals: &self.globals,
+                sky: self.atmosphere.picture(),
+            };
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            self.clouds.make(&ctx, &mut encoder, given, true, None);
+            crate::submit(queue, Some(encoder.finish()));
+            self.painted_as = None;
+        }
         // The land around is part of a computed sky, and that is lit by the sun.
         let lit_by = if sky.air.is_some() { above } else { [0.0; 3] };
         if sky.panorama.is_none() && self.painted_as != Some((sky, sun, lit_by)) {
-            self.blurrer.paint(&self.ctx, &self.painted);
+            self.blurrer
+                .paint(&self.ctx, &self.clouds.views, &self.painted);
             self.painted_as = Some((sky, sun, lit_by));
         }
         let matrices = maps.iter().map(|m| &m.matrix);
@@ -2068,6 +2098,14 @@ impl SceneRenderer {
         self.grounds
             .refresh(&ctx, &self.layouts, loader, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
+        if weather.is_some() {
+            let given = Given {
+                globals: &self.globals,
+                sky: self.atmosphere.picture(),
+            };
+            self.clouds
+                .make(&ctx, &mut encoder, given, false, Some(stamps));
+        }
         self.models.choose(&mut encoder, stamps);
         self.bounce.run(&mut encoder, &targets.before, stamps);
         let models = &self.models;
@@ -2921,6 +2959,8 @@ impl SceneRenderer {
                 TextureView(seen),
                 TextureView(mist.map_or(&self.mist.nothing, |cells| &cells.sum)),
                 TextureView(&self.bounce.views[3]),
+                TextureView(&self.clouds.views[0]),
+                TextureView(&self.clouds.views[1]),
             ],
         )
     }
@@ -3448,6 +3488,7 @@ fn pack_globals(
     let clouds = sky.clouds.unwrap_or(super::Clouds {
         color: [0.0; 3],
         cover: 0.0,
+        layer: None,
     });
     Globals {
         view_proj,
@@ -3517,7 +3558,30 @@ fn pack_globals(
             post.even[1].clamp(0.0, 1.0),
             0.0,
         ],
+        clouds: [[0.0; 4]; 5],
     }
+}
+
+/// The clouds with depth of a picture, if it has any. `above` is the sun over the air.
+fn weather(frame: &Frame, above: Vec3) -> Option<Weather> {
+    let (sun, sky) = (&frame.environment.sun, &frame.environment.sky);
+    let (air, clouds) = (sky.air?, sky.clouds?);
+    let layer = clouds.layer?;
+    if sky.panorama.is_some() || clouds.cover <= 0.0 {
+        return None;
+    }
+    let toward = unit(sun.direction, [0.0, 1.0, 0.0]);
+    let middle = air.height + layer.from + 0.5 * layer.high;
+    let lit = air.sunlight(middle * 1e-3, toward[1], sun.size);
+    let [air, dust] = air.parts();
+    Some(Weather {
+        layer,
+        cover: clouds.cover.min(1.0),
+        sun: toward,
+        light: std::array::from_fn(|k| above[k] * lit[k]),
+        air,
+        dust,
+    })
 }
 
 /// Has the shaders take the sky from its tables. `above` is the sun over the air.
@@ -3530,7 +3594,7 @@ fn compute_sky(globals: &mut Globals, air: &Air, environment: &Environment, abov
     let up = globals.sun_dir[1];
     let size = sun.size.clamp(1e-3, 0.2);
     let [x, y, z] = above;
-    globals.glow = [x, y, z, 0.0];
+    globals.glow = [x, y, z, air.stars.max(0.0)];
     globals.tint[3] = 1.0;
     let [x, y, z] = air.land;
     globals.below = [x, y, z, air.dip()];

@@ -6,6 +6,9 @@
 @group(0) @binding(3) var source: texture_cube<f32>;
 @group(0) @binding(4) var faces: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(5) var<uniform> g: Globals;
+@group(0) @binding(6) var clamped: sampler;
+@group(0) @binding(7) var cloud_maps: texture_2d_array<f32>;
+@group(0) @binding(8) var cloud_shade: texture_2d_array<f32>;
 
 const PI: f32 = 3.14159265;
 
@@ -45,20 +48,24 @@ fn land() -> vec3<f32> {
     for (var i = 0u; i < 64u; i = i + 1u) {
         let e = point_of(i, 64u);
         let flat = sqrt(e.y);
-        sky = sky + computed(vec3<f32>(cos(e.x * 2.0 * PI) * flat, sqrt(1.0 - e.y), sin(e.x * 2.0 * PI) * flat));
+        let dir = vec3<f32>(cos(e.x * 2.0 * PI) * flat, sqrt(1.0 - e.y), sin(e.x * 2.0 * PI) * flat);
+        let clouds = clouds_along(dir);
+        sky = sky + computed(dir) * clouds.a + clouds.rgb;
     }
-    return (sky / 64.0 + g.sun_color.rgb * max(g.sun_dir.y, 0.0) / PI) * g.below.rgb;
+    let sunny = select(1.0, g.clouds[3].z, has_clouds());
+    return (sky / 64.0 + g.sun_color.rgb * (sunny * max(g.sun_dir.y, 0.0) / PI)) * g.below.rgb;
 }
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_paint(@builtin(global_invocation_id) id: vec3<u32>) {
     let dir = direction(id);
     var shown = air(vec3<f32>(dir.x, abs(dir.y), dir.z)).rgb;
-    // Clouds as they are on average. Which one is where makes no difference to the ground.
-    let clouds = smoothstep(0.0, 0.5, g.cloud.w) * smoothstep(0.015, 0.16, dir.y) * g.cloud.w;
+    // Painted clouds as they are on average. Which one is where makes no difference to the ground.
+    let clouds = select(1.0, 0.0, has_clouds()) * smoothstep(0.0, 0.5, g.cloud.w) * smoothstep(0.015, 0.16, dir.y) * g.cloud.w;
     let average = select(g.cloud.rgb, cloud(0.3), is_computed());
     shown = mix(shown, average * 0.8, clouds * 0.78);
-    let light = to_linear(shown);
+    let deep = clouds_along(dir);
+    let light = to_linear(shown) * deep.a + deep.rgb;
     let bright = dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
     // One texel is half above the horizon.
     let texel = 2.0 / f32(textureDimensions(faces).x);

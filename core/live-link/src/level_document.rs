@@ -249,8 +249,13 @@ pub struct Air {
     pub density: f32,
     /// How much of the sky is behind clouds, from 0 to 1.
     pub clouds: f32,
+    /// Metres from the height zero of the level to where clouds begin, and from there to the top of the highest.
+    pub clouds_from: f32,
+    pub clouds_high: f32,
     /// Metres from the sea to the height zero of the level.
     pub above: f32,
+    /// How bright stars are at night, one as they look to eyes that are used to the dark.
+    pub stars: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
 }
@@ -261,7 +266,10 @@ impl Default for Air {
             dust: 1.0,
             density: 1.0,
             clouds: 0.25,
+            clouds_from: 1200.0,
+            clouds_high: 1400.0,
             above: 100.0,
+            stars: 1.0,
             land: [0.2, 0.19, 0.17],
         }
     }

@@ -233,11 +233,20 @@ fn air(rows: &mut Rows<'_, '_>, world: &mut World<'_>, air: Air) {
     };
     let far = from_zero(NumberSpec::length());
     type Set = fn(&mut Air, f32);
-    let numbers: [(&str, NumberSpec, f32, Set); 4] = [
+    // The bounds that a level is held to.
+    let high = NumberSpec::length().range(100.0, 10_000.0);
+    let numbers: [(&str, NumberSpec, f32, Set); 7] = [
         ("Dust", amount, air.dust, |air, to| air.dust = to),
         ("Air", amount, air.density, |air, to| air.density = to),
         ("Clouds", share, air.clouds, |air, to| air.clouds = to),
+        ("Clouds From", high, air.clouds_from, |air, to| {
+            air.clouds_from = to;
+        }),
+        ("Height of Clouds", high, air.clouds_high, |air, to| {
+            air.clouds_high = to;
+        }),
         ("Above the Sea", far, air.above, |air, to| air.above = to),
+        ("Stars", strength(), air.stars, |air, to| air.stars = to),
     ];
     for (name, spec, value, set) in numbers {
         world.number(rows, name, spec, value, |world, to| {
