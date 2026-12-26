@@ -215,6 +215,20 @@ end
 - What does not fit, such as a clip that a figure does not have, is said once in the log, and the rest plays.
 - A role that nobody plays and that has no `spawn` is left out, with its sounds.
 
+## Paths
+
+What the lines of a [path](../../../../core/live-link/docs/LEVEL2.md#paths) say is made when a level is loaded.
+
+- The ground gets its shape and layers from the roads first. Everything after that, such as colliders,
+  navigation and pictures, only knows this ground. The one in the file stays as it is. A small ground gets
+  a finer grid if its points are too far apart for the roads. A large one is changed tile by tile when it is read.
+- A road is in pieces of up to 32 m. Each is an entity with a model that no file has, and a collider of the
+  same shape. What stands along a path is an entity for each, and bent models are put together up to 32 m.
+  In a world that is loaded in parts they come and go like everything else, and are part of what is drawn far away.
+- Their ids are from 2,147,483,648 on, and depend only on the path they belong to, the line and the number. So
+  saved games and other players find them again after somebody has changed another path.
+- `rides` goes on by a step before physics, after cutscenes. The server decides where everybody is.
+
 ## Walking
 
 A level with a `navigation` line has surfaces for its walkers to walk on; the lines are in

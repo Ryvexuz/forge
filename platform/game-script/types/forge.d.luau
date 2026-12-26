@@ -107,6 +107,22 @@ declare extern type Entity with
 	sequence_speed: number?
 	-- Read only.
 	sequence_length: number?
+	-- How long the path of this entity is in metres. nil if it has none.
+	function path_length(self): number?
+	-- The place after so many metres of its path, the way the path goes there, what is up, and how wide
+	-- it is. An open path ends at both ends, a closed one goes round and round.
+	function path_at(self, distance: number): (vector?, vector?, vector?, number?)
+	-- How many metres along the path the place nearest to `point` is, and how far it is from there.
+	function path_nearest(self, point: vector): (number?, number?)
+	-- Moves this entity along the path of another one, at `speed` metres per second. It begins `start`
+	-- metres from the beginning of the path, or at the place nearest to it. `near` is a tag: it stays
+	-- next to the nearest thing with that. `turned` keeps -z along the path, `facing` towards what it is
+	-- near. At an end of the path its script gets the event `path_end`.
+	function ride(self, path: Entity, options: { speed: number, start: number?, at_end: ("stop" | "again" | "back")?, near: string?, turned: boolean?, facing: boolean? }): ()
+	function stop_riding(self): ()
+	-- Where it is on the path and how fast it goes, or nil if it does not ride. Both can be set.
+	ride_distance: number?
+	ride_speed: number?
 	function has_tag(self, tag: string): boolean
 	-- Gives it a tag or takes one away, for everybody. `world.find_all` knows at once.
 	function add_tag(self, tag: string): ()

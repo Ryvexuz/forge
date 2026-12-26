@@ -913,7 +913,7 @@ fn import_glb_parses_interleaved_attributes_textures_materials_and_vrm_bones() {
     assert_eq!(doc.materials[0].alpha_mode, scene::gltf::GlbAlphaMode::Mask);
     assert!((doc.materials[0].alpha_cutoff - 0.4).abs() < 1e-6);
     assert!(doc.materials[0].double_sided);
-    assert_eq!(doc.images[0].data, img_bytes);
+    assert_eq!(*doc.images[0].data, *img_bytes);
     assert_eq!(doc.nodes[1].world_matrix[0][3], 2.0);
     assert_eq!(doc.nodes[1].world_matrix[1][3], 1.0);
     let vrm = doc.vrm.expect("vrm metadata");
@@ -1007,8 +1007,8 @@ fn lamp_files(name: &str) -> Result<Vec<u8>, String> {
 #[test]
 fn text_gltf_reads_its_other_files_and_extensions() {
     let doc = scene::gltf::import_gltf_file(LAMP.as_bytes(), lamp_files).expect("text glTF");
-    assert_eq!(doc.images[0].data, [1, 2, 3]);
-    assert_eq!(doc.images[1].data, [9]);
+    assert_eq!(*doc.images[0].data, [1, 2, 3]);
+    assert_eq!(*doc.images[1].data, [9]);
 
     let primitive = &doc.meshes[0].primitives[0];
     // Both triangles of the strip wind the same way.

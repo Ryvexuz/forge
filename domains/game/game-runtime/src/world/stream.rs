@@ -739,6 +739,9 @@ impl World {
             if let Some(sequence) = &member.sequence {
                 self.restore_sequence(*id, sequence);
             }
+            if let Some(ride) = &member.ride {
+                self.rides.restore(*id, ride);
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -896,6 +899,7 @@ impl World {
                     let starts = entity.components.sequence.as_ref();
                     self.sequences.kept(id, starts.is_some_and(|s| s.start))
                 },
+                ride: self.rides.kept(id, entity.components.rides.is_some()),
                 tie,
             };
             if member != Member::default() {

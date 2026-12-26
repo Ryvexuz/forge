@@ -28,7 +28,7 @@ use game_script::{
     WalkTarget,
 };
 
-use live_link::level_document::Joint;
+use live_link::level_document::{AtEnd, Joint, RideTurn, Rides};
 
 use super::breaking::BrokenState;
 use super::entities::Tie;
@@ -36,6 +36,7 @@ use super::goals;
 use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
 use super::limp::{KeptLimp, LimpState};
+use super::rides::KeptRide;
 use super::saves::{line, read_line};
 use super::sequences::{KeptPlay, KeptSequence};
 use super::walk::{GoalTo, WalkGoal};
@@ -314,6 +315,7 @@ fn member(one: &Member) -> ScriptValue {
         ("joint", one.joint.as_ref().map(joint)),
         ("tie", one.tie.as_ref().map(tie)),
         ("sequence", one.sequence.as_ref().map(sequence)),
+        ("ride", one.ride.as_ref().map(ride)),
     ])
 }
 
@@ -448,6 +450,76 @@ fn read_sequence(value: ScriptValue) -> Option<KeptSequence> {
         places: places.collect::<Option<_>>()?,
         values: values.collect::<Option<_>>()?,
     })))
+}
+
+/// How it ends and turns are the words of a level.
+fn ride(kept: &KeptRide) -> ScriptValue {
+    let KeptRide::On {
+        rides,
+        along,
+        returns,
+        over,
+    } = kept
+    else {
+        return map([]);
+    };
+    let number = |value: f64| Some(ScriptValue::Number(value));
+    let word = |word: &str| Some(ScriptValue::Text(word.to_owned()));
+    let end = match rides.end {
+        AtEnd::Stop => None,
+        AtEnd::Again => word("again"),
+        AtEnd::Back => word("back"),
+    };
+    let turns = match rides.turns {
+        RideTurn::No => None,
+        RideTurn::Along => word("turned"),
+        RideTurn::Near => word("facing"),
+    };
+    map([
+        ("path", Some(ScriptValue::Entity(rides.path))),
+        ("speed", number(f64::from(rides.speed))),
+        ("end", end),
+        ("near", rides.near.clone().map(ScriptValue::Text)),
+        ("turns", turns),
+        ("along", number(*along)),
+        ("returns", Some(ScriptValue::Bool(*returns))),
+        ("over", Some(ScriptValue::Bool(*over))),
+    ])
+}
+
+fn read_ride(value: ScriptValue) -> Option<KeptRide> {
+    let fields = table(value)?;
+    if fields.is_empty() {
+        return Some(KeptRide::Ended);
+    }
+    let mut fields = Fields(fields);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number),
+        _ => None,
+    };
+    let ScriptValue::Entity(path) = fields.take("path")? else {
+        return None;
+    };
+    let mut rides = Rides::new(path, number(fields.take("speed")?)? as f32);
+    rides.near = fields.read("near", text_of).ok()?;
+    rides.end = match fields.read("end", text_of).ok()?.as_deref() {
+        None => AtEnd::Stop,
+        Some("again") => AtEnd::Again,
+        Some("back") => AtEnd::Back,
+        Some(_) => return None,
+    };
+    rides.turns = match fields.read("turns", text_of).ok()?.as_deref() {
+        None => RideTurn::No,
+        Some("turned") => RideTurn::Along,
+        Some("facing") => RideTurn::Near,
+        Some(_) => return None,
+    };
+    Some(KeptRide::On {
+        rides: Box::new(rides),
+        along: number(fields.take("along")?)?,
+        returns: fields.take("returns")? == ScriptValue::Bool(true),
+        over: fields.take("over")? == ScriptValue::Bool(true),
+    })
 }
 
 /// Without `to` it hangs on nothing.
@@ -631,6 +703,7 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         joint: fields.read("joint", read_joint)?,
         tie: fields.read("tie", read_tie)?,
         sequence: fields.read("sequence", read_sequence)?,
+        ride: fields.read("ride", read_ride)?,
     })
 }
 
@@ -757,11 +830,23 @@ mod tests {
                     ((8, "property.new".to_owned()), None),
                 ]),
             }))),
+            ride: Some(KeptRide::On {
+                rides: Box::new(Rides {
+                    end: AtEnd::Back,
+                    near: Some("player".to_owned()),
+                    turns: RideTurn::Near,
+                    ..Rides::new(12, -0.3)
+                }),
+                along: 17.3,
+                returns: true,
+                over: false,
+            }),
         };
         let up = Member {
             limp: Some(KeptLimp::Up),
             tie: Some(Tie::default()),
             sequence: Some(KeptSequence::Ended),
+            ride: Some(KeptRide::Ended),
             ..Member::default()
         };
         let kept = Kept {

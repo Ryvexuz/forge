@@ -23,6 +23,7 @@ use super::crew::Crew;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
+use super::laid::{Laid, has_paths, lay};
 use super::map::{Home, Map, places};
 use super::models::{Model, ReadyGraph, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
@@ -63,7 +64,10 @@ pub struct Project {
 #[derive(Debug)]
 pub struct LoadedLevel {
     pub name: String,
+    /// The level, with what its paths put into it.
     pub document: Arc<LevelDocument>,
+    /// Models of it that have no file.
+    pub(super) laid: Arc<Laid>,
     /// The entities that are there at the start, in ascending order.
     pub entities: Vec<ResolvedEntity>,
     pub(super) map: Map,
@@ -192,15 +196,25 @@ impl Loader {
     /// Reads what the level needs to begin and checks each file against the size and hash in the
     /// level.
     pub fn run(&self) -> Result<LoadedLevel, String> {
-        let (name, document) = (&self.name, &self.document);
-        let mut entities = document
-            .resolve()
-            .map_err(|e| format!("level `{name}`: {e}"))?;
+        let name = &self.name;
+        let named = |error: String| format!("level `{name}`: {error}");
+        let mut document = self.document.clone();
+        let mut entities = document.resolve().map_err(|e| named(e.to_string()))?;
+        let mut laid = Laid::default();
+        // Roads change the ground, so a large one is opened before anything stands on it.
+        let mut opened = None;
+        if has_paths(&entities) {
+            let land = self.land(&mut opened).map_err(named)?;
+            let with = lay(&document, &entities, land).map_err(named)?;
+            document = Arc::new(with.document);
+            entities = with.entities;
+            laid = with.laid;
+        }
+        let document = &document;
         let parts = document.world.parts.is_some() && !self.whole;
         let sizes = if parts { self.sizes() } else { BTreeMap::new() };
-        let map = Map::new(document, &entities, |model| {
-            sizes.get(model).copied().unwrap_or(0.0)
-        });
+        let size = |model: &str| sizes.get(model).copied().unwrap_or(0.0);
+        let map = Map::new(document, &entities, |model| laid.reach(model, size));
         let heard = heard(document, &entities);
         let mut first = BTreeSet::new();
         for (root, group) in map.groups() {
@@ -234,6 +248,7 @@ impl Loader {
             graph_files: BTreeMap::new(),
             graphs: BTreeMap::new(),
             document: document.clone(),
+            laid: Arc::new(laid),
             _solids: Vec::new(),
             fingerprint: None,
         };
@@ -262,8 +277,14 @@ impl Loader {
         problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
         let used = loaded.used();
         self.read(&mut loaded, &mut problems, |name, asset| {
-            !small(asset.kind) && (!parts || used.contains(name))
+            let known = opened.as_deref() == Some(name);
+            !small(asset.kind) && !known && (!parts || used.contains(name))
         });
+        loaded.make_laid(
+            &self.files,
+            |name| !parts || used.contains(name),
+            &mut problems,
+        );
         loaded.make_graphs(!parts, &mut problems);
         loaded.make_pieces(!parts, &self.files, &mut problems);
         if !problems.is_empty() {
@@ -271,10 +292,46 @@ impl Loader {
         }
         loaded._solids = loaded.prepare();
         if self.linked {
-            let text = document.to_text().map_err(|e| e.to_string())?;
+            let text = self.document.to_text().map_err(|e| e.to_string())?;
             loaded.fingerprint = Some(foundation::sha256::sha256(text.as_bytes()));
         }
         Ok(loaded)
+    }
+
+    /// Opens the large ground of the level, if it has one that nobody has opened yet, and says which
+    /// asset that is.
+    fn land(&self, opened: &mut Option<String>) -> Result<Option<Land>, String> {
+        let terrain = self.document.terrain.as_ref();
+        let file = terrain.and_then(|terrain| terrain.file.as_ref());
+        let (Some(terrain), Some(file)) = (terrain, file) else {
+            return Ok(None);
+        };
+        if terrain.land.is_some() {
+            return Ok(None);
+        }
+        let asset = self.document.assets.get(file);
+        let asset = asset.ok_or_else(|| format!("the level has no asset `{file}`"))?;
+        let named = |error: String| format!("asset `{file}` ({}): {error}", asset.path);
+        let Loaded::Ground(land) = self.file(file, asset).map_err(named)? else {
+            return Err(named("it is no ground".to_owned()));
+        };
+        self.fits(asset, &land)?;
+        *opened = Some(file.clone());
+        Ok(Some(land))
+    }
+
+    /// Whether the ground has as many layers as the level says.
+    fn fits(&self, asset: &Asset, land: &Land) -> Result<(), String> {
+        let terrain = self.document.terrain.as_ref();
+        let layers = terrain.map_or(0, |terrain| terrain.layers.len());
+        if land.layers() == layers {
+            return Ok(());
+        }
+        Err(format!(
+            "the ground has {layers} layers, but `{}` is for {}",
+            asset.path,
+            land.layers()
+        ))
     }
 
     /// Reads the assets that are `wanted`, several at a time. Hands out sequences, which need each
@@ -325,14 +382,10 @@ impl Loader {
                 Ok(Loaded::Ground(land)) => {
                     let terrain = self.document.terrain.as_ref();
                     if terrain.is_some_and(|t| t.file.as_ref() == Some(name)) {
-                        let layers = terrain.map_or(0, |t| t.layers.len());
-                        if loaded.land.is_none() && land.layers() != layers {
-                            problems.push(format!(
-                                "level `{}`: the ground has {layers} layers, but `{}` is for {}",
-                                self.name,
-                                asset.path,
-                                land.layers()
-                            ));
+                        if loaded.land.is_none()
+                            && let Err(problem) = self.fits(asset, &land)
+                        {
+                            problems.push(format!("level `{}`: {problem}", self.name));
                         }
                         loaded.land.get_or_insert(land);
                     }
@@ -459,6 +512,27 @@ impl LoadedLevel {
             }
         }
         out
+    }
+
+    /// Makes the models that paths need and that are `wanted`.
+    fn make_laid(
+        &mut self,
+        files: &Files,
+        wanted: impl Fn(&str) -> bool,
+        problems: &mut Vec<String>,
+    ) {
+        let laid = self.laid.clone();
+        laid.know(&self.models);
+        let names: Vec<_> = laid.names().filter(|name| wanted(name)).collect();
+        let made = side_by_side(&names, |name| laid.model(files, &self.document, name));
+        for (name, made) in names.into_iter().zip(made) {
+            match made {
+                Ok(model) => {
+                    self.models.insert(name.clone(), Arc::new(model));
+                }
+                Err(error) => problems.push(format!("level `{}`: {name}: {error}", self.name)),
+            }
+        }
     }
 
     /// Puts sequences together with those that they name, and looks whether everything is there that
@@ -675,7 +749,7 @@ pub(super) fn graph_on(graph: &str, model: &str) -> String {
 }
 
 /// Does something with every item, on several threads if there are several items.
-fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(super) fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = Crew::default().size().min(items.len());
     if threads < 2 {
         return items.iter().map(work).collect();

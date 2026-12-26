@@ -22,6 +22,7 @@ mod net;
 mod package;
 mod paint;
 mod parts;
+mod paths;
 mod pushes;
 mod quality;
 mod rehearsals;

@@ -13,6 +13,7 @@ use crate::scene::{Mesh, Scene};
 use crate::transform::Transform;
 use foundation::base64_codec::{self, Alphabet, Padding};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GltfError {
@@ -805,7 +806,8 @@ pub struct GlbImage {
     pub name: Option<String>,
     pub mime_type: Option<String>,
     pub uri: Option<String>,
-    pub data: Vec<u8>,
+    /// The file as it is. Copies of the image share it.
+    pub data: Arc<[u8]>,
 }
 
 /// What one morph target adds to each vertex at full weight. A part the file leaves out is empty.
@@ -1816,7 +1818,7 @@ fn import_glb_parts(
         } else {
             Vec::new()
         };
-        images.push(GlbImage { name, mime_type, uri, data });
+        images.push(GlbImage { name, mime_type, uri, data: data.into() });
     }
 
     let ways = array(glb_field(&root, "samplers"), "samplers")?

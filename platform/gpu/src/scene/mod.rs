@@ -32,6 +32,7 @@
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod capture;
+mod decoded;
 mod describe;
 mod governor;
 mod grass;

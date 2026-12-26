@@ -250,11 +250,12 @@ impl World {
             return;
         }
         let (files, document) = (self.files.clone(), self.level.document.clone());
+        let laid = self.level.laid.clone();
         let smallest = parts.reach * TOO_SMALL;
         let task = self.crew.run(move || {
             let things = things.into_iter().map(|(name, thin, at)| {
                 thin.get_or_init(|| {
-                    let model = files.model(&document, &name);
+                    let model = laid.model(&files, &document, &name);
                     model
                         .map(|model| thin_out(&model.document))
                         .unwrap_or_default()
@@ -593,7 +594,7 @@ mod tests {
             name: None,
             mime_type: None,
             uri: None,
-            data: picture,
+            data: picture.into(),
         }];
         let thin = thin_out(&document);
         let count = thin.indices.len() / 3;

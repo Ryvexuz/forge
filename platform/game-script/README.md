@@ -607,6 +607,41 @@ end
 
 `headless::HeadlessGame` plays none.
 
+## Paths
+
+An entity can have a [path](../../core/live-link/docs/LEVEL2.md#paths), such as a road or a rail. Scripts can
+ask where it goes and let things move along it:
+
+```lua
+local road = world.find("Country road")
+
+function start()
+    entity:ride(road, { speed = 8, at_end = "back", turned = true })
+end
+
+function on_event(name, data)
+    if name == "path_end" then
+        entity.ride_speed = 0 -- Waits at the stop.
+        task.delay(5, function() entity.ride_speed = 8 end)
+    end
+end
+```
+
+- `road:path_length()` is in metres. `road:path_at(12)` gives the place after 12 of them, the way the path goes
+  there, what is up, and its width. `road:path_nearest(point)` gives the distance along the path of the place
+  nearest to a point, and how far that is away. They work wherever the entity with the path is, also when it moves.
+- `entity:ride(path, options)` begins at the place of the path that is nearest, unless `start` says how many
+  metres from its beginning. At the end of an open path it stops, or goes on `"again"` from the beginning, or
+  `"back"`. `entity:stop_riding()` lets it stop where it is.
+- With `near = "player"` it goes to the place next to the nearest thing with that tag, at `speed` at most, and with
+  `facing` it looks at it. That is a camera on a rail. In a game for several people such a camera is the same for all of them.
+  For one of each player, use `path_nearest` and `path_at` in `frame_update`.
+- What has a kinematic collider carries others and pushes them. A character walks along the path on its feet, and the
+  path waits for it if something holds it up. What falls by itself cannot ride.
+- `entity.ride_distance` and `entity.ride_speed` can be set. Saved games keep where it is.
+
+`headless::HeadlessGame` has no paths.
+
 ## Worlds that are loaded in parts
 
 A large level is not in memory as a whole. Entities far from every player sleep: they are not in the

@@ -587,6 +587,12 @@ pub trait GameHost {
         None
     }
 
+    /// Paths and what moves along them, for `entity:path_at` and `entity:ride`. A game without them
+    /// answers `None`.
+    fn paths(&mut self) -> Option<&mut dyn crate::PathHost> {
+        None
+    }
+
     /// Joints that follow things, for `entity:aim` and `entity:reach`. A game without them answers
     /// `None`.
     fn aiming(&mut self) -> Option<&mut dyn crate::AimHost> {

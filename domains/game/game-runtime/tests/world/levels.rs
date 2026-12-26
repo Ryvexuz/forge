@@ -217,7 +217,8 @@ fn written(line: &str, with_all: bool) -> String {
         "HOW" => "bottom",
         "TYPE" => "number",
         "AXES" => "x z",
-        "ASSET" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME" | "GROUP" | "TAG" => "thing",
+        "ASSET" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME" | "GROUP" | "TAG" | "LAYER"
+        | "PREFAB" => "thing",
         "..." => "",
         value if value.chars().all(|c| c.is_ascii_uppercase()) => "1",
         word => word,
@@ -227,7 +228,11 @@ fn written(line: &str, with_all: bool) -> String {
 
 #[test]
 fn every_line_in_the_document_of_the_format_can_be_written_like_that() {
-    let blocks = [("components", "entity 1 \"Thing\""), ("world", "world")];
+    let blocks = [
+        ("components", "entity 1 \"Thing\""),
+        ("path", "entity 1 \"Thing\"\n  path"),
+        ("world", "world"),
+    ];
     for (block, above) in blocks {
         let lines = documented(block);
         assert!(lines.len() > 6, "{lines:?}");

@@ -23,6 +23,7 @@ mod look;
 mod meet;
 mod nav;
 mod net;
+mod paths;
 mod runtime;
 mod sequence;
 mod shared;
@@ -48,6 +49,7 @@ pub use look::{Coloring, EffectChange, LightChange, LightNow, Look, LookHost};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
+pub use paths::{PathHost, PathSpot, RideRequest, Riding};
 pub use runtime::{
     Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,
 };

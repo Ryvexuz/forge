@@ -4,6 +4,7 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
+use super::decoded::Decoded;
 use super::model::{COLORED, Model, Part, Picture, maps_of};
 use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pipelines::{Layouts, ModelPipelines};
@@ -12,7 +13,6 @@ use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -494,10 +494,8 @@ impl ModelLoader {
     }
 
     /// What another model has with the same picture, or something new to fill.
-    fn share(&self, picture: &Picture, colored: bool) -> Arc<Shared> {
-        let mut hash = DefaultHasher::new();
-        picture.rgba.hash(&mut hash);
-        let content = (picture.width, picture.height, colored, hash.finish());
+    fn share(&self, picture: &Decoded, colored: bool) -> Arc<Shared> {
+        let content = (picture.width, picture.height, colored, picture.content());
         let mut known = lock(&self.pictures);
         known.retain(|_, shared| shared.strong_count() > 0);
         if let Some(there) = known.get(&content).and_then(Weak::upgrade) {
