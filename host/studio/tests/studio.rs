@@ -309,6 +309,7 @@ fn settings_come_back_and_a_damaged_file_is_kept() {
     let settings = Settings {
         recent: vec!["/games/a “b”.bslevel".into(), "/games/ä.bslevel".into()],
         arrangement: Some("{\"some\": \"text\"}".into()),
+        breakpoints: [("/games".to_owned(), "{\"a “b”\":[]}".to_owned())].into(),
         window: Some([1200, 700]),
     };
     let mut store = folder.settings();

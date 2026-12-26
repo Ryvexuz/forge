@@ -3973,6 +3973,7 @@ dependencies = [
 name = "script-screen"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-script",
  "regex",
  "script-check",

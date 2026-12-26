@@ -138,6 +138,9 @@ pub fn all() -> CommandSet {
         new("step", "Play", "One Step")
             .icon(Icon::StepForward)
             .shortcut(plain(Key::F7)),
+        new("pause_script", "Play", "Pause in Script")
+            .icon(Icon::Pause)
+            .shortcut(shift(Key::F6)),
         // It has the key of Play while a script stands still.
         new("go_on", "Play", "Continue").icon(Icon::Play),
         new("step_over", "Play", "Step Over").shortcut(plain(Key::F10)),
@@ -283,6 +286,7 @@ pub fn menus() -> Vec<Menu> {
                 Command("pause"),
                 Command("step"),
                 Separator,
+                Command("pause_script"),
                 Command("go_on"),
                 Command("step_over"),
                 Command("step_into"),
@@ -296,10 +300,11 @@ pub fn menus() -> Vec<Menu> {
 }
 
 /// What also works while the keyboard belongs to the game.
-pub const PLAY: [&str; 7] = [
+pub const PLAY: [&str; 8] = [
     "play",
     "pause",
     "step",
+    "pause_script",
     "go_on",
     "step_over",
     "step_into",

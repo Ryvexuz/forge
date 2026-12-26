@@ -3,6 +3,7 @@
 //! A file that cannot be read is left as it is: Studio says so, starts with the
 //! usual settings, and saves nothing over it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// How the panels of the level editor were arranged.
     pub arrangement: Option<String>,
+    /// Where scripts stop, by the folder of the project.
+    pub breakpoints: BTreeMap<String, String>,
     /// Size of the window in points.
     pub window: Option<[u32; 2]>,
 }
@@ -38,6 +41,17 @@ impl Settings {
         self.recent.retain(|known| known != level);
     }
 
+    /// Keeps the breakpoints of a project, as long as one of its levels is on the start page.
+    pub fn set_breakpoints(&mut self, project: &Path, breakpoints: String) {
+        let recent = &self.recent;
+        (self.breakpoints)
+            .retain(|project, _| recent.iter().any(|level| level.starts_with(project)));
+        // As with levels, a path that is not text is not remembered.
+        if let Some(project) = project.to_str() {
+            self.breakpoints.insert(project.to_owned(), breakpoints);
+        }
+    }
+
     fn to_json(&self) -> JsonValue {
         let text = |text: &str| JsonValue::String(text.to_owned());
         // A path that is not text cannot be written, and is not remembered.
@@ -51,6 +65,11 @@ impl Settings {
         ];
         if let Some(arrangement) = &self.arrangement {
             fields.push(("arrangement".to_owned(), text(arrangement)));
+        }
+        if !self.breakpoints.is_empty() {
+            let all = self.breakpoints.iter();
+            let all = all.map(|(project, list)| (project.clone(), text(list)));
+            fields.push(("breakpoints".to_owned(), JsonValue::Object(all.collect())));
         }
         if let Some(size) = self.window {
             let size = size.map(|side| JsonValue::Int(side.into()));
@@ -76,8 +95,14 @@ impl Settings {
             let side = |at: usize| size.get(at)?.as_u32().filter(|side| *side > 0);
             Some([side(0)?, side(1)?])
         });
+        let breakpoints = json.get("breakpoints").and_then(JsonValue::as_object);
+        let breakpoints = breakpoints
+            .into_iter()
+            .flatten()
+            .filter_map(|(project, list)| Some((project.clone(), list.as_str()?.to_owned())));
         Ok(Self {
             recent,
+            breakpoints: breakpoints.collect(),
             arrangement: arrangement.map(str::to_owned),
             window,
         })

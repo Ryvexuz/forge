@@ -186,6 +186,15 @@ impl Playing {
         std::mem::take(&mut self.halted) && self.halt.is_some()
     }
 
+    /// Stops at the next line that any script runs.
+    pub fn pause_scripts(&self) {
+        self.debugger.pause();
+    }
+
+    pub fn debugger(&self) -> &Rc<Debugger> {
+        &self.debugger
+    }
+
     /// Where a script stands still, and who answers questions about it.
     pub fn standing(
         &mut self,

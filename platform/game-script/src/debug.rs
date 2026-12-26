@@ -16,6 +16,7 @@ use mlua::chunk::Compiler;
 use mlua::ffi::{self, lua_State};
 use mlua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, MultiValue, Thread, Value};
 
+use crate::host::LogLevel;
 use crate::shared::Shared;
 
 /// How many entries of a table are listed.
@@ -32,8 +33,15 @@ const ROOM: c_int = 40;
 pub struct Breakpoint {
     /// Counted from 1. A line without code stands for the next one that has some.
     pub line: u32,
-    /// Stops only where this expression is neither `false` nor `nil`.
+    /// Counts only where this expression is neither `false` nor `nil`.
     pub condition: Option<String>,
+    /// So many passes go by before it does anything.
+    pub skip: u32,
+    /// Writes this to the log instead of stopping. What is between braces is worked out, as in a
+    /// text in backticks.
+    pub log: Option<String>,
+    /// It does nothing for now.
+    pub off: bool,
 }
 
 /// What happens after a stop.
@@ -54,6 +62,8 @@ pub enum Go {
 pub enum Why {
     Breakpoint,
     Step,
+    /// Somebody wanted to see what runs, wherever that is.
+    Pause,
     /// The script fails here. It is stopped when it goes on.
     Error(String),
     /// The condition of a breakpoint cannot be told.
@@ -81,6 +91,34 @@ pub struct Shown {
     pub kind: String,
     /// What [`Stop::inside`] wants to have for what it is made of, if there is something.
     pub inside: Option<Inside>,
+    /// Where it is kept, for [`Stop::set`].
+    pub slot: Option<Slot>,
+}
+
+impl Shown {
+    /// Luau code for the value, if it is short.
+    pub fn code(&self) -> Option<String> {
+        match self.kind.as_str() {
+            "nil" | "boolean" | "number" => Some(self.text.clone()),
+            "string" if !self.text.ends_with('…') => Some(self.text.clone()),
+            "vector" => Some(format!("vector.create({})", self.text)),
+            _ => None,
+        }
+    }
+}
+
+/// A place that a value can be put into, until the script goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot(Kept);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// The local with this number at a level of the stack.
+    Local(c_int, c_int),
+    /// The same for what is declared around the function.
+    Outer(c_int, c_int),
+    /// Under a key of a table or an entity, both in the registry.
+    Entry(c_int, c_int),
 }
 
 /// Something that can be looked into, until the script goes on.
@@ -95,6 +133,8 @@ pub struct Debugger {
     breakpoints: RefCell<BTreeMap<String, Vec<Breakpoint>>>,
     /// Counts what happened to `breakpoints`.
     changes: Cell<u64>,
+    /// How often scripts came by breakpoints, by the file and the line that was asked for.
+    passes: RefCell<BTreeMap<String, BTreeMap<u32, u32>>>,
     at_errors: Cell<bool>,
     on_stop: RefCell<Option<OnStop>>,
     step: Cell<Option<Step>>,
@@ -114,6 +154,21 @@ struct Step {
     in_task: bool,
 }
 
+impl Step {
+    /// To wherever a script runs next.
+    const ANYWHERE: Self = Self {
+        go: Go::Into,
+        thread: std::ptr::null_mut(),
+        depth: 0,
+        line: 0,
+        in_task: true,
+    };
+
+    fn is_anywhere(&self) -> bool {
+        self.thread.is_null()
+    }
+}
+
 impl Debugger {
     /// Who is asked when a script stops. Without anybody, none does.
     pub fn on_stop(&self, ask: impl Fn(&mut Stop<'_>) -> Go + 'static) {
@@ -129,8 +184,16 @@ impl Debugger {
     /// Takes the place of all breakpoints in a file.
     pub fn set_breakpoints(&self, file: &str, list: Vec<Breakpoint>) {
         let mut all = self.breakpoints.borrow_mut();
-        if all.get(file).map_or(&[][..], Vec::as_slice) == list {
+        let before = all.get(file).map_or(&[][..], Vec::as_slice);
+        if before == list {
             return;
+        }
+        // One that is as it was goes on counting.
+        if let Some(passes) = self.passes.borrow_mut().get_mut(file) {
+            passes.retain(|line, _| {
+                let mut same = before.iter().filter(|one| one.line == *line);
+                same.any(|one| list.contains(one))
+            });
         }
         if list.is_empty() {
             all.remove(file);
@@ -153,6 +216,38 @@ impl Debugger {
     /// Whether a script stops where it makes a mistake that ends it.
     pub fn stop_at_errors(&self, stop: bool) {
         self.at_errors.set(stop);
+    }
+
+    /// Stops at the next line that any script comes to.
+    pub fn pause(&self) {
+        self.step.set(Some(Step::ANYWHERE));
+        self.changes.set(self.changes.get() + 1);
+    }
+
+    /// How often scripts came by a breakpoint, where its condition was true.
+    pub fn passes(&self, file: &str, line: u32) -> u32 {
+        let all = self.passes.borrow();
+        all.get(file)
+            .and_then(|lines| lines.get(&line))
+            .map_or(0, |count| *count)
+    }
+
+    /// Counts one more.
+    fn pass(&self, file: &str, line: u32) -> u32 {
+        let mut all = self.passes.borrow_mut();
+        if !all.contains_key(file) {
+            all.insert(file.to_owned(), BTreeMap::new());
+        }
+        let Some(lines) = all.get_mut(file) else {
+            return 0;
+        };
+        let count = lines.entry(line).or_default();
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    fn is_pausing(&self) -> bool {
+        self.step.get().is_some_and(|step| step.is_anywhere())
     }
 
     pub(crate) fn changes(&self) -> u64 {
@@ -200,10 +295,10 @@ pub(crate) fn listen(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<bool> {
     };
     lua.set_app_data(Rc::new(Watched {
         seen: Cell::new(debugger.changes()),
+        armed: Cell::new(debugger.is_pausing()),
         debugger,
         shared: shared.clone(),
         chunks: RefCell::default(),
-        armed: Cell::new(false),
     }));
     // SAFETY: the callbacks have the types that Luau wants and live as long as the program.
     unsafe {
@@ -252,6 +347,9 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
     let Some(watched) = watched(lua).filter(|w| w.seen.get() != w.debugger.changes()) else {
         return Ok(());
     };
+    if watched.debugger.is_pausing() {
+        watched.armed.set(true);
+    }
     // SAFETY: there is room for one more value.
     unsafe { lua.exec_raw::<()>((), |state| watched.set(state)) }
 }
@@ -287,7 +385,8 @@ unsafe fn set(state: *mut lua_State, debugger: &Debugger, chunk: &mut Chunk, all
             chunk.armed.extend(lines.take_while(|line| *line > 0));
         }
         let all = debugger.breakpoints.borrow();
-        for breakpoint in all.get(&chunk.file).into_iter().flatten() {
+        let list = all.get(&chunk.file).into_iter().flatten();
+        for breakpoint in list.filter(|one| !one.off) {
             let asked = c_int::try_from(breakpoint.line).unwrap_or(c_int::MAX);
             let line = ffi::lua_breakpoint(state, -1, asked, 1);
             if line > 0 {
@@ -319,7 +418,7 @@ impl Watched {
             .collect();
         let all = self.debugger.breakpoints.borrow();
         (all.get(file).into_iter().flatten())
-            .filter(|breakpoint| asked.contains(&breakpoint.line))
+            .filter(|one| !one.off && asked.contains(&one.line))
             .cloned()
             .collect()
     }
@@ -335,23 +434,41 @@ impl Watched {
     ///
     /// # Safety
     /// The state has to be the one that runs.
-    unsafe fn hit(&self, state: *mut lua_State, stepped: bool) {
+    unsafe fn hit(&self, state: *mut lua_State, stepped: Option<Why>) {
         // SAFETY: the caller says so.
         unsafe {
             let Some((file, line)) = place(state, 0) else {
                 return;
             };
-            let mut why = stepped.then_some(Why::Step);
+            let mut why = stepped;
             for breakpoint in self.at(&file, line) {
-                let Some(condition) = breakpoint.condition.filter(|text| !text.trim().is_empty())
-                else {
+                let condition = breakpoint.condition.filter(|text| !text.trim().is_empty());
+                let holds = condition.map_or(Ok(true), |condition| {
+                    self.with(state, |stop| stop.is_true(&condition), Why::Breakpoint)
+                });
+                match holds {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(problem) => {
+                        why = Some(Why::Condition(problem));
+                        continue;
+                    }
+                }
+                if self.debugger.pass(&file, breakpoint.line) <= breakpoint.skip {
+                    continue;
+                }
+                let Some(log) = breakpoint.log else {
                     why = Some(Why::Breakpoint);
-                    break;
+                    continue;
                 };
-                let look = |stop: &mut Stop<'_>| stop.is_true(&condition);
-                match self.with(state, look, Why::Breakpoint) {
-                    Ok(true) => why = Some(Why::Breakpoint),
-                    Ok(false) => {}
+                match self.with(state, |stop| stop.filled(&log), Why::Breakpoint) {
+                    // Steps that are repeated for a player far away have said it already.
+                    Ok(_) if self.shared.is_replay() => {}
+                    Ok(text) => {
+                        let text = format!("{file}:{line}: {text}");
+                        // Without a game nobody reads it.
+                        let _ = self.shared.host(|host| host.log(LogLevel::Info, &text));
+                    }
                     Err(problem) => why = Some(Why::Condition(problem)),
                 }
             }
@@ -509,7 +626,11 @@ unsafe extern "C-unwind" fn at_breakpoint(state: *mut lua_State, _: *mut ffi::lu
         let line = info(state, 0, c"l").map_or(0, |frame| frame.currentline);
         let there = step.is_some_and(|step| step.is_over(state, line));
         if there || watched.has(line) {
-            watched.hit(state, there);
+            let why = step.filter(|_| there).map(|step| match step.is_anywhere() {
+                true => Why::Pause,
+                false => Why::Step,
+            });
+            watched.hit(state, why);
         }
     }
 }
@@ -711,7 +832,7 @@ impl Stop<'_> {
         // SAFETY: the values are moved to the desk, where `take` finds them.
         unsafe {
             let names = self.push_locals(frame);
-            self.take(names)
+            self.take(names, |n| Kept::Local(frame.level, n))
         }
     }
 
@@ -720,7 +841,7 @@ impl Stop<'_> {
         // SAFETY: as above.
         unsafe {
             let names = self.push_outer(frame);
-            self.take(names)
+            self.take(names, |n| Kept::Outer(frame.level, n))
         }
     }
 
@@ -774,6 +895,85 @@ impl Stop<'_> {
         }
     }
 
+    /// Puts what an expression is worth in a function somewhere else.
+    pub fn set(&mut self, frame: &Frame, slot: Slot, text: &str) -> Result<(), String> {
+        /// Writes under a key, which may fail.
+        unsafe extern "C-unwind" fn write(state: *mut lua_State) -> c_int {
+            // SAFETY: it is called with the thing, the key and the value.
+            unsafe { ffi::lua_settable(state, 1) };
+            0
+        }
+        if let Slot(Kept::Entry(thing, key)) = slot
+            && !(self.held.contains(&thing) && self.held.contains(&key))
+        {
+            return Err("this is over".to_owned());
+        }
+        let (desk, state) = (self.desk, self.state);
+        // SAFETY: `run` leaves one value on the desk, and both stacks are as before at the end.
+        unsafe {
+            let (bottom, top) = (ffi::lua_gettop(desk), ffi::lua_gettop(state));
+            self.run(frame, text)?;
+            let done = match slot.0 {
+                Kept::Local(level, n) => {
+                    ffi::lua_xmove(desk, state, 1);
+                    !ffi::lua_setlocal(state, level, n).is_null()
+                }
+                Kept::Outer(level, n) => {
+                    let there = info(state, level, c"f").is_some();
+                    if there {
+                        ffi::lua_xmove(state, desk, 1);
+                        ffi::lua_insert(desk, -2);
+                    }
+                    there && !ffi::lua_setupvalue(desk, -2, n).is_null()
+                }
+                Kept::Entry(thing, key) => {
+                    ffi::lua_pushcfunction(desk, write);
+                    ffi::lua_rawgeti(desk, ffi::LUA_REGISTRYINDEX, thing.into());
+                    ffi::lua_rawgeti(desk, ffi::LUA_REGISTRYINDEX, key.into());
+                    ffi::lua_pushvalue(desk, bottom + 1);
+                    let shared = &self.watched.shared;
+                    let kept = shared.keep();
+                    let failed = ffi::lua_pcall(desk, 3, 0, 0) != ffi::LUA_OK;
+                    shared.put_back(kept);
+                    if failed {
+                        let problem = self.problem();
+                        ffi::lua_settop(desk, bottom);
+                        return Err(problem);
+                    }
+                    true
+                }
+            };
+            ffi::lua_settop(desk, bottom);
+            ffi::lua_settop(state, top);
+            done.then_some(()).ok_or("this is over".to_owned())
+        }
+    }
+
+    /// What the error at the top of the desk says, without where that is.
+    fn problem(&mut self) -> String {
+        let said = self.top();
+        let first = said.lines().next().unwrap_or_default();
+        let first = first.strip_prefix("runtime error: ").unwrap_or(first);
+        first
+            .strip_prefix("expression:1: ")
+            .unwrap_or(first)
+            .to_owned()
+    }
+
+    /// A text with what is between its braces worked out.
+    fn filled(&mut self, text: &str) -> Result<String, String> {
+        let Some(frame) = self.frames().into_iter().next() else {
+            return Ok(text.to_owned());
+        };
+        // SAFETY: `run` leaves one value on the desk.
+        unsafe {
+            self.run(&frame, &format!("`{}`", text.replace('`', "\\`")))?;
+            let text = self.text(false);
+            ffi::lua_pop(self.desk, 1);
+            Ok(text)
+        }
+    }
+
     fn knows(&mut self, frame: &Frame, name: &str) -> bool {
         let known = |all: Vec<Shown>| all.iter().any(|shown| shown.name == name);
         known(self.locals(frame)) || known(self.outer(frame))
@@ -806,6 +1006,7 @@ impl Stop<'_> {
             names.extend(self.push_locals(frame));
             let mut source = String::new();
             if !names.is_empty() {
+                let names: Vec<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
                 source = format!("local {} = ... ", names.join(","));
             }
             // The end keeps a comment from hiding the bracket.
@@ -830,12 +1031,9 @@ impl Stop<'_> {
                 shared.put_back(kept);
             }
             if problem {
-                let said = self.top();
+                let problem = self.problem();
                 ffi::lua_settop(desk, bottom);
-                let first = said.lines().next().unwrap_or_default();
-                let first = first.strip_prefix("runtime error: ").unwrap_or(first);
-                let first = first.strip_prefix("expression:1: ").unwrap_or(first);
-                return Err(first.to_owned());
+                return Err(problem);
             }
             Ok(())
         }
@@ -872,11 +1070,11 @@ impl Stop<'_> {
         }
     }
 
-    /// Puts the locals of a frame on the desk and gives their names.
+    /// Puts the locals of a frame on the desk and gives their names and numbers.
     ///
     /// # Safety
     /// The values have to be taken away.
-    unsafe fn push_locals(&mut self, frame: &Frame) -> Vec<String> {
+    unsafe fn push_locals(&mut self, frame: &Frame) -> Vec<(String, c_int)> {
         // SAFETY: each one that has a name is on the stack.
         unsafe { self.push_names(|state, n| ffi::lua_getlocal(state, frame.level, n)) }
     }
@@ -885,7 +1083,7 @@ impl Stop<'_> {
     ///
     /// # Safety
     /// The values have to be taken away.
-    unsafe fn push_outer(&mut self, frame: &Frame) -> Vec<String> {
+    unsafe fn push_outer(&mut self, frame: &Frame) -> Vec<(String, c_int)> {
         // SAFETY: the function is below while its values are read, and then goes.
         unsafe {
             if !self.push_function(frame) {
@@ -899,7 +1097,7 @@ impl Stop<'_> {
                     break;
                 }
                 match text_of(name).filter(|name| is_name(name)) {
-                    Some(name) => names.push(name),
+                    Some(name) => names.push((name, n)),
                     None => ffi::lua_pop(desk, 1),
                 }
             }
@@ -913,7 +1111,7 @@ impl Stop<'_> {
     unsafe fn push_names(
         &mut self,
         next: impl Fn(*mut lua_State, c_int) -> *const c_char,
-    ) -> Vec<String> {
+    ) -> Vec<(String, c_int)> {
         let mut names = Vec::new();
         for n in 1..=c_int::try_from(MAX_NAMES).unwrap_or(c_int::MAX) {
             // SAFETY: the caller says so.
@@ -925,7 +1123,7 @@ impl Stop<'_> {
                 match text_of(name).filter(|name| is_name(name)) {
                     Some(name) => {
                         ffi::lua_xmove(self.state, self.desk, 1);
-                        names.push(name);
+                        names.push((name, n));
                     }
                     None => ffi::lua_pop(self.state, 1),
                 }
@@ -938,14 +1136,19 @@ impl Stop<'_> {
     ///
     /// # Safety
     /// They have to be there, the last one at the top.
-    unsafe fn take(&mut self, names: Vec<String>) -> Vec<Shown> {
+    unsafe fn take(
+        &mut self,
+        names: Vec<(String, c_int)>,
+        kept: impl Fn(c_int) -> Kept,
+    ) -> Vec<Shown> {
         let mut all: Vec<Shown> = Vec::new();
-        for name in names.into_iter().rev() {
+        for (name, n) in names.into_iter().rev() {
             // SAFETY: the caller says so.
             unsafe {
                 if !all.iter().any(|shown| shown.name == name) {
+                    let slot = Some(Slot(kept(n)));
                     let shown = self.shown(name);
-                    all.push(shown);
+                    all.push(Shown { slot, ..shown });
                 }
                 ffi::lua_pop(self.desk, 1);
             }
@@ -978,11 +1181,7 @@ impl Stop<'_> {
                 }
                 _ => false,
             };
-            let inside = full.then(|| {
-                let place = ffi::lua_ref(desk, -1);
-                self.held.push(place);
-                Inside(place)
-            });
+            let inside = full.then(|| Inside(self.hold(-1)));
             let kind = match kind {
                 ffi::LUA_TUSERDATA if full => "Entity".to_owned(),
                 ffi::LUA_TTHREAD => "task".to_owned(),
@@ -993,8 +1192,20 @@ impl Stop<'_> {
                 text,
                 kind,
                 inside,
+                slot: None,
             }
         }
+    }
+
+    /// Keeps a value of the desk until the script goes on.
+    ///
+    /// # Safety
+    /// There has to be one at the index.
+    unsafe fn hold(&mut self, index: c_int) -> c_int {
+        // SAFETY: the caller says so. The registry gets its own reference.
+        let place = unsafe { ffi::lua_ref(self.desk, index) };
+        self.held.push(place);
+        place
     }
 
     /// What the value at the top of the desk says. Texts can be put into quotes.
@@ -1074,6 +1285,7 @@ impl Stop<'_> {
         let mut more = false;
         // SAFETY: the key stays for `lua_next`, and what is pushed for its text goes.
         unsafe {
+            let table = self.hold(-1);
             ffi::lua_pushnil(desk);
             while ffi::lua_next(desk, -2) != 0 {
                 if all.len() == MAX_ENTRIES {
@@ -1091,10 +1303,11 @@ impl Stop<'_> {
                     Some(name) => name,
                     None => format!("[{}]", self.text(true)),
                 };
+                let slot = Some(Slot(Kept::Entry(table, self.hold(-1))));
                 ffi::lua_pop(desk, 1);
                 let shown = self.shown(name);
                 ffi::lua_pop(desk, 1);
-                all.push((number, shown));
+                all.push((number, Shown { slot, ..shown }));
             }
         }
         all.sort_by(|(a, x), (b, y)| match (a, b) {
@@ -1110,6 +1323,7 @@ impl Stop<'_> {
                 text: format!("only {MAX_ENTRIES} are listed"),
                 kind: String::new(),
                 inside: None,
+                slot: None,
             });
         }
         all
@@ -1173,6 +1387,7 @@ impl Stop<'_> {
             ffi::lua_pop(desk, 1);
             names.sort();
             let shared = self.watched.shared.clone();
+            let thing = self.hold(-1);
             let mut all = Vec::new();
             for name in names {
                 ffi::lua_pushcfunction(desk, read);
@@ -1183,8 +1398,11 @@ impl Stop<'_> {
                 shared.put_back(kept);
                 // What it has not, because it is another kind of thing, is only in the way.
                 if fine && ffi::lua_type(desk, -1) != ffi::LUA_TNIL {
+                    ffi::lua_pushlstring(desk, name.as_ptr().cast(), name.len());
+                    let slot = Some(Slot(Kept::Entry(thing, self.hold(-1))));
+                    ffi::lua_pop(desk, 1);
                     let shown = self.shown(name);
-                    all.push(shown);
+                    all.push(Shown { slot, ..shown });
                 }
                 ffi::lua_pop(desk, 1);
             }
