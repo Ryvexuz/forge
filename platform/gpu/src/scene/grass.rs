@@ -137,12 +137,13 @@ pub(super) fn meadows(blades: &[Blade]) -> Result<Vec<Meadow>, String> {
 pub(super) struct Grass(BTreeMap<u64, (wgpu::Buffer, u32)>);
 
 impl Grass {
-    /// Finds what is in view of all patches, how many blades of each, and how far away they are. Sends those that the card
-    /// does not have yet.
+    /// Finds what is in view of all patches, how many blades of each, and how far away they are. Sends
+    /// those that the card does not have yet.
     pub(super) fn gather<'a>(
         &mut self,
         ctx: &GpuContext,
         view: &View,
+        percent: u32,
         all: impl Iterator<Item = &'a Meadow>,
     ) -> Vec<(wgpu::Buffer, u32, f32)> {
         self.0.retain(|_, (_, idle)| {
@@ -151,7 +152,9 @@ impl Grass {
         });
         let mut out = Vec::new();
         for meadow in all {
-            let count = meadow.seen_by(view);
+            // The ones that go first are spread evenly, as with distance.
+            let most = meadow.len() as u64 * u64::from(percent) / 100;
+            let count = u64::from(meadow.seen_by(view)).min(most) as u32;
             if count == 0 {
                 continue;
             }

@@ -7,9 +7,10 @@ in it by itself.
     broadsword-game --level levels/wood.bslevel
 
 W, A, S and D or the left stick walk, Shift runs, and the mouse or the right stick turns the head. There are five
-mushrooms beside the path.
+mushrooms beside the path. The left mouse button, E or the right trigger fells the tree in front of you.
 
     broadsword-game --level levels/wood.bslevel --rehearse rehearsals/walk.txt
+    broadsword-game --level levels/wood.bslevel --rehearse rehearsals/chop.txt
 
 [make_plants.py](make_plants.py) grows the plants with their pictures from numbers alone, and
 [make_wood.py](make_wood.py) writes the ground, the mushrooms and the level.

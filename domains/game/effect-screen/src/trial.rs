@@ -211,6 +211,7 @@ impl Default for Trial {
                 layers: Vec::new(),
                 mix: None,
                 plants: Vec::new(),
+                clearings: Vec::new(),
                 heightfield: None,
                 file: None,
                 land: None,

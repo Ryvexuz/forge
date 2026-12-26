@@ -2,7 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Meadow, Model, ModelId, Placed, Rows, Stand, StandCopy, StandLevel, StandPatch,
+    Backdrop, Meadow, Model, ModelId, Placed, Quality, Rows, Stand, StandCopy, StandLevel,
+    StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -364,6 +365,24 @@ fn plants_get_simpler_and_then_vanish_with_distance() {
         "{seen:?}"
     );
     assert_eq!(seen[4], (0, 0));
+
+    // Lower quality takes the simple ones earlier and leaves none out.
+    scene.renderer_mut().set_quality(Quality::LOW);
+    let camera = looking([0.0, 6.0, 30.0], [0.0, 2.0, 0.0]);
+    shot(
+        &mut scene,
+        &Frame {
+            stands: &stands,
+            ..Frame::new(camera, day())
+        },
+    );
+    let stats = scene.renderer_mut().stats();
+    let count = seen[0].0;
+    assert!(count > 40, "{seen:?}");
+    assert_eq!(
+        (stats.plants, stats.triangles),
+        (count, 2 * u64::from(count))
+    );
 }
 
 fn model_triangles() -> u32 {
@@ -498,6 +517,27 @@ fn grass_comes_in_patches_and_thins_with_distance() {
         "{counts:?}"
     );
     assert_eq!(counts[3], 0);
+
+    // Quality takes blades away where they are close together, and not once more where they are few.
+    let mut poor = Vec::new();
+    for (away, plants) in [(6.0, 40), (55.0, 40), (55.0, 0)] {
+        let quality = Quality {
+            plants,
+            ..Quality::HIGH
+        };
+        scene.renderer_mut().set_quality(quality);
+        let camera = looking([0.0, 3.0, away], [0.0, 0.0, 0.0]);
+        let meadows = &[&meadow];
+        shot(
+            &mut scene,
+            &Frame {
+                meadows,
+                ..Frame::new(camera, day())
+            },
+        );
+        poor.push(scene.renderer_mut().stats().blades);
+    }
+    assert_eq!(poor, [2560, counts[2].min(2560), 0]);
 }
 
 #[test]

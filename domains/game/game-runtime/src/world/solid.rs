@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use foundation::vec::Vec3;
-use game_physics::GroundTile;
+use game_physics::{GroundTile, Post};
 use live_link::land::{Land, TILE, TILE_POINTS, TileId};
 use live_link::level_document::{Body, Terrain};
 
@@ -101,11 +101,38 @@ fn build(
         0.0,
         ((z[0] + z[1]) * 0.5) as f32,
     );
-    let mut posts = grove.posts(&Area { x, z })?;
-    for post in &mut posts {
-        post.at = post.at - middle;
-    }
+    let posts = posts_from(grove, &Area { x, z }, middle)?;
     shape.with_posts(&posts).map_err(|e| e.to_string())
+}
+
+/// What stands in an area, with places counted from `middle`.
+fn posts_from(grove: &Grove, area: &Area, middle: Vec3) -> Result<Vec<Post>, String> {
+    let mut posts = grove.posts(area)?;
+    for post in &mut posts {
+        post.at -= middle;
+    }
+    Ok(posts)
+}
+
+/// Metres along a side of the squares in which small ground has its posts.
+const LOT: f64 = 64.0;
+
+/// The squares of small ground that an area touches: what the physics call each of them, and where it
+/// is.
+pub fn lots(size: f64, area: &Area) -> impl Iterator<Item = (Key, [i32; 2], Area)> {
+    let half = size * 0.5;
+    let ends = |[low, high]: [f64; 2]| {
+        let (low, high) = (low.clamp(-half, half), high.clamp(-half, half));
+        (low / LOT).floor() as i32..=(high / LOT).floor() as i32
+    };
+    let (columns, rows) = (ends(area.x), ends(area.z));
+    rows.flat_map(move |j| columns.clone().map(move |i| [i, j]))
+        .map(|lot| {
+            let [x, z] = lot.map(|n| [f64::from(n), f64::from(n + 1)].map(|n| n * LOT));
+            // Those of the ground itself begin at zero.
+            let key = lot.map(|n| n.wrapping_add(1 << 30) as u32);
+            (key, lot, Area { x, z })
+        })
 }
 
 impl SolidGround {
@@ -123,6 +150,37 @@ impl SolidGround {
     /// Metres along a side of a tile.
     fn side(&self) -> f32 {
         self.size / self.land.tiles() as f32
+    }
+
+    fn area(&self, key: Key) -> Area {
+        let half = self.land.tiles() as f64 * 0.5;
+        let side = f64::from(self.size) / self.land.tiles() as f64;
+        let edges = |n: u32| [f64::from(n), f64::from(n + 1)].map(|n| (n - half) * side);
+        let [x, z] = key.map(edges);
+        Area { x, z }
+    }
+
+    /// Goes on with another grove, which differs from the one before in an area. Returns the posts of
+    /// the tiles there, with their middles.
+    pub fn replant(
+        &mut self,
+        grove: Grove,
+        area: &Area,
+        crew: &Crew,
+    ) -> Result<Vec<(Key, Vec<Post>, Vec3)>, String> {
+        let touches = |key: &&Key| self.area(**key).meets(area);
+        let late: Vec<Key> = self.coming.keys().filter(touches).copied().collect();
+        let there: Vec<Key> = self.there.iter().filter(touches).copied().collect();
+        self.grove = Some(grove.clone());
+        for key in late {
+            self.coming.remove(&key);
+            self.fetch(key, crew);
+        }
+        let posts = there.into_iter().map(|key| {
+            let middle = self.middle(key);
+            Ok((key, posts_from(&grove, &self.area(key), middle)?, middle))
+        });
+        posts.collect()
     }
 
     fn middle(&self, key: Key) -> Vec3 {

@@ -483,7 +483,7 @@ step is 1/60 s.
 | `type "Ada"` | Letters, for the text fields of menus |
 | `size 1280 720` | The size of the window, for pictures and menus. 1280 × 720 unless given. Takes a step |
 | `listen` | Forgets all sounds until now, for `heard` |
-| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows` |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models` |
 | `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
@@ -575,6 +575,8 @@ have all of them.
 | Bright things shine over their edges | – | yes | yes | yes |
 | Shadow maps of lamps, texels along a side | 256 | 512 | 1024 | 1024 |
 | How many of those are drawn again in a picture | 2 | 6 | 24 | all |
+| Blades of grass that are drawn; models of plants get simpler that much nearer | 40 % | 70 % | all | all |
+| How far [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models) of models may stray, in pixels | 2.5 | 1.5 | 1 | 0.5 |
 | A wave of Foundry on a Radeon 740M | 10.5 ms | 12.7 ms | 14.0 ms | 14.1 ms |
 
 That is the busiest moment of [Foundry](../examples/foundry) with 1920 × 1080 pixels and no limit. At `high`,

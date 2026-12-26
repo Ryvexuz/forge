@@ -31,6 +31,7 @@ use crate::meet::MeetHost;
 use crate::minds::{MindHost, Sensed};
 use crate::nav::NavHost;
 use crate::net::{Call, CallTarget, PlayerId, Side};
+use crate::plants::{PlantFound, PlantHost};
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
 use crate::shared::ScriptLimits;
 use crate::space::{place, scaled, unplace};
@@ -126,6 +127,8 @@ pub struct World {
     pub effects: BTreeMap<u64, EffectRequest>,
     /// Marks that were placed and not removed, by handle.
     pub decals: BTreeMap<u64, DecalRequest>,
+    /// What grows there.
+    pub plants: Vec<PlantFound>,
     /// Noises since the start: where, how far they carry, and whose they are.
     pub noises: Vec<(Vec3, f32, Option<EntityId>)>,
     /// Whom entities were told to notice, with the place they had then.
@@ -494,6 +497,7 @@ impl World {
             snapshot: None,
             effects: BTreeMap::new(),
             decals: BTreeMap::new(),
+            plants: Vec::new(),
             noises: Vec::new(),
             noticed: Vec::new(),
             minds: BTreeMap::new(),
@@ -904,7 +908,40 @@ impl MindHost for World {
     }
 }
 
+impl PlantHost for World {
+    fn plants_near(
+        &mut self,
+        at: Vec3,
+        radius: f32,
+        kind: Option<&str>,
+    ) -> Result<Vec<PlantFound>, String> {
+        let away = |plant: &PlantFound| (plant.at.x - at.x).hypot(plant.at.z - at.z);
+        let near = self
+            .plants
+            .iter()
+            .filter(|plant| away(plant) < radius && kind.is_none_or(|kind| kind == plant.kind));
+        let mut near: Vec<_> = near.cloned().collect();
+        near.sort_by(|a, b| away(a).total_cmp(&away(b)));
+        Ok(near)
+    }
+
+    fn clear_plants(
+        &mut self,
+        at: Vec3,
+        radius: f32,
+        kind: Option<&str>,
+    ) -> Result<Vec<PlantFound>, String> {
+        let gone = self.plants_near(at, radius, kind)?;
+        self.plants.retain(|plant| !gone.contains(plant));
+        Ok(gone)
+    }
+}
+
 impl GameHost for World {
+    fn plants(&mut self) -> Option<&mut dyn PlantHost> {
+        Some(self)
+    }
+
     fn minds(&mut self) -> Option<&mut dyn MindHost> {
         Some(self)
     }

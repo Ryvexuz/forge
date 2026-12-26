@@ -35,6 +35,7 @@ mod commands;
 mod files;
 mod graphs;
 mod ground;
+mod growth;
 mod hanging;
 mod inspector;
 mod messages;

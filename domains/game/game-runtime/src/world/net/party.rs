@@ -8,6 +8,8 @@ use game_script::{
     GraphValue, MusicRequest, NetRules, PlayerId, PlayerInfo, Side, SoundRequest, StingerRequest,
 };
 
+use live_link::level_document::Clearing;
+
 use super::super::decals::Stuck;
 use super::super::models::GraphSaid;
 use super::past::{Past, Sight};
@@ -134,6 +136,8 @@ pub struct News {
     /// Effects that were stopped.
     pub ended: Vec<u64>,
     pub decals: Vec<NewDecal>,
+    /// Places where plants were taken away.
+    pub felled: Vec<Clearing>,
     /// Marks that were removed.
     pub wiped: Vec<u64>,
     /// Blows on those who stood.

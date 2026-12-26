@@ -359,7 +359,7 @@ fn a_file_keeps_everything() {
     assert_eq!(*to, minds::Goal::Point(Vec3::new(1.0, 2.5, 3.0)));
 
     for (node, wrong) in [
-        (r#"{"do":"dance"}"#, "do`: needs"),
+        (r#"{"do":"dance"}"#, "root.do`: `dance` is none of first"),
         (r#"{"do":"go"}"#, "to` is missing"),
         (r#"{"do":"go","to":"a b"}"#, "to`"),
         (r#"{"do":"wait","second":1}"#, "second`"),

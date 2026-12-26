@@ -39,7 +39,8 @@ use super::crew::Task;
 use super::entities::Entity;
 use super::ground::Ground;
 use super::map::{Area, Cell, cell_of};
-use super::plants::Grove;
+use super::plants::{self, Grove};
+use super::solid::lots;
 use super::state::{STEP, TERRAIN_ENTITY, World};
 
 /// The polygons that the ways scripts wait for may look at in one step, all together.
@@ -68,6 +69,8 @@ const TURN: f32 = 3.0 * std::f32::consts::PI;
 const ARRIVE: f32 = 0.15;
 /// Sources of terrain squares, above every entity id.
 const SQUARES: u64 = 1 << 62;
+/// Added to those for what stands on such a square.
+const POSTS: u64 = 1 << 63;
 
 /// Where a walker was sent. It stays with the entity while its part of the world sleeps and in
 /// saved games.
@@ -390,6 +393,13 @@ fn square_source(square: Cell) -> u64 {
     SQUARES | part(square[0]) << 31 | part(square[1])
 }
 
+/// What stands in the way in a square of the ground.
+fn planted(square: Cell, area: &plants::Area, grove: &Grove) -> Result<Change, String> {
+    let posts = grove.posts(area)?;
+    let geometry = (!posts.is_empty()).then(|| Arc::new(ground::posts(&posts)));
+    Ok(Change::Source(square_source(square) | POSTS, geometry))
+}
+
 /// The angle around the vertical that a direction points to, from -Z.
 fn heading(direction: Vec3) -> f32 {
     (-direction.x).atan2(-direction.z)
@@ -551,15 +561,11 @@ impl Walk {
 impl World {
     /// The surfaces of the level, once everything that is there from the start is in the world.
     pub(super) fn walk_begin(&mut self) -> Result<(), String> {
-        let Surfaces::Collecting(changes) = std::mem::take(&mut self.walk.surfaces) else {
+        let Surfaces::Collecting(mut changes) = std::mem::take(&mut self.walk.surfaces) else {
             return Ok(());
         };
         if let (Some(land), Some(terrain)) = (&self.level.land, &self.level.document.terrain) {
-            self.walk.wide = Some(Wide::new(
-                land.clone(),
-                terrain.size,
-                Grove::new(terrain, Some(land)),
-            ));
+            self.walk.wide = Some(Wide::new(land.clone(), terrain.size));
         }
         let (sizes, threads) = (self.walk.sizes.clone(), self.walk.threads);
         if self.walk.cell.is_some() {
@@ -572,6 +578,11 @@ impl World {
             return Ok(());
         }
         let terrain = self.level.ground.clone();
+        if let Some(grove) = self.planted.grove.as_ref().filter(|_| terrain.is_some()) {
+            for (_, lot, area) in lots(grove.size(), &plants::Area::ALL) {
+                changes.push(planted(lot, &area, grove)?);
+            }
+        }
         self.walk.surfaces = if self.stream.is_smooth() {
             let work = move || whole(&sizes, threads, changes, terrain);
             Surfaces::Building(self.crew.run(work), Vec::new())
@@ -908,6 +919,7 @@ impl World {
             for cell in gone {
                 self.walk.squares.remove(&cell);
                 self.walk_change(Change::Source(square_source(cell), None));
+                self.walk_change(Change::Source(square_source(cell) | POSTS, None));
             }
         }
         if let Some((cell, cut)) = &self.walk.cutting {
@@ -972,9 +984,11 @@ impl World {
         };
         for piece in next.gone {
             self.walk_change(Change::Source(square_source(piece), None));
+            self.walk_change(Change::Source(square_source(piece) | POSTS, None));
         }
         for (piece, laid) in next.new {
             self.walk_lay(square_source(piece), laid);
+            self.walk_plant(piece);
         }
         if let Some(problem) = next.problem {
             let text = format!("navigation: {problem}");
@@ -993,6 +1007,60 @@ impl World {
     fn walk_square(&mut self, cell: Cell, laid: Laid) {
         self.walk.squares.insert(cell);
         self.walk_lay(square_source(cell), laid);
+        self.walk_plant(cell);
+    }
+
+    /// Puts what stands on a square of the ground into the surfaces.
+    fn walk_plant(&mut self, square: Cell) {
+        let Some(grove) = &self.planted.grove else {
+            return;
+        };
+        let area = match (&self.walk.wide, self.walk.cell) {
+            (Some(wide), _) => wide.raster().area(square),
+            (None, Some(size)) => Area::of_cell(square, size).into(),
+            (None, None) => return,
+        };
+        match planted(square, &area, grove) {
+            Ok(change) => self.walk_change(change),
+            Err(error) => {
+                self.log(
+                    game_script::LogLevel::Error,
+                    &format!("navigation: {error}"),
+                );
+            }
+        }
+    }
+
+    /// Looks again at what stands in an area.
+    pub(super) fn walk_replant(&mut self, area: &plants::Area) -> Result<(), String> {
+        if self.walk.off() {
+            return Ok(());
+        }
+        let squares: Vec<Cell> = match (&self.walk.wide, self.walk.cell) {
+            (Some(wide), _) => wide.pieces().collect(),
+            (None, Some(_)) => self.walk.squares.iter().copied().collect(),
+            (None, None) => {
+                let Some(grove) = &self.planted.grove else {
+                    return Ok(());
+                };
+                let lots = lots(grove.size(), area);
+                let all = lots.map(|(_, lot, area)| planted(lot, &area, grove));
+                for change in all.collect::<Result<Vec<_>, _>>()? {
+                    self.walk_change(change);
+                }
+                return Ok(());
+            }
+        };
+        for square in squares {
+            let place: plants::Area = match (&self.walk.wide, self.walk.cell) {
+                (Some(wide), _) => wide.raster().area(square),
+                (None, size) => Area::of_cell(square, size.unwrap_or(1.0)).into(),
+            };
+            if place.meets(area) {
+                self.walk_plant(square);
+            }
+        }
+        Ok(())
     }
 
     /// Puts ground into the surfaces it was sorted for.

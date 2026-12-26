@@ -24,6 +24,17 @@ declare extern type Entity with
 	-- entities. A character walks at it and jumps when its height part goes up.
 	-- Its old height part, entity.velocity.y, leaves falling to physics.
 	velocity: vector
+	-- Radians per second about the axes of the world.
+	spin: vector
+	-- True for as long as it stumbles after a push. Read only.
+	unsteady: boolean
+	-- Kilograms, or nil for what neither falls nor walks. Read only.
+	mass: number?
+	-- A blow in newton seconds at a point of the world, or through the middle.
+	function push(self, impulse: vector, at: vector?): ()
+	-- Newtons, for this step only, and newton metres.
+	function force(self, force: vector, at: vector?): ()
+	function torque(self, torque: vector): ()
 	-- What a walker is doing: "idle", "planning", "walking", "arrived", "unreachable" or
 	-- "on_link". Read only.
 	walking: string
@@ -60,18 +71,31 @@ declare extern type Entity with
 		target: number,
 		options: { hertz: number?, damping: number?, force: number? }?
 	): ()
-	-- Vehicles: throttle and steering from -1 to 1, brake from 0 to 1. They stay like that.
-	function drive(self, throttle: number, steer: number?, brake: number?): ()
+	-- Vehicles: throttle and steering from -1 to 1, brake and hand brake from 0 to 1. They stay like that.
+	-- Without a gear the vehicle changes by itself. With one, -1 is backwards and 0 is none.
+	function drive(
+		self,
+		throttle: number,
+		steer: number?,
+		brake: number?,
+		hand_brake: number?,
+		gear: number?
+	): ()
+	-- How every wheel stands, or nil for what has none.
+	function wheels(self): { Wheel }?
 	-- Metres per second the way a vehicle faces, or nil for what is none. Read only.
 	vehicle_speed: number?
 	wheels_on_ground: number?
+	-- The gear it is in, 0 without any, and how fast the engine turns, up to about 1. Read only.
+	vehicle_gear: number?
+	vehicle_engine: number?
 	-- Lets a figure with bones fall. `push` is a blow in newton seconds on the limb nearest to `at`, or
 	-- on all of it. `stiff`, from 0 to 1 and usually 0, is how firmly its limbs keep to what it plays,
 	-- and `soften` the seconds in which that goes away. One that lies there already is only changed.
-	function go_limp(self, options: { push: vector?, at: vector?, stiff: number?, soften: number? }?): ()
+	function go_limp(self, options: { push: vector?, at: vector?, stiff: number?, soften: number?, protect: boolean? }?): ()
 	-- Gives way to a blow where it stands and comes back, on top of what it plays. `stiff` is from 0
 	-- to 1, usually 0.4.
-	function flinch(self, options: { push: vector, at: vector?, stiff: number? }): ()
+	function flinch(self, options: { push: vector, at: vector?, stiff: number?, balance: boolean? }): ()
 	-- The limb of its figure that a ray hits first, whatever else is in between, or nil.
 	function limb_at(self, origin: vector, direction: vector, distance: number?): LimbHit?
 	-- Stands up near to where it lies, and goes back to its animation in some seconds, usually 0.5.
@@ -207,6 +231,19 @@ export type Joint = {
 	break_torque: number?,
 	-- Whether the two still collide with each other.
 	touch: boolean?,
+}
+export type Wheel = {
+	entity: Entity,
+	on_ground: boolean,
+	-- Of the ground below it, where there is any.
+	position: vector?,
+	normal: vector?,
+	ground: Entity?,
+	-- Newtons.
+	load: number,
+	-- Metres per second at which its tyre slides.
+	slides_along: number,
+	slides_across: number,
 }
 export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
 -- `limb` is the name of its joint.
@@ -405,6 +442,27 @@ declare decals: {
 	extend: (track: number, at: vector, normal: vector?, strength: number?) -> (),
 	-- Ends a track. It stays as long as its file says.
 	finish: (track: number) -> (),
+}
+
+-- A tree, a bush or a stone that grows on the ground of the level.
+export type PlantFound = {
+	-- The name that the level gives its kind.
+	kind: string,
+	-- Its foot.
+	at: vector,
+	-- Times the size of its model.
+	size: number,
+	-- Around the vertical, in degrees.
+	turn: number,
+}
+
+declare plants: {
+	-- What stands within `radius` metres along the ground, the nearest first. With `kind` only plants
+	-- of that name. Grass is not told blade by blade.
+	near: (at: vector, radius: number, kind: string?) -> { PlantFound },
+	-- Takes away what stands there for good, for everybody who plays along and in saved games that keep
+	-- the level. Grass goes too, unless `kind` says otherwise. Returns what was there.
+	clear: (at: vector, radius: number, kind: string?) -> { PlantFound },
 }
 
 declare input: {

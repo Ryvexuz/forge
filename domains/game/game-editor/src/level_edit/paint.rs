@@ -4,7 +4,7 @@
 //! up to the whole. Painting one layer takes from the others evenly.
 
 use live_link::level_document::{
-    GroundLayer, LayerMix, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Terrain,
+    GroundLayer, LayerMix, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Plant, Terrain,
 };
 
 use super::land;
@@ -282,14 +282,18 @@ impl LevelEditor {
         })
     }
 
-    /// Remove a layer. The others fill the ground it covered.
+    /// Remove a layer. The others fill the ground it covered, and what grew only there goes with it.
     pub fn remove_ground_layer(&mut self, index: usize) -> Result<(), EditError> {
         self.edit_ground("Remove Ground Layer", |terrain| {
             let layers = terrain.layers.len();
             if index >= layers {
                 return refused("the ground has no such layer");
             }
-            terrain.layers.remove(index);
+            let layer = terrain.layers.remove(index);
+            (terrain.plants).retain(|plant| plant.on.as_ref() != Some(&layer.name));
+            let plants = &terrain.plants;
+            let there = |of: &String| plants.iter().any(|plant| plant.name == *of);
+            (terrain.clearings).retain(|clearing| clearing.of.as_ref().is_none_or(there));
             if layers == 1 {
                 terrain.mix = None;
             }
@@ -298,6 +302,25 @@ impl LevelEditor {
                 point.remove(index);
                 point
             })
+        })
+    }
+
+    /// Let another kind of plant grow on the ground and return its index.
+    pub fn add_plant(&mut self, plant: Plant) -> Result<usize, EditError> {
+        self.edit_ground("Add Plants", |terrain| {
+            terrain.plants.push(plant);
+            Ok(terrain.plants.len() - 1)
+        })
+    }
+
+    pub fn remove_plant(&mut self, index: usize) -> Result<(), EditError> {
+        self.edit_ground("Remove Plants", |terrain| {
+            if index >= terrain.plants.len() {
+                return refused("the ground has no such plants");
+            }
+            let plant = terrain.plants.remove(index);
+            (terrain.clearings).retain(|clearing| clearing.of.as_ref() != Some(&plant.name));
+            Ok(())
         })
     }
 

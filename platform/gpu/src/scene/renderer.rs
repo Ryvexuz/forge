@@ -8,6 +8,7 @@ use super::governor::Governor;
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
 use super::lamps::{self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile};
+use super::levels::Sight;
 use super::light::{
     CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
 };
@@ -1150,7 +1151,9 @@ impl SceneRenderer {
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
-        let (placed, solids) = self.models.gather(&ctx, frame.models);
+        let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
+        let sight = Sight::new(&view, size.1 as f32, self.quality.models);
+        let (placed, solids) = self.models.gather(&ctx, frame.models, &sight);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
         if placed.iter().any(|d| d.through)
             && let Some(targets) = &self.targets
@@ -1171,7 +1174,6 @@ impl SceneRenderer {
         targets.overlay.update(queue, frame.overlay);
 
         // ---- What to draw ----
-        let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let since = self.temporal.as_ref().and_then(|t| t.since(frame.time));
         let step = (self.temporal.as_mut()).map(|t| t.begin(&view, frame.time, inner, frame.cut));
         // So far away the wind moves things by less than a tenth of a pixel from one picture to the
@@ -1383,8 +1385,8 @@ impl SceneRenderer {
         let near_maps = if lit { &maps[..last] } else { &[] };
         let mut planted = {
             let shades = (sun, near_maps);
-            let height = (size.1 as f32, sways);
-            shapes.seen(frame.stands, &view, height, shades, &mut rows)
+            let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
+            shapes.seen(frame.stands, &view, (fine, sways), shades, &mut rows)
         };
         let shadow_draws: Vec<Option<Casters>> = maps
             .iter()
@@ -1495,7 +1497,7 @@ impl SceneRenderer {
             Vec::new()
         } else {
             let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
-            self.grass.gather(&ctx, &view, meadows)
+            self.grass.gather(&ctx, &view, self.quality.plants, meadows)
         };
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
         for outline in frame.outlines {

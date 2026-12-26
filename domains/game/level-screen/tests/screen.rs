@@ -1278,6 +1278,8 @@ fn a_decal_is_made_given_to_an_object_and_shows_unsaved() {
         };
         screen.is_dirty()
     };
+    // The panel is longer than this window is high.
+    h.click(Role::DisclosureTriangle, "Pictures");
     fill(&mut h, Role::SpinButton, "Width", "3");
     assert!(dirty(&mut h));
     h.click(Role::Tab, "The gate");
@@ -1740,4 +1742,37 @@ fn a_mind_is_made_and_given_to_an_object_with_senses() {
     ));
     let game = game_runtime::world::Project::open(&folder.level());
     assert!(game.is_ok(), "{:?}", game.err());
+}
+
+#[test]
+fn plants_are_chosen_and_placed_in_the_ground_panel() {
+    let folder = Folder::new("plants");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Ground");
+    let plants = |h: &Screen| level(h).terrain.as_ref().unwrap().plants.clone();
+    let press = |h: &mut Screen, name: &str| {
+        until(h, name, |h| h.try_find(Role::Button, name).is_some());
+        h.click(Role::Button, name);
+    };
+    press(&mut h, "Add Layer");
+    let layer = level(&h).terrain.as_ref().unwrap().layers[0].name.clone();
+    press(&mut h, "Add Plants");
+    let grass = plants(&h)[0].clone();
+    assert_eq!((grass.model.clone(), grass.on.clone()), (None, Some(layer)));
+    fill(&mut h, Role::SpinButton, "One every", "0.5");
+    assert_eq!(plants(&h)[0].every, 0.5);
+    // The least and the most push each other along.
+    fill(&mut h, Role::SpinButton, "Height least", "0.6");
+    assert_eq!(plants(&h)[0].size, [0.6, 0.6]);
+
+    // What grows on a layer stays there when it gets another name.
+    fill(&mut h, Role::TextInput, "Name", "Moss");
+    assert_eq!(plants(&h)[0].on.as_deref(), Some("Moss"));
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(plants(&h)[0].size, grass.size, "each change is one step");
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
 }

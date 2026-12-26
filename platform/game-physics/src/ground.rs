@@ -74,20 +74,25 @@ impl GroundTile {
 
     /// Puts these on the tile, at places counted from its middle.
     pub fn with_posts(mut self, posts: &[Post]) -> Result<Self, Error> {
-        let mut shapes = Vec::with_capacity(posts.len());
-        for post in posts {
-            let (radius, height) = (positive(post.radius)?, positive(post.height)?);
-            if !crate::shape::finite(post.at) {
-                return Err(Error::Invalid("place of a post"));
-            }
-            // It begins below the ground, so that there is no gap around its round end.
-            let top = post.at + Vec3::new(0.0, (height - radius).max(0.0), 0.0);
-            let shape = Capsule::new(vector(post.at).into(), vector(top).into(), radius);
-            shapes.push((Pose::IDENTITY, SharedShape::new(shape)));
-        }
-        self.posts = (!shapes.is_empty()).then(|| SharedShape::compound(shapes));
+        self.posts = upright(posts)?;
         Ok(self)
     }
+}
+
+/// The shape of all of them together.
+fn upright(posts: &[Post]) -> Result<Option<SharedShape>, Error> {
+    let mut shapes = Vec::with_capacity(posts.len());
+    for post in posts {
+        let (radius, height) = (positive(post.radius)?, positive(post.height)?);
+        if !crate::shape::finite(post.at) {
+            return Err(Error::Invalid("place of a post"));
+        }
+        // It begins below the ground, so that there is no gap around its round end.
+        let top = post.at + Vec3::new(0.0, (height - radius).max(0.0), 0.0);
+        let shape = Capsule::new(vector(post.at), vector(top), radius);
+        shapes.push((Pose::IDENTITY, SharedShape::new(shape)));
+    }
+    Ok((!shapes.is_empty()).then(|| SharedShape::compound(shapes)))
 }
 
 impl World {
@@ -115,21 +120,8 @@ impl World {
         }
         let body = self.ground_body(id)?;
         self.take_ground_tile(id, key)?;
-        let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
         let shapes = [Some(&tile.shape), tile.posts.as_ref()];
-        let colliders = shapes.map(|shape| {
-            let collider = ColliderBuilder::new(shape?.clone())
-                // Nothing moves it, and Rapier would add its mass up.
-                .density(0.0)
-                .translation(vector(at))
-                .friction(usual.friction)
-                .restitution(usual.bounce)
-                .active_events(ActiveEvents::COLLISION_EVENTS)
-                .collision_groups(self.groups(usual.layer));
-            let collider = self.rapier.insert_collider(collider, Some(body));
-            self.owners.insert(collider, id);
-            Some(collider)
-        });
+        let colliders = shapes.map(|shape| Some(self.ground_collider(id, body, shape?, at)));
         if let Some(tiles) = self.grounds.get_mut(&id) {
             tiles.insert(key, colliders);
         }
@@ -137,6 +129,59 @@ impl World {
             self.refresh(collider);
         }
         Ok(())
+    }
+
+    /// Puts other posts on a tile and leaves its ground as it is. There may also be posts under a
+    /// key that has no ground.
+    pub fn put_posts(
+        &mut self,
+        id: Id,
+        key: [u32; 2],
+        posts: &[Post],
+        at: Vec3,
+    ) -> Result<(), Error> {
+        if !crate::shape::finite(at) {
+            return Err(Error::Invalid("place of posts"));
+        }
+        let shape = upright(posts)?;
+        let body = self.ground_body(id)?;
+        let tiles = self.grounds.get_mut(&id).ok_or(Error::Unknown(id))?;
+        if let Some(old) = tiles.get_mut(&key).and_then(|tile| tile[1].take()) {
+            self.take_ground_collider(id, old);
+        }
+        let new = shape.map(|shape| self.ground_collider(id, body, &shape, at));
+        if let Some(tiles) = self.grounds.get_mut(&id) {
+            let tile = tiles.entry(key).or_default();
+            tile[1] = new;
+            if *tile == [None; 2] {
+                tiles.remove(&key);
+            }
+        }
+        if let Some(new) = new {
+            self.refresh(new);
+        }
+        Ok(())
+    }
+
+    fn ground_collider(
+        &mut self,
+        id: Id,
+        body: RigidBodyHandle,
+        shape: &SharedShape,
+        at: Vec3,
+    ) -> ColliderHandle {
+        let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
+        let collider = ColliderBuilder::new(shape.clone())
+            // Nothing moves it, and Rapier would add its mass up.
+            .density(0.0)
+            .translation(vector(at))
+            .friction(usual.friction)
+            .restitution(usual.bounce)
+            .active_events(ActiveEvents::COLLISION_EVENTS)
+            .collision_groups(self.groups(usual.layer));
+        let collider = self.rapier.insert_collider(collider, Some(body));
+        self.owners.insert(collider, id);
+        collider
     }
 
     /// Takes a tile out of the ground. Returns whether there was one.

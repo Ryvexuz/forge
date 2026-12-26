@@ -422,6 +422,17 @@ times `every`. The foot of a model is its origin, and +Y is up. A model needs no
 distance: the game makes them. A material whose light goes through (`KHR_materials_diffuse_transmission`) makes
 leaves glow against the sun.
 
+A `clear` line keeps plants away from a round place: where a house stands, along a path, at a camp. With `of` it is
+for one kind only.
+
+```terrain
+clear 24 -8.5 radius 6
+clear 40 12 radius 3 of oak
+```
+
+A level has at most 16,384 of these places, each with a radius of at most 500 m. What stood outside of one stays exactly
+where it was. In the editor two brushes of the ground panel make them, *Clear Plants* and *Grow Plants*.
+
 ## Assets
 
 Paths are relative to the project folder and use `/`. Refused, each with a message: absolute

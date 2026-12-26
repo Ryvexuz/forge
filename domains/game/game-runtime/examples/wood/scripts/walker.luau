@@ -3,6 +3,25 @@
 local settings = parameters({ walk = 1.9, run = 5, eyes = 0.72 })
 local state = persist({ found = 0 })
 
+-- Takes the nearest tree within reach of an axe away and lets one fall in its place.
+local function chop(ahead: vector)
+	for _, plant in plants.near(entity.position + ahead * 0.8, 1.6) do
+		if plant.kind == "oak" or plant.kind == "birch" or plant.kind == "pine" then
+			plants.clear(plant.at, 0.1, plant.kind)
+			local tree = world.spawn(`felled_{plant.kind}`, plant.at + vector.create(0, 0.15, 0), {
+				rotation = vector.create(0, plant.turn, 0),
+				scale = vector.one * plant.size,
+			})
+			if plant.kind ~= "pine" then
+				tree:set_tint(vector.create(0.72, 0.76, 0.6))
+			end
+			-- Over it goes, away from whoever did it.
+			tree.spin = vector.create(ahead.z, 0, -ahead.x) * 0.35
+			return
+		end
+	end
+end
+
 function control(dt: number)
 	local yaw = (entity:get("yaw") or 0) - input.value("look_x") * 0.22 - input.value("turn_x") * dt * 2.4
 	local pitch = (entity:get("pitch") or 0) - input.value("look_y") * 0.22 - input.value("turn_y") * dt * 1.6
@@ -10,6 +29,10 @@ function control(dt: number)
 	entity:set("pitch", math.clamp(pitch, -1.4, 1.4))
 	local ahead = vector.create(-math.sin(yaw), 0, -math.cos(yaw))
 	local right = vector.create(-ahead.z, 0, ahead.x)
+
+	if input.pressed("chop") and net.is_server() then
+		chop(ahead)
+	end
 
 	local way = right * input.value("move_x") - ahead * input.value("move_z")
 	if vector.magnitude(way) > 1 then

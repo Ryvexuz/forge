@@ -1,7 +1,9 @@
 use foundation::rng::SplitMix64;
 use game_editor::level_edit::{Brush, LevelEditor, ShapeRule, Tool};
 use live_link::level::TerrainHeightfield;
-use live_link::level_document::{GroundLayer, LayerMix, LevelDocument, MAX_GROUND_LAYERS, Terrain};
+use live_link::level_document::{
+    GroundLayer, LayerMix, LevelDocument, MAX_GROUND_LAYERS, Plant, Terrain,
+};
 
 /// 60 metres of ground that is flat for `x < 0` and rises at 45 degrees after.
 fn slope(layers: &[&str]) -> LevelEditor {
@@ -296,4 +298,88 @@ fn random_painting_always_leaves_a_level_that_saves() {
     }
     let text = editor.level().to_text().unwrap();
     assert_eq!(LevelDocument::from_text(&text).unwrap(), *editor.level());
+}
+
+#[test]
+fn a_brush_clears_plants_and_lets_them_grow_again() {
+    let mut editor = slope(&["grass", "rock"]);
+    let clear = |plant, grow| Tool::Clear { plant, grow };
+    assert!(editor.begin_stroke(brush(5.0), clear(None, false)).is_err());
+    for (name, layer) in [("Fern", "grass"), ("Pine", "rock")] {
+        let plant = Plant {
+            on: Some(layer.into()),
+            ..Plant::blades(name)
+        };
+        editor.add_plant(plant).unwrap();
+    }
+    let before = editor.level().clone();
+    let of = |editor: &LevelEditor| {
+        let terrain = editor.level().terrain.as_ref().unwrap();
+        let clearings = terrain.clearings.iter();
+        clearings.map(|c| c.of.clone()).collect::<Vec<_>>()
+    };
+    let covered = |editor: &LevelEditor, x: f32| {
+        let terrain = editor.level().terrain.as_ref().unwrap();
+        let mut clearings = terrain.clearings.iter();
+        clearings.any(|c| (c.at[0] - x).hypot(c.at[1]) < c.radius)
+    };
+    // Resting there adds nothing, and a way is covered with few of them.
+    let rest = [[-20.0, 0.0]; 60];
+    stroke(&mut editor, brush(5.0), clear(None, false), &rest);
+    assert_eq!(of(&editor), [None]);
+    stroke(
+        &mut editor,
+        brush(5.0),
+        clear(None, false),
+        &[[-20.0, 0.0], [20.0, 0.0]],
+    );
+    let count = of(&editor).len();
+    assert!((8..=20).contains(&count), "{count}");
+    assert!((-24..=24).all(|x| covered(&editor, x as f32)));
+    assert!(!covered(&editor, 25.5));
+    assert_eq!(
+        editor.level().terrain.as_ref().unwrap().heightfield,
+        before.terrain.as_ref().unwrap().heightfield
+    );
+
+    // One kind keeps to its own.
+    stroke(
+        &mut editor,
+        brush(3.0),
+        clear(Some(1), false),
+        &[[0.0, 20.0]],
+    );
+    assert_eq!(of(&editor)[count], Some("Pine".into()));
+    stroke(
+        &mut editor,
+        brush(60.0),
+        clear(Some(0), true),
+        &[[0.0, 0.0]],
+    );
+    assert_eq!(of(&editor).len(), count + 1);
+    stroke(
+        &mut editor,
+        brush(60.0),
+        clear(Some(1), true),
+        &[[0.0, 0.0]],
+    );
+    assert_eq!(of(&editor).len(), count);
+    // In the middle they grow again.
+    stroke(&mut editor, brush(4.0), clear(None, true), &[[0.0, 0.0]]);
+    assert!(!covered(&editor, 0.0) && covered(&editor, 20.0) && covered(&editor, -20.0));
+
+    stroke(
+        &mut editor,
+        brush(3.0),
+        clear(Some(1), false),
+        &[[0.0, 20.0]],
+    );
+    editor.remove_plant(1).unwrap();
+    assert!(
+        of(&editor).iter().all(Option::is_none),
+        "nothing is left of its kind"
+    );
+    while editor.level() != &before {
+        assert!(editor.undo());
+    }
 }

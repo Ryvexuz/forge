@@ -167,7 +167,7 @@ fn text_round_trips_without_loss_and_is_stable() {
 
 #[test]
 fn plants_are_kept_exactly_and_checked() {
-    let text = "BSLEVEL 2\n\nlevel \"Wood\"\n\nterrain\n  size 300\n  layer grass\n  plant Blades on grass\n  plant Pine model pine on grass every 7 size 0.7 1.4 slope 5 30 heights -10 400 groups 60 0.4 leans 0.2 sink 0.1 color 1 0.9 0.8 varied 0.4 sway 0.5 reach 900 no-shadows solid 0.25 4\n\nasset pine model \"pine.glb\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
+    let text = "BSLEVEL 2\n\nlevel \"Wood\"\n\nterrain\n  size 300\n  layer grass\n  plant Blades on grass\n  plant Pine model pine on grass every 7 size 0.7 1.4 slope 5 30 heights -10 400 groups 60 0.4 leans 0.2 sink 0.1 color 1 0.9 0.8 varied 0.4 sway 0.5 reach 900 no-shadows solid 0.25 4\n  clear 12.5 -40 radius 6\n  clear 0 0 radius 2.5 of Pine\n\nasset pine model \"pine.glb\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
     let doc = LevelDocument::from_text(text).unwrap();
     let plants = &doc.terrain.as_ref().unwrap().plants;
     let blades = Plant {
@@ -197,6 +197,17 @@ fn plants_are_kept_exactly_and_checked() {
         ..Plant::of("Pine", "pine")
     };
     assert_eq!(plants[1], pine);
+    let clear = |at: [f32; 2], radius: f32, of: Option<&str>| Clearing {
+        at,
+        radius,
+        of: of.map(String::from),
+    };
+    let clearings = &doc.terrain.as_ref().unwrap().clearings;
+    let expected = [
+        clear([12.5, -40.0], 6.0, None),
+        clear([0.0; 2], 2.5, Some("Pine")),
+    ];
+    assert_eq!(clearings[..], expected);
     let saved = doc.to_text().unwrap();
     assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
     assert!(doc.used_assets().contains("pine"));
@@ -209,6 +220,10 @@ fn plants_are_kept_exactly_and_checked() {
         ("plant Fern every 0.2 solid 0.1 1", "at least 0.5 m apart"),
         ("plant Fern size 2 1", "smaller than the smallest"),
         ("plant Fern leans 1.5", "must be 0 to 1"),
+        ("clear 0 0", "`radius` is missing"),
+        ("clear 0 0 radius 0", "radius of a clearing"),
+        ("clear 0 0 radius 501", "at most 500 m"),
+        ("clear 0 0 radius 1 of Fern", "no plant of the ground"),
     ] {
         let text = text.replace("\n\nasset", &format!("\n  {change}\n\nasset"));
         let error = LevelDocument::from_text(&text).unwrap_err().to_string();

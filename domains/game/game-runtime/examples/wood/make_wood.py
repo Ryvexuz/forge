@@ -129,6 +129,11 @@ def level():
         ground.append(f"mix-row {i} {bytes(shares(points, np.full(MIX, z)).ravel().tolist()).hex()}")
     level.terrain = ground
 
+    # What a felled tree is until it lies there.
+    for name, thick, tall, mass in (("oak", 0.3, 7, 900), ("birch", 0.16, 9, 300), ("pine", 0.2, 12, 500)):
+        level.prefab(f"felled_{name}", (name.capitalize(), [
+            f"model @models/{name}.glb", f"collider capsule {thick} {tall} dynamic {mass} offset 0 {tall / 2 + 0.1} 0"]))
+
     begin = 60.0
     at = lambda x, z, up=0.0: (float(x), float(height(x, z)) + up, float(z))
     level.entity("Walker", at(path_x(begin), begin, 1.0), 0, "collider capsule 0.35 1.8 character 75 friction 0 bounce 0",

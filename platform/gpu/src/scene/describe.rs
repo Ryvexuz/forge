@@ -895,6 +895,12 @@ pub struct Quality {
     /// How many shadow maps of lamps are drawn again in one frame because something in them has
     /// moved. The others wait their turn. A lamp that shines all around has six.
     pub lamp_updates: u32,
+    /// Percent of the blades of grass that are drawn. Models of plants also get simpler that much
+    /// nearer. None of them goes away.
+    pub plants: u32,
+    /// Hundredths of a pixel by which models may stray from their shape in the picture. Those that
+    /// are small in it are drawn with fewer triangles that way. With zero every one has all.
+    pub models: u32,
 }
 
 impl Quality {
@@ -906,6 +912,8 @@ impl Quality {
         sun_shadows: 1024,
         lamp_shadows: 256,
         lamp_updates: 2,
+        plants: 40,
+        models: 250,
     };
     pub const MEDIUM: Self = Self {
         smoothing: Smoothing::Temporal,
@@ -915,16 +923,21 @@ impl Quality {
         sun_shadows: 1536,
         lamp_shadows: 512,
         lamp_updates: 6,
+        plants: 70,
+        models: 150,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
         sun_shadows: 2048,
         lamp_shadows: 1024,
         lamp_updates: 24,
+        plants: 100,
+        models: 100,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
         lamp_updates: u32::MAX,
+        models: 50,
         ..Self::HIGH
     };
     /// Names for menus, from the fastest on.

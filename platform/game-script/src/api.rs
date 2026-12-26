@@ -661,6 +661,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     audio(&Library::new(lua, shared, "audio")?)?;
     effects(&Library::new(lua, shared, "effects")?)?;
     crate::decals::library(&Library::new(lua, shared, "decals")?)?;
+    crate::plants::library(&Library::new(lua, shared, "plants")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
