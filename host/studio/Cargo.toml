@@ -11,11 +11,16 @@ description = "Studio on the new interface: a start page and the level editor in
 name = "forge-studio"
 path = "src/main.rs"
 
+[features]
+# Shows live in Tracy where the time goes: core/profiler/docs/PROFILING.md.
+tracy = ["profiler/tracy"]
+
 [dependencies]
 foundation = { path = "../../core/foundation" }
 game-editor = { path = "../../domains/game/game-editor" }
 game-runtime = { path = "../../domains/game/game-runtime" }
 level-screen = { path = "../../domains/game/level-screen" }
+profiler = { path = "../../core/profiler" }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 studio-ui = { path = "../../platform/ui" }
 threads = { path = "../../core/threads" }

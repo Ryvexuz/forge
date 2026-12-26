@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `94` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `95` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -497,6 +497,56 @@ Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `nav
 | `zvariant` | `5.15.1` | `MIT` | https://github.com/z-galaxy/zbus/ | Zeeshan Ali Khan <zeeshanak@gnome.org> |
 | `zvariant_derive` | `5.15.1` | `MIT` | https://github.com/z-galaxy/zbus/ | Zeeshan Ali Khan <zeeshanak@gnome.org> |
 | `zvariant_utils` | `4.2.0` | `MIT` | https://github.com/z-galaxy/zbus/ | Zeeshan Ali Khan <zeeshanak@gnome.org>, turbocooler <turbocooler@cocaine.ninja> |
+
+### Only in Builds with the Feature `tracy`
+
+`core/profiler` uses these two behind a feature that is off by default, so they are not among the packages
+above and not in a program built without it.
+
+| Crate | Version | SPDX License | Repository / Source | Authors |
+|---|---|---|---|---|
+| `tracy-client` | `0.19.1` | `MIT OR Apache-2.0` | https://github.com/nagisa/rust_tracy_client | Simonas Kazlauskas <tracy-client@kazlauskas.me> |
+| `tracy-client-sys` | `0.31.0` | `(MIT OR Apache-2.0) AND BSD-3-Clause` | https://github.com/nagisa/rust_tracy_client | Simonas Kazlauskas <tracy-client-sys@kazlauskas.me> |
+
+Inside of the second one are the client of Tracy `0.15.0` (BSD-3-Clause, below) and what that brings along:
+
+| Library | SPDX License | Copyright |
+|---|---|---|
+| libbacktrace | `BSD-3-Clause` | Free Software Foundation, Inc.; written by Ian Lance Taylor |
+| LZ4 | `BSD-2-Clause` | Yann Collet |
+| concurrentqueue | `BSD-2-Clause` | Cameron Desrochers |
+| SPSCQueue | `MIT` | Erik Rigtorp |
+| rpmalloc | public domain | Mattias Jansson |
+
+```
+Tracy Profiler (https://github.com/wolfpld/tracy) is licensed under the
+3-clause BSD license.
+
+Copyright (c) 2017-2026, Bartosz Taudul <wolf@nereid.pl>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the <organization> nor the
+      names of its contributors may be used to endorse or promote products
+      derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL <COPYRIGHT HOLDER> BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ---
 

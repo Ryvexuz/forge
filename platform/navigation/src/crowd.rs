@@ -582,6 +582,7 @@ impl Crowd {
 
     /// Works out the wanted velocity of every agent for the next `dt` seconds.
     pub fn step(&mut self, surfaces: &[NavMesh], dt: f32) {
+        profiler::zone!("crowd");
         if !(dt > 0.0 && dt <= 1.0) {
             return;
         }
@@ -660,6 +661,7 @@ impl Crowd {
     /// Runs the path searches whose turn it is, longest waiting first, until
     /// they have looked at as much as one step allows.
     fn plan(&mut self, surfaces: &[NavMesh]) {
+        profiler::zone!("ways");
         let agents = &self.agents;
         self.begun.retain(|id, _| {
             agents

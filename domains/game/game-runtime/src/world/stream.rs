@@ -466,6 +466,7 @@ impl World {
     /// Wakes up what is near and puts away what is far. Returns whether time can go on: false if
     /// something near is still on its way.
     pub(super) fn stream(&mut self, scripts: &mut ScriptRuntime) -> bool {
+        profiler::zone!("level parts");
         let active = self.stream.is_active();
         if !active && self.solid.is_none() {
             return true;

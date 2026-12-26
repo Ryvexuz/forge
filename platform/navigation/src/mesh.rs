@@ -189,6 +189,7 @@ pub struct TileJob {
 impl TileJob {
     /// The slow part, on whatever thread has time.
     pub fn build(self) -> BuiltTile {
+        profiler::zone!("walkable tile");
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
         let data = build_tile(
             self.coord,
@@ -495,6 +496,7 @@ impl NavMesh {
 
     /// Puts built tiles into the mesh.
     pub fn install_built(&mut self, built: Vec<BuiltTile>) -> BuildReport {
+        profiler::zone!("join walkable tiles");
         let mut report = BuildReport::default();
         let mut changed = BTreeSet::new();
         for BuiltTile { coord, hash, data } in built {

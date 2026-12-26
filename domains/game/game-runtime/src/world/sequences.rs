@@ -436,6 +436,7 @@ impl World {
 
     /// Lets all cutscenes go on by some seconds, before physics.
     pub(super) fn step_sequences(&mut self, scripts: &mut ScriptRuntime, seconds: f64) {
+        profiler::zone!("cutscenes");
         for play in std::mem::take(&mut self.sequences.lost) {
             // Nobody is left to go on with it. What is over stays as it is.
             if !play.over {

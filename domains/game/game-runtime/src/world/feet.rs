@@ -18,6 +18,7 @@ const STEEP: f32 = 0.6;
 impl World {
     /// Follows the ground by one step, after everything has moved.
     pub(super) fn step_feet(&mut self) {
+        profiler::zone!("feet");
         if !self.party.side.shows {
             return;
         }

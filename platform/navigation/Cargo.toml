@@ -10,6 +10,7 @@ description = "Navigation for computer-controlled characters: walkable surfaces 
 foundation = { path = "../../core/foundation" }
 # Builds the polygons of a tile; a Rust port of Recast. Pinned, because a change in
 # it changes saved surfaces and replays.
+profiler = { path = "../../core/profiler" }
 rerecast = { version = "=1.0.0", default-features = false, features = ["std", "libm"] }
 # The vector types rerecast takes.
 glam = "0.33"

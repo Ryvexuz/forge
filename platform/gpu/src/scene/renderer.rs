@@ -1111,6 +1111,8 @@ impl SceneRenderer {
     }
 
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
+        profiler::zone!("scene");
+        let choose = profiler::open!("what to draw");
         if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
             self.governor.observe(times);
         }
@@ -1713,7 +1715,10 @@ impl SceneRenderer {
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&caster));
         }
 
+        choose.end();
+
         // ---- Passes ----
+        let record = profiler::open!("passes");
         let mut encoder = self
             .ctx
             .device
@@ -2121,10 +2126,13 @@ impl SceneRenderer {
                 .outline(&ctx, &self.layouts, enc, &canvas, what, times);
         }
 
-        if let Some(timer) = &self.timer {
+        if let Some(timer) = &mut self.timer {
             timer.resolve(&mut encoder);
         }
+        record.end();
+        let hand_over = profiler::open!("hand over");
         crate::submit(queue, Some(encoder.finish()));
+        hand_over.end();
         if let Some(timer) = &mut self.timer {
             timer.submitted();
         }

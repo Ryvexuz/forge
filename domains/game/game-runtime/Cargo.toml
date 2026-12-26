@@ -9,6 +9,8 @@ description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta sn
 [features]
 # Lets an editor stop scripts in the middle of a step. Games for players are built without it.
 debugger = ["game-script/debugger"]
+# Shows live in Tracy where the time goes: core/profiler/docs/PROFILING.md. Not for players.
+tracy = ["profiler/tracy"]
 
 [dependencies]
 adaptive-geom = { path = "../../../core/adaptive-geom" }
@@ -27,6 +29,7 @@ live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
 minds = { path = "../../../platform/minds" }
 navigation = { path = "../../../platform/navigation" }
+profiler = { path = "../../../core/profiler" }
 scene = { path = "../../../core/scene", default-features = false }
 sequence = { path = "../../../platform/sequence" }
 text = { path = "../../../platform/text" }

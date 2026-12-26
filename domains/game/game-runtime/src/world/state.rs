@@ -239,6 +239,7 @@ impl World {
 
     /// Particles go on by one step.
     pub(super) fn step_effects(&mut self) {
+        profiler::zone!("particles");
         let air = effects::air(&self.level.document.world);
         (self.effects).step(STEP as f32, &self.entities, &self.bodies, &air);
     }
@@ -794,6 +795,7 @@ impl World {
 
     /// Moves everything by one step and returns what began or stopped touching.
     pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+        profiler::zone!("physics");
         self.mend_joints();
         self.mend_vehicles();
         let contacts = self.bodies.step(STEP as f32)?;

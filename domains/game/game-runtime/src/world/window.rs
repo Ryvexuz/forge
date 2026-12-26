@@ -142,6 +142,7 @@ fn turn(
             Some(size) => display.draw(game, size, start.elapsed().as_secs_f32())?,
             None => std::thread::sleep(HIDDEN),
         }
+        profiler::frame();
     }
 }
 

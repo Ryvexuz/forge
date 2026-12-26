@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use profiler::{Gpu, GpuPass, Moment};
+
 /// Two for each pass. Passes beyond that many go without, which only many outlines can cause.
 const MARKS: u32 = 64;
 const BYTES: u64 = MARKS as u64 * 8;
@@ -96,6 +98,8 @@ pub(super) struct Slot {
     state: Arc<AtomicU8>,
     /// The passes that wrote its queries.
     passes: RefCell<Vec<Part>>,
+    /// Right before the GPU was given the frame.
+    sent: Option<Moment>,
 }
 
 pub(super) struct Timer {
@@ -104,6 +108,7 @@ pub(super) struct Timer {
     period_ns: f64,
     latest: Option<GpuTimes>,
     fresh: Option<GpuTimes>,
+    live: Gpu,
 }
 
 /// The queries of the frame being recorded.
@@ -163,6 +168,7 @@ impl Timer {
                 readback: buffer(Usage::MAP_READ | Usage::COPY_DST),
                 state: Arc::new(AtomicU8::new(FREE)),
                 passes: RefCell::default(),
+                sent: None,
             })
             .collect();
         Some(Self {
@@ -171,6 +177,7 @@ impl Timer {
             period_ns: f64::from(ctx.queue.get_timestamp_period()),
             latest: None,
             fresh: None,
+            live: Gpu::default(),
         })
     }
 
@@ -189,8 +196,10 @@ impl Timer {
         Stamps(timer.and_then(|t| t.active.map(|i| &t.slots[i])))
     }
 
-    pub(super) fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(slot) = self.active.map(|i| &self.slots[i]) {
+    /// The last thing before the frame is handed over.
+    pub(super) fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(slot) = self.active.map(|i| &mut self.slots[i]) {
+            slot.sent = Some(Moment::now());
             let written = slot.passes.borrow().len() as u32 * 2;
             encoder.resolve_query_set(&slot.queries, 0..written, &slot.resolved, 0);
             encoder.copy_buffer_to_buffer(&slot.resolved, 0, &slot.readback, 0, BYTES);
@@ -198,7 +207,7 @@ impl Timer {
     }
 
     pub(super) fn submitted(&mut self) {
-        if let Some(slot) = self.active.take().map(|i| &self.slots[i]) {
+        if let Some(slot) = self.active.take().map(|i| &mut self.slots[i]) {
             slot.state.store(PENDING, Ordering::Release);
             let state = slot.state.clone();
             slot.readback
@@ -235,6 +244,15 @@ impl Timer {
             let at =
                 |i: usize| ticks[i].wrapping_sub(ticks[0]) as i64 as f64 * self.period_ns * 1e-6;
             let passes = slot.passes.borrow();
+            let period = self.period_ns as f32;
+            self.live.show("scene", period, slot.sent, || {
+                let pass = |(i, part): (usize, &Part)| GpuPass {
+                    name: GpuTimes::PARTS[*part as usize],
+                    begin: ticks[2 * i],
+                    end: ticks[2 * i + 1],
+                };
+                passes.iter().enumerate().map(pass).collect()
+            });
             let passes = passes.iter().enumerate();
             let passes: Vec<_> = passes
                 .map(|(i, part)| (*part, [at(2 * i), at(2 * i + 1)]))

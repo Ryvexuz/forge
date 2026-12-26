@@ -343,8 +343,11 @@ impl<S: Screens + 'static> Runner<S> {
         let Some(raw) = self.shared.borrow_mut().begin(&self.ctx, id) else {
             return Ok(true);
         };
+        let ask = profiler::open!("what a window shows");
         // Not borrowed here: immediate windows draw while this runs.
         let output = self.ctx.run_ui(raw, |ui| app(ui));
+        ask.end();
+        profiler::zone!("draw a window");
         self.shared.borrow_mut().finish(&self.ctx, id, output)
     }
 

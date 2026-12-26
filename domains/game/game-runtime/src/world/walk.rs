@@ -717,6 +717,7 @@ impl World {
 
     /// Looks at what the last step moved, before the next one forgets it.
     pub(super) fn walk_observe(&mut self) {
+        profiler::zone!("navigation: what moved");
         if self.walk.off() {
             return;
         }

@@ -8,6 +8,7 @@ description = "Rigid-body simulation for games: bodies, sensors, contact events,
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+profiler = { path = "../../core/profiler" }
 rapier3d = { workspace = true }
 threads = { path = "../../core/threads" }
 

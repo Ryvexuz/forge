@@ -547,6 +547,7 @@ impl World {
 
     /// Lets everybody think for a step.
     pub(super) fn step_minds(&mut self, scripts: &mut ScriptRuntime) {
+        profiler::zone!("minds");
         let noises = std::mem::take(&mut self.minds.noises);
         if self.minds.all.is_empty() {
             return;
@@ -565,6 +566,7 @@ impl World {
     /// Lets everybody look and listen. That changes nothing that others sense, so it is done for
     /// many at a time. What they found out is told afterwards, one after the other.
     fn use_senses(&mut self, ids: &[EntityId], noises: &[Noise], scripts: &mut ScriptRuntime) {
+        profiler::zone!("senses");
         let (steps, now) = (self.minds.steps, self.minds.now);
         let looks = |id: EntityId| (steps + id).is_multiple_of(LOOK_EVERY);
         let lookers = ids.iter().filter(|id| looks(**id)).count();

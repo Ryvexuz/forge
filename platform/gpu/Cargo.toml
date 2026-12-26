@@ -10,6 +10,7 @@ bytemuck = { workspace = true }
 mediaio = { path = "../mediaio" }
 numerics = { path = "../../core/numerics", features = ["nedo"] }
 pollster = { workspace = true }
+profiler = { path = "../../core/profiler" }
 scene = { path = "../../core/scene" }
 threads = { path = "../../core/threads" }
 wgpu = { workspace = true }

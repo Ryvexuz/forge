@@ -102,6 +102,7 @@ impl Show {
     /// Uploads the level the game is in, if it is not there yet, and sets the quality that the
     /// player has chosen.
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
+        profiler::zone!("models and pictures");
         renderer.set_quality(game.quality());
         let level = &game.world().level;
         let known = self.level.take();

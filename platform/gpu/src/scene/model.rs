@@ -476,6 +476,7 @@ impl Model {
 
     /// Decodes the pictures that a material uses.
     fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Picture>>, String> {
+        profiler::zone!("unpack pictures");
         let mut wanted = vec![false; document.images.len()];
         for part in &self.parts {
             let maps = maps_of(&self.materials[part.material]);

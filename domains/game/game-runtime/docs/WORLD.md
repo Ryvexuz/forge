@@ -602,6 +602,9 @@ the first step that was measured; parts under 0.05 ms are left out of them. What
 it, such as a ray, counts as time of the script. In a window the scene gets fewer pixels when the GPU takes
 longer than the [player allows](#quality-of-the-picture).
 
+Where the time of a single frame goes, on all threads and on the GPU, [Tracy shows](../../../../core/profiler/docs/PROFILING.md)
+while the game runs.
+
 ## Quality of the picture
 
 A player decides how good the picture is and how long the graphics card may take for it. The settings menu

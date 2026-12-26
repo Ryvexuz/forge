@@ -999,7 +999,9 @@ impl World {
         self.events = std::mem::take(&mut self.removed);
         self.rapier.integration_parameters.dt = dt;
         self.move_kinematics(dt);
+        let characters = profiler::open!("characters");
         self.step_characters(dt);
+        characters.end();
         self.step_vehicles(dt);
         self.note_motion();
 
@@ -1007,9 +1009,11 @@ impl World {
         let (forces, _) = mpsc::channel();
         let (tears, _) = mpsc::channel();
         let collector = ChannelEventCollector::new(collisions, forces, tears);
+        let solve = profiler::open!("bodies");
         // Rapier works on the threads of whichever pool it is called from.
         let rapier = &mut self.rapier;
         (self.config.pool).run(|| rapier.step_with_events(&(), &collector));
+        solve.end();
         drop(collector);
         self.end_forces();
         for event in received.try_iter() {
