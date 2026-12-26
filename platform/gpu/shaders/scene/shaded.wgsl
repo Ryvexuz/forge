@@ -63,8 +63,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let even = surrounding_near(near, pos, b.face, s.normal, s.view, indirect);
     let around = even * open;
     let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
-    let clear = max(s.f0.r, max(s.f0.g, s.f0.b)) > 0.1;
-    let mirror = reflected_near(pos, b.face, lobe, s.view, roughness, indirect, even, clear)
+    let mirror = reflected_near(near, pos, b.face, lobe, s.view, roughness, indirect)
         * narrowed(s.n_dot_v, open, roughness);
     let once = s.f0 * table.x + table.y;
     let again = scattered_again(s.f0, table);

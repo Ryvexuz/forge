@@ -1336,6 +1336,9 @@ impl SceneRenderer {
         if !decals {
             lacks |= without::DECALS;
         }
+        if !bounces {
+            lacks |= without::BOUNCE;
+        }
         let gpu = (&ctx.device, &self.layouts);
         let all = placed.iter().chain(&shapes.list);
         let compiling = self.models.fit(gpu, lacks, all, self.waits);

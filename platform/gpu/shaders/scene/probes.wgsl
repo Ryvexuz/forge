@@ -11,7 +11,7 @@ const PROBE_CELLS = vec3<i32>(16, 8, 16);
 const PROBE_GRIDS: i32 = 3;
 
 fn is_bounced() -> bool {
-    return g.bounced.x > 0.0;
+    return !lacks(BOUNCE) && g.bounced.x > 0.0;
 }
 
 // A direction on a square, from 0 to 1.

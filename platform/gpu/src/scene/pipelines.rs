@@ -560,11 +560,11 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
-/// How a surface is drawn without decals, and with them.
+/// How a surface that the depth pass has is drawn without decals, and with them.
 fn with_and_without(recipe: &Recipe, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
-    [without::DECALS, 0].map(|without| {
+    [without::DECALS, 0].map(|lacks| {
         Recipe {
-            switches: &[("without", f64::from(without))],
+            switches: &[("without", f64::from(lacks | without::UNSEEN))],
             ..recipe.clone()
         }
         .build(device)
@@ -907,6 +907,10 @@ pub(super) mod without {
     /// Shadows whose edge widens with distance.
     pub const SOFT_EDGES: u32 = 2;
     pub const DECALS: u32 = 4;
+    pub const BOUNCE: u32 = 8;
+    /// Surfaces that are not in the depth pass, or not alone at their pixel. All others find their
+    /// bounced light where a pass has left it, and need not ask the probes.
+    pub const UNSEEN: u32 = 16;
 }
 
 impl ModelPipelines {
@@ -980,7 +984,10 @@ impl ModelPipelines {
 
     /// The key of the pipeline that has only what the picture needs.
     pub(super) fn fitted(&self, key: ModelKey) -> ModelKey {
-        let without = self.without.load(Ordering::Relaxed);
+        let mut without = self.without.load(Ordering::Relaxed);
+        if key.features & (BLENDED | THROUGH) == 0 {
+            without |= without::UNSEEN;
+        }
         ModelKey { without, ..key }
     }
 

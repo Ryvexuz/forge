@@ -17,8 +17,13 @@ fn place(pixel: vec2<i32>, limit: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(g.eye.xyz + g.forward.xyz * z + across, z);
 }
 
-fn flatter(a: vec4<f32>, b: vec4<f32>) -> vec3<f32> {
-    return select(b.xyz, a.xyz, abs(a.w) < abs(b.w));
+// As in occlusion.wgsl.
+fn way_along(pixel: vec2<i32>, p: vec4<f32>, step: vec2<i32>, limit: vec2<i32>) -> vec3<f32> {
+    let a = place(pixel + step, limit) - p;
+    let b = p - place(pixel - step, limit);
+    let first = any(pixel - step < vec2<i32>(0));
+    let last = any(pixel + step > limit);
+    return select(b.xyz, a.xyz, !last && (first || abs(a.w) < abs(b.w)));
 }
 
 @compute @workgroup_size(8, 8)
@@ -36,9 +41,8 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(lean_out, pixel, vec4<f32>(0.0, 0.0, 0.0, p.w));
         return;
     }
-    // The flatter of the two neighbours on each axis lies on the same surface.
-    let dx = flatter(place(pixel + vec2<i32>(1, 0), limit) - p, p - place(pixel - vec2<i32>(1, 0), limit));
-    let dy = flatter(place(pixel + vec2<i32>(0, 1), limit) - p, p - place(pixel - vec2<i32>(0, 1), limit));
+    let dx = way_along(pixel, p, vec2<i32>(1, 0), limit);
+    let dy = way_along(pixel, p, vec2<i32>(0, 1), limit);
     let view = toward_eye(p.xyz);
     var face = cross(dx, dy);
     face = face / max(length(face), 1e-12);

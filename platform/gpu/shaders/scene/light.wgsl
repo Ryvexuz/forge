@@ -29,6 +29,8 @@ override without: u32 = 0u;
 const SPECIAL_LAMPS: u32 = 1u;  // panels, and lamps with shadow maps
 const SOFT_EDGES: u32 = 2u;     // shadows whose edge widens with distance
 const DECALS: u32 = 4u;
+const BOUNCE: u32 = 8u;
+const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or not alone at their pixel
 
 fn lacks(what: u32) -> bool {
     return (without & what) != 0u;
@@ -461,23 +463,37 @@ fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
     return (light.rgb * open + g.ground.rgb * light.a) * g.ground.w;
 }
 
-// The same where probes know what is around. A rough surface shows their light, and a smooth one the
-// sky as far as it is open. `around` is what `surrounding` found for the normal, which stands for
-// other directions when that makes no difference to see.
-fn reflected_near(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, roughness: f32,
-    known: Indirect, around: vec3<f32>, clear: bool) -> vec3<f32> {
+// What a surface mirrors. A rough one shows the light around, and a smooth one the sky as far as it is
+// open.
+fn reflected_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
+    roughness: f32, known: Indirect) -> vec3<f32> {
     let sky = reflected(dir, roughness, known.open);
     if (!is_bounced()) {
         return sky;
     }
-    var near = around;
-    if (clear) {
-        near = surrounding(pos, face, dir, view, known);
-    }
+    let around = surrounding_near(near, pos, face, dir, view, known);
     let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
-    let open = clamp(brightness(near) / brightness(even), 0.0, 1.0);
+    let open = clamp(brightness(around) / brightness(even), 0.0, 1.0);
     let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
-    return near * mix(vec3<f32>(1.0), sky / even, detail);
+    return around * mix(vec3<f32>(1.0), sky / even, detail);
+}
+
+// For something small, such as a blade of grass: what is known at the pixel that shows its place, if that
+// is not hidden.
+fn surrounding_seen(pos: vec3<f32>, dir: vec3<f32>, known: Indirect) -> vec3<f32> {
+    if (is_bounced()) {
+        let clip = g.view_proj * vec4<f32>(pos, 1.0);
+        let at = clip.xy / max(clip.w, 1e-6) * vec2<f32>(0.5, -0.5) + 0.5;
+        if (clip.w > 0.0 && all(at >= vec2<f32>(0.0)) && all(at < vec2<f32>(1.0))) {
+            let texel = vec2<i32>(at * vec2<f32>(textureDimensions(near_lean)));
+            let lean = textureLoad(near_lean, texel, 0);
+            if (abs(lean.w - clip.w) < 0.1 * clip.w) {
+                let near = Nearby(1.0, true, textureLoad(near_light, texel, 0), lean.xyz);
+                return surrounding_near(near, pos, dir, dir, dir, known);
+            }
+        }
+    }
+    return surrounding(pos, dir, dir, dir, known);
 }
 
 fn brightness(color: vec3<f32>) -> f32 {
@@ -492,7 +508,8 @@ struct Nearby {
     lean: vec3<f32>,
 };
 
-// Taking only the texels at this depth keeps it from bleeding across edges.
+// Blends the four texels around where all of them are as far away as this, and takes the one that
+// fits best at edges, so that nothing bleeds across them (Jansen and Bavoil 2011).
 fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
     var out = Nearby(1.0, false, vec4<f32>(0.0), vec3<f32>(0.0));
     let shut = g.finish.y > 0.0;
@@ -500,41 +517,37 @@ fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
         return out;
     }
     let view_z = dot(pos - g.eye.xyz, g.forward.xyz);
-    let over = 1.0 / (0.02 * looks_away(view_z) + 0.02);
-    let limit = vec2<i32>(textureDimensions(occlusion)) - 1;
-    let at = clip.xy * 0.5 - 0.5;
-    let base = vec2<i32>(floor(at));
-    let f = at - floor(at);
-    var open = 0.0;
-    var total = 0.0;
-    var agreed = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let step = vec2<i32>(i & 1, i >> 1u);
-        let texel = clamp(base + step, vec2<i32>(0), limit);
-        let near = select(1.0 - f, f, step == vec2<i32>(1));
-        let share = near.x * near.y + 0.01;
-        if (shut) {
-            let found = textureLoad(occlusion, texel, 0).rg;
-            let gap = abs(found.g - view_z) * over;
-            let weight = share / (1.0 + gap * gap * gap);
-            open = open + found.r * weight;
-            total = total + weight;
+    let size = vec2<f32>(textureDimensions(occlusion));
+    let uv = clip.xy * 0.5 / size;
+    var there: vec4<f32>;
+    if (is_bounced()) {
+        there = textureGather(3, near_lean, clamped, uv);
+    } else {
+        there = textureGather(1, occlusion, clamped, uv);
+    }
+    let gaps = abs(there - view_z) / (0.04 * looks_away(view_z) + 0.02);
+    let least = min(min(gaps.x, gaps.y), min(gaps.z, gaps.w));
+    var at = uv;
+    if (any(gaps > vec4<f32>(1.0))) {
+        var step = vec2<f32>(0.0);
+        if (gaps.x == least) {
+            step = vec2<f32>(0.0, 1.0);
+        } else if (gaps.y == least) {
+            step = vec2<f32>(1.0, 1.0);
+        } else if (gaps.z == least) {
+            step = vec2<f32>(1.0, 0.0);
         }
-        if (is_bounced()) {
-            let lean = textureLoad(near_lean, texel, 0);
-            let gap = abs(lean.w - view_z) * over;
-            let weight = share / (1.0 + gap * gap * gap);
-            out.light = out.light + textureLoad(near_light, texel, 0) * weight;
-            out.lean = out.lean + lean.xyz * weight;
-            agreed = agreed + weight;
-        }
+        at = (floor(clip.xy * 0.5 - 0.5) + 0.5 + step) / size;
     }
     if (shut) {
-        out.open = mix(1.0, open / max(total, 1e-5), g.finish.y);
+        out.open = mix(1.0, textureSampleLevel(occlusion, clamped, at, 0.0).r, g.finish.y);
     }
-    out.known = agreed > 0.05;
-    out.light = out.light / max(agreed, 1e-5);
-    out.lean = out.lean / max(agreed, 1e-5);
+    if (is_bounced()) {
+        out.light = textureSampleLevel(near_light, clamped, at, 0.0);
+        out.lean = textureSampleLevel(near_lean, clamped, at, 0.0).xyz;
+        // Leaves often have only pixels next to them that are a little nearer or further. Those will do.
+        out.known = lacks(UNSEEN) || least < 6.0;
+    }
     return out;
 }
 

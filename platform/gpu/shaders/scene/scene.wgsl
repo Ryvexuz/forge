@@ -336,7 +336,7 @@ fn vs_blade(
     let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
     let sun = g.sun_color.rgb * (lit / PI)
         * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
-    let even = surrounding(root, vec3<f32>(0.0, 1.0, 0.0), up, vec3<f32>(0.0, 1.0, 0.0), indirect);
+    let even = surrounding_seen(root, up, indirect);
     var color = sun + even * (0.45 + 0.55 * along);
     var walk = lamps_at(root);
     for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
