@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
@@ -30,6 +31,7 @@ mod navigation;
 pub use moment::{Moment, Reads};
 pub use navigation::{NavShown, SurfaceView};
 
+use crate::heights;
 use files::{Files, Stamp};
 
 /// An open level.
@@ -463,6 +465,18 @@ impl Session {
         Ok(self.bank(path)?.events.events.into_keys().collect())
     }
 
+    /// The events of all sound banks that the level has. A bank that cannot be read has none here, and
+    /// is reported with the other files.
+    pub fn level_events(&self) -> Vec<String> {
+        let banks = self.editor.level().assets.values();
+        let banks = banks.filter(|asset| asset.kind == AssetKind::SoundBank);
+        let events = banks.filter_map(|bank| self.events_of(&bank.path).ok());
+        let mut events: Vec<String> = events.flatten().collect();
+        events.sort();
+        events.dedup();
+        events
+    }
+
     /// The sound files of a bank. It writes a name of the level's table, a path in the project, or
     /// one that starts at its own folder.
     fn sounds_of_bank(&self, path: &str) -> Result<Vec<String>, EditError> {
@@ -725,6 +739,69 @@ impl Session {
         })?;
         self.land = Some(land);
         Ok(())
+    }
+
+    /// Prepares to read the heights of the ground from a picture. With more points than ground in the
+    /// level itself can have, it becomes large ground. Without any, it gets one metre for each point.
+    pub fn heights_from(&self, picture: &Path, range: heights::Range) -> heights::Import {
+        // One that nobody waits for any more may still be on its way.
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("heights-{}-{count}.land", std::process::id());
+        heights::Import {
+            picture: picture.to_owned(),
+            range,
+            terrain: self.editor.level().terrain.clone(),
+            scratch: self.root.join(asset_db::catalog::FOLDER).join(name),
+            revision: self.editor.revision(),
+        }
+    }
+
+    /// Goes on with the heights that were read, unless the level has changed since.
+    pub fn take_heights(&mut self, new: heights::Imported) -> Result<(), EditError> {
+        if new.revision != self.editor.revision() {
+            return refuse("the level has changed since. Import the heights again");
+        }
+        let mut terrain = new.terrain;
+        let grows = terrain
+            .file
+            .is_none()
+            .then(|| terrain.land.take())
+            .flatten();
+        let mut file = None;
+        if let Some(land) = grows {
+            let path = self.land_path(&self.path)?;
+            let (land, asset) = self.write_land(&land, &path)?;
+            let table = &self.editor.level().assets;
+            let name = free_name(&path, |name| table.contains_key(name));
+            terrain.file = Some(name.clone());
+            terrain.land = Some(land.clone());
+            self.land = Some(land);
+            file = Some((name, asset));
+        }
+        self.editor.edit("Import Heights", |tx| {
+            if let Some((name, asset)) = file {
+                tx.put_asset(&name, Some(asset));
+            }
+            *tx.terrain() = Some(terrain);
+            Ok(())
+        })
+    }
+
+    /// Prepares to write the heights of the ground as they are now.
+    pub fn heights_to(
+        &self,
+        picture: &Path,
+        range: heights::Range,
+    ) -> Result<heights::Export, EditError> {
+        let Some(terrain) = self.editor.level().terrain.clone() else {
+            return refuse("the level has no ground");
+        };
+        Ok(heights::Export {
+            picture: picture.to_owned(),
+            range,
+            terrain,
+        })
     }
 
     /// A free place for the ground of a level, next to it.

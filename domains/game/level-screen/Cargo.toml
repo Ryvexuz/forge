@@ -38,6 +38,7 @@ window-input = { path = "../../../platform/window-input" }
 
 [dev-dependencies]
 game-ui = { path = "../../../platform/game-ui" }
+mediaio = { path = "../../../platform/mediaio" }
 
 [lints]
 workspace = true

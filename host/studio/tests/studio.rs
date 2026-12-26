@@ -490,3 +490,39 @@ fn files_come_into_the_project_through_the_dialog() {
     }
     assert!(project.join("one.txt").exists() && outside[0].exists());
 }
+
+#[test]
+fn heights_of_the_ground_come_and_go_through_dialogs() {
+    let folder = Folder::new("heights");
+    let dialogs = Dialogs::default();
+    let mut h = window(Store::none(), &dialogs);
+    h.settle();
+    h.click(Role::Button, Template::ALL[0].name());
+    dialogs.answer(Some(&folder.0.join("game")));
+    h.settle();
+    loaded(&mut h);
+    let [from, to] = ["from.raw", "to.r16"].map(|name| folder.0.join(name));
+    let numbers: Vec<u8> = (0..17 * 17_u16).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&from, &numbers).unwrap();
+    h.click(Role::Tab, "Ground");
+    h.settle();
+    h.click(Role::Button, "Import Heights…");
+    assert_eq!(dialogs.answer(Some(&from)), Question::HeightsFrom);
+    let wait = |h: &mut Window, done: &dyn Fn(&Window) -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done(h) {
+            assert!(Instant::now() < end, "{}", h.tree_text());
+            std::thread::sleep(Duration::from_millis(5));
+            h.frame();
+        }
+    };
+    wait(&mut h, &|h| {
+        let level = h.state.studio.level().unwrap().session().editor.level();
+        level.terrain.is_some()
+    });
+    h.settle();
+    h.click(Role::Button, "Export…");
+    assert_eq!(dialogs.answer(Some(&to)), Question::HeightsTo);
+    wait(&mut h, &|_| to.exists());
+    assert_eq!(std::fs::read(&to).unwrap(), numbers);
+}

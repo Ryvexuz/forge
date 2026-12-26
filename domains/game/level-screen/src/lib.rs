@@ -41,6 +41,7 @@ mod graphs;
 mod ground;
 mod growth;
 mod hanging;
+mod heights;
 mod inspector;
 mod messages;
 mod navigation;
@@ -107,6 +108,10 @@ pub enum Request {
     /// Ask the person for files to bring into the project, and give them to
     /// [`LevelScreen::bring_in`].
     Files,
+    /// Ask the person for a picture of heights to read, for [`LevelScreen::heights_from`], or for
+    /// where to write one, for [`LevelScreen::heights_to`].
+    HeightsFrom,
+    HeightsTo,
     /// Close the screen. Everything here is saved or given up.
     Close,
     /// End the application. Everything here is saved or given up.
@@ -171,6 +176,7 @@ pub struct LevelScreen {
     outline: Outline,
     inspector: Inspector,
     ground: Ground,
+    heights: Option<heights::Work>,
     files: ProjectScreen,
     told_files: files::Told,
     question: Option<Question>,
@@ -408,6 +414,7 @@ impl LevelScreen {
             outline: Outline::default(),
             inspector: Inspector::default(),
             ground: Ground::default(),
+            heights: None,
             files: ProjectScreen::default(),
             told_files: files::Told::default(),
             question: None,
@@ -815,6 +822,10 @@ impl LevelScreen {
         if brush {
             self.viewport.sculpt = Some(self.ground.brush());
         }
+        if let Some(wish) = self.ground.take_wish() {
+            self.request = Some(wish);
+        }
+        self.follow_heights(&ctx);
         if let Some(file) = file {
             self.pick(file, &ctx);
         }

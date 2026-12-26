@@ -15,7 +15,12 @@ pub enum Question {
     NewProject(Template),
     /// Any number of files to bring into the project.
     BringIn,
+    /// A picture of heights to read, and where to write one.
+    HeightsFrom,
+    HeightsTo,
 }
+
+const HEIGHTS: &[&str] = &["png", "r16", "raw"];
 
 /// Opens a dialog that starts in the folder, and gives back where the answer
 /// will arrive: nothing if the person changed their mind.
@@ -75,6 +80,15 @@ pub fn system_dialogs() -> Asker {
                     .set_title("Open Level")
                     .add_filter("Levels", &["bslevel"])
                     .pick_file()),
+                Question::HeightsFrom => one(dialog
+                    .set_title("Import Heights")
+                    .add_filter("Heights", HEIGHTS)
+                    .pick_file()),
+                Question::HeightsTo => one(dialog
+                    .set_title("Export Heights")
+                    .add_filter("Heights", HEIGHTS)
+                    .set_file_name("heights.png")
+                    .save_file()),
                 Question::NewProject(template) => one(dialog
                     .set_title("New Project")
                     .set_file_name(template.name())
