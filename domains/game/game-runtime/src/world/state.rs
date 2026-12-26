@@ -38,6 +38,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::laid::MovedPaths;
 use super::languages::Spoken;
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
@@ -97,6 +98,7 @@ pub struct World {
     pub(super) animations: Animations,
     pub(super) sequences: Sequences,
     pub(super) rides: Rides,
+    pub(super) moved_paths: MovedPaths,
     pub(super) input: Input,
     pub(super) screen: Screen,
     pub(super) spoken: Spoken,
@@ -199,6 +201,7 @@ impl World {
             animations: Animations::new(),
             sequences: Sequences::default(),
             rides: Rides::default(),
+            moved_paths: MovedPaths::default(),
             input,
             screen: Screen::default(),
             spoken,
@@ -263,6 +266,7 @@ impl World {
         self.animations.clear();
         self.sequences.clear();
         self.rides.clear();
+        self.moved_paths = MovedPaths::default();
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
@@ -1279,6 +1283,11 @@ impl GameHost for World {
             self.entities.place_drawn(entity, transform, part);
             return Ok(());
         }
+        if transform != old
+            && let Some(why) = self.stuck(entity)
+        {
+            return Err(why);
+        }
         let mut changed = Vec::new();
         let mut raised = Vec::new();
         self.entities
@@ -1408,6 +1417,7 @@ impl GameHost for World {
         }
         let scripts = self.add(group)?;
         let scripts = scripts.into_iter().map(|(id, binding, _)| (id, binding));
+        self.say_floating(prefab);
         if everyone {
             self.stream.was_spawned(root, prefab);
         }

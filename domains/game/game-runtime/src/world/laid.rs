@@ -19,7 +19,7 @@ use live_link::land::Land;
 use live_link::level_document::{
     Asset, AssetKind, Body, Collider, Components, Content, Entity, InRow, LevelDocument, Lies,
     MAX_ALONG_PATH, MAX_AUTHORED_ENTITY_ID, MAX_RESOLVED_ENTITIES, Model as ShownModel, Override,
-    Path, PathRow, PrefabInstance, ResolvedEntity, Shape, Solid, Value, entity_in_file,
+    Path, PathRow, PrefabInstance, PrefabNode, ResolvedEntity, Shape, Solid, Value, entity_in_file,
 };
 use live_link::relief::Relief;
 use scene::gltf::{GlbDocument, GlbMaterial, GlbMesh, GlbNode, GlbPlace, GlbPrimitive};
@@ -29,9 +29,13 @@ use super::models::Model;
 use super::project::Files;
 
 mod bend;
+mod copies;
+mod moved;
 mod preview;
 mod road;
 
+pub use copies::{copies_have_paths, spawned_as};
+pub(super) use moved::MovedPaths;
 pub use preview::{LaidThing, PathInLevel, PathPreview, PathScene, ShownPaths};
 
 /// Metres that one piece of a road is long at most, and several bent models that are drawn as one.
@@ -44,6 +48,8 @@ const FIRST_ID: u64 = MAX_AUTHORED_ENTITY_ID.div_ceil(2);
 pub(super) struct Lane {
     owner: EntityId,
     name: String,
+    /// What the names of its models begin with.
+    models: String,
     path: Path,
     way: Way,
     relief: Arc<Relief>,
@@ -71,6 +77,20 @@ pub struct Laid {
     /// Models that get bent, so that they are read once.
     straight: Mutex<BTreeMap<String, Arc<Model>>>,
     pictures: Mutex<BTreeMap<String, Arc<[u8]>>>,
+    /// What the paths of the level put into it, by their entities.
+    owned: BTreeMap<EntityId, Owned>,
+    /// Prefabs whose roads would lie on the ground of a level, but do not where a script puts them.
+    floating: BTreeSet<String>,
+}
+
+/// What belongs to one path of the level.
+#[derive(Debug)]
+struct Owned {
+    /// Where the level has the path.
+    place: Transform,
+    things: Vec<(EntityId, Transform)>,
+    /// Something of it has the shape of the ground, or the ground has its shape.
+    grounded: bool,
 }
 
 /// A level as the game runs it.
@@ -80,8 +100,7 @@ pub struct WithPaths {
     pub laid: Laid,
 }
 
-/// Whether something in the level itself has a path. Those of copies that a script makes later are
-/// only there to go along.
+/// Whether something in the level itself has a path.
 pub fn has_paths(entities: &[ResolvedEntity]) -> bool {
     entities.iter().any(|e| e.components.path.is_some())
 }
@@ -106,7 +125,9 @@ pub fn lay(
             *terrain = Arc::new(work).lay(terrain);
         }
     }
-    lay_things(document, entities.to_vec())
+    let mut with = lay_things(document, entities.to_vec())?;
+    copies::lay(&mut with.document, &mut with.laid)?;
+    Ok(with)
 }
 
 /// As [`lay`] for a level whose ground has the roads in it already.
@@ -122,34 +143,67 @@ pub fn lay_things(
     let lanes = paths.into_iter().map(|(entity, path)| Lane {
         owner: entity.id,
         name: entity.name.clone(),
+        models: format!("{} {}", entity.name, entity.id),
         way: Way::new(path, place_of(&entities, entity)),
         path: path.clone(),
         relief: relief.clone(),
     });
     let lanes: Vec<Arc<Lane>> = lanes.map(Arc::new).collect();
+    let mut laid = Laid::default();
+    for lane in &lanes {
+        let place = entities.iter().find(|entity| entity.id == lane.owner);
+        let owned = Owned {
+            place: place.map_or(Transform::IDENTITY, |entity| place_of(&entities, entity)),
+            things: Vec::new(),
+            grounded: lane.path.is_grounded(),
+        };
+        laid.owned.insert(lane.owner, owned);
+    }
     let mut out = Laying {
-        used: document.entities.keys().copied().collect(),
+        room: Room::Level {
+            used: document.entities.keys().copied().collect(),
+            entities,
+        },
         document,
-        entities,
-        laid: Laid::default(),
+        laid,
     };
     for lane in &lanes {
         out.lane(lane)
             .map_err(|error| format!("the path of \"{}\" ({}): {error}", lane.name, lane.owner))?;
     }
-    out.entities.sort_unstable_by_key(|entity| entity.id);
+    let mut entities = out.room.entities();
+    entities.sort_unstable_by_key(|entity| entity.id);
     Ok(WithPaths {
         document: out.document,
-        entities: out.entities,
+        entities,
         laid: out.laid,
     })
 }
 
 struct Laying {
     document: LevelDocument,
-    entities: Vec<ResolvedEntity>,
     laid: Laid,
-    used: BTreeSet<u64>,
+    room: Room,
+}
+
+/// Where the things of a path go.
+enum Room {
+    Level {
+        entities: Vec<ResolvedEntity>,
+        used: BTreeSet<u64>,
+    },
+    /// Into a prefab, below the node with the path.
+    Copy { nodes: BTreeMap<u32, PrefabNode> },
+}
+
+impl Room {
+    /// What is in the level now, in no order.
+    fn entities(self) -> Vec<ResolvedEntity> {
+        match self {
+            Self::Level { entities, .. } => entities,
+            Self::Copy { .. } => Vec::new(),
+        }
+    }
 }
 
 impl Laying {
@@ -244,7 +298,7 @@ impl Laying {
         recipe: Recipe,
         friction: Option<f32>,
     ) -> Result<(), String> {
-        let name = format!("({} {} {kind} {n})", lane.name, lane.owner);
+        let name = format!("({} {kind} {n})", lane.models);
         let asset = Asset {
             kind: AssetKind::Model,
             path: String::new(),
@@ -272,21 +326,28 @@ impl Laying {
         transform: Transform,
         content: Content,
     ) -> Result<(), String> {
+        let name = match kind {
+            0 => format!("{} road", lane.name),
+            _ => format!("{} {}", lane.name, n + 1),
+        };
+        let (entities, used) = match &mut self.room {
+            Room::Copy { nodes } => {
+                return copies::add(&self.document, nodes, lane, name, transform, content);
+            }
+            Room::Level { entities, used } => (entities, used),
+        };
         // Independent of everything else in the level, so that a saved game finds it again when
         // somebody has changed another path.
         let mut id = FIRST_ID | (mixed(lane.owner, kind, n) & (FIRST_ID - 1));
-        while !self.used.insert(id) {
+        while !used.insert(id) {
             id = FIRST_ID | ((id + 1) & (FIRST_ID - 1));
         }
-        let entities = &self.document.entities;
+        let all = &self.document.entities;
         let first = entity_in_file(lane.owner).unwrap_or(lane.owner);
-        let above = |entity: &&Entity| entities.get(&entity.parent?);
-        let owner = std::iter::successors(entities.get(&first), above).last();
+        let above = |entity: &&Entity| all.get(&entity.parent?);
+        let owner = std::iter::successors(all.get(&first), above).last();
         let entity = Entity {
-            name: match kind {
-                0 => format!("{} road", lane.name),
-                _ => format!("{} {}", lane.name, n + 1),
-            },
+            name,
             parent: None,
             transform,
             always: owner.is_some_and(|owner| owner.always),
@@ -295,8 +356,11 @@ impl Laying {
         };
         self.document.entities.insert(id, entity);
         let added = self.document.resolve_one(id).map_err(|e| e.to_string())?;
-        self.entities.extend(added);
-        if self.entities.len() > MAX_RESOLVED_ENTITIES {
+        entities.extend(added);
+        if let Some(owned) = self.laid.owned.get_mut(&lane.owner) {
+            owned.things.push((id, transform));
+        }
+        if entities.len() > MAX_RESOLVED_ENTITIES {
             return Err(format!(
                 "with what stands along it, the level has more than {MAX_RESOLVED_ENTITIES} \
                  entities"
@@ -368,10 +432,7 @@ impl Lane {
 
     fn own(&self, asset: String, collider: Option<Collider>) -> Content {
         Content::Own(Box::new(Components {
-            model: Some(ShownModel {
-                asset,
-                animation: None,
-            }),
+            model: Some(ShownModel::new(asset)),
             collider,
             properties: self.properties(),
             ..Components::default()

@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use foundation::quat::Quat;
+use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, LoadedLevel, Project};
 use game_script::{GameHost as _, NavHost as _, PathHost as _, Ray, ScriptValue};
@@ -11,7 +13,7 @@ use crate::land::{height, level_with};
 use crate::support::{Folder, cube, position, start, step, wait};
 
 /// A level on a hill of 100 by 100 metres that is 10 m high in the middle.
-fn level(folder: &Folder, scripts: &[(&str, &str)], body: &str) -> PathBuf {
+pub fn level(folder: &Folder, scripts: &[(&str, &str)], body: &str) -> PathBuf {
     folder.write("cube.glb", &cube(6));
     let mut assets = vec![("cube", "cube.glb".to_owned())];
     for (name, text) in scripts {
@@ -246,6 +248,144 @@ fn a_bent_row_has_no_gaps() {
     let count = document.entities.len();
     let straight = (length / 5.0) as usize + 1;
     assert_eq!(count - 1 - straight, 2 * (whole / 30.0).ceil() as usize);
+}
+
+/// A bridge that scripts build: a road, posts that are prefabs, and a bent rail.
+pub const PIER: &str = "prefab pier
+  node 1 \"Pier\"
+  node 2 \"Deck\"
+    parent 1
+    position 0 2 0
+    path width 4
+    point 0 0 0
+    point 0 0 -20
+    road free
+    along copy-of post every 5 side 3
+    along model cube every 1 side -2 bend
+";
+
+/// What is below a place and how high, or nothing.
+pub fn hit(game: &Game, x: f32, y: f32, z: f32) -> Option<(String, f32)> {
+    let ray = Ray {
+        origin: Vec3::new(x, y, z),
+        direction: -Vec3::Y,
+        max_distance: 4.0,
+        ignore: None,
+    };
+    let hit = game.world().raycast(ray)?;
+    Some((game.world().name(hit.entity)?, hit.point.y))
+}
+
+pub fn stands(at: Vec3) -> Transform {
+    Transform::new(at, Quat::IDENTITY, Vec3::ONE)
+}
+
+#[test]
+fn a_path_in_a_copy_that_a_script_makes_has_its_road_and_takes_it_along() {
+    let folder = Folder::new("paths-copies");
+    // One in the level itself has it as well, and only once.
+    let body =
+        format!("{PIER}entity 1 \"Pier in the level\"\n  copy-of pier\n  position -20 30 0\n");
+    let mut game = start(&level(&folder, &[], &body));
+    let roads = |game: &Game| {
+        let all = game.world().entities().iter();
+        all.filter(|(_, e)| e.name == "Deck road").count()
+    };
+    assert_eq!(roads(&game), 1);
+    assert_eq!(hit(&game, -20.0, 34.0, -10.0).unwrap().0, "Deck road");
+    let world = game.world_mut();
+    let made = world.spawn("pier", stands(Vec3::new(20.0, 30.0, 0.0)), [].into(), true);
+    let pier = made.unwrap().root;
+    step(&mut game);
+    assert_eq!(roads(&game), 2);
+    let there = |game: &Game, x: f32, y: f32| {
+        let (name, top) = hit(game, x, y + 4.0, -10.0)?;
+        assert_eq!(name, "Deck road");
+        assert!((top - y - 2.0).abs() < 0.01, "{top}");
+        let (_, top) = hit(game, x - 2.0, y + 4.0, -7.5)?;
+        assert!((top - y - 2.5).abs() < 0.01, "a rail: {top}");
+        let (name, _) = hit(game, x + 3.0, y + 4.0, -10.0)?;
+        assert_eq!(name, "Deck 3");
+        Some(())
+    };
+    there(&game, 20.0, 30.0).unwrap();
+    // The light of a post hangs on the post.
+    let world = game.world();
+    let posts: Vec<_> = (world.subtree(pier).into_iter())
+        .filter(|id| world.name(*id).is_some_and(|name| name == "Deck 1"))
+        .collect();
+    assert_eq!(posts.len(), 2, "the first post and the rail: {posts:?}");
+    let post = posts.iter().find(|id| world.subtree(**id).len() == 2);
+    let path = world.property(*post.unwrap(), "path");
+    let deck = world.parent(*post.unwrap()).unwrap();
+    assert_eq!(path, Some(ScriptValue::Entity(deck)));
+    assert_eq!(world.parent(deck), Some(pier));
+
+    let to = stands(Vec3::new(20.0, 50.0, 0.0));
+    game.world_mut().set_transform(pier, to).unwrap();
+    step(&mut game);
+    assert_eq!(there(&game, 20.0, 30.0), None);
+    there(&game, 20.0, 50.0).unwrap();
+    game.world_mut().destroy(pier);
+    step(&mut game);
+    assert_eq!(roads(&game), 1);
+}
+
+#[test]
+fn a_road_goes_with_its_path_unless_it_lies_on_the_ground() {
+    let folder = Folder::new("paths-moved");
+    let mover = r#"
+        function start()
+            entity:set("said", "")
+            local highway = world.find("Highway")
+            local ok, why = pcall(function() highway.position = vector.create(0, 1, 0) end)
+            assert(not ok)
+            entity:set("said", tostring(why))
+            -- Where it is already it can stay.
+            highway.position = highway.position
+            world.find("Bridge").position = vector.create(0, 50, 0)
+        end
+    "#;
+    let body = format!(
+        "{HIGHWAY}  road shape 5\nentity 2 \"Bridge\"\n  position 0 30 0\n  path width 4\n  \
+         point -10 0 30\n  point 10 0 30\n  road free\n  along copy-of post every 5 side 1\n\
+         entity 3 \"Mover\"\n  script mover\nentity 4 \"Lift\"\nentity 5 \"Trail\"\n  parent 4\n  \
+         path width 2\n  point -10 0 -30\n  point 10 0 -30\n  road follow\n"
+    );
+    let mut game = start(&level(&folder, &[("mover", mover)], &body));
+    wait(&mut game, 2);
+    let said = game.world().property(3, "said");
+    let Some(ScriptValue::Text(said)) = said else {
+        panic!("{said:?}");
+    };
+    assert!(said.contains("\"Highway\" cannot be moved"), "{said}");
+    assert!(said.contains("lies on the ground"), "{said}");
+    assert_eq!(hit(&game, 2.0, 34.0, 30.0), None);
+    let (name, y) = hit(&game, 1.0, 53.0, 29.0).unwrap();
+    assert_eq!(
+        (name.as_str(), (y - 50.0).abs() < 0.01),
+        ("Bridge road", true)
+    );
+    let (name, _) = hit(&game, 0.0, 53.0, 31.0).unwrap();
+    assert_eq!(name, "Bridge 3");
+    // What it hangs on can move, but the road stays, and that is said once.
+    let about = |game: &mut Game| {
+        let log = game.world_mut().take_log();
+        let about = log
+            .into_iter()
+            .filter(|(_, text)| text.contains("\"Trail\""));
+        about.count()
+    };
+    assert_eq!(about(&mut game), 0);
+    let before = below(&game, 0.0, -30.0);
+    assert_eq!(before.0, "Trail road");
+    for y in [3.0, 6.0] {
+        let to = stands(Vec3::new(0.0, y, 0.0));
+        game.world_mut().set_transform(4, to).unwrap();
+        wait(&mut game, 2);
+    }
+    assert_eq!(about(&mut game), 1);
+    assert_eq!(below(&game, 0.0, -30.0), before);
 }
 
 #[test]

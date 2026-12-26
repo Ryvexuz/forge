@@ -12,7 +12,7 @@ use live_link::relief::Relief;
 
 use super::super::models::Model;
 use super::super::project::side_by_side;
-use super::{Laid, Lane, Laying, place_of};
+use super::{Laid, Lane, Laying, Room, place_of};
 
 /// What an editor knows about a path that puts something into the level.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,6 +190,7 @@ impl Cause {
         let lane = Arc::new(Lane {
             owner,
             name: name.clone(),
+            models: format!("{name} {owner}"),
             way: Way::new(path, *place),
             path: path.clone(),
             relief: relief.clone(),
@@ -199,9 +200,11 @@ impl Cause {
                 prefabs: self.prefabs.clone(),
                 ..LevelDocument::new("")
             },
-            entities: Vec::new(),
             laid: Laid::default(),
-            used: Default::default(),
+            room: Room::Level {
+                entities: Vec::new(),
+                used: Default::default(),
+            },
         };
         let mut shown = ShownPaths::default();
         let named = |error: String| format!("the path of \"{name}\" ({owner}): {error}");
@@ -209,13 +212,14 @@ impl Cause {
             shown.problems.push(named(error));
             return shown;
         }
-        laying.entities.sort_unstable_by_key(|entity| entity.id);
-        shown.things = (laying.entities.iter())
+        let mut entities = laying.room.entities();
+        entities.sort_unstable_by_key(|entity| entity.id);
+        shown.things = (entities.iter())
             .filter(|e| e.components.model.is_some() || e.components.light.is_some())
             .map(|entity| LaidThing {
                 owner,
                 id: entity.id,
-                at: place_of(&laying.entities, entity),
+                at: place_of(&entities, entity),
                 model: (entity.components.model.as_ref()).map(|model| model.asset.clone()),
                 light: entity.components.light.clone(),
             })

@@ -613,6 +613,8 @@ impl Game {
         self.lap(&mut lap, "scripts");
         self.world.step_loose();
         self.lap(&mut lap, "animation");
+        self.world.follow_paths();
+        self.lap(&mut lap, "rides");
         self.world.party.give_up_entities();
         if let Line::Server(server) = &mut self.line {
             server.end_step(&mut self.world, &self.scripts);

@@ -23,6 +23,7 @@ use live_link::level_document::{
 
 use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
+use super::laid::spawned_as;
 use super::look::is_on_the_way;
 use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
@@ -338,7 +339,8 @@ impl Stream {
 
 /// The ids of a copy that was spawned.
 fn spawned_ids(document: &LevelDocument, root: EntityId, prefab: &str) -> std::ops::Range<u64> {
-    let count = document.prefabs.get(prefab).map_or(1, |p| p.nodes.len());
+    let prefab = spawned_as(document, prefab);
+    let count = document.prefabs.get(&*prefab).map_or(1, |p| p.nodes.len());
     root..root + count as u64
 }
 
@@ -349,7 +351,7 @@ pub fn copy_of(
     prefab: &str,
 ) -> Result<Vec<ResolvedEntity>, String> {
     let instance = PrefabInstance {
-        prefab: prefab.to_owned(),
+        prefab: spawned_as(document, prefab).into_owned(),
         overrides: BTreeMap::new(),
     };
     let mut next = root;
@@ -358,7 +360,11 @@ pub fn copy_of(
         next
     };
     let group = document.instantiate(&instance, root, &mut child_id, Transform::IDENTITY);
-    group.map_err(|e| e.to_string())
+    let mut group = group.map_err(|e| e.to_string())?;
+    for entity in &mut group {
+        entity.prefab = Some(prefab.to_owned());
+    }
+    Ok(group)
 }
 
 /// What a group needs from files where it stands.

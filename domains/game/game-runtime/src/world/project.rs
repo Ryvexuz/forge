@@ -26,7 +26,7 @@ use super::decals::LoadedDecal;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
-use super::laid::{Laid, has_paths, lay};
+use super::laid::{Laid, copies_have_paths, has_paths, lay};
 use super::languages::{Instead, Languages, inside};
 use super::look::{materials_named, names_of};
 use super::map::{Home, Map, places};
@@ -255,7 +255,7 @@ impl Loader {
         let mut laid = Laid::default();
         // Roads change the ground, so a large one is opened before anything stands on it.
         let mut opened = None;
-        if has_paths(&entities) {
+        if has_paths(&entities) || copies_have_paths(&document) {
             let land = self.land(&mut opened).map_err(named)?;
             let with = lay(&document, &entities, land).map_err(named)?;
             document = Arc::new(with.document);

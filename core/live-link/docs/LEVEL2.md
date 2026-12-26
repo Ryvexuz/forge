@@ -412,9 +412,13 @@ along model ASSET every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S
 
 The file only has the path. A game makes the rest when it loads the level: the ground is another one then, and
 roads and the things along them are entities like any other, with the `layer` and `always` of the path's
-entity and a property `path` that names it. So walkers, colliders, `parts` and other players know them. They
-stay where they are when a script moves the entity of the path. A path in a prefab that a script spawns is
-there for rides and scripts, but has no road and nothing along it.
+entity and a property `path` that names it. So walkers, colliders, `parts` and other players know them. A path
+in a prefab has its road and row in every copy that a script spawns, too. Nothing of such a copy lies on the
+ground or shapes it: all of it is where the path is, as with `free`.
+
+A `free` road and what stands along it, without `ground`, go with the entity of the path when that moves.
+What lies on the ground stays, and so does everything in a world that is loaded in `parts`. A script that
+moves such a path gets an error that says so, and there is a warning in the log if something else has moved it.
 
 `rides ENTITY` moves something along the path of another entity from the beginning of the game, at `speed`
 metres per second. Below zero it goes backwards. It starts `start` metres from the beginning of the path and stops at the

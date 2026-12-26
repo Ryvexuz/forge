@@ -523,6 +523,13 @@ impl Path {
             .is_some_and(|road| road.surface.is_some())
             || !self.rows.is_empty()
     }
+
+    /// Whether the ground has the shape of its road, or something of it has that of the ground.
+    pub fn is_grounded(&self) -> bool {
+        let road = self.road.as_ref();
+        road.is_some_and(|road| road.lies != Lies::Free || road.paint.is_some())
+            || self.rows.iter().any(|row| row.ground)
+    }
 }
 
 impl Road {

@@ -234,6 +234,8 @@ What the lines of a [path](../../../../core/live-link/docs/LEVEL2.md#paths) say 
   In a world that is loaded in parts they come and go like everything else, and are part of what is drawn far away.
 - Their ids are from 2,147,483,648 on, and depend only on the path they belong to, the line and the number. So
   saved games and other players find them again after somebody has changed another path.
+- A prefab with a path gets a second version with the road and the row as parts of its own, up to 1,000 in all.
+  `world.spawn` takes that one. In the level itself, a road moves after its path at the end of a step, if it may.
 - `rides` goes on by a step before physics, after cutscenes. The server decides where everybody is.
 
 ## Walking
