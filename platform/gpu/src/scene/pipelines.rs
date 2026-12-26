@@ -151,6 +151,9 @@ impl Layouts {
                     image(D2Array),
                     image(D2Array),
                     image(D2Array),
+                    image(D2Array),
+                    image(D2),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -326,7 +329,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 23] = [
+pub(super) const SHADERS: [(&str, &str); 24] = [
     (
         "scene",
         wgsl!(
@@ -506,6 +509,17 @@ pub(super) const SHADERS: [(&str, &str); 23] = [
         ),
     ),
     ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
+    (
+        "nearby",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "nearby.wgsl"
+        ),
+    ),
 ];
 
 fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {

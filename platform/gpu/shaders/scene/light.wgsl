@@ -13,6 +13,8 @@
 @group(0) @binding(10) var behind: texture_2d<f32>;         // the scene without what lets light through
 @group(0) @binding(11) var panorama: texture_2d<f32>;
 
+@group(0) @binding(21) var near_light: texture_2d<f32>;     // both from nearby.wgsl
+@group(0) @binding(22) var near_lean: texture_2d<f32>;
 @group(0) @binding(12) var<storage, read> lights: array<Light>;
 @group(0) @binding(13) var<storage, read> cells: array<u32>;
 @group(0) @binding(14) var<storage, read> tiles: array<LampTile>;
@@ -420,8 +422,18 @@ fn surrounding(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
     if (!is_bounced()) {
         return far;
     }
-    let near = probed(pos, face, dir, view);
+    let near = probed(pos, face, dir, view).light;
     return mix(far, near.rgb, near.w);
+}
+
+// The same from what a pass has found for one pixel in four, when that belongs to this place.
+fn surrounding_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
+    known: Indirect) -> vec3<f32> {
+    if (!is_bounced() || !near.known) {
+        return surrounding(pos, face, dir, view, known);
+    }
+    let light = near.light.rgb * max(1.0 + dot(near.lean, dir), 0.05);
+    return mix(hemisphere(dir, known.open) + known.bounce, light, near.light.w);
 }
 
 // Where most of what a rough surface reflects comes from. The rougher, the closer to the normal,
@@ -472,30 +484,58 @@ fn brightness(color: vec3<f32>) -> f32 {
     return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Screen-space occlusion was found at half size. Taking only the texels at this depth keeps it
-// from bleeding across edges.
-fn crevices(clip: vec4<f32>, pos: vec3<f32>) -> f32 {
-    if (g.finish.y <= 0.0) {
-        return 1.0;
+// What passes have found for one pixel in four.
+struct Nearby {
+    open: f32,          // share of the surroundings that corners and gaps leave open
+    known: bool,        // whether the light belongs to this place
+    light: vec4<f32>,   // see nearby.wgsl
+    lean: vec3<f32>,
+};
+
+// Taking only the texels at this depth keeps it from bleeding across edges.
+fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
+    var out = Nearby(1.0, false, vec4<f32>(0.0), vec3<f32>(0.0));
+    let shut = g.finish.y > 0.0;
+    if (!shut && !is_bounced()) {
+        return out;
     }
     let view_z = dot(pos - g.eye.xyz, g.forward.xyz);
-    let far = looks_away(view_z);
+    let over = 1.0 / (0.02 * looks_away(view_z) + 0.02);
     let limit = vec2<i32>(textureDimensions(occlusion)) - 1;
     let at = clip.xy * 0.5 - 0.5;
     let base = vec2<i32>(floor(at));
     let f = at - floor(at);
-    var sum = 0.0;
+    var open = 0.0;
     var total = 0.0;
+    var agreed = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         let step = vec2<i32>(i & 1, i >> 1u);
-        let texel = textureLoad(occlusion, clamp(base + step, vec2<i32>(0), limit), 0).rg;
+        let texel = clamp(base + step, vec2<i32>(0), limit);
         let near = select(1.0 - f, f, step == vec2<i32>(1));
-        let gap = abs(texel.g - view_z) / (0.02 * far + 0.02);
-        let weight = (near.x * near.y + 0.01) / (1.0 + gap * gap * gap);
-        sum = sum + texel.r * weight;
-        total = total + weight;
+        let share = near.x * near.y + 0.01;
+        if (shut) {
+            let found = textureLoad(occlusion, texel, 0).rg;
+            let gap = abs(found.g - view_z) * over;
+            let weight = share / (1.0 + gap * gap * gap);
+            open = open + found.r * weight;
+            total = total + weight;
+        }
+        if (is_bounced()) {
+            let lean = textureLoad(near_lean, texel, 0);
+            let gap = abs(lean.w - view_z) * over;
+            let weight = share / (1.0 + gap * gap * gap);
+            out.light = out.light + textureLoad(near_light, texel, 0) * weight;
+            out.lean = out.lean + lean.xyz * weight;
+            agreed = agreed + weight;
+        }
     }
-    return mix(1.0, sum / max(total, 1e-5), g.finish.y);
+    if (shut) {
+        out.open = mix(1.0, open / max(total, 1e-5), g.finish.y);
+    }
+    out.known = agreed > 0.05;
+    out.light = out.light / max(agreed, 1e-5);
+    out.lean = out.lean / max(agreed, 1e-5);
+    return out;
 }
 
 // ---- Reflection ---------------------------------------------------------------------------------

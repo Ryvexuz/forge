@@ -188,3 +188,174 @@ fn light_without_probes_is_as_it_was() {
     let again = after(&mut scene, &Frame::new(camera, sky), 1);
     assert!(before == again && before != between);
 }
+
+/// A box from one corner to the other and how much of each colour it sends back.
+type Block = ([Vec3; 2], Vec3);
+
+/// What a ray meets first: how far away, the normal, and the colour.
+fn first_hit(blocks: &[Block], start: Vec3, dir: Vec3) -> Option<(f32, Vec3, Vec3)> {
+    let mut found: Option<(f32, Vec3, Vec3)> = None;
+    for ([low, high], color) in blocks {
+        let (mut near, mut far, mut axis) = (f32::MIN, f32::MAX, 0);
+        for k in 0..3 {
+            let over = 1.0 / if dir[k].abs() < 1e-12 { 1e-12 } else { dir[k] };
+            let (a, b) = ((low[k] - start[k]) * over, (high[k] - start[k]) * over);
+            if a.min(b) > near {
+                (near, axis) = (a.min(b), k);
+            }
+            far = far.min(a.max(b));
+        }
+        if near > 1e-4 && near < far && found.is_none_or(|(best, ..)| near < best) {
+            let mut normal = [0.0; 3];
+            normal[axis] = -dir[axis].signum();
+            found = Some((near, normal, *color));
+        }
+    }
+    found
+}
+
+/// Light that comes to the eye, found by paths that go from surface to surface at random, all of
+/// them matt. The sun has no size, and the sky is the same everywhere.
+fn traced(blocks: &[Block], ray: (Vec3, Vec3), sun: (Vec3, f32), sky: f32, dice: &mut u32) -> Vec3 {
+    let mut chance = || {
+        *dice = dice.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        let word = ((*dice >> ((*dice >> 28) + 4)) ^ *dice).wrapping_mul(277_803_737);
+        ((word >> 22) ^ word) as f32 / 4_294_967_296.0
+    };
+    let (mut start, mut dir) = ray;
+    let (mut light, mut left) = ([0.0; 3], [1.0; 3]);
+    for _ in 0..12 {
+        let Some((away, normal, color)) = first_hit(blocks, start, dir) else {
+            return std::array::from_fn(|k| light[k] + left[k] * sky);
+        };
+        start = std::array::from_fn(|k| start[k] + dir[k] * away + normal[k] * 1e-3);
+        left = std::array::from_fn(|k| left[k] * color[k]);
+        let facing = dot(normal, sun.0);
+        if facing > 0.0 && first_hit(blocks, start, sun.0).is_none() {
+            for k in 0..3 {
+                light[k] += left[k] * sun.1 * facing / std::f32::consts::PI;
+            }
+        }
+        // As often in a direction as light from there counts.
+        let up = 2.0 * chance() - 1.0;
+        let (turn, wide) = (6.283_185_5 * chance(), (1.0 - up * up).max(0.0).sqrt());
+        let ball = [wide * turn.cos(), up, wide * turn.sin()];
+        dir = unit(std::array::from_fn(|k| ball[k] + normal[k] * 1.0001));
+    }
+    light
+}
+
+#[test]
+fn a_room_with_windows_looks_as_paths_of_light_say() {
+    let _gpu = serial();
+    let (white, red) = ([0.75; 3], [0.6, 0.08, 0.06]);
+    let (wood, blue) = ([0.42, 0.27, 0.15], [0.25, 0.3, 0.6]);
+    // Ten metres by three by eight, with two windows in the wall at +x.
+    let blocks: Vec<Block> = vec![
+        ([[-5.3, -0.3, -4.3], [5.3, 0.0, 4.3]], wood),
+        ([[-5.3, 3.0, -4.3], [5.3, 3.3, 4.3]], white),
+        ([[-5.3, 0.0, -4.3], [-5.0, 3.0, 4.3]], red),
+        ([[-5.0, 0.0, -4.3], [5.3, 3.0, -4.0]], white),
+        ([[-5.0, 0.0, 4.0], [5.3, 3.0, 4.3]], white),
+        ([[5.0, 0.0, -4.0], [5.3, 0.8, 4.0]], white),
+        ([[5.0, 2.4, -4.0], [5.3, 3.0, 4.0]], white),
+        ([[5.0, 0.8, -4.0], [5.3, 2.4, -3.0]], white),
+        ([[5.0, 0.8, -1.0], [5.3, 2.4, 1.0]], white),
+        ([[5.0, 0.8, 3.0], [5.3, 2.4, 4.0]], white),
+        ([[-2.2, 0.0, -2.4], [-0.8, 0.75, -1.0]], blue),
+        ([[-4.6, 0.0, 1.0], [-3.8, 2.0, 2.6]], wood),
+        ([[-30.0, -0.6, -30.0], [30.0, -0.4, 30.0]], [0.3; 3]),
+    ];
+    let half = |k: usize, [low, high]: [Vec3; 2]| (high[k] - low[k]) * 0.5;
+    let world = World {
+        meshes: vec![Mesh::cuboid([1.0; 3])],
+        materials: (blocks.iter())
+            .map(|(_, color)| {
+                let surface = Surface {
+                    base_color: *color,
+                    roughness: 1.0,
+                    ..Surface::default()
+                };
+                surface.into()
+            })
+            .collect(),
+        instances: (0..)
+            .zip(&blocks)
+            .map(|(i, (ends, _))| {
+                let middle = std::array::from_fn(|k| (ends[0][k] + ends[1][k]) * 0.5);
+                Instance::at(0, i, middle).scaled([0, 1, 2].map(|k| half(k, *ends)))
+            })
+            .collect(),
+        ..World::default()
+    };
+    let (sun, sky) = ((unit([0.8, 0.6, 0.15]), 6.0), 0.8);
+    let environment = Environment {
+        sun: sunny(sun.0, sun.1).sun,
+        ..uniform(sky)
+    };
+    let (eye, target) = ([4.2, 1.6, 3.4], [-2.0, 1.2, -2.0]);
+    let camera = Camera::look_at(eye, target, 1.2);
+
+    const SIDE: usize = 64;
+    let ahead = unit(std::array::from_fn(|k| target[k] - eye[k]));
+    let right = unit([-ahead[2], 0.0, ahead[0]]);
+    let up = [
+        right[1] * ahead[2] - right[2] * ahead[1],
+        right[2] * ahead[0] - right[0] * ahead[2],
+        right[0] * ahead[1] - right[1] * ahead[0],
+    ];
+    let mut truth = vec![[0.0; 3]; SIDE * SIDE];
+    std::thread::scope(|scope| {
+        for (y, row) in truth.chunks_mut(SIDE).enumerate() {
+            let blocks = &blocks;
+            scope.spawn(move || {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let mut dice = (y * SIDE + x) as u32 * 7919 + 1;
+                    let wide = |at: usize| (at as f32 + 0.5) / 32.0 - 1.0;
+                    let (across, down) = (wide(x) * 0.6_f32.tan(), wide(y) * 0.6_f32.tan());
+                    let dir = |k: usize| ahead[k] + right[k] * across - up[k] * down;
+                    let ray = (eye, unit(std::array::from_fn(dir)));
+                    for _ in 0..200 {
+                        let light = traced(blocks, ray, sun, sky, &mut dice);
+                        for k in 0..3 {
+                            pixel[k] += light[k] / 200.0;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut scene = capture(&world);
+    let without = after(&mut scene, &Frame::new(camera, environment), 1);
+    let with = after(&mut scene, &Frame::new(camera, bouncing(environment)), 120);
+    // How far off squares of eight by eight pixels are on the whole.
+    let off = |image: &CapturedImage| {
+        let mut all = 0.0;
+        let mut grid = String::new();
+        for square in 0..64 {
+            let (left, top) = (square % 8 * 8, square / 8 * 8);
+            let is = mean(image, left..left + 8, top..top + 8);
+            let mut should = [0.0; 3];
+            for (x, y) in (top..top + 8).flat_map(|y| (left..left + 8).map(move |x| (x, y))) {
+                let pixel = shown(truth[y as usize * SIDE + x as usize]);
+                for k in 0..3 {
+                    should[k] += pixel[k] / 64.0;
+                }
+            }
+            let gap: Vec3 = std::array::from_fn(|k| is[k] - should[k]);
+            all += gap.iter().map(|g| g.abs()).sum::<f32>() / 192.0;
+            grid += &format!("{:4.0}{:4.0}{:4.0} ", gap[0], gap[1], gap[2]);
+            if square % 8 == 7 {
+                grid += "\n";
+            }
+        }
+        println!("{all} off\n{grid}");
+        all
+    };
+    let (without, with) = (off(&without), off(&with));
+    assert!(
+        with < 8.0 && with < 0.35 * without,
+        "{with} against {without}"
+    );
+}

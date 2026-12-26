@@ -518,6 +518,7 @@ fn back(rows: &Rows) -> Option<Rows> {
 struct Pipelines {
     trace: wgpu::ComputePipeline,
     keep: wgpu::ComputePipeline,
+    nearby: wgpu::ComputePipeline,
 }
 
 /// What the frames share. Made when light bounces for the first time.
@@ -527,6 +528,7 @@ struct Works {
     pool: Pool,
     trace_layout: wgpu::BindGroupLayout,
     keep_layout: wgpu::BindGroupLayout,
+    near_layout: wgpu::BindGroupLayout,
     pipelines: Option<Pipelines>,
     making: Option<JoinHandle<Pipelines>>,
     hunt: wgpu::Buffer,
@@ -543,13 +545,20 @@ struct Works {
     now: [u32; 2],
 }
 
-pub(super) struct Bounce {
-    works: Option<Works>,
-    pictures: [wgpu::Texture; 2],
+/// What the scene pass reads of the light on what it shows.
+pub(super) struct Nearby {
     pub views: [wgpu::TextureView; 2],
+    from: wgpu::BindGroup,
+    groups: [u32; 2],
 }
 
-fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 2] {
+pub(super) struct Bounce {
+    works: Option<Works>,
+    pictures: [wgpu::Texture; 3],
+    pub views: [wgpu::TextureView; 3],
+}
+
+fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 3] {
     let make = |label, side| {
         let (across, down) = if whole {
             ((CELLS[0] * CELLS[1]) as u32 * side, CELLS[2] as u32 * side)
@@ -564,10 +573,11 @@ fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 2] {
     [
         make("bounced light", LIGHT.0),
         make("reach of probes", REACH.0),
+        make("lean of light", 1),
     ]
 }
 
-fn viewed(pictures: &[wgpu::Texture; 2]) -> [wgpu::TextureView; 2] {
+fn viewed(pictures: &[wgpu::Texture; 3]) -> [wgpu::TextureView; 3] {
     std::array::from_fn(|i| {
         pictures[i].create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -625,6 +635,53 @@ impl Bounce {
             works.run(encoder, frame, stamps);
         }
     }
+
+    /// Room for the light at what the picture shows, for one pixel in four.
+    pub(super) fn nearby(
+        &self,
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        distance: &wgpu::TextureView,
+    ) -> Option<Nearby> {
+        let layout = &self.works.as_ref()?.near_layout;
+        let views = ["light nearby", "lean nearby"].map(|label| {
+            let picture = device.create_texture(&wgpu::TextureDescriptor {
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                ..texture(label, size, HDR, 1)
+            });
+            picture.create_view(&Default::default())
+        });
+        let [light, lean] = &views;
+        let from = [distance, light, lean].map(wgpu::BindingResource::TextureView);
+        Some(Nearby {
+            from: bind(device, "light nearby", layout, &from),
+            groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
+            views,
+        })
+    }
+
+    /// Fills that. The distances must be there.
+    pub(super) fn gather(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::BindGroup,
+        nearby: &Nearby,
+        stamps: Stamps,
+    ) {
+        let works = self.works.as_ref();
+        let Some(pipelines) = works.and_then(|works| works.pipelines.as_ref()) else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bounced light nearby"),
+            timestamp_writes: stamps.compute(Part::Bounce),
+        });
+        pass.set_pipeline(&pipelines.nearby);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, &nearby.from, &[]);
+        let [across, down] = nearby.groups;
+        pass.dispatch_workgroups(across, down, 1);
+    }
 }
 
 impl Works {
@@ -646,11 +703,23 @@ impl Works {
         let compute = wgpu::ShaderStages::COMPUTE;
         let trace = [uniform, read, read, read, read, read, read, write];
         let trace_layout = layout(device, "rays", compute, &trace);
-        let keep = [uniform, read, read, write, write, shown, shown];
+        let keep = [uniform, read, read, write, write, shown, shown, shown];
         let keep_layout = layout(device, "probes", compute, &keep);
+        let plain = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let flat = wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: HDR,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        };
+        let near_layout = layout(device, "light nearby", compute, &[plain, flat, flat]);
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
+            let near_layout = near_layout.clone();
             let work = move || {
                 let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
                     let groups: Vec<_> = groups.iter().copied().map(Some).collect();
@@ -676,6 +745,7 @@ impl Works {
                 Pipelines {
                     trace: pipeline("trace", "cs_trace", &[&frame, &trace_layout]),
                     keep: pipeline("keep", "cs_keep", &[&keep_layout]),
+                    nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
                 }
             };
             std::thread::spawn(work)
@@ -691,6 +761,7 @@ impl Works {
             pool: Pool::new(ctx),
             trace_layout,
             keep_layout,
+            near_layout,
             pipelines: None,
             making: Some(making),
             hunt: uniform_of(ctx, &[0; 4]),
@@ -732,7 +803,7 @@ impl Works {
         ctx: &GpuContext,
         setting: Setting,
         waits: bool,
-        views: &[wgpu::TextureView; 2],
+        views: &[wgpu::TextureView; 3],
     ) -> Rule {
         self.now = [0; 2];
         if !self.is_ready(waits) {
@@ -867,6 +938,7 @@ impl Works {
                     self.known[1].as_entire_binding(),
                     wgpu::BindingResource::TextureView(&views[0]),
                     wgpu::BindingResource::TextureView(&views[1]),
+                    wgpu::BindingResource::TextureView(&views[2]),
                 ],
             ));
         }

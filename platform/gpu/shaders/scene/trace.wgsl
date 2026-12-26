@@ -202,7 +202,10 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
     let root = unpack4x8unorm(t.color).rgb;
     let base = min(root * root * things[hit.thing].tint, vec3<f32>(0.95));
 
-    var light = surrounding(pos, normal, normal, normal, Indirect(vec3<f32>(0.0), 1.0));
+    // Where probes know nothing yet it counts as dark. Light that is not there would go from wall to
+    // wall for seconds, and light that is there comes by itself.
+    let near = probed(pos, normal, normal, normal);
+    var light = near.light.rgb * near.light.w + hemisphere(normal, 1.0) * (1.0 - near.inside);
     let sunny = dot(normal, g.sun_dir.xyz);
     if (sunny > 0.0 && max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0
         && is_open(pos, g.sun_dir.xyz, FAR)) {

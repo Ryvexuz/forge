@@ -58,8 +58,9 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     }
 
     let indirect = baked(pos, b.face);
-    let open = b.open * crevices(clip, pos);
-    let even = surrounding(pos, b.face, s.normal, s.view, indirect);
+    let near = nearby(clip, pos);
+    let open = b.open * near.open;
+    let even = surrounding_near(near, pos, b.face, s.normal, s.view, indirect);
     let around = even * open;
     let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
     let clear = max(s.f0.r, max(s.f0.g, s.f0.b)) > 0.1;

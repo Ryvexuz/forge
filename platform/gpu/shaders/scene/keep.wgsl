@@ -6,6 +6,7 @@
 @group(0) @binding(4) var<storage, read_write> reach_known: array<u32>;        // 196 for each
 @group(0) @binding(5) var light_shown: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(6) var reach_shown: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(7) var lean_shown: texture_storage_2d_array<rgba16float, write>;
 
 const CELLS = vec3<i32>(16, 8, 16);
 const LIGHT_SIDE: i32 = 6;
@@ -24,6 +25,23 @@ fn folded(at: vec2<f32>) -> vec3<f32> {
     v.x = v.x - select(-t, t, v.x >= 0.0);
     v.z = v.z - select(-t, t, v.z >= 0.0);
     return normalize(v);
+}
+
+// How the brightness of what a probe knows grows along each axis, and what it is on average.
+fn leaning_of() -> vec4<f32> {
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var i = 0; i < LIGHT_SIDE * LIGHT_SIDE; i = i + 1) {
+        let p = vec2<i32>(i % LIGHT_SIDE, i / LIGHT_SIDE);
+        let dir = folded((vec2<f32>(p) + 0.5) / f32(LIGHT_SIDE));
+        // Texels at the corners of the octahedron cover more directions than those between them.
+        let size = abs(dir.x) + abs(dir.y) + abs(dir.z);
+        let share = size * size * size;
+        let bright = dot(lights[i].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * share;
+        sum = sum + bright * vec4<f32>(3.0 * dir, 1.0);
+        total = total + share;
+    }
+    return sum / total;
 }
 
 // The texel that a texel of the border repeats, so that blending goes on over the fold.
@@ -115,6 +133,9 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     }
     workgroupBarrier();
 
+    if (index == 0u) {
+        textureStore(lean_shown, square, turn.grid, leaning_of());
+    }
     if (all(at < vec2<i32>(LIGHT_SIDE + 2))) {
         let inside = inner(at, LIGHT_SIDE);
         textureStore(light_shown, square * (LIGHT_SIDE + 2) + at, turn.grid,

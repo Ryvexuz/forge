@@ -487,8 +487,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Surroundings ----
     let indirect = baked(in.world, smooth_normal);
-    let open = min(baked_open, crevices(in.clip, in.world));
-    let even = surrounding(in.world, smooth_normal, s.normal, s.view, indirect);
+    let near = nearby(in.clip, in.world);
+    let open = min(baked_open, near.open);
+    let even = surrounding_near(near, in.world, smooth_normal, s.normal, s.view, indirect);
     let around = even * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
@@ -505,7 +506,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
-            * surrounding(in.world, -smooth_normal, -s.normal, s.view, indirect);
+            * surrounding_near(near, in.world, -smooth_normal, -s.normal, s.view, indirect);
     }
     if (has(THROUGH)) {
         let thickness = finish.body.x * in.scale * textureSample(thickness_map, thickness_way,

@@ -318,6 +318,10 @@ struct Targets {
     /// Whether `frame` reads the panorama or the painted sky.
     surrounded: bool,
     frame: wgpu::BindGroup,
+    /// The same for passes that make what `frame` reads.
+    before: wgpu::BindGroup,
+    /// Bounced light, while there is any.
+    nearby: Option<bounce::Nearby>,
     distance_from: wgpu::BindGroup,
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
@@ -1678,7 +1682,7 @@ impl SceneRenderer {
         self.grounds
             .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
-        self.bounce.run(&mut encoder, &targets.frame, stamps);
+        self.bounce.run(&mut encoder, &targets.before, stamps);
         let p = &self.pipelines;
         let models = &self.models;
         let draws = std::cell::Cell::new(0);
@@ -1827,11 +1831,17 @@ impl SceneRenderer {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let enc = &mut encoder;
+        let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
+        let part = Part::Occlusion;
+        if shades || gathers.is_some() {
+            let (from, to) = (&targets.distance_from, &targets.distance);
+            full(enc, "distance", &p.distance, from, to, part, clear);
+        }
+        if let Some(nearby) = gathers {
+            self.bounce.gather(enc, &targets.before, nearby, stamps);
+        }
         if shades {
             let [rough, smooth] = &targets.occlusion;
-            let (from, to) = (&targets.distance_from, &targets.distance);
-            let part = Part::Occlusion;
-            full(enc, "distance", &p.distance, from, to, part, clear);
             let from = &targets.occlusion_from;
             full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
             let from = &targets.blur_from;
@@ -2136,6 +2146,7 @@ impl SceneRenderer {
         let globals = self.globals.as_entire_binding();
         let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
+        let nearby = self.bounce.nearby(device, half, &distance);
         Targets {
             size,
             inner,
@@ -2143,7 +2154,9 @@ impl SceneRenderer {
             mask: None,
             layers: [None, None],
             surrounded,
-            frame: self.frame_group(&occlusion[1], &self.nothing, surrounded),
+            frame: self.frame_group(&occlusion[1], &self.nothing, nearby.as_ref(), surrounded),
+            before: self.frame_group(&self.nothing, &self.nothing, None, surrounded),
+            nearby,
             occlusion_from: bind(
                 device,
                 "occlusion",
@@ -2213,12 +2226,15 @@ impl SceneRenderer {
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
+        nearby: Option<&bounce::Nearby>,
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
         let [colors, details] = &self.decals.views();
+        let nothing = [&self.nothing; 2];
+        let [light, lean] = nearby.map_or(nothing, |near| near.views.each_ref());
         bind(
             &self.ctx.device,
             "frame",
@@ -2244,6 +2260,9 @@ impl SceneRenderer {
                 TextureView(details),
                 TextureView(&self.bounce.views[0]),
                 TextureView(&self.bounce.views[1]),
+                TextureView(&self.bounce.views[2]),
+                TextureView(light),
+                TextureView(lean),
             ],
         )
     }
@@ -2269,7 +2288,8 @@ impl SceneRenderer {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        let group = self.frame_group(&targets.occlusion[1], &whole, targets.surrounded);
+        let near = targets.nearby.as_ref();
+        let group = self.frame_group(&targets.occlusion[1], &whole, near, targets.surrounded);
         (Some((copy, first)), group)
     }
 }
