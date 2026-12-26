@@ -20,12 +20,12 @@ use live_link::level_document::{
 };
 
 use crate::clock::ClockHost;
+use crate::decals::{DecalHost, DecalRequest, TrackRequest};
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, FIRST_LOCAL_ID, GameHost, GraphMotion, GraphValue,
     LevelRequest, LogLevel, Menu, MusicRequest, Ray, RayHit, ScreenOptions, ScreenText,
     ScriptBinding, SoundRequest, Spawned, StingerRequest, WarpTo,
 };
-use crate::decals::{DecalHost, DecalRequest, TrackRequest};
 use crate::look::{EffectChange, LightNow, Look, LookHost};
 use crate::meet::MeetHost;
 use crate::nav::NavHost;
@@ -75,6 +75,9 @@ impl Bounds {
     }
 }
 
+/// A track with its places, how strong it is at each, and whether it is finished.
+type Track = (TrackRequest, Vec<(Vec3, Vec3, f32)>, bool);
+
 /// The host side of [`HeadlessGame`]: the level, the screen, saved values and the log.
 #[derive(Debug)]
 pub struct World {
@@ -123,7 +126,7 @@ pub struct World {
     /// Marks that were placed and not removed, by handle.
     pub decals: BTreeMap<u64, DecalRequest>,
     /// Tracks with their places, how strong they are there, and whether they are finished.
-    pub tracks: BTreeMap<u64, (TrackRequest, Vec<(Vec3, Vec3, f32)>, bool)>,
+    pub tracks: BTreeMap<u64, Track>,
     /// Looks that scripts gave to entities, and whether everybody is to see them.
     pub looks: Vec<(EntityId, Look, bool)>,
     pub effect_changes: Vec<(u64, EffectChange, bool)>,
