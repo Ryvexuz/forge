@@ -2135,7 +2135,7 @@ impl SceneRenderer {
                         depth_ops: None,
                         stencil_ops: None,
                     }),
-                    timestamp_writes: stamps.pass(Part::Resolve),
+                    timestamp_writes: stamps.pass(Part::Past),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -2152,57 +2152,23 @@ impl SceneRenderer {
                 }
             }
             use wgpu::BindingResource::{Sampler, TextureView};
-            let left = &turns.left[turn];
-            let none = &self.nothing;
-            let from = |broad: &wgpu::TextureView, first: bool| {
-                let was = temporal.was.as_ref().filter(|_| !first);
-                let [way, range, blocks] =
-                    was.map_or([none; 3], |was| [&was.way, &was.range, &was.broad]);
-                bind(
-                    &ctx.device,
-                    "past",
-                    &self.layouts.past,
-                    &[
-                        self.globals.as_entire_binding(),
-                        TextureView(&targets.depth),
-                        TextureView(&targets.color),
-                        TextureView(ways.unwrap_or(none)),
-                        TextureView(solid_scene.map_or(none, |(_, view)| view)),
-                        TextureView(broad),
-                        TextureView(way),
-                        TextureView(range),
-                        TextureView(blocks),
-                        Sampler(&self.clamped),
-                    ],
-                )
-            };
-            let part = Part::Resolve;
-            let blocks = from(none, true);
-            full(
-                enc,
-                "broad light",
-                &adding.broad,
-                &blocks,
-                &left.broad,
-                part,
-                clear,
+            let (none, part) = (&self.nothing, Part::Past);
+            let from = bind(
+                &ctx.device,
+                "past",
+                &self.layouts.past,
+                &[
+                    self.globals.as_entire_binding(),
+                    TextureView(&targets.depth),
+                    TextureView(&targets.color),
+                    TextureView(ways.unwrap_or(none)),
+                    TextureView(solid_scene.map_or(none, |(_, view)| view)),
+                    TextureView(temporal.was.as_ref().unwrap_or(none)),
+                    Sampler(&self.clamped),
+                ],
             );
-            {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("past"),
-                    color_attachments: &[
-                        Some(color_target(&left.way, clear)),
-                        Some(color_target(&left.range, clear)),
-                        Some(color_target(&turns.bounds[0], clear)),
-                        Some(color_target(&turns.bounds[1], clear)),
-                    ],
-                    timestamp_writes: stamps.pass(part),
-                    ..Default::default()
-                });
-                pass.set_pipeline(&adding.past);
-                pass.set_bind_group(0, &from(&left.broad, false), &[]);
-                pass.draw(0..3, 0..1);
-            }
+            let to = &turns.ways[turn];
+            full(enc, "past", &adding.past, &from, to, part, clear);
             let from = bind(
                 &ctx.device,
                 "upscale",
@@ -2210,15 +2176,21 @@ impl SceneRenderer {
                 &[
                     self.globals.as_entire_binding(),
                     TextureView(&targets.color),
-                    TextureView(&left.way),
-                    TextureView(&turns.bounds[0]),
-                    TextureView(&turns.bounds[1]),
+                    TextureView(to),
                     TextureView(&temporal.pictures[1 - turn]),
                     Sampler(&self.clamped),
                 ],
             );
             let to = &temporal.pictures[turn];
-            full(enc, "upscale", &adding.upscale, &from, to, part, clear);
+            full(
+                enc,
+                "upscale",
+                &adding.upscale,
+                &from,
+                to,
+                Part::Resolve,
+                clear,
+            );
         }
         if let Some(resolved) = &targets.resolved {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2303,7 +2275,7 @@ impl SceneRenderer {
             timer.submitted();
         }
         if let (Some(temporal), Some(turns)) = (&mut self.temporal, &targets.turns) {
-            temporal.end(view, frame.time, turns.left[turn].clone());
+            temporal.end(view, frame.time, turns.ways[turn].clone());
         }
         let triangles = |b: &Batch| b.shape.triangles() * b.instances.len() as u64;
         let veiled = glass.iter().flat_map(|run| &run.world);

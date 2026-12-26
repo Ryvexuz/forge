@@ -1,7 +1,7 @@
 //! Pictures that add up: each has its samples in other places than the ones before, and what those
 //! have found goes on to count. See past.wgsl and upscale.wgsl.
 use super::light::View;
-use super::pipelines::{BOX, BROAD, HISTORY, RANGE, WAY};
+use super::pipelines::{HISTORY, WAY};
 use super::renderer::{extent, texture};
 use super::{Vec3, dot, sub};
 
@@ -56,29 +56,11 @@ pub(super) struct Temporal {
     pub size: (u32, u32),
     /// Two by turns, for one cannot be read while it is drawn to.
     pub pictures: [wgpu::TextureView; 2],
-    /// What the last picture has left for this one.
-    pub was: Option<Left>,
+    /// What past.wgsl has found for the last picture.
+    pub was: Option<wgpu::TextureView>,
     last: Option<Last>,
     /// Pictures since it has begun.
     steps: u32,
-}
-
-/// What a picture leaves for the next one, at the size it was drawn at.
-#[derive(Clone)]
-pub(super) struct Left {
-    pub way: wgpu::TextureView,
-    pub range: wgpu::TextureView,
-    pub broad: wgpu::TextureView,
-}
-
-impl Left {
-    fn new(device: &wgpu::Device, (width, height): (u32, u32)) -> Self {
-        let whole = extent(width, height, 1);
-        let blocks = extent(width.div_ceil(8), height.div_ceil(8), 1);
-        let [way, range, broad] = [(WAY, whole), (RANGE, whole), (BROAD, blocks)]
-            .map(|(format, size)| drawn(device, "left for the next picture", size, format));
-        Self { way, range, broad }
-    }
 }
 
 fn drawn(
@@ -97,9 +79,8 @@ fn drawn(
 
 /// What pictures of one size take turns with.
 pub(super) struct Turns {
-    pub left: [Left; 2],
-    /// The least and the greatest colour that the history may have.
-    pub bounds: [wgpu::TextureView; 2],
+    /// Where everything was.
+    pub ways: [wgpu::TextureView; 2],
     /// Where things that move by themselves were, once something does.
     pub movers: Option<wgpu::TextureView>,
     /// The scene without what is seen through, once there is some of that.
@@ -109,8 +90,7 @@ pub(super) struct Turns {
 impl Turns {
     pub(super) fn new(device: &wgpu::Device, inner: (u32, u32)) -> Self {
         Self {
-            left: [(); 2].map(|()| Left::new(device, inner)),
-            bounds: [(); 2].map(|()| drawn(device, "bounds", extent(inner.0, inner.1, 1), BOX)),
+            ways: [(); 2].map(|()| drawn(device, "ways", extent(inner.0, inner.1, 1), WAY)),
             movers: None,
             solid: None,
         }
@@ -213,9 +193,9 @@ impl Temporal {
     }
 
     /// Notes that the picture is drawn.
-    pub(super) fn end(&mut self, view: View, seconds: f32, left: Left) {
+    pub(super) fn end(&mut self, view: View, seconds: f32, ways: wgpu::TextureView) {
         self.last = Some(Last { view, seconds });
-        self.was = Some(left);
+        self.was = Some(ways);
         self.steps += 1;
     }
 }

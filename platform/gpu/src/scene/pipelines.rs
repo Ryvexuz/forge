@@ -26,14 +26,8 @@ pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 pub(super) const SAMPLES: u32 = 4;
 /// How far each pixel has come since the last picture, how much of the history holds, and distance.
-/// The first three also for things that move by themselves, with the distance they had.
+/// For things that move by themselves how far they have come and the distance they had.
 pub(super) const WAY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// The least and the greatest brightness around a pixel of late.
-pub(super) const RANGE: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-/// The corners of a box of colours, which are parts of the brightest there is.
-pub(super) const BOX: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
-/// Brightness of blocks of pixels.
-pub(super) const BROAD: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// What has added up, and how much that is.
 pub(super) const HISTORY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -182,7 +176,7 @@ impl Layouts {
         };
         // In the order of past.wgsl.
         let mut past = vec![uniform, depth(D2, false)];
-        past.extend([image(D2); 7]);
+        past.extend([image(D2); 4]);
         past.push(filtering);
         let mut finish = vec![uniform];
         finish.extend([image(D2); 19]);
@@ -272,15 +266,7 @@ impl Layouts {
             past: layout("past", &past),
             upscale: layout(
                 "upscale",
-                &[
-                    uniform,
-                    plain(false),
-                    plain(false),
-                    plain(false),
-                    plain(false),
-                    image(D2),
-                    filtering,
-                ],
+                &[uniform, plain(false), plain(false), image(D2), filtering],
             ),
         }
     }
@@ -306,8 +292,6 @@ struct Recipe<'a> {
     buffers: &'a [wgpu::VertexBufferLayout<'a>],
     strip: bool,
     format: wgpu::TextureFormat,
-    /// Of what it draws at the same time.
-    others: &'a [wgpu::TextureFormat],
     blend: Option<wgpu::BlendState>,
     depth: Option<wgpu::DepthStencilState>,
     samples: u32,
@@ -341,15 +325,11 @@ impl Recipe<'_> {
             bind_group_layouts: &layouts,
             immediate_size: 0,
         });
-        let target = |format| {
-            Some(wgpu::ColorTargetState {
-                format,
-                blend: self.blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })
-        };
-        let mut targets = vec![target(self.format)];
-        targets.extend(self.others.iter().copied().map(target));
+        let targets = [Some(wgpu::ColorTargetState {
+            format: self.format,
+            blend: self.blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
         let options = || wgpu::PipelineCompilationOptions {
             constants: self.switches,
             ..Default::default()
@@ -431,7 +411,6 @@ pub(super) struct Pipelines {
 pub(super) struct Adding {
     /// Where blades of grass were in the last picture.
     pub blade: wgpu::RenderPipeline,
-    pub broad: wgpu::RenderPipeline,
     pub past: wgpu::RenderPipeline,
     pub upscale: wgpu::RenderPipeline,
 }
@@ -823,7 +802,6 @@ impl Pipelines {
             buffers: &meshes,
             strip: false,
             format: light,
-            others: &[],
             blend: None,
             // The depth pass has already kept the nearest surface.
             depth: depth(false, wgpu::CompareFunction::GreaterEqual),
@@ -833,12 +811,12 @@ impl Pipelines {
             switches: &[],
             wire: false,
         };
-        let whole = |label: &str,
-                     layout: &wgpu::BindGroupLayout,
-                     module: &wgpu::ShaderModule,
-                     fragment: &str,
-                     (format, others): (wgpu::TextureFormat, &[wgpu::TextureFormat]),
-                     blend: Option<wgpu::BlendState>| {
+        let full = |label: &str,
+                    layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    fragment: &str,
+                    format: wgpu::TextureFormat,
+                    blend: Option<wgpu::BlendState>| {
             Recipe {
                 label,
                 layouts: &[layout],
@@ -848,7 +826,6 @@ impl Pipelines {
                 buffers: &[],
                 strip: false,
                 format,
-                others,
                 blend,
                 depth: None,
                 samples: 1,
@@ -859,19 +836,9 @@ impl Pipelines {
             }
             .build(device)
         };
-        let full =
-            |label: &str,
-             layout: &wgpu::BindGroupLayout,
-             module: &wgpu::ShaderModule,
-             fragment: &str,
-             format,
-             blend| { whole(label, layout, module, fragment, (format, &[]), blend) };
         let adding = || {
             let [moved, past, upscale] =
                 ["moved", "past", "upscale"].map(|name| module(device, sampling, name));
-            let of_past = |label, fragment, formats| {
-                whole(label, &layouts.past, &past, fragment, formats, None)
-            };
             Adding {
                 blade: Recipe {
                     label: "way of grass",
@@ -886,8 +853,7 @@ impl Pipelines {
                     ..mesh.clone()
                 }
                 .build(device),
-                broad: of_past("broad light", "fs_broad", (BROAD, &[])),
-                past: of_past("past", "fs_past", (WAY, &[RANGE, BOX, BOX])),
+                past: full("past", &layouts.past, &past, "fs_past", WAY, None),
                 upscale: full(
                     "upscale",
                     &layouts.upscale,
@@ -1179,7 +1145,6 @@ impl ModelPipelines {
                 buffers: &[],
                 strip: false,
                 format,
-                others: &[],
                 blend: None,
                 depth: None,
                 samples: 1,
@@ -1346,7 +1311,6 @@ impl ModelPipelines {
             buffers: &buffers,
             strip: false,
             format: self.light,
-            others: &[],
             blend: blended.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             depth: if key.features & THROUGH != 0 {
                 depth_state(true, Greater)
@@ -1563,7 +1527,6 @@ impl GroundPipelines {
             buffers: &buffers,
             strip: false,
             format: light,
-            others: &[],
             blend: None,
             depth: depth_state(false, wgpu::CompareFunction::GreaterEqual),
             samples: sampling.count(),
@@ -1664,7 +1627,6 @@ impl PuffPipelines {
             buffers: &[],
             strip: false,
             format: light,
-            others: &[],
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             depth: depth_state(false, wgpu::CompareFunction::Always),
             samples: sampling.count(),
@@ -1701,7 +1663,6 @@ impl PuffPipelines {
                 buffers: &[],
                 strip: true,
                 format: VEIL,
-                others: &[],
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 depth: depth_state(false, wgpu::CompareFunction::Greater),
                 samples: 1,
@@ -1770,7 +1731,6 @@ impl MarkPipelines {
             buffers: &buffers,
             strip: true,
             format: target,
-            others: &[],
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             depth: None,
             samples: 1,

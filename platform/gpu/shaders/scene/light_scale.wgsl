@@ -20,11 +20,11 @@ fn joined(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(rest + c.y, c.x + c.z, rest - c.y);
 }
 
-// What `split` gives, between 0 and 1.
-fn boxed(c: vec3<f32>) -> vec3<f32> {
-    return c * vec3<f32>(1.0, 0.5, 0.5) + vec3<f32>(0.0, 0.5, 0.5);
+// Two numbers from 0 to 1 in one of 16 bits, the first in steps of 1/31.
+fn both(a: f32, b: f32) -> f32 {
+    return floor(a * 31.0) + 0.96 * clamp(b, 0.0, 1.0);
 }
 
-fn unboxed(c: vec3<f32>) -> vec3<f32> {
-    return c * vec3<f32>(1.0, 2.0, 2.0) - vec3<f32>(0.0, 1.0, 1.0);
+fn both_of(v: f32) -> vec2<f32> {
+    return vec2<f32>(floor(v) / 31.0, fract(v) / 0.96);
 }
