@@ -31,6 +31,7 @@ world
   mirrors 0.5
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  mist 0.02 height 4 floor -1.5 forward 0.25 color 0.9 0.8 0.7
   parts 64 reach 200 far 900 memory 512
   layer day
   layer night off

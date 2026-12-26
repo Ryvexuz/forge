@@ -53,6 +53,7 @@ mod lighter;
 mod loading;
 mod marks;
 mod mirrors;
+mod mist;
 mod model;
 mod models;
 mod particles;
@@ -73,7 +74,7 @@ pub use decals::{
 };
 pub use describe::{
     Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
-    Grid, Instance, LightVolume, Line, Material, Mesh, Outline, Paint, Panel, Particle,
+    Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel, Particle,
     ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch,
     RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };

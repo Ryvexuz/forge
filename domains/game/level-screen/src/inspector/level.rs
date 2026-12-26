@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
 use game_editor::session::Session;
-use live_link::level_document::{AssetKind, Fog, Sun, WorldSettings};
+use live_link::level_document::{AssetKind, Fog, Mist, Sun, WorldSettings};
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
@@ -116,6 +116,7 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
         rows.section("Sky", |rows| sky(rows, &mut world, files));
         rows.section("Sun", |rows| sun(rows, &mut world));
         rows.section("Fog", |rows| fog(rows, &mut world));
+        rows.section("Mist", |rows| mist(rows, &mut world));
         super::navigation::settings(rows, world.session, world.steps);
         rows.section("Files for Scripts", |rows| others(rows, &mut world, files));
     });
@@ -289,6 +290,54 @@ fn fog(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
     world.number(rows, "Begins at", far, fog.start, |world, to| {
         if let Some(fog) = &mut world.fog {
             fog.start = to;
+        }
+    });
+}
+
+/// Light that can be seen in the air.
+fn mist(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
+    let mut on = [world.now().mist.is_some()];
+    let edit = rows.toggle("In the Air", &mut on, None);
+    world.apply("Mist", edit, |world| {
+        world.mist = on[0].then(Mist::default);
+    });
+    let Some(mist) = world.now().mist.clone() else {
+        return;
+    };
+    let mut number = |rows: &mut Rows<'_, '_>, label, spec, value, set: fn(&mut Mist, f32)| {
+        world.number(rows, label, spec, value, |world, to| {
+            if let Some(mist) = &mut world.mist {
+                set(mist, to);
+            }
+        });
+    };
+    let thin = strength().speed(0.0002).decimals(0, 4);
+    number(rows, "Density", thin, mist.density, |mist, to| {
+        mist.density = to;
+    });
+    let high = from_zero(NumberSpec::length());
+    number(rows, "Thins over", high, mist.height, |mist, to| {
+        mist.height = to;
+    });
+    number(
+        rows,
+        "Floor",
+        NumberSpec::length(),
+        mist.floor,
+        |mist, to| {
+            mist.floor = to;
+        },
+    );
+    let share = NumberSpec {
+        max: 0.95,
+        ..strength()
+    };
+    number(rows, "Shines Through", share, mist.forward, |mist, to| {
+        mist.forward = to;
+    });
+    world.color(rows, "Color", mist.color, |world, to| {
+        if let Some(mist) = &mut world.mist {
+            mist.color = to;
         }
     });
 }

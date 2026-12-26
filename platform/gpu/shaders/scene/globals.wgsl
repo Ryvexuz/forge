@@ -37,4 +37,5 @@ struct Globals {
     before: mat4x4<f32>,    // what `view_proj` was for the last picture
     mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
                             // ends, and how many steps a ray takes at most
+    mist: vec4<f32>,        // 1 when light hangs in the air
 };

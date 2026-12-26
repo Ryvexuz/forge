@@ -9,8 +9,10 @@ world
   sky-top 0.12 0.28 0.62
   sky-horizon 0.62 0.72 0.82
   sky-ambient 0.34
+  bounce 1
   sun -0.55 -0.62 0.42 color 1 0.9 0.74 intensity 2.4 shadows
   fog 0.6 0.69 0.76 density 0.0022 start 30
+  mist 0.005 height 6
   navigation radius 0.4 height 1.8 climb 0.4 slope 45
 
 terrain

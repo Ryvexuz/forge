@@ -526,6 +526,13 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
+    out.mist = picture.mist.map(|mist| gpu::scene::Mist {
+        density: mist.density,
+        height: (mist.height > 0.0).then_some(mist.height),
+        floor: mist.floor,
+        color: mist.color,
+        forward: mist.forward,
+    });
     let finishing = picture.finishing;
     out.post = Post {
         exposure: finishing.exposure,

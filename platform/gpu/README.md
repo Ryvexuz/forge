@@ -178,6 +178,25 @@ The yard of the Foundry at night has more than a hundred of them. The 32 that ma
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
 11 ms.
 
+## Light in the air
+
+With `Environment::mist` the air scatters some of the light in it to the eye: beams under spots and through
+windows, with the shadows that things cast in them, a glow around lamps, and a room that gets paler with
+distance. The view is cut into 128 × 72 columns and 64 slices, thin near the eye and thick at 128 metres. A
+compute pass finds for each cell what it scatters, of the sun, of all lamps and what glows, and of the light
+around that probes know. A second one adds that up along the view, and everything that is drawn looks up
+one place in the result (Wronski 2014, "Volumetric fog and lighting"). Half of the cells get a look in each frame, at
+another place within them each time, and go on with what the frames before have found.
+
+- Even light, a lamp and the sun are within 1.5 % of adding the light up along the ray.
+- What an eye that walks by at 1.8 m/s sees is within 4 % of what it sees when it stands.
+- Cells behind walls are left out.
+- On a Radeon 740M eight lamps with shadows that all reach the whole view take 1.8 ms at `high`, 1.2 ms at
+  `medium` and 0.6 ms at `low`, whatever the size of the picture.
+- Light is scattered once. Mist does not take light from what lamps shine on, only from what the eye sees, and
+  probes do not know about it.
+- Shadows of things thinner than a cell, about a hundredth of the picture, are soft.
+
 ## Corners, and small things in the sun
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`

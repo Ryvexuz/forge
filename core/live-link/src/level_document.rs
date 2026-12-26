@@ -137,6 +137,7 @@ pub struct WorldSettings {
     pub sky: Sky,
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
+    pub mist: Option<Mist>,
     /// `None` keeps the whole level loaded.
     pub parts: Option<Parts>,
     /// Groups of entities that scripts switch on and off, and whether they are on at the start.
@@ -189,6 +190,7 @@ impl Default for WorldSettings {
             sky: Sky::default(),
             sun: Some(Sun::default()),
             fog: None,
+            mist: None,
             parts: None,
             layers: BTreeMap::new(),
             remember: false,
@@ -245,6 +247,32 @@ impl Default for Sun {
             color: [1.0, 0.96, 0.9],
             intensity: 3.0,
             shadows: true,
+        }
+    }
+}
+
+/// Fine drops or dust in the air, in which the light of lamps and the sun can be seen on its way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mist {
+    /// Share of light lost per metre at the floor.
+    pub density: f32,
+    /// Metres above the floor at which a third of it is left. Zero for the same everywhere.
+    pub height: f32,
+    pub floor: f32,
+    /// What is left of the light that it scatters.
+    pub color: [f32; 3],
+    /// How much of the light goes on the way it came rather than to all sides, below one.
+    pub forward: f32,
+}
+
+impl Default for Mist {
+    fn default() -> Self {
+        Self {
+            density: 0.02,
+            height: 0.0,
+            floor: 0.0,
+            color: [1.0; 3],
+            forward: 0.5,
         }
     }
 }

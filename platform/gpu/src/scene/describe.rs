@@ -470,6 +470,35 @@ pub struct Fog {
     pub falloff: f32,
 }
 
+/// Air that sends some of the light in it to the eye: beams under lamps and through windows, and a soft
+/// glow around what is bright. It is known up to 128 metres from the eye, so for the distance there is
+/// [`Fog`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mist {
+    /// Share of the light that a metre of it takes, at the floor. Smoky rooms have 0.05, a damp night 0.01.
+    pub density: f32,
+    /// Metres above the floor at which a third of it is left, or nothing if it is the same everywhere.
+    pub height: Option<f32>,
+    pub floor: f32,
+    /// What is left of light that it scatters: white for water, darker for smoke.
+    pub color: [f32; 3],
+    /// How much of the light goes on the way it came rather than to all sides, below one. Lamps behind
+    /// the mist shine through it by that.
+    pub forward: f32,
+}
+
+impl Default for Mist {
+    fn default() -> Self {
+        Self {
+            density: 0.02,
+            height: None,
+            floor: 0.0,
+            color: [1.0; 3],
+            forward: 0.5,
+        }
+    }
+}
+
 /// How light of any strength becomes a colour that a screen can show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
@@ -511,6 +540,8 @@ pub struct Environment {
     /// before this one. What is not in that, and with zero everything, they mirror as the light around
     /// or the sky.
     pub mirrors: f32,
+    /// Fine drops or dust in the air, in which light can be seen on its way.
+    pub mist: Option<Mist>,
 }
 
 impl Default for Environment {
@@ -559,6 +590,7 @@ impl Default for Environment {
             wind: [0.8, 0.5],
             bounce: 0.0,
             mirrors: 0.0,
+            mist: None,
         }
     }
 }
@@ -899,6 +931,9 @@ pub struct Quality {
     /// How many small things that glow light what is around them as lamps do, where light bounces. The
     /// others give no light, those that matter least in the picture first.
     pub glows: u32,
+    /// Cells across the picture in which light in the air is worked out, see [`Environment::mist`]. With
+    /// zero none is seen.
+    pub mist: u32,
 }
 
 impl Quality {
@@ -914,6 +949,7 @@ impl Quality {
         bounce: 0,
         mirrors: 0,
         glows: 0,
+        mist: 64,
     };
     pub const MEDIUM: Self = Self {
         soft_shadows: false,
@@ -927,6 +963,7 @@ impl Quality {
         bounce: 96,
         mirrors: 0,
         glows: 12,
+        mist: 96,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -938,6 +975,7 @@ impl Quality {
         bounce: 192,
         mirrors: 64,
         glows: 32,
+        mist: 128,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
@@ -946,6 +984,7 @@ impl Quality {
         bounce: 512,
         mirrors: 128,
         glows: 96,
+        mist: 160,
         ..Self::HIGH
     };
     /// Names for menus, from the fastest on.

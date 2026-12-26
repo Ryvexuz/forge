@@ -158,6 +158,7 @@ impl Layouts {
                     image(D2),
                     texture(float(false), D2, false),
                     image(D2),
+                    image(D3),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -346,7 +347,20 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 26] = [
+pub(super) const SHADERS: [(&str, &str); 28] = [
+    ("mist deep", wgsl!("mist_deep.wgsl")),
+    (
+        "mist",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "mist.wgsl"
+        ),
+    ),
     (
         "scene",
         wgsl!(
