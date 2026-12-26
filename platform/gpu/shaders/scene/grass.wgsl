@@ -17,6 +17,8 @@ struct Job {
 // drawn first: what that hides costs next to nothing.
 @group(3) @binding(1) var<storage, read_write> draws: array<atomic<u32>, 32>;
 @group(3) @binding(2) var<uniform> job: Job;
+// From trodden.rs: which way grass lies and how far down, how high what lies on it was, and when.
+@group(3) @binding(3) var trodden: texture_2d<f32>;
 
 // Half the width of a blade at a distance, in pixels: there are as many as that leaves room for.
 const WIDE: f32 = 1.1;
@@ -72,6 +74,20 @@ fn in_view(center: vec3<f32>, radius: f32) -> bool {
     return all(at <= wide * widened(max(away, 0.0)) + slack);
 }
 
+// Which way grass is pushed over and how far, from 0 to 1.
+fn lying_at(root: vec3<f32>, tall: f32) -> vec2<f32> {
+    let cell = vec2<i32>(floor(root.xz / 0.125));
+    let found = textureLoad(trodden, cell & vec2<i32>(511), 0);
+    let since = g.eye.w - found.w;
+    // It stays down for a moment, and gets up slowly at first and at last.
+    let down = select(0.0, 1.0 - smoothstep(0.5, 9.0, since), since >= 0.0);
+    let gap = found.z - root.y;
+    if (down <= 0.0 || gap > tall || gap < -1.0) {
+        return vec2<f32>(0.0);
+    }
+    return found.xy * (down * (1.0 - clamp(gap / max(tall, 0.01), 0.0, 1.0)));
+}
+
 @compute @workgroup_size(64)
 fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= job.count) {
@@ -124,6 +140,10 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     let least = min(LEAST * pixel / half_width, 1.0);
     half_width = half_width / (sqrt(1.0 - least * least) + least * asin(least));
     let own = shape.x * 6.2832;
+    let lying = lying_at(root, tall);
+    let pushed = length(lying);
+    // How much the ground rises along x and z.
+    let slope = vec2<f32>(vec2<u32>(roots[at + 4u] >> 24u, roots[at + 4u] >> 28u) & vec2<u32>(15u)) / 7.0 - 1.0;
     for (var i = 0u; f32(i) < min(many + 0.2, job.most); i = i + 1u) {
         let luck = dice(vec3<u32>(roots[at], roots[at + 2u], i));
         let more = dice(vec3<u32>(roots[at + 2u], i, roots[at]));
@@ -139,8 +159,14 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
         let height = tall * there * select(0.6 + 0.5 * luck.z, 1.0, i == 0u) + deep;
         // Away from the middle of the tuft, each a little differently.
         let away = tuft.xy + off + vec2<f32>(cos(own + turn), sin(own + turn)) * (0.35 * TUFT);
-        let yaw = atan2(-away.x, away.y);
-        let leans = mix(0.1, 0.8, more.y * more.y) + 0.25 * abs(shape.z * 2.0 - 1.0);
+        let way = mix(normalize(away + vec2<f32>(1e-5, 0.0)), lying / max(pushed, 1e-5), pushed);
+        let yaw = atan2(-way.x, way.y);
+        let itself = min(mix(0.1, 0.8, more.y * more.y) + 0.25 * abs(shape.z * 2.0 - 1.0), 1.0);
+        let leans = mix(itself, LIES, pushed);
+        // Wind moves it less and less, up to where it lies.
+        let still = clamp(pushed * (LIES - itself) / (1.02 - itself), 0.0, 1.0);
+        let along = 0.5 + 0.5 * clamp(dot(slope, normalize(way)), -1.0, 1.0);
+        let bends = select(shape.y * (1.0 - still), along, leans > 1.02);
         // Some are dry.
         let dry = mix(vec3<f32>(1.0), vec3<f32>(1.12, 1.02, 0.86), more.z * more.z);
         let shade = 0.86 + 0.24 * luck.z;
@@ -153,7 +179,7 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
         let foot_bits = bitcast<vec3<u32>>(foot);
         blades[job.first[ring / 4u][ring % 4u] + place] = array<u32, 8>(
             foot_bits.x, foot_bits.y, foot_bits.z,
-            pack4x8unorm(vec4<f32>(fract(yaw / 6.2832 + 1.0), shape.y, 0.5 + 0.5 * min(leans, 1.0), sun)),
+            pack4x8unorm(vec4<f32>(fract(yaw / 6.2832 + 1.0), bends, 0.5 * leans, sun)),
             pack4x8unorm(vec4<f32>(tint.rgb * sqrt(dry * shade), 1.0)),
             pack2x16float(vec2<f32>(height, half_width * (0.75 + 0.5 * luck.y))),
             ambient, lit);

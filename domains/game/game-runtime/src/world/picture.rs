@@ -8,7 +8,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::{Camera, Fog, LightKind, Look, Mist, Sky, Sun};
+use live_link::level_document::{Body, Camera, Collider, Fog, LightKind, Look, Mist, Sky, Sun};
 use vfx::Running;
 
 use super::decals::{ShownDecal, ShownTrack, hung};
@@ -19,7 +19,7 @@ use super::look::lit;
 use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
-use gpu::scene::Paint;
+use gpu::scene::{Paint, Press};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -152,6 +152,8 @@ pub struct Picture<'a> {
     /// What wheels and feet leave behind.
     pub tracks: Vec<ShownTrack<'a>>,
     pub finishing: Finishing,
+    /// What pushes over the grass it stands on.
+    pub presses: Vec<Press>,
 }
 
 /// From a place, along the way it faces, with a usual lens.
@@ -234,6 +236,36 @@ impl World {
         let vehicles = all.filter(|(_, thing)| thing.components.vehicle.is_some());
         let parts = vehicles.flat_map(|(id, _)| self.entities.subtree(id));
         parts.filter(|&id| self.animation(id).is_none()).collect()
+    }
+
+    /// The bottoms of all that moves by itself or falls, and of wheels, as far away as grass gives way.
+    fn presses(&self, part: f32, eye: Vec3) -> Vec<Press> {
+        const REACH_M: f32 = 32.0;
+        let terrain = self.level.document.terrain.as_ref();
+        if terrain.is_none_or(|terrain| terrain.plants.is_empty()) {
+            return Vec::new();
+        }
+        let all = self.entities.iter().flat_map(|(id, thing)| {
+            let at = thing.drawn(part);
+            let away = at.translation - eye;
+            if away.x.hypot(away.z) > REACH_M || self.is_hidden(id) {
+                return Vec::new();
+            }
+            if let Some(wheel) = &thing.components.wheel {
+                let size = at.scale.y.abs().max(at.scale.z.abs());
+                let down = Vec3::Y * (wheel.radius * size);
+                return vec![(at.translation - down, 0.5 * wheel.radius * size)];
+            }
+            let collider = thing.components.collider.as_ref();
+            let moves =
+                |c: &&Collider| matches!(c.body, Body::Dynamic { .. } | Body::Character { .. });
+            (collider.filter(moves)).map_or_else(Vec::new, |c| self.underside(c, at))
+        });
+        all.map(|(at, radius)| Press {
+            at: at.to_array(),
+            radius,
+        })
+        .collect()
     }
 
     /// Where the picture is taken from: the camera of a cutscene, or that of the game.
@@ -421,6 +453,7 @@ impl Game {
             decals,
             tracks,
             finishing: world.sight.now(),
+            presses: world.presses(part, view.eye),
         }
     }
 }

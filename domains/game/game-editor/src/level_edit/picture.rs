@@ -91,6 +91,7 @@ impl LevelEditor {
             decals: Vec::new(),
             tracks: Vec::new(),
             finishing: Finishing::default(),
+            presses: Vec::new(),
         })
     }
 }

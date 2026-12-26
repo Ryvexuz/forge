@@ -312,8 +312,7 @@ fn blade_out(index: u32, in: BladeIn) -> BladeOut {
     let vertex = blade_vertex(index, blade_rows);
     let lean = blade_lean(in.root, in.shape, g.eye.w);
     let across = blade_across(in.shape);
-    let along = vec3<f32>(lean.x * 2.0 * vertex.x, 1.0 - 0.5 * vertex.x * dot(lean, lean),
-        lean.z * 2.0 * vertex.x);
+    let along = blade_along(in.shape, vertex.x, lean);
     var out: BladeOut;
     out.world = blade_at(in.root, in.shape, in.size, vertex, lean);
     out.clip = g.view_proj * vec4<f32>(out.world, 1.0);
