@@ -2193,6 +2193,8 @@ dependencies = [
  "vfx",
  "viewport-tools",
  "window-input",
+ "words",
+ "words-screen",
 ]
 
 [[package]]
@@ -2376,6 +2378,7 @@ dependencies = [
  "live-link",
  "preview-stage",
  "studio-ui",
+ "words",
 ]
 
 [[package]]
@@ -3314,6 +3317,7 @@ dependencies = [
  "studio-ui",
  "vfx",
  "viewport-tools",
+ "words",
 ]
 
 [[package]]
@@ -5442,6 +5446,15 @@ name = "words"
 version = "0.1.0"
 dependencies = [
  "foundation",
+]
+
+[[package]]
+name = "words-screen"
+version = "0.1.0"
+dependencies = [
+ "game-runtime",
+ "studio-ui",
+ "words",
 ]
 
 [[package]]

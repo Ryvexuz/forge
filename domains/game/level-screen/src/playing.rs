@@ -3,7 +3,7 @@
 //! The game works on a copy. Whatever it does, the level in the editor stays.
 
 use game_editor::session::Session;
-use game_runtime::world::{Game, GameOptions, STEP, Speaker};
+use game_runtime::world::{Game, GameOptions, LanguageChoice, STEP, Speaker};
 use game_script::LogLevel;
 use studio_ui::egui::{Context, CursorGrab, EventFilter, StrokeKind, ViewportCommand, ViewportId};
 use studio_ui::input::window_events;
@@ -11,6 +11,7 @@ use studio_ui::{Align2, Id, Palette, Pos2, Rect, Sense, Stroke, TextureId, Ui};
 use studio_ui::{accesskit, theme};
 use window_input::desktop::DesktopEvent;
 use window_input::events::EventKind;
+use words::Language;
 
 use crate::messages::Messages;
 use crate::view::whole;
@@ -76,12 +77,15 @@ impl Playing {
     pub fn start(
         session: &mut Session,
         sound: bool,
+        language: Option<&Language>,
         messages: &mut Messages,
     ) -> Result<Self, String> {
+        let language = language.map(|language| LanguageChoice::just(language.as_str()));
         // As a player's computer runs it: files are read and surfaces built
         // beside the game's steps, which wait for neither.
         let game = session.play(GameOptions {
             smooth: true,
+            language: language.transpose()?.unwrap_or_default(),
             ..GameOptions::default()
         })?;
         let speaker = match sound.then(Speaker::live) {
@@ -109,6 +113,11 @@ impl Playing {
     /// The game, and for how many seconds it has run.
     pub fn game(&self) -> (&Game, f32) {
         (&self.game, self.seconds as f32)
+    }
+
+    /// Shows another language from now on, as if the player had chosen it.
+    pub fn set_language(&mut self, language: &Language) -> Result<(), String> {
+        self.game.set_language(Some(language.as_str()))
     }
 
     /// Show the picture of the game and let time pass. `false` once the player

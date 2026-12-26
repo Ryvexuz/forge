@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use asset_db::catalog::{Details, Format, JsonReferences, NewFile};
 use live_link::level_document::LevelFormat;
+use words::Table;
 
 /// Everything a game project is made of, for [`asset_db::catalog::Catalog::open`].
 pub fn formats(root: &Path) -> Vec<Arc<dyn Format>> {
@@ -28,8 +29,51 @@ pub fn formats(root: &Path) -> Vec<Arc<dyn Format>> {
             &["sound", "path", "stinger"],
             Some(root.to_path_buf()),
         ),
+        Arc::new(Languages),
         Arc::new(Scripts),
     ]
+}
+
+/// The texts of a language, which name its fonts by their paths in the project.
+struct Languages;
+
+impl Format for Languages {
+    fn extensions(&self) -> &[&str] {
+        &[words::ENDING]
+    }
+
+    fn read(&self, _path: &str, file: &mut File) -> Result<Details, String> {
+        let mut text = String::new();
+        file.take(words::MAX_FILE_BYTES as u64 + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let table = Table::from_json(&text)?;
+        let mut details = Details::default();
+        details.number("texts", table.texts.len() as f64);
+        details.uses = table.fonts;
+        Ok(details)
+    }
+
+    fn relink(
+        &self,
+        _from: &str,
+        _to: &str,
+        data: &[u8],
+        files: &dyn Fn(&str) -> Option<NewFile>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let text = std::str::from_utf8(data).map_err(|_| "the file is not UTF-8")?;
+        let old = Table::from_json(text)?;
+        let mut new = old.clone();
+        for font in &mut new.fonts {
+            if let Some(moved) = files(font) {
+                *font = moved.path;
+            }
+        }
+        if new == old {
+            return Ok(None);
+        }
+        Ok(Some(new.to_json()?.into_bytes()))
+    }
 }
 
 const MAX_SCRIPT: u64 = 16 * 1024 * 1024;
@@ -239,6 +283,27 @@ mod tests {
         "#;
         assert_eq!(names(text), ["lib/a", "./b.luau", "../c", "d"]);
         assert_eq!(names("require(\"unfinished"), [""; 0]);
+    }
+
+    #[test]
+    fn languages_follow_their_fonts() {
+        let mut table = Table::new(words::Language::new("ja").unwrap());
+        table.set("start", "始める", Some("Start")).unwrap();
+        table.fonts = vec!["fonts/kana.ttf".into(), "fonts/kanji.otf".into()];
+        let text = table.to_json().unwrap();
+        let moved = |old: &str| {
+            (old == "fonts/kanji.otf").then(|| NewFile {
+                path: "art/fonts/kanji.otf".to_owned(),
+                content: None,
+            })
+        };
+        let path = "words/ja.bswords";
+        let new = Languages.relink(path, path, text.as_bytes(), &moved);
+        let new = String::from_utf8(new.unwrap().unwrap()).unwrap();
+        table.fonts[1] = "art/fonts/kanji.otf".into();
+        assert_eq!(Table::from_json(&new).unwrap(), table);
+        let none = Languages.relink(path, path, new.as_bytes(), &moved);
+        assert_eq!(none.unwrap(), None);
     }
 
     #[test]

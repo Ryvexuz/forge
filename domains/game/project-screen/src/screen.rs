@@ -758,6 +758,7 @@ impl ProjectScreen {
         };
         match (FileKind::of(&path), asset_kind(&path)) {
             (FileKind::Level, _) => Some(Pick::Level(path)),
+            (FileKind::Texts, _) => Some(Pick::Edit(path)),
             (
                 _,
                 Some(

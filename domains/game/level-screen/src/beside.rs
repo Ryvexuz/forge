@@ -1,8 +1,9 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects and menus.
+//! panel: animation graphs, sound banks, particle effects, menus and texts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use effect_screen::EffectScreen;
 use game_editor::session::Session;
@@ -12,6 +13,8 @@ use menu_screen::{Available, MenuScreen};
 use preview_stage::{Scene, Sheet};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
+use words::Book;
+use words_screen::{FOLDER, WordsScreen};
 
 use crate::graphs;
 use crate::inspector::Files;
@@ -24,6 +27,8 @@ pub enum Editor {
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
     Menu(Box<MenuScreen>),
+    /// Of all languages at once.
+    Words(Box<WordsScreen>),
 }
 
 /// Calls the same function of every kind of editor.
@@ -34,12 +39,17 @@ macro_rules! each {
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
             Editor::Menu($screen) => $call,
+            Editor::Words($screen) => $call,
         }
     };
 }
 
 impl Editor {
     fn open(session: &Session, path: &str) -> Result<Self, String> {
+        if path == FOLDER {
+            let screen = WordsScreen::open(session.root(), session.path())?;
+            return Ok(Self::Words(Box::new(screen)));
+        }
         Ok(match kind_of(path) {
             Some(AssetKind::Animation) => {
                 let mut screen = GraphScreen::open(session.root(), path)?;
@@ -87,7 +97,7 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) => None,
+            Self::Bank(_) | Self::Menu(_) | Self::Words(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
         }
     }
@@ -120,6 +130,9 @@ pub fn path_of(panel: &str) -> Option<&str> {
 }
 
 pub fn icon_of(path: &str) -> Icon {
+    if path == FOLDER {
+        return Icon::Letter;
+    }
     kind_of(path).map_or(Icon::File, crate::inspector::file_icon)
 }
 
@@ -169,6 +182,14 @@ impl Beside {
         Ok(())
     }
 
+    /// The texts of the game, if they are open.
+    pub fn words(&self) -> Option<&Arc<Book>> {
+        match self.open.get(FOLDER)? {
+            Editor::Words(words) => Some(words.book()),
+            _ => None,
+        }
+    }
+
     /// What there is to see in the small 3D views of this frame.
     pub fn scenes(&self) -> impl Iterator<Item = (&str, Scene<'_>)> {
         self.showing.iter().filter_map(|path| {
@@ -214,7 +235,15 @@ impl Beside {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, path: &str, session: &Session, files: &Files) {
+    /// `words` are the texts of the game.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        session: &Session,
+        files: &Files,
+        words: &Arc<Book>,
+    ) {
         let Some(editor) = self.open.get_mut(path) else {
             return;
         };
@@ -223,11 +252,13 @@ impl Beside {
         self.showing.insert(path.to_owned());
         ui.push_id(path, |ui| match editor {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
+            Editor::Words(words) => words.show(ui, of(AssetKind::Font)),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
             Editor::Menu(menu) => {
                 let available = Available {
                     pictures: of(AssetKind::Texture),
                     fonts: of(AssetKind::Font),
+                    words: Some(words),
                 };
                 menu.show(ui, available, picture);
             }

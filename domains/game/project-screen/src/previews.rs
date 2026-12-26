@@ -10,10 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use asset_db::catalog::{Catalog, Entry};
 use foundation::sha256::Sha256Hasher;
+use game_runtime::world::WORDS_FOLDER;
 use gpu::GpuContext;
 use studio_ui::controls::grid::Picture;
 use studio_ui::egui::{ColorImage, TextureOptions};
@@ -104,7 +106,11 @@ impl Depends {
                 let unseen = [Animation, Level, Menu, Script, Sound, SoundBank];
                 !unseen.contains(&FileKind::of(path))
             };
-            for used in catalog.everything_used_by(&[&entry.path]) {
+            // A menu can show texts of the game.
+            let texts = (catalog.inside(WORDS_FOLDER).iter())
+                .filter(|_| FileKind::of(&entry.path) == FileKind::Menu)
+                .filter(|file| FileKind::of(&file.path) == FileKind::Texts);
+            for used in (catalog.everything_used_by(&[&entry.path]).into_iter()).chain(texts) {
                 if used.path != entry.path && shows(&used.path) {
                     add(used.path.as_bytes());
                     add(&used.bytes.to_le_bytes());
@@ -171,6 +177,7 @@ pub struct Previews {
     made: Receiver<Made>,
     /// For the threads, until they start.
     results: Option<Sender<Made>>,
+    drawer: Option<JoinHandle<()>>,
     files: HashMap<String, Known>,
     /// Of files that were asked for, until the project changes.
     depends: RefCell<HashMap<String, Depends>>,
@@ -195,6 +202,7 @@ impl Previews {
             }),
             made,
             results: Some(results),
+            drawer: None,
             files: HashMap::new(),
             depends: RefCell::default(),
             kept: HashMap::new(),
@@ -321,13 +329,13 @@ impl Previews {
         }
     }
 
-    fn start(&self, results: &Sender<Made>) {
+    fn start(&mut self, results: &Sender<Made>) {
         for _ in 0..READERS {
             let (shared, results) = (self.shared.clone(), results.clone());
             std::thread::spawn(move || read_files(&shared, &results));
         }
         let (shared, results) = (self.shared.clone(), results.clone());
-        std::thread::spawn(move || draw_files(&shared, &results));
+        self.drawer = Some(std::thread::spawn(move || draw_files(&shared, &results)));
     }
 
     /// Take over finished pictures, a few in each frame.
@@ -410,6 +418,24 @@ impl Drop for Previews {
     fn drop(&mut self) {
         self.shared.state().quit = true;
         self.shared.more.notify_all();
+        // The driver of the graphics card crashes if the program ends while a thread uses it.
+        if let Some(drawer) = self.drawer.take() {
+            let _ = drawer.join();
+        }
+    }
+}
+
+/// Does nothing for `time`, or until the previews are not needed any more.
+fn rest(shared: &Shared, time: Duration) {
+    let until = Instant::now() + time;
+    let mut state = shared.state();
+    while !state.quit {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let waited = shared.more.wait_timeout(state, left);
+        state = waited.unwrap_or_else(PoisonError::into_inner).0;
     }
 }
 
@@ -564,7 +590,7 @@ fn draw_files(shared: &Shared, results: &Sender<Made>) {
         };
         finish(shared, results, job, Some(made));
         // The graphics card is for the 3D view first. This leaves it at least half of the time.
-        std::thread::sleep(begin.elapsed().min(Duration::from_secs(1)));
+        rest(shared, begin.elapsed().min(Duration::from_secs(1)));
     }
 }
 

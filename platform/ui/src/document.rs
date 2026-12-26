@@ -31,6 +31,17 @@ pub trait Format {
 
     /// What is wrong, for people.
     fn words(error: &Self::Error) -> String;
+
+    /// What is on the disk now, for [`Format::read`]. A document of several files puts them
+    /// together here.
+    fn load(file: &Path) -> Result<String, String> {
+        fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))
+    }
+
+    /// Puts what [`Format::write`] gave onto the disk. `before` was there last, as far as is known.
+    fn store(file: &Path, text: &str, _before: &str) -> Result<(), String> {
+        write(file, text)
+    }
 }
 
 /// Seconds between looks at whether another program changed the file.
@@ -235,12 +246,12 @@ impl<F: Format> Document<F> {
 
     /// Whether another program changed or removed the file.
     pub fn changed_outside(&self) -> bool {
-        fs::read_to_string(&self.file).ok().as_ref() != Some(&self.text)
+        F::load(&self.file).ok().as_ref() != Some(&self.text)
     }
 
     pub fn save(&mut self) -> Result<(), String> {
         let text = F::write(&self.now).map_err(|e| F::words(&e))?;
-        write(&self.file, &text)?;
+        F::store(&self.file, &text, &self.text)?;
         self.text = text;
         self.saved = self.now.clone();
         self.changed = false;
@@ -408,9 +419,8 @@ impl<F: Format> Document<F> {
 }
 
 fn read<F: Format>(file: &Path) -> Result<(String, F::Content), String> {
-    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
-    let text = fs::read_to_string(file).map_err(|e| shown(&e))?;
-    let content = F::read(&text).map_err(|e| shown(&F::words(&e)))?;
+    let text = F::load(file)?;
+    let content = F::read(&text).map_err(|e| format!("{}: {}", file.display(), F::words(&e)))?;
     Ok((text, content))
 }
 

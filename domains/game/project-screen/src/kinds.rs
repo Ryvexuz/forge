@@ -17,13 +17,14 @@ pub enum FileKind {
     Effect,
     Sequence,
     Menu,
+    Texts,
     Font,
     Part,
     Other,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Picture,
         Self::Model,
         Self::Material,
@@ -36,6 +37,7 @@ impl FileKind {
         Self::Effect,
         Self::Sequence,
         Self::Menu,
+        Self::Texts,
         Self::Font,
         Self::Part,
         Self::Other,
@@ -67,6 +69,7 @@ impl FileKind {
             Self::Effect => "Effect",
             Self::Sequence => "Cutscene",
             Self::Menu => "Menu",
+            Self::Texts => "Texts",
             Self::Font => "Font",
             Self::Part => "CAD part",
             Self::Other => "Other",
@@ -86,7 +89,7 @@ impl FileKind {
             Self::Effect => Icon::Sparks,
             Self::Sequence => Icon::Camera,
             Self::Menu => Icon::Select,
-            Self::Font => Icon::Letter,
+            Self::Texts | Self::Font => Icon::Letter,
             Self::Part => Icon::Object,
             Self::Other => Icon::File,
         }
@@ -111,6 +114,7 @@ impl FileKind {
             Self::Effect => &["bsfx"],
             Self::Sequence => &["bsseq"],
             Self::Menu => &["bsui"],
+            Self::Texts => &["bswords"],
             Self::Font => &["ttf", "otf", "ttc", "woff2"],
             Self::Part => &["step", "stp", "iges", "igs", "brep"],
             Self::Other => &[],

@@ -25,6 +25,8 @@ studio-ui = { path = "../../../platform/ui" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 window-input = { path = "../../../platform/window-input" }
+words = { path = "../../../platform/words" }
+words-screen = { path = "../words-screen" }
 
 [dev-dependencies]
 game-ui = { path = "../../../platform/game-ui" }

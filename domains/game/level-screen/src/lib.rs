@@ -23,8 +23,10 @@ use studio_ui::controls::palette::CommandPalette;
 use studio_ui::controls::text::TextField;
 use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::toolbar;
+use studio_ui::egui;
 use studio_ui::{
-    CentralPanel, CommandSet, Context, Frame, Icon, Margin, Palette, Panel, RichText, TextureId, Ui,
+    CentralPanel, CommandSet, Context, Frame, Icon, Margin, Palette, Panel, RichText, TextureId,
+    Ui, theme, vec2,
 };
 use viewport_tools::{Mode, Side, Space};
 
@@ -41,6 +43,7 @@ mod navigation;
 mod outline;
 mod playing;
 mod stage;
+mod texts;
 mod view;
 
 pub use stage::Stage;
@@ -54,6 +57,7 @@ use messages::Messages;
 use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
+use texts::Texts;
 use view::{Seen, ViewPanel};
 
 const OBJECTS: &str = "objects";
@@ -170,6 +174,7 @@ pub struct LevelScreen {
     playing: Option<Playing>,
     messages: Messages,
     beside: Beside,
+    texts: Texts,
     burning: Burning,
     /// Whether games may be heard.
     pub sound: bool,
@@ -199,6 +204,7 @@ struct Panels<'a> {
     playing: &'a mut Option<Playing>,
     messages: &'a mut Messages,
     beside: &'a mut Beside,
+    texts: &'a Texts,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
 }
@@ -206,6 +212,9 @@ struct Panels<'a> {
 impl DockContent for Panels<'_> {
     fn title(&self, panel: &str) -> String {
         if let Some(path) = beside::path_of(panel) {
+            if path == words_screen::FOLDER {
+                return "Texts".into();
+            }
             return file_name(Path::new(path));
         }
         match panel {
@@ -263,7 +272,8 @@ impl DockContent for Panels<'_> {
         }
         if let Some(path) = beside::path_of(panel) {
             let files = self.files.by_kind();
-            self.beside.show(ui, path, self.session, files);
+            let words = self.texts.book();
+            self.beside.show(ui, path, self.session, files, words);
             return;
         }
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
@@ -302,6 +312,7 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            texts: Texts::new(session.root()),
             session,
             viewport: Viewport::default(),
             commands: commands::all(),
@@ -397,9 +408,10 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph, a sound bank or a particle effect of the
+    /// Open an animation graph, a sound bank, a particle effect, a menu or the texts of the
     /// project in a panel.
     pub fn open_file(&mut self, path: &str) {
+        let path = texts::opened_as(path);
         match self.beside.open(&self.session, path) {
             Ok(()) => {
                 // New panels go beside the active one, and this one is large.
@@ -450,6 +462,7 @@ impl LevelScreen {
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.watch(&ctx);
+        self.texts.update(&ctx, self.beside.words());
         self.refresh();
         let mut picked = self.shortcuts(&ctx);
 
@@ -464,7 +477,21 @@ impl LevelScreen {
         });
         Panel::top("level tools").frame(bar(1)).show(ui, |ui| {
             let items = &commands::TOOLBAR;
-            picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
+            ui.horizontal(|ui| {
+                let room = (ui.available_width() - self.texts.room()).max(0.0);
+                let size = vec2(room, theme::size::BAR - 2.0);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_width((room - theme::space::S).max(0.0));
+                    picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
+                });
+                if self.texts.show(ui)
+                    && let (Some(game), Some(language)) = (&mut self.playing, self.texts.language())
+                    && let Err(error) = game.set_language(language)
+                {
+                    self.messages.add(LogLevel::Error, error);
+                }
+            });
         });
         Panel::bottom("level status").frame(bar(3)).show(ui, |ui| {
             let text = self.status();
@@ -489,6 +516,7 @@ impl LevelScreen {
             playing: &mut self.playing,
             messages: &mut self.messages,
             beside: &mut self.beside,
+            texts: &self.texts,
             game: Ok(true),
         };
         panels.beside.showing.clear();
@@ -597,6 +625,7 @@ impl LevelScreen {
         });
         if came_back {
             self.beside.refresh();
+            self.texts.refresh();
             self.files.rescan(ctx, self.session.root());
         }
         // The files change the level themselves when something in it moves.
@@ -965,6 +994,7 @@ impl LevelScreen {
             "rescan" => self.files.rescan(ctx, self.session.root()),
             "palette" => self.palette.open(),
             "panel_messages" => self.dock.open(MESSAGES),
+            "texts" => self.open_file(words_screen::FOLDER),
             "play" if self.playing.is_some() => self.stop(),
             "play" => self.play(),
             "pause" => {
@@ -987,7 +1017,12 @@ impl LevelScreen {
         self.viewport.cancel(&mut self.session.editor);
         self.messages.clear();
         let session = &mut self.session;
-        match Playing::start(session, self.sound, &mut self.messages) {
+        match Playing::start(
+            session,
+            self.sound,
+            self.texts.language(),
+            &mut self.messages,
+        ) {
             Ok(game) => {
                 self.beside.quiet();
                 let unsaved: Vec<_> = (self.beside.unsaved())
@@ -1020,6 +1055,9 @@ impl LevelScreen {
         if let Err(error) = file.save() {
             self.toasts.push(ToastKind::Error, error);
             return;
+        }
+        if path == words_screen::FOLDER {
+            self.texts.refresh();
         }
         let assets = &self.session.editor.level().assets;
         if clean && assets.values().any(|asset| asset.path == path) {

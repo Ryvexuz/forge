@@ -13,6 +13,7 @@ use game_ui::{
 use preview_stage::Sheet;
 use studio_ui::Context;
 use studio_ui::loading::Library;
+use words::{Book, Language, Reader};
 
 const NAME: &str = "screen";
 /// Room around the picture when all of it shows, in pixels.
@@ -103,6 +104,8 @@ struct Looked {
     playing: bool,
     /// Parts that show how they look in a state.
     state: Option<(String, Vec<u32>)>,
+    words: Arc<Book>,
+    language: Option<Language>,
 }
 
 pub struct Trial {
@@ -120,6 +123,8 @@ pub struct Trial {
     names: BTreeMap<u32, String>,
     pub device: usize,
     pub backdrop: Backdrop,
+    /// What the player reads. None is the source of the texts.
+    pub language: Option<Language>,
     /// Pixels of the panel for one of the device. `None` shows all of it.
     zoom: Option<f32>,
     /// From the middle of the panel to the middle of the picture.
@@ -144,6 +149,7 @@ impl Default for Trial {
             names: BTreeMap::new(),
             device: 0,
             backdrop: Backdrop::default(),
+            language: None,
             zoom: None,
             shift: [0.0; 2],
             panel: [1.0; 2],
@@ -161,6 +167,7 @@ pub struct Now<'a> {
     pub revision: u64,
     pub screen: &'a ScreenDef,
     pub state: Option<(&'a str, &'a [u32])>,
+    pub words: &'a Arc<Book>,
 }
 
 pub fn folder(path: &str) -> &str {
@@ -264,6 +271,8 @@ impl Trial {
         seconds: f32,
     ) {
         self.panel = panel.map(|side| side.round().max(1.0));
+        // It may have been taken out of the game.
+        self.language = self.language.take().filter(|l| now.words.has(l));
         files.pictures.update();
         files.fonts.update();
         let looked = Looked {
@@ -271,6 +280,8 @@ impl Trial {
             files: [files.pictures.version(), files.fonts.version()],
             playing: self.playing,
             state: (now.state).map(|(state, ids)| (state.to_owned(), ids.to_vec())),
+            words: now.words.clone(),
+            language: self.language.clone(),
         };
         if self.looked.as_ref() != Some(&looked) {
             if self.looked.as_ref().is_some_and(|old| old.playing) != self.playing {
@@ -373,6 +384,10 @@ impl Trial {
             }
             Ok(())
         });
+        let reader = Reader::new(now.words.clone(), self.language.clone());
+        for font in now.words.fonts(reader.language()) {
+            wanted.insert((FileUse::Font, font.to_owned()));
+        }
         self.pictures.clear();
         let mut without = BTreeSet::new();
         for (what, path) in wanted {
@@ -406,6 +421,7 @@ impl Trial {
                 }
             }
         }
+        self.ui.set_words(reader);
         // The built-in font is there until the other one is.
         let _ = screen.files_mut(&mut |what, file| {
             if what == FileUse::Font && without.contains(file) {
