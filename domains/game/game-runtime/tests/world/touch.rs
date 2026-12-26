@@ -6,6 +6,7 @@ use game_script::{EntityId, GameHost as _, JointHost as _, Pedals};
 use live_link::land::Land;
 
 use crate::joints::CAR;
+use crate::paint::squares;
 use crate::support::{Folder, position, start, wait};
 
 /// Grass on the left, ice on the right. The sounds are events, which nobody has to have recorded.
@@ -183,4 +184,85 @@ fn large_ground_is_like_its_layers_too() {
             "{way} m, not {wanted}"
         );
     }
+}
+
+/// A slippery surface that a wall, a road or a layer of the ground can wear.
+const SLICK: &str = r#"{ "format": "material", "version": 1,
+    "touch": { "grip": 0.1, "step": "../tick.wav", "hit": "../tick.wav" },
+    "output": { "set": { "color": [0.1, 0.1, 0.1] } } }"#;
+
+/// Asks about a wall, before and after a script has changed what it wears, and about the ground.
+const FEELS: &str = r#"
+local function told(ground)
+    if not ground then return nil end
+    local numbers = string.format("%.1f %.1f", ground.friction, ground.grip)
+    return `{ground.name} {ground.step} {ground.hit} {ground.dust} {numbers}`
+end
+function start()
+    local wall = world.find("Wall")
+    local way = vector.create(0, 0, -1)
+    local function look() print(told(world.raycast(vector.create(0, 1, 5), way, 10).material)) end
+    look()
+    wall:set_material("")
+    look()
+    wall:set_material("slick")
+    look()
+    print(told(world.ground_material(vector.create(30, 0, 30))))
+end
+"#;
+
+#[test]
+fn walls_and_roads_are_like_their_material() {
+    let folder = Folder::new("touch-worn");
+    folder.write("squares.glb", &squares());
+    folder.write("looks/slick.bsmat", SLICK.as_bytes());
+    folder.write("feels.luau", FEELS.as_bytes());
+    folder.write("driver.luau", TYRES.as_bytes());
+    folder.write(
+        "tick.wav",
+        &mediaio::wav::encode_pcm16_wav_bytes(48_000, &[0; 480]),
+    );
+    let files = [
+        ("squares", "squares.glb"),
+        ("slick", "looks/slick.bsmat"),
+        ("feels", "feels.luau"),
+        ("driver", "driver.luau"),
+        ("tick", "tick.wav"),
+    ];
+    let wall = "terrain\n  size 240\n  layer Lake material slick grip 0.2\n\
+                entity 5 \"Wall\"\n  position 0 1 0\n  model squares material slick\n  \
+                collider box 4 2 0.5 static friction 0.7\nentity 6 \"Says\"\n  script feels\n";
+    let mut game = start(&folder.level("worn", &files, wall));
+    wait(&mut game, 2);
+    assert_eq!(
+        said(&mut game),
+        [
+            "slick tick tick nil 0.7 0.1",
+            "nil",
+            "slick tick tick nil 0.7 0.1",
+            // What a layer says itself counts more.
+            "Lake tick tick nil 0.5 0.2",
+        ]
+    );
+    let ways = ["", " material slick"].map(|worn| {
+        let road = format!(
+            "entity 2 \"Road\"\n  position 0 -0.5 0\n  model squares{worn}\n  \
+             collider box 40 1 400 static\n{CAR}"
+        );
+        let mut game = start(&folder.level("road", &files, &road));
+        wait(&mut game, 60);
+        let ahead = Vec3::new(0.0, 0.0, -8.0);
+        game.world_mut().set_velocity(1, ahead).unwrap();
+        let stop = Pedals {
+            brake: 1.0,
+            ..Pedals::default()
+        };
+        game.world_mut().drive(1, stop).unwrap();
+        let from = position(&game, "Car").z;
+        wait(&mut game, 60 * 15);
+        from - position(&game, "Car").z
+    });
+    println!("{ways:?}");
+    assert!((2.5..4.5).contains(&ways[0]), "{ways:?}");
+    assert!((22.0..40.0).contains(&ways[1]), "{ways:?}");
 }

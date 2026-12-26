@@ -1,15 +1,34 @@
 //! What the ground of a level is like to touch, by the layers that it is made of.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use foundation::vec::Vec3;
 use game_physics::{GroundTile, Surface};
 use live_link::land::{Land, LandTile, TILE, TILE_POINTS, TileId};
 use live_link::level_document::{GroundLayer, MAX_GROUND_LAYERS, Terrain};
 
 use super::ground::{Ground, blend, cell_of, surface};
+use super::materials::LoadedMaterial;
 
 /// What touches the ground is no further from it than this, in metres. Trees that stand on it belong
 /// to the same entity.
 const NEAR: f32 = 0.2;
+
+/// The layers of the ground with what their materials say about how they are to touch.
+pub fn felt(
+    terrain: Option<&Terrain>,
+    materials: &BTreeMap<String, Arc<LoadedMaterial>>,
+) -> Vec<GroundLayer> {
+    let mut layers = terrain.map_or_else(Vec::new, |terrain| terrain.layers.clone());
+    for layer in &mut layers {
+        let worn = layer.material.as_ref().and_then(|name| materials.get(name));
+        if let Some(material) = worn {
+            material.fill(layer);
+        }
+    }
+    layers
+}
 
 /// How each layer answers in the physics.
 pub fn surfaces(layers: &[GroundLayer]) -> Vec<Surface> {
@@ -66,18 +85,17 @@ fn cover<'a>(
 }
 
 /// The same for ground that is there as a whole.
-pub fn cover_whole(tile: GroundTile, terrain: &Terrain) -> Result<GroundTile, String> {
+pub fn cover_whole(
+    tile: GroundTile,
+    terrain: &Terrain,
+    layers: &[GroundLayer],
+) -> Result<GroundTile, String> {
     let (columns, shares) = match &terrain.mix {
         Some(mix) => (mix.ncols, &mix.shares[..]),
         None => (0, &[][..]),
     };
-    let each = terrain.layers.len().max(1);
-    cover(
-        tile,
-        &surfaces(&terrain.layers),
-        columns,
-        shares.chunks_exact(each),
-    )
+    let each = layers.len().max(1);
+    cover(tile, &surfaces(layers), columns, shares.chunks_exact(each))
 }
 
 /// The same for a tile of large ground.

@@ -601,8 +601,18 @@ end
 ```
 
 `on_collision` has it in its `hit`, every row of `entity:wheels()` has it, and
-`world.ground_material(entity.position)` tells what a figure walks on, for the sound of its steps. It is
-nil on anything else, such as a wall or a tree, and on ground without layers. Where layers mix, it is the
+`world.ground_material(entity.position)` tells which layer of the ground is there. Whatever wears a
+[material of nodes](../materials/docs/MATERIALS.md#touch) has it too, with the name of the material, the friction
+and bounce of its collider, and the grip, sounds and dust of the material: a wall, a crate or the floor of a
+house. What a figure walks on, for the sound of its steps, is what a ray down from it meets:
+
+```lua
+local below = world.raycast(entity.position, vector.create(0, -1, 0), 1.5, entity)
+local step = below and below.material and below.material.step
+if step then audio.play(step, { at = below.point }) end
+```
+
+It is nil on what has neither, and on ground without layers. Where layers mix, it is the
 one with the largest share, while friction, bounce and grip are mixed in the physics. The name of the
 layer is there as well, for whatever else a game wants to know about it.
 

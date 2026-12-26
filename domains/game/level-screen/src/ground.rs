@@ -406,6 +406,22 @@ impl Ground {
                 })
             });
         }
+        let now = layer.material.as_ref();
+        let mut path = [now.map(|name| asset_path(session.editor.level(), name))];
+        let edit = file_row(rows, "Material", AssetKind::Material, files, &mut path);
+        steps.apply(session, edit, |session, token| {
+            let name = match &path[0] {
+                Some(path) => Some(session.use_file(path, "Material", token)?),
+                None => None,
+            };
+            session.editor.edit_live("Layer Material", token, |tx| {
+                let ground = tx.terrain().as_mut();
+                if let Some(layer) = ground.and_then(|g| g.layers.get_mut(index)) {
+                    layer.material = name;
+                }
+                Ok(())
+            })
+        });
         self.touch_rows(rows, session, steps, files, layer)?;
         let mut gone = false;
         rows.row("", None, |ui, _, _| {

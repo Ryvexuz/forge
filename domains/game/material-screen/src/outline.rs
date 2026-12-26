@@ -138,8 +138,15 @@ fn ready_made(ui: &mut Ui, screen: &mut MaterialScreen) {
         if !button.clicked() {
             continue;
         }
-        let Ok(MaterialFile::Nodes(def)) = MaterialFile::from_json(ready.text) else {
-            continue;
+        // Its pictures and sounds go into the folder of the material.
+        let root = screen.libraries.pictures.root();
+        let def = match ready.bring(&root.join(folder_of(screen.path()))) {
+            Ok(MaterialFile::Nodes(def)) => def,
+            Ok(MaterialFile::Instance(_)) => continue,
+            Err(problem) => {
+                screen.document.problem = Some(problem);
+                continue;
+            }
         };
         screen.document.edit(
             ready.title,

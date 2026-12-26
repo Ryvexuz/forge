@@ -8,7 +8,8 @@ use std::sync::{Arc, Weak};
 use gpu::scene::{
     self as scene, Dress, GraphId, GraphPicture, GraphState, GraphValue, SceneRenderer,
 };
-use materials::{As, Compiled, Fault, MaterialDef, ParameterKind};
+use live_link::level_document::GroundLayer;
+use materials::{As, Compiled, Fault, MaterialDef, ParameterKind, Touch};
 
 /// A material of the level with what it needs.
 #[derive(Debug)]
@@ -18,25 +19,64 @@ pub struct LoadedMaterial {
     pub compiled: Arc<Compiled>,
     /// Asset names, in the order of [`Compiled::pictures`].
     pub pictures: Vec<Option<String>>,
+    /// Its sounds and its dust as asset names.
+    pub touch: Touch,
 }
 
 impl LoadedMaterial {
-    /// `picture` finds the asset for a path as it is in `def`. With `live` no number in a node needs
+    /// `name` finds the asset for a path as it is in `def`. With `live` no number in a node needs
     /// another shader, for somebody who edits them.
     pub fn new(
         def: MaterialDef,
         live: bool,
-        picture: impl Fn(&str) -> Result<String, String>,
+        name: impl Fn(&str) -> Result<String, String>,
     ) -> Result<Self, Fault> {
+        let wrong = |text| Fault { node: None, text };
         let compiled = materials::compile(&def, live)?;
         let pictures = compiled.pictures.iter();
-        let pictures = pictures.map(|of| of.file.as_deref().map(&picture).transpose());
+        let pictures = pictures.map(|of| of.file.as_deref().map(&name).transpose());
         let pictures = pictures.collect::<Result<_, _>>();
+        let named = |file: &Option<String>| file.as_deref().map(&name).transpose();
         Ok(Self {
-            pictures: pictures.map_err(|text| Fault { node: None, text })?,
+            pictures: pictures.map_err(wrong)?,
+            touch: Touch {
+                grip: def.touch.grip,
+                step: named(&def.touch.step).map_err(wrong)?,
+                hit: named(&def.touch.hit).map_err(wrong)?,
+                dust: named(&def.touch.dust).map_err(wrong)?,
+            },
             compiled: Arc::new(compiled),
             def,
         })
+    }
+
+    /// Gives a layer of the ground, or what stands for one, all that it does not say itself about how
+    /// it is to touch.
+    pub fn fill(&self, layer: &mut GroundLayer) {
+        let touch = self.touch.clone();
+        layer.grip = layer.grip.or(touch.grip);
+        for (to, from) in [
+            (&mut layer.step, touch.step),
+            (&mut layer.hit, touch.hit),
+            (&mut layer.dust, touch.dust),
+        ] {
+            *to = to.take().or(from);
+        }
+    }
+
+    /// How the ground lays it, with its pictures. `picture` finds one by its asset name.
+    pub fn laid<'a>(
+        &self,
+        picture: impl Fn(&str) -> Option<GroundPicture<'a>>,
+    ) -> Option<LaidMaterial<'a>> {
+        let laying = self.def.laying()?;
+        let used = || self.compiled.pictures.iter().zip(&self.pictures);
+        let pictures = std::array::from_fn(|i| {
+            let file = Some(&laying.pictures[i]);
+            let found = used().find(|(of, _)| of.file.as_ref() == file)?;
+            picture(found.1.as_deref()?)
+        });
+        Some(LaidMaterial { laying, pictures })
     }
 
     /// Whether a parameter takes so many numbers, or what it has to say about that.
@@ -76,6 +116,21 @@ impl LoadedMaterial {
             ParameterKind::Picture(_) => return None,
         })
     }
+}
+
+/// A picture of a layer of the ground: its file, or what was in one.
+#[derive(Clone, Copy, Debug)]
+pub enum GroundPicture<'a> {
+    File(&'a [u8]),
+    Read(&'a scene::Picture),
+}
+
+/// A material as the ground wears it.
+#[derive(Clone, Debug)]
+pub struct LaidMaterial<'a> {
+    pub laying: materials::Laying,
+    /// Colour, relief, and occlusion with roughness and height.
+    pub pictures: [Option<GroundPicture<'a>>; 3],
 }
 
 /// What a model wears at the moment of a picture.

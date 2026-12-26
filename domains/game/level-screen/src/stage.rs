@@ -14,6 +14,7 @@ use studio_ui::picture::Picture;
 use viewport_tools::View;
 
 use crate::LevelScreen;
+use crate::inspector::asset_path;
 
 /// GPU time for one image. The renderer lowers its resolution to stay below, so
 /// that half of the graphics card stays free.
@@ -369,8 +370,11 @@ impl Stage {
             (None, None) => true,
             _ => false,
         };
+        let mut layers = terrain.iter().flat_map(|terrain| &terrain.layers);
+        let worn = layers.any(|layer| layer.material.is_some());
         let known = old.as_ref().is_some_and(|old| {
             old.terrain == *terrain
+                && (!worn || old.wearing == wearing)
                 && old.pictures.len() == pictures.len()
                 && old.pictures.iter().zip(&pictures).all(|(a, b)| same(a, b))
         });
@@ -378,7 +382,11 @@ impl Stage {
             old.as_ref().and_then(|old| old.terrain.clone())
         } else {
             let file = |name: &str| session.picture(name).map(|bytes| &**bytes);
-            let done = (self.show).set_ground(terrain.as_ref(), file, &mut self.renderer);
+            let done = {
+                let level = session.editor.level();
+                let material = |name: &str| screen.wearing().laid(&asset_path(level, name));
+                (self.show).set_ground(terrain.as_ref(), file, material, &mut self.renderer)
+            };
             self.problems.extend(done.err());
             terrain.clone()
         };

@@ -220,6 +220,67 @@ fn material(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, def: &MaterialDef) {
         }
     });
     inputs(rows, work, def, &def.output, "Result");
+    touch(rows, work, def);
+}
+
+type File = fn(&mut MaterialDef) -> &mut Option<String>;
+
+/// What it is like to step on it or to hit it.
+fn touch(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, def: &MaterialDef) {
+    rows.section("Touch", |rows| {
+        let mut values = [def.touch.grip.is_some()];
+        let edit = rows.toggle("Own tyre grip", &mut values, Some(false));
+        let set = nodes(|def| {
+            def.touch.grip = values[0].then_some(1.0);
+            Ok(())
+        });
+        work.document.apply("Own tyre grip", edit, set);
+        if let Some(grip) = def.touch.grip {
+            let range = Some([0.0, 2.0]);
+            let (edit, now) = numbers(rows, "Tyre grip", &[grip], Some(&[1.0]), range, false);
+            let set = nodes(|def| {
+                def.touch.grip = now.first().copied();
+                Ok(())
+            });
+            work.document.apply("Tyre grip", edit, set);
+        }
+        let slots: [(&str, AssetKind, Icon, File); 3] = [
+            ("Step sound", AssetKind::Sound, Icon::Sound, |def| {
+                &mut def.touch.step
+            }),
+            ("Hit sound", AssetKind::Sound, Icon::Sound, |def| {
+                &mut def.touch.hit
+            }),
+            ("Dust", AssetKind::Effect, Icon::Sparks, |def| {
+                &mut def.touch.dust
+            }),
+        ];
+        for (name, kind, icon, of) in slots {
+            let now = of(&mut def.clone()).take();
+            let files = match kind {
+                AssetKind::Sound => work.files.sounds,
+                _ => work.files.effects,
+            };
+            slot(
+                rows,
+                work,
+                name,
+                now.as_deref(),
+                (kind, icon, files),
+                |file| {
+                    nodes(move |def| {
+                        *of(def) = file;
+                        Ok(())
+                    })
+                },
+            );
+        }
+        note(
+            rows,
+            "Scripts find these where something steps on it or hits it. Without a grip of its own, \
+             tyres hold by the friction of the collider.",
+        );
+    });
 }
 
 // --- Nodes ---------------------------------------------------------------------
@@ -398,24 +459,29 @@ fn picture(
         return;
     }
     let file = Some(now).filter(|now| !now.is_empty());
-    slot(rows, work, option.title, file, |text| {
+    slot(rows, work, option.title, file, pictures(work), |text| {
         set_text(id, option.name, text)
     });
 }
 
-/// A slot for a picture. The file says where it is from its own folder.
+fn pictures<'a>(work: &Work<'a>) -> (AssetKind, Icon, &'a [String]) {
+    (AssetKind::Texture, Icon::Image, work.files.pictures)
+}
+
+/// A slot for a file, such as a picture. The material says where it is from its own folder.
 fn slot<F: FnOnce(&mut MaterialFile) -> Result<(), String>>(
     rows: &mut Rows<'_, '_>,
     work: &mut Work<'_>,
     name: &str,
     now: Option<&str>,
+    (kind, icon, files): (AssetKind, Icon, &[String]),
     set: impl FnOnce(Option<String>) -> F,
 ) {
     let folder = folder_of(work.document.path()).to_owned();
-    let files: Vec<&str> = work.files.pictures.iter().map(String::as_str).collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
     let spec = AssetSpec {
-        kind: AssetKind::Texture.as_str(),
-        icon: Icon::Image,
+        kind: kind.as_str(),
+        icon,
         available: &files,
     };
     // Something outside the project shows as it is written.
@@ -676,13 +742,20 @@ fn of_kind(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, known: &Parameter) {
     let name = known.name.as_str();
     let limits = match &known.kind {
         ParameterKind::Picture(now) => {
-            slot(rows, work, "Picture", now.file.as_deref(), |to| {
-                of_parameter(name, |p| {
-                    if let ParameterKind::Picture(picture) = &mut p.kind {
-                        picture.file = to;
-                    }
-                })
-            });
+            slot(
+                rows,
+                work,
+                "Picture",
+                now.file.as_deref(),
+                pictures(work),
+                |to| {
+                    of_parameter(name, |p| {
+                        if let ParameterKind::Picture(picture) = &mut p.kind {
+                            picture.file = to;
+                        }
+                    })
+                },
+            );
             let shows = [As::Color, As::Data, As::Relief];
             let words = ["Colors", "Numbers", "Relief"];
             let at = shows.iter().position(|shows| *shows == now.shows);
@@ -815,7 +888,7 @@ fn instance_value(
             let inherited = now.file.as_deref().map(|path| relative_uri(&folder, path));
             let shown = own.map(str::to_owned).or(inherited);
             let shown = shown.filter(|file| !file.is_empty());
-            slot(rows, work, name, shown.as_deref(), |to| {
+            slot(rows, work, name, shown.as_deref(), pictures(work), |to| {
                 given(|def| {
                     let to = Value::Text(to.unwrap_or_default());
                     def.values.insert(name.to_owned(), to);

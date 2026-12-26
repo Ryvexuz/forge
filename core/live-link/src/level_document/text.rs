@@ -498,6 +498,9 @@ impl Writer {
                     let _ = write!(line, " {word} {asset}");
                 }
             }
+            if let Some(material) = &layer.material {
+                let _ = write!(line, " material {material}");
+            }
             // Only what is not as usual.
             if layer.friction != GroundLayer::FRICTION {
                 let _ = write!(line, " friction {}", number(layer.friction));
@@ -1714,6 +1717,9 @@ fn ground_line(
             }
             if line.take("normal") {
                 layer.normal = Some(line.name("a texture asset")?);
+            }
+            if line.take("material") {
+                layer.material = Some(line.name("a material asset")?);
             }
             if line.take("friction") {
                 layer.friction = line.parse("a friction")?;

@@ -391,6 +391,8 @@ impl Beside {
                     pictures: of(AssetKind::Texture),
                     models: of(AssetKind::Model),
                     materials: of(AssetKind::Material),
+                    sounds: of(AssetKind::Sound),
+                    effects: of(AssetKind::Effect),
                 };
                 material.show(ui, &files, picture);
             }

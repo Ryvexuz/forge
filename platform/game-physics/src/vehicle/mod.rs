@@ -392,7 +392,9 @@ impl World {
                     slides: Ways::default(),
                     grip: match self.covers.get(&collider) {
                         Some(cover) => cover.at(at.x, at.z).grip,
-                        None => grip_on(known.friction()),
+                        None => (self.owners.get(&collider))
+                            .and_then(|id| self.grips.get(id).copied())
+                            .unwrap_or_else(|| grip_on(known.friction())),
                     },
                 })
             });

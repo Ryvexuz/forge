@@ -22,7 +22,7 @@ use super::floor::Floor;
 use super::game::Game;
 use super::greenery::Greenery;
 use super::marks::Marks;
-use super::materials::{LoadedMaterial, Wardrobe};
+use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
 use super::picture::Picture;
 use super::project::LoadedLevel;
@@ -143,7 +143,11 @@ impl Show {
             terrain.land.clone_from(&level.land);
         }
         let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
-        self.set_ground(terrain.as_ref(), file, renderer)?;
+        let material = |name: &str| {
+            let material = level.materials.get(name)?;
+            material.laid(|name| file(name).map(GroundPicture::File))
+        };
+        self.set_ground(terrain.as_ref(), file, material, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
         }
@@ -360,16 +364,18 @@ impl Show {
 
     /// Shows this ground from now on. Only what differs from the one before is uploaded, so this
     /// can be called for every stroke of a brush. `file` finds the bytes of a layer's picture by
-    /// its asset name. Large ground needs [`Self::follow_ground`] too.
+    /// its asset name, and `material` what a layer wears. Large ground needs [`Self::follow_ground`] too.
     pub fn set_ground<'a>(
         &mut self,
         terrain: Option<&Terrain>,
         file: impl Fn(&str) -> Option<&'a [u8]>,
+        material: impl Fn(&str) -> Option<LaidMaterial<'a>>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
         self.level = None;
         self.greenery.set(terrain, renderer);
-        self.floor.set(terrain, file, renderer, &mut self.notes)
+        self.floor
+            .set(terrain, file, material, renderer, &mut self.notes)
     }
 
     /// Brings large ground and what grows on it to the graphics card where it is seen from `eye`,

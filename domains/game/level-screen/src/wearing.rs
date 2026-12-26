@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use effect_screen::{Pictures, read_picture};
 use game_editor::session::Session;
-use game_runtime::world::{LoadedMaterial, Picture, ShownDress, materials_named};
+use game_runtime::world::{
+    GroundPicture, LaidMaterial, LoadedMaterial, Picture, ShownDress, materials_named,
+};
 use live_link::level_document::AssetKind;
 use material_screen::{MaterialScreen, Materials, placed, read_material};
 use materials::{MaterialDef, MaterialFile};
@@ -94,6 +96,15 @@ impl Wearing {
         known.filter_map(|(path, known)| Some((path.as_str(), known.loaded.as_ref()?)))
     }
 
+    /// What a layer of the ground wears, once its pictures have been read.
+    pub fn laid(&self, path: &str) -> Option<LaidMaterial<'_>> {
+        let material = self.known.get(path)?.loaded.as_ref()?;
+        material.laid(|path| {
+            self.picture(path)
+                .map(|picture| GroundPicture::Read(picture))
+        })
+    }
+
     /// A picture that one of [`Self::loaded`] names, once it has been read.
     pub fn picture(&self, path: &str) -> Option<&Arc<gpu::scene::Picture>> {
         self.shown.get(path)
@@ -166,6 +177,8 @@ impl Wearing {
         } else {
             let models = editor.objects().filter_map(|id| editor.model(id));
             let worn = models.flat_map(|model| model.materials.values());
+            let ground = level.terrain.iter().flat_map(|terrain| &terrain.layers);
+            let worn = worn.chain(ground.filter_map(|layer| layer.material.as_ref()));
             worn.map(|asset| asset_path(level, asset)).collect()
         };
         self.learn(ctx, beside, &paths);

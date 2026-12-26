@@ -14,7 +14,7 @@ use game_script::{
     Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost, MaterialChange,
 };
 use gpu::scene::Paint;
-use live_link::level_document::{self as level, Effect, Light, LightKind};
+use live_link::level_document::{self as level, Effect, GroundLayer, Light, LightKind};
 use vfx::Tuning;
 
 use super::effects::tuning_of;
@@ -508,6 +508,7 @@ impl World {
             } else if outfit.get(part).is_some_and(|worn| worn == material) {
                 outfit.remove(part);
             }
+            self.hold_tyres(entity);
             return Ok(());
         }
         let place = NAMES.iter().position(|known| *known == name);
@@ -897,6 +898,46 @@ impl World {
                 },
             })
             .collect()
+    }
+
+    /// Tells the physics how well tyres hold on a thing by the material that it wears, and on what it
+    /// is a part of.
+    pub(super) fn hold_tyres(&mut self, entity: EntityId) {
+        let mut next = Some(entity);
+        while let Some(id) = next {
+            let Some(known) = self.entities.get(id) else {
+                return;
+            };
+            next = known.parent;
+            if known.components.collider.is_some() {
+                let grip = self.feel_of(id).and_then(|layer| layer.grip);
+                // A material with one that cannot be is not read.
+                let _ = self.bodies.physics.set_grip(id, grip);
+            }
+        }
+    }
+
+    /// What a thing is like to touch by the material of nodes that it wears: the one of its whole
+    /// model, or else the first one. How it slides and throws back is up to its collider.
+    pub(super) fn feel_of(&self, entity: EntityId) -> Option<GroundLayer> {
+        let feels = |id: EntityId| {
+            let model = self.entities.get(id)?.components.model.as_ref()?;
+            let worn = outfit(model, self.looks.outfits.get(&id));
+            let mut worn = worn.into_values().filter(|name| !name.is_empty());
+            let name = worn.next()?;
+            Some((name.to_owned(), self.level.materials.get(name)?))
+        };
+        // The model can be on a part of what has the collider.
+        let (name, material) =
+            feels(entity).or_else(|| self.entities.subtree(entity).into_iter().find_map(feels))?;
+        let mut layer = GroundLayer::new(name);
+        let parts = self.entities.get(entity).map(|entity| &entity.components);
+        if let Some(collider) = parts.and_then(|parts| parts.collider.as_ref()) {
+            layer.friction = collider.friction;
+            layer.bounce = collider.bounce;
+        }
+        material.fill(&mut layer);
+        Some(layer)
     }
 
     /// The parameters of a material that are not as in its file, on one material of a model.

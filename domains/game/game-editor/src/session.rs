@@ -364,11 +364,15 @@ impl Session {
                         let kind = match what {
                             materials::FileUse::Picture => AssetKind::Texture,
                             materials::FileUse::Material => AssetKind::Material,
+                            materials::FileUse::Sound => AssetKind::Sound,
+                            materials::FileUse::Effect => AssetKind::Effect,
                         };
                         let file = (kind, part(&path, &file, kind)?);
                         if !found.contains(&file) {
-                            if kind == AssetKind::Material {
-                                open.push(file.1.clone());
+                            match kind {
+                                AssetKind::Material => open.push(file.1.clone()),
+                                AssetKind::Effect => found.extend(self.needs(kind, &file.1)?),
+                                _ => {}
                             }
                             found.push(file);
                         }

@@ -427,11 +427,16 @@ that shadows show what is in them and bright windows what is behind them. What a
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
-Up to 8 `layer NAME [tile METRES] [color R G B] [roughness R] [texture ASSET] [normal ASSET]` lines
+Up to 8 `layer NAME [tile METRES] [color R G B] [roughness R] [texture ASSET] [normal ASSET] [material ASSET]` lines
 say what the ground is made of. `mix COLUMNS ROWS` is a second grid, which may be finer or coarser
 than the heights. Its `mix-row` lines hold two hexadecimal digits for every layer at every point, in
 the order of the `layer` lines. They add up to 255. Without `mix` the first layer covers everything,
 and without layers the game chooses a look by `surface`.
+
+`material` is a [material of nodes](../../../platform/materials/docs/MATERIALS.md#on-the-ground) with a node
+`surface`. The layer has its pictures, their size and its roughness, and does not repeat. `color` is multiplied
+with it, and where two such layers mix, the higher parts of one stand out of the other, as stones out of
+sand. Its grip, sounds and dust count where the layer has none.
 
 A `layer` line can go on with what the ground is like to touch:
 `[friction F] [bounce B] [grip G] [step SOUND] [hit SOUND] [dust EFFECT]`. `friction` is 0.5 and

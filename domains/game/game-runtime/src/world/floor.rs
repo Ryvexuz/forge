@@ -1,23 +1,37 @@
 //! Draws the ground of a level, small as one grid or large in tiles that come and go.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use foundation::vec::Vec3;
 use gpu::scene::{
-    Ground as Grid, GroundId, GroundLayer as Layer, GroundMix, LoadedTile, Picture, Region,
-    SceneRenderer, TileLoader, WideGround, WideTile, WideTileData,
+    Ground as Grid, GroundId, GroundLayer as Layer, GroundLaying, GroundMix, LoadedTile, Picture,
+    Region, SceneRenderer, TileLoader, WideGround, WideTile, WideTileData,
 };
 use live_link::land::{Land, TileId};
 use live_link::level_document::{GroundLayer, LayerMix, Terrain};
+use materials::Laying;
 
 use super::crew::{Crew, Task};
 use super::ground::Ground;
+use super::materials::{GroundPicture, LaidMaterial};
 
 /// Bytes of tiles that the graphics card may copy per frame.
 const UPLOADS: u64 = 2 << 20;
 
 /// What a layer looks like, to know whether it changed: also which bytes its pictures come from.
-type Seen = (GroundLayer, [Option<(usize, usize)>; 2]);
+type Seen = (GroundLayer, [Option<(usize, usize)>; 3], Option<Laying>);
+
+impl GroundPicture<'_> {
+    /// Where it is, which is another place for another one.
+    fn place(&self) -> (usize, usize) {
+        let bytes = match self {
+            Self::File(bytes) => bytes,
+            Self::Read(picture) => &picture.rgba[..],
+        };
+        (bytes.as_ptr().addr(), bytes.len())
+    }
+}
 
 /// The ground as the renderer has it.
 #[derive(Default)]
@@ -72,31 +86,37 @@ fn plain() -> Picture {
     }
 }
 
+/// What a layer is made of: how its material lays its pictures, and those.
+type Found<'a> = (Option<Laying>, [Option<GroundPicture<'a>>; 3]);
+
 /// Layers with their pictures decoded.
-struct Looks {
+struct Looks<'a> {
     layers: Vec<GroundLayer>,
-    pictures: Vec<[Option<Picture>; 2]>,
+    pictures: Vec<[Option<Cow<'a, Picture>>; 3]>,
+    /// How those with a material are laid.
+    laid: Vec<Option<Laying>>,
     plain: Option<Picture>,
 }
 
-impl Looks {
+impl<'a> Looks<'a> {
     /// Pictures that cannot be read are left out and named in `notes`.
-    fn new<'a>(
-        layers: &[GroundLayer],
-        file: impl Fn(&str) -> Option<&'a [u8]>,
-        notes: &mut Vec<String>,
-    ) -> Self {
-        let mut decode = |name: &Option<String>| {
-            let name = name.as_ref()?;
-            let picture = Picture::from_file(file(name)?);
+    fn new(layers: &[GroundLayer], found: Vec<Found<'a>>, notes: &mut Vec<String>) -> Self {
+        let mut decode = |layer: &GroundLayer, picture: Option<GroundPicture<'a>>| {
+            let bytes = match picture? {
+                GroundPicture::Read(picture) => return Some(Cow::Borrowed(picture)),
+                GroundPicture::File(bytes) => bytes,
+            };
+            let picture = Picture::from_file(bytes).map(Cow::Owned);
             picture
-                .map_err(|e| notes.push(format!("ground picture `{name}`: {e}")))
+                .map_err(|e| notes.push(format!("a picture of the ground `{}`: {e}", layer.name)))
                 .ok()
         };
+        let (laid, pictures): (Vec<_>, Vec<_>) = found.into_iter().unzip();
         Self {
-            pictures: (layers.iter())
-                .map(|layer| [decode(&layer.texture), decode(&layer.normal)])
+            pictures: (layers.iter().zip(pictures))
+                .map(|(layer, pictures)| pictures.map(|picture| decode(layer, picture)))
                 .collect(),
+            laid,
             plain: layers.is_empty().then(plain),
             layers: layers.to_vec(),
         }
@@ -111,15 +131,35 @@ impl Looks {
                 ..Layer::default()
             }];
         }
-        let layers = self.layers.iter().zip(&self.pictures);
+        let layers = self.layers.iter().zip(&self.pictures).zip(&self.laid);
         layers
-            .map(|(layer, [color, normal])| Layer {
-                color: color.as_ref(),
-                normal: normal.as_ref(),
-                tile: layer.tile,
-                tint: layer.color,
-                roughness: layer.roughness,
-                relief: 1.0,
+            .map(|((layer, [color, normal, data]), laid)| {
+                let plain = Layer {
+                    color: color.as_deref(),
+                    normal: normal.as_deref(),
+                    data: data.as_deref(),
+                    tile: layer.tile,
+                    tint: layer.color,
+                    roughness: layer.roughness,
+                    relief: 1.0,
+                    laying: None,
+                };
+                let Some(laid) = laid else {
+                    return plain;
+                };
+                let [across, up] = laid.size;
+                Layer {
+                    tile: across,
+                    tint: std::array::from_fn(|k| layer.color[k] * laid.tint[k]),
+                    relief: laid.relief,
+                    laying: Some(GroundLaying {
+                        up,
+                        cells: laid.cells,
+                        kind: laid.kind,
+                        turned: laid.turned,
+                    }),
+                    ..plain
+                }
             })
             .collect()
     }
@@ -192,11 +232,12 @@ impl Floor {
     }
 
     /// Shows this ground from now on. Where it is like the one before, only what differs is
-    /// uploaded. `file` finds the bytes of a picture by its name.
+    /// uploaded. `file` finds the bytes of a picture by its name, and `material` what a layer wears.
     pub fn set<'a>(
         &mut self,
         terrain: Option<&Terrain>,
         file: impl Fn(&str) -> Option<&'a [u8]>,
+        material: impl Fn(&str) -> Option<LaidMaterial<'a>>,
         renderer: &mut SceneRenderer,
         notes: &mut Vec<String>,
     ) -> Result<(), String> {
@@ -209,17 +250,23 @@ impl Floor {
             self.remove(renderer);
             return Ok(());
         }
-        let bytes = |name: &Option<String>| {
-            let bytes = file(name.as_ref()?)?;
-            Some((bytes.as_ptr().addr(), bytes.len()))
+        let read = |name: &Option<String>| Some(GroundPicture::File(file(name.as_ref()?)?));
+        let found = |layer: &GroundLayer| -> Found<'a> {
+            match layer.material.as_deref().and_then(&material) {
+                Some(LaidMaterial { laying, pictures }) => (Some(laying), pictures),
+                None => (None, [read(&layer.texture), read(&layer.normal), None]),
+            }
         };
-        let layers = terrain.layers.iter();
-        let layers: Vec<Seen> = layers
-            .map(|layer| (layer.clone(), [bytes(&layer.texture), bytes(&layer.normal)]))
+        let found: Vec<Found<'a>> = terrain.layers.iter().map(found).collect();
+        let layers: Vec<Seen> = (terrain.layers.iter().zip(&found))
+            .map(|(layer, (laid, pictures))| {
+                let places = pictures.map(|picture| picture.map(|picture| picture.place()));
+                (layer.clone(), places, laid.clone())
+            })
             .collect();
         let size = terrain.size;
         let same = (self.shown.as_ref()).is_some_and(|s| s.size == size && s.layers == layers);
-        let looks = |notes: &mut Vec<String>| Looks::new(&terrain.layers, &file, notes);
+        let looks = |notes: &mut Vec<String>| Looks::new(&terrain.layers, found, notes);
         let done = match &terrain.land {
             Some(land) if same && self.follows(land, renderer)? => return Ok(()),
             Some(land) => {
@@ -244,7 +291,7 @@ impl Floor {
         &mut self,
         ground: Ground,
         mix: Option<LayerMix>,
-        looks: &Looks,
+        looks: &Looks<'_>,
         renderer: &mut SceneRenderer,
     ) -> Result<Body, String> {
         let id = renderer.add_ground(&Grid {
@@ -300,7 +347,7 @@ impl Floor {
         &mut self,
         land: &Land,
         size: f32,
-        looks: &Looks,
+        looks: &Looks<'_>,
         renderer: &mut SceneRenderer,
     ) -> Result<Body, String> {
         let tiles = land.tiles();

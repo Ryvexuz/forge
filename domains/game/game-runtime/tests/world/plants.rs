@@ -342,7 +342,7 @@ fn a_brush_moves_only_the_plants_under_it() {
     let set = |seen: &mut Seen, terrain: &Terrain| {
         let renderer = seen.capture.renderer_mut();
         (seen.show)
-            .set_ground(Some(terrain), |_| None, renderer)
+            .set_ground(Some(terrain), |_| None, |_| None, renderer)
             .unwrap();
         // The old ones are there until the new ones are.
         let image = (seen.show)
@@ -385,7 +385,7 @@ fn a_brush_moves_only_the_plants_under_it() {
     terrain.plants.truncate(1);
     let renderer = seen.capture.renderer_mut();
     (seen.show)
-        .set_ground(Some(&terrain), |_| None, renderer)
+        .set_ground(Some(&terrain), |_| None, |_| None, renderer)
         .unwrap();
     (seen.show)
         .frame(&game.picture(), 0.0, |frame| {

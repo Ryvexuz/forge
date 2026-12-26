@@ -457,6 +457,8 @@ impl Loader {
                     let (kind, is) = match what {
                         MaterialUse::Picture => (AssetKind::Texture, "picture"),
                         MaterialUse::Material => (AssetKind::Material, "material"),
+                        MaterialUse::Sound => (AssetKind::Sound, "sound"),
+                        MaterialUse::Effect => (AssetKind::Effect, "effect"),
                     };
                     if found.kind != kind {
                         return Err(format!("`{file}` is no {is}"));
@@ -729,11 +731,11 @@ impl LoadedLevel {
                         "what it is made from has no such parameter: {wrong}"
                     ));
                 }
-                let picture = |path: &str| match named(path) {
+                let name = |path: &str| match named(path) {
                     Some((name, _)) => Ok(name.clone()),
                     None => Err(format!("`{path}` is no asset of the level")),
                 };
-                LoadedMaterial::new(def, false, picture).map_err(|fault| fault.to_string())
+                LoadedMaterial::new(def, false, name).map_err(|fault| fault.to_string())
             });
             match made {
                 Ok(made) => {

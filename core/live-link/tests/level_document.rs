@@ -263,7 +263,7 @@ fn layers_say_what_the_ground_is_like_to_touch() {
         format!("\nasset {name} {kind} \"{name}.{end}\"\n  sha256 {hash}\n  bytes 1\n")
     };
     let ground = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n";
-    let wet = "  layer mud friction 0.3 bounce 0.1 grip 0.4 step squelch hit splat dust drops\n";
+    let wet = "  layer mud material swamp friction 0.3 bounce 0.1 grip 0.4 step squelch hit splat dust drops\n";
     let files = [
         ("squelch", "sound"),
         ("splat", "sound"),
