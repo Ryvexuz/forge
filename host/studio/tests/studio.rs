@@ -153,7 +153,8 @@ fn every_template_makes_a_project_that_opens_and_runs() {
             h.frame();
         }
         assert!(h.state.studio.level().unwrap().game().is_some());
-        assert!(!has_text(&h, "rror"), "{}", h.tree_text());
+        let wrong = ["Error", "error"].iter().any(|word| has_text(&h, word));
+        assert!(!wrong, "{}", h.tree_text());
     }
 }
 
