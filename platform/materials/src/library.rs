@@ -73,99 +73,111 @@ fn graph_relief_of_three(x: vec3<f32>, y: vec3<f32>, z: vec3<f32>, n: vec3<f32>,
     (
         "chance",
         &[],
-        "// Four numbers from 0 to 1 that look like chance (Jarzynski and Olano 2020).
-fn graph_chance(cell: vec3<i32>) -> vec4<f32> {
-    var v = vec4<u32>(bitcast<vec3<u32>>(cell), 1013904223u);
-    v = v * 1664525u + 1013904223u;
-    v = v + v.yzxy * v.wxyz;
-    v = v ^ (v >> vec4<u32>(16u));
-    v = v + v.yzxy * v.wxyz;
-    return vec4<f32>(v >> vec4<u32>(8u)) * (1.0 / 16777216.0);
+        "// One number for each cell. Neighbours only add to it, so that corners cost little.
+const GRAPH_NEXT: vec3<u32> = vec3<u32>(0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du);
+fn graph_cell(p: vec3<f32>) -> u32 {
+    let at = bitcast<vec3<u32>>(vec3<i32>(floor(p))) * GRAPH_NEXT;
+    return at.x + at.y + at.z;
+}
+// Bits that look like chance, with multipliers that Chris Wellons and TheIronBorn found.
+fn graph_chance(cell: u32) -> u32 {
+    var v = (cell ^ (cell >> 16u)) * 0x21f0aaadu;
+    v = (v ^ (v >> 15u)) * 0x735a2d97u;
+    return v ^ (v >> 15u);
+}
+// Three numbers from 0 to 1 out of them.
+fn graph_three(bits: u32) -> vec3<f32> {
+    return vec3<f32>(vec3<u32>(bits, bits >> 11u, bits >> 22u) & vec3<u32>(2047u, 2047u, 1023u))
+        * vec3<f32>(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
 }",
     ),
     (
         "noise",
         &["chance"],
         "// The value, something for each cell, and how far the edge of the cell is.
+fn graph_soft_corner(cell: u32) -> f32 {
+    return f32(graph_chance(cell) >> 8u) * (1.0 / 16777216.0);
+}
+fn graph_soft_side(cell: u32, s: vec2<f32>) -> f32 {
+    let low = mix(graph_soft_corner(cell), graph_soft_corner(cell + GRAPH_NEXT.x), s.x);
+    let up = cell + GRAPH_NEXT.y;
+    let high = mix(graph_soft_corner(up), graph_soft_corner(up + GRAPH_NEXT.x), s.x);
+    return mix(low, high, s.y);
+}
 fn graph_soft_once(p: vec3<f32>) -> f32 {
-    let cell = vec3<i32>(floor(p));
+    let cell = graph_cell(p);
     let f = fract(p);
     let s = f * f * (3.0 - 2.0 * f);
-    var sum = 0.0;
-    for (var i = 0; i < 8; i = i + 1) {
-        let corner = vec3<i32>(i & 1, (i >> 1u) & 1, i >> 2u);
-        let w = mix(1.0 - s, s, vec3<f32>(corner));
-        sum = sum + w.x * w.y * w.z * graph_chance(cell + corner).x;
-    }
-    return sum;
+    return mix(graph_soft_side(cell, s.xy), graph_soft_side(cell + GRAPH_NEXT.z, s.xy), s.z);
+}
+fn graph_billow_corner(cell: u32, to: vec3<f32>) -> f32 {
+    return dot(graph_three(graph_chance(cell)) * 2.0 - 1.0, to);
+}
+fn graph_billow_side(cell: u32, f: vec3<f32>, s: vec2<f32>) -> f32 {
+    let low = mix(graph_billow_corner(cell, f),
+        graph_billow_corner(cell + GRAPH_NEXT.x, f - vec3<f32>(1.0, 0.0, 0.0)), s.x);
+    let up = cell + GRAPH_NEXT.y;
+    let high = mix(graph_billow_corner(up, f - vec3<f32>(0.0, 1.0, 0.0)),
+        graph_billow_corner(up + GRAPH_NEXT.x, f - vec3<f32>(1.0, 1.0, 0.0)), s.x);
+    return mix(low, high, s.y);
 }
 fn graph_billow_once(p: vec3<f32>) -> f32 {
-    let cell = vec3<i32>(floor(p));
+    let cell = graph_cell(p);
     let f = fract(p);
     let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    var sum = 0.0;
-    for (var i = 0; i < 8; i = i + 1) {
-        let corner = vec3<i32>(i & 1, (i >> 1u) & 1, i >> 2u);
-        let w = mix(1.0 - s, s, vec3<f32>(corner));
-        let way = graph_chance(cell + corner).xyz * 2.0 - 1.0;
-        sum = sum + w.x * w.y * w.z * dot(way, f - vec3<f32>(corner));
-    }
+    let sum = mix(graph_billow_side(cell, f, s.xy),
+        graph_billow_side(cell + GRAPH_NEXT.z, f - vec3<f32>(0.0, 0.0, 1.0), s.xy), s.z);
     return clamp(sum * 0.9 + 0.5, 0.0, 1.0);
 }
 fn graph_flat_billow_once(p: vec2<f32>) -> f32 {
-    let cell = vec2<i32>(floor(p));
     let f = fract(p);
     let s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    var sum = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let corner = vec2<i32>(i & 1, i >> 1u);
-        let w = mix(1.0 - s, s, vec2<f32>(corner));
-        let way = graph_chance(vec3<i32>(cell + corner, 0)).xy * 2.0 - 1.0;
-        sum = sum + w.x * w.y * dot(way, f - vec2<f32>(corner));
-    }
+    let sum = graph_billow_side(graph_cell(vec3<f32>(p, 0.0)), vec3<f32>(f, 0.0), s);
     return clamp(sum * 1.1 + 0.5, 0.0, 1.0);
 }
+// How far the nearest two points are, and what the cell of the nearest one is.
+struct GraphNear { near: f32, second: f32, cell: u32 }
+fn graph_nearer(so_far: GraphNear, d: f32, cell: u32) -> GraphNear {
+    if (d < so_far.near) {
+        return GraphNear(d, so_far.near, cell);
+    }
+    return GraphNear(so_far.near, min(so_far.second, d), so_far.cell);
+}
+fn graph_cells_of(found: GraphNear) -> vec3<f32> {
+    let own = f32((found.cell * 0x9e3779b1u) >> 8u) * (1.0 / 16777216.0);
+    return vec3<f32>(min(sqrt(found.near), 1.0), own, sqrt(found.second) - sqrt(found.near));
+}
 fn graph_cells_once(p: vec3<f32>) -> vec3<f32> {
-    let cell = vec3<i32>(floor(p));
+    let cell = graph_cell(p);
     let f = fract(p);
-    var near = 8.0;
-    var second = 8.0;
-    var own = 0.0;
+    var found = GraphNear(8.0, 8.0, 0u);
+    // The one in the middle is the first, for it says how far others have to be looked at.
     for (var i = 0; i < 27; i = i + 1) {
-        let to = vec3<i32>(i % 3, (i / 3) % 3, i / 9) - 1;
-        let chance = graph_chance(cell + to);
-        let gap = vec3<f32>(to) + chance.xyz - f;
-        let d = dot(gap, gap);
-        if (d < near) {
-            second = near;
-            near = d;
-            own = chance.w;
-        } else if (d < second) {
-            second = d;
+        let k = (i + 13) % 27;
+        let to = vec3<i32>(k % 3, (k / 3) % 3, k / 9) - 1;
+        let gap = vec3<f32>(to) - f;
+        let least = max(max(gap, -1.0 - gap), vec3<f32>(0.0));
+        if (dot(least, least) < found.second) {
+            let next = bitcast<vec3<u32>>(to) * GRAPH_NEXT;
+            let bits = graph_chance(cell + next.x + next.y + next.z);
+            let way = gap + graph_three(bits);
+            found = graph_nearer(found, dot(way, way), bits);
         }
     }
-    return vec3<f32>(min(sqrt(near), 1.0), own, sqrt(second) - sqrt(near));
+    return graph_cells_of(found);
 }
 fn graph_flat_cells_once(p: vec2<f32>) -> vec3<f32> {
-    let cell = vec2<i32>(floor(p));
+    let cell = graph_cell(vec3<f32>(p, 0.0));
     let f = fract(p);
-    var near = 8.0;
-    var second = 8.0;
-    var own = 0.0;
+    var found = GraphNear(8.0, 8.0, 0u);
     for (var i = 0; i < 9; i = i + 1) {
         let to = vec2<i32>(i % 3, i / 3) - 1;
-        let chance = graph_chance(vec3<i32>(cell + to, 0));
-        let gap = vec2<f32>(to) + chance.xy - f;
-        let d = dot(gap, gap);
-        if (d < near) {
-            second = near;
-            near = d;
-            own = chance.w;
-        } else if (d < second) {
-            second = d;
-        }
+        let next = bitcast<vec2<u32>>(to) * GRAPH_NEXT.xy;
+        let bits = graph_chance(cell + next.x + next.y);
+        let way = vec2<f32>(to) - f + graph_three(bits).xy;
+        found = graph_nearer(found, dot(way, way), bits);
     }
-    return vec3<f32>(min(sqrt(near), 1.0), own, sqrt(second) - sqrt(near));
+    return graph_cells_of(found);
 }
 fn graph_layers(detail: f32) -> i32 {
     return i32(clamp(detail, 1.0, 6.0));

@@ -154,3 +154,42 @@ The other engines publish limits but no times that this could be compared with:
 | [Godot](https://docs.godotengine.org/en/4.2/tutorials/3d/using_decals.html) | Lists for each cell | 512 in view, shared with lights and probes, can be raised. 8 for each mesh in the Mobile renderer |
 | [Unity HDRP](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/HDRP-Asset.html) | Buffers, and lists for each cell for what is transparent | A setting of the project |
 | [Unreal](https://dev.epicgames.com/documentation/en-us/unreal-engine/decal-actors-in-unreal-engine) | Buffers | None that its manual names. The cost grows with the size on the screen and with the material |
+
+## Materials of nodes
+
+What a thing wears in place of its own material comes from the crate
+[`materials`](../materials/docs/MATERIALS.md), which turns nodes into a few functions. They go into the shaders of
+models before any light falls on the surface, so nothing after that knows about them.
+
+On a Radeon 740M at 1920 × 1080, one surface that fills the whole picture, against the same with a material of a
+model (`cargo run --release --example graph_cost`). Lowest and highest of three runs, while other programs were
+compiling:
+
+| Material | More time on the GPU | Until it shows the first time |
+|---|---|---|
+| Only numbers | -0.6 to 0 ms | 0.3 to 0.5 s |
+| `pulsing_lines` | -0.3 to 0.4 ms | 0.3 to 0.5 s |
+| `water`, two noises that move | 1.4 to 1.6 ms | 0.4 to 0.6 s |
+| `dissolve`, also while depth is drawn | 2.8 to 3.1 ms | 0.3 to 0.5 s |
+| `snowed_on` | 2.9 to 3.9 ms | 0.4 to 0.6 s |
+| `rusty_metal` | 4.7 to 5.4 ms | 0.3 to 0.6 s |
+| `wet_stone`, cells and a noise in three layers | 5.2 to 6.0 ms | 0.4 to 0.6 s |
+| `lava` | 4.7 to 5.9 ms | 0.4 to 0.7 s |
+
+A difference of half a millisecond is the clock of the card, not the material. `hologram` is see-through and draws no
+depth, so it cannot be compared. Noise is what costs, and a picture of it is cheaper where one will do. Turning the
+nodes into text takes less than half a millisecond, and checking it 9 to 29 ms on another thread. The times until it
+shows are for shaders that the driver has never seen (`MESA_SHADER_CACHE_DISABLE=true`).
+
+A hundred balls. Those of one material in the last column are from a single run:
+
+| | GPU, ms | Preparing on the CPU, ms | Draws | Until all shaders are there |
+|---|---|---|---|---|
+| With the material of the model | 7.6 to 9.1 | 0.7 to 1.1 | 4 | |
+| In one material | 7.6 to 8.9 | 0.6 to 1.1 | 4 | 0.6 s |
+| In one with other numbers on each | 7.7 to 9.4 | 0.9 to 1.4 | 103 | 0.7 s |
+| In a hundred instances of one | 8.2 to 8.8 | 1.0 to 1.7 | 103 | 1.0 s |
+| In a hundred different shaders | 9.5 to 9.9 | 1.6 to 2.1 | 139 | 18 to 19 s, and 1.5 s if the driver has seen them |
+
+Pictures go on meanwhile, and each thing changes as soon as its own shaders are there. Things that wear the same with the
+same numbers are drawn together, and others one by one.

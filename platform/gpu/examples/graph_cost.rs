@@ -278,7 +278,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     println!("100 balls in 1920 × 1080:");
-    println!("  depth  scene  total ms on the GPU, ms to prepare, first picture ms, ways to draw");
+    println!(
+        "  depth  scene  total ms on the GPU, ms to prepare, ms until all shaders are there, ways to draw"
+    );
     let camera = Camera::look_at([0.0, 0.0, 14.0], [0.0, 0.0, 0.0], 0.75);
     let mut frame = Frame::new(camera, env);
     frame.time = 1.3;
@@ -354,9 +356,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             models: &placed,
             ..frame
         };
+        // Pictures go on while shaders are compiled, as in a game.
         let start = Instant::now();
-        scene.capture(&frame, SIZE.0, SIZE.1)?;
+        scene.renderer_mut().set_wait_for_shaders(false);
+        loop {
+            scene.draw(&frame, SIZE.0, SIZE.1)?;
+            gpu::wait_idle(&scene.renderer().context().device);
+            if !scene.renderer().stats().compiling {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
         let first = start.elapsed().as_secs_f64() * 1e3;
+        scene.renderer_mut().set_wait_for_shaders(true);
         let cost = measure(&mut scene, &frame)?;
         save(&mut scene, &frame, folder, name)?;
         println!(

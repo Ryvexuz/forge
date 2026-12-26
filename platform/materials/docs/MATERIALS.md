@@ -37,7 +37,7 @@ place `at` where its box stands. `notes` are frames with words around some boxes
 
 A parameter is a `number`, a `color`, a `vector` or a `picture`. Pictures say how they are read: `"as"` is `color`,
 `data` for numbers such as roughness, or `relief` for a normal map, and `"wrap"` is `repeat`, `mirror` or `clamp`. Paths
-start at the folder of the file.
+start at the folder of the file. A color has three or four numbers, and is not see-through with three.
 
 An instance is a file that only has other values. It can be one of an instance again:
 
@@ -168,8 +168,8 @@ It cannot read pictures itself. They come in as inputs. A mistake is shown at it
 
 `compile` writes only what an output needs, so nodes that lead nowhere cost nothing. The crate `gpu` puts the text into the
 shaders of models before any light falls on the surface. So light, shadows, decals, fog, poses and copies work as with any
-other material. The offset moves depth and shadows too. Shaders are made on another thread. Until they are there a thing
-keeps the look that it had.
+other material. The offset moves depth and shadows too. Shaders are made on up to four other threads. Until they are there a thing
+keeps the look that it had. What that takes and what surfaces cost is in the [README of `gpu`](../../gpu/README.md#materials-of-nodes).
 
 Bounced light needs only one colour and one glow for all of a surface. `Compiled::average` works the nodes out for 32 places
 without the graphics card, with other coordinates, directions and times each. A noise is chance there, a picture is its own

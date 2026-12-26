@@ -17,6 +17,7 @@ use materials::{As, Average, Blend, Compiled, Fault, MAX_ROWS, Sides, Wrap, lite
 use scene::gltf::{GlbMaterial, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -315,10 +316,9 @@ impl Job {
             let mut results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
             results.push((module, state));
         };
-        for (id, compiled, texts) in &self.modules {
+        shared_out(&self.modules, |(id, compiled, texts)| {
             if let Err(fault) = texts.iter().try_for_each(|text| check(compiled, text)) {
-                say(*id, Checked::Wrong(fault));
-                continue;
+                return say(*id, Checked::Wrong(fault));
             }
             let make = |(text, _): &Source| {
                 ctx.device
@@ -338,8 +338,8 @@ impl Job {
                 }
                 Err(error) => say(*id, wrong(&error)),
             }
-        }
-        for key in &self.keys {
+        });
+        shared_out(&self.keys, |key| {
             for stage in stages(key) {
                 let made = guarded(ctx, || {
                     (loader.pipelines()).need(&ctx.device, loader.layouts(), *stage, *key);
@@ -349,8 +349,27 @@ impl Job {
                     break;
                 }
             }
-        }
+        });
     }
+}
+
+/// Does something with each of them on a third of the processor, but on four threads at most.
+fn shared_out<T: Sync>(all: &[T], work: impl Fn(&T) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() / 3).clamp(1, 4));
+    let next = AtomicUsize::new(0);
+    let go = || {
+        while let Some(one) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+            work(one);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(all.len()) {
+            // This thread does everything if there is no other.
+            let more = std::thread::Builder::new().name("pipelines".into());
+            let _ = more.spawn_scoped(scope, go);
+        }
+        go();
+    });
 }
 
 fn wrong(error: &crate::GpuError) -> Checked {

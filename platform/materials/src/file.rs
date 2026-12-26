@@ -149,6 +149,23 @@ json_record!(
     }
 );
 
+/// A colour of three numbers is not see-through.
+#[derive(PartialEq)]
+struct Paint([f32; 4]);
+
+impl Form for Paint {
+    fn read(value: &JsonValue) -> Result<Self, String> {
+        if value.as_array().is_some_and(|numbers| numbers.len() == 3) {
+            let [r, g, b] = Form::read(value)?;
+            return Ok(Self([r, g, b, 1.0]));
+        }
+        Form::read(value).map(Self)
+    }
+    fn write(&self) -> JsonValue {
+        self.0.write()
+    }
+}
+
 impl Record for Parameter {
     fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
         f.needed("name", &mut self.name)?;
@@ -159,7 +176,12 @@ impl Record for Parameter {
                 f.field("value", value, &0.0)?;
                 f.field("range", range, &None)
             }
-            ParameterKind::Color { value } => f.field("value", value, &[1.0; 4]),
+            ParameterKind::Color { value } => {
+                let mut paint = Paint(*value);
+                f.field("value", &mut paint, &Paint([1.0; 4]))?;
+                *value = paint.0;
+                Ok(())
+            }
             ParameterKind::Vector { value } => f.field("value", value, &[0.0; 3]),
             ParameterKind::Picture(picture) => {
                 f.field("value", &mut picture.file, &None)?;
@@ -348,6 +370,21 @@ mod tests {
             MaterialFile::from_json(&file.to_json().unwrap()).unwrap(),
             file
         );
+    }
+
+    #[test]
+    fn a_color_of_three_numbers_is_not_see_through() {
+        let paint = |numbers: &str| {
+            let text = TEXT.replace("[0.1, 0.2, 0.3, 1]", numbers);
+            assert!(numbers == "[0.1, 0.2, 0.3, 1]" || text != TEXT);
+            MaterialFile::from_json(&text)
+        };
+        let full = paint("[0.1, 0.2, 0.3, 1]");
+        assert!(full.is_ok());
+        assert_eq!(paint("[0.1, 0.2, 0.3]"), full);
+        assert_ne!(paint("[0.1, 0.2, 0.3, 0.5]"), full);
+        let two = paint("[0.1, 0.2]").unwrap_err();
+        assert!(two.contains("needs 4 values, but has 2"), "{two}");
     }
 
     #[test]
