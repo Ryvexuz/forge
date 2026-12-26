@@ -869,19 +869,22 @@ impl World {
         for (part, material) in outfit.iter().filter(|(part, _)| !part.is_empty()) {
             parts.extend(materials_named(file, part).map(|index| (index, (*material, *part))));
         }
+        // One that keeps its own material does not get that of all others.
+        let bare = parts.values().any(|(material, _)| material.is_empty());
+        let one_by_one = cut || bare;
         if !all.is_empty() {
             for (part, _) in dyes.into_iter().flat_map(BTreeMap::keys) {
                 for index in materials_named(file, part) {
                     parts.entry(index).or_insert((all, part));
                 }
             }
-            if cut || parts.values().any(|(material, _)| material.is_empty()) {
+            if one_by_one {
                 for index in 0..file.document.materials.len() as u32 {
                     parts.entry(index).or_insert((all, ""));
                 }
             }
         }
-        let rest = (!all.is_empty() && !cut).then_some((None, (all, "")));
+        let rest = (!all.is_empty() && !one_by_one).then_some((None, (all, "")));
         let parts = parts.into_iter().map(|(index, worn)| (Some(index), worn));
         (rest.into_iter().chain(parts))
             .filter(|(_, (material, _))| !material.is_empty())
