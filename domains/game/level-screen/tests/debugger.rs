@@ -160,6 +160,28 @@ fn stands_after(h: &mut Screen) {
 }
 
 #[test]
+fn a_language_chosen_while_a_script_stands_still_shows_when_it_goes_on() {
+    let folder = Folder::new("debug-language");
+    let mut h = open(&folder);
+    until(&mut h, "the languages", |h| {
+        h.try_find(Role::ComboBox, "Player's Language").is_some()
+    });
+    at(&mut h, PLAYER, 20, Modifiers::NONE, Key::F9);
+    h.key(Key::F5);
+    stands(&mut h, PLAYER, 20);
+    h.click(Role::ComboBox, "Player's Language");
+    h.click(Role::ListBoxOption, "Deutsch (de)");
+    h.settle();
+    assert!(h.state.stands_still(), "the choice moves no script");
+    // The keyboard belongs to the choice until somebody goes back to the script.
+    at(&mut h, PLAYER, 20, Modifiers::NONE, Key::F9);
+    h.key(Key::F5);
+    runs(&mut h);
+    let (game, _) = h.state.game().unwrap();
+    assert_eq!(game.world().reader().language().as_str(), "de");
+}
+
+#[test]
 fn values_are_looked_at_and_watched() {
     let folder = Folder::new("debug-values");
     let mut h = open(&folder);

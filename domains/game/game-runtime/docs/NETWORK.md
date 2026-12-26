@@ -160,6 +160,8 @@ is.
   picture by itself at the time that it shows, so they go smoothly on a bad line. Whoever joins in the middle sees it
   from there. While a cutscene shows its own cameras, its roles are sent to everybody, however far away.
   Nobody predicts what it moves.
+- Texts from [`text.get`](../../../../platform/words/docs/WORDS.md) go on their way as a key with values, in
+  properties, calls and cutscenes alike. Each computer shows them in the language of its own player.
 
 ### Time
 

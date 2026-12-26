@@ -96,6 +96,8 @@ enum Act {
     Gamepad(Option<GamepadModel>),
     Size(u32, u32),
     Quality(Quality),
+    /// What the player reads from now on.
+    Language(String),
     /// How long the GPU may take for a picture from now on.
     GpuTime(Option<f64>),
     Picture(PathBuf),
@@ -459,6 +461,7 @@ impl Act {
             ["note", name, key] => Self::Note(name.to_owned(), key.to_owned()),
             ["press", name] => Self::Press(name.to_owned()),
             ["type", text] => Self::Type(text.to_owned()),
+            ["language", code] => Self::Language(code.to_owned()),
             ["size", width, height] => {
                 let (width, height) = (number(width)?, number(height)?);
                 if !(16..=7680).contains(&width) || !(16..=4320).contains(&height) {
@@ -1147,6 +1150,11 @@ impl Rehearsal<'_> {
             }
             Act::Listen => self.seats[self.at].memory.heard.clear(),
             Act::Quality(quality) => self.game_mut().set_quality(*quality),
+            Act::Language(code) => {
+                self.game_mut().set_language(Some(code))?;
+                // Texts find their new places.
+                self.step()?;
+            }
             Act::GpuTime(ms) => {
                 self.draw()?;
                 let stage = self.seats[self.at].stage.as_mut();

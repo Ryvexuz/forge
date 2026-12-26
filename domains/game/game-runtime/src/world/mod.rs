@@ -30,6 +30,7 @@ mod ground;
 mod input;
 mod joints;
 mod kept;
+mod languages;
 mod limp;
 mod lives;
 mod look;
@@ -66,6 +67,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod translating;
 mod vehicles;
 mod walk;
 mod window;
@@ -87,6 +89,7 @@ pub use game_physics::Mesh;
 pub use gpu::scene::GraphValue as MaterialValue;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use languages::{LanguageChoice, Languages, WORDS_ENDING, WORDS_FOLDER};
 pub use look::{SCENE_MATERIAL, SceneDress, materials_named, scene_looks};
 pub use looks::{GpuTime, Looks};
 pub use materials::{LoadedMaterial, ShownDress, Wardrobe};
@@ -116,6 +119,10 @@ pub use sound::{SCRIPT_RANGE, SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;
+pub use translating::{
+    check_words, export_words, find_uses, import_and_save, import_words, save_table, uses_of,
+    words_report,
+};
 pub use vfx::Air;
 pub use walk::{GoalTo, NavDrawing, NavPreview, WalkGoal};
 pub use window::play;

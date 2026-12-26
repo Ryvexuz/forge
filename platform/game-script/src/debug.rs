@@ -1014,13 +1014,14 @@ impl Stop<'_> {
             match ffi::lua_type(desk, -1) {
                 ffi::LUA_TSTRING => {
                     let text = string(desk, -1);
+                    if !quoted {
+                        return text;
+                    }
+                    // What `text.get` gives has marks in it that nobody can read.
+                    let text = words::readable(&text);
                     let short: String = text.chars().take(MAX_TEXT).collect();
                     let more = if short.len() < text.len() { "…" } else { "" };
-                    if quoted {
-                        format!("{short:?}{more}")
-                    } else {
-                        text
-                    }
+                    format!("{short:?}{more}")
                 }
                 ffi::LUA_TTABLE => {
                     let mut count = 0;

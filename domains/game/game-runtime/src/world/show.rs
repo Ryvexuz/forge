@@ -142,7 +142,7 @@ impl Show {
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
         }
-        let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
+        let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
         self.set_ground(terrain.as_ref(), file, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);

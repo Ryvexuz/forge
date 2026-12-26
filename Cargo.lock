@@ -1598,6 +1598,7 @@ dependencies = [
  "text",
  "vfx",
  "window-input",
+ "words",
 ]
 
 [[package]]
@@ -1608,6 +1609,7 @@ dependencies = [
  "game-ui",
  "live-link",
  "mlua",
+ "words",
 ]
 
 [[package]]
@@ -1617,6 +1619,7 @@ dependencies = [
  "foundation",
  "taffy",
  "text",
+ "words",
 ]
 
 [[package]]
@@ -2243,6 +2246,8 @@ dependencies = [
  "vfx",
  "viewport-tools",
  "window-input",
+ "words",
+ "words-screen",
 ]
 
 [[package]]
@@ -2450,6 +2455,7 @@ dependencies = [
  "live-link",
  "preview-stage",
  "studio-ui",
+ "words",
 ]
 
 [[package]]
@@ -3408,6 +3414,7 @@ dependencies = [
  "studio-ui",
  "vfx",
  "viewport-tools",
+ "words",
 ]
 
 [[package]]
@@ -4057,6 +4064,7 @@ name = "sequence"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "words",
 ]
 
 [[package]]
@@ -4070,6 +4078,7 @@ dependencies = [
  "sequence",
  "sound-screen",
  "studio-ui",
+ "words",
 ]
 
 [[package]]
@@ -4583,6 +4592,8 @@ dependencies = [
  "rustybuzz",
  "ttf-parser",
  "unicode-bidi",
+ "unicode-script",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -5567,6 +5578,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "words"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
+name = "words-screen"
+version = "0.1.0"
+dependencies = [
+ "game-runtime",
+ "studio-ui",
+ "words",
 ]
 
 [[package]]

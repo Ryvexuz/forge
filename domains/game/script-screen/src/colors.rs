@@ -62,9 +62,9 @@ pub const KEYWORDS: [&str; 18] = [
     "and", "break", "do", "else", "elseif", "end", "for", "function", "if", "in", "local", "not",
     "or", "repeat", "return", "then", "until", "while",
 ];
-const ENGINE: [&str; 13] = [
-    "entity", "world", "audio", "effects", "decals", "plants", "input", "ui", "save", "game",
-    "net", "nav", "task",
+const ENGINE: [&str; 14] = [
+    "entity", "world", "audio", "effects", "decals", "plants", "input", "ui", "save", "text",
+    "game", "net", "nav", "task",
 ];
 
 /// Splits a line. Returns what the next one begins in.

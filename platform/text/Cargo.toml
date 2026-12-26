@@ -11,6 +11,8 @@ crate-type = ["rlib", "cdylib"]
 rustybuzz = { workspace = true }
 ttf-parser = { workspace = true }
 unicode-bidi = { workspace = true }
+unicode-script = { workspace = true }
+unicode-segmentation = { workspace = true }
 
 [lints]
 workspace = true

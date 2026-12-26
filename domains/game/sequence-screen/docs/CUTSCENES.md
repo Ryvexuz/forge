@@ -122,6 +122,9 @@ Every command is also in a menu, and everything that can be seen on the timeline
   Colours have a colour field in the properties, and `visible`, `light` and `effect` a switch. Both make keys at the
   playhead. The keys of a switch hold until the next one.
 - Fade, bars and lines show while you look through the camera of the cutscene.
+- A line, and the name of who says it, can be a [text of the game's languages](../../../../platform/words/docs/WORDS.md):
+  **Text Key** and **Name Key** in the properties choose one. The timeline then shows the key, and the 3D view the line in
+  the **Player's Language** of the level.
 - Sounds that come from a role are heard from there, by whoever looks at the level or by the camera of the cutscene.
   Echoes and walls in between are left to the game.
 

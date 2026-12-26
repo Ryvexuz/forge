@@ -140,6 +140,22 @@ fn a_condition_decides() {
 }
 
 #[test]
+fn a_text_of_the_languages_shows_its_key_and_values() {
+    let source = "\
+function fixed_update(dt)
+	local found = text.get(\"chest.found\", { count = 3, what = text.get(\"item.coin\") })
+	print(#found > 0)
+end
+";
+    let game = build().script("a", source).entity(1, "a");
+    let look = |stop: &mut Stop<'_>| value(stop, "found");
+    let mut watched = watch(game, &[("a.luau", vec![at(3)])], &[], look);
+    let seen = watched.run(1);
+    assert_eq!(seen, ["\"‹chest.found count=3 what=‹item.coin››\""]);
+    no_faults(&mut watched.game);
+}
+
+#[test]
 fn stepping_goes_over_into_and_out() {
     let first = |way: &[Go]| {
         let mut watched = watch(count(), &[("a.luau", vec![at(9)])], way, place);

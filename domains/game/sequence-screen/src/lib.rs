@@ -22,6 +22,7 @@ use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Margin, Palette, Panel, RichText, Ui,
     theme,
 };
+use words::Book;
 
 mod commands;
 mod curves;
@@ -73,6 +74,8 @@ pub struct Files<'a> {
     /// The paths of the sounds that the level has names for. Sound banks may
     /// use them.
     pub sound_names: Option<&'a BTreeMap<String, String>>,
+    /// The texts of the game in all its languages.
+    pub words: Option<&'a Arc<Book>>,
 }
 
 /// What the editor needs from around it.

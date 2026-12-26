@@ -683,6 +683,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;
+    crate::language::library(&Library::new(lua, shared, "text")?)?;
     game(&Library::new(lua, shared, "game")?)?;
     let together = Library::new(lua, shared, "net")?;
     net::library(&together)?;
@@ -1338,7 +1339,7 @@ fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 "{} #{}: {}",
                 s.script.borrow(),
                 s.entity.get(),
-                text(values)?
+                crate::language::finished(&s, text(values)?)?
             );
             s.host(|host| host.log(level, &line))
         })?;

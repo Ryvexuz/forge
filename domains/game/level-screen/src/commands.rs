@@ -125,6 +125,7 @@ pub fn all() -> CommandSet {
         new("panel_properties", "View", "Properties"),
         new("panel_ground", "View", "Ground"),
         new("panel_messages", "View", "Messages"),
+        new("texts", "View", "Texts and Languages").icon(Icon::Letter),
         new("panel_debugger", "View", "Debugger"),
         new("rescan", "View", "Look for New Files"),
         new("palette", "View", "Find Command…")
@@ -276,6 +277,7 @@ pub fn menus() -> Vec<Menu> {
                         "panels",
                     ]),
                 )),
+                Command("texts"),
                 Command("rescan"),
                 Command("palette"),
             ],

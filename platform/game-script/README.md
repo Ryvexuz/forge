@@ -222,6 +222,7 @@ or `attempt to call a nil value`.
 | `loadstring(text)` | A function in a table |
 | `game.Workspace`, `Instance.new`, `script.Parent` | `world.find`, `world.spawn` with a prefab, `entity.parent`. This is Luau, not Roblox |
 | pausing by hand | `game.pause()`, see below |
+| `if language == "de" then` | `text.get("key")`, see below |
 
 What is there of the language: `math`, `string`, `table`, `utf8`, `bit32`, `buffer`, `coroutine` and `vector`.
 
@@ -270,6 +271,34 @@ world.picture({ exposure = 0 }, 0.5)                        -- fades to black; w
   takes another one, so ask when you show it, and again in `frame_update` if it stays on the screen.
   `input.gamepad()` is `"xbox"`, `"playstation"`, `"nintendo"`, `"other"` or nil. Together with `control`,
   which is the same everywhere, it chooses a picture.
+
+## Texts in several languages
+
+A text has a key, and each language of the game a file with a text for it: see
+[WORDS.md](../words/docs/WORDS.md).
+
+```lua
+ui.text("chest", text.get("chest.found", { count = 3, what = text.get("item.coin") }))
+quest:set("goal", text.get("quest.bring_key"))              -- a property, for other players too
+print(text.get("item.coin"))                                -- the log has the words
+
+ui.label { text.format("{part, number, percent}", { part = done }) }   -- 50%, 50 % or ٥٠٪
+
+for _, language in text.languages() do                      -- a menu for it
+    add_choice(language.name, function() text.set_language(language.code) end)
+end
+```
+
+- **What `text.get` gives is a string that knows its key and values.** It becomes words where somebody
+  reads it, so it can be joined to others, kept in a property, saved, and sent to other players: each sees
+  their own language, and what is on the screen follows when the language changes.
+- Do not look into it. `#`, `string.sub` and `string.upper` see the key. `text.plain` gives the finished
+  words of the player here, for showing something letter by letter.
+- `text.get`, `text.format` and `text.has` are the same everywhere and may decide things. `text.plain` and
+  `text.language` are about one computer, so they do not work in `control` and on a server without a player.
+- `text.set_language` counts for this player in all sessions. Without a code the language of the computer
+  is used, and the one the game was written in if there is no text in that.
+- A key without a text shows itself, and the log says so once.
 
 ## Playing together
 

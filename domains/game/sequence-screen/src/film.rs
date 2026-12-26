@@ -438,7 +438,11 @@ impl Film {
                 }
             }
             Kind::Mark => self.own.marks.get(item.at)?.name.clone(),
-            Kind::Line => self.own.lines.get(item.at)?.text.clone(),
+            // One in the files of the languages shows its key.
+            Kind::Line => {
+                let text = &self.own.lines.get(item.at)?.text;
+                words::taken_apart(text).map_or_else(|| text.clone(), |(key, _)| key)
+            }
             Kind::Note => self.own.notes.get(item.at)?.text.clone(),
         })
     }

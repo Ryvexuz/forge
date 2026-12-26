@@ -243,6 +243,9 @@ impl Stage {
         } else if let Some(view) = screen.viewport().view().filter(|_| !screen.stands_still()) {
             self.tried = None;
             self.update(screen);
+            if (self.cover).speak(screen.texts.book(), screen.texts.language()) {
+                self.drawn = None;
+            }
             let editor = &screen.session().editor;
             let Some(mut picture) = editor.picture(&view) else {
                 return Ok(before.is_some());
