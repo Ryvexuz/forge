@@ -45,10 +45,9 @@ const STEADY: u16 = 250;
 const FEW: u16 = 1;
 const SOME: u16 = 12;
 const MOST: u16 = 40;
-/// From so many rounds on a probe hardly changes. All of those together get one part in [`REST`] of the
-/// turns, however many are left.
-const CALM: u16 = MOST;
-const REST: usize = 4;
+/// From so many rounds on a probe hardly changes. All of those together get at most a quarter of the turns,
+/// and with those next to things that move, which have [`SOME`] rounds again and again, half of them.
+const CALM: u16 = 32;
 const NOWHERE: [i32; 3] = [i32::MIN; 3];
 
 /// As in rays.wgsl.
@@ -109,6 +108,8 @@ struct Known {
     /// Where it was when it last had a turn.
     cell: [i32; 3],
     rounds: u16,
+    /// Whether things that move keep it from being calm.
+    restless: bool,
     /// The frame of that.
     last: u64,
 }
@@ -116,6 +117,7 @@ struct Known {
 const UNKNOWN: Known = Known {
     cell: NOWHERE,
     rounds: 0,
+    restless: false,
     last: 0,
 };
 
@@ -206,6 +208,7 @@ impl Grids {
                     for x in from[0]..=to[0] {
                         let cell = [lowest[0] + x, lowest[1] + y, lowest[2] + z];
                         let known = &mut self.known[slot(grid, cell)];
+                        known.restless |= rounds == SOME && known.rounds >= SOME;
                         known.rounds = known.rounds.min(rounds);
                     }
                 }
@@ -223,8 +226,8 @@ impl Grids {
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
     /// as enough probes have much to learn.
     fn turns(&mut self, most: usize) -> (Vec<Turn>, usize) {
-        // Those that learn, and those that are calm.
-        let mut wanted: [Vec<(u64, u32, [i32; 3])>; 2] = Default::default();
+        // Those that learn, those that something keeps from being calm, and those that are.
+        let mut wanted: [Vec<(u64, u32, [i32; 3])>; 3] = Default::default();
         let mut stale: Vec<(usize, [i32; 3])> = Vec::new();
         let mut fresh = 0;
         for grid in 0..GRIDS {
@@ -248,8 +251,13 @@ impl Grids {
                                 0
                             };
                             if due > 0 {
-                                let calm = !is_new && known.rounds >= CALM;
-                                wanted[usize::from(calm)].push((due, grid as u32, cell));
+                                let class = match known.rounds {
+                                    _ if is_new => 0,
+                                    CALM.. => 2,
+                                    SOME.. if known.restless => 1,
+                                    _ => 0,
+                                };
+                                wanted[class].push((due, grid as u32, cell));
                                 continue;
                             }
                         }
@@ -261,9 +269,11 @@ impl Grids {
             }
         }
         // Some more when there is a lot to see for the first time, such as after a jump.
-        let calm = (most / REST).max(1).min(wanted[1].len());
-        let learning = most + fresh.min(4 * most) - calm.min(most);
-        for (wanted, most) in wanted.iter_mut().zip([learning, calm]) {
+        let partly = (most * 3 / 8).max(1).min(wanted[1].len());
+        let calm = (most / 2).saturating_sub(partly).min(most / 4).max(1);
+        let calm = calm.min(wanted[2].len());
+        let learning = (most + fresh.min(4 * most)).saturating_sub(calm + partly);
+        for (wanted, most) in wanted.iter_mut().zip([learning, partly, calm]) {
             if most < wanted.len() {
                 wanted.select_nth_unstable_by(most, |a, b| b.cmp(a));
                 let late = wanted.split_off(most);
@@ -291,6 +301,7 @@ impl Grids {
             });
             *known = Known {
                 cell,
+                restless: known.restless && (SOME..CALM).contains(&known.rounds),
                 rounds: known.rounds.saturating_add(1),
                 last: self.frame,
             };
@@ -1085,7 +1096,7 @@ mod tests {
         let count = count.sum::<u32>() as usize;
         let turns: usize = frames.iter().map(|(_, sending)| sending).sum();
         assert_eq!(turns, count * usize::from(STEADY));
-        // They learn as fast as before, and once all know most of it few have a turn.
+        // They learn at full speed, and once all know most of it few have a turn.
         let learns =
             |(turns, _): &(Vec<Turn>, usize)| turns.iter().any(|t| t.weight > weight(CALM));
         let busy = frames.iter().rposition(learns).unwrap() + 1;
@@ -1093,7 +1104,7 @@ mod tests {
         assert!(
             frames[busy..]
                 .iter()
-                .all(|(_, sending)| *sending <= 100 / REST)
+                .all(|(_, sending)| *sending <= 100 / 4)
         );
         assert_eq!(frames.last().map(|(turns, _)| turns.len()), Some(0));
 
@@ -1102,6 +1113,26 @@ mod tests {
         let again = &settled(&mut grids, [0.0, 1.5, 0.0], 1)[0];
         assert!(!again.0.is_empty() && again.0.iter().all(|t| t.weight == weight(FEW)));
         assert!(again.0.iter().all(|t| t.cell[0] >= 0));
+
+        // Something that moves all the time does not keep all turns busy, and all near it still have theirs.
+        settled(&mut grids, [0.0, 1.5, 0.0], 3000);
+        let mut told = HashSet::new();
+        for i in 0..300 {
+            grids.unsettle([[-4.0, 0.0, -4.0], [4.0, 3.0, 4.0]], SOME);
+            let turns = settled(&mut grids, [0.0, 1.5, 0.0], 1).remove(0).0;
+            assert!(i < 20 || turns.len() <= 50, "{i}: {}", turns.len());
+            told.extend(turns.iter().map(|t| (t.grid, t.cell)));
+        }
+        let near = grids
+            .known
+            .iter()
+            .filter(|k| k.rounds <= SOME + 1 && k.cell != NOWHERE);
+        assert!(
+            near.count() > 50
+                && grids.known.iter().all(|k| k.rounds > SOME
+                    || k.cell == NOWHERE
+                    || told.iter().any(|(_, cell)| *cell == k.cell))
+        );
     }
 
     #[test]
@@ -1117,22 +1148,28 @@ mod tests {
                 ..PointLight::default()
             };
             let lights = if power > 0.0 { vec![light] } else { Vec::new() };
+            let learned = before.learned.clone();
             before.compare(grids, &Environment::default(), lights, Vec::new());
             let least = grids.known.iter().filter(|k| k.cell != NOWHERE);
             let least = least.map(|k| k.rounds).min().unwrap();
             settled(grids, [0.0, 1.5, 0.0], 4);
-            least
+            (least, before.learned != learned)
         };
         shine(&mut grids, 4.0);
-        settled(&mut grids, [0.0, 1.5, 0.0], 1000);
+        settled(&mut grids, [0.0, 1.5, 0.0], 1500);
         for i in 1..50 {
             let power = 4.0 + 0.3 * (i as f32).sin();
-            assert_eq!(shine(&mut grids, power), MOST, "{power}");
+            assert_eq!(shine(&mut grids, power), (MOST, false), "{power}");
         }
         // No step is large, and the light goes all the same.
-        let noticed = (0..100).filter(|i| shine(&mut grids, 4.0 * 0.97_f32.powi(*i)) == FEW);
-        assert!((8..20).contains(&noticed.count()));
-        assert_eq!(shine(&mut grids, 0.0), FEW);
+        let steps = (0..100).map(|i| shine(&mut grids, 4.0 * 0.97_f32.powi(i)));
+        let noticed: Vec<u16> = steps
+            .filter(|(_, anew)| *anew)
+            .map(|(least, _)| least)
+            .collect();
+        assert!((8..20).contains(&noticed.len()), "{}", noticed.len());
+        assert!(noticed.iter().all(|least| *least <= FEW));
+        assert_eq!(shine(&mut grids, 0.0), (FEW, true));
     }
 
     #[test]

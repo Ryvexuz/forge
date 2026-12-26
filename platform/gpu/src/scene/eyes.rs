@@ -30,6 +30,7 @@ struct Works {
     rule: wgpu::Buffer,
     counts: wgpu::Buffer,
     tiles: wgpu::TextureView,
+    linear: wgpu::Sampler,
     then: Option<f32>,
 }
 
@@ -114,6 +115,7 @@ impl Eyes {
             works.counts.as_entire_binding(),
             TextureView(&works.tiles),
             works.rule.as_entire_binding(),
+            wgpu::BindingResource::Sampler(&works.linear),
         ];
         let soften = [TextureView(&self.around), TextureView(&works.tiles)];
         let adapt = [
@@ -154,7 +156,7 @@ impl Works {
         let uniform = buffer(wgpu::BufferBindingType::Uniform);
         let write = buffer(wgpu::BufferBindingType::Storage { read_only: false });
         let read = |view_dimension| wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension,
             multisampled: false,
         };
@@ -163,13 +165,20 @@ impl Works {
             format: HDR,
             view_dimension: wgpu::TextureViewDimension::D3,
         };
+        let linear = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let compute = wgpu::ShaderStages::COMPUTE;
         let layouts = [
             layout(
                 device,
                 "tiles",
                 compute,
-                &[read(wgpu::TextureViewDimension::D2), write, into, uniform],
+                &[
+                    read(wgpu::TextureViewDimension::D2),
+                    write,
+                    into,
+                    uniform,
+                    linear,
+                ],
             ),
             layout(
                 device,
@@ -215,6 +224,11 @@ impl Works {
             }),
             counts: storage(device, "brightness of the picture", 32 * 4),
             tiles: grid(device, "brightness of tiles"),
+            linear: device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             then: None,
         }
     }

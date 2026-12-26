@@ -2673,9 +2673,7 @@ impl SceneRenderer {
         let occlusion = ["occlusion", "occlusion blurred"]
             .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
 
-        // What has added up has the full size already.
-        // Where pictures add up it is made from one of the full size, and still no larger: at up to four pixels
-        // for one its filter takes all of them alike.
+        // Where pictures add up it is made from one of the full size, and still no larger.
         let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
         let chain = make("bloom", half, self.light, 1, read, mips);
         let bloom: Vec<_> = (0..mips)

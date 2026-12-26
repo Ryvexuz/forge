@@ -5,11 +5,12 @@
 @group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>, 32>;
 @group(0) @binding(2) var into: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(3) var<uniform> rule: Rule;
+@group(0) @binding(4) var linear_clamp: sampler;
 
 const SIDE: u32 = 8u;
 const STEPS: u32 = 32u;
-// A picture has so many tiles. Their samples are `SIDE * EACH` along each side.
-const EACH: u32 = 4u;
+// The samples of a tile are `SIDE * EACH` along each side, and each is a mix of four pixels.
+const EACH: u32 = 2u;
 
 var<workgroup> found: array<atomic<u32>, 64>;   // for each step of brightness the weight and what adds up
 
@@ -17,11 +18,10 @@ var<workgroup> found: array<atomic<u32>, 64>;   // for each step of brightness t
 @compute @workgroup_size(8, 8)
 fn cs_tiles(@builtin(workgroup_id) tile: vec3<u32>, @builtin(local_invocation_id) at: vec3<u32>,
     @builtin(local_invocation_index) index: u32) {
-    let size = vec2<f32>(textureDimensions(scene));
     let tiles = vec2<f32>(textureDimensions(into).xy);
     for (var k = 0u; k < EACH * EACH; k = k + 1u) {
         let part = (vec2<f32>(at.xy * EACH + vec2<u32>(k % EACH, k / EACH)) + 0.5) / f32(SIDE * EACH);
-        let texel = textureLoad(scene, vec2<i32>((vec2<f32>(tile.xy) + part) / tiles * size), 0);
+        let texel = textureSampleLevel(scene, linear_clamp, (vec2<f32>(tile.xy) + part) / tiles, 0.0);
         if (texel.a < 0.5 * rule.covers) {
             continue;
         }
