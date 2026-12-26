@@ -456,6 +456,22 @@ impl Writer {
                     let _ = write!(line, " {word} {asset}");
                 }
             }
+            // Only what is not as usual.
+            if layer.friction != GroundLayer::FRICTION {
+                let _ = write!(line, " friction {}", number(layer.friction));
+            }
+            if layer.bounce != 0.0 {
+                let _ = write!(line, " bounce {}", number(layer.bounce));
+            }
+            if let Some(grip) = layer.grip {
+                let _ = write!(line, " grip {}", number(grip));
+            }
+            let names = [&layer.step, &layer.hit, &layer.dust];
+            for (word, asset) in ["step", "hit", "dust"].into_iter().zip(names) {
+                if let Some(asset) = asset {
+                    let _ = write!(line, " {word} {asset}");
+                }
+            }
             self.line(&line);
         }
         for plant in &terrain.plants {
@@ -1600,6 +1616,24 @@ fn ground_line(
             }
             if line.take("normal") {
                 layer.normal = Some(line.name("a texture asset")?);
+            }
+            if line.take("friction") {
+                layer.friction = line.parse("a friction")?;
+            }
+            if line.take("bounce") {
+                layer.bounce = line.parse("a bounce")?;
+            }
+            if line.take("grip") {
+                layer.grip = Some(line.parse("a grip")?);
+            }
+            if line.take("step") {
+                layer.step = Some(line.name("a sound")?);
+            }
+            if line.take("hit") {
+                layer.hit = Some(line.name("a sound")?);
+            }
+            if line.take("dust") {
+                layer.dust = Some(line.name("an effect asset")?);
             }
             terrain.layers.push(layer);
         }

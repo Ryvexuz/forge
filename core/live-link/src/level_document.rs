@@ -370,9 +370,31 @@ pub struct GroundLayer {
     pub color: [f32; 3],
     /// 0 is a mirror, 1 is chalk.
     pub roughness: f32,
+    /// How hard it is to slide on it, as [`Collider::friction`]. Where layers mix, this and the next
+    /// two mix as well.
+    pub friction: f32,
+    /// 0 stops dead, 1 throws back at full speed.
+    pub bounce: f32,
+    /// How well tyres hold on it, 1 as on a dry road. `None` goes by the friction.
+    pub grip: Option<f32>,
+    /// Sounds from the asset table, or events of its sound banks, for scripts: of a foot, and of
+    /// something that hits it.
+    pub step: Option<String>,
+    pub hit: Option<String>,
+    /// Effect from the asset table of what flies up, for scripts.
+    pub dust: Option<String>,
 }
 
 impl GroundLayer {
+    /// What is usual for [`Self::friction`].
+    pub const FRICTION: f32 = 0.5;
+
+    /// How well tyres hold on it.
+    #[must_use]
+    pub fn tyre_grip(&self) -> f32 {
+        self.grip.unwrap_or(self.friction / Self::FRICTION)
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -381,6 +403,12 @@ impl GroundLayer {
             tile: 4.0,
             color: [1.0; 3],
             roughness: 0.9,
+            friction: Self::FRICTION,
+            bounce: 0.0,
+            grip: None,
+            step: None,
+            hit: None,
+            dust: None,
         }
     }
 }

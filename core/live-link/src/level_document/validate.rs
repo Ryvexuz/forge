@@ -131,9 +131,15 @@ impl LevelDocument {
                 }
             }
             for layer in &terrain.layers {
+                let at = format!("terrain layer `{}`", layer.name);
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
-                    let at = format!("terrain layer `{}`", layer.name);
                     self.check_picture(&at, asset)?;
+                }
+                for sound in [&layer.step, &layer.hit].into_iter().flatten() {
+                    self.check_sound(&at, sound)?;
+                }
+                if let Some(effect) = &layer.dust {
+                    self.check_asset(&at, effect, AssetKind::Effect)?;
                 }
             }
         }
@@ -974,6 +980,11 @@ fn check_terrain(terrain: &Terrain) -> Checked {
         at_least_zero("terrain layer color", &layer.color)?;
         if !(0.0..=1.0).contains(&layer.roughness) {
             return Err(range("terrain layer roughness must be 0 to 1"));
+        }
+        let holds = [layer.friction, layer.grip.unwrap_or_default()];
+        at_least_zero("terrain layer friction and grip", &holds)?;
+        if !(0.0..=1.0).contains(&layer.bounce) {
+            return Err(range("terrain layer bounce must be 0 to 1"));
         }
     }
     super::plants::check(terrain)?;

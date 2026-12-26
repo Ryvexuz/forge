@@ -613,16 +613,8 @@ impl Land {
         threads: usize,
         fill: impl Fn(usize, usize, &mut PointOf<'_>) + Sync,
     ) -> Result<Self, String> {
-        check_size(tiles, layers)?;
         let last = tiles * TILE;
-        let make = |id: TileId, before: Option<&Self>| -> Result<LandTile, String> {
-            let point = |tile: usize, i: usize| (tile * TILE + i).saturating_sub(1);
-            if let Some(before) = before {
-                let end = last >> id.level;
-                let ends = |tile: usize| [point(tile, 0).min(end), point(tile, TILE + 2).min(end)];
-                let block = before.coarser(id.level, ends(id.column), ends(id.row))?;
-                return Ok(block.tile(id, end, layers));
-            }
+        Self::build_tiles(path, tiles, layers, threads, |id| {
             let mut tile = LandTile {
                 shares: vec![0; POINTS * layers],
                 holes: vec![0; POINTS],
@@ -638,8 +630,8 @@ impl Land {
                 if let Some(first) = to.shares.first_mut() {
                     *first = 255;
                 }
-                let column = point(id.column, i % TILE_POINTS).min(last);
-                fill(column, point(id.row, i / TILE_POINTS).min(last), &mut to);
+                let [column, row] = point_of(id, i).map(|at| at.min(last));
+                fill(column, row, &mut to);
                 let height = *to.height;
                 if !height.is_finite() {
                     return Err("a height of the land is not a number".to_owned());
@@ -651,6 +643,51 @@ impl Land {
                 tile.holes[i] = if hole { 255 } else { 0 };
             }
             Ok(tile)
+        })
+    }
+
+    /// The same land with other heights, in a file of its own. `height` gets the column and row of a
+    /// point. Like [`Self::build`], this does not need all of it in memory.
+    pub fn with_heights(
+        &self,
+        path: &Path,
+        threads: usize,
+        height: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> Result<Self, String> {
+        let last = self.cells();
+        Self::build_tiles(path, self.tiles, self.layers, threads, |id| {
+            let mut tile = LandTile::clone(&*self.tile(id)?);
+            for (i, to) in tile.heights.iter_mut().enumerate() {
+                let [column, row] = point_of(id, i).map(|at| at.min(last));
+                let height = height(column, row);
+                if !height.is_finite() {
+                    return Err("a height of the land is not a number".to_owned());
+                }
+                *to = rounded(height);
+            }
+            Ok(tile)
+        })
+    }
+
+    /// `first` makes the tiles of the finest level.
+    fn build_tiles(
+        path: &Path,
+        tiles: usize,
+        layers: usize,
+        threads: usize,
+        first: impl Fn(TileId) -> Result<LandTile, String> + Sync,
+    ) -> Result<Self, String> {
+        check_size(tiles, layers)?;
+        let last = tiles * TILE;
+        let make = |id: TileId, before: Option<&Self>| -> Result<LandTile, String> {
+            let Some(before) = before else {
+                return first(id);
+            };
+            let point = |tile: usize, i: usize| (tile * TILE + i).saturating_sub(1);
+            let end = last >> id.level;
+            let ends = |tile: usize| [point(tile, 0).min(end), point(tile, TILE + 2).min(end)];
+            let block = before.coarser(id.level, ends(id.column), ends(id.row))?;
+            Ok(block.tile(id, end, layers))
         };
 
         let file = File::create(path).map_err(shown)?;
@@ -719,6 +756,16 @@ pub struct PointOf<'a> {
     /// The first layer has all of it at the start.
     pub shares: &'a mut [u8],
     pub hole: &'a mut bool,
+}
+
+/// Column and row in the finest level of a value in the list of a tile there. Beyond the last edge
+/// they go on.
+fn point_of(id: TileId, i: usize) -> [usize; 2] {
+    let point = |tile: usize, i: usize| (tile * TILE + i).saturating_sub(1);
+    [
+        point(id.column, i % TILE_POINTS),
+        point(id.row, i / TILE_POINTS),
+    ]
 }
 
 /// The height on one of the two triangles of a cell, from its corners at (0, 0), (1, 0), (0, 1)

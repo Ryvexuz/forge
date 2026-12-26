@@ -254,6 +254,52 @@ fn ground_layers_and_their_mix_are_kept_exactly() {
 }
 
 #[test]
+fn layers_say_what_the_ground_is_like_to_touch() {
+    let asset = |name: &str, kind: &str| {
+        let hash = "0".repeat(64);
+        let end = if kind == "effect" { "bsfx" } else { "wav" };
+        format!("\nasset {name} {kind} \"{name}.{end}\"\n  sha256 {hash}\n  bytes 1\n")
+    };
+    let ground = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n";
+    let wet = "  layer mud friction 0.3 bounce 0.1 grip 0.4 step squelch hit splat dust drops\n";
+    let files = [
+        ("squelch", "sound"),
+        ("splat", "sound"),
+        ("drops", "effect"),
+    ];
+    let files: String = files.iter().map(|(name, kind)| asset(name, kind)).collect();
+    let doc = LevelDocument::from_text(&format!("{ground}{wet}{files}")).unwrap();
+    let [grass, mud] = &doc.terrain.as_ref().unwrap().layers[..] else {
+        panic!("two layers");
+    };
+    assert_eq!(
+        (grass.friction, grass.bounce, grass.tyre_grip()),
+        (0.5, 0.0, 1.0)
+    );
+    assert_eq!((mud.friction, mud.bounce, mud.tyre_grip()), (0.3, 0.1, 0.4));
+    let names = [&mud.step, &mud.hit, &mud.dust].map(Option::as_deref);
+    assert_eq!(names, ["squelch", "splat", "drops"].map(Some));
+    assert_eq!(doc.used_assets().len(), 3);
+    let saved = doc.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
+    // What is as usual is not written, so that older levels stay as they are.
+    let plain = saved.lines().find(|line| line.contains("layer grass"));
+    assert!(plain.unwrap().ends_with("roughness 0.9"), "{saved}");
+    for (change, problem) in [
+        ("friction -1", "friction"),
+        ("bounce 1.5", "bounce must be 0 to 1"),
+        ("grip -0.1", "grip"),
+        ("step drops", "drops"),
+        ("dust splat", "splat"),
+        ("dust nothing", "nothing"),
+    ] {
+        let text = format!("{ground}  layer mud {change}\n{files}");
+        let error = LevelDocument::from_text(&text).unwrap_err().to_string();
+        assert!(error.contains(problem), "{change}: {error}");
+    }
+}
+
+#[test]
 fn degrees_are_accepted_and_saved_as_a_quaternion() {
     let text = "BSLEVEL 2\nlevel \"a\"\nentity 1 \"b\"\nrotation-degrees 0 90 0\n";
     let doc = LevelDocument::from_text(text).unwrap();
