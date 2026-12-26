@@ -11,7 +11,8 @@ struct RawWorld {
 }
 
 /// A body of a [`World`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(transparent)]
 pub struct BodyId(pub u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,16 @@ pub struct State {
     pub active: u32,
 }
 
+/// What answers a push on a body. All zero for what nothing pushes.
+#[derive(Debug, Clone, Copy)]
+pub struct Answers {
+    pub inverse_mass: f32,
+    /// In parts of that of the world.
+    pub gravity: f32,
+    /// One over the inertia in the world: xx, xy, xz, yy, yz, zz.
+    pub inverse_inertia: [f32; 6],
+}
+
 /// Two shapes that touched in the last step, or nearly did.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +167,7 @@ pub struct Hit {
     /// Of what was hit, towards the caster; zero for a ray that starts inside.
     pub normal: [f32; 3],
     pub distance: f32,
+    pub body: BodyId,
 }
 
 #[repr(C)]
@@ -345,6 +357,8 @@ unsafe extern "C" {
     fn jb_body_mass(world: *const RawWorld, id: u32) -> f32;
     fn jb_body_inertia(world: *const RawWorld, id: u32, point: *const f32, axis: *const f32)
     -> f32;
+    fn jb_body_friction(world: *const RawWorld, id: u32) -> f32;
+    fn jb_body_answers(world: *const RawWorld, id: u32, out: *mut f32);
     fn jb_body_impulse(
         world: *mut RawWorld,
         id: u32,
@@ -683,6 +697,24 @@ impl World {
     pub fn inertia(&self, id: BodyId, point: [f32; 3], axis: [f32; 3]) -> f32 {
         // SAFETY: two arrays of the lengths read.
         unsafe { jb_body_inertia(self.ptr(), id.0, point.as_ptr(), axis.as_ptr()) }
+    }
+
+    pub fn friction(&self, id: BodyId) -> f32 {
+        // SAFETY: plain values.
+        unsafe { jb_body_friction(self.ptr(), id.0) }
+    }
+
+    /// What answers a push on a dynamic body.
+    pub fn answers(&self, id: BodyId) -> Answers {
+        let mut out = [0.0; 8];
+        // SAFETY: eight floats to write.
+        unsafe { jb_body_answers(self.ptr(), id.0, out.as_mut_ptr()) }
+        let [inverse_mass, gravity, inverse_inertia @ ..] = out;
+        Answers {
+            inverse_mass,
+            gravity,
+            inverse_inertia,
+        }
     }
 
     /// An impulse, at the centre of mass or at a point, without waking the body.

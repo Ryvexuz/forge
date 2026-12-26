@@ -6,17 +6,18 @@
 mod character;
 mod ground;
 mod joint;
-mod missing;
 mod outline;
 mod query;
 mod shape;
 mod sleep;
+mod vehicle;
 
 pub(crate) use shape::{Tile, build, surface};
 
 use crate::character::Character;
 use crate::shape::{finite, offset, validate};
 use crate::types::*;
+use crate::vehicle::Vehicle;
 use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -159,6 +160,7 @@ pub(crate) struct Jolt {
     dt: f32,
     /// Where those moved by hand are to be when the step is over.
     arrivals: Vec<(BodyId, [f32; 3], [f32; 4])>,
+    vehicles: BTreeMap<Id, Vehicle<vehicle::Road>>,
     joints: BTreeMap<u64, Joined>,
     next_joint: u64,
     broken_joints: Vec<BrokenJoint>,
@@ -269,6 +271,7 @@ impl Jolt {
             struck: BTreeMap::new(),
             dt: 1.0 / 60.0,
             arrivals: Vec::new(),
+            vehicles: BTreeMap::new(),
             joints: BTreeMap::new(),
             next_joint: 0,
             broken_joints: Vec::new(),
@@ -597,6 +600,7 @@ impl Jolt {
         self.surfaces -= tiles.values().filter(|t| t.bodies[0].is_some()).count();
         let tiles = tiles.into_values().flat_map(|tile| tile.bodies).flatten();
         self.characters.remove(&id);
+        self.vehicles.remove(&id);
         self.struck.remove(&id);
         for character in self.characters.values_mut() {
             character.lose_ground(id);
@@ -963,6 +967,7 @@ impl Jolt {
         self.dt = dt;
         self.move_kinematics(dt);
         crate::character::step_characters(self, dt);
+        crate::vehicle::step_vehicles(self, dt);
         for (id, state) in self.states() {
             if let Some(entity) = self.entities.get_mut(&id) {
                 entity.before = state;

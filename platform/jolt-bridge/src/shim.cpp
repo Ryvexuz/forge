@@ -258,6 +258,7 @@ struct Hit {
     float point[3];
     float normal[3];
     float distance;
+    uint32_t body;
 };
 
 struct Accept final : BodyFilter {
@@ -748,6 +749,26 @@ float jb_body_inertia(const World *world, uint32_t id, const float *point, const
     return inertia + away.Cross(along).LengthSq() / inverse_mass;
 }
 
+float jb_body_friction(const World *world, uint32_t id) {
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    return body == nullptr ? 0.0f : body->GetFriction();
+}
+
+// What answers a push on a dynamic body: one over its mass, its gravity factor, and the upper half
+// of one over its inertia in the world, row by row.
+void jb_body_answers(const World *world, uint32_t id, float *out) {
+    for (int i = 0; i < 8; i++) out[i] = 0.0f;
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return;
+    const MotionProperties *motion = body->GetMotionProperties();
+    out[0] = motion->GetInverseMassUnchecked();
+    out[1] = motion->GetGravityFactor();
+    const Mat44 inverse = body->GetInverseInertia();
+    int at = 2;
+    for (uint row = 0; row < 3; row++)
+        for (uint column = row; column < 3; column++) out[at++] = inverse(row, column);
+}
+
 void jb_body_impulse(World *world, uint32_t id, const float *impulse, const float *at, const float *turning) {
     Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
     if (body == nullptr || !body->IsDynamic()) return;
@@ -812,6 +833,7 @@ uint32_t jb_cast_ray(const World *world, const float *origin, const float *trave
         if (normal.Dot(ray.mDirection) > 0.0f) normal = -normal;
     }
     out->user = body->GetUserData();
+    out->body = closest.mHit.mBodyID.GetIndexAndSequenceNumber();
     put(out->point, Vec3(point));
     put(out->normal, normal);
     out->distance = closest.mHit.mFraction * ray.mDirection.Length();
@@ -832,6 +854,7 @@ uint32_t jb_cast_shape(const World *world, const Shape *shape, const float *posi
     if (!closest.HadHit()) return 0;
     const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(closest.mHit.mBodyID2);
     out->user = body->GetUserData();
+    out->body = closest.mHit.mBodyID2.GetIndexAndSequenceNumber();
     put(out->point, Vec3(base + closest.mHit.mContactPointOn2));
     put(out->normal, -closest.mHit.mPenetrationAxis.NormalizedOr(Vec3::sZero()));
     out->distance = std::max(0.0f, closest.mHit.mFraction) * cast.mDirection.Length();

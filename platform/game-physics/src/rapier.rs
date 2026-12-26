@@ -7,7 +7,7 @@ use crate::character::{self, Character};
 use crate::joint::Joint;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
-use crate::vehicle::Vehicle;
+use crate::vehicle::{self, Vehicle};
 use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -121,7 +121,7 @@ pub(crate) struct Rapier {
     /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
     pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
     pub(crate) characters: BTreeMap<Id, Character<ColliderHandle>>,
-    pub(crate) vehicles: BTreeMap<Id, Vehicle>,
+    pub(crate) vehicles: BTreeMap<Id, Vehicle<ColliderHandle>>,
     pub(crate) joints: BTreeMap<u64, Joint>,
     pub(crate) next_joint: u64,
     pub(crate) broken_joints: Vec<BrokenJoint>,
@@ -957,7 +957,7 @@ impl Rapier {
         self.rapier.integration_parameters.dt = dt;
         self.move_kinematics(dt);
         character::step_characters(self, dt);
-        self.step_vehicles(dt);
+        vehicle::step_vehicles(self, dt);
         self.note_motion();
 
         let (collisions, received) = mpsc::channel();
