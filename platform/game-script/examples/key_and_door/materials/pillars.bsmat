@@ -1,0 +1,13 @@
+{
+  "format": "material",
+  "version": 1,
+  "of": "stones.bsmat",
+  "values": {
+    "scale": 1.3,
+    "tint": [
+      1.32,
+      1.2,
+      1.16
+    ]
+  }
+}

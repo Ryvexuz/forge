@@ -1,0 +1,15 @@
+{
+  "format": "material",
+  "version": 1,
+  "of": "planks.bsmat",
+  "values": {
+    "moves": 1,
+    "turn": 1,
+    "scale": 1.6666666666666667,
+    "tint": [
+      0.95,
+      0.75,
+      0.6
+    ]
+  }
+}

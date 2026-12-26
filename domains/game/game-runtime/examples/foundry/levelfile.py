@@ -9,7 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 KINDS = {".glb": ("model", "models"), ".luau": ("script", "scripts"), ".bsfx": ("effect", "effects"),
-         ".bsdecal": ("decal", "decals"), ".bsmind": ("mind", "minds"), ".wav": ("sound", "sounds"),
+         ".bsdecal": ("decal", "decals"), ".bsmind": ("mind", "minds"), ".bsmat": ("material", "materials"), ".wav": ("sound", "sounds"),
          ".ogg": ("sound", "sounds"), ".bsbank": ("sound-bank", "audio"), ".bsanim": ("animation", "models"),
          ".jpg": ("texture", "textures"), ".png": ("texture", "textures")}
 
@@ -54,6 +54,15 @@ class Level:
             for slot in ("color", "normal", "surface", "glow"):
                 if slot in made:
                     self.use((Path(file).parent / made[slot]).as_posix())
+        elif kind == "material":
+            made, here = json.loads(data), Path(file).parent
+            if "of" in made:
+                self.use((here / made["of"]).as_posix())
+            else:
+                named = [v for n in made["nodes"] for v in n.get("set", {}).values()] + list(made.get("touch", {}).values())
+                for other in named:
+                    if isinstance(other, str) and Path(other).suffix in KINDS:
+                        self.use((here / other).as_posix())
         elif kind == "mind":
             def files(node):
                 if node["do"] == "mind":

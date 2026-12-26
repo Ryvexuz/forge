@@ -1,0 +1,21 @@
+{
+  "format": "particle-effect",
+  "version": 1,
+  "emitters": [
+    {
+      "name": "dust",
+      "looping": false,
+      "rate": 0,
+      "bursts": [{ "count": [10, 16] }],
+      "life": [0.5, 1.1],
+      "shape": { "kind": "ring", "radius": 0.08, "width": 0.08 },
+      "speed": [0.3, 0.8],
+      "velocity": [0, [0.1, 0.4], 0],
+      "drag": 2.5,
+      "size": [0.10, 0.22],
+      "size_over": [[0, 0.4], [1, 1.8]],
+      "color": [[0.50, 0.47, 0.42, 0.4], [0.62, 0.59, 0.53, 0.4]],
+      "look": { "lit": 1, "soft": 0.15 }
+    }
+  ]
+}
