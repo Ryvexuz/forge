@@ -1776,3 +1776,92 @@ fn plants_are_chosen_and_placed_in_the_ground_panel() {
     assert_eq!(plants(&h)[0].size, grass.size, "each change is one step");
     assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
 }
+
+/// A model of one triangle twice, with two materials that have names.
+const CHEST: &str = r#"{ "asset": { "version": "2.0" },
+    "buffers": [{ "uri": "chest.bin", "byteLength": 36 }],
+    "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+    "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+        "min": [0, 0, 0], "max": [1, 1, 0] }],
+    "materials": [{ "name": "wood" }, { "name": "iron" }],
+    "meshes": [{ "primitives": [
+        { "attributes": { "POSITION": 0 }, "material": 0 },
+        { "attributes": { "POSITION": 0 }, "material": 1 }
+    ] }],
+    "nodes": [{ "mesh": 0 }], "scenes": [{ "nodes": [0] }], "scene": 0 }"#;
+
+#[test]
+fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
+    let folder = Folder::new("material-panel");
+    let corners = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let bytes: Vec<u8> = corners.iter().flat_map(|n| n.to_le_bytes()).collect();
+    fs::write(folder.0.join("chest.bin"), bytes).unwrap();
+    fs::write(folder.0.join("chest.gltf"), CHEST).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Chest"));
+    let session = h.state.screen.session_mut();
+    let id = session.place("chest.gltf", DVec3::ZERO).unwrap();
+    until(&mut h, "the model", |h| {
+        h.state.screen.session().loading() == 0
+    });
+    pick_menu(&mut h, "Create", "Material…");
+    h.click(Role::Button, "Make Material");
+    assert!(folder.0.join("material.bsmat").exists(), "{}", text(&h));
+    assert!(matches!(
+        h.state.screen.editor_of("material.bsmat"),
+        Some(Editor::Material(_))
+    ));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    h.state.screen.session_mut().editor.select([id]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "material");
+    let worn = |h: &Screen| -> Vec<(String, String)> {
+        let model = h.state.screen.session().editor.model(id).unwrap();
+        let path = |asset: &String| level(h).assets[asset].path.clone();
+        let all = model.materials.iter();
+        all.map(|(part, asset)| (part.clone(), path(asset)))
+            .collect()
+    };
+    let file = |part: &str| (part.to_owned(), "material.bsmat".to_owned());
+    for (label, wanted) in [
+        ("Material", vec![file("")]),
+        ("Material on “iron”", vec![file(""), file("iron")]),
+    ] {
+        h.click(Role::ComboBox, label);
+        h.type_text("bsmat");
+        h.key(Key::Enter);
+        h.settle();
+        assert_eq!(worn(&h), wanted, "{}", text(&h));
+    }
+    assert!(h.try_find(Role::ComboBox, "Material on “wood”").is_some());
+    until(&mut h, "the material", |h| {
+        h.state.screen.wearing().loaded().count() == 1
+    });
+
+    // It goes with the level, and nothing is lost on the way.
+    h.state.screen.session_mut().save(false).unwrap();
+    let saved = LevelDocument::load_from_path(&folder.0.join("levels/new.bslevel"));
+    assert_eq!(saved.unwrap(), *level(&h));
+    h.click(Role::Button, "Reset Material");
+    h.settle();
+    assert_eq!(worn(&h), [file("iron")]);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(worn(&h).len(), 2);
+
+    // What its panel says counts before it is saved.
+    let changes = h.state.screen.wearing().changes();
+    let Some(Editor::Material(panel)) = h.state.screen.editor_of("material.bsmat") else {
+        panic!("the material is open");
+    };
+    panel.command("new_parameter");
+    assert!(panel.is_dirty());
+    h.click(Role::Tab, "Chest");
+    until(&mut h, "the changed material", |h| {
+        h.state.screen.wearing().changes() > changes
+    });
+    let wearing = h.state.screen.wearing();
+    let session = h.state.screen.session();
+    let parameters = wearing.parameters(session, id);
+    assert_eq!(parameters["value"], [0.5]);
+}

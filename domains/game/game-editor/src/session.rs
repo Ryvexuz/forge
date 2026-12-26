@@ -17,6 +17,7 @@ use live_link::land::{Land, TILE};
 use live_link::level_document::{
     Asset, AssetKind, Components, Decal, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
 };
+use materials::MaterialFile;
 use minds::MindDef;
 use sequence::SequenceDef;
 use vfx::EffectDef;
@@ -350,6 +351,29 @@ impl Session {
                     |file| Ok((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
                 decal.pictures().map(picture).collect()
             }
+            AssetKind::Material => {
+                // What it is an instance of can be one as well.
+                let mut found: Vec<(AssetKind, String)> = Vec::new();
+                let mut open = vec![path.to_owned()];
+                while let Some(path) = open.pop() {
+                    let material = MaterialFile::from_json(&self.text_of(kind, &path)?);
+                    let material = material.map_err(|e| wrong(&path, &e))?;
+                    for (what, file) in material.files() {
+                        let kind = match what {
+                            materials::FileUse::Picture => AssetKind::Texture,
+                            materials::FileUse::Material => AssetKind::Material,
+                        };
+                        let file = (kind, part(&path, &file, kind)?);
+                        if !found.contains(&file) {
+                            if kind == AssetKind::Material {
+                                open.push(file.1.clone());
+                            }
+                            found.push(file);
+                        }
+                    }
+                }
+                Ok(found)
+            }
             AssetKind::Mind => {
                 // Those that it goes on in, and those of theirs. One of them may name it again.
                 let mut found: Vec<(AssetKind, String)> = Vec::new();
@@ -640,10 +664,7 @@ impl Session {
         let mut components = Components::default();
         match kind_of(path) {
             Some(AssetKind::Model) => {
-                components.model = Some(live_link::level_document::Model {
-                    asset,
-                    animation: None,
-                });
+                components.model = Some(live_link::level_document::Model::new(asset));
             }
             Some(kind @ (AssetKind::Sound | AssetKind::SoundBank)) => {
                 let event = match kind {

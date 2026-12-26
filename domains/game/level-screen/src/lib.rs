@@ -46,6 +46,7 @@ mod playing;
 mod stage;
 mod thinking;
 mod view;
+mod wearing;
 
 pub use stage::Stage;
 
@@ -61,6 +62,7 @@ use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
 use view::{Seen, ViewPanel};
+pub use wearing::Wearing;
 
 const OBJECTS: &str = "objects";
 const VIEW: &str = "view";
@@ -179,6 +181,7 @@ pub struct LevelScreen {
     staging: Staging,
     burning: Burning,
     hanging: Hanging,
+    wearing: Wearing,
     /// Whether games may be heard.
     pub sound: bool,
     /// Counts what [`Stage`] has to know besides the editor's revision.
@@ -282,6 +285,7 @@ impl DockContent for Panels<'_> {
                 session: self.session,
                 viewport: self.viewport,
                 staging: self.staging,
+                wearing: self.wearing,
                 game: self.playing.as_ref().map(|playing| playing.game().0),
             };
             let active = self.active.as_deref() == Some(path);
@@ -325,6 +329,7 @@ impl LevelScreen {
         Self {
             burning: Burning::new(session.root()),
             hanging: Hanging::new(session.root()),
+            wearing: Wearing::new(session.root()),
             staging: Staging::new(session.root()),
             session,
             viewport: Viewport::default(),
@@ -388,6 +393,11 @@ impl LevelScreen {
     /// Where the selected object breaks, or why it cannot.
     pub fn cuts(&self) -> Option<&Result<Arc<Cuts>, String>> {
         self.view.cuts.shown()
+    }
+
+    /// The materials of nodes of the level.
+    pub fn wearing(&self) -> &Wearing {
+        &self.wearing
     }
 
     /// The decals of the level.
@@ -594,6 +604,7 @@ impl LevelScreen {
             session: &mut self.session,
             viewport: &mut self.viewport,
             staging: &mut self.staging,
+            wearing: &self.wearing,
             game: None,
         });
         for path in wanted {
@@ -628,6 +639,7 @@ impl LevelScreen {
                 self.beside.close(path);
                 self.burning.refresh();
                 self.hanging.refresh();
+                self.wearing.refresh();
             }
         }
         if let Some(first) = self.messages.take_errors().first() {
@@ -647,6 +659,11 @@ impl LevelScreen {
             ..ScreenOutput::default()
         };
         if let Some(seen) = seen {
+            let plays = self.playing.is_some();
+            (self.wearing).update(&ctx, &self.session, &self.beside, plays);
+            for problem in self.wearing.take_problems() {
+                self.messages.add(LogLevel::Error, problem);
+            }
             // Nobody sees them while a game runs or the view is behind others.
             if self.playing.is_none() {
                 let changes = self.changes;
@@ -717,6 +734,7 @@ impl LevelScreen {
             self.looked = time;
             self.burning.refresh();
             self.hanging.refresh();
+            self.wearing.refresh();
             if !self.told && self.question.is_none() && self.session.changed_outside() {
                 self.told = true;
                 self.question = Some(Question::Changed);
@@ -763,6 +781,7 @@ impl LevelScreen {
             ("edit_bank", bank_of_selection(session).is_some()),
             ("edit_effect", effect_of_selection(session).is_some()),
             ("edit_decal", decal_of_selection(session).is_some()),
+            ("edit_material", material_of_selection(session).is_some()),
             ("edit_mind", thinking::of_selection(session).is_some()),
             ("edit_sequence", cutscene::of_selection(session).is_some()),
             ("step", playing.as_ref().is_some_and(|game| game.paused)),
@@ -1012,6 +1031,11 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
+            "edit_material" => {
+                if let Some(path) = material_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
             "edit_mind" => {
                 if let Some(path) = thinking::of_selection(&self.session) {
                     self.open_file(&path);
@@ -1022,11 +1046,13 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
-            "new_bank" | "new_effect" | "new_decal" | "new_mind" | "new_menu" | "new_sequence" => {
+            "new_bank" | "new_effect" | "new_decal" | "new_material" | "new_mind" | "new_menu"
+            | "new_sequence" => {
                 let new = match id {
                     "new_bank" => NEW_BANK,
                     "new_effect" => NEW_EFFECT,
                     "new_decal" => NEW_DECAL,
+                    "new_material" => NEW_MATERIAL,
                     "new_mind" => NEW_MIND,
                     "new_sequence" => NEW_SEQUENCE,
                     _ => NEW_MENU,
@@ -1136,6 +1162,7 @@ impl LevelScreen {
             session: &mut self.session,
             viewport: &mut self.viewport,
             staging: &mut self.staging,
+            wearing: &self.wearing,
             game: None,
         });
         let session = &mut self.session;
@@ -1512,6 +1539,14 @@ fn decal_of_selection(session: &Session) -> Option<String> {
     Some(inspector::asset_path(editor.level(), &decal.asset))
 }
 
+/// The first material of nodes that the selected object wears.
+fn material_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let material = parts.model.as_ref()?.materials.values().next()?;
+    Some(inspector::asset_path(editor.level(), material))
+}
+
 /// A kind of file that can be made here.
 #[derive(Clone, Copy)]
 struct NewFile {
@@ -1556,6 +1591,17 @@ const NEW_DECAL: NewFile = NewFile {
     stem: "decal",
     near: &[AssetKind::Decal],
     create: decal_screen::create,
+};
+
+const NEW_MATERIAL: NewFile = NewFile {
+    title: "New Material",
+    button: "Make Material",
+    about: "What a surface looks like, from nodes with wires between them: rust, wet stone, \
+            lines of light, water. Models wear materials, and scripts change their parameters.",
+    ending: material_screen::ENDING,
+    stem: "material",
+    near: &[AssetKind::Material],
+    create: material_screen::create,
 };
 
 const NEW_MIND: NewFile = NewFile {

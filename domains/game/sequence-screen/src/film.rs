@@ -543,7 +543,9 @@ pub fn stem(path: &str) -> &str {
 
 /// Whether the numbers of a value are a colour.
 pub fn is_color(of: &str, count: usize) -> bool {
-    count == 3 && (of.contains("color") || matches!(of, "tint" | "glow"))
+    // Of what a material has only its colours have four numbers.
+    count == 4 && of.starts_with("material.")
+        || count == 3 && (of.contains("color") || matches!(of, "tint" | "glow"))
 }
 
 /// Whether a value is only on or off. It is on from the middle between 0 and 1.

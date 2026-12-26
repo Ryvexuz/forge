@@ -20,6 +20,8 @@ game-script = { path = "../../../platform/game-script" }
 graph-screen = { path = "../graph-screen" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
+material-screen = { path = "../material-screen" }
+materials = { path = "../../../platform/materials" }
 menu-screen = { path = "../menu-screen" }
 mind-screen = { path = "../mind-screen" }
 minds = { path = "../../../platform/minds" }

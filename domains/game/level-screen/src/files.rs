@@ -121,6 +121,9 @@ impl LevelScreen {
             Editor::Decal(decal) => (decal.decal().pictures())
                 .filter_map(|picture| resolve_uri(folder, picture))
                 .collect(),
+            Editor::Material(material) => (material.material().files().into_iter())
+                .filter_map(|(_, file)| resolve_uri(folder, &file))
+                .collect(),
             Editor::Mind(mind) => (mind.mind().files().into_iter())
                 .filter_map(|file| resolve_uri(folder, file))
                 .collect(),

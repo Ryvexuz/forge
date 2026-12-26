@@ -58,6 +58,7 @@ impl Painter {
         match FileKind::of(path) {
             FileKind::Effect => self.effect(root, path, edge),
             FileKind::Decal => self.decal(root, path, edge),
+            FileKind::Material => self.material(root, path, edge),
             FileKind::Level => self.level(root, path, edge),
             FileKind::Menu => self.menu(root, path, edge),
             _ => self.model(root, path, edge),
