@@ -79,7 +79,7 @@ in four.
   frame of a window, light is less exact.
 - Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
   and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
-- A smooth surface mirrors the sky as far as it is open, and never what stands around it.
+- A smooth surface mirrors the sky as far as it is open. [Mirrors](#mirrors) add what stands around it.
 - Something small that glows brightly gives less light than it should when hardly any ray meets it. Put a lamp
   there.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
@@ -110,6 +110,43 @@ Lumen is more exact where things are close to each other, as its rays start at t
 and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p on a current console
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
+
+## Mirrors
+
+With `Environment::mirrors` smooth surfaces show what stands around them: a wet yard the lamps and walls, and
+polished metal and glass the room. Each pixel sends a ray along the depth of the picture. It crosses empty
+parts in large steps and stops at the exact pixel where it meets something, as in
+[AMD's FidelityFX SSSR](https://gpuopen.com/fidelityfx-sssr/), and takes the colour from the picture before
+this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
+
+- What is outside of the picture, or hidden behind something in it, is not in the mirror. There the surface
+  shows bounced light or the sky, as it does without mirrors, and towards the edges of the picture one blends
+  into the other.
+- Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
+  surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
+- Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
+  is behind them leads. Grass has no mirrors and is not found by the rays, only seen behind other things.
+- The first picture, and the first after the eye has jumped, have none. Parallel views never do.
+- `Quality::mirrors` says how many steps a ray takes at most: 64 at `high`, 128 at `best`. `low` and `medium`
+  have no mirrors.
+
+`tests/scene/mirrors.rs` puts things on a perfect mirror and compares the picture with one of the same things
+and copies of them below the ground. 1.2 % of the picture is more than a tenth of the range off, along edges
+and where something hides what it stands before. Without mirrors it is 16 %.
+
+What it costs at 1920 × 1080 on a Radeon 740M in the yard of the Foundry at night (rounds taken in turns):
+
+| | Without | With |
+|---|---|---|
+| As it is, mostly rough stone, brick and rust | 19.2 ms | 20.6 ms |
+| With a wet floor over half of the picture (roughness 0.2) | 19.4 ms | 25.1 ms |
+
+Of that, 0.2 ms is for how near everything is, 0.3 ms for the last picture at half size, and the rest for the
+rays. Surfaces that are too rough send none.
+
+[Unreal's screen space reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine)
+have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
+world where the picture ends, which this renderer does not.
 
 ## Decals and tracks
 

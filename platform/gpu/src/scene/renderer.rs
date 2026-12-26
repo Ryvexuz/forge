@@ -15,6 +15,7 @@ use super::light::{
 };
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
+use super::mirrors::{Mirrors, ROUGHEST};
 use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
 use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
@@ -76,6 +77,8 @@ struct Globals {
     decals: Vec4,
     probes: [Vec4; 3],
     bounced: Vec4,
+    before: [f32; 16],
+    mirrors: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -322,6 +325,8 @@ struct Targets {
     before: wgpu::BindGroup,
     /// Bounced light, while there is any.
     nearby: Option<bounce::Nearby>,
+    /// What smooth surfaces mirror, while they do.
+    mirrors: Option<Mirrors>,
     distance_from: wgpu::BindGroup,
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
@@ -1117,14 +1122,17 @@ impl SceneRenderer {
             // They hold on to the old one.
             self.targets = None;
         }
-        if self
-            .targets
-            .as_ref()
-            .is_none_or(|t| (t.size, t.inner, t.surrounded) != (size, inner, surrounded))
+        let mirrored = frame.environment.mirrors > 0.0
+            && self.quality.mirrors > 0
+            && frame.display == Display::Lit
+            && frame.camera.parallel.is_none();
+        let wanted = (size, inner, surrounded, mirrored);
+        if (self.targets.as_ref())
+            .is_none_or(|t| (t.size, t.inner, t.surrounded, t.mirrors.is_some()) != wanted)
         {
             // Free the previous set first. Two at once would double the peak.
             self.targets = None;
-            self.targets = Some(self.create_targets(size, inner, surrounded));
+            self.targets = Some(self.create_targets(size, inner, surrounded, mirrored));
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
@@ -1341,6 +1349,9 @@ impl SceneRenderer {
         }
         if !bounces {
             lacks |= without::BOUNCE;
+        }
+        if !mirrored {
+            lacks |= without::MIRRORS;
         }
         let gpu = (&ctx.device, &self.layouts);
         let all = placed.iter().chain(&shapes.list);
@@ -1612,6 +1623,13 @@ impl SceneRenderer {
         globals.decals[3] = f32::from(frame.ground_takes);
         globals.probes = rule.grids;
         globals.bounced = rule.bounced;
+        if let Some(mirrors) = &mut targets.mirrors
+            && let Some(before) = mirrors.turn(globals.view_proj, &view)
+        {
+            globals.before = before;
+            let share = frame.environment.mirrors.min(1.0);
+            globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, 0.0];
+        }
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -1839,12 +1857,15 @@ impl SceneRenderer {
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
-        if shades || gathers.is_some() {
+        if shades || gathers.is_some() || mirrored {
             let (from, to) = (&targets.distance_from, &targets.distance);
             full(enc, "distance", &p.distance, from, to, part, clear);
         }
         if let Some(nearby) = gathers {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
+        }
+        if let Some(mirrors) = &targets.mirrors {
+            mirrors.measure(enc, p, stamps);
         }
         if shades {
             let [rough, smooth] = &targets.occlusion;
@@ -2016,6 +2037,9 @@ impl SceneRenderer {
                 self.particles.resolve(&mut pass, layer, clouds);
             }
         }
+        if let Some(mirrors) = &targets.mirrors {
+            mirrors.keep(enc, (&ctx, &self.layouts), models.pipelines(), stamps);
+        }
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
         let steps = targets.bloom_from.iter().zip(&targets.bloom);
@@ -2107,7 +2131,13 @@ impl SceneRenderer {
         };
     }
 
-    fn create_targets(&self, size: (u32, u32), inner: (u32, u32), surrounded: bool) -> Targets {
+    fn create_targets(
+        &self,
+        size: (u32, u32),
+        inner: (u32, u32),
+        surrounded: bool,
+        mirrored: bool,
+    ) -> Targets {
         let device = &self.ctx.device;
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let read = attach | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -2153,6 +2183,20 @@ impl SceneRenderer {
         let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
         let nearby = self.bounce.nearby(device, half, &distance);
+        let mirrors = mirrored.then(|| {
+            let from = [&distance, &resolved];
+            Mirrors::new(
+                &self.ctx,
+                l,
+                inner,
+                from,
+                &self.globals,
+                self.light,
+                &self.clamped,
+            )
+        });
+        let nothing = &self.nothing;
+        let near = (nearby.as_ref(), mirrors.as_ref());
         Targets {
             size,
             inner,
@@ -2160,9 +2204,10 @@ impl SceneRenderer {
             mask: None,
             layers: [None, None],
             surrounded,
-            frame: self.frame_group(&occlusion[1], &self.nothing, nearby.as_ref(), surrounded),
-            before: self.frame_group(&self.nothing, &self.nothing, None, surrounded),
+            frame: self.frame_group(&occlusion[1], nothing, near, surrounded),
+            before: self.frame_group(nothing, nothing, (None, None), surrounded),
             nearby,
+            mirrors,
             occlusion_from: bind(
                 device,
                 "occlusion",
@@ -2232,7 +2277,7 @@ impl SceneRenderer {
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
-        nearby: Option<&bounce::Nearby>,
+        (nearby, mirrors): (Option<&bounce::Nearby>, Option<&Mirrors>),
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -2241,6 +2286,7 @@ impl SceneRenderer {
         let [colors, details] = &self.decals.views();
         let nothing = [&self.nothing; 2];
         let [light, lean] = nearby.map_or(nothing, |near| near.views.each_ref());
+        let [nearest, seen] = mirrors.map_or(nothing, |m| [&m.nearest, &m.seen]);
         bind(
             &self.ctx.device,
             "frame",
@@ -2269,6 +2315,8 @@ impl SceneRenderer {
                 TextureView(&self.bounce.views[2]),
                 TextureView(light),
                 TextureView(lean),
+                TextureView(nearest),
+                TextureView(seen),
             ],
         )
     }
@@ -2294,7 +2342,7 @@ impl SceneRenderer {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        let near = targets.nearby.as_ref();
+        let near = (targets.nearby.as_ref(), targets.mirrors.as_ref());
         let group = self.frame_group(&targets.occlusion[1], &whole, near, targets.surrounded);
         (Some((copy, first)), group)
     }
@@ -2839,6 +2887,8 @@ fn pack_globals(
         decals: [0.0; 4],
         probes: [[0.0; 4]; 3],
         bounced: [0.0; 4],
+        before: [0.0; 16],
+        mirrors: [0.0; 4],
     }
 }
 

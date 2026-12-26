@@ -63,9 +63,9 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let even = surrounding_near(near, pos, b.face, s.normal, s.view, indirect);
     let around = even * open;
     let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
-    let mirror = reflected_near(near, pos, b.face, lobe, s.view, roughness, indirect)
-        * narrowed(s.n_dot_v, open, roughness);
     let once = s.f0 * table.x + table.y;
+    let mirror = reflected_near(near, pos, b.face, lobe, s.view, roughness, indirect,
+        narrowed(s.n_dot_v, open, roughness), once);
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;

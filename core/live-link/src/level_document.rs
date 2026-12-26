@@ -211,6 +211,9 @@ pub struct Sky {
     /// How much of the light that falls on them surfaces pass on to others: one as they are. With
     /// zero light does not bounce, and the sky lights rooms like open land.
     pub bounce: f32,
+    /// How much of what stands around smooth surfaces mirror, from 0 to 1. Otherwise they mirror the
+    /// sky and the light around.
+    pub mirrors: f32,
 }
 
 impl Default for Sky {
@@ -221,6 +224,7 @@ impl Default for Sky {
             ambient: 0.3,
             texture: None,
             bounce: 0.0,
+            mirrors: 0.0,
         }
     }
 }

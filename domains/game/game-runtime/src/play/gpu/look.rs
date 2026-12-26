@@ -346,6 +346,7 @@ impl Look {
             },
             wind: [0.75, 0.45],
             bounce: 0.0,
+            mirrors: 0.0,
         }
     }
 }

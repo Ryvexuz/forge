@@ -51,6 +51,7 @@ mod light;
 mod lighter;
 mod loading;
 mod marks;
+mod mirrors;
 mod model;
 mod models;
 mod particles;

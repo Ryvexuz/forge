@@ -20,6 +20,8 @@ mod levels;
 mod lights;
 #[path = "scene/marks.rs"]
 mod marks;
+#[path = "scene/mirrors.rs"]
+mod mirrors;
 #[path = "scene/models.rs"]
 mod models;
 #[path = "scene/particles.rs"]
