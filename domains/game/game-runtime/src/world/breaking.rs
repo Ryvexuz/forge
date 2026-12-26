@@ -943,7 +943,13 @@ impl Breaking {
         updated.map_err(|e| format!("something that breaks: {e}"))?;
         self.burst(physics)?;
         self.report();
-        if !self.destruction.breaks().is_empty() || !self.destruction.removed().is_empty() {
+        // What waited for its turn comes apart in a later step than it broke.
+        let apart = !self.destruction.came_apart().is_empty();
+        self.fresh.extend(self.destruction.came_apart());
+        if apart
+            || !self.destruction.breaks().is_empty()
+            || !self.destruction.removed().is_empty()
+        {
             self.choose_main(physics);
         }
         Ok(())
@@ -1027,6 +1033,12 @@ impl Breaking {
                 spots,
             });
         }
+    }
+
+    /// The entities of which a part came apart in the last step. That can be
+    /// steps after it broke.
+    pub fn came_apart(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.destruction.came_apart().iter().copied()
     }
 
     /// What came apart since it was last taken.
