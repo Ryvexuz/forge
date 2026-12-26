@@ -67,12 +67,8 @@ impl Surface<'_> {
     /// If an index has no vertex, or the lists of what vertices have differ in length.
     #[must_use]
     pub fn coarser(&self, error: f32) -> Vec<u32> {
+        self.check();
         let count = self.positions.len();
-        assert!(self.normals.len() == count && self.uvs.len() == count);
-        let more = self.more.len() / count.max(1);
-        assert!(self.more.len() == more * count && more <= 16);
-        assert!(self.held.is_empty() || self.held.len() == count);
-        assert!(self.indices.iter().all(|i| (*i as usize) < count));
         let extent = self.extent();
         if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
             return self.indices.to_vec();
@@ -81,12 +77,8 @@ impl Surface<'_> {
         let turned = error / (TURN * extent);
         let slid = self.length_of_uv() / extent;
         let mut weights = vec![turned, turned, turned, slid, slid];
-        weights.resize(5 + more, 1.0 / extent);
-        let mut attributes = Vec::with_capacity(count * weights.len());
-        for (i, ([x, y, z], [u, v])) in self.normals.iter().zip(self.uvs).enumerate() {
-            attributes.extend([x, y, z, u, v]);
-            attributes.extend(&self.more[i * more..][..more]);
-        }
+        weights.resize(5 + self.more(), 1.0 / extent);
+        let attributes = self.attributes();
         let none;
         let held = if self.held.is_empty() {
             none = vec![false; count];
@@ -112,8 +104,41 @@ impl Surface<'_> {
         out
     }
 
+    /// # Panics
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    pub(crate) fn check(&self) {
+        let count = self.positions.len();
+        assert!(self.normals.len() == count && self.uvs.len() == count);
+        let more = self.more();
+        assert!(self.more.len() == more * count && more <= 16);
+        assert!(self.held.is_empty() || self.held.len() == count);
+        assert!(self.indices.iter().all(|i| (*i as usize) < count));
+    }
+
+    /// How many numbers more each vertex has.
+    fn more(&self) -> usize {
+        self.more.len() / self.positions.len().max(1)
+    }
+
+    /// Normals, places in pictures and the rest, for one vertex after the other.
+    pub(crate) fn attributes(&self) -> Vec<f32> {
+        let more = self.more();
+        let mut attributes = Vec::with_capacity(self.positions.len() * (5 + more));
+        for (i, ([x, y, z], [u, v])) in self.normals.iter().zip(self.uvs).enumerate() {
+            attributes.extend([x, y, z, u, v]);
+            attributes.extend(&self.more[i * more..][..more]);
+        }
+        attributes
+    }
+
+    /// How long the edges of its triangles are, more or less.
+    pub(crate) fn edge(&self) -> f32 {
+        let (area, _) = self.areas();
+        (area / (self.indices.len() / 3).max(1) as f64).sqrt() as f32
+    }
+
     /// The longest side of the box around it.
-    fn extent(&self) -> f32 {
+    pub(crate) fn extent(&self) -> f32 {
         let side = |k: usize| {
             let along = self.positions.iter().map(|p| p[k]);
             let (lo, hi) = along.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
@@ -123,7 +148,18 @@ impl Surface<'_> {
     }
 
     /// How long one unit of the pictures is on the surface.
-    fn length_of_uv(&self) -> f32 {
+    pub(crate) fn length_of_uv(&self) -> f32 {
+        let (area, painted) = self.areas();
+        let length = (area / painted).sqrt();
+        if painted > 0.0 && length.is_finite() {
+            length as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Twice the area of its triangles, on the surface and in the pictures.
+    fn areas(&self) -> (f64, f64) {
         let (mut area, mut painted) = (0.0_f64, 0.0_f64);
         for corners in self.indices.as_chunks::<3>().0 {
             let [a, b, c] = corners.map(|i| self.positions[i as usize]);
@@ -141,11 +177,6 @@ impl Surface<'_> {
             let turned = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
             painted += f64::from(turned.abs());
         }
-        let length = (area / painted).sqrt();
-        if painted > 0.0 && length.is_finite() {
-            length as f32
-        } else {
-            0.0
-        }
+        (area, painted)
     }
 }

@@ -34,4 +34,7 @@ struct Globals {
     decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
     probes: array<vec4<f32>, 3>,    // where the lowest probe of each grid is, in steps, and the metres of a step
     bounced: vec4<f32>,     // how much of the light that falls on them surfaces pass on, or nothing without probes
+    before: mat4x4<f32>,    // what `view_proj` was for the last picture
+    mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
+                            // ends, and how many steps a ray takes at most
 };

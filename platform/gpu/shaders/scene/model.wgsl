@@ -493,8 +493,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let around = even * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
-    let mirror = reflected_near(near, in.world, smooth_normal, lobe, s.view, roughness, indirect) * shut;
     let once = s.f0 * table.x + s.f90 * table.y;
+    let mirror = reflected_near(near, in.world, smooth_normal, lobe, s.view, roughness, indirect,
+        shut, once);
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
     let plain_once = plain_f0 * table.x + factor * table.y;
@@ -536,10 +537,11 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let shine = split_at(coat_rough, c.n_dot_v);
         let coat_mirror = reflect(-c.view, c.normal);
         let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
-        let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect)
-            * narrowed(c.n_dot_v, open, coat_rough);
+        let once = c.f0 * shine.x + shine.y;
+        let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect,
+            narrowed(c.n_dot_v, open, coat_rough), once);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
-            + coat * (coat_light + glow * (c.f0 * shine.x + shine.y));
+            + coat * (coat_light + glow * once);
     }
     return vec4<f32>(stored(hazed(color, in.world) * alpha, in.clip.xy), alpha);
 }
