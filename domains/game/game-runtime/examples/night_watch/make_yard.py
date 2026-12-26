@@ -65,7 +65,9 @@ def post():
     m = Model()
     m.node("post")
     m.cylinder((0, 0, 0), (0, 0.25, 0), 0.16, IRON, 16)
-    m.cylinder((0, 0.25, 0), (0, 2.9, 0), 0.05, IRON, 12)
+    m.cylinder((0, 0.25, 0), (0, 2.7, 0), 0.05, IRON, 12)
+    # Thin under the lamp, so that it does not stand in its own shadow.
+    m.cylinder((0, 2.7, 0), (0, 2.9, 0), 0.02, IRON, 12)
     m.box((0, 3.05, 0), (0.26, 0.3, 0.26), LAMP, 0.02)
     m.box((0, 3.24, 0), (0.36, 0.06, 0.36), IRON, 0.01)
     return m
@@ -92,7 +94,9 @@ def pebble():
 def level():
     level = levelfile.Level("Night watch")
     level.world += ["size 100 30 100", "gravity 0 -9.81 0", "sky-top 0.02 0.035 0.09", "sky-horizon 0.06 0.08 0.14",
-                    "sky-ambient 0.5", "sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows",
+                    "sky-ambient 0.5", "bounce 1", "mirrors 1",
+                    "sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows",
+                    "mist 0.015 height 6", "look natural adapt 0.4 even 0.1 0.15",
                     "navigation radius 0.45 height 1.8 climb 0.3 slope 45"]
     e = level.entity
     e("Ground", (0, 0, 0), 0, "model @models/ground.glb",
@@ -101,7 +105,7 @@ def level():
     level.prefab("crate", ("Crate", ["model @models/crate.glb", "collider box 2 1.5 1.5 static offset 0 0.75 0"]))
     level.prefab("post", ("Lamp post", [
         "model @models/post.glb", "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
-        ("Lamp", 1, ["position 0 3 0", "light point 11 color 1 0.72 0.4 intensity 14 shadows"]))
+        ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 20 shadows"]))
     level.prefab("watchman", ("Watchman", [
         'model @models/guard.glb animation "idle"', "collider capsule 0.4 1.8 character 80 friction 0 bounce 0",
         "walker speed 2", "mind @minds/watchman.bsmind", "senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief",
