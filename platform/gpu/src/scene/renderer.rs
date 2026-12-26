@@ -2674,13 +2674,10 @@ impl SceneRenderer {
             .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
 
         // What has added up has the full size already.
-        let glow = if adds {
-            extent(size.0.div_ceil(2), size.1.div_ceil(2), 1)
-        } else {
-            half
-        };
-        let mips = BLOOM_LEVELS.min(glow.width.max(glow.height).ilog2() + 1);
-        let chain = make("bloom", glow, self.light, 1, read, mips);
+        // Where pictures add up it is made from one of the full size, and still no larger: at up to four pixels
+        // for one its filter takes all of them alike.
+        let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
+        let chain = make("bloom", half, self.light, 1, read, mips);
         let bloom: Vec<_> = (0..mips)
             .map(|level| {
                 chain.create_view(&wgpu::TextureViewDescriptor {

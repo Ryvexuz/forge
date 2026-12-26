@@ -45,6 +45,10 @@ const STEADY: u16 = 250;
 const FEW: u16 = 1;
 const SOME: u16 = 12;
 const MOST: u16 = 40;
+/// From so many rounds on a probe hardly changes. All of those together get one part in [`REST`] of the
+/// turns, however many are left.
+const CALM: u16 = MOST;
+const REST: usize = 4;
 const NOWHERE: [i32; 3] = [i32::MIN; 3];
 
 /// As in rays.wgsl.
@@ -216,9 +220,11 @@ impl Grids {
     }
 
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
-    /// they knew at another place. With them comes how many of the first there are.
+    /// they knew at another place. With them comes how many of the first there are. That is `most` as long
+    /// as enough probes have much to learn.
     fn turns(&mut self, most: usize) -> (Vec<Turn>, usize) {
-        let mut wanted: Vec<(u64, u32, [i32; 3])> = Vec::new();
+        // Those that learn, and those that are calm.
+        let mut wanted: [Vec<(u64, u32, [i32; 3])>; 2] = Default::default();
         let mut stale: Vec<(usize, [i32; 3])> = Vec::new();
         let mut fresh = 0;
         for grid in 0..GRIDS {
@@ -242,7 +248,8 @@ impl Grids {
                                 0
                             };
                             if due > 0 {
-                                wanted.push((due, grid as u32, cell));
+                                let calm = !is_new && known.rounds >= CALM;
+                                wanted[usize::from(calm)].push((due, grid as u32, cell));
                                 continue;
                             }
                         }
@@ -254,15 +261,19 @@ impl Grids {
             }
         }
         // Some more when there is a lot to see for the first time, such as after a jump.
-        let most = (most + fresh.min(4 * most)).min(wanted.len());
-        if most < wanted.len() {
-            wanted.select_nth_unstable_by(most, |a, b| b.cmp(a));
-            let late = wanted.split_off(most);
-            stale.extend(late.into_iter().filter_map(|(_, grid, cell)| {
-                let known = self.known[slot(grid as usize, cell)].cell;
-                (known != cell && known != NOWHERE).then_some((grid as usize, cell))
-            }));
+        let calm = (most / REST).max(1).min(wanted[1].len());
+        let learning = most + fresh.min(4 * most) - calm.min(most);
+        for (wanted, most) in wanted.iter_mut().zip([learning, calm]) {
+            if most < wanted.len() {
+                wanted.select_nth_unstable_by(most, |a, b| b.cmp(a));
+                let late = wanted.split_off(most);
+                stale.extend(late.into_iter().filter_map(|(_, grid, cell)| {
+                    let known = self.known[slot(grid as usize, cell)].cell;
+                    (known != cell && known != NOWHERE).then_some((grid as usize, cell))
+                }));
+            }
         }
+        let wanted = wanted.concat();
         let mut turns = Vec::with_capacity(wanted.len() + stale.len());
         for (_, grid, cell) in wanted {
             let at = slot(grid as usize, cell);
@@ -304,7 +315,23 @@ impl Grids {
 struct Before {
     environment: Option<Environment>,
     lights: Vec<PointLight>,
+    /// Each of them as it was when probes last forgot its light.
+    learned: Vec<PointLight>,
     things: Vec<([u32; 20], Span)>,
+}
+
+/// Whether one is the other a little brighter or darker, as flames are from frame to frame.
+fn alike(one: &PointLight, other: &PointLight) -> bool {
+    const LITTLE: f32 = 0.2;
+    let near = |a: f32, b: f32| (a - b).abs() <= LITTLE * a.abs().max(b.abs());
+    let bare = |light: &PointLight| PointLight {
+        color: [0.0; 3],
+        range: 0.0,
+        ..*light
+    };
+    bare(one) == bare(other)
+        && near(one.range, other.range)
+        && (one.color.iter().zip(&other.color)).all(|(a, b)| near(*a, *b))
 }
 
 fn sized([low, high]: Span) -> Vec3 {
@@ -358,11 +385,23 @@ impl Before {
         }
         self.environment = Some(*environment);
         if self.lights != lights {
-            for (one, other) in [(&self.lights, &lights), (&lights, &self.lights)] {
-                for light in one.iter().filter(|l| !other.contains(l)) {
-                    grids.unsettle(reach_of(light), FEW);
+            // One that flickers would keep all around it from ever knowing its light. One that fades is no
+            // longer like it was after a while.
+            for gone in &self.learned {
+                if !lights.iter().any(|light| alike(gone, light)) {
+                    grids.unsettle(reach_of(gone), FEW);
                 }
             }
+            let learned = lights.iter().map(|light| {
+                let known = self.learned.iter().find(|known| alike(known, light));
+                if known.is_none() {
+                    grids.unsettle(reach_of(light), FEW);
+                } else if !self.lights.contains(light) {
+                    grids.unsettle(reach_of(light), MOST);
+                }
+                *known.unwrap_or(light)
+            });
+            self.learned = learned.collect();
             self.lights = lights;
         }
         if self.things != things {
@@ -1028,7 +1067,7 @@ mod tests {
     #[test]
     fn probes_near_things_have_turns_until_they_know_enough() {
         let mut grids = Grids::new();
-        let frames = settled(&mut grids, [0.0, 1.5, 0.0], 3000);
+        let frames = settled(&mut grids, [0.0, 1.5, 0.0], 10_000);
         // The first turns are for those that know nothing, and nobody else has any.
         let near = |t: &Turn| {
             (0..3).all(|k| {
@@ -1046,6 +1085,16 @@ mod tests {
         let count = count.sum::<u32>() as usize;
         let turns: usize = frames.iter().map(|(_, sending)| sending).sum();
         assert_eq!(turns, count * usize::from(STEADY));
+        // They learn as fast as before, and once all know most of it few have a turn.
+        let learns =
+            |(turns, _): &(Vec<Turn>, usize)| turns.iter().any(|t| t.weight > weight(CALM));
+        let busy = frames.iter().rposition(learns).unwrap() + 1;
+        assert!(busy * 100 < count * usize::from(CALM) * 3 / 2, "{busy}");
+        assert!(
+            frames[busy..]
+                .iter()
+                .all(|(_, sending)| *sending <= 100 / REST)
+        );
         assert_eq!(frames.last().map(|(turns, _)| turns.len()), Some(0));
 
         // A lamp at one end makes those around it learn again.
@@ -1053,6 +1102,37 @@ mod tests {
         let again = &settled(&mut grids, [0.0, 1.5, 0.0], 1)[0];
         assert!(!again.0.is_empty() && again.0.iter().all(|t| t.weight == weight(FEW)));
         assert!(again.0.iter().all(|t| t.cell[0] >= 0));
+    }
+
+    #[test]
+    fn a_flame_flickers_without_end_and_one_that_dies_down_is_noticed() {
+        let mut grids = Grids::new();
+        let mut before = Before::default();
+        settled(&mut grids, [0.0, 1.5, 0.0], 2000);
+        let mut shine = |grids: &mut Grids, power: f32| {
+            let light = PointLight {
+                position: [0.0, 1.0, 0.0],
+                color: [power, 0.5 * power, 0.1 * power],
+                range: 6.0 + power,
+                ..PointLight::default()
+            };
+            let lights = if power > 0.0 { vec![light] } else { Vec::new() };
+            before.compare(grids, &Environment::default(), lights, Vec::new());
+            let least = grids.known.iter().filter(|k| k.cell != NOWHERE);
+            let least = least.map(|k| k.rounds).min().unwrap();
+            settled(grids, [0.0, 1.5, 0.0], 4);
+            least
+        };
+        shine(&mut grids, 4.0);
+        settled(&mut grids, [0.0, 1.5, 0.0], 1000);
+        for i in 1..50 {
+            let power = 4.0 + 0.3 * (i as f32).sin();
+            assert_eq!(shine(&mut grids, power), MOST, "{power}");
+        }
+        // No step is large, and the light goes all the same.
+        let noticed = (0..100).filter(|i| shine(&mut grids, 4.0 * 0.97_f32.powi(*i)) == FEW);
+        assert!((8..20).contains(&noticed.count()));
+        assert_eq!(shine(&mut grids, 0.0), FEW);
     }
 
     #[test]
