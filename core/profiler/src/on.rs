@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracy_client::{Client, GpuContext, GpuContextType};
 
@@ -64,76 +64,78 @@ pub fn step() {
     Client::start().secondary_frame_mark(tracy_client::frame_name!("step"));
 }
 
-/// When something was. Nobody looks at the clock without the feature.
-#[derive(Clone, Copy, Debug)]
-pub struct Moment(Instant);
-
-impl Moment {
-    pub fn now() -> Self {
-        Self(Instant::now())
-    }
-}
-
 /// Shows what a GPU does.
 #[derive(Default)]
-pub struct Gpu {
-    row: Option<GpuContext>,
-    /// The first moment, and how many frames came since.
-    begun: Option<(Moment, u32)>,
-    /// How far the clock of the GPU is ahead of the time since then, in nanoseconds.
-    ahead: f64,
-}
+pub struct Gpu(Option<GpuContext>);
 
-/// Frames that are only looked at to lay the clock of the GPU over the one of the processor. A GPU
-/// begins with a frame when it has it or later, so the one it began with soonest tells it best.
-const SETTLE: u32 = 10;
+/// How often a GPU is asked for its time at most. The answer that came soonest counts.
+const MOST_ASKED: usize = 60;
+/// An answer within this time is good enough.
+const SOON: Duration = Duration::from_micros(400);
+/// After this the best answer so far has to do.
+const PATIENCE: Duration = Duration::from_millis(300);
 
 impl Gpu {
-    /// Shows the passes of one frame in the row `name`, in the order they were recorded. `period` is
-    /// how many nanoseconds a tick of the GPU has, and `sent` is the moment before the frame was
-    /// handed to it. They are only asked for while the profiler is connected.
-    pub fn show(
+    /// Comes before a frame. When the profiler has connected since the last one, this lays the clock
+    /// of the GPU over the one of the processor, for the row `name`. `period` is how many nanoseconds
+    /// a tick of the GPU has. `clock` prepares to ask it for its time and gives what does so: that
+    /// waits for the answer, which was true at some moment in between.
+    pub fn follow<Ask: FnMut() -> Option<u64>>(
         &mut self,
         name: &'static str,
         period: f32,
-        sent: Option<Moment>,
-        passes: impl FnOnce() -> Vec<GpuPass>,
+        clock: impl FnOnce() -> Ask,
     ) {
         if !Client::is_connected() {
-            // The clocks drift apart, so the next connection lays them over each other again.
-            *self = Self::default();
+            // The clocks drift apart, so the next connection does it again.
+            self.0 = None;
             return;
         }
-        let passes = passes();
-        let (Some(first), Some(sent)) = (passes.first(), sent) else {
+        if self.0.is_some() {
+            return;
+        }
+        let mut ask = clock();
+        let begun = Instant::now();
+        let mut best: Option<(Duration, Instant, u64)> = None;
+        for _ in 0..MOST_ASKED {
+            let asked = Instant::now();
+            let Some(ticks) = ask() else {
+                return;
+            };
+            // When the GPU is busy, waiting for its turn takes the time and not the way back.
+            let answered = Instant::now();
+            let took = answered - asked;
+            if best.is_none_or(|(least, ..)| took < least) {
+                best = Some((took, answered, ticks));
+            }
+            if took < SOON || begun.elapsed() > PATIENCE {
+                break;
+            }
+        }
+        let Some((took, answered, ticks)) = best else {
             return;
         };
-        let period = f64::from(period);
-        if self.row.is_none() {
-            let (begun, frames) = self.begun.get_or_insert((sent, 0));
-            let since = |moment: Instant| (moment - begun.0).as_nanos() as f64;
-            let ahead = first.begin as f64 * period - since(sent.0);
-            self.ahead = if *frames == 0 {
-                ahead
-            } else {
-                self.ahead.min(ahead)
-            };
-            let now = (since(Instant::now()) + self.ahead) / period;
-            *frames += 1;
-            if *frames < SETTLE {
-                return;
-            }
-            let kind = GpuContextType::Vulkan;
-            let row = Client::start().new_gpu_context(Some(name), kind, now as i64, period as f32);
-            self.row = row.ok();
-        }
-        let Some(row) = &self.row else {
+        let now = ticks as f64 + answered.elapsed().as_nanos() as f64 / f64::from(period);
+        let client = Client::start();
+        let took = took.as_secs_f64() * 1e3;
+        client.message(
+            &format!("{name}: the GPU is shown at most {took:.2} ms too late"),
+            0,
+        );
+        let kind = GpuContextType::Vulkan;
+        self.0 = (client.new_gpu_context(Some(name), kind, now as i64, period)).ok();
+    }
+
+    /// Shows the passes of one frame, in the order they were recorded. They are only asked for while
+    /// the profiler is connected.
+    pub fn show(&mut self, passes: impl FnOnce() -> Vec<GpuPass>) {
+        let Some(row) = self.0.as_ref().filter(|_| Client::is_connected()) else {
             return;
         };
         // A pass can begin before the one before it is over. Only what it adds is its own, as in the
         // times that the renderer gives.
-        let mut done = first.begin;
-        for pass in &passes {
+        let mut done = 0;
+        for pass in passes() {
             let begin = pass.begin.max(done);
             if pass.end <= begin {
                 continue;

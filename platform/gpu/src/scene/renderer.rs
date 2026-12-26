@@ -1726,7 +1726,7 @@ impl SceneRenderer {
                 label: Some("scene"),
             });
         if let Some(timer) = &mut self.timer {
-            timer.begin();
+            timer.begin(&ctx);
         }
         self.models.bend(&mut encoder);
         let pictures = self.models.pipelines();
@@ -2126,7 +2126,7 @@ impl SceneRenderer {
                 .outline(&ctx, &self.layouts, enc, &canvas, what, times);
         }
 
-        if let Some(timer) = &mut self.timer {
+        if let Some(timer) = &self.timer {
             timer.resolve(&mut encoder);
         }
         record.end();

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use profiler::{Gpu, GpuPass, Moment};
+use profiler::{Gpu, GpuPass};
 
 /// Two for each pass. Passes beyond that many go without, which only many outlines can cause.
 const MARKS: u32 = 64;
@@ -98,8 +98,6 @@ pub(super) struct Slot {
     state: Arc<AtomicU8>,
     /// The passes that wrote its queries.
     passes: RefCell<Vec<Part>>,
-    /// Right before the GPU was given the frame.
-    sent: Option<Moment>,
 }
 
 pub(super) struct Timer {
@@ -142,6 +140,51 @@ impl<'a> Stamps<'a> {
     }
 }
 
+/// Asks the GPU what time it is, in ticks, and waits for it to answer. The adapter has timestamps.
+fn clock(ctx: &GpuContext) -> impl FnMut() -> Option<u64> {
+    use wgpu::BufferUsages as Usage;
+    let label = Some("clock");
+    let buffer = |usage| {
+        ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label,
+            size: 16,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let queries = ctx.device.create_query_set(&wgpu::QuerySetDescriptor {
+        label,
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
+    let resolved = buffer(Usage::QUERY_RESOLVE | Usage::COPY_SRC);
+    let readback = buffer(Usage::MAP_READ | Usage::COPY_DST);
+    let (device, queue) = (ctx.device.clone(), ctx.queue.clone());
+    move || {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
+        // A pass with nothing in it, as those are what every adapter with timestamps can time.
+        drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label,
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: &queries,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            }),
+        }));
+        encoder.resolve_query_set(&queries, 0..2, &resolved, 0);
+        encoder.copy_buffer_to_buffer(&resolved, 0, &readback, 0, 16);
+        crate::submit(&queue, Some(encoder.finish()));
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        crate::wait_idle(&device);
+        let ticks = {
+            let bytes = readback.slice(..).get_mapped_range().ok()?;
+            u64::from_le_bytes(*bytes.first_chunk()?)
+        };
+        readback.unmap();
+        Some(ticks)
+    }
+}
+
 impl Timer {
     /// `None` when the adapter has no timestamp queries.
     pub(super) fn new(ctx: &GpuContext) -> Option<Self> {
@@ -168,7 +211,6 @@ impl Timer {
                 readback: buffer(Usage::MAP_READ | Usage::COPY_DST),
                 state: Arc::new(AtomicU8::new(FREE)),
                 passes: RefCell::default(),
-                sent: None,
             })
             .collect();
         Some(Self {
@@ -183,8 +225,10 @@ impl Timer {
 
     /// Collects finished measurements and claims a free slot. With every slot still in flight the
     /// frame simply goes unmeasured.
-    pub(super) fn begin(&mut self) {
+    pub(super) fn begin(&mut self, ctx: &GpuContext) {
         self.collect();
+        let period = self.period_ns as f32;
+        self.live.follow("scene", period, || clock(ctx));
         let free = |slot: &Slot| slot.state.load(Ordering::Acquire) == FREE;
         self.active = self.slots.iter().position(free);
         if let Some(slot) = self.active {
@@ -196,10 +240,8 @@ impl Timer {
         Stamps(timer.and_then(|t| t.active.map(|i| &t.slots[i])))
     }
 
-    /// The last thing before the frame is handed over.
-    pub(super) fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(slot) = self.active.map(|i| &mut self.slots[i]) {
-            slot.sent = Some(Moment::now());
+    pub(super) fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(slot) = self.active.map(|i| &self.slots[i]) {
             let written = slot.passes.borrow().len() as u32 * 2;
             encoder.resolve_query_set(&slot.queries, 0..written, &slot.resolved, 0);
             encoder.copy_buffer_to_buffer(&slot.resolved, 0, &slot.readback, 0, BYTES);
@@ -207,7 +249,7 @@ impl Timer {
     }
 
     pub(super) fn submitted(&mut self) {
-        if let Some(slot) = self.active.take().map(|i| &mut self.slots[i]) {
+        if let Some(slot) = self.active.take().map(|i| &self.slots[i]) {
             slot.state.store(PENDING, Ordering::Release);
             let state = slot.state.clone();
             slot.readback
@@ -244,8 +286,7 @@ impl Timer {
             let at =
                 |i: usize| ticks[i].wrapping_sub(ticks[0]) as i64 as f64 * self.period_ns * 1e-6;
             let passes = slot.passes.borrow();
-            let period = self.period_ns as f32;
-            self.live.show("scene", period, slot.sent, || {
+            self.live.show(|| {
                 let pass = |(i, part): (usize, &Part)| GpuPass {
                     name: GpuTimes::PARTS[*part as usize],
                     begin: ticks[2 * i],

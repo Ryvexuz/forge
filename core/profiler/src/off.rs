@@ -43,17 +43,6 @@ pub fn frame() {}
 #[inline(always)]
 pub fn step() {}
 
-/// When something was.
-#[derive(Clone, Copy, Debug)]
-pub struct Moment(());
-
-impl Moment {
-    #[inline(always)]
-    pub fn now() -> Self {
-        Self(())
-    }
-}
-
 /// Shows what a GPU does.
 #[derive(Default)]
 pub struct Gpu(());
@@ -61,12 +50,14 @@ pub struct Gpu(());
 impl Gpu {
     /// See the other one.
     #[inline(always)]
-    pub fn show(
+    pub fn follow<Ask: FnMut() -> Option<u64>>(
         &mut self,
         _: &'static str,
         _: f32,
-        _: Option<Moment>,
-        _: impl FnOnce() -> Vec<GpuPass>,
+        _: impl FnOnce() -> Ask,
     ) {
     }
+
+    #[inline(always)]
+    pub fn show(&mut self, _: impl FnOnce() -> Vec<GpuPass>) {}
 }

@@ -496,6 +496,9 @@ impl NavMesh {
 
     /// Puts built tiles into the mesh.
     pub fn install_built(&mut self, built: Vec<BuiltTile>) -> BuildReport {
+        if built.is_empty() {
+            return BuildReport::default();
+        }
         profiler::zone!("join walkable tiles");
         let mut report = BuildReport::default();
         let mut changed = BTreeSet::new();
