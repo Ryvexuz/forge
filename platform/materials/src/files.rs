@@ -9,6 +9,10 @@ use crate::kinds::{Choice, kind_of};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileUse {
     Picture,
+    /// Of a step on it or a blow against it.
+    Sound,
+    /// Of what flies up.
+    Effect,
     /// The material that this one is an instance of.
     Material,
 }
@@ -72,6 +76,15 @@ impl MaterialDef {
             {
                 with(FileUse::Picture, file)?;
             }
+        }
+        for sound in [&mut self.touch.step, &mut self.touch.hit]
+            .into_iter()
+            .flatten()
+        {
+            with(FileUse::Sound, sound)?;
+        }
+        if let Some(effect) = &mut self.touch.dust {
+            with(FileUse::Effect, effect)?;
         }
         let parameters = &self.parameters;
         let named = |name: &str| parameters.iter().any(|p| p.name == name);

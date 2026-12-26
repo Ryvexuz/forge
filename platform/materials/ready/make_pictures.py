@@ -128,8 +128,9 @@ def small(a):
     return a.reshape(SIDE, FINE, SIDE, FINE, -1).mean((1, 3))
 
 
-def save(name, metres, height, color, rough, deep=1.0, bend=1.0, quality=88):
-    """`metres` are the sides of the picture, `deep` is how dark hollows are."""
+def save(name, metres, height, color, rough, deep=1.0, bend=1.0, quality=88, even=0.0):
+    """`metres` are the sides of the picture, `deep` is how dark hollows are. `even` takes away that share of what
+    is broad and dark or bright, which would show from afar how often the picture is there."""
     HERE.mkdir(exist_ok=True)
     wide, tall = metres if isinstance(metres, tuple) else (metres, metres)
     per = N / wide
@@ -147,6 +148,9 @@ def save(name, metres, height, color, rough, deep=1.0, bend=1.0, quality=88):
     data = np.stack([open_, rough, (height - low) / (high - low)], -1)
     # A little of the occlusion is in the colour too, since light between small things is never quite even.
     color = np.asarray(color) * (0.6 + 0.4 * open_[..., None])
+    if even:
+        light = color.mean(-1)
+        color = color * ((light.mean() / blur(light, N / 14)) ** even)[..., None]
     for kind, picture in (("color", color), ("relief", normal), ("data", data)):
         picture = Image.fromarray((np.clip(small(picture), 0, 1) * 255 + 0.5).astype(np.uint8))
         picture.save(HERE / f"{name}_{kind}.jpg", quality=quality, subsampling=0 if kind != "color" else 2, optimize=True)
@@ -215,7 +219,7 @@ def bricks():
     # Holes, broken edges and cracks of the firing.
     pits = step(0.75, 1.25, waves(4, 60, 260, 0.3)) * g.chance(0.2, 1)
     chips = step(0.55, 1.0, waves(5, 10, 50, 0.6)) * step(0.022, 0.002, inside)
-    crack = g.cracked(6, 0.16) * face
+    crack = g.cracked(6, 0.03) * face
     sand = waves(7, 60, 480, 0.1)
     mortar = -0.0052 + (sand * 0.0007 + waves(8, 10, 60, 0.8) * 0.0012) * g.still(0.0035)
     brick = (0.002 * g.chance(-1, 1) + tilted(g, 0.006) + rough + sand * 0.00025 - pits * 0.0016
@@ -273,7 +277,7 @@ def paving():
     face = step(-0.0008, 0.0045, inside)
     grain, coarse = waves(41, 80, 480, 0.1), waves(42, 5, 60, 0.8)
     speck = step(0.95, 1.5, waves(43, 90, 300, 0.1))
-    crack = g.cracked(44, 0.2) * face
+    crack = g.cracked(44, 0.1) * face
     chips = step(0.5, 1.0, waves(45, 8, 50, 0.6)) * step(0.020, 0.001, inside)
     slab = (g.chance(-0.0016, 0.0016) + tilted(g, 0.004) - 0.003 * np.exp(-np.clip(inside, 0, None) / 0.004)
             + coarse * 0.0008 + grain * 0.00035 - speck * 0.0007 - crack * 0.003 - chips * 0.005)
@@ -283,12 +287,12 @@ def paving():
     color = base * (1 + 0.09 * coarse + 0.10 * grain)[..., None]
     color = mix(color, (0.30, 0.30, 0.30), speck * 0.5 + crack * 0.6)
     color = mix(color, (0.64, 0.62, 0.58), chips * 0.5)
-    stain = step(0.2, 1.3, waves(47, 2, 14, 0.9))
+    stain = step(0.1, 1.3, waves(47, 3, 160, 0.55))
     color = mix(color, (0.35, 0.34, 0.31), stain * 0.40)
     # Old chewing gum and drops: round spots that everybody knows from pavements.
     r = rng("spots")
     y, x = np.mgrid[0:N, 0:N]
-    for _ in range(14):
+    for _ in range(6):
         cx, cy, size = r.uniform(0, N), r.uniform(0, N), r.uniform(4, 8) * FINE
         d = np.hypot((x - cx + N / 2) % N - N / 2, (y - cy + N / 2) % N - N / 2)
         color = mix(color, (0.28, 0.28, 0.27), step(size + 1.5, size - 1.5, d + 1.5 * coarse) * face * 0.45)
@@ -440,7 +444,7 @@ def gravel():
     dust = step(0.45, 0.0, top)
     color = mix(color, (0.36, 0.33, 0.29), dust * 0.6)
     color[who == 0] = (0.27, 0.24, 0.20)
-    save("gravel", metres, height, color, 0.86 + 0.05 * grain + 0.06 * dust, 0.7, 0.85)
+    save("gravel", metres, height, color, 0.86 + 0.05 * grain + 0.06 * dust, 0.7, 0.85, even=0.75)
 
 
 def soil():
@@ -465,7 +469,7 @@ def soil():
                   (0.46, 0.38, 0.20))
     color = np.where((fallen > 0)[..., None], brown * (1 + 0.14 * waves(87, 30, 200, 0.4))[..., None], color)
     color = np.where((sticks > 0)[..., None], (0.27, 0.20, 0.14) * (1 + 0.2 * crumbs)[..., None], color)
-    save("soil", metres, height, color, 0.95 - 0.16 * (fallen > 0) - 0.06 * (who > 0), 0.9)
+    save("soil", metres, height, color, 0.95 - 0.16 * (fallen > 0) - 0.06 * (who > 0), 0.9, even=0.75)
 
 
 def moss():
@@ -485,7 +489,7 @@ def moss():
     color = color * (1 + 0.20 * fine)[..., None]
     dry = step(0.6, 1.5, waves(94, 3, 40, 0.8))
     color = mix(color, (0.42, 0.34, 0.17), dry * 0.5)
-    save("moss", metres, height, color, 0.97 - 0.04 * top, 0.55, 0.8)
+    save("moss", metres, height, color, 0.97 - 0.04 * top, 0.55, 0.8, even=0.75)
 
 
 def concrete():
@@ -512,7 +516,7 @@ def concrete():
     damp = step(0.2, 1.4, waves(106, 2, 20, 0.9))
     color = mix(color, (0.37, 0.36, 0.34), damp * 0.40)
     color = mix(color, (0.24, 0.23, 0.22), bubbles * 0.55 + crack * 0.7)
-    save("concrete", metres, height, color, 0.86 + 0.05 * grain - 0.09 * damp + 0.04 * pale, 0.9)
+    save("concrete", metres, height, color, 0.86 + 0.05 * grain - 0.09 * damp + 0.04 * pale, 0.9, even=0.75)
 
 
 def plaster():
@@ -560,7 +564,7 @@ def bark():
     color = color * (1 + 0.13 * fibre + 0.10 * waves(126, 2, 20, 0.8))[..., None]
     lichen = step(0.95, 1.25, waves(127, 10, 90, 0.5) + 0.5 * waves(128, 1, 6, 0.7)) * step(0.4, 0.7, high)
     color = mix(color, (0.50, 0.54, 0.42), lichen * 0.65)
-    save("bark", metres, height, color, 0.94 + 0.04 * fibre, 0.55, 0.9)
+    save("bark", metres, height, color, 0.94 + 0.04 * fibre, 0.55, 0.9, even=0.75)
 
 
 def metal():

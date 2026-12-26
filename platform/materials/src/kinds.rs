@@ -611,6 +611,8 @@ pub const KINDS: &[Kind] = &[
             ),
             share("turn", "Turned", &[0.0]),
             number("strength", "Relief", &[1.0]),
+            number("scale", "Larger", &[1.0]),
+            share("moves", "Goes along with the Thing", &[0.0]),
         ],
         options: &[
             Opt {
@@ -637,6 +639,7 @@ pub const KINDS: &[Kind] = &[
                     ("bricks", "1"),
                     ("tiles", "2"),
                     ("boards", "3"),
+                    ("roof", "4"),
                 ],
             ),
         ],
@@ -650,10 +653,9 @@ pub const KINDS: &[Kind] = &[
             port("broad", "Broad Patches", Width::One, ".broad"),
         ],
         width: Width::Three,
-        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size}, {cells}, {lay}, {turn}, {strength})",
+        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local)",
         needs: &["laid"],
         points: false,
-        ..PLAIN
     },
     Kind {
         word: "flipbook",

@@ -419,6 +419,8 @@ pub(super) const SHADERS: [(&str, &str); 32] = [
             "shaded.wgsl",
             "land.wgsl",
             "ground_grid.wgsl",
+            "../../../materials/shaders/chance.wgsl",
+            "../../../materials/shaders/laying.wgsl",
             "ground.wgsl"
         ),
     ),
@@ -436,6 +438,8 @@ pub(super) const SHADERS: [(&str, &str); 32] = [
             "shaded.wgsl",
             "wide.wgsl",
             "ground_wide.wgsl",
+            "../../../materials/shaders/chance.wgsl",
+            "../../../materials/shaders/laying.wgsl",
             "ground.wgsl"
         ),
     ),

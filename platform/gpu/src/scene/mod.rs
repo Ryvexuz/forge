@@ -86,7 +86,9 @@ pub use describe::{
 };
 pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};
 pub use grass::Meadow;
-pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};
+pub use ground::{
+    Ground, GroundId, GroundLayer, GroundLaying, GroundMix, MAX_GROUND_LAYERS, Region,
+};
 pub use lamps::MAX_LIGHTS;
 pub use loading::{LoadedModel, ModelLoader};
 pub use model::{Model, Picture};

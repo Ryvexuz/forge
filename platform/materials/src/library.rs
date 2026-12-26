@@ -73,23 +73,7 @@ fn graph_relief_of_three(x: vec3<f32>, y: vec3<f32>, z: vec3<f32>, n: vec3<f32>,
     (
         "chance",
         &[],
-        "// One number for each cell. Neighbours only add to it, so that corners cost little.
-const GRAPH_NEXT: vec3<u32> = vec3<u32>(0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du);
-fn graph_cell(p: vec3<f32>) -> u32 {
-    let at = bitcast<vec3<u32>>(vec3<i32>(floor(p))) * GRAPH_NEXT;
-    return at.x + at.y + at.z;
-}
-// Bits that look like chance, with multipliers that Chris Wellons and TheIronBorn found.
-fn graph_chance(cell: u32) -> u32 {
-    var v = (cell ^ (cell >> 16u)) * 0x21f0aaadu;
-    v = (v ^ (v >> 15u)) * 0x735a2d97u;
-    return v ^ (v >> 15u);
-}
-// Three numbers from 0 to 1 out of them.
-fn graph_three(bits: u32) -> vec3<f32> {
-    return vec3<f32>(vec3<u32>(bits, bits >> 11u, bits >> 22u) & vec3<u32>(2047u, 2047u, 1023u))
-        * vec3<f32>(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
-}",
+        include_str!("../shaders/chance.wgsl"),
     ),
     (
         "noise",
@@ -239,8 +223,13 @@ fn graph_flat_cells(p: vec3<f32>, detail: f32, rough: f32) -> vec3<f32> {
 }",
     ),
     (
+        "laying",
+        &["chance"],
+        include_str!("../shaders/laying.wgsl"),
+    ),
+    (
         "laid",
-        &["noise", "unit"],
+        &["noise", "unit", "laying"],
         "struct GraphLaid {
     color: vec3<f32>,
     normal: vec3<f32>,
@@ -250,49 +239,6 @@ fn graph_flat_cells(p: vec3<f32>, detail: f32, rough: f32) -> vec3<f32> {
     piece: f32,
     broad: f32,
 };
-// Where in a picture to look for a place, up to three times, and how much each counts.
-struct GraphSpots {
-    first: vec2<f32>,
-    second: vec2<f32>,
-    third: vec2<f32>,
-    shares: vec3<f32>,
-    piece: f32,
-};
-fn graph_spots(uv: vec2<f32>, grain: f32, cells: vec2<f32>, lay: i32, side: f32) -> GraphSpots {
-    if (lay == 0) {
-        // Around each point of a grid of triangles the picture is moved by chance (Mikkelsen 2022).
-        let p = uv * 1.5;
-        let q = vec2<f32>(p.x - p.y * 0.57735027, p.y * 1.15470054);
-        let base = floor(q);
-        let f = q - base;
-        let half = step(1.0, f.x + f.y);
-        let turn = 2.0 * half - 1.0;
-        var w = vec3<f32>((f.x + f.y - 1.0) * turn, half - f.y * turn, half - f.x * turn);
-        w = w * w;
-        w = w * w;
-        w = w * w;
-        w = max(w / (w.x + w.y + w.z) - 0.04, vec3<f32>(0.0));
-        w = w / (w.x + w.y + w.z);
-        let a = graph_three(graph_chance(graph_cell(vec3<f32>(base + half, side))));
-        let b = graph_three(graph_chance(graph_cell(vec3<f32>(base + vec2<f32>(half, 1.0 - half), side))));
-        let c = graph_three(graph_chance(graph_cell(vec3<f32>(base + vec2<f32>(1.0 - half, half), side))));
-        return GraphSpots(uv + a.xy, uv + b.xy, uv + c.xy, w, dot(w, vec3<f32>(a.z, b.z, c.z)));
-    }
-    // Every piece is another one of those in the picture.
-    var p = uv * cells;
-    let row = floor(p.y);
-    if (lay == 1) {
-        p.x = p.x + 0.5 * (row - 2.0 * floor(row * 0.5));
-    } else if (lay == 3) {
-        p.x = p.x + graph_three(graph_chance(graph_cell(vec3<f32>(row, 5.0, side)))).x;
-    }
-    let piece = floor(p);
-    let by = graph_three(graph_chance(graph_cell(vec3<f32>(piece, side))));
-    let at = (floor(by.xy * cells * 0.999) + p - piece) / cells;
-    // Where a pixel holds several of them they are all alike.
-    let near = clamp(2.0 - grain * max(cells.x, cells.y) * 3.0, 0.0, 1.0);
-    return GraphSpots(at, at, at, vec3<f32>(1.0, 0.0, 0.0), mix(0.5, by.z, near));
-}
 // From above, and from the side where it is steep. Most places need only one side.
 fn graph_sides(normal: vec3<f32>) -> vec3<f32> {
     var w = normal * normal;
@@ -300,6 +246,26 @@ fn graph_sides(normal: vec3<f32>) -> vec3<f32> {
     w = w * w;
     w = max(w / (w.x + w.y + w.z) - 0.06, vec3<f32>(0.0));
     return w / (w.x + w.y + w.z);
+}
+// How a direction along a surface in the space of its model lies in the world.
+struct GraphAlong {
+    a: vec3<f32>,
+    b: vec3<f32>,
+    world_a: vec3<f32>,
+    world_b: vec3<f32>,
+    own: bool,
+};
+fn graph_along(on: GraphAlong, way: vec3<f32>) -> vec3<f32> {
+    if (!on.own) {
+        return way;
+    }
+    let aa = dot(on.a, on.a);
+    let ab = dot(on.a, on.b);
+    let bb = dot(on.b, on.b);
+    let wa = dot(way, on.a);
+    let wb = dot(way, on.b);
+    let whole = 1.0 / max(aa * bb - ab * ab, 1e-20 * aa * bb + 1e-30);
+    return on.world_a * ((wa * bb - wb * ab) * whole) + on.world_b * ((wb * aa - wa * ab) * whole);
 }
 fn graph_broad(p: vec3<f32>) -> f32 {
     let sum = graph_soft_once(p * 0.31) * 0.6 + graph_soft_once(p * 1.37 + 9.1) * 0.4;
@@ -390,10 +356,15 @@ pub(crate) const LAID: &str = "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, 
     (*sum).piece = (*sum).piece + spots.piece * share;
 }
 fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: vec2<f32>, lay: i32, turn: f32,
-    strength: f32) -> GraphLaid {
-    let dx = dpdx(place);
-    let dy = dpdy(place);
-    let sides = graph_sides(normal);
+    strength: f32, moves: f32, inside: vec3<f32>) -> GraphLaid {
+    // What moves takes its surface along, so that is laid in the space of the model. It is flat there.
+    let own = moves > 0.5;
+    let at = select(place, inside, own);
+    let dx = dpdx(at);
+    let dy = dpdy(at);
+    let face = select(normal, graph_unit(cross(dx, dy)), own);
+    let sides = graph_sides(face);
+    let out = GraphAlong(dx, dy, dpdx(place), dpdy(place), own);
     let whole = 1.0 / max(size, vec2<f32>(1e-3));
     let least = max(floor(cells + 0.5), vec2<f32>(1.0));
     var sum = GraphLaid(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -407,19 +378,20 @@ fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: 
         if (i == 0) {
             right = vec3<f32>(0.0, 0.0, 1.0);
         } else if (i == 1) {
-            up = vec3<f32>(0.0, 0.0, -1.0);
+            up = graph_ahead(face, lay);
+            right = vec3<f32>(-up.z, 0.0, up.x);
         }
         if (turn > 0.5) {
             let before = right;
             right = up;
             up = -before;
         }
-        let uv = vec2<f32>(dot(place, right), -dot(place, up)) * whole;
+        let uv = vec2<f32>(dot(at, right), -dot(at, up)) * whole;
         graph_lay_NAME(&sum, uv, vec2<f32>(dot(dx, right), -dot(dx, up)) * whole,
-            vec2<f32>(dot(dy, right), -dot(dy, up)) * whole, right, up, sides[i], least, lay, f32(i));
+            vec2<f32>(dot(dy, right), -dot(dy, up)) * whole, graph_along(out, right), graph_along(out, up), sides[i], least, lay, f32(i));
     }
     sum.normal = graph_unit(normal + sum.normal * strength);
-    sum.broad = graph_broad(place);
+    sum.broad = graph_broad(at);
     return sum;
 }";
 
