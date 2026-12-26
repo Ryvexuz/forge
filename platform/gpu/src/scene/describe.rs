@@ -887,7 +887,8 @@ pub struct Quality {
     /// nearer. None of them goes away.
     pub plants: u32,
     /// Hundredths of a pixel by which models may stray from their shape in the picture. Those that
-    /// are small in it are drawn with fewer triangles that way. With zero every one has all.
+    /// are small in it are drawn with fewer triangles that way, and so are the far sides of large
+    /// ones. With zero every one has all.
     pub models: u32,
     /// How many probes look around in each frame where light bounces, see [`Environment::bounce`].
     /// Each sends 64 rays. More of them follow changes sooner. With zero light does not bounce.

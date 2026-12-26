@@ -346,7 +346,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 25] = [
+pub(super) const SHADERS: [(&str, &str); 26] = [
     (
         "scene",
         wgsl!(
@@ -514,6 +514,7 @@ pub(super) const SHADERS: [(&str, &str); 25] = [
         "cutout",
         wgsl!("globals.wgsl", "material.wgsl", "sway.wgsl", "cutout.wgsl"),
     ),
+    ("pieces", wgsl!("pieces.wgsl")),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
         "surroundings",

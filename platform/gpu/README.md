@@ -56,8 +56,51 @@ It takes 20 to 650 ms for each model, on the thread that loads it.
 | [Unity](https://docs.unity3d.com/6000.3/Documentation/Manual/lod/mesh-lod-introduction.html) | When a model is imported, if asked for | The size on the screen | Do not count, and the finest version is always the one that is bent |
 | [Unreal](https://dev.epicgames.com/documentation/en-us/unreal-engine/static-mesh-automatic-lod-generation-in-unreal-engine) | For each model, by percentages or a group | The size on the screen, computed from the error | A tool of its own |
 
-Unreal's Nanite goes further for things that are large and near: it chooses for every group of about a hundred
-triangles by itself. Here a model is one piece, so one that somebody stands in has all its triangles.
+A model with 30,000 triangles or more is not one piece, see below.
+
+## Large models in pieces
+
+A model that somebody stands in front of is near on one side and far on the other. As one piece it would need
+all of its triangles for the near side. So models with at least 30,000 triangles that neither joints nor morph
+targets bend are cut into pieces of up to 128 while they load, and about 16 neighbours at a time are made
+coarser together, again and again (`core/adaptive-geom/src/pieces.rs`). The edge around such a group stays as it
+is, so fine and coarse pieces meet without gaps.
+
+- A compute pass finds out for the picture, and for the near and middle shadows of the sun, which pieces are in
+  sight and how coarse each may be by `Quality::models`, and writes one list of triangles for each part
+  (`shaders/scene/pieces.wgsl`, `src/scene/pieces.rs`). Depth, surfaces, outlines and shadows are drawn from it.
+- It is used where it saves something: the eye is within about one radius of the model, and more than 50,000
+  triangles would be left. Elsewhere the simpler versions are drawn, which are made of the same pieces and can
+  be drawn many at a time. Shadows of lamps and the far ones of the sun are always drawn from those.
+- All lists have room for 4 million triangles together. When that is not enough, everything in them becomes
+  coarser alike, up to eight times. Nothing is left out before that.
+- The way light falls counts too: a normal that is off by a tenth counts like an edge length. Relief therefore
+  stays until it is about as small as a pixel.
+
+`cargo test --release -p gpu --test scene time_of_large -- --ignored --nocapture` measures it. 1920 × 1080, `high`,
+Radeon 740M, a boulder of 1.96 million triangles, while other programs were compiling:
+
+| | In pieces | Simpler versions of the whole model | All triangles |
+|---|---|---|---|
+| Between three cliffs of 2 million each | 0.18 million, 16.0 ms | 4.11 million, 26.8 ms | 5.88 million, 25.9 to 30.1 ms |
+| It fills the picture | 0.12 million, 13.3 ms | 0.19 million, 15.2 ms | 1.96 million, 18.9 to 22.3 ms |
+| Right before the eye | 0.07 million, 11.5 ms | 1.96 million, 18.5 ms | 1.96 million, 13.8 to 16.4 ms |
+
+The triangles are those of the picture, without shadows. The first two columns are from two runs, and the
+card's clock differed between them; the last has both. The same picture without the models takes 8 ms, and
+choosing the pieces 0.9 to 1.5 ms. For 25 boulders side by side pieces save nothing over simpler versions
+(25.0 and 23.4 ms, against 164 ms for all 47 million triangles), so they are not used there.
+
+Cutting takes 0.6 s for each million triangles, on half of the threads there are, and the pieces take about as
+much memory as the triangles again. There is nothing on the disk to spare that the next time.
+
+| | Here | [Unreal's Nanite](https://dev.epicgames.com/documentation/en-us/unreal-engine/nanite-virtualized-geometry-in-unreal-engine) |
+|---|---|---|
+| Chosen for each | Piece of up to 128 triangles | Cluster of up to 128 triangles |
+| Drawn by | The usual pipelines, from one list for each part | A visibility buffer, small triangles by a compute shader |
+| What is hidden behind other things | Drawn | Left out, by the depth of the picture before |
+| Loaded | As a whole | In pages, as they are needed |
+| Models that bend | Whole versions | Pieces as well |
 
 ## Light that bounces
 

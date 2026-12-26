@@ -397,13 +397,25 @@ impl Overlay {
 /// A vertex buffer that is rewritten every frame and grows when it has to.
 pub(super) struct Stream {
     label: &'static str,
+    usage: wgpu::BufferUsages,
     pub buffer: Option<wgpu::Buffer>,
 }
 
 impl Stream {
     pub(super) const fn new(label: &'static str) -> Self {
+        let usage = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::STORAGE);
         Self {
             label,
+            usage,
+            buffer: None,
+        }
+    }
+
+    /// The same for what shaders read as uniforms.
+    pub(super) const fn uniform(label: &'static str) -> Self {
+        Self {
+            label,
+            usage: wgpu::BufferUsages::UNIFORM,
             buffer: None,
         }
     }
@@ -422,9 +434,7 @@ impl Stream {
             self.buffer = Some(ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
                 size: size.next_power_of_two().max(4096),
-                usage: wgpu::BufferUsages::VERTEX
-                    | wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST,
+                usage: self.usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
@@ -676,7 +686,7 @@ impl SceneRenderer {
             noise,
             split_sum,
             loaded,
-            models: Models::new(device, loader, source("pose")),
+            models: Models::new(device, loader, source("pose"), source("pieces")),
             grass: Grass::default(),
             grounds: Grounds::default(),
             bounce: Bounce::new(device),
@@ -1216,6 +1226,12 @@ impl SceneRenderer {
             cascades(&view, sun, shadow_distance, still, all, map_size)
         };
 
+        let mut views = vec![view.planes()];
+        if lit {
+            views.extend(maps[..CASCADES - 1].iter().map(Cascade::planes));
+        }
+        self.models.plan(&ctx, &sight, &placed, &views);
+
         let rule = if bounces {
             self.grounds.trace(frame.grounds);
             let ground = self.grounds.traced(frame.grounds);
@@ -1442,7 +1458,8 @@ impl SceneRenderer {
                     world: batch(inside, &mut stream),
                     models: self.models.batch(
                         gpu,
-                        Stage::Shadow,
+                        // The far map outlives the frame, and what is in a list does not.
+                        (Stage::Shadow, (i != last).then_some(i + 1)),
                         &solids,
                         models,
                         Order::Toward(sun),
@@ -1472,7 +1489,7 @@ impl SceneRenderer {
                     world: batch(inside, &mut stream),
                     models: self.models.batch(
                         gpu,
-                        Stage::Shadow,
+                        (Stage::Shadow, None),
                         &solids,
                         models.map(|(at, _)| at),
                         Order::From(tile.eye),
@@ -1494,17 +1511,22 @@ impl SceneRenderer {
             Some(pipeline) if wire => (Stage::Wire, pipeline),
             _ => (Stage::Scene, &self.pipelines.mesh[usize::from(decals)]),
         };
-        let solid_models =
-            self.models
-                .batch(gpu, scene_stage, &placed, seen(upright), near, &mut rows);
+        let solid_models = self.models.batch(
+            gpu,
+            (scene_stage, Some(0)),
+            &placed,
+            seen(upright),
+            near,
+            &mut rows,
+        );
         let deep_models = {
             let seen = seen_by(&solids, &view, |_| true);
             self.models
-                .batch(gpu, Stage::Depth, &solids, seen, near, &mut rows)
+                .batch(gpu, (Stage::Depth, Some(0)), &solids, seen, near, &mut rows)
         };
         let clear_models = self.models.batch(
             gpu,
-            scene_stage,
+            (scene_stage, None),
             &placed,
             seen(|d| d.through),
             near,
@@ -1539,7 +1561,7 @@ impl SceneRenderer {
                 models: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
                     let chosen = chosen.iter().copied();
                     self.models
-                        .batch(gpu, stage, &placed, chosen, near, &mut rows)
+                        .batch(gpu, (stage, Some(0)), &placed, chosen, near, &mut rows)
                 }),
                 world: batch(items.into_iter(), &mut stream),
                 area,
@@ -1593,7 +1615,7 @@ impl SceneRenderer {
                     world: append(world, &mut stream),
                     models: self.models.batch(
                         gpu,
-                        scene_stage,
+                        (scene_stage, None),
                         &placed,
                         models,
                         Order::AsGiven,
@@ -1706,6 +1728,7 @@ impl SceneRenderer {
         self.grounds
             .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
+        self.models.choose(&mut encoder, stamps);
         self.bounce.run(&mut encoder, &targets.before, stamps);
         let p = &self.pipelines;
         let models = &self.models;
@@ -2105,6 +2128,7 @@ impl SceneRenderer {
         if let Some(timer) = &mut self.timer {
             timer.submitted();
         }
+        self.models.submitted();
         let triangles = |b: &Batch| b.shape.triangles() * b.instances.len() as u64;
         let veiled = glass.iter().flat_map(|run| &run.world);
         let veiled_models = glass.iter().flat_map(|run| &run.models);
@@ -2113,11 +2137,12 @@ impl SceneRenderer {
             .chain(&clear_models)
             .chain(veiled_models)
             .map(|b| Models::triangles(&placed, b));
+        let model_triangles = model_triangles.sum::<u64>() + self.models.chosen();
         let plants = planted.lit.iter();
         let plant_triangles = plants.map(|b| Models::triangles(&shapes.list, b));
         self.stats = SceneStats {
             triangles: solid.iter().chain(veiled).map(triangles).sum::<u64>()
-                + model_triangles.sum::<u64>()
+                + model_triangles
                 + plant_triangles.sum::<u64>()
                 + ground.iter().map(GroundBatch::triangles).sum::<u64>(),
             draws: draws.get(),

@@ -55,6 +55,7 @@ mod mirrors;
 mod model;
 mod models;
 mod particles;
+mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;

@@ -5,8 +5,9 @@
 //! strays by less than what [`super::Quality::models`] allows in the picture.
 use super::light::View;
 use super::model::{Geometry, Model, stretch, unpack_direction};
-use adaptive_geom::{Surface, welded};
+use adaptive_geom::{Bound, Piece, Pieces, Surface, welded};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// How far each version may stray, as parts of the radius of the model.
 const STRAYS: [f32; 9] = [
@@ -21,6 +22,14 @@ const FEW: usize = 48;
 const SAME: f32 = 2e-5;
 /// With more triangles than this, each version is made from the one before.
 const MANY: usize = 100_000;
+/// Those with as many are cut into pieces, which are chosen by how near each is, see
+/// [`super::pieces`].
+pub(super) const LARGE: usize = 30_000;
+/// For how much room such a model needs, as parts of the radius.
+const STEPS: [f32; 12] = [
+    0.000_015, 0.000_03, 0.000_06, 0.000_12, 0.000_25, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016,
+    0.032,
+];
 /// What bends may stray more than it did when the triangles were chosen.
 const BENDING: f32 = 1.5;
 
@@ -29,6 +38,8 @@ const BENDING: f32 = 1.5;
 pub(super) struct Level {
     /// In the units of the model.
     pub error: f32,
+    /// How many indices it has in all.
+    pub count: usize,
     /// For each part of the model, its first index and how many it has.
     pub parts: Vec<(u32, u32)>,
 }
@@ -52,6 +63,15 @@ impl<'a> Sight<'a> {
             view,
             allowed: hundredths as f32 / 100.0 / pixels.max(1e-6),
         }
+    }
+
+    pub(super) const fn eye(&self) -> [f32; 3] {
+        self.view.eye
+    }
+
+    /// What a metre may stray one metre away. `None` where that is the same anywhere.
+    pub(super) fn slope(&self) -> Option<f32> {
+        (!self.view.parallel && self.allowed > 0.0).then_some(self.allowed)
     }
 
     /// How far something in this sphere may stray, in metres.
@@ -157,69 +177,81 @@ fn moves(model: &Model, shape: &Geometry, astray: f32) -> Vec<f32> {
     out
 }
 
-/// Makes them, and adds their triangles after those of the model in `indices`.
-pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> Vec<Level> {
-    let mut out: Vec<Level> = Vec::new();
-    let radius = model.bounds().1;
-    if model.flat || model.indices.len() < 3 * FEW || !radius.is_finite() || radius <= 0.0 {
-        return out;
-    }
-    let all = geometries(model);
-    let widest = (all.iter())
-        .map(|(shape, _)| shape.radius)
-        .fold(0.0, f32::max);
-    let positions = welded(&model.positions, widest * SAME);
-    let shared = shared(&positions, &all);
-    let frames = model.frames.iter();
-    let normals: Vec<_> = frames.map(|[n, _]| unpack_direction(*n)).collect();
-    let uvs: Vec<_> = model.looks.iter().map(|l| [l.uv[0], l.uv[1]]).collect();
-    let mut last: Vec<Vec<u32>> = Vec::new();
-    for (shape, _) in &all {
-        let range = shape.first_index as usize..(shape.first_index + shape.indices) as usize;
-        let own = model.indices[range].iter();
-        last.push(own.map(|i| i - shape.first_vertex).collect());
-    }
-    let moves = all.iter().map(|(shape, grown)| {
-        let astray = ASTRAY * radius / grown.max(1e-9);
-        moves(model, shape, astray)
-    });
-    let moves: Vec<_> = moves.collect();
-    let bends = !model.skin.is_empty() || !model.deltas.is_empty();
-    // Making each version from the model itself gives the best ones. From the one before it is faster.
-    let chained = model.indices.len() > 3 * MANY;
-    let whole = last.clone();
-    let mut before = 0.0;
-    let mut least = last.iter().map(Vec::len).sum::<usize>();
-    for part in STRAYS {
-        let error = part * radius;
-        for (i, (shape, grown)) in all.iter().enumerate() {
-            let of = shape.first_vertex as usize..(shape.first_vertex + shape.vertices) as usize;
-            let surface = Surface {
-                indices: if chained { &last[i] } else { &whole[i] },
-                positions: &positions[of.clone()],
-                normals: &normals[of.clone()],
-                uvs: &uvs[of.clone()],
-                more: &moves[i],
-                held: shared.get(of).unwrap_or(&[]),
-            };
-            if *grown > 0.0 {
-                let left = if chained { error - before } else { error };
-                last[i] = surface.coarser(left / grown);
-            }
+/// What a model is made of, ready to be made simpler.
+struct Shapes<'a> {
+    all: Vec<(&'a Geometry, f32)>,
+    positions: Vec<[f32; 3]>,
+    shared: Vec<bool>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    /// For each of them, see [`moves`].
+    moves: Vec<Vec<f32>>,
+    /// Its own triangles.
+    indices: Vec<Vec<u32>>,
+}
+
+impl<'a> Shapes<'a> {
+    fn new(model: &'a Model, radius: f32) -> Self {
+        let all = geometries(model);
+        let widest = (all.iter())
+            .map(|(shape, _)| shape.radius)
+            .fold(0.0, f32::max);
+        let positions = welded(&model.positions, widest * SAME);
+        let frames = model.frames.iter();
+        let own = |(shape, _): &(&Geometry, f32)| {
+            let range = shape.first_index as usize..(shape.first_index + shape.indices) as usize;
+            let own = model.indices[range].iter();
+            own.map(|i| i - shape.first_vertex).collect()
+        };
+        let moves = |(shape, grown): &(&Geometry, f32)| {
+            let astray = ASTRAY * radius / grown.max(1e-9);
+            moves(model, shape, astray)
+        };
+        Self {
+            shared: shared(&positions, &all),
+            positions,
+            normals: frames.map(|[n, _]| unpack_direction(*n)).collect(),
+            uvs: model.looks.iter().map(|l| [l.uv[0], l.uv[1]]).collect(),
+            moves: all.iter().map(moves).collect(),
+            indices: all.iter().map(own).collect(),
+            all,
         }
-        before = error;
-        let count = last.iter().map(Vec::len).sum::<usize>();
+    }
+
+    fn surface<'b>(&'b self, i: usize, indices: &'b [u32]) -> Surface<'b> {
+        let shape = self.all[i].0;
+        let of = shape.first_vertex as usize..(shape.first_vertex + shape.vertices) as usize;
+        Surface {
+            indices,
+            positions: &self.positions[of.clone()],
+            normals: &self.normals[of.clone()],
+            uvs: &self.uvs[of.clone()],
+            more: &self.moves[i],
+            held: self.shared.get(of).unwrap_or(&[]),
+        }
+    }
+
+    /// Adds a version to the others, if it is worth it. Says whether simpler ones may be.
+    fn keep(
+        &self,
+        model: &Model,
+        (error, version): (f32, &[Vec<u32>]),
+        out: &mut Vec<Level>,
+        indices: &mut Vec<u32>,
+    ) -> bool {
+        let of = |version: &[Vec<u32>]| version.iter().map(Vec::len).sum::<usize>();
+        let count = of(version);
+        let least = out.last().map_or(of(&self.indices), |level| level.count);
         if count < 3 * FEW {
-            break;
+            return false;
         }
         if count * 100 > least * WORTH {
-            continue;
+            return true;
         }
-        least = count;
         let mut places = Vec::new();
-        for ((shape, _), last) in all.iter().zip(&last) {
-            places.push((shape.first_index, (indices.len() as u32, last.len() as u32)));
-            indices.extend(last.iter().map(|i| i + shape.first_vertex));
+        for ((shape, _), own) in self.all.iter().zip(version) {
+            places.push((shape.first_index, (indices.len() as u32, own.len() as u32)));
+            indices.extend(own.iter().map(|i| i + shape.first_vertex));
         }
         let place = |first: u32| {
             let at = places.binary_search_by_key(&first, |(first, _)| *first);
@@ -227,9 +259,154 @@ pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> Vec<Level> {
         };
         let parts = model.parts.iter();
         out.push(Level {
-            error: error * if bends { BENDING } else { 1.0 },
+            error,
+            count,
             parts: parts.map(|p| place(p.geometry.first_index)).collect(),
         });
+        true
     }
-    out
+}
+
+/// Makes them, and adds their triangles after those of the model in `indices`. Large models come in
+/// pieces too. The triangles of the model itself may change places then.
+pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> (Vec<Level>, Option<Cut>) {
+    let mut out: Vec<Level> = Vec::new();
+    let radius = model.bounds().1;
+    if model.flat || model.indices.len() < 3 * FEW || !radius.is_finite() || radius <= 0.0 {
+        return (out, None);
+    }
+    let shapes = Shapes::new(model, radius);
+    let bends = !model.skin.is_empty() || !model.deltas.is_empty();
+    if model.indices.len() >= 3 * LARGE && !bends {
+        let cut = cut(model, radius, &shapes, &mut out, indices);
+        return (out, Some(cut));
+    }
+    // Making each version from the model itself gives the best ones. From the one before it is faster.
+    let chained = model.indices.len() > 3 * MANY;
+    let mut last = shapes.indices.clone();
+    let mut before = 0.0;
+    for part in STRAYS {
+        let error = part * radius;
+        for (i, (_, grown)) in shapes.all.iter().enumerate() {
+            let from = if chained {
+                &last[i]
+            } else {
+                &shapes.indices[i]
+            };
+            if *grown > 0.0 {
+                let left = if chained { error - before } else { error };
+                last[i] = shapes.surface(i, from).coarser(left / grown);
+            }
+        }
+        before = error;
+        let strays = error * if bends { BENDING } else { 1.0 };
+        if !shapes.keep(model, (strays, &last), &mut out, indices) {
+            break;
+        }
+    }
+    (out, None)
+}
+
+/// A large model in pieces of several sizes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Cut {
+    pub pieces: Vec<Piece>,
+    /// For each part of the model.
+    pub parts: Vec<CutPart>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CutPart {
+    /// Which of the pieces are its own.
+    pub pieces: Range<u32>,
+    /// How many indices it takes when nothing may stray further than some lengths, in the units of the
+    /// part, from the shortest on.
+    most: Vec<(f32, u32)>,
+}
+
+impl CutPart {
+    /// How many indices it takes at most when it may stray as far as this where it is nearest.
+    pub(super) fn most(&self, allowed: f32) -> u32 {
+        let fits = |(error, _): &&(f32, u32)| *error <= allowed;
+        let fitting = self.most.iter().rev().find(fits);
+        fitting.map_or(self.most[0].1, |(_, count)| *count)
+    }
+}
+
+/// The indices of what stands for all of it when it may stray that far.
+fn standing<'a>(pieces: &'a Pieces, error: f32) -> impl Iterator<Item = &'a [u32]> {
+    let own = move |piece: &&Piece| piece.stands(|bound: &Bound| bound.error <= error);
+    let range = |piece: &'a Piece| {
+        let first = piece.first as usize;
+        &pieces.indices[first..first + piece.count as usize]
+    };
+    pieces.all.iter().filter(own).map(range)
+}
+
+/// Cuts it up. Its simpler versions are of the same pieces.
+fn cut(
+    model: &Model,
+    radius: f32,
+    shapes: &Shapes,
+    out: &mut Vec<Level>,
+    indices: &mut Vec<u32>,
+) -> Cut {
+    let cut = (0..shapes.all.len()).map(|i| shapes.surface(i, &shapes.indices[i]).pieces());
+    let cut: Vec<Pieces> = cut.collect();
+    for part in STRAYS {
+        let error = part * radius;
+        let version = cut.iter().zip(&shapes.all).map(|(pieces, (_, grown))| {
+            standing(pieces, error / grown.max(1e-9))
+                .flatten()
+                .copied()
+                .collect()
+        });
+        let version: Vec<Vec<u32>> = version.collect();
+        if !shapes.keep(model, (error, &version), out, indices) {
+            break;
+        }
+    }
+    let mut all = Vec::new();
+    let mut ranges = HashMap::new();
+    for (pieces, (shape, _)) in cut.iter().zip(&shapes.all) {
+        let (finest, coarser) = pieces.indices.split_at(pieces.finest);
+        let moved = |i: &u32| i + shape.first_vertex;
+        // Those of the model itself are there already, in another order. What has no surface was left
+        // out.
+        let own = &mut indices[shape.first_index as usize..][..finest.len()];
+        own.iter_mut()
+            .zip(finest)
+            .for_each(|(to, i)| *to = moved(i));
+        let coarse = indices.len() as u32;
+        indices.extend(coarser.iter().map(moved));
+        let first = all.len() as u32;
+        all.extend(pieces.all.iter().map(|piece| {
+            let own = (piece.first as usize) < pieces.finest;
+            let from = if own {
+                shape.first_index
+            } else {
+                coarse - pieces.finest as u32
+            };
+            Piece {
+                first: from + piece.first,
+                ..*piece
+            }
+        }));
+        let count = |error| standing(pieces, error).map(<[u32]>::len).sum::<usize>() as u32;
+        let mut most = vec![(0.0, count(0.0))];
+        most.extend(STEPS.map(|part| part * shape.radius).map(|e| (e, count(e))));
+        for i in (1..most.len()).rev() {
+            most[i - 1].1 = most[i - 1].1.max(most[i].1);
+        }
+        let part = CutPart {
+            pieces: first..all.len() as u32,
+            most,
+        };
+        ranges.insert(shape.first_index, part);
+    }
+    let parts = (model.parts.iter()).map(|p| ranges[&p.geometry.first_index].clone());
+    Cut {
+        pieces: all,
+        parts: parts.collect(),
+    }
 }

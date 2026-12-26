@@ -26,6 +26,8 @@ mod mirrors;
 mod models;
 #[path = "scene/particles.rs"]
 mod particles;
+#[path = "scene/pieces.rs"]
+mod pieces;
 #[path = "scene/plants.rs"]
 mod plants;
 #[path = "scene/views.rs"]

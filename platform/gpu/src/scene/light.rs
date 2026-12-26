@@ -76,7 +76,33 @@ impl View {
             && outside(self.right, self.tan[0]) < radius
             && outside(self.up, self.tan[1]) < radius
     }
+
+    /// Planes around all it sees. What is further behind one than its radius is not seen.
+    pub(super) fn planes(&self) -> [[f32; 4]; 6] {
+        let plane = |n: Vec3, off: f32| [n[0], n[1], n[2], off - dot(n, self.eye)];
+        let towards = |axis: Vec3, sign: f32, tan: f32| {
+            if self.parallel {
+                return plane(axis.map(|v| v * sign), tan);
+            }
+            let long = tan.hypot(1.0);
+            let n = std::array::from_fn(|k| (self.forward[k] * tan + axis[k] * sign) / long);
+            plane(n, 0.0)
+        };
+        let ahead = if self.parallel { PARALLEL_REACH_M } else { 0.0 };
+        let [x, y] = self.tan;
+        [
+            towards(self.right, 1.0, x),
+            towards(self.right, -1.0, x),
+            towards(self.up, 1.0, y),
+            towards(self.up, -1.0, y),
+            plane(self.forward, ahead),
+            NO_PLANE,
+        ]
+    }
 }
+
+/// Nothing is behind it.
+const NO_PLANE: [f32; 4] = [0.0, 0.0, 0.0, 1e30];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Cascade {
@@ -127,6 +153,23 @@ impl Cascade {
     pub(super) fn holds(&self, center: Vec3, radius: f32) -> bool {
         (0..2).all(|k| (dot(center, self.axes[k]) - self.center[k]).abs() < self.reach + radius)
             && dot(center, self.axes[2]) + radius > self.floor
+    }
+
+    /// Planes around all it holds, as [`View::planes`].
+    pub(super) fn planes(&self) -> [[f32; 4]; 6] {
+        let side = |k: usize, sign: f32| {
+            let [x, y, z] = self.axes[k].map(|v| v * sign);
+            [x, y, z, self.reach - sign * self.center[k]]
+        };
+        let [x, y, z] = self.axes[2];
+        [
+            side(0, 1.0),
+            side(0, -1.0),
+            side(1, 1.0),
+            side(1, -1.0),
+            [x, y, z, -self.floor],
+            NO_PLANE,
+        ]
     }
 }
 
