@@ -1,0 +1,261 @@
+use super::*;
+use crate::pack::pack;
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("blocks-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn picture(shade: u8) -> Vec<u8> {
+    (0..64 * 64_usize)
+        .flat_map(|at| [shade, (at % 64) as u8 * 4, (at / 64) as u8 * 4, 255])
+        .collect()
+}
+
+fn store(folder: &Folder) -> Arc<Store> {
+    Arc::new(Store::new([folder.0.clone()]))
+}
+
+#[test]
+fn a_picture_is_there_again_for_the_next_one_who_asks() {
+    let folder = Folder::new("again");
+    for kind in [Kind::Color, Kind::Numbers, Kind::Single, Kind::Relief] {
+        let rgba = picture(40);
+        let sum = Sum::of(64, 64, kind, &rgba);
+        assert_eq!(store(&folder).get(sum), None);
+        let packed = pack(64, 64, &rgba, kind, Care::Quick);
+        store(&folder).put(sum, &packed).unwrap();
+        assert_eq!(store(&folder).get(sum), Some(packed));
+    }
+    assert_eq!(
+        fs::read_to_string(folder.0.join(".gitignore")).unwrap(),
+        "*\n"
+    );
+    assert_eq!(files(&folder.0).len(), 4, "nothing half written stays");
+}
+
+#[test]
+fn another_size_use_or_pixel_is_another_picture() {
+    let rgba = picture(40);
+    let sum = Sum::of(64, 64, Kind::Color, &rgba);
+    assert_eq!(sum, Sum::of(64, 64, Kind::Color, &rgba));
+    assert_ne!(sum, Sum::of(32, 128, Kind::Color, &rgba));
+    assert_ne!(sum, Sum::of(64, 64, Kind::Numbers, &rgba));
+    let mut other = rgba.clone();
+    other[9000] ^= 1;
+    assert_ne!(sum, Sum::of(64, 64, Kind::Color, &other));
+}
+
+#[test]
+fn sums_differ_wherever_a_byte_does() {
+    // Starts with no zero, or its first byte alone would be one of the black ones below.
+    let bytes: Vec<u8> = (0..200).map(|at| (at * 7 + 1) as u8).collect();
+    let mut sums = std::collections::BTreeSet::new();
+    let mut add = |bytes: &[u8]| assert!(sums.insert(mixed(bytes, [1, 2])), "{bytes:?}");
+    for length in 0..=bytes.len() {
+        add(&bytes[..length]);
+    }
+    for at in 0..bytes.len() {
+        for bit in 0..8 {
+            let mut other = bytes.clone();
+            other[at] ^= 1 << bit;
+            add(&other);
+        }
+    }
+    // Much of a picture may be black, and two parts of it may trade places.
+    for length in 1..200 {
+        add(&vec![0; length]);
+    }
+    let mut turned = bytes.clone();
+    turned.swap(3, 70);
+    add(&turned);
+    turned[..128].rotate_left(64);
+    add(&turned);
+    // Each bit of the sum is set about half of the time.
+    let count = sums.len() as f32;
+    for bit in 0..128 {
+        let set = sums
+            .iter()
+            .filter(|sum| sum[bit / 64] >> (bit % 64) & 1 == 1);
+        let share = set.count() as f32 / count;
+        assert!((0.43..0.57).contains(&share), "{bit}: {share}");
+    }
+}
+
+#[test]
+fn the_next_start_has_a_better_one() {
+    let folder = Folder::new("better");
+    let store = store(&folder);
+    let mut chance = 5_u32;
+    let rgba: Vec<u8> = (0..128 * 128)
+        .flat_map(|at| {
+            chance = chance.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = (chance >> 27) as u8;
+            [
+                (at % 128) as u8 + grain,
+                (at / 128) as u8 * 2 / 3 + grain / 2,
+                90,
+                255,
+            ]
+        })
+        .collect();
+    let sum = Sum::of(128, 128, Kind::Color, &rgba);
+    let first = store.picture(sum, (128, 128), &rgba, Kind::Color);
+    assert!(!first.good);
+    store.finish();
+    let second = store.picture(sum, (128, 128), &rgba, Kind::Color);
+    assert!(second.good);
+    let lost = |packed: &Packed| {
+        let mut out = 0.0;
+        for (at, block) in packed.levels[0].as_chunks::<16>().0.iter().enumerate() {
+            let [left, top] = [at % 32 * 4, at / 32 * 4];
+            for (i, got) in crate::read::Blocks::Bc7.read(block).into_iter().enumerate() {
+                let want = &rgba[((top + i / 4) * 128 + left + i % 4) * 4..][..4];
+                let off = got.iter().zip(want).map(|(a, b)| a * 255.0 - f32::from(*b));
+                out += off.map(|v| v * v).sum::<f32>();
+            }
+        }
+        out
+    };
+    let (quick, good) = (lost(&first), lost(&second));
+    assert!(good < quick * 0.95, "{good} {quick}");
+    // What cannot be any better is done at once.
+    let sum = Sum::of(128, 128, Kind::Relief, &rgba);
+    assert!(store.picture(sum, (128, 128), &rgba, Kind::Relief).good);
+}
+
+#[test]
+fn damaged_files_count_as_missing_and_go() {
+    let folder = Folder::new("damaged");
+    let store = store(&folder);
+    let rgba = picture(1);
+    let sum = Sum::of(64, 64, Kind::Color, &rgba);
+    let packed = pack(64, 64, &rgba, Kind::Color, Care::Quick);
+    let path = folder.0.join(name(sum));
+    store.put(sum, &packed).unwrap();
+    let whole = fs::read(&path).unwrap();
+    let mut flipped = whole.clone();
+    flipped[HEAD + 700] ^= 4;
+    let mut huge = whole.clone();
+    huge[12..20].fill(0xff);
+    let mut older = whole.clone();
+    older[4] = 0;
+    for wrong in [&whole[..whole.len() - 1], &flipped, &huge, &older, &[]] {
+        fs::write(&path, wrong).unwrap();
+        assert_eq!(store.get(sum), None);
+        assert!(!path.exists());
+    }
+    store.put(sum, &packed).unwrap();
+    assert_eq!(store.get(sum), Some(packed));
+}
+
+#[test]
+fn what_was_not_used_for_the_longest_time_makes_room() {
+    let folder = Folder::new("room");
+    let packed = pack(64, 64, &picture(0), Kind::Color, Care::Quick);
+    let size = (HEAD + packed.bytes()) as u64;
+    let store = Arc::new(Store {
+        room: size * 4,
+        ..Store::new([folder.0.clone()])
+    });
+    let sums: Vec<Sum> = (0..5).map(|i| Sum::of(64, 64, Kind::Color, &[i])).collect();
+    let hour = Duration::from_secs(3600);
+    for (i, sum) in sums[..4].iter().enumerate() {
+        store.put(*sum, &packed).unwrap();
+        let file = OpenOptions::new()
+            .append(true)
+            .open(folder.0.join(name(*sum)));
+        // Days ago, the first one longest.
+        let used = SystemTime::now() - hour * (100 - 10 * i as u32);
+        file.unwrap().set_modified(used).unwrap();
+    }
+    // Being read makes the oldest one the newest.
+    assert!(store.get(sums[0]).is_some());
+    store.finish();
+    store.put(sums[4], &packed).unwrap();
+    let left = sums.iter().map(|sum| folder.0.join(name(*sum)).exists());
+    assert_eq!(left.collect::<Vec<_>>(), [true, false, false, true, true]);
+    assert_eq!(*store.bytes.lock().unwrap(), Some(size * 3));
+}
+
+#[test]
+fn a_folder_that_cannot_be_used_leaves_it_to_the_next_one() {
+    let packed = pack(64, 64, &picture(0), Kind::Color, Care::Quick);
+    let sum = Sum::of(64, 64, Kind::Color, &[]);
+    let nowhere = Arc::new(Store::new([]));
+    nowhere.put(sum, &packed).unwrap();
+    assert_eq!(nowhere.get(sum), None);
+    // A file is where the folder should be.
+    let (folder, other) = (Folder::new("blocked"), Folder::new("spare"));
+    fs::write(&folder.0, "").unwrap();
+    let store = Arc::new(Store::new([folder.0.join("in it"), other.0.clone()]));
+    assert_eq!(store.get(sum), None);
+    assert!(
+        !other.0.exists(),
+        "nothing is written before there is a picture"
+    );
+    store.put(sum, &packed).unwrap();
+    assert_eq!(store.get(sum), Some(packed));
+    assert_eq!(files(&other.0).len(), 1);
+    fs::remove_file(&folder.0).unwrap();
+}
+
+#[test]
+fn whoever_loads_does_not_wait_for_the_disk() {
+    let folder = Folder::new("busy");
+    let store = store(&folder);
+    let rgba = picture(7);
+    let sum = Sum::of(64, 64, Kind::Color, &rgba);
+    // Somebody writes, and does not come to an end.
+    let busy = store.bytes.lock().unwrap();
+    let packed = store.picture(sum, (64, 64), &rgba, Kind::Color);
+    let other = Sum::of(64, 64, Kind::Light, &rgba);
+    store.keep(other, &packed);
+    assert_eq!(files(&folder.0).len(), 0);
+    drop(busy);
+    store.finish();
+    assert!(store.get(sum).unwrap().good);
+    assert_eq!(store.get(other), Some(packed));
+    assert_eq!(lock(&store.later).bytes, 0);
+}
+
+#[test]
+fn work_waits_for_a_quiet_moment_and_shows_what_it_made() {
+    let folder = Folder::new("quiet");
+    let store = store(&folder);
+    let rgba = picture(9);
+    let sum = Sum::of(64, 64, Kind::Relief, &rgba);
+    let want = pack(64, 64, &rgba, Kind::Relief, Care::Good);
+    let (tell, told) = std::sync::mpsc::channel();
+    let start = Instant::now();
+    assert_eq!(store.get(sum), None);
+    for _ in 0..2 {
+        // The second time, it waits already.
+        let (rgba, tell) = (rgba.clone(), tell.clone());
+        let work = move || pack(64, 64, &rgba, Kind::Relief, Care::Good);
+        store.later(sum, 64 * 64 * 4, work, move |made| tell.send(made).unwrap());
+    }
+    drop(tell);
+    std::thread::sleep(CALM / 2);
+    // Asking again puts it off.
+    assert_eq!(store.get(sum), None);
+    assert_eq!(told.recv().unwrap(), want);
+    assert!(start.elapsed() >= CALM + CALM / 2);
+    assert!(told.recv().is_err(), "it was made once");
+    assert_eq!(store.get(sum), Some(want));
+    // What finds no room is left to the next start.
+    let much = || -> Packed { unreachable!() };
+    store.later(sum, WAITING + 1, much, drop);
+    store.finish();
+}
