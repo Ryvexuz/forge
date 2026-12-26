@@ -2346,6 +2346,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "materials"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
 name = "matrix-lang"
 version = "0.1.0"
 dependencies = [
