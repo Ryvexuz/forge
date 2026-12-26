@@ -478,6 +478,11 @@ eight rings around the eye.
   it has over each cell of 0.375 metres, and a picture of 144 metres around the eye, made anew every few metres,
   holds the sum. Blades throw no shadows of their own, and only a `Ground` is darker below them.
 - What it knows of bounced light is what the picture showed there last, or probes where something is in front.
+- It gives way to what touches the ground. `Frame::presses` lists discs with the height of their underside; grass
+  below one lies down away from its middle, no lower than that height, and stands again within nine seconds. A
+  picture of 64 metres around the eye in cells of 0.125 metres remembers who was where. A game passes on its
+  walkers, loose bodies and wheels by itself, within 32 metres. Plants lower than a metre tip over with
+  the grass; bushes and trees do not.
 
 `tests/scene/plants.rs` checks how much light it sends back from near and far, and that the ground below keeps the
 share of the light that theory says, within 0.05, `tests/scene/temporal.rs` that it
@@ -490,7 +495,7 @@ smoothing: most of it is the cost of thin things in depth with four samples; the
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Roots from the level, blades from a compute pass, lit once a root | Shadows of blades, and grass that gives way to feet |
+| Here | Roots from the level, blades from a compute pass, lit once a root | Shadows of blades, grass that catches light at its edges against the sun |
 | Ghost of Tsushima | Blades from a compute pass for tiles around the eye. Second-hand accounts say about 83,000 of them in 2.5 ms on a PlayStation 4 | The talk itself was not at hand to check that |
 | [Unreal's landscape grass](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Landscape/FGrassVariety) | Copies of meshes that the material of a landscape places | Blades that are made as they are needed; the page gives no cost |
 

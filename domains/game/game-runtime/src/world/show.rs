@@ -552,6 +552,7 @@ impl Show {
             grounds: self.floor.ids(),
             stands: &self.greenery.stands(),
             meadows: &self.greenery.meadows(),
+            presses: &picture.presses,
             lights: &self.lights,
             cut,
             ..Frame::new(camera, environment)

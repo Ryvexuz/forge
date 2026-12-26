@@ -2,8 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Placed, Quality, Rows, Smoothing, Stand,
-    StandCopy, StandLevel, StandPatch,
+    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Placed, Press, Quality, Rows, Smoothing,
+    Stand, StandCopy, StandLevel, StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -655,6 +655,121 @@ fn grass_takes_light_from_the_ground_below_it() {
         println!("{leaf:.2} of leaf leaves {left:.3}, and {expected:.3} by the sum");
         assert!((left - expected).abs() < 0.05, "{left} {expected}");
     }
+}
+
+#[test]
+fn grass_gives_way_and_gets_up_again() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let blades: Vec<Blade> = (0..60 * 60)
+        .map(|i| Blade {
+            root: [
+                -3.0 + 0.1 * (i % 60) as f32,
+                0.0,
+                -3.0 + 0.1 * (i / 60) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.0,
+            color: [0.1, 0.6, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 0.0).unwrap();
+    let mut look = |seconds: f32, presses: &[Press]| {
+        let frame = Frame {
+            time: seconds,
+            presses,
+            meadows: &[&meadow],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 0.25, 6.0], [0.0, 0.25, 0.0]), day())
+        };
+        shot(&mut scene, &frame)
+    };
+    // How much of the upper part of the grass there is in columns of the picture. All of it stands in a row
+    // from the camera to the back, so it takes a path to see through.
+    let upper = |image: &CapturedImage, columns: std::ops::Range<u32>| {
+        let rows = image.height * 5 / 12..image.height / 2;
+        let all = rows.flat_map(|y| columns.clone().map(move |x| (x, y)));
+        let all: Vec<f32> = all
+            .map(|(x, y)| f32::from(cover(image, x, y)) / 255.0)
+            .collect();
+        all.iter().sum::<f32>() / all.len() as f32
+    };
+    let before = look(0.0, &[]);
+    // Somebody walks from the back to the front.
+    let mut after = None;
+    for step in 0..=60 {
+        let press = Press {
+            at: [0.0, 0.0, -3.0 + 0.1 * step as f32],
+            radius: 0.35,
+        };
+        after = Some(look(0.05 * step as f32, &[press]));
+    }
+    let after = after.unwrap();
+    let (w, middle) = (before.width, before.width / 2);
+    let (path, beside) = (middle - w / 60..middle + w / 60, w / 8..w / 4);
+    let [had, has] = [&before, &after].map(|image| upper(image, path.clone()));
+    println!("on the path {has:.2} of what was {had:.2}");
+    assert!(had > 0.2 && has < 0.35 * had, "{had} {has}");
+    let [had, has] = [&before, &after].map(|image| upper(image, beside.clone()));
+    assert!((has / had - 1.0).abs() < 0.05, "{had} {has}");
+    // It stands as before, and stays so when the clock begins again.
+    assert_eq!(look(20.0, &[]), look(21.0, &[]));
+    assert_eq!(look(20.0, &[]), before);
+    assert_eq!(look(0.0, &[]), before);
+    // Something that floats over the grass leaves it as it is.
+    let over = Press {
+        at: [0.0, 1.0, 0.0],
+        radius: 1.0,
+    };
+    assert_eq!(look(1.0, &[over]), before);
+}
+
+#[test]
+fn small_plants_give_way_and_trees_do_not() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree("");
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let bounds = model.bounds();
+    let mut look = |size: f32, press: Option<Press>| {
+        let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, size))], bounds).unwrap();
+        let stand = Stand {
+            patch: &patch,
+            levels: &always(id),
+            flat: None,
+            reach: 100.0,
+            shadows: false,
+        };
+        let away = 6.0 * size;
+        let frame = Frame {
+            presses: press.as_slice(),
+            stands: &[stand],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, size, away], [0.0, size, 0.0]), day())
+        };
+        let image = shot(&mut scene, &frame);
+        // Where its middle is in the picture, right and up from that of the picture, in pixels.
+        let (w, h) = (image.width, image.height);
+        let spots = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        let seen: Vec<_> = spots
+            .filter(|&(x, y)| cover(&image, x, y) > 128)
+            .map(|(x, y)| (x as f32 - 0.5 * w as f32, 0.5 * h as f32 - y as f32))
+            .collect();
+        assert!(seen.len() > 50, "{}", seen.len());
+        let sum = seen.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        [sum.0, sum.1].map(|v| v / seen.len() as f32)
+    };
+    let beside = |size: f32| Press {
+        at: [-0.3 * size, 0.0, 0.0],
+        radius: size,
+    };
+    let [stood, lies] = [None, Some(beside(0.15))].map(|press| look(0.15, press));
+    assert!(
+        lies[0] > stood[0] + 3.0 && lies[1] < stood[1] - 3.0,
+        "{stood:?} {lies:?}"
+    );
+    assert_eq!(look(1.5, None), look(1.5, Some(beside(1.5))));
 }
 
 /// Far away a root has fewer blades, which are wider by as much.

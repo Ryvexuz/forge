@@ -69,6 +69,39 @@ impl Bounds {
         at.translation + center - Vec3::new(0.0, self.half.y, 0.0)
     }
 
+    /// Its underside as a row of discs along its longest way over the ground: the middle and the radius of each.
+    pub fn underside(&self, at: Transform, upright: bool) -> Vec<(Vec3, f32)> {
+        const MOST: f32 = 8.0;
+        let turn = |v: Vec3| match upright {
+            true => v,
+            false => at.rotation.rotate_vec(v),
+        };
+        let Vec3 { x, y, z } = self.half;
+        let mut sides = [Vec3::X * x, Vec3::Y * y, Vec3::Z * z].map(turn);
+        let along = |v: &Vec3| v.x.hypot(v.z);
+        sides.sort_by(|a, b| along(b).total_cmp(&along(a)));
+        let [long, wide, last] = sides;
+        let (reach, radius) = (along(&long), along(&wide));
+        if radius <= 0.0 {
+            return Vec::new();
+        }
+        let steps = ((reach / radius).ceil() - 1.0).clamp(0.0, MOST - 1.0);
+        let middle = at.translation + turn(self.center);
+        let down = Vec3::Y * (wide.y.abs() + last.y.abs());
+        let end = 1.0 - radius / reach;
+        (0..=steps as u32)
+            .map(|n| {
+                let share = if steps > 0.0 {
+                    (2.0 * n as f32 / steps - 1.0) * end
+                } else {
+                    0.0
+                };
+                let lean = Vec3::Y * (long.y.abs() * f32::from(steps == 0.0));
+                (middle + long * share - down - lean, radius)
+            })
+            .collect()
+    }
+
     /// How far around its middle it reaches along the ground.
     pub fn radius(&self) -> f32 {
         self.half.x.max(self.half.z)

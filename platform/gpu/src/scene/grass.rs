@@ -1,12 +1,13 @@
 //! Blades of grass, packed for the card in patches that can be culled.
 use super::cover::{Leaves, cell_of};
-use super::describe::Blade;
+use super::describe::{Blade, Press};
 use super::light::View;
 use super::pipelines::{Layouts, Sampling, layout, source};
 use super::plants::next_id;
 use super::renderer::{bind, tint, unorm8x4};
 use super::texture::half;
 use super::timing::{Part, Stamps};
+use super::trodden::Trodden;
 use super::{Vec3, dot, sub};
 use crate::GpuContext;
 use std::collections::BTreeMap;
@@ -21,8 +22,8 @@ const THINS: f32 = 0.38;
 /// Frames that the blades of a patch stay on the card while nobody sees them.
 const IDLE: u32 = 240;
 
-/// Root, then unorm8x4 yaw, sway, lean and luck, then unorm8x4 colour, then reach and height in half
-/// floats.
+/// Root, then unorm8x4 yaw, sway, lean and luck, then unorm8x3 colour and four bits each for how much the
+/// ground rises along x and z, then reach and height in half floats.
 pub(super) type PackedBlade = [u32; 6];
 
 /// Blades of grass that stand close together. A frame draws those in reach and in view.
@@ -51,6 +52,7 @@ impl Meadow {
         let mut tallest = 0.0_f32;
         let mut packed = Vec::with_capacity(blades.len());
         let mut leaves: BTreeMap<[i32; 2], f32> = BTreeMap::new();
+        let slopes = Slopes::new(blades);
         for blade in blades {
             let numbers = blade.root.iter().chain(&blade.color);
             let numbers = numbers.chain([&blade.yaw, &blade.height, &blade.lean]);
@@ -74,7 +76,7 @@ impl Meadow {
                 y,
                 z,
                 unorm8x4([turn, sway, 0.5 + 0.5 * blade.lean, luck]),
-                tint(blade.color, 1.0),
+                tint(blade.color, 0.0) | slopes.at(blade.root) << 24,
                 u32::from(half(reach)) | u32::from(half(blade.height)) << 16,
             ]);
         }
@@ -148,6 +150,69 @@ impl Meadow {
         let least = (nearest / self.reach - THINS) / (1.0 - THINS) * 255.0;
         self.blades
             .partition_point(|blade| f32::from(luck_of(blade)) >= least) as u32
+    }
+}
+
+/// How much the ground rises below the roots of a meadow, as they show it: in each cell, and all in all for
+/// cells with too few of them.
+struct Slopes(BTreeMap<[i32; 2], Fit>, [f32; 2]);
+
+/// What a plane through points needs: their number, the sums of x, y and z, and those of xx, xz, zz, xy and zy.
+/// All of them from the first one.
+struct Fit {
+    first: Vec3,
+    sums: [f32; 9],
+}
+
+impl Slopes {
+    /// Metres along a side of what has one slope.
+    const CELL_M: f32 = 1.5;
+
+    fn cell(root: Vec3) -> [i32; 2] {
+        [root[0], root[2]].map(|v| (v / Self::CELL_M).floor() as i32)
+    }
+
+    fn new(blades: &[Blade]) -> Self {
+        let mut cells: BTreeMap<[i32; 2], Fit> = BTreeMap::new();
+        let mut all = Fit::from(blades.first().map_or([0.0; 3], |blade| blade.root));
+        for &Blade { root, .. } in blades {
+            all.add(root);
+            let cell = cells.entry(Self::cell(root));
+            cell.or_insert_with(|| Fit::from(root)).add(root);
+        }
+        Self(cells, all.slope().unwrap_or_default())
+    }
+
+    /// The rise along x in the lower four bits and along z in the upper, from -1 to 1 in steps of a seventh.
+    fn at(&self, root: Vec3) -> u32 {
+        let own = self.0.get(&Self::cell(root)).and_then(Fit::slope);
+        let [x, z] = own.unwrap_or(self.1);
+        let bits = |v: f32| ((v.clamp(-1.0, 1.0) + 1.0) * 7.0).round() as u32;
+        bits(x) | bits(z) << 4
+    }
+}
+
+impl Fit {
+    const fn from(first: Vec3) -> Self {
+        let sums = [0.0; 9];
+        Self { first, sums }
+    }
+
+    fn add(&mut self, point: Vec3) {
+        let [x, y, z] = sub(point, self.first);
+        let new = [1.0, x, y, z, x * x, x * z, z * z, x * y, z * y];
+        for (sum, new) in self.sums.iter_mut().zip(new) {
+            *sum += new;
+        }
+    }
+
+    /// `None` for points in a line, or a few close together, which tell nothing about the ground.
+    fn slope(&self) -> Option<[f32; 2]> {
+        let [n, x, y, z, xx, xz, zz, xy, zy] = self.sums;
+        let [xx, xz, zz] = [xx - x * x / n, xz - x * z / n, zz - z * z / n];
+        let [xy, zy] = [xy - x * y / n, zy - z * y / n];
+        let whole = xx * zz - xz * xz;
+        (whole > 1e-3).then(|| [(xy * zz - zy * xz) / whole, (zy * xx - xy * xz) / whole])
     }
 }
 
@@ -245,6 +310,7 @@ pub(super) struct Grass {
     room: Option<Room>,
     /// Where each ring begins.
     first: [u32; 9],
+    pub(super) trodden: Trodden,
 }
 
 impl Grass {
@@ -257,6 +323,11 @@ impl Grass {
         let storage = |read_only| buffer(wgpu::BufferBindingType::Storage { read_only }, false);
         let numbers = buffer(wgpu::BufferBindingType::Uniform, true);
         let compute = wgpu::ShaderStages::COMPUTE;
+        let exact = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
         Self {
             roots: BTreeMap::new(),
             layouts: [
@@ -265,13 +336,19 @@ impl Grass {
                     device,
                     "blades of grass",
                     compute,
-                    &[storage(false), storage(false), numbers],
+                    &[storage(false), storage(false), numbers, exact],
                 ),
             ],
             works: None,
             room: None,
             first: [0; 9],
+            trodden: Trodden::new(device),
         }
+    }
+
+    /// Pushes over what stands below all of these.
+    pub(super) fn press(&mut self, ctx: &GpuContext, eye: Vec3, seconds: f32, all: &[Press]) {
+        self.trodden.press(ctx, eye, seconds, all);
     }
 
     /// Finds what is in view of all patches, how many roots of each, and how far away they are. Sends
@@ -394,6 +471,7 @@ impl Grass {
                 blades.as_entire_binding(),
                 draws.as_entire_binding(),
                 wgpu::BindingResource::Buffer(job),
+                wgpu::BindingResource::TextureView(&self.trodden.view),
             ];
             Room {
                 group: bind(device, "blades of grass", &self.layouts[1], &given),
@@ -516,6 +594,28 @@ mod tests {
                 assert!(dot(d, d).sqrt() <= meadow.radius);
             }
         }
+    }
+
+    #[test]
+    fn roots_tell_how_the_ground_rises() {
+        let hill = |i: i32| {
+            let [x, z] = [0.21 * (i % 30) as f32, 0.17 * (i / 30) as f32];
+            Blade {
+                root: [x, 100.0 + 3.0 / 7.0 * x - 5.0 / 7.0 * z, z],
+                yaw: 0.0,
+                height: 0.3,
+                lean: 0.0,
+                color: [0.2, 0.3, 0.1],
+            }
+        };
+        let slopes = |blades: &[Blade]| -> Vec<u32> {
+            let meadow = Meadow::new(blades, 20.0, 1.0).unwrap();
+            meadow.blades.iter().map(|blade| blade[4] >> 24).collect()
+        };
+        let all: Vec<Blade> = (0..900).map(hill).collect();
+        assert_eq!(slopes(&all), [10 | 2 << 4; 900]);
+        // One alone says nothing about it.
+        assert_eq!(slopes(&all[..1]), [7 | 7 << 4]);
     }
 
     #[test]

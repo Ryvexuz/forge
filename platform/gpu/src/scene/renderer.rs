@@ -1656,10 +1656,22 @@ impl SceneRenderer {
         let mut stream = Vec::new();
         let mut rows = Vec::new();
         let mut pieces = Vec::new();
+        if !wire {
+            self.grass
+                .press(&ctx, frame.camera.eye, frame.time, frame.presses);
+        }
         let planted = {
             let shades = (sun, lit.then_some(&maps[0]));
             let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
-            shapes.seen(frame.stands, &view, (fine, sways), shades, &mut rows)
+            let trodden = &self.grass.trodden;
+            shapes.seen(
+                frame.stands,
+                &view,
+                (fine, sways),
+                shades,
+                trodden,
+                &mut rows,
+            )
         };
         // All that is in a map, or of that only what stands still or does not.
         let mut casters = |models: &mut Models,

@@ -332,6 +332,15 @@ pub struct Blade {
     pub color: [f32; 3],
 }
 
+/// Something that pushes grass over: a foot, a wheel, a crate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    /// The middle of its bottom.
+    pub at: [f32; 3],
+    /// Metres. Nothing over four pushes any grass.
+    pub radius: f32,
+}
+
 /// Baked light on a regular grid, blended between samples. Without one the sky lights everything
 /// evenly.
 #[derive(Clone, Debug, PartialEq)]
@@ -1166,6 +1175,8 @@ pub struct Frame<'a> {
     pub grounds: &'a [GroundId],
     pub stands: &'a [super::Stand<'a>],
     pub meadows: &'a [&'a super::Meadow],
+    /// What pushes grass over that it stands or lies on. The grass gets up again some seconds later.
+    pub presses: &'a [Press],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
@@ -1201,6 +1212,7 @@ impl Frame<'_> {
             grounds: &[],
             stands: &[],
             meadows: &[],
+            presses: &[],
             instances: &[],
             soups: &[],
             lights: &[],

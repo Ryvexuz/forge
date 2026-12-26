@@ -10,9 +10,15 @@ use super::keep::{Ball, Patch};
 use super::light::{Cascade, Tile, View};
 use super::model::{IDENTITY, moved, sphere, stretch};
 use super::models::{Drawn, ModelBatch, Models, Placement, halves};
+use super::trodden::Trodden;
 use super::{ModelId, Placed, Rows, Vec3, dot, sub};
 use crate::GpuContext;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Metres. What is lower than this gives way like grass does.
+const LOW: f32 = 1.0;
+/// How far it is tilted then, in radians.
+const LIES: f32 = 1.35;
 
 /// Where one copy of a model stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,6 +160,31 @@ impl Copy {
     fn grown(&self, grow: f32) -> Rows {
         self.place
             .map(|[x, y, z, w]| [x * grow, y * grow, z * grow, w])
+    }
+
+    /// The same, tilted about its foot when it is small and somebody went over it.
+    fn standing(&self, grow: f32, trodden: &Trodden) -> Rows {
+        let rows = self.grown(grow);
+        let foot = rows.map(|row| row[3]);
+        let push = (self.tall < LOW).then(|| trodden.lying_at(foot, self.tall));
+        let Some([x, z]) = push.flatten() else {
+            return rows;
+        };
+        let far = x.hypot(z);
+        if far < 1e-3 {
+            return rows;
+        }
+        let (x, z) = (x / far, z / far);
+        let (sin, cos) = (far * LIES).sin_cos();
+        let mut tilted = rows;
+        for k in 0..3 {
+            let along = rows[0][k] * x + rows[2][k] * z;
+            let more = along * (cos - 1.0) + rows[1][k] * sin;
+            tilted[0][k] += x * more;
+            tilted[1][k] = rows[1][k] * cos - along * sin;
+            tilted[2][k] += z * more;
+        }
+        tilted
     }
 
     /// The picture that shows it best to somebody in this direction, turned there.
@@ -386,6 +417,7 @@ impl Shapes {
         view: &View,
         (height, sways): (f32, f32),
         (sun, near): (Vec3, Option<&Cascade>),
+        trodden: &Trodden,
         rows: &mut Vec<Placement>,
     ) -> Planted {
         // How many pixels a metre takes one metre away.
@@ -440,7 +472,11 @@ impl Shapes {
                 });
                 if visible {
                     if let Some(level) = level {
-                        lit.put(levels[level], away, copy.placement(copy.grown(grow)));
+                        lit.put(
+                            levels[level],
+                            away,
+                            copy.placement(copy.standing(grow, trodden)),
+                        );
                     } else if let Some(flat) = flat {
                         let toward = if view.parallel {
                             view.forward.map(|v| -v)
@@ -463,7 +499,7 @@ impl Shapes {
                         dark.put(flat + side, deep, copy.placement(rows));
                     }
                     _ => {
-                        let place = copy.grown(grow);
+                        let place = copy.standing(grow, trodden);
                         dark.put(levels[levels.len() - 1], deep, copy.placement(place));
                     }
                 }

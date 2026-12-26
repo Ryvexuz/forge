@@ -1207,6 +1207,13 @@ impl World {
         Some((bounds.feet(at, upright), bounds.half.y))
     }
 
+    /// The underside of a collider that stands there, as discs.
+    pub(super) fn underside(&self, collider: &Collider, at: Transform) -> Vec<(Vec3, f32)> {
+        let bounds = Bounds::of(collider, at.scale, self.mesh_of(collider));
+        let upright = matches!(collider.body, Body::Character { .. });
+        bounds.underside(at, upright)
+    }
+
     /// Some places that can be walked to from `around`, at most `radius` away.
     pub(super) fn places_around(
         &self,
