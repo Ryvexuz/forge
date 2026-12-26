@@ -1613,6 +1613,9 @@ impl Rehearsal<'_> {
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
         );
+        if let Some(bytes) = stage.capture.renderer().context().memory() {
+            println!("  {:.0} MB on the graphics card", bytes as f64 / 1e6);
+        }
         let scale = stage.capture.renderer().scale();
         if scale < 1.0 {
             let [width, height] = [width, height].map(|v| (v as f32 * scale).round());

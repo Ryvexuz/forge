@@ -4,6 +4,8 @@
 //! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,6 +17,7 @@ use gpu::scene::{
     Post, SceneRenderer, Surrounded,
 };
 use live_link::level_document::{LightKind, Sky, Terrain};
+use picture_blocks::Store;
 
 use super::crew::{Crew, Task};
 use super::decals::LoadedDecal;
@@ -105,6 +108,8 @@ pub struct Show {
     wardrobe: Wardrobe,
     /// Materials that somebody edits while the game goes on, by asset name.
     tried: BTreeMap<String, Tried>,
+    /// The project whose compressed pictures the renderer uses.
+    root: Option<PathBuf>,
     notes: Vec<String>,
 }
 
@@ -113,6 +118,7 @@ impl Show {
     /// player has chosen.
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
         renderer.set_quality(game.quality());
+        self.compress_pictures(&game.project.root, renderer);
         for (name, fault) in self.wardrobe.faults(renderer) {
             self.notes.push(format!("material `{name}`: {fault}"));
         }
@@ -160,6 +166,17 @@ impl Show {
         self.sync_pictures(level, renderer);
         self.level = Some(level.clone());
         Ok(())
+    }
+
+    /// Has the renderer compress the pictures that come from now on, and keeps them for the next
+    /// start: in a folder of the project at `root`, or if nobody may write there in the one for
+    /// this user. [`Self::sync`] does this for a game.
+    pub fn compress_pictures(&mut self, root: &Path, renderer: &mut SceneRenderer) {
+        if self.root.as_deref() != Some(root) {
+            let store = Store::new(picture_folders(root, |key| std::env::var_os(key)));
+            renderer.compress_pictures(Some(Arc::new(store)));
+            self.root = Some(root.to_path_buf());
+        }
     }
 
     /// Shows a material of the level like this from now on, and with `None` as the level has it.
@@ -413,6 +430,7 @@ impl Show {
         self.floor.forget();
         self.greenery.forget();
         self.surrounded = false;
+        self.root = None;
         self.stood.clear();
         self.puffs.forget();
         self.marks.forget();
@@ -547,6 +565,21 @@ impl Show {
             ..Frame::new(camera, environment)
         })
     }
+}
+
+/// Where the compressed pictures of a project may be, from the environment that `var` reads.
+fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let absolute = |key: &str| var(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let user = if cfg!(windows) {
+        absolute("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        absolute("HOME").map(|home| home.join("Library/Caches"))
+    } else {
+        absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))
+    };
+    let own = root.join(asset_db::catalog::FOLDER).join("pictures");
+    let shared = user.map(|user| user.join("broadsword-games").join("pictures"));
+    std::iter::once(own).chain(shared).collect()
 }
 
 fn add_model(

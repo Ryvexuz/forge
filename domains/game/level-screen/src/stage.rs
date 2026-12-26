@@ -327,6 +327,7 @@ impl Stage {
     /// Give the renderer what changed in the level since the last picture.
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
+        (self.show).compress_pictures(session.root(), &mut self.renderer);
         let (changes, revision) = (screen.changes(), session.editor.revision());
         let (pictured, _) = screen.burning().pictures();
         let (hanging, decals) = screen.hanging().loaded();
