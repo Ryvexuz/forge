@@ -211,9 +211,7 @@ impl World {
 
     /// An entity, what hangs on it and what it carries. Nobody hits these with a ray of their own.
     pub(super) fn own_things(&self, id: EntityId) -> Vec<EntityId> {
-        let mut own = self.entities.subtree(id);
-        own.extend(self.entities.riders(id));
-        own
+        self.entities.own_things(id)
     }
 
     /// The outermost entities of what moves along with something of a group and does not belong to

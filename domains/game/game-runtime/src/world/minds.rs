@@ -24,6 +24,8 @@ use minds::{
     SensesDef, Sight, Spot, SpotsDef, Status, Value, best_spot,
 };
 
+use super::bodies::Bodies;
+use super::entities::Entities;
 use super::project::{LoadedLevel, neighbour};
 use super::state::{STEP, World};
 use super::walk::GoalTo;
@@ -312,6 +314,106 @@ impl Stature {
     }
 }
 
+/// What senses ask the world, on any thread.
+#[derive(Clone, Copy)]
+struct Outside<'a> {
+    entities: &'a Entities,
+    bodies: &'a Bodies,
+}
+
+impl Outside<'_> {
+    /// Whether nothing is between two points but the things of some entities.
+    fn clear(self, from: Vec3, to: Vec3, own: &[EntityId], other: Option<EntityId>) -> bool {
+        let way = to - from;
+        let far = way.length();
+        if far < 1e-3 {
+            return true;
+        }
+        let ray = Ray {
+            origin: from,
+            direction: way / far,
+            max_distance: far,
+            ignore: None,
+        };
+        let hit = self.bodies.raycast(ray, own);
+        hit.is_none_or(|hit| {
+            other.is_some_and(|other| {
+                hit.entity == other || self.entities.own_things(other).contains(&hit.entity)
+            })
+        })
+    }
+}
+
+/// Somebody who looks or listens in this step.
+struct Sensing {
+    id: EntityId,
+    own: Stature,
+    ahead: Vec3,
+    looks: bool,
+    def: SensesDef,
+    senses: Senses,
+    news: Vec<News>,
+}
+
+impl Sensing {
+    fn listen(&mut self, outside: Outside<'_>, noises: &[Noise], now: f64) {
+        let entities = outside.entities;
+        self.senses.keep(|id| entities.get(id).is_some());
+        let things = entities.own_things(self.id);
+        for noise in noises.iter().filter(|noise| noise.by != Some(self.id)) {
+            // It cannot tell whose noise that is, unless it is of those it listens for.
+            let counts = |by: &EntityId| {
+                let by = entities.get(*by);
+                by.is_some_and(|by| {
+                    self.def
+                        .of
+                        .iter()
+                        .any(|tag| by.components.tags.contains(tag))
+                })
+            };
+            let by = noise.by.filter(counts);
+            let noise = Noise { by, ..*noise };
+            // What makes the noise is not in its way, nor is the ground it lies on.
+            let clear = |from: Vec3, to: Vec3| {
+                let short = (to - from) * (1.0 - BESIDE / from.distance(to).max(BESIDE));
+                outside.clear(from, from + short, &things, noise.by)
+            };
+            let heard = (self.senses).hear(&self.def, self.own.eyes(), now, &noise, clear);
+            self.news.extend(heard);
+        }
+    }
+
+    fn look(
+        &mut self,
+        outside: Outside<'_>,
+        tagged: &BTreeMap<String, Around<Seen>>,
+        time: (f64, f32, usize),
+    ) {
+        let eyes = self.own.eyes();
+        // Whoever is seen already stays so a little further out.
+        let sight = self.def.sight;
+        let reach = sight.map_or(0.0, |sight| sight.range.max(sight.near) * 1.2);
+        let mut others: Vec<Seen> = Vec::new();
+        for tag in &self.def.of {
+            let near = tagged.get(tag);
+            let near = near.map(|all| all.near(eyes, reach, |seen| seen.entity));
+            let near = near.into_iter().flatten().map(|(_, seen)| seen);
+            // Somebody can have two of the tags.
+            let known = others.len();
+            others.extend(near.filter(|seen| seen.entity != self.id));
+            if known > 0 {
+                others.sort_by_key(|seen| seen.entity);
+                others.dedup_by_key(|seen| seen.entity);
+            }
+        }
+        let things = outside.entities.own_things(self.id);
+        let clear = |from, to, other| outside.clear(from, to, &things, Some(other));
+        let eyes = (eyes, self.ahead);
+        let news = self.senses.look(&self.def, eyes, time, others, clear);
+        self.news.extend(news);
+    }
+}
+
 /// What goes on in a character, for the people who make it. See [`World::watch_mind`].
 #[derive(Clone, Debug, Default)]
 pub struct MindReport {
@@ -409,25 +511,16 @@ impl World {
         turn.map_or(-Vec3::Z, super::state::forward)
     }
 
-    /// Whether nothing is between two points but the things of some entities.
-    fn clear(&self, from: Vec3, to: Vec3, own: &[EntityId], other: Option<EntityId>) -> bool {
-        let way = to - from;
-        let far = way.length();
-        if far < 1e-3 {
-            return true;
+    fn outside(&self) -> Outside<'_> {
+        Outside {
+            entities: &self.entities,
+            bodies: &self.bodies,
         }
-        let ray = Ray {
-            origin: from,
-            direction: way / far,
-            max_distance: far,
-            ignore: None,
-        };
-        let hit = self.bodies.raycast(ray, own);
-        hit.is_none_or(|hit| {
-            other.is_some_and(|other| {
-                hit.entity == other || self.own_things(other).contains(&hit.entity)
-            })
-        })
+    }
+
+    /// See [`Outside::clear`].
+    fn clear(&self, from: Vec3, to: Vec3, own: &[EntityId], other: Option<EntityId>) -> bool {
+        self.outside().clear(from, to, own, other)
     }
 
     /// Whether somebody with these eyes sees somebody.
@@ -469,91 +562,73 @@ impl World {
         }
     }
 
+    /// Lets everybody look and listen. That changes nothing that others sense, so it is done for
+    /// many at a time. What they found out is told afterwards, one after the other.
     fn use_senses(&mut self, ids: &[EntityId], noises: &[Noise], scripts: &mut ScriptRuntime) {
-        // Those with a tag, for all who look out for them in this step.
-        let mut tagged: BTreeMap<String, Around<Seen>> = BTreeMap::new();
         let (steps, now) = (self.minds.steps, self.minds.now);
         let looks = |id: EntityId| (steps + id).is_multiple_of(LOOK_EVERY);
         let lookers = ids.iter().filter(|id| looks(**id)).count();
         let most = (MOST_LOOKS / lookers.max(1)).clamp(2, LOOKS);
-        for &id in ids {
-            let looks = looks(id);
-            if !looks && noises.is_empty() {
-                continue;
-            }
+        // Those with a tag, for all who look out for them in this step.
+        let mut tagged: BTreeMap<String, Around<Seen>> = BTreeMap::new();
+        let mut all: Vec<Sensing> = Vec::new();
+        for &id in ids.iter().filter(|id| looks(**id) || !noises.is_empty()) {
             let Some(own) = self.stature(id) else {
                 continue;
             };
+            let ahead = self.ahead(id);
             let thinker = self.minds.all.get_mut(&id);
-            let Some((def, mut senses)) = thinker.and_then(|thinker| thinker.senses.take()) else {
+            let Some((def, senses)) = thinker.and_then(|thinker| thinker.senses.take()) else {
                 continue;
             };
-            senses.keep(|id| self.entities.get(id).is_some());
-            let mut news = Vec::new();
-            let things = self.own_things(id);
-            for noise in noises.iter().filter(|noise| noise.by != Some(id)) {
-                // It cannot tell whose noise that is, unless it is of those it listens for.
-                let by = noise.by.filter(|by| self.counts(&def, *by));
-                let noise = Noise { by, ..*noise };
-                // What makes the noise is not in its way, nor is the ground it lies on.
-                let clear = |from: Vec3, to: Vec3| {
-                    let short = (to - from) * (1.0 - BESIDE / from.distance(to).max(BESIDE));
-                    self.clear(from, from + short, &things, noise.by)
-                };
-                news.extend(senses.hear(&def, own.eyes(), now, &noise, clear));
-            }
-            if looks {
-                let sight = def.sight.is_some();
-                for tag in def.of.iter().filter(|_| sight) {
-                    if tagged.contains_key(tag) {
-                        continue;
-                    }
-                    let mut seen = Around::default();
-                    for entity in self.entities.tagged(tag) {
-                        if let Some(there) = self.stature(entity) {
-                            let new = Seen {
-                                entity,
-                                at: there.middle,
-                                up: there.up * HEAD,
-                            };
-                            seen.put(there.middle, new);
-                        }
-                    }
-                    tagged.insert(tag.clone(), seen);
+            let looks = looks(id);
+            for tag in def.of.iter().filter(|_| looks && def.sight.is_some()) {
+                if !tagged.contains_key(tag) {
+                    tagged.insert(tag.clone(), self.those_with(tag));
                 }
-                // Whoever is seen already stays so a little further out.
-                let reach = def
-                    .sight
-                    .map_or(0.0, |sight| sight.range.max(sight.near) * 1.2);
-                let mut others: Vec<Seen> = Vec::new();
-                for tag in &def.of {
-                    let near = tagged.get(tag);
-                    let near = near.map(|all| all.near(own.eyes(), reach, |seen| seen.entity));
-                    let near = near.into_iter().flatten().map(|(_, seen)| seen);
-                    let new = near.filter(|seen| seen.entity != id);
-                    // Somebody can have two of the tags.
-                    let known = others.len();
-                    others.extend(new);
-                    if known > 0 {
-                        others.sort_by_key(|seen| seen.entity);
-                        others.dedup_by_key(|seen| seen.entity);
-                    }
-                }
-                let eyes = (own.eyes(), self.ahead(id));
-                let clear = |from, to, other| self.clear(from, to, &things, Some(other));
-                let time = (now, LOOK_EVERY as f32 * STEP as f32, most);
-                news.extend(senses.look(&def, eyes, time, others, clear));
             }
-            self.tell_news(id, own, &senses, &news, scripts);
-            if let Some(thinker) = self.minds.all.get_mut(&id) {
-                thinker.senses = Some((def, senses));
+            all.push(Sensing {
+                id,
+                own,
+                ahead,
+                looks,
+                def,
+                senses,
+                news: Vec::new(),
+            });
+        }
+        let outside = self.outside();
+        self.pool.change(&mut all, 4, |one| {
+            one.listen(outside, noises, now);
+            if one.looks {
+                one.look(
+                    outside,
+                    &tagged,
+                    (now, LOOK_EVERY as f32 * STEP as f32, most),
+                );
+            }
+        });
+        for one in all {
+            self.tell_news(one.id, one.own, &one.senses, &one.news, scripts);
+            if let Some(thinker) = self.minds.all.get_mut(&one.id) {
+                thinker.senses = Some((one.def, one.senses));
             }
         }
     }
 
-    /// Whether somebody is one of those that count.
-    fn counts(&self, def: &SensesDef, id: EntityId) -> bool {
-        def.of.iter().any(|tag| self.has_tag(id, tag))
+    fn those_with(&self, tag: &str) -> Around<Seen> {
+        let mut out = Around::default();
+        for entity in self.entities.tagged(tag) {
+            if let Some(there) = self.stature(entity) {
+                let new = Seen {
+                    entity,
+                    at: there.middle,
+                    up: there.up * HEAD,
+                };
+                out.put(there.middle, new);
+            }
+        }
+        out
     }
 
     /// Puts what the senses found out where minds and scripts find it.

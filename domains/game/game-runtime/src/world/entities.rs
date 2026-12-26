@@ -461,6 +461,13 @@ impl Entities {
         found
     }
 
+    /// `id`, what hangs on it and what it carries. Something can be in it twice.
+    pub fn own_things(&self, id: EntityId) -> Vec<EntityId> {
+        let mut own = self.subtree(id);
+        own.extend(self.riders(id));
+        own
+    }
+
     /// The joint that something is fastened to is here after this step. Lists what that moves.
     pub fn seat_at(
         &mut self,
