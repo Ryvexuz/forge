@@ -67,15 +67,16 @@ fn add_layer(sum: ptr<function, Cover>, i: i32, uv: vec2<f32>, dx: vec2<f32>, dy
     right: vec3<f32>, up: vec3<f32>, level: f32, share: f32) {
     let layer = land.layers[i];
     let scale = layer.tint.w * exp2(-ENLARGED * level);
+    let step = scale * g.past.y;
     let at = uv * scale + level * vec2<f32>(0.37, 0.61);
     if (layer.traits.z > 0.5) {
         (*sum).color = (*sum).color
-            + layer.tint.rgb * layer_color(i, at, dx * scale, dy * scale) * share;
+            + layer.tint.rgb * layer_color(i, at, dx * step, dy * step) * share;
     } else {
         (*sum).color = (*sum).color + layer.tint.rgb * share;
     }
     if (layer.traits.w > 0.5) {
-        let n = layer_bump(i, at, dx * scale, dy * scale) * 2.0 - 1.0039216;
+        let n = layer_bump(i, at, dx * step, dy * step) * 2.0 - 1.0039216;
         (*sum).bend = (*sum).bend
             + (right * n.x + up * n.y) * (share * layer.traits.y / max(n.z, 0.25));
         // Where the picture is seen small its normals average out to less than one (Toksvig 2005).

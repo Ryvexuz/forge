@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
 use game_editor::session::Session;
-use live_link::level_document::{AssetKind, Curve, Fog, Mist, Sun, WorldSettings};
+use live_link::level_document::{Air, AssetKind, Curve, Fog, Mist, Sun, WorldSettings};
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
@@ -176,10 +176,19 @@ fn strength() -> NumberSpec {
 
 fn sky(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
     let sky = world.now().sky.clone();
-    world.color(rows, "Above", sky.top, |world, to| world.sky.top = to);
-    world.color(rows, "Horizon", sky.horizon, |world, to| {
-        world.sky.horizon = to;
+    let mut on = [sky.air.is_some()];
+    let edit = rows.toggle("Follows Sun", &mut on, None);
+    world.apply("Sky", edit, |world| {
+        world.sky.air = on[0].then(Air::default)
     });
+    if let Some(now) = sky.air {
+        air(rows, world, now);
+    } else {
+        world.color(rows, "Above", sky.top, |world, to| world.sky.top = to);
+        world.color(rows, "Horizon", sky.horizon, |world, to| {
+            world.sky.horizon = to;
+        });
+    }
     world.number(rows, "Light", strength(), sky.ambient, |world, to| {
         world.sky.ambient = to;
     });
@@ -209,6 +218,38 @@ fn sky(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
             tx.world().sky.texture = name;
             Ok(())
         })
+    });
+}
+
+/// What the sky is made of when it follows the sun.
+fn air(rows: &mut Rows<'_, '_>, world: &mut World<'_>, air: Air) {
+    let amount = NumberSpec {
+        max: 100.0,
+        ..strength()
+    };
+    let share = NumberSpec {
+        max: 1.0,
+        ..strength()
+    };
+    let far = from_zero(NumberSpec::length());
+    type Set = fn(&mut Air, f32);
+    let numbers: [(&str, NumberSpec, f32, Set); 4] = [
+        ("Dust", amount, air.dust, |air, to| air.dust = to),
+        ("Air", amount, air.density, |air, to| air.density = to),
+        ("Clouds", share, air.clouds, |air, to| air.clouds = to),
+        ("Above the Sea", far, air.above, |air, to| air.above = to),
+    ];
+    for (name, spec, value, set) in numbers {
+        world.number(rows, name, spec, value, |world, to| {
+            if let Some(air) = &mut world.sky.air {
+                set(air, to);
+            }
+        });
+    }
+    world.color(rows, "Land Around", air.land, |world, to| {
+        if let Some(air) = &mut world.sky.air {
+            air.land = to;
+        }
     });
 }
 

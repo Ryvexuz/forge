@@ -222,6 +222,7 @@ fn written(line: &str, with_all: bool) -> String {
         "BODY" => "static",
         "PATTERN" => "chunks 5",
         "HOW" => "bottom",
+        "CURVE" => "natural",
         "TYPE" => "number",
         "AXES" => "x z",
         "ASSET" | "LAYER" | "PREFAB" | "MATERIAL" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME"

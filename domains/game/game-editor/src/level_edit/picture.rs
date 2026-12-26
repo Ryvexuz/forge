@@ -77,6 +77,7 @@ impl LevelEditor {
                 near: NEAR,
                 far: FAR,
             },
+            lenses: Default::default(),
             sky,
             sun: sun.as_ref(),
             fog: fog.as_ref(),

@@ -165,11 +165,24 @@ fn mist_at(pos: vec3<f32>) -> vec4<f32> {
     return textureSampleLevel(mist_sum, clamped, vec3<f32>(across * 0.5 + 0.5, deep), 0.0);
 }
 
+// What clear air does on the way: it takes light of each colour by its own share, and gives as much of the light
+// of the sky at the horizon as a way without end would.
+fn aired(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+    if (!is_computed() || is_parallel() || is_flat()) {
+        return color;
+    }
+    let ray = pos - g.eye.xyz;
+    let far = length(ray);
+    let clear = exp(-g.haze.rgb * far);
+    let flat = normalize(vec3<f32>(ray.x, 0.0, ray.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    return color * clear + computed(flat) * (1.0 - clear);
+}
+
 // Fades a lit colour into the sky behind it, so far ground meets the horizon without an edge.
 fn hazed(color: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
     let haze = haze_at(pos);
     let mist = mist_at(pos);
-    return mix(color, haze.rgb, haze.a) * mist.a + mist.rgb;
+    return mix(aired(color, pos), haze.rgb, haze.a) * mist.a + mist.rgb;
 }
 
 // ---- Shadows ------------------------------------------------------------------------------------
@@ -267,7 +280,7 @@ fn slope_of(normal: vec3<f32>, metres: vec2<f32>, depth_per_metre: f32) -> vec2<
 
 // A different angle for each pixel, as a share of a full turn.
 fn turn_at(clip: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(floor(clip), vec2<f32>(0.06711056, 0.00583715))));
+    return fract(52.9829189 * fract(dot(floor(clip) + g.shift.z, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 // A place in map `i`, from 0 to 1 across it.

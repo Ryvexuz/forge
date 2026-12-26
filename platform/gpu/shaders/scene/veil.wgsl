@@ -2,7 +2,7 @@
 @group(0) @binding(1) var veil: texture_2d<f32>;
 // What the layer was drawn against.
 @group(0) @binding(2) var guide: texture_depth_2d;
-@group(0) @binding(3) var depths: texture_depth_multisampled_2d;
+@group(0) @binding(3) var depths: Depths;
 
 // 1 when the layer has half the size of the picture.
 override features: u32 = 0u;
@@ -22,6 +22,9 @@ fn guide_at(texel: vec2<i32>) -> f32 {
 
 // Whether the samples of a pixel show more than one surface.
 fn at_edge(pixel: vec2<i32>) -> bool {
+    if (SAMPLES == 1) {
+        return false;
+    }
     let a = vec4<f32>(sample_at(pixel, 0), sample_at(pixel, 1), sample_at(pixel, 2), sample_at(pixel, 3));
     return apart(min(min(a.x, a.y), min(a.z, a.w)), max(max(a.x, a.y), max(a.z, a.w))) > 1.0;
 }

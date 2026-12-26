@@ -1,7 +1,7 @@
 // Turns a panorama or the painted sky into what surfaces reflect: a cube whose levels are blurred like mirrors of
 // growing roughness (Karis 2013), and a small cube of the light on a matte surface.
 @group(0) @binding(0) var<uniform> job: vec4<f32>;      // roughness, samples, side of the source
-@group(0) @binding(1) var smooth_repeat: sampler;
+@group(0) @binding(1) var tiled: sampler;
 @group(0) @binding(2) var panorama: texture_2d<f32>;
 @group(0) @binding(3) var source: texture_cube<f32>;
 @group(0) @binding(4) var faces: texture_storage_2d_array<rgba16float, write>;
@@ -36,7 +36,18 @@ fn cs_unroll(@builtin(global_invocation_id) id: vec3<u32>) {
     let edge = 0.5 / f32(textureDimensions(panorama).y);
     let at = vec2<f32>(atan2(dir.z, dir.x) / (2.0 * PI) + 0.5,
         clamp(0.5 - asin(clamp(dir.y, -1.0, 1.0)) / PI, edge, 1.0 - edge));
-    keep(id, vec4<f32>(textureSampleLevel(panorama, smooth_repeat, at, 0.0).rgb, 0.0));
+    keep(id, vec4<f32>(textureSampleLevel(panorama, tiled, at, 0.0).rgb, 0.0));
+}
+
+// What flat land around sends up, lit by the sun and the computed sky.
+fn land() -> vec3<f32> {
+    var sky = vec3<f32>(0.0);
+    for (var i = 0u; i < 64u; i = i + 1u) {
+        let e = point_of(i, 64u);
+        let flat = sqrt(e.y);
+        sky = sky + computed(vec3<f32>(cos(e.x * 2.0 * PI) * flat, sqrt(1.0 - e.y), sin(e.x * 2.0 * PI) * flat));
+    }
+    return (sky / 64.0 + g.sun_color.rgb * max(g.sun_dir.y, 0.0) / PI) * g.below.rgb;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -45,19 +56,25 @@ fn cs_paint(@builtin(global_invocation_id) id: vec3<u32>) {
     var shown = air(vec3<f32>(dir.x, abs(dir.y), dir.z)).rgb;
     // Clouds as they are on average. Which one is where makes no difference to the ground.
     let clouds = smoothstep(0.0, 0.5, g.cloud.w) * smoothstep(0.015, 0.16, dir.y) * g.cloud.w;
-    shown = mix(shown, g.cloud.rgb * 0.8, clouds * 0.78);
+    let average = select(g.cloud.rgb, cloud(0.3), is_computed());
+    shown = mix(shown, average * 0.8, clouds * 0.78);
     let light = to_linear(shown);
     let bright = dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
     // One texel is half above the horizon.
     let texel = 2.0 / f32(textureDimensions(faces).x);
     let up = smoothstep(-0.5 * texel, 0.5 * texel, dir.y);
+    if (is_computed()) {
+        // The land gets its light from this sky too.
+        keep(id, vec4<f32>(mix(land(), mix(vec3<f32>(bright), light, g.tint.x), up), 0.0));
+        return;
+    }
     keep(id, vec4<f32>(mix(vec3<f32>(bright), light, g.tint.x) * up, 1.0 - up));
 }
 
 // The middle of a texel is the corner of four in the level above, so one fetch averages them.
 @compute @workgroup_size(8, 8, 1)
 fn cs_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
-    keep(id, textureSampleLevel(source, smooth_repeat, direction(id), 0.0));
+    keep(id, textureSampleLevel(source, tiled, direction(id), 0.0));
 }
 
 fn point_of(i: u32, count: u32) -> vec2<f32> {
@@ -94,7 +111,7 @@ fn cs_blur(@builtin(global_invocation_id) id: vec3<u32>) {
         if (l.z > 0.0) {
             let d = cos2 * (a2 - 1.0) + 1.0;
             let pdf = a2 / (4.0 * PI * d * d);
-            let light = textureSampleLevel(source, smooth_repeat, around(n, l), level_for(pdf));
+            let light = textureSampleLevel(source, tiled, around(n, l), level_for(pdf));
             sum = sum + light * l.z;
             total = total + l.z;
         }
@@ -112,7 +129,7 @@ fn cs_soften(@builtin(global_invocation_id) id: vec3<u32>) {
         let cosine = sqrt(1.0 - e.y);
         let sine = sqrt(e.y);
         let l = vec3<f32>(cos(e.x * 2.0 * PI) * sine, sin(e.x * 2.0 * PI) * sine, cosine);
-        sum = sum + textureSampleLevel(source, smooth_repeat, around(n, l),
+        sum = sum + textureSampleLevel(source, tiled, around(n, l),
             level_for(cosine / PI));
     }
     keep(id, sum / f32(count));
