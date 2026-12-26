@@ -469,6 +469,20 @@ Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Crea
 the level editor, or a double click on a `.bsui` file. A script opens one with `ui.open`;
 [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md) has the rest.
 
+## Materials of nodes
+
+A `.bsmat` file ([format](../../../../platform/materials/docs/MATERIALS.md)) says what a surface looks like as nodes with
+wires between them. The level puts one on a model, or in place of the material of a name:
+`model crate material rusty on "Lid"`. What it is an instance of and its pictures are assets of the level as well.
+
+Scripts put another one on with `entity:set_material`, and `entity:set_material_value("rust", 0.8, { seconds = 2 })` changes
+a parameter for this thing alone. All players see that, and saved games keep it. A cutscene has the parameters as values
+such as `material.rust`. A thing that needs its own numbers is drawn by itself, and those with the same ones together.
+
+Its shaders are made on other threads. Until they are there the thing looks as it would without the material, and a
+mistake is said once with the name of its node. While the game runs in Studio, what is changed in the panel of a material
+shows at once, before it is saved.
+
 ## Files for scripts
 
 A script can use only files that the level lists. Those that an object names are listed by themselves.

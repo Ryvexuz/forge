@@ -37,6 +37,7 @@ mod looks;
 mod loose;
 mod map;
 mod marks;
+mod materials;
 mod meet;
 mod memory;
 mod minds;
@@ -75,17 +76,20 @@ pub use bank::{
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
 pub use costs::{CostReport, LongStep};
-pub use decals::{LoadedDecal, ShownDecal, ShownTrack, hung};
 pub use cover::CoverScreen;
+pub use decals::{LoadedDecal, ShownDecal, ShownTrack, hung};
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
 pub use game_physics::Mesh;
+/// What a parameter of a material is on one thing.
+pub use gpu::scene::GraphValue as MaterialValue;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
-pub use look::{SceneDress, scene_looks};
+pub use look::{SCENE_MATERIAL, SceneDress, materials_named, scene_looks};
 pub use looks::{GpuTime, Looks};
+pub use materials::{LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
 pub use models::{

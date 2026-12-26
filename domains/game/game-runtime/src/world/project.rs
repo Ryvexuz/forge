@@ -14,6 +14,7 @@ use live_link::level_document::{
     Animation, Asset, AssetKind, Components, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity,
     Shape,
 };
+use materials::{FileUse as MaterialUse, MaterialFile};
 use minds::{MindDef, Plan};
 use sequence::{FileUse as SceneFile, Sequence, SequenceDef};
 
@@ -25,7 +26,9 @@ use super::decals::LoadedDecal;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
+use super::look::{materials_named, names_of};
 use super::map::{Home, Map, places};
+use super::materials::LoadedMaterial;
 use super::models::{Model, ReadyGraph, size_of_file};
 use super::net::{NETWORK_FILE, NetSettings};
 use super::screen::picture_size;
@@ -73,7 +76,7 @@ pub struct LoadedLevel {
     pub scripts: BTreeMap<String, String>,
     /// By asset name, like all of the following.
     pub models: BTreeMap<String, Arc<Model>>,
-    /// In a level with parts only those of the sky, of effects and of decals.
+    /// In a level with parts only those of the sky, of effects, of decals and of materials.
     pub textures: BTreeMap<String, Vec<u8>>,
     /// None in a level with parts.
     pub sounds: BTreeMap<String, Vec<u8>>,
@@ -82,6 +85,9 @@ pub struct LoadedLevel {
     pub banks: LevelSoundBanks,
     pub effects: BTreeMap<String, Arc<LoadedEffect>>,
     pub decals: BTreeMap<String, Arc<LoadedDecal>>,
+    /// As in the files, with paths from the project folder, until all of them are there.
+    material_files: BTreeMap<String, MaterialFile>,
+    pub materials: BTreeMap<String, Arc<LoadedMaterial>>,
     /// What characters do and when, as in the files until all of them are there.
     pub(super) mind_files: BTreeMap<String, MindDef>,
     pub minds: BTreeMap<String, Arc<Plan>>,
@@ -183,6 +189,7 @@ enum Loaded {
     Graph(GraphDef),
     Effect(LoadedEffect),
     Decal(LoadedDecal),
+    Material(MaterialFile),
     Mind(MindDef),
     Screen(ScreenDef),
     Sequence(SequenceDef),
@@ -235,6 +242,8 @@ impl Loader {
             banks: LevelSoundBanks::default(),
             effects: BTreeMap::new(),
             decals: BTreeMap::new(),
+            material_files: BTreeMap::new(),
+            materials: BTreeMap::new(),
             mind_files: BTreeMap::new(),
             minds: BTreeMap::new(),
             screens: BTreeMap::new(),
@@ -259,6 +268,7 @@ impl Loader {
                     | AssetKind::Animation
                     | AssetKind::Effect
                     | AssetKind::Decal
+                    | AssetKind::Material
                     | AssetKind::Mind
                     | AssetKind::Screen
                     | AssetKind::Sequence
@@ -272,6 +282,7 @@ impl Loader {
         }
         loaded.make_sequences(&sequences, &mut problems);
         loaded.make_minds(&mut problems);
+        loaded.make_materials(&mut problems);
         let unknown = heard.iter().filter_map(|sound| loaded.unknown_sound(sound));
         problems.extend(unknown.map(|problem| format!("level `{name}`: {problem}")));
         let used = loaded.used();
@@ -279,6 +290,7 @@ impl Loader {
             !small(asset.kind) && (!parts || used.contains(name))
         });
         loaded.make_graphs(!parts, &mut problems);
+        loaded.check_worn(!parts, &mut problems);
         loaded.make_pieces(!parts, &self.files, &mut problems);
         if !problems.is_empty() {
             return Err(problems.join("\n"));
@@ -317,6 +329,9 @@ impl Loader {
                 }
                 Ok(Loaded::Decal(decal)) => {
                     loaded.decals.insert(asset_name, Arc::new(decal));
+                }
+                Ok(Loaded::Material(material)) => {
+                    loaded.material_files.insert(asset_name, material);
                 }
                 Ok(Loaded::Mind(mind)) => {
                     loaded.mind_files.insert(asset_name, mind);
@@ -387,6 +402,22 @@ impl Loader {
             }
             AssetKind::Effect => Loaded::Effect(LoadedEffect::new(bytes()?, picture)?),
             AssetKind::Decal => Loaded::Decal(LoadedDecal::new(bytes()?, picture)?),
+            AssetKind::Material => {
+                let mut material = MaterialFile::from_json(&text()?)?;
+                material.files_mut(&mut |what, file| {
+                    let (_, found) = neighbour(&self.document, asset, file)?;
+                    let (kind, is) = match what {
+                        MaterialUse::Picture => (AssetKind::Texture, "picture"),
+                        MaterialUse::Material => (AssetKind::Material, "material"),
+                    };
+                    if found.kind != kind {
+                        return Err(format!("`{file}` is no {is}"));
+                    }
+                    file.clone_from(&found.path);
+                    Ok(())
+                })?;
+                Loaded::Material(material)
+            }
             AssetKind::Mind => Loaded::Mind(MindDef::from_json(&text()?)?),
             AssetKind::Screen => {
                 let mut screen = ScreenDef::from_json(&text()?)?;
@@ -470,6 +501,8 @@ impl LoadedLevel {
         out.extend(effects.flat_map(|effect| effect.pictures.values().cloned()));
         let decals = self.decals.values();
         out.extend(decals.flat_map(|decal| decal.pictures.iter().flatten().cloned()));
+        let materials = self.materials.values();
+        out.extend(materials.flat_map(|material| material.pictures.iter().flatten().cloned()));
         for entity in &self.entities {
             let parts = &entity.components;
             if let Some(Shape::Mesh(asset)) = parts.collider.as_ref().map(|c| &c.shape) {
@@ -583,6 +616,69 @@ impl LoadedLevel {
                     self.name,
                     graph_on(graph, model)
                 )),
+            }
+        }
+    }
+
+    /// Puts the nodes of all materials together with the values of those that are instances.
+    fn make_materials(&mut self, problems: &mut Vec<String>) {
+        let files = std::mem::take(&mut self.material_files);
+        let table = &self.document.assets;
+        let named = |path: &str| table.iter().find(|(_, asset)| asset.path == path);
+        for (name, file) in &files {
+            let unfolded = file.clone().unfold(|path| {
+                let found = named(path).and_then(|(name, _)| files.get(name));
+                // It has been said already if it is there but cannot be read.
+                found
+                    .cloned()
+                    .ok_or_else(|| "it could not be read".to_owned())
+            });
+            let made = unfolded.and_then(|(def, wrong)| {
+                if !wrong.is_empty() {
+                    let wrong: Vec<_> = wrong.iter().map(|name| format!("`{name}`")).collect();
+                    let wrong = wrong.join(", ");
+                    return Err(format!(
+                        "what it is made from has no such parameter: {wrong}"
+                    ));
+                }
+                let picture = |path: &str| match named(path) {
+                    Some((name, _)) => Ok(name.clone()),
+                    None => Err(format!("`{path}` is no asset of the level")),
+                };
+                LoadedMaterial::new(def, false, picture).map_err(|fault| fault.to_string())
+            });
+            match made {
+                Ok(made) => {
+                    self.materials.insert(name.clone(), Arc::new(made));
+                }
+                Err(error) => problems.push(format!(
+                    "level `{}`: asset `{name}` ({}): {error}",
+                    self.name, table[name].path
+                )),
+            }
+        }
+    }
+
+    /// Whether models have the materials that others are put in place of.
+    fn check_worn(&self, all: bool, problems: &mut Vec<String>) {
+        let prefabs = self.document.prefabs.values().filter(|_| all);
+        let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
+        let parts = self.entities.iter().map(|entity| &entity.components);
+        let parts = parts.chain(nodes.map(|node| &node.components));
+        let mut worn = BTreeSet::new();
+        for model in parts.filter_map(|parts| parts.model.as_ref()) {
+            let named = model.materials.keys().filter(|part| !part.is_empty());
+            worn.extend(named.map(|part| (&model.asset, part)));
+        }
+        for (name, part) in worn {
+            // A model that is not there has been said already.
+            let model = self.models.get(name);
+            if let Some(model) = model.filter(|m| materials_named(m, part).next().is_none()) {
+                problems.push(format!(
+                    "level `{}`: model `{name}` has no material `{part}`, {}",
+                    self.name,
+                    names_of(model)
+                ));
             }
         }
     }
