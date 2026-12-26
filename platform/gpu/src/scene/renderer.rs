@@ -1,6 +1,7 @@
 //! Device resources and the frame graph.
 use super::bounce::{self, Bounce};
 use super::clouds::{Clouds, Given, Weather};
+use super::cover::Cover;
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
@@ -589,6 +590,7 @@ pub struct SceneRenderer {
     painted: Surroundings,
     atmosphere: Atmosphere,
     clouds: Clouds,
+    cover: Cover,
     /// The sky and the direction of the sun that are in `painted`.
     painted_as: Option<(Sky, Vec3, Vec3)>,
     panorama: Option<Surroundings>,
@@ -777,7 +779,7 @@ impl SceneRenderer {
             split_sum,
             loaded,
             models: Models::new(device, loader, &text("pose"), &text("pieces")),
-            grass: Grass::default(),
+            grass: Grass::new(&ctx.device),
             grounds: Grounds::default(),
             bounce: Bounce::new(device),
             mist: mist::Air::new(device),
@@ -787,6 +789,7 @@ impl SceneRenderer {
             painted: blurrer.blank(&ctx, atmosphere.picture()),
             atmosphere,
             clouds: Clouds::new(&ctx.device),
+            cover: Cover::new(&ctx.device),
             painted_as: None,
             panorama: None,
             blurrer,
@@ -1835,6 +1838,9 @@ impl SceneRenderer {
             Vec::new()
         } else {
             let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
+            let [x, _, z] = frame.camera.eye;
+            self.cover
+                .show(&ctx, [x, z], self.quality.plants, meadows.clone());
             self.grass.gather(&ctx, &view, self.quality.plants, meadows)
         };
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
@@ -2337,7 +2343,17 @@ impl SceneRenderer {
             full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
 
-        let mut blades = 0;
+        let blades = grass.iter().map(|patch| patch.count).sum();
+        self.grass.grow(
+            &ctx,
+            enc,
+            &self.layouts,
+            [&targets.frame, &loaded.bindings],
+            &grass,
+            |away| globals.right[3] * if view.parallel { 1.0 } else { away },
+            self.quality.plants,
+            stamps,
+        );
         let backdrop = match frame.backdrop {
             Backdrop::Sky => clear,
             Backdrop::Clear => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2393,12 +2409,7 @@ impl SceneRenderer {
             }
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
-                pass.set_pipeline(&p.blade);
-                for (buffer, count, _) in &grass {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..5, 0..*count);
-                    blades += count;
-                }
+                self.grass.draw(&mut pass, &p.blades);
             }
             pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
@@ -2516,7 +2527,7 @@ impl SceneRenderer {
             (&self.temporal, &targets.turns, &p.adding)
         {
             // Depth, and what else has to be there, is final by now.
-            let moves = grass.iter().any(|(.., away)| *away < sways);
+            let moves = grass.iter().any(|patch| patch.away < sways);
             let moves = moves || !displaced.is_empty() || !swayers.is_empty();
             let ways = turns.movers.as_ref().filter(|_| moves && !wire);
             if let Some(ways) = ways {
@@ -2539,10 +2550,8 @@ impl SceneRenderer {
                     models.draw_moved(&mut pass, &shapes.list, &swayers, placements);
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
-                pass.set_pipeline(&adding.blade);
-                for (buffer, count, _) in grass.iter().filter(|(.., away)| *away < sways) {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(0..5, 0..*count);
+                if grass.iter().any(|patch| patch.away < sways) {
+                    self.grass.draw(&mut pass, &adding.blades);
                 }
             }
             use wgpu::BindingResource::{Sampler, TextureView};
@@ -2753,14 +2762,9 @@ impl SceneRenderer {
         let occlusion = ["occlusion", "occlusion blurred"]
             .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
 
-        // What has added up has the full size already.
-        let glow = if adds {
-            extent(size.0.div_ceil(2), size.1.div_ceil(2), 1)
-        } else {
-            half
-        };
-        let mips = BLOOM_LEVELS.min(glow.width.max(glow.height).ilog2() + 1);
-        let chain = make("bloom", glow, self.light, 1, read, mips);
+        // Where pictures add up it is made from one of the full size, and still no larger.
+        let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
+        let chain = make("bloom", half, self.light, 1, read, mips);
         let bloom: Vec<_> = (0..mips)
             .map(|level| {
                 chain.create_view(&wgpu::TextureViewDescriptor {
@@ -2961,6 +2965,7 @@ impl SceneRenderer {
                 TextureView(&self.bounce.views[3]),
                 TextureView(&self.clouds.views[0]),
                 TextureView(&self.clouds.views[1]),
+                TextureView(&self.cover.view),
             ],
         )
     }

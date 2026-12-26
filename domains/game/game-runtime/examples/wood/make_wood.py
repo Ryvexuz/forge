@@ -111,9 +111,9 @@ plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varie
 def level():
     level = levelfile.Level("A walk in the wood")
     level.world = [f"size {SIZE} 120 {SIZE}", "gravity 0 -9.81 0", "wind 2.6 0 1.4",
-                   "sky-top 0.12 0.28 0.62", "sky-horizon 0.62 0.72 0.82", "sky-ambient 0.3", "sky-air 1.5", "bounce 1",
+                   "sky-top 0.12 0.28 0.62", "sky-horizon 0.62 0.72 0.82", "sky-ambient 0.3", "sky-air 1.5 clouds 0.15", "bounce 1",
                    "sun -0.55 -0.62 0.42 color 1 1 1 intensity 3 shadows",
-                   "mist 0.005 height 6", "look natural adapt 0.4 even 0.1 0.15",
+                   "mist 0.005 height 6", "look natural adapt 0.6 even 0.1 0.15",
                    "navigation radius 0.4 height 1.8 climb 0.4 slope 45"]
     points = np.linspace(-SIZE / 2, SIZE / 2, HEIGHTS)
     ground = [f"size {SIZE}", "height-scale 1", "surface Grass", f"heights {HEIGHTS} {HEIGHTS}"]

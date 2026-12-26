@@ -7,6 +7,7 @@ struct Bare {
     normal: vec3<f32>,
     face: vec3<f32>,        // the normal without relief
     open: f32,              // share of the surroundings that reaches it
+    sun: f32,               // share of the sun that what stands on it leaves
     thin: f32,              // share of sunlight that passes through
 };
 
@@ -32,7 +33,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     s.alpha = max(sqrt(clamp(rough * rough * rough * rough + spread, 0.0, 1.0)), 1e-4);
     let roughness = sqrt(s.alpha);
     let table = split_at(roughness, s.n_dot_v).xy;
-    let boost = regained(s.f0, table);
+    let boost = regained(s.f0, table) * relief_seen(s.normal, b.face, s.view);
 
     let near = nearby(clip, pos);
     let turn = turn_at(clip.xy);
@@ -40,7 +41,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let facing = dot(b.face, g.sun_dir.xyz);
     let shines = max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0;
     if (shines && ((facing > -0.05 && faces(s.normal, sun_ray())) || b.thin > 0.0)) {
-        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * near.sun;
+        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * near.sun * b.sun;
     }
     let sun = g.sun_color.rgb * lit;
     var color = sun * reflect_light(s, sun_ray(), boost);
@@ -70,5 +71,5 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
     return color + mirror * once + around * (again + s.albedo * (1.0 - plain))
-        + nearby_shine(near, s, boost) * open;
+        + nearby_shine(near, s, once, boost) * open;
 }

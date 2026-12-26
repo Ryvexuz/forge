@@ -172,7 +172,9 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     b.metalness = 0.0;
     b.roughness = sum.roughness * whole;
     b.soft = min(sum.soft * whole, 0.4);
-    b.open = 1.0;
+    let left = grass_over(pos);
+    b.open = left.y;
+    b.sun = left.x;
     b.thin = 0.0;
     let side = select(-1.0, 1.0, front);
     b.face = upright * side;
