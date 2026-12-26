@@ -419,12 +419,20 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let edge = 0.78 - 0.6 * g.cloud.w;
         cover = smoothstep(edge, edge + 0.24, mass) * smoothstep(0.015, 0.16, dir.y);
         let bright = clamp(0.80 + (shape - lit_side) * 4.0, 0.45, 1.1);
-        shown = mix(shown, mix(g.cloud.rgb, g.glow.rgb, 0.45 * sky.a * g.glow.w) * bright,
+        shown = mix(shown, cloud(sky.a) * bright,
             cover * 0.78);
     }
     var color = to_linear(shown);
 
-    if (g.sun_color.w > 0.0) {
+    if (is_computed()) {
+        // As large as it is. The land hides it.
+        let off = distance(dir, g.sun_dir.xyz);
+        let edge = max(g.right.w, 0.0002);
+        let disc = 1.0 - smoothstep(g.haze.w - edge, g.haze.w + edge, off);
+        let rim = sqrt(max(1.0 - off * off / (g.haze.w * g.haze.w), 0.0));
+        let above = f32(dir.y > -g.below.w);
+        color = color + g.sun_color.rgb * (g.sun_color.w * disc * above * (0.4 + 0.6 * rim) * (1.0 - 0.9 * cover));
+    } else if (g.sun_color.w > 0.0) {
         // The disc is larger than life. Its light is what the bloom picks up.
         let off = distance(dir, g.sun_dir.xyz);
         let edge = max(g.right.w * 1.5, 0.0004);

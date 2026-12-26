@@ -399,6 +399,38 @@ rays. Surfaces that are too rough send none.
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
 world where the picture ends. Here the soft view of the probes takes over.
 
+## Computed sky
+
+With `Sky::air` nobody has to choose the colours of the sky. They follow from where the sun stands and what the
+air is made of, as in [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf): blue by day, yellow and
+red around a low sun, and blue again for a while after it has set. `Sun::color` is then what the sun sends to
+the top of the air, and what gets through to the ground is worked out.
+
+- Everything takes part: the light on the ground, shade, what smooth things mirror, clouds, mist and probes.
+- Each metre of air between the eye and a thing takes a little of its light, blue before red, and adds some of
+  the light at the horizon, so hills far away turn blue. `Fog` comes on top.
+- `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
+  lights what faces down.
+- A moon is a sun with less light. There are no stars, and only one of both at a time.
+- The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
+
+`tests/scene/sky.rs` sends 20,000 paths of light through the same air for each of twelve directions, with the sun 50, 10
+and 2 degrees high. The picture is within 7 % by day and 12 % in the evening. Only the blue of the last degrees above
+the horizon at sunset is up to 19 % too dark, because light that was scattered more than once counts as coming
+from everywhere alike. That is part of the method, and more steps do not change it. What the sun and the sky
+together give to the ground at noon is 1.5 % less than what paths give.
+
+The tables are 192 × 160, 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
+On an integrated Radeon 740M the wood took about 1 ms of 46 longer with it at 1920 × 1080, measured on a busy
+computer where the same picture varied by 2 ms.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | Tables for the eye near the ground | The view from high up, stars, clouds with depth |
+| [Unreal's sky atmosphere](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-in-unreal-engine) | The same tables, and more for distance | Clouds are separate; it can be seen from space |
+| [Unity's physically based sky](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-a-physically-based-sky.html) | Tables, in its high definition renderer | Clouds are separate; it can be seen from space |
+| [Godot's physical sky](https://docs.godotengine.org/en/stable/classes/class_physicalskymaterial.html) | Preetham's formula | More than one sun, the view from high up |
+
 ## Exposure
 
 Light has no upper end, and a screen has. Three steps bring one to the other:

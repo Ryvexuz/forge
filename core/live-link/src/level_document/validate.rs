@@ -277,6 +277,23 @@ impl LevelDocument {
         if world.sky.mirrors > 1.0 {
             return Err(range("mirrors is a share from 0 to 1"));
         }
+        if let Some(air) = &world.sky.air {
+            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above])?;
+            if air.dust > 100.0 || air.density > 100.0 {
+                return Err(range(
+                    "dust and air are at most 100 times those of a clear day",
+                ));
+            }
+            if air.clouds > 1.0 {
+                return Err(range("clouds cover a share from 0 to 1"));
+            }
+            if air.above > 50_000.0 {
+                return Err(range("a level is at most 50000 metres above the sea"));
+            }
+            if !air.land.iter().all(|part| (0.0..=1.0).contains(part)) {
+                return Err(range("land sends back a share from 0 to 1 of each colour"));
+            }
+        }
         if let Some(texture) = &world.sky.texture {
             self.check_asset("the sky", texture, AssetKind::Texture)?;
         }

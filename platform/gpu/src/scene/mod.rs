@@ -69,6 +69,7 @@ mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;
+mod sky;
 mod surroundings;
 mod temporal;
 mod texture;
@@ -82,8 +83,8 @@ pub use decals::{
     TrackPoint,
 };
 pub use describe::{
-    Adapt, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog,
-    Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
+    Adapt, Air, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing,
+    Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
     Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality,
     RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface, SurfaceTexture,
     Surrounded, Tone, Vertex, World,

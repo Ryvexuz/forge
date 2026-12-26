@@ -27,6 +27,7 @@ world
   sky-horizon 0.4 0.5 0.6
   sky-ambient 0.25
   sky-texture dusk
+  sky-air 2 density 0.5 clouds 0.75 above 250 land 0.25 0.5 0.125
   bounce 0.75
   mirrors 0.5
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows

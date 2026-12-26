@@ -475,7 +475,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 36] = [
+pub(super) const SHADERS: [(&str, &str); 37] = [
     (
         "grass",
         wgsl!(
@@ -733,6 +733,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "trace.wgsl"
         ),
     ),
+    ("sky", wgsl!("sky.wgsl")),
     ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
     (
         "nearby",
