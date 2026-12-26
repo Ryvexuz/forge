@@ -403,6 +403,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Lights ----
     let turn = turn_at(in.clip.xy);
+    let near = nearby(in.clip, in.world);
     let mirror_dir = reflect(-s.view, mirror_normal);
     let table = split_at(roughness, s.n_dot_v).xy;
     let boost = regained(s.f0, table);
@@ -427,7 +428,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
-                turn);
+                turn) * near.sun;
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {
@@ -487,7 +488,6 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Surroundings ----
     let indirect = baked(in.world, smooth_normal);
-    let near = nearby(in.clip, in.world);
     let open = min(baked_open, near.open);
     let even = surrounding_near(near, in.world, smooth_normal, s.normal, s.view, indirect);
     let around = even * open;
@@ -501,7 +501,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let plain_once = plain_f0 * table.x + factor * table.y;
     let plain_all = plain_once + scattered_again(plain_f0, table);
     let left = 1.0 - max(plain_all.r, max(plain_all.g, plain_all.b));
-    color = color + mirror * once + around * again + s.albedo * left * around;
+    color = color + mirror * once + around * again + s.albedo * left * around
+        + nearby_shine(near, s, boost) * open;
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
@@ -541,7 +542,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect,
             narrowed(c.n_dot_v, open, coat_rough), once);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
-            + coat * (coat_light + glow * once);
+            + coat * (coat_light + glow * once + nearby_shine(near, c, vec3<f32>(1.0)) * open);
     }
     return vec4<f32>(stored(hazed(color, in.world) * alpha, in.clip.xy), alpha);
 }

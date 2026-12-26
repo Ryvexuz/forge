@@ -41,6 +41,7 @@ mod bounce;
 mod capture;
 mod decals;
 mod describe;
+mod glows;
 mod governor;
 mod grass;
 mod ground;

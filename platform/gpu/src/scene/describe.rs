@@ -896,6 +896,9 @@ pub struct Quality {
     /// How many steps a smooth surface may take to find what it mirrors, see [`Environment::mirrors`].
     /// With fewer it finds less of what is far from it. With zero it does not look.
     pub mirrors: u32,
+    /// How many small things that glow light what is around them as lamps do, where light bounces. The
+    /// others give no light, those that matter least in the picture first.
+    pub glows: u32,
 }
 
 impl Quality {
@@ -910,6 +913,7 @@ impl Quality {
         models: 250,
         bounce: 0,
         mirrors: 0,
+        glows: 0,
     };
     pub const MEDIUM: Self = Self {
         soft_shadows: false,
@@ -922,6 +926,7 @@ impl Quality {
         models: 150,
         bounce: 96,
         mirrors: 0,
+        glows: 12,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -932,6 +937,7 @@ impl Quality {
         models: 100,
         bounce: 192,
         mirrors: 64,
+        glows: 32,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
@@ -939,6 +945,7 @@ impl Quality {
         models: 50,
         bounce: 512,
         mirrors: 128,
+        glows: 96,
         ..Self::HIGH
     };
     /// Names for menus, from the fastest on.

@@ -6,6 +6,8 @@ world
   size 200 60 200
   gravity 0 -9.81 0
   wind 0.8 0 0.3
+  bounce 1
+  mirrors 1
   sky-top 0.05 0.09 0.22
   sky-horizon 0.9 0.45 0.2
   sky-ambient 0.62
@@ -118,7 +120,7 @@ asset colossus_1 sound "sounds/colossus_1.ogg"
   bytes 24533
 
 asset column model "models/column.glb"
-  sha256 793bd9be0b2b13687e5b10b28007561a410d29a3521202cf22f7f2eff18e535a
+  sha256 668b7c61c91d79718e171b5518ab14fdc547154340098348190bbb2bc18bfc1d
   bytes 41520
 
 asset company_script script "scripts/lib/company.luau"
@@ -126,7 +128,7 @@ asset company_script script "scripts/lib/company.luau"
   bytes 3623
 
 asset crane model "models/crane.glb"
-  sha256 f609c1d4d63008de971b2c83aefc15c6bf6fd0fa7923a9ba5c052598f44ddaf3
+  sha256 08e2c57c80ed81a00ac0ccba6d133989b3866707b74f3631adfc210816c91efa
   bytes 199644
 
 asset edges_texture texture "textures/edges.png"
@@ -154,8 +156,8 @@ asset foundry sound-bank "audio/foundry.bsbank"
   bytes 17740
 
 asset furnace model "models/furnace.glb"
-  sha256 65167d69be85cbd073be466918e572748f003097712c5fe6c41e381230e5c46b
-  bytes 915300
+  sha256 2fbd4089538f5282ccf7de7fd59255ca5b6b64e83edb8346832f7f0acf83e2b4
+  bytes 915304
 
 asset furnace_high_1 sound "sounds/furnace_high_1.ogg"
   sha256 e2a63e409e90f6c73436fcd22323212295236969e20405afa35686f6ee81f1d4
@@ -170,7 +172,7 @@ asset furnace_low_1 sound "sounds/furnace_low_1.ogg"
   bytes 24664
 
 asset furnace_script script "scripts/furnace.luau"
-  sha256 1639270e0034541af839cfcf5e7a0f9d9e920ea1733b799f6ea39f0559eeaa34
+  sha256 baa7ba2d20b2957805d2ce38f9793a10c9601d64b47301307787be14d1d5caa6
   bytes 2144
 
 asset furnace_solid model "models/furnace_solid.glb"
@@ -178,15 +180,15 @@ asset furnace_solid model "models/furnace_solid.glb"
   bytes 4668
 
 asset gateway model "models/gateway.glb"
-  sha256 6b230451300c77767d1d4ab3a46afa6dc1b5cac826e0891ca79b03bc17a3eefb
-  bytes 50052
+  sha256 86d213d8b533a270cd16ef541248a1b8e2d71c9ce66705da4523eed3d7d94ff8
+  bytes 50056
 
 asset ground model "models/ground.glb"
   sha256 df04bee035c93eb741479ec76c36b661356b83a3cda25f5400c3964b6bc4c759
   bytes 342120
 
 asset hall model "models/hall.glb"
-  sha256 653f0ce87ddae66126311d5e7a12330da06684eae8f9118befad01e2648110ce
+  sha256 4f3d6f5be93ef42d67802c0ad135862f5b922f075de0844b8440c067f3cd1847
   bytes 162916
 
 asset hazard_color_texture texture "textures/hazard_color.jpg"
@@ -290,7 +292,7 @@ asset icon_shield_texture texture "textures/icon_shield.png"
   bytes 12685
 
 asset ingots model "models/ingots.glb"
-  sha256 7d2a3bacd874baaa012302ae2e52eb9f89ed6cd1d761a220edd979d33751f632
+  sha256 5098ba9fc682b507a0d6873f702f2f17ac8c2aecb44e738d9632a857f44b8f5f
   bytes 15240
 
 asset iron_color_texture texture "textures/iron_color.jpg"
@@ -306,7 +308,7 @@ asset iron_rough_texture texture "textures/iron_rough.jpg"
   bytes 115232
 
 asset lamp_post model "models/lamp_post.glb"
-  sha256 c427dbd4b90a4c30fe69e010496e602b5c31edee2bee6df53b8447af92fbeb7e
+  sha256 904162f8b116589728aa37ec08279a995158abc432a423ddb49032bb27c37b67
   bytes 33212
 
 asset logo_texture texture "textures/logo.png"
@@ -538,7 +540,7 @@ asset splinters effect "effects/splinters.bsfx"
   bytes 2078
 
 asset stack model "models/stack.glb"
-  sha256 1e0b5b0adc914460a951943c287d46c015ae4aca3483bffa96fe039f0c710024
+  sha256 da5fe86402e4b169ad50f20770c517bd951839cdc3277df31f86206387721818
   bytes 40824
 
 asset steam_shot_1 sound "sounds/steam_shot_1.wav"
@@ -654,27 +656,27 @@ asset wood_rough_texture texture "textures/wood_rough.jpg"
   bytes 44038
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 ba3b367ca5b38e18fc5b0e2d927c980a2a84d25259a253b41343f9ae003e94c8
+  sha256 828c199bfdf594571efdb3561bfd5736871d0b4bd0f7d29280d876df8d65f829
   bytes 348996
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 b6aca880288f5795ede353a4278f3d4daf41645b9db4ad2356fc0b4d87a8852e
-  bytes 348996
+  sha256 b8b679eb5e5dcc6601859381de1d2d58d4141b8e1108cc708cb82a8cc40fe6c1
+  bytes 349000
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 737fc4fd6c3f02777bfea21fa9fefa1a4b2dfd1ac68538662fcf1b55c0cbcf88
-  bytes 348996
+  sha256 15b03f86b6f0080cb9bc1fac8c91f74f87422afa447e4ca2311dd34bd2296a2a
+  bytes 349000
 
 asset yard_air_1 sound "sounds/yard_air_1.ogg"
   sha256 fb806559d722fd95c6abbab633aa7c55ff3e67f0e65da0ee59c35154e1aa5052
   bytes 38697
 
 asset yard_gate model "models/yard_gate.glb"
-  sha256 bc8ee113973915d15923a3e0a386a1de363bfa0c485a0077ebac72b6a97a26c9
+  sha256 0e46fd3aee860616e281d99dc4da7acaaf505ba17e76a9b4dd9e4a1037e3dffd
   bytes 72552
 
 asset yard_wall_a model "models/yard_wall_a.glb"
-  sha256 2898cb08b8669a0639c54afd51805d7be74842198d28d580dbc44ca6faa8aefd
+  sha256 beab48cc093c63f1b410fbec4934529b92a0bf2547027650c82c48b1364b9829
   bytes 47596
 
 asset yard_wall_b model "models/yard_wall_b.glb"
@@ -682,8 +684,8 @@ asset yard_wall_b model "models/yard_wall_b.glb"
   bytes 91992
 
 asset yard_wall_c model "models/yard_wall_c.glb"
-  sha256 1781e56c1873f1a187af28af84a7faf1a88db1d6b2a8162d305fedbc34f9d3c0
-  bytes 50968
+  sha256 9f616274a6d0922db42e6e24a86584bb0d7d09d354a929c2b13560c9c4d16fe9
+  bytes 50972
 
 prefab column
   node 1 "Column"
@@ -702,11 +704,11 @@ prefab lamp_post
   node 2 "Light"
     parent 1
     position 0 3.3 -0.95
-    light point 12 color 1 0.62 0.30 intensity 13
+    light point 16 color 1 0.62 0.30 intensity 36
 
 prefab column_light
   node 1 "Light"
-    light point 10 color 1 0.62 0.30 intensity 12
+    light point 14 color 1 0.62 0.30 intensity 30
 
 prefab yard_wall_a
   node 1 "Yard wall"
@@ -1349,10 +1351,10 @@ entity 130 "Hod"
 
 entity 131 "Fire light"
   position 0 1.3 -3.6
-  light point 9 color 1 0.42 0.12 intensity 14
+  light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light
 
 entity 132 "Fire light"
   position 0 1.3 3.6
-  light point 9 color 1 0.42 0.12 intensity 14
+  light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light
