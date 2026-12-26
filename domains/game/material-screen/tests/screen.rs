@@ -191,7 +191,7 @@ fn nodes_are_found_by_typing_and_connected_with_the_keyboard() {
     );
     assert_eq!(def(&h).output.wires["roughness"], wire(noise, "cell"));
     assert!(
-        h.try_find(Role::SpinButton, "Roughness").is_none(),
+        h.try_find(Role::SpinButton, "Roughness value").is_none(),
         "a wire says what it is"
     );
     // A circle is not offered.
@@ -251,10 +251,13 @@ fn wires_are_dragged_and_a_free_end_offers_what_fits() {
     let out = port(&h, &name, 0, true);
     h.drag(out, free + vec2(200.0, 0.0));
     h.frame();
+    h.type_text("vertex color");
+    h.frame();
     assert!(
-        h.try_find(Role::ListBoxOption, "Time").is_none(),
+        h.try_find(Role::ListBoxOption, "Vertex Color").is_none(),
         "takes nothing"
     );
+    h.key_with(Modifiers::CTRL, Key::A);
     h.type_text("saturation");
     h.key(Key::Enter);
     h.frame();
@@ -321,7 +324,9 @@ fn parts_are_copied_noted_and_deleted() {
     h.state.choose(Chosen::Nodes([noise, mix].into()));
     h.frame();
     h.event(Event::Copy);
+    h.frame();
     h.event(Event::Paste(String::new()));
+    h.frame();
     assert!(h.state.problem().is_some(), "that is no material");
     h.state.command("duplicate");
     h.frame();
@@ -353,7 +358,7 @@ fn constants_become_parameters_that_keep_their_limits() {
     assert_eq!(*h.state.chosen(), Chosen::Parameter("Rust".to_owned()));
     assert_eq!(def(&h).node(number).unwrap().kind, "parameter");
     h.click(Role::CheckBox, "Has limits");
-    fill(&mut h, "Value", "5");
+    fill(&mut h, "Value value", "5");
     let rust = def(&h).parameter("Rust").unwrap().kind.clone();
     let ParameterKind::Number { value, range } = rust else {
         panic!("{rust:?}");
@@ -388,7 +393,7 @@ fn numbers_need_no_new_shader_and_mistakes_name_their_node() {
     let text = |h: &Screen| h.state.trial().loaded().unwrap().compiled.text.clone();
     let before = text(&h);
     let changes = h.state.trial().view.changes;
-    fill(&mut h, "Roughness", "20");
+    fill(&mut h, "Roughness value", "0.2");
     assert_eq!(def(&h).output.set["roughness"], Value::Number(0.2));
     assert_eq!(text(&h), before, "the same shader");
     assert!(h.state.trial().view.changes > changes, "drawn again");
@@ -487,7 +492,7 @@ fn an_instance_only_has_values() {
     });
     let (name, usual) = number.unwrap();
     let before = h.state.trial().loaded().unwrap().compiled.text.clone();
-    fill(&mut h, &name, "0.75");
+    fill(&mut h, &format!("{name} value"), "0.75");
     let MaterialFile::Instance(instance) = h.state.material() else {
         panic!("it has nodes");
     };
@@ -536,7 +541,7 @@ fn what_is_made_is_saved_and_found_again() {
     let folder = folder("saved");
     let mut h = open(&folder);
     choose(&mut h, "Covers", "With holes");
-    fill(&mut h, "Hole below alpha", "0.3");
+    fill(&mut h, "Hole below alpha value", "0.3");
     h.click(Role::CheckBox, "Without light");
     to_canvas(&mut h);
     add(&mut h, "noise");

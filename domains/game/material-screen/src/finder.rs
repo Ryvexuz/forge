@@ -3,7 +3,7 @@
 use materials::{GROUPS, KINDS, Kind, MaterialDef, OUTPUT, ParameterKind, Wire};
 use studio_ui::controls::search::{Entry, SearchList};
 use studio_ui::egui::{Popup, PopupAnchor, PopupCloseBehavior, PopupKind};
-use studio_ui::{Icon, Pos2, Ui};
+use studio_ui::{Icon, Id, Pos2, Ui};
 
 /// The end of a wire that something new is connected to.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,8 @@ pub struct Finder {
     pub link: Option<Link>,
     query: String,
     focused: bool,
+    /// Where one types.
+    field: Option<Id>,
 }
 
 /// What somebody picked.
@@ -47,7 +49,13 @@ impl Finder {
             link,
             query: String::new(),
             focused: false,
+            field: None,
         }
+    }
+
+    /// Whether one types here.
+    pub fn has(&self, id: Id) -> bool {
+        self.field == Some(id)
     }
 
     pub fn show(&mut self, ui: &Ui, def: &MaterialDef) -> Found {
@@ -107,6 +115,7 @@ impl Finder {
             .show(|ui| {
                 ui.set_width(360.0);
                 let field = id.with("field");
+                self.field = Some(field);
                 if !ui.is_sizing_pass() && !self.focused {
                     self.focused = true;
                     ui.memory_mut(|memory| memory.request_focus(field));

@@ -111,13 +111,17 @@ fn vs_cut_depth(in: GraphIn) -> GraphOut {
     return out;
 }
 
-@vertex
-fn vs_cut_shadow(in: GraphIn) -> GraphOut {
+fn placed_in_shadow(in: GraphIn) -> GraphOut {
     var out = placed(in, caster.eye, caster.air.xyz, caster.air.w);
     let at = caster.light * vec4<f32>(out.world, 1.0);
     // As in shadow.wgsl.
     out.clip = vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
     return out;
+}
+
+@vertex
+fn vs_cut_shadow(in: GraphIn) -> GraphOut {
+    return placed_in_shadow(in);
 }
 
 @vertex
@@ -128,7 +132,7 @@ fn vs_depth(in: GraphIn) -> @invariant @builtin(position) vec4<f32> {
 
 @vertex
 fn vs_shadow(in: GraphIn) -> @builtin(position) vec4<f32> {
-    return vs_cut_shadow(in).clip;
+    return placed_in_shadow(in).clip;
 }
 
 fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {

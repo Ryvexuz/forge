@@ -695,8 +695,19 @@ impl MaterialScreen {
         };
         match found {
             Found::Open => self.canvas.finder = Some(finder),
-            Found::Closed => {}
-            Found::Picked(pick) => self.add(pick, finder.place, finder.link),
+            Found::Closed => {
+                // Unless somebody clicked on something else that wants the keyboard.
+                if ui
+                    .memory(|memory| memory.focused())
+                    .is_none_or(|id| finder.has(id))
+                {
+                    self.canvas.listen(ui);
+                }
+            }
+            Found::Picked(pick) => {
+                self.add(pick, finder.place, finder.link);
+                self.canvas.listen(ui);
+            }
         }
     }
 

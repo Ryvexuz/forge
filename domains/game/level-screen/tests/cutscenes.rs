@@ -450,9 +450,24 @@ fn a_cutscene_changes_the_parameters_of_a_material() {
     h.settle();
     h.click(Role::ListBoxOption, &name);
     h.settle();
-    // It begins with what the file has.
+    let search = h.find(Role::TextInput, "Search Tracks").rect.center();
+    h.click_at(search);
+    h.type_text(&number.name);
+    h.settle();
+    // Without a key it shows what the file has.
+    let field = format!("Guard {name}");
+    let shown = h.find(Role::SpinButton, &field).number.expect("a number");
+    let usual = number.kind.numbers()[0];
+    assert!((shown as f32 - usual).abs() < 0.01, "{shown} for {usual}");
+    assert_eq!(h.state.screen.session().editor.given(GUARD), []);
+    let at = h.find(Role::SpinButton, &field).rect.center();
+    h.double_click_at(at);
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("3");
+    h.key(Key::Enter);
+    h.settle();
     let made = def_of(&mut h, &name);
-    assert_eq!(made, number.kind.numbers()[0]);
+    assert_eq!(made, 3.0);
     let editor = &h.state.screen.session().editor;
     let given = editor.given(GUARD);
     assert_eq!(given.len(), 1);

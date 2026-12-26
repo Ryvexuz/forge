@@ -182,13 +182,15 @@ fn does(word: &str) -> Option<Does> {
             let away = (1.0 - dot(*normal, at.view).abs()).clamp(0.0, 1.0);
             [least[0] + (1.0 - least[0]) * away.powf(power[0].max(0.001)); 4]
         },
-        "noise" => |_, _, step, seed| {
-            // Many small things together, so it is rarely near 0 or 1.
+        "noise" => |i, _, step, seed| {
+            // As far around the middle as those of the shader are, which is less with more layers.
+            let layers = if i[2][0] < 2.0 { 1.0 } else { 0.67 };
             let sum = chance(seed) + chance(seed) + chance(seed);
+            let sum = 1.5 + (sum - 1.5) * layers;
             match step.how.as_str() {
                 "cells" | "flat cells" => {
-                    let edge = 0.6 * chance(seed) * chance(seed);
-                    [sum / 3.0, chance(seed), edge, 0.0]
+                    let edge = chance(seed);
+                    [sum / 3.0, chance(seed), 0.6 * edge * edge, 0.0]
                 }
                 _ => [sum / 3.0, 0.0, 0.0, 0.0],
             }

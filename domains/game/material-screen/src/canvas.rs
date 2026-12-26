@@ -148,6 +148,7 @@ pub struct Canvas {
     /// Where the pointer was last, or the middle of what shows.
     pub place: Pos2,
     area: Option<Rect>,
+    id: Option<Id>,
 }
 
 /// Everything that the canvas shows and changes.
@@ -323,6 +324,13 @@ impl Canvas {
         }
     }
 
+    /// Letters are commands again.
+    pub fn listen(&self, ui: &Ui) {
+        if let Some(id) = self.id {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+    }
+
     /// What was picked from a menu, and what lies behind the nodes. Nothing for an instance.
     pub fn show(
         &mut self,
@@ -344,6 +352,7 @@ impl Canvas {
         let area = ui.available_rect_before_wrap();
         self.area = Some(area);
         let id = ui.make_persistent_id("material canvas");
+        self.id = Some(id);
         let back = ui.interact(area, id, Sense::click_and_drag());
         back.widget_info(|| WidgetInfo::labeled(accesskit::Role::Canvas, true, "Nodes"));
         let shapes: Vec<Shape> = def.all().map(Shape::new).collect();
@@ -376,6 +385,7 @@ impl Canvas {
             listens |= response.has_focus();
             if response.clicked() || response.secondary_clicked() {
                 *chosen = Chosen::Note(index);
+                response.request_focus();
             }
             if response.drag_started_by(PointerButton::Primary)
                 && let Some(from) = pressed
@@ -419,6 +429,7 @@ impl Canvas {
             }
             listens |= response.has_focus();
             if response.clicked() {
+                response.request_focus();
                 chosen.click(node.id, toggles);
             }
             if response.secondary_clicked() && !on {

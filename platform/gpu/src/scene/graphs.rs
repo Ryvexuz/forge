@@ -500,6 +500,14 @@ impl Graphs {
             return;
         }
         let version = self.version(loader, compiled, pictures);
+        // What the last picture showed goes on showing, also if it was new there.
+        if let Some(graph) = &mut self.slots[id.slot as usize].graph
+            && graph.came
+            && !graph.waited
+            && let Some(next) = graph.next.take()
+        {
+            graph.now = Some(next);
+        }
         let ready = {
             let graph = self.get(id);
             let now = graph.and_then(|graph| graph.now.as_ref());

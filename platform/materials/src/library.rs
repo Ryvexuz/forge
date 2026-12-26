@@ -14,10 +14,10 @@ const PARTS: &[(&str, &[&str], &str)] = &[
         &[],
         "fn graph_turned(uv: vec2<f32>, degrees: f32) -> vec2<f32> {
     let angle = degrees * 0.017453293;
-    let from = uv - 0.5;
+    let p = uv - 0.5;
     let c = cos(angle);
     let s = sin(angle);
-    return vec2<f32>(c * from.x - s * from.y, s * from.x + c * from.y) + 0.5;
+    return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y) + 0.5;
 }",
     ),
     (

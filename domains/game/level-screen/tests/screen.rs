@@ -1835,6 +1835,8 @@ fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
         assert_eq!(worn(&h), wanted, "{}", text(&h));
     }
     assert!(h.try_find(Role::ComboBox, "Material on “wood”").is_some());
+    // Its panel lies in front of the level, which reads materials as it shows them.
+    h.click(Role::Tab, "Chest");
     until(&mut h, "the material", |h| {
         h.state.screen.wearing().loaded().count() == 1
     });
@@ -1856,7 +1858,6 @@ fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
     };
     panel.command("new_parameter");
     assert!(panel.is_dirty());
-    h.click(Role::Tab, "Chest");
     until(&mut h, "the changed material", |h| {
         h.state.screen.wearing().changes() > changes
     });
