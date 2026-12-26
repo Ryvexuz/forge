@@ -1,0 +1,602 @@
+// The C interface to Jolt that `lib.rs` uses, and no more than it uses.
+//
+// Layout of every struct here is repeated in `lib.rs`.
+
+#include <Jolt/Jolt.h>
+
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseQuery.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/RegisterTypes.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+JPH_SUPPRESS_WARNINGS
+
+using namespace JPH;
+
+namespace {
+
+// An object layer is the caller's layer (0 to 31) and what kind of body it is.
+constexpr ObjectLayer LAYER = 31;
+constexpr ObjectLayer MOVING = 32;
+constexpr ObjectLayer SENSOR = 64;
+
+struct PairFilter final : ObjectLayerPairFilter {
+    uint32_t rows[32];
+    bool ShouldCollide(ObjectLayer a, ObjectLayer b) const override {
+        if ((a | b) & SENSOR || !((a | b) & MOVING)) return false;
+        return (rows[a & LAYER] >> (b & LAYER) & 1) && (rows[b & LAYER] >> (a & LAYER) & 1);
+    }
+};
+
+// Two trees, so that what never moves is not rebuilt with what does.
+struct BroadLayers final : BroadPhaseLayerInterface {
+    uint GetNumBroadPhaseLayers() const override { return 2; }
+    BroadPhaseLayer GetBroadPhaseLayer(ObjectLayer layer) const override {
+        return BroadPhaseLayer(uint8((layer & MOVING) ? 1 : 0));
+    }
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char *GetBroadPhaseLayerName(BroadPhaseLayer) const override { return "layer"; }
+#endif
+};
+
+struct BroadFilter final : ObjectVsBroadPhaseLayerFilter {
+    bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override {
+        if (a & SENSOR) return false;
+        return (a & MOVING) || b.GetValue() == 1;
+    }
+};
+
+struct Contact {
+    uint64_t a, b;
+    uint32_t sub_a, sub_b;
+    float point[3];
+    float normal[3];  // from a towards b
+    float depth;
+    float impulse;
+    uint32_t added;
+};
+
+struct Listener final : ContactListener {
+    std::vector<Contact> found;
+    std::atomic<uint32_t> count{0};
+    uint32_t iterations = 10;
+
+    void note(const Body &one, const Body &two, const ContactManifold &manifold,
+              const ContactSettings &settings, bool added) {
+        uint32_t at = count.fetch_add(1, std::memory_order_relaxed);
+        if (at >= found.size()) return;
+        Contact &c = found[at];
+        c.a = one.GetUserData();
+        c.b = two.GetUserData();
+        c.sub_a = manifold.mSubShapeID1.GetValue();
+        c.sub_b = manifold.mSubShapeID2.GetValue();
+        c.depth = manifold.mPenetrationDepth;
+        c.added = added;
+        c.impulse = 0.0f;
+        const uint n = manifold.mRelativeContactPointsOn1.size();
+        CollisionEstimationResult estimate;
+        float total = 0.0f;
+        if (added) {
+            // Jolt has solved nothing yet: this is its own estimate of what the solver will push.
+            EstimateCollisionResponse(one, two, manifold, estimate, settings, 1.0f, iterations);
+            for (float impulse : estimate.mContactImpulse) total += impulse;
+            c.impulse = total;
+        }
+        // The middle of the push, or of the touching points when nothing pushes.
+        Vec3 middle = Vec3::sZero();
+        for (uint i = 0; i < n; ++i) {
+            Vec3 between = 0.5f * (manifold.mRelativeContactPointsOn1[i] + manifold.mRelativeContactPointsOn2[i]);
+            float weight = total > 0.0f && i < estimate.mContactImpulse.size()
+                               ? estimate.mContactImpulse[i] / total
+                               : 1.0f / float(n);
+            middle += between * weight;
+        }
+        RVec3 point = manifold.mBaseOffset + middle;
+        c.point[0] = float(point.GetX());
+        c.point[1] = float(point.GetY());
+        c.point[2] = float(point.GetZ());
+        manifold.mWorldSpaceNormal.StoreFloat3(reinterpret_cast<Float3 *>(c.normal));
+    }
+
+    void OnContactAdded(const Body &one, const Body &two, const ContactManifold &manifold,
+                        ContactSettings &settings) override {
+        note(one, two, manifold, settings, true);
+    }
+    void OnContactPersisted(const Body &one, const Body &two, const ContactManifold &manifold,
+                            ContactSettings &settings) override {
+        note(one, two, manifold, settings, false);
+    }
+};
+
+struct World {
+    PairFilter pairs;
+    BroadLayers broad;
+    BroadFilter broad_pairs;
+    Listener listener;
+    PhysicsSystem system;
+    TempAllocatorImplWithMallocFallback temp{16 * 1024 * 1024};
+    JobSystem *jobs = nullptr;
+    ~World() { delete jobs; }
+};
+
+struct BodyDesc {
+    const Shape *shape;
+    float position[3];
+    float rotation[4];
+    float velocity[3];
+    float spin[3];
+    float friction;
+    float restitution;
+    float gravity;
+    float linear_damping;
+    float angular_damping;
+    float mass;
+    // Row major, about the centre of mass; all zero goes by the shape.
+    float inertia[9];
+    uint64_t user;
+    uint16_t layer;
+    uint8_t motion;
+    uint8_t dofs;
+    uint8_t ccd;
+};
+
+struct BodyState {
+    float position[3];
+    float rotation[4];
+    float centre[3];
+    float velocity[3];
+    float spin[3];
+    uint32_t active;
+};
+
+struct Filter {
+    const uint64_t *ignore;  // ascending
+    uint32_t ignored;
+    uint32_t layers;
+    uint32_t sensors;
+    uint32_t fixed_only;
+};
+
+struct Hit {
+    uint64_t user;
+    float point[3];
+    float normal[3];
+    float distance;
+};
+
+struct Accept final : BodyFilter {
+    const Filter &filter;
+    explicit Accept(const Filter &f) : filter(f) {}
+    bool ShouldCollideLocked(const Body &body) const override {
+        const ObjectLayer layer = body.GetObjectLayer();
+        if (!(filter.layers >> (layer & LAYER) & 1)) return false;
+        if ((layer & SENSOR) && !filter.sensors) return false;
+        if (filter.fixed_only && !body.IsStatic()) return false;
+        return !std::binary_search(filter.ignore, filter.ignore + filter.ignored, body.GetUserData());
+    }
+};
+
+inline Vec3 vec(const float *v) { return Vec3(v[0], v[1], v[2]); }
+inline RVec3 place(const float *v) { return RVec3(v[0], v[1], v[2]); }
+inline Quat turn(const float *q) { return Quat(q[0], q[1], q[2], q[3]); }
+inline void put(float *out, Vec3Arg v) {
+    out[0] = v.GetX();
+    out[1] = v.GetY();
+    out[2] = v.GetZ();
+}
+#ifdef JPH_DOUBLE_PRECISION
+#error "the bridge is written for single precision"
+#endif
+
+// How hard a shape of this mass is to turn goes by the shape, wherever its centre of mass was
+// moved to.
+MassProperties shaped(const Shape *shape, float kilograms) {
+    while (shape->GetSubType() == EShapeSubType::OffsetCenterOfMass)
+        shape = static_cast<const OffsetCenterOfMassShape *>(shape)->GetInnerShape();
+    MassProperties mass = shape->GetMassProperties();
+    mass.ScaleToMass(kilograms);
+    return mass;
+}
+
+// Hands a new reference to the caller.
+const Shape *keep(const ShapeSettings &settings) {
+    ShapeSettings::ShapeResult result = settings.Create();
+    if (result.HasError()) return nullptr;
+    const Shape *shape = result.Get().GetPtr();
+    shape->AddRef();
+    return shape;
+}
+
+std::once_flag registered;
+
+}  // namespace
+
+extern "C" {
+
+World *jb_world_new(uint32_t threads, uint32_t max_bodies, uint32_t max_pairs, uint32_t max_contacts,
+                    const float *gravity, uint32_t velocity_steps, uint32_t position_steps, float slop,
+                    const uint32_t *rows) {
+    std::call_once(registered, [] {
+        RegisterDefaultAllocator();
+        Factory::sInstance = new Factory();
+        RegisterTypes();
+    });
+    World *world = new World();
+    std::memcpy(world->pairs.rows, rows, sizeof(world->pairs.rows));
+    world->system.Init(max_bodies, 0, max_pairs, max_contacts, world->broad, world->broad_pairs, world->pairs);
+    world->system.SetGravity(vec(gravity));
+    PhysicsSettings tuning = world->system.GetPhysicsSettings();
+    tuning.mNumVelocitySteps = velocity_steps;
+    tuning.mNumPositionSteps = position_steps;
+    tuning.mPenetrationSlop = slop;
+    // Each body has its own sleep speed and time, which Jolt has no place for: the caller puts
+    // them to sleep.
+    tuning.mAllowSleeping = false;
+    world->system.SetPhysicsSettings(tuning);
+    // The average, as for Rapier's colliders.
+    world->system.SetCombineFriction([](const Body &a, const SubShapeID &, const Body &b, const SubShapeID &) {
+        return 0.5f * (a.GetFriction() + b.GetFriction());
+    });
+    world->system.SetCombineRestitution([](const Body &a, const SubShapeID &, const Body &b, const SubShapeID &) {
+        return 0.5f * (a.GetRestitution() + b.GetRestitution());
+    });
+    world->listener.found.resize(max_contacts);
+    world->listener.iterations = velocity_steps;
+    world->system.SetContactListener(&world->listener);
+    if (threads <= 1)
+        world->jobs = new JobSystemSingleThreaded(cMaxPhysicsJobs);
+    else
+        world->jobs = new JobSystemThreadPool(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(threads) - 1);
+    return world;
+}
+
+void jb_world_free(World *world) { delete world; }
+
+// Returns Jolt's error bits.
+uint32_t jb_world_step(World *world, float dt) {
+    world->listener.count.store(0);
+    return uint32_t(world->system.Update(dt, 1, &world->temp, world->jobs));
+}
+
+// What touched in the last step, in no particular order.
+const Contact *jb_world_contacts(const World *world, uint32_t *count) {
+    *count = std::min<uint32_t>(world->listener.count.load(), uint32_t(world->listener.found.size()));
+    return world->listener.found.data();
+}
+
+const Shape *jb_shape_box(const float *half, float radius) { return keep(BoxShapeSettings(vec(half), radius)); }
+const Shape *jb_shape_sphere(float radius) { return keep(SphereShapeSettings(radius)); }
+const Shape *jb_shape_capsule(float half_height, float radius) {
+    return keep(CapsuleShapeSettings(half_height, radius));
+}
+const Shape *jb_shape_cylinder(float half_height, float radius, float rounding) {
+    return keep(CylinderShapeSettings(half_height, radius, rounding));
+}
+const Shape *jb_shape_hull(const float *points, uint32_t count, float rounding) {
+    Array<Vec3> all;
+    all.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) all.push_back(vec(points + 3 * i));
+    return keep(ConvexHullShapeSettings(all, rounding));
+}
+const Shape *jb_shape_mesh(const float *points, uint32_t count, const uint32_t *indices, uint32_t triangles) {
+    VertexList vertices;
+    vertices.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
+        vertices.push_back(Float3(points[3 * i], points[3 * i + 1], points[3 * i + 2]));
+    IndexedTriangleList list;
+    list.reserve(triangles);
+    for (uint32_t i = 0; i < triangles; ++i)
+        list.push_back(IndexedTriangle(indices[3 * i], indices[3 * i + 1], indices[3 * i + 2], 0));
+    return keep(MeshShapeSettings(std::move(vertices), std::move(list)));
+}
+const Shape *jb_shape_compound(const Shape *const *parts, const float *positions, const float *rotations,
+                               uint32_t count) {
+    // Jolt wants two or more.
+    if (count == 1) return keep(RotatedTranslatedShapeSettings(vec(positions), turn(rotations), parts[0]));
+    StaticCompoundShapeSettings settings;
+    for (uint32_t i = 0; i < count; ++i)
+        settings.AddShape(vec(positions + 3 * i), turn(rotations + 4 * i), parts[i]);
+    return keep(settings);
+}
+const Shape *jb_shape_placed(const Shape *shape, const float *position, const float *rotation) {
+    return keep(RotatedTranslatedShapeSettings(vec(position), turn(rotation), shape));
+}
+// The same shape with its centre of mass moved to `centre`, in the shape's own space.
+const Shape *jb_shape_centred(const Shape *shape, const float *centre) {
+    return keep(OffsetCenterOfMassShapeSettings(vec(centre) - shape->GetCenterOfMass(), shape));
+}
+void jb_shape_release(const Shape *shape) { shape->Release(); }
+void jb_shape_centre(const Shape *shape, float *out) { put(out, shape->GetCenterOfMass()); }
+float jb_shape_volume(const Shape *shape) { return shape->GetVolume(); }
+void jb_shape_bounds(const Shape *shape, const float *position, const float *rotation, float *out) {
+    const Mat44 at = Mat44::sRotationTranslation(turn(rotation), vec(position))
+                         .PreTranslated(shape->GetCenterOfMass());
+    const AABox box = shape->GetWorldSpaceBounds(at, Vec3::sOne());
+    put(out, box.mMin);
+    put(out + 3, box.mMax);
+}
+
+// Adds a body and returns its id, or an invalid id when there is no room.
+uint32_t jb_body_add(World *world, const BodyDesc *desc) {
+    BodyCreationSettings settings(desc->shape, place(desc->position), turn(desc->rotation),
+                                  EMotionType(desc->motion), desc->layer);
+    settings.mFriction = desc->friction;
+    settings.mRestitution = desc->restitution;
+    settings.mUserData = desc->user;
+    settings.mAllowSleeping = false;
+    if (desc->motion != 0) {
+        settings.mLinearVelocity = vec(desc->velocity);
+        settings.mAngularVelocity = vec(desc->spin);
+        settings.mGravityFactor = desc->gravity;
+        settings.mLinearDamping = desc->linear_damping;
+        settings.mAngularDamping = desc->angular_damping;
+        // Rapier has no limit that a game meets.
+        settings.mMaxLinearVelocity = 1.0e4f;
+        settings.mMaxAngularVelocity = 1.0e3f;
+        settings.mAllowedDOFs = EAllowedDOFs(desc->dofs);
+        settings.mMotionQuality = desc->ccd ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
+        MassProperties mass;
+        const float *i = desc->inertia;
+        if (i[0] != 0.0f || i[4] != 0.0f || i[8] != 0.0f) {
+            mass.mMass = desc->mass;
+            mass.mInertia = Mat44(Vec4(i[0], i[3], i[6], 0), Vec4(i[1], i[4], i[7], 0), Vec4(i[2], i[5], i[8], 0),
+                                  Vec4(0, 0, 0, 1));
+        } else {
+            mass = shaped(desc->shape, desc->mass);
+        }
+        settings.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+        settings.mMassPropertiesOverride = mass;
+    }
+    BodyInterface &bodies = world->system.GetBodyInterfaceNoLock();
+    Body *body = bodies.CreateBody(settings);
+    if (body == nullptr) return BodyID::cInvalidBodyID;
+    bodies.AddBody(body->GetID(),
+                   desc->motion == 0 ? EActivation::DontActivate : EActivation::Activate);
+    return body->GetID().GetIndexAndSequenceNumber();
+}
+
+void jb_body_remove(World *world, uint32_t id) {
+    BodyInterface &bodies = world->system.GetBodyInterfaceNoLock();
+    if (world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id)) == nullptr) return;
+    bodies.RemoveBody(BodyID(id));
+    bodies.DestroyBody(BodyID(id));
+}
+
+void jb_body_states(const World *world, const uint32_t *ids, uint32_t count, BodyState *out) {
+    const BodyLockInterface &locks = world->system.GetBodyLockInterfaceNoLock();
+    for (uint32_t i = 0; i < count; ++i) {
+        const Body *body = locks.TryGetBody(BodyID(ids[i]));
+        BodyState &state = out[i];
+        if (body == nullptr) {
+            state = BodyState{};
+            continue;
+        }
+        put(state.position, Vec3(body->GetPosition()));
+        const Quat q = body->GetRotation();
+        state.rotation[0] = q.GetX();
+        state.rotation[1] = q.GetY();
+        state.rotation[2] = q.GetZ();
+        state.rotation[3] = q.GetW();
+        put(state.centre, Vec3(body->GetCenterOfMassPosition()));
+        if (body->IsStatic()) {
+            put(state.velocity, Vec3::sZero());
+            put(state.spin, Vec3::sZero());
+            state.active = 0;
+        } else {
+            put(state.velocity, body->GetLinearVelocity());
+            put(state.spin, body->GetAngularVelocity());
+            state.active = body->IsActive();
+        }
+    }
+}
+
+void jb_body_place(World *world, uint32_t id, const float *position, const float *rotation) {
+    world->system.GetBodyInterfaceNoLock().SetPositionAndRotation(BodyID(id), place(position), turn(rotation),
+                                                                  EActivation::DontActivate);
+}
+
+// Sends a kinematic body to where it has to be in `dt`.
+void jb_body_drive(World *world, uint32_t id, const float *position, const float *rotation, float dt) {
+    world->system.GetBodyInterfaceNoLock().MoveKinematic(BodyID(id), place(position), turn(rotation), dt);
+}
+
+void jb_body_set_velocity(World *world, uint32_t id, const float *velocity, const float *spin) {
+    const BodyLockInterface &locks = world->system.GetBodyLockInterfaceNoLock();
+    Body *body = locks.TryGetBody(BodyID(id));
+    if (body == nullptr || body->IsStatic()) return;
+    body->SetLinearVelocityClamped(vec(velocity));
+    body->SetAngularVelocityClamped(vec(spin));
+}
+
+void jb_body_set_damping(World *world, uint32_t id, float linear, float angular) {
+    Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return;
+    body->GetMotionProperties()->SetLinearDamping(linear);
+    body->GetMotionProperties()->SetAngularDamping(angular);
+}
+
+// Only the turning axes may change. How hard the body is to turn stays.
+void jb_body_set_dofs(World *world, uint32_t id, uint8_t dofs) {
+    Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return;
+    MotionProperties *motion = body->GetMotionProperties();
+    const Mat44 axes = Mat44::sRotation(motion->GetInertiaRotation());
+    MassProperties mass;
+    mass.mMass = 1.0f / motion->GetInverseMassUnchecked();
+    mass.mInertia = axes * Mat44::sScale(motion->GetInverseInertiaDiagonal().Reciprocal()) * axes.Transposed3x3();
+    mass.mInertia.SetColumn4(3, Vec4(0, 0, 0, 1));
+    motion->SetMassProperties(EAllowedDOFs(dofs), mass);
+}
+
+float jb_body_mass(const World *world, uint32_t id) {
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return 0.0f;
+    const float inverse = body->GetMotionProperties()->GetInverseMassUnchecked();
+    return inverse > 0.0f ? 1.0f / inverse : 0.0f;
+}
+
+void jb_body_impulse(World *world, uint32_t id, const float *impulse, const float *at, const float *turning) {
+    Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return;
+    if (impulse != nullptr && at != nullptr)
+        body->AddImpulse(vec(impulse), place(at));
+    else if (impulse != nullptr)
+        body->AddImpulse(vec(impulse));
+    if (turning != nullptr) body->AddAngularImpulse(vec(turning));
+}
+
+// Jolt forgets forces after the step that they acted in.
+void jb_body_force(World *world, uint32_t id, const float *force, const float *at, const float *torque) {
+    Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return;
+    if (force != nullptr && at != nullptr)
+        body->AddForce(vec(force), place(at));
+    else if (force != nullptr)
+        body->AddForce(vec(force));
+    if (torque != nullptr) body->AddTorque(vec(torque));
+}
+
+void jb_bodies_wake(World *world, const uint32_t *ids, uint32_t count) {
+    if (count == 0) return;
+    Array<BodyID> all;
+    all.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) all.push_back(BodyID(ids[i]));
+    world->system.GetBodyInterfaceNoLock().ActivateBodies(all.data(), int(all.size()));
+}
+
+void jb_bodies_sleep(World *world, const uint32_t *ids, uint32_t count) {
+    if (count == 0) return;
+    Array<BodyID> all;
+    all.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) all.push_back(BodyID(ids[i]));
+    world->system.GetBodyInterfaceNoLock().DeactivateBodies(all.data(), int(all.size()));
+}
+
+// Gives a body another shape. A dynamic one keeps its mass.
+void jb_body_reshape(World *world, uint32_t id, const Shape *shape) {
+    world->system.GetBodyInterfaceNoLock().SetShape(BodyID(id), shape, false, EActivation::DontActivate);
+    Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body != nullptr && body->IsDynamic()) {
+        MotionProperties *motion = body->GetMotionProperties();
+        motion->SetMassProperties(motion->GetAllowedDOFs(), shaped(shape, 1.0f / motion->GetInverseMassUnchecked()));
+    }
+}
+
+uint32_t jb_cast_ray(const World *world, const float *origin, const float *travel, const Filter *filter, Hit *out) {
+    const RRayCast ray(place(origin), vec(travel));
+    RayCastSettings settings;
+    settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+    settings.mTreatConvexAsSolid = true;
+    ClosestHitCollisionCollector<CastRayCollector> closest;
+    const Accept accept(*filter);
+    world->system.GetNarrowPhaseQueryNoLock().CastRay(ray, settings, closest, {}, {}, accept);
+    if (!closest.HadHit()) return 0;
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(closest.mHit.mBodyID);
+    const RVec3 point = ray.GetPointOnRay(closest.mHit.mFraction);
+    Vec3 normal = Vec3::sZero();
+    if (closest.mHit.mFraction > 0.0f) {
+        normal = body->GetWorldSpaceSurfaceNormal(closest.mHit.mSubShapeID2, point);
+        if (normal.Dot(ray.mDirection) > 0.0f) normal = -normal;
+    }
+    out->user = body->GetUserData();
+    put(out->point, Vec3(point));
+    put(out->normal, normal);
+    out->distance = closest.mHit.mFraction * ray.mDirection.Length();
+    return 1;
+}
+
+uint32_t jb_cast_shape(const World *world, const Shape *shape, const float *position, const float *rotation,
+                       const float *travel, const Filter *filter, Hit *out) {
+    const RMat44 start = RMat44::sRotationTranslation(turn(rotation), place(position));
+    const RShapeCast cast = RShapeCast::sFromWorldTransform(shape, Vec3::sOne(), start, vec(travel));
+    ShapeCastSettings settings;
+    settings.mReturnDeepestPoint = true;
+    settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+    ClosestHitCollisionCollector<CastShapeCollector> closest;
+    const Accept accept(*filter);
+    const RVec3 base = cast.mCenterOfMassStart.GetTranslation();
+    world->system.GetNarrowPhaseQueryNoLock().CastShape(cast, settings, base, closest, {}, {}, accept);
+    if (!closest.HadHit()) return 0;
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(closest.mHit.mBodyID2);
+    out->user = body->GetUserData();
+    put(out->point, Vec3(base + closest.mHit.mContactPointOn2));
+    put(out->normal, -closest.mHit.mPenetrationAxis.NormalizedOr(Vec3::sZero()));
+    out->distance = std::max(0.0f, closest.mHit.mFraction) * cast.mDirection.Length();
+    return 1;
+}
+
+// Every body a shape placed here overlaps: writes up to `room` of them, once per part touched, and
+// returns how many there were.
+uint32_t jb_overlap(const World *world, const Shape *shape, const float *position, const float *rotation,
+                    const Filter *filter, uint64_t *out, uint32_t room) {
+    const RMat44 at = RMat44::sRotationTranslation(turn(rotation), place(position))
+                          .PreTranslated(shape->GetCenterOfMass());
+    CollideShapeSettings settings;
+    settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+    AllHitCollisionCollector<CollideShapeCollector> all;
+    const Accept accept(*filter);
+    world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sOne(), at, settings, RVec3::sZero(), all,
+                                                           {}, {}, accept);
+    const BodyLockInterface &locks = world->system.GetBodyLockInterfaceNoLock();
+    uint32_t count = 0;
+    for (const CollideShapeResult &hit : all.mHits) {
+        if (count < room) out[count] = locks.TryGetBody(hit.mBodyID2)->GetUserData();
+        ++count;
+    }
+    return count;
+}
+
+// Every body whose bounds meet the box, as for `jb_overlap`.
+uint32_t jb_within(const World *world, const float *low, const float *high, uint64_t *out, uint32_t room) {
+    const AABox area(vec(low), vec(high));
+    AllHitCollisionCollector<CollideShapeBodyCollector> all;
+    world->system.GetBroadPhaseQuery().CollideAABox(area, all);
+    const BodyLockInterface &locks = world->system.GetBodyLockInterfaceNoLock();
+    uint32_t count = 0;
+    for (const BodyID &id : all.mHits) {
+        const Body *body = locks.TryGetBody(id);
+        if (!body->GetWorldSpaceBounds().Overlaps(area)) continue;
+        if (count < room) out[count] = body->GetUserData();
+        ++count;
+    }
+    return count;
+}
+
+void jb_body_bounds(const World *world, uint32_t id, float *out) {
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr) return;
+    const AABox box = body->GetWorldSpaceBounds();
+    put(out, box.mMin);
+    put(out + 3, box.mMax);
+}
+
+}  // extern "C"

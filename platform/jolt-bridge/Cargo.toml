@@ -1,0 +1,17 @@
+[package]
+name = "jolt-bridge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Jolt Physics behind a small C interface, for game-physics."
+
+[features]
+# Bit-identical results across platforms, at some cost in speed.
+cross-platform-determinism = []
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[lints]
+workspace = true

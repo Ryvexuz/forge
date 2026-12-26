@@ -529,6 +529,7 @@ next to them.
 | Animation Compression Library | `2.2.0` | `MIT` | 2017 Nicholas Frechette & Animation Compression Library contributors | https://github.com/nfrechette/acl | `platform/clip-pack/vendor/acl` |
 | Realtime Math | `2.4.0` | `MIT` | 2018 Nicholas Frechette | https://github.com/nfrechette/rtm | `platform/clip-pack/vendor/rtm` |
 | Luau | `0.748` | `MIT` | 2019-2024 Roblox Corporation; 1994-2019 Lua.org, PUC-Rio | https://github.com/luau-lang/luau | `platform/script-check/vendor/luau` |
+| Jolt Physics | `5.7.0` | `MIT` | 2021 Jorrit Rouwe | https://github.com/jrouwe/JoltPhysics | `platform/jolt-bridge/vendor/jolt` |
 
 ### FFmpeg Zero-GPL Codec Verification (`ffmpeg-lgpl`)
 
