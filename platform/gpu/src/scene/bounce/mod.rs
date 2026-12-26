@@ -1,0 +1,1085 @@
+//! Light that surfaces pass on to each other, found again in every frame and never prepared.
+//!
+//! Three grids of probes go along with the eye. In turns, rays leave some of the probes and run
+//! through triangles that stand for the models, the meshes and the ground. Where a ray ends, the sun,
+//! a lamp, the glow of the surface and what the probes there know already light it, so light goes on
+//! from surface to surface. Each probe keeps what comes from every direction and how far away things
+//! are, so that it does not light what is behind a wall.
+mod shape;
+mod tree;
+
+pub(super) use shape::{Shape, mean};
+
+use super::lamps::{PackedLight, pack};
+use super::pipelines::{HDR, Sampling, layout, source};
+use super::renderer::{bind, extent, texture};
+use super::timing::{Part, Stamps};
+use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
+use crate::GpuContext;
+use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use tree::{Node, Span, grow};
+
+/// Probes along each side of a grid, powers of two, as in probes.wgsl.
+const CELLS: [i32; 3] = [16, 8, 16];
+const PROBES: usize = (CELLS[0] * CELLS[1] * CELLS[2]) as usize;
+const GRIDS: usize = 3;
+/// Metres from one probe to the next. They stand in the middle between multiples of that, as many
+/// floors and walls are at round numbers.
+const SPACING: [f32; GRIDS] = [1.25, 3.75, 11.25];
+/// As in rays.wgsl.
+const RAYS: u64 = 64;
+/// Texels of a probe with their border, and without: its light, and how far things are.
+const LIGHT: (u32, u32) = (8, 6);
+const REACH: (u32, u32) = (16, 14);
+/// Lamps that light what rays find: those whose light is nearest to the eye.
+const LAMPS: usize = 64;
+/// Things that rays may meet, the nearest ones.
+const THINGS: usize = 8192;
+/// Rounds after which nothing more can be learned while nothing changes.
+const STEADY: u16 = 250;
+/// How much of what they knew probes keep when the light on them changes, when something near them
+/// moves, and when either changes only a little.
+const FEW: u16 = 1;
+const SOME: u16 = 12;
+const MOST: u16 = 40;
+const NOWHERE: [i32; 3] = [i32::MIN; 3];
+
+/// As in rays.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct Turn {
+    cell: [i32; 3],
+    grid: i32,
+    weight: f32,
+    seed: u32,
+    pad: [u32; 2],
+}
+
+/// As in trace.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct Thing {
+    rows: Rows,
+    tint: Vec3,
+    nodes: u32,
+    glow: Vec3,
+    triangles: u32,
+}
+
+/// Something that rays may meet.
+#[derive(Clone, Copy)]
+pub(super) struct Placed<'a> {
+    pub shape: &'a Arc<Shape>,
+    pub transform: Rows,
+    pub tint: Vec3,
+    pub glow: Vec3,
+}
+
+/// All that decides how light goes around.
+pub(super) struct Setting<'a> {
+    pub eye: Vec3,
+    pub environment: &'a Environment,
+    pub lights: &'a [PointLight],
+    pub things: Vec<Placed<'a>>,
+    /// Middle and half the size of everything that light should fall on.
+    pub boxes: Vec<(Vec3, Vec3)>,
+    /// How many probes have a turn in each frame.
+    pub turns: usize,
+}
+
+/// What the globals have for the shaders.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Rule {
+    pub grids: [[f32; 4]; GRIDS],
+    pub bounced: [f32; 4],
+}
+
+/// What a probe is known to have.
+#[derive(Clone, Copy, Debug)]
+struct Known {
+    /// Where it was when it last had a turn.
+    cell: [i32; 3],
+    rounds: u16,
+    /// The frame of that.
+    last: u64,
+}
+
+const UNKNOWN: Known = Known {
+    cell: NOWHERE,
+    rounds: 0,
+    last: 0,
+};
+
+/// Which probes have something near them: a bit for each along x, by y and z.
+type Marks = [[u16; (CELLS[1] * CELLS[2]) as usize]; GRIDS];
+
+/// The probes, and which of them are worth a turn.
+struct Grids {
+    lowest: [[i32; 3]; GRIDS],
+    known: Vec<Known>,
+    marks: Marks,
+    frame: u64,
+}
+
+fn slot(grid: usize, cell: [i32; 3]) -> usize {
+    let [x, y, z]: [usize; 3] = std::array::from_fn(|k| (cell[k] & (CELLS[k] - 1)) as usize);
+    let [across, up, _] = CELLS.map(|n| n as usize);
+    grid * PROBES + (z * up + y) * across + x
+}
+
+/// How much what a probe finds counts against what it knows after so many rounds. At first it
+/// forgets soon, as what it learned came from others that knew little themselves.
+fn weight(rounds: u16) -> f32 {
+    if rounds == 0 {
+        return 1.0;
+    }
+    (5.0 / (f32::from(rounds) + 1.0)).min(0.5)
+}
+
+impl Grids {
+    fn new() -> Self {
+        Self {
+            lowest: [[0; 3]; GRIDS],
+            known: vec![UNKNOWN; PROBES * GRIDS],
+            marks: [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS],
+            frame: 0,
+        }
+    }
+
+    /// Puts the grids around the eye and forgets what is near what.
+    fn follow(&mut self, eye: Vec3) {
+        self.frame += 1;
+        for (lowest, spacing) in self.lowest.iter_mut().zip(SPACING) {
+            *lowest = std::array::from_fn(|k| {
+                (eye[k] / spacing - 0.5).round().clamp(-1e6, 1e6) as i32 - CELLS[k] / 2
+            });
+        }
+        self.marks = [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS];
+    }
+
+    /// The probes of a grid, counted from its lowest, that blend at places in a box.
+    fn within(&self, grid: usize, [low, high]: Span) -> Option<[[i32; 3]; 2]> {
+        // Places ask from a little off their surface.
+        let from: [i32; 3] = std::array::from_fn(|k| {
+            let at = (low[k] / SPACING[grid] - 0.9).floor();
+            (at.clamp(-2e6, 2e6) as i32 - self.lowest[grid][k]).max(0)
+        });
+        let to: [i32; 3] = std::array::from_fn(|k| {
+            let at = (high[k] / SPACING[grid] - 0.1).ceil();
+            (at.clamp(-2e6, 2e6) as i32 - self.lowest[grid][k]).min(CELLS[k] - 1)
+        });
+        (0..3).all(|k| from[k] <= to[k]).then_some([from, to])
+    }
+
+    fn mark(&mut self, span: Span) {
+        for grid in 0..GRIDS {
+            let Some([from, to]) = self.within(grid, span) else {
+                continue;
+            };
+            let row = (2_u32 << to[0]) - (1 << from[0]);
+            for z in from[2]..=to[2] {
+                for y in from[1]..=to[1] {
+                    self.marks[grid][(z * CELLS[1] + y) as usize] |= row as u16;
+                }
+            }
+        }
+    }
+
+    /// Makes probes in a box learn faster again.
+    fn unsettle(&mut self, span: Span, rounds: u16) {
+        for grid in 0..GRIDS {
+            let Some([from, to]) = self.within(grid, span) else {
+                continue;
+            };
+            let lowest = self.lowest[grid];
+            for z in from[2]..=to[2] {
+                for y in from[1]..=to[1] {
+                    for x in from[0]..=to[0] {
+                        let cell = [lowest[0] + x, lowest[1] + y, lowest[2] + z];
+                        let known = &mut self.known[slot(grid, cell)];
+                        known.rounds = known.rounds.min(rounds);
+                    }
+                }
+            }
+        }
+    }
+
+    fn unsettle_all(&mut self, rounds: u16) {
+        for known in &mut self.known {
+            known.rounds = known.rounds.min(rounds);
+        }
+    }
+
+    /// Hands out turns: first those that send rays, and then those of probes that only forget what
+    /// they knew at another place. With them comes how many of the first there are.
+    fn turns(&mut self, most: usize) -> (Vec<Turn>, usize) {
+        let mut wanted: Vec<(u64, u32, [i32; 3])> = Vec::new();
+        let mut stale: Vec<(usize, [i32; 3])> = Vec::new();
+        let mut fresh = 0;
+        for grid in 0..GRIDS {
+            let lowest = self.lowest[grid];
+            for z in 0..CELLS[2] {
+                for y in 0..CELLS[1] {
+                    let row = self.marks[grid][(z * CELLS[1] + y) as usize];
+                    for x in 0..CELLS[0] {
+                        let cell = [lowest[0] + x, lowest[1] + y, lowest[2] + z];
+                        let known = &self.known[slot(grid, cell)];
+                        let is_new = known.cell != cell;
+                        if row >> x & 1 == 1 {
+                            // New ones first, and the nearer grids more often.
+                            let due = if is_new {
+                                fresh += 1;
+                                u64::MAX - grid as u64
+                            } else if known.rounds < STEADY {
+                                let hurry = if known.rounds < 8 { 4 } else { 1 };
+                                (self.frame - known.last) * [4, 2, 1][grid] * hurry
+                            } else {
+                                0
+                            };
+                            if due > 0 {
+                                wanted.push((due, grid as u32, cell));
+                                continue;
+                            }
+                        }
+                        if is_new && known.cell != NOWHERE {
+                            stale.push((grid, cell));
+                        }
+                    }
+                }
+            }
+        }
+        // Some more when there is a lot to see for the first time, such as after a jump.
+        let most = (most + fresh.min(4 * most)).min(wanted.len());
+        if most < wanted.len() {
+            wanted.select_nth_unstable_by(most, |a, b| b.cmp(a));
+            let late = wanted.split_off(most);
+            stale.extend(late.into_iter().filter_map(|(_, grid, cell)| {
+                let known = self.known[slot(grid as usize, cell)].cell;
+                (known != cell && known != NOWHERE).then_some((grid as usize, cell))
+            }));
+        }
+        let mut turns = Vec::with_capacity(wanted.len() + stale.len());
+        for (_, grid, cell) in wanted {
+            let at = slot(grid as usize, cell);
+            let known = &mut self.known[at];
+            if known.cell != cell {
+                known.rounds = 0;
+            }
+            let seed = (self.frame as u32).wrapping_mul(0x9e37_79b1) ^ (at as u32) << 8;
+            turns.push(Turn {
+                cell,
+                grid: grid as i32,
+                weight: weight(known.rounds),
+                seed,
+                pad: [0; 2],
+            });
+            *known = Known {
+                cell,
+                rounds: known.rounds.saturating_add(1),
+                last: self.frame,
+            };
+        }
+        let sending = turns.len();
+        for (grid, cell) in stale {
+            self.known[slot(grid, cell)] = UNKNOWN;
+            turns.push(Turn {
+                cell,
+                grid: grid as i32,
+                weight: 0.0,
+                seed: 0,
+                pad: [0; 2],
+            });
+        }
+        (turns, sending)
+    }
+}
+
+/// What lit the scene the last time, to see what has changed.
+#[derive(Default)]
+struct Before {
+    environment: Option<Environment>,
+    lights: Vec<PointLight>,
+    things: Vec<([u32; 20], Span)>,
+}
+
+fn sized([low, high]: Span) -> Vec3 {
+    sub(high, low)
+}
+
+/// A box and as much again around it, where what is in it makes a difference that shows.
+fn neighbourhood(span: Span) -> Span {
+    let grow = sized(span).into_iter().fold(3.0, f32::max).min(30.0);
+    [span[0].map(|v| v - grow), span[1].map(|v| v + grow)]
+}
+
+fn reach_of(light: &PointLight) -> Span {
+    [-1.0, 1.0].map(|d| light.position.map(|v| v + d * light.range))
+}
+
+impl Before {
+    /// Tells probes about what is not as it was.
+    fn compare(
+        &mut self,
+        grids: &mut Grids,
+        environment: &Environment,
+        lights: Vec<PointLight>,
+        things: Vec<([u32; 20], Span)>,
+    ) {
+        if let Some(before) = &self.environment
+            && (before.sun, before.sky, before.bounce)
+                != (environment.sun, environment.sky, environment.bounce)
+        {
+            // A sun on its way over the sky changes little from one frame to the next.
+            let (a, b) = (before.sun, environment.sun);
+            let turned = dot(a.direction, b.direction)
+                / (dot(a.direction, a.direction) * dot(b.direction, b.direction))
+                    .sqrt()
+                    .max(1e-9);
+            let near = |a: Vec3, b: Vec3| {
+                let most = a.iter().chain(&b).fold(1e-3_f32, |m, v| m.max(v.abs()));
+                (0..3).all(|k| (a[k] - b[k]).abs() < 0.02 * most)
+            };
+            let (c, d) = (before.sky, environment.sky);
+            let slow = turned > 0.9999
+                && near(a.color, b.color)
+                && near(c.zenith, d.zenith)
+                && near(c.horizon, d.horizon)
+                && near(c.haze, d.haze)
+                && near(c.ground, d.ground)
+                && (c.ambient - d.ambient).abs() < 0.02
+                && before.bounce == environment.bounce
+                && c.panorama == d.panorama;
+            grids.unsettle_all(if slow { MOST } else { FEW });
+        }
+        self.environment = Some(*environment);
+        if self.lights != lights {
+            for (one, other) in [(&self.lights, &lights), (&lights, &self.lights)] {
+                for light in one.iter().filter(|l| !other.contains(l)) {
+                    grids.unsettle(reach_of(light), FEW);
+                }
+            }
+            self.lights = lights;
+        }
+        if self.things != things {
+            let names = |list: &[([u32; 20], Span)]| -> HashSet<[u32; 20]> {
+                list.iter().map(|(name, _)| *name).collect()
+            };
+            let (old, new) = (names(&self.things), names(&things));
+            let gone = self.things.iter().filter(|(name, _)| !new.contains(name));
+            let came = things.iter().filter(|(name, _)| !old.contains(name));
+            for (_, span) in gone.chain(came) {
+                grids.unsettle(neighbourhood(*span), SOME);
+            }
+            self.things = things;
+        }
+    }
+}
+
+/// Where the triangles of one shape are.
+struct Kept {
+    shape: Arc<Shape>,
+    nodes: u32,
+    triangles: u32,
+}
+
+/// The shapes that rays run through, each once however often it is placed.
+struct Pool {
+    nodes: wgpu::Buffer,
+    triangles: wgpu::Buffer,
+    /// Taken and all there is of each.
+    used: [u64; 2],
+    kept: BTreeMap<usize, Kept>,
+    limit: u64,
+}
+
+fn name_of(shape: &Arc<Shape>) -> usize {
+    Arc::as_ptr(shape) as usize
+}
+
+fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(256),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+impl Pool {
+    fn new(ctx: &GpuContext) -> Self {
+        let device = &ctx.device;
+        Self {
+            nodes: storage(device, "nodes of shapes", 0),
+            triangles: storage(device, "triangles of shapes", 0),
+            used: [0; 2],
+            kept: BTreeMap::new(),
+            limit: ctx
+                .limits
+                .max_storage_buffer_binding_size
+                .min(ctx.limits.max_buffer_size),
+        }
+    }
+
+    fn bytes(shape: &Shape) -> [u64; 2] {
+        [
+            size_of_val(&shape.nodes[..]) as u64,
+            size_of_val(&shape.triangles[..]) as u64,
+        ]
+    }
+
+    fn put(&mut self, queue: &wgpu::Queue, shape: &Arc<Shape>) {
+        let size = Self::bytes(shape);
+        queue.write_buffer(&self.nodes, self.used[0], cast_slice(&shape.nodes));
+        queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
+        self.kept.insert(
+            name_of(shape),
+            Kept {
+                shape: shape.clone(),
+                nodes: (self.used[0] / size_of::<Node>() as u64) as u32,
+                triangles: (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
+            },
+        );
+        self.used = std::array::from_fn(|k| self.used[k] + size[k]);
+    }
+
+    /// Makes sure that these are there, as far as the card can hold them. Whether there are new
+    /// buffers now.
+    fn fill(&mut self, ctx: &GpuContext, wanted: &[Placed]) -> bool {
+        let mut missing: BTreeMap<usize, &Arc<Shape>> = BTreeMap::new();
+        for thing in wanted {
+            let name = name_of(thing.shape);
+            if !self.kept.contains_key(&name) {
+                missing.insert(name, thing.shape);
+            }
+        }
+        if missing.is_empty() {
+            return false;
+        }
+        let mut need = self.used;
+        for shape in missing.values() {
+            let size = Self::bytes(shape);
+            need = std::array::from_fn(|k| need[k] + size[k]);
+        }
+        let room = [self.nodes.size(), self.triangles.size()];
+        if (0..2).all(|k| need[k] <= room[k]) {
+            for shape in missing.into_values() {
+                self.put(&ctx.queue, shape);
+            }
+            return false;
+        }
+        // Start over with what is in use. The nearest come first, in case not all of it fits.
+        self.kept.clear();
+        self.used = [0; 2];
+        let mut size = [0; 2];
+        let mut list: Vec<&Arc<Shape>> = Vec::new();
+        let mut listed = HashSet::new();
+        for thing in wanted {
+            let more = Self::bytes(thing.shape);
+            let sum = std::array::from_fn(|k| size[k] + more[k]);
+            if sum.iter().all(|s| *s <= self.limit) && listed.insert(name_of(thing.shape)) {
+                size = sum;
+                list.push(thing.shape);
+            }
+        }
+        let with_more = |size: u64| (size + size / 2).max(1 << 16).min(self.limit) / 256 * 256;
+        self.nodes = storage(&ctx.device, "nodes of shapes", with_more(size[0]));
+        self.triangles = storage(&ctx.device, "triangles of shapes", with_more(size[1]));
+        for shape in list {
+            self.put(&ctx.queue, shape);
+        }
+        true
+    }
+
+    /// Lets go of what nothing else has any more. Its room is free after the next start over.
+    fn tidy(&mut self) {
+        self.kept
+            .retain(|_, kept| Arc::strong_count(&kept.shape) > 1);
+    }
+}
+
+/// From the world back to what `rows` place. `None` when they make it flat.
+fn back(rows: &Rows) -> Option<Rows> {
+    let [a, b, c] = rows.map(|[x, y, z, _]| [x, y, z]);
+    let columns = [cross(b, c), cross(c, a), cross(a, b)];
+    let size = dot(a, columns[0]);
+    if size.is_nan() || size.abs() < 1e-18 {
+        return None;
+    }
+    let from = rows.map(|r| r[3]);
+    Some(std::array::from_fn(|r| {
+        let row: Vec3 = std::array::from_fn(|k| columns[k][r] / size);
+        [row[0], row[1], row[2], -dot(row, from)]
+    }))
+}
+
+struct Pipelines {
+    trace: wgpu::ComputePipeline,
+    keep: wgpu::ComputePipeline,
+    nearby: wgpu::ComputePipeline,
+}
+
+/// What the frames share. Made when light bounces for the first time.
+struct Works {
+    grids: Grids,
+    before: Before,
+    pool: Pool,
+    trace_layout: wgpu::BindGroupLayout,
+    keep_layout: wgpu::BindGroupLayout,
+    near_layout: wgpu::BindGroupLayout,
+    pipelines: Option<Pipelines>,
+    making: Option<JoinHandle<Pipelines>>,
+    hunt: wgpu::Buffer,
+    top: wgpu::Buffer,
+    things: wgpu::Buffer,
+    lamps: wgpu::Buffer,
+    turns: wgpu::Buffer,
+    found: wgpu::Buffer,
+    trace_from: Option<wgpu::BindGroup>,
+    keep_from: Option<wgpu::BindGroup>,
+    spacings: wgpu::Buffer,
+    known: [wgpu::Buffer; 2],
+    /// Turns that send rays in this frame, and all.
+    now: [u32; 2],
+}
+
+/// What the scene pass reads of the light on what it shows.
+pub(super) struct Nearby {
+    pub views: [wgpu::TextureView; 2],
+    from: wgpu::BindGroup,
+    groups: [u32; 2],
+}
+
+pub(super) struct Bounce {
+    works: Option<Works>,
+    pictures: [wgpu::Texture; 3],
+    pub views: [wgpu::TextureView; 3],
+}
+
+fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 3] {
+    let make = |label, side| {
+        let (across, down) = if whole {
+            ((CELLS[0] * CELLS[1]) as u32 * side, CELLS[2] as u32 * side)
+        } else {
+            (1, 1)
+        };
+        device.create_texture(&wgpu::TextureDescriptor {
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            ..texture(label, extent(across, down, GRIDS as u32), HDR, 1)
+        })
+    };
+    [
+        make("bounced light", LIGHT.0),
+        make("reach of probes", REACH.0),
+        make("lean of light", 1),
+    ]
+}
+
+fn viewed(pictures: &[wgpu::Texture; 3]) -> [wgpu::TextureView; 3] {
+    std::array::from_fn(|i| {
+        pictures[i].create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    })
+}
+
+impl Bounce {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let pictures = pictures(device, false);
+        Self {
+            works: None,
+            views: viewed(&pictures),
+            pictures,
+        }
+    }
+
+    /// Makes what light needs to bounce. True when there is something new to bind.
+    pub(super) fn begin(&mut self, ctx: &Arc<GpuContext>, frame: &wgpu::BindGroupLayout) -> bool {
+        if self.works.is_some() {
+            return false;
+        }
+        self.pictures = pictures(&ctx.device, true);
+        self.views = viewed(&self.pictures);
+        self.works = Some(Works::new(ctx, frame));
+        true
+    }
+
+    /// Forgets everything, as nobody has looked after it.
+    pub(super) fn end(&mut self, device: &wgpu::Device) -> bool {
+        if self.works.take().is_none() {
+            return false;
+        }
+        self.pictures = pictures(device, false);
+        self.views = viewed(&self.pictures);
+        true
+    }
+
+    /// Decides what this frame finds out. `waits` for shaders that are not ready.
+    pub(super) fn prepare(&mut self, ctx: &GpuContext, setting: Setting, waits: bool) -> Rule {
+        let views = &self.views;
+        self.works.as_mut().map_or_else(Rule::default, |works| {
+            works.prepare(ctx, setting, waits, views)
+        })
+    }
+
+    pub(super) fn run(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::BindGroup,
+        stamps: Stamps,
+    ) {
+        if let Some(works) = &self.works {
+            works.run(encoder, frame, stamps);
+        }
+    }
+
+    /// Room for the light at what the picture shows, for one pixel in four.
+    pub(super) fn nearby(
+        &self,
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        distance: &wgpu::TextureView,
+    ) -> Option<Nearby> {
+        let layout = &self.works.as_ref()?.near_layout;
+        let views = ["light nearby", "lean nearby"].map(|label| {
+            let picture = device.create_texture(&wgpu::TextureDescriptor {
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                ..texture(label, size, HDR, 1)
+            });
+            picture.create_view(&Default::default())
+        });
+        let [light, lean] = &views;
+        let from = [distance, light, lean].map(wgpu::BindingResource::TextureView);
+        Some(Nearby {
+            from: bind(device, "light nearby", layout, &from),
+            groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
+            views,
+        })
+    }
+
+    /// Fills that. The distances must be there.
+    pub(super) fn gather(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::BindGroup,
+        nearby: &Nearby,
+        stamps: Stamps,
+    ) {
+        let works = self.works.as_ref();
+        let Some(pipelines) = works.and_then(|works| works.pipelines.as_ref()) else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bounced light nearby"),
+            timestamp_writes: stamps.compute(Part::Bounce),
+        });
+        pass.set_pipeline(&pipelines.nearby);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, &nearby.from, &[]);
+        let [across, down] = nearby.groups;
+        pass.dispatch_workgroups(across, down, 1);
+    }
+}
+
+impl Works {
+    fn new(ctx: &Arc<GpuContext>, frame: &wgpu::BindGroupLayout) -> Self {
+        let device = &ctx.device;
+        let buffer = |ty| wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let uniform = buffer(wgpu::BufferBindingType::Uniform);
+        let read = buffer(wgpu::BufferBindingType::Storage { read_only: true });
+        let write = buffer(wgpu::BufferBindingType::Storage { read_only: false });
+        let shown = wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: HDR,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+        };
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let trace = [uniform, read, read, read, read, read, read, write];
+        let trace_layout = layout(device, "rays", compute, &trace);
+        let keep = [uniform, read, read, write, write, shown, shown, shown];
+        let keep_layout = layout(device, "probes", compute, &keep);
+        let plain = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let flat = wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: HDR,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        };
+        let near_layout = layout(device, "light nearby", compute, &[plain, flat, flat]);
+        let making = {
+            let (ctx, frame) = (ctx.clone(), frame.clone());
+            let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
+            let near_layout = near_layout.clone();
+            let work = move || {
+                let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
+                    let groups: Vec<_> = groups.iter().copied().map(Some).collect();
+                    let device = &ctx.device;
+                    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(entry),
+                        bind_group_layouts: &groups,
+                        immediate_size: 0,
+                    });
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(name),
+                        source: wgpu::ShaderSource::Wgsl(source(Sampling::Four, name).into()),
+                    });
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(entry),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
+                };
+                Pipelines {
+                    trace: pipeline("trace", "cs_trace", &[&frame, &trace_layout]),
+                    keep: pipeline("keep", "cs_keep", &[&keep_layout]),
+                    nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
+                }
+            };
+            std::thread::spawn(work)
+        };
+        let known = |label, side: u32, each: u64| {
+            let texels = u64::from(side * side) * (PROBES * GRIDS) as u64;
+            storage(device, label, texels * each)
+        };
+        let spacings = [SPACING[0], SPACING[1], SPACING[2], 0.0];
+        Self {
+            grids: Grids::new(),
+            before: Before::default(),
+            pool: Pool::new(ctx),
+            trace_layout,
+            keep_layout,
+            near_layout,
+            pipelines: None,
+            making: Some(making),
+            hunt: uniform_of(ctx, &[0; 4]),
+            top: storage(device, "tree of things", 0),
+            things: storage(device, "things", 0),
+            lamps: storage(
+                device,
+                "lamps for rays",
+                (LAMPS * size_of::<PackedLight>()) as u64,
+            ),
+            turns: storage(device, "turns", (PROBES * GRIDS * size_of::<Turn>()) as u64),
+            found: storage(device, "ends of rays", 0),
+            trace_from: None,
+            keep_from: None,
+            spacings: uniform_of(ctx, &spacings.map(f32::to_bits)),
+            known: [
+                known("light that probes know", LIGHT.1, 8),
+                known("reach that probes know", REACH.1, 4),
+            ],
+            now: [0; 2],
+        }
+    }
+
+    fn is_ready(&mut self, waits: bool) -> bool {
+        if self
+            .making
+            .as_ref()
+            .is_some_and(|m| waits || m.is_finished())
+            && let Some(making) = self.making.take()
+        {
+            // A panic in there is a mistake in a shader, which the device has reported already.
+            self.pipelines = making.join().ok();
+        }
+        self.pipelines.is_some()
+    }
+
+    fn prepare(
+        &mut self,
+        ctx: &GpuContext,
+        setting: Setting,
+        waits: bool,
+        views: &[wgpu::TextureView; 3],
+    ) -> Rule {
+        self.now = [0; 2];
+        if !self.is_ready(waits) {
+            return Rule::default();
+        }
+        let Setting {
+            eye,
+            environment,
+            lights,
+            things,
+            boxes,
+            turns,
+        } = setting;
+        let grids = &mut self.grids;
+        grids.follow(eye);
+
+        // What rays may meet, from the nearest on.
+        let far = SPACING[GRIDS - 1] * CELLS[0] as f32;
+        let mut near: Vec<(f32, Span, Placed)> = things
+            .into_iter()
+            .map(|thing| {
+                let span = thing.shape.span(&thing.transform);
+                let gap: Vec3 = std::array::from_fn(|k| {
+                    (span[0][k] - eye[k]).max(eye[k] - span[1][k]).max(0.0)
+                });
+                (dot(gap, gap).sqrt(), span, thing)
+            })
+            .filter(|(away, ..)| *away < far)
+            .collect();
+        near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+        near.truncate(THINGS);
+        let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
+        self.pool.tidy();
+        let mut renewed = self.pool.fill(ctx, &placed);
+        let mut spans = Vec::with_capacity(near.len());
+        let mut rows = Vec::with_capacity(near.len());
+        for (_, span, thing) in &near {
+            let kept = self.pool.kept.get(&name_of(thing.shape));
+            let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
+                continue;
+            };
+            spans.push(*span);
+            rows.push(Thing {
+                rows: back,
+                tint: thing.tint,
+                nodes: kept.nodes,
+                glow: thing.glow,
+                triangles: kept.triangles,
+            });
+        }
+        let names: Vec<([u32; 20], Span)> = (rows.iter())
+            .map(|thing| bytemuck::cast(*thing))
+            .zip(spans.iter().copied())
+            .collect();
+
+        // Lamps whose light gets to the grids.
+        let gap = |light: &PointLight| {
+            let away = sub(light.position, eye);
+            dot(away, away).sqrt() - light.range
+        };
+        let mut lamps: Vec<PointLight> = (lights.iter())
+            .filter(|l| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far)
+            .copied()
+            .collect();
+        lamps.sort_by(|a, b| gap(a).total_cmp(&gap(b)));
+        lamps.truncate(LAMPS);
+        let packed: Vec<PackedLight> = lamps
+            .iter()
+            .map(|l| pack(l, l.shadow.then_some((0, 0.0))))
+            .collect();
+
+        for (center, half) in boxes {
+            grids.mark([
+                sub(center, half),
+                std::array::from_fn(|k| center[k] + half[k]),
+            ]);
+        }
+        let same = self.before.things == names;
+        let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
+        self.before.compare(grids, environment, lamps, names);
+        let (turns, sending) = grids.turns(turns);
+        self.now = [sending as u32, turns.len() as u32];
+
+        let device = &ctx.device;
+        let write = |buffer: &mut wgpu::Buffer, label, bytes: &[u8]| {
+            let grown = buffer.size() < bytes.len() as u64;
+            if grown {
+                *buffer = storage(device, label, (bytes.len() as u64).next_power_of_two());
+            }
+            ctx.queue.write_buffer(buffer, 0, bytes);
+            grown
+        };
+        if !same || renewed {
+            let (nodes, order) = grow(&spans, 1);
+            let sorted: Vec<Thing> = order.iter().map(|i| rows[*i as usize]).collect();
+            renewed |= write(&mut self.top, "tree of things", cast_slice(&nodes));
+            renewed |= write(&mut self.things, "things", cast_slice(&sorted));
+        }
+        ctx.queue.write_buffer(&self.hunt, 0, bytes_of(&hunt));
+        ctx.queue.write_buffer(&self.lamps, 0, cast_slice(&packed));
+        ctx.queue.write_buffer(&self.turns, 0, cast_slice(&turns));
+        let ends = sending as u64 * RAYS * 16;
+        if self.found.size() < ends {
+            self.found = storage(device, "ends of rays", ends.next_power_of_two());
+            renewed = true;
+        }
+        if renewed || self.trace_from.is_none() {
+            self.trace_from = Some(bind(
+                device,
+                "rays",
+                &self.trace_layout,
+                &[
+                    self.hunt.as_entire_binding(),
+                    self.pool.nodes.as_entire_binding(),
+                    self.pool.triangles.as_entire_binding(),
+                    self.top.as_entire_binding(),
+                    self.things.as_entire_binding(),
+                    self.lamps.as_entire_binding(),
+                    self.turns.as_entire_binding(),
+                    self.found.as_entire_binding(),
+                ],
+            ));
+            self.keep_from = Some(bind(
+                device,
+                "probes",
+                &self.keep_layout,
+                &[
+                    self.spacings.as_entire_binding(),
+                    self.turns.as_entire_binding(),
+                    self.found.as_entire_binding(),
+                    self.known[0].as_entire_binding(),
+                    self.known[1].as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&views[0]),
+                    wgpu::BindingResource::TextureView(&views[1]),
+                    wgpu::BindingResource::TextureView(&views[2]),
+                ],
+            ));
+        }
+        Rule {
+            grids: std::array::from_fn(|i| {
+                let [x, y, z] = self.grids.lowest[i].map(|v| v as f32 + 0.5);
+                [x, y, z, SPACING[i]]
+            }),
+            bounced: [environment.bounce.max(1e-3), 0.0, 0.0, 0.0],
+        }
+    }
+
+    fn run(&self, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::BindGroup, stamps: Stamps) {
+        let [sending, all] = self.now;
+        let (Some(pipelines), Some(trace), Some(keep)) =
+            (&self.pipelines, &self.trace_from, &self.keep_from)
+        else {
+            return;
+        };
+        if all == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bounced light"),
+            timestamp_writes: stamps.compute(Part::Bounce),
+        });
+        if sending > 0 {
+            pass.set_pipeline(&pipelines.trace);
+            pass.set_bind_group(0, frame, &[]);
+            pass.set_bind_group(1, trace, &[]);
+            pass.dispatch_workgroups(sending, 1, 1);
+        }
+        pass.set_pipeline(&pipelines.keep);
+        pass.set_bind_group(0, keep, &[]);
+        pass.dispatch_workgroups(all, 1, 1);
+    }
+}
+
+impl Drop for Works {
+    /// The driver must not be at work when the device goes.
+    fn drop(&mut self) {
+        if let Some(making) = self.making.take() {
+            let _ = making.join();
+        }
+    }
+}
+
+fn uniform_of(ctx: &GpuContext, words: &[u32; 4]) -> wgpu::Buffer {
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("numbers for rays"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    ctx.queue.write_buffer(&buffer, 0, bytes_of(words));
+    buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: Span = [[-3.0, 0.0, -3.0], [3.0, 3.0, 3.0]];
+
+    fn settled(grids: &mut Grids, eye: Vec3, frames: usize) -> Vec<(Vec<Turn>, usize)> {
+        (0..frames)
+            .map(|_| {
+                grids.follow(eye);
+                grids.mark(ROOM);
+                grids.turns(100)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn probes_near_things_have_turns_until_they_know_enough() {
+        let mut grids = Grids::new();
+        let frames = settled(&mut grids, [0.0, 1.5, 0.0], 3000);
+        // The first turns are for those that know nothing, and nobody else has any.
+        let near = |t: &Turn| {
+            (0..3).all(|k| {
+                let at = (t.cell[k] as f32 + 0.5) * SPACING[t.grid as usize];
+                let room = 1.4 * SPACING[t.grid as usize];
+                at > ROOM[0][k] - room && at < ROOM[1][k] + room
+            })
+        };
+        for (turns, sending) in &frames {
+            assert_eq!(turns.len(), *sending);
+            assert!(*sending <= 500 && turns.iter().all(near));
+        }
+        assert!(frames[0].0.iter().all(|t| t.weight == 1.0));
+        let count = grids.marks.iter().flatten().map(|row| row.count_ones());
+        let count = count.sum::<u32>() as usize;
+        let turns: usize = frames.iter().map(|(_, sending)| sending).sum();
+        assert_eq!(turns, count * usize::from(STEADY));
+        assert_eq!(frames.last().map(|(turns, _)| turns.len()), Some(0));
+
+        // A lamp at one end makes those around it learn again.
+        grids.unsettle([[1.0, 0.0, 1.0], [3.0, 3.0, 3.0]], FEW);
+        let again = &settled(&mut grids, [0.0, 1.5, 0.0], 1)[0];
+        assert!(!again.0.is_empty() && again.0.iter().all(|t| t.weight == weight(FEW)));
+        assert!(again.0.iter().all(|t| t.cell[0] >= 0));
+    }
+
+    #[test]
+    fn a_step_keeps_most_probes_and_a_jump_forgets_them() {
+        let mut grids = Grids::new();
+        settled(&mut grids, [0.0, 1.5, 0.0], 100);
+        let known = grids.known.iter().filter(|k| k.cell != NOWHERE).count();
+        let (turns, _) = &settled(&mut grids, [1.3, 1.5, 0.0], 1)[0];
+        assert!(turns.iter().all(|t| t.weight < 1.0 && t.weight > 0.0));
+
+        let far = [500.0, 1.5, 0.0];
+        let frames = settled(&mut grids, far, 40);
+        let gone = frames.iter().flat_map(|(turns, _)| turns);
+        // Nothing is there, so all that is left to do is to forget.
+        assert!(gone.clone().all(|t| t.weight == 0.0));
+        assert_eq!(gone.count(), known);
+        assert!(grids.known.iter().all(|k| k.cell == NOWHERE));
+    }
+
+    #[test]
+    fn what_is_placed_can_be_taken_back() {
+        let rows = [
+            [0.0, -2.0, 0.0, 3.0],
+            [1.0, 0.0, 0.5, -1.0],
+            [0.0, 0.0, 3.0, 7.0],
+        ];
+        let back = back(&rows).unwrap();
+        let at = [0.3, -4.0, 2.0];
+        let there = super::super::model::moved(&rows, at);
+        let again = super::super::model::moved(&back, there);
+        assert!((0..3).all(|k| (again[k] - at[k]).abs() < 1e-5), "{again:?}");
+        assert_eq!(super::back(&[[0.0; 4]; 3]), None);
+    }
+
+    #[test]
+    fn a_probe_that_knows_more_changes_less() {
+        let all: Vec<f32> = (0..STEADY).map(weight).collect();
+        assert_eq!(all[0], 1.0);
+        assert!(all.windows(2).all(|w| w[1] <= w[0]));
+        assert!(all[9] == 0.5 && all[STEADY as usize - 1] < 0.025);
+    }
+}

@@ -28,6 +28,7 @@ world
   sky-top 0.18 0.36 0.72
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.3
+  bounce 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
 
@@ -61,7 +62,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
@@ -99,6 +100,7 @@ joint KIND ...
 vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D] [down D] [stabilizer S] [lock L] [roll R] [gears N]
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
+grip "JOINT" at X Y Z [degrees X Y Z]
 sequence ASSET [speed S] [start]
 spawn GROUP
 mind ASSET
@@ -124,6 +126,7 @@ property NAME TYPE VALUE
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
 | `mind` | A tree of what a character does and when, from a [`.bsmind` file](../../../platform/minds/docs/MINDS.md) |
 | `senses` | Whom it sees and hears: those with one of the tags. Sees 20 metres far and 120 degrees wide, and within `near` 1.5 all around. Notices somebody at the end of its sight after 0.4 seconds. `hearing` is times how far noises carry, and `remember` how long it keeps somebody in mind, 8 seconds. With `sight 0` it is blind and with `hearing 0` deaf |
+| `grip` | Where a hand goes while something is carried, one line for each. See [On a joint](#on-a-joint) |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -337,6 +340,22 @@ place is next to the joint. It moves with every pose, also when the figure falls
 `character` has no body until a script lets go of it with `entity:detach()`. Vehicles and wheels cannot hang like
 this, and neither can the root of a prefab.
 
+What people carry says itself where their hands go:
+
+```text
+prefab rifle
+  node 1 "Rifle"
+    model rifle
+    collider box 0.1 0.2 0.9 dynamic 4
+    grip "hand.r" at 0 -0.1 0
+    grip "hand.l" at 0 -0.05 -0.4 degrees 0 0 90
+```
+
+`grip "JOINT" at X Y Z` is a place on this thing. As long as somebody carries it, by `parent-joint` or because a
+script says `entity:attach_to`, that joint of their figure holds on there. With `degrees` the hand is also turned
+like that next to the thing. Two things can both have a grip for the same hand: it holds what was taken last,
+and goes back to the other one when that is gone. Joints that the figure does not have are left out.
+
 ## Cutscenes
 
 ```text
@@ -369,6 +388,12 @@ ones go without.
 A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as much light as they did
 where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
 painted from `sky-top` and `sky-horizon`.
+
+`bounce AMOUNT` from 0 to 1 lets surfaces pass light on to each other: 1 is as much as they do in the
+world, and without the line they pass on none. A room then gets light only through its windows and
+from its lamps, a red wall colours the floor next to it, and what glows lights what is around it.
+Nothing is prepared, so all of it follows when lamps, doors and the sun move. The quality `low`
+leaves it out. [How it works and what it costs](../../../platform/gpu/README.md#light-that-bounces).
 
 ## Ground
 

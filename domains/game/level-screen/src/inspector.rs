@@ -4,6 +4,7 @@
 //! a change goes to all of them in one undo step.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use foundation::quat::Quat;
@@ -89,6 +90,8 @@ pub struct Inspector {
     seen: Seen,
     events: BankEvents,
     casts: Casts,
+    /// What is wrong with files, by their paths.
+    pub wrong: Arc<BTreeMap<String, String>>,
 }
 
 /// The events of sound bank files, by path, as they were when the file was
@@ -169,6 +172,9 @@ struct Work<'a> {
     files: &'a Files,
     events: &'a mut BankEvents,
     casts: &'a mut Casts,
+    wrong: &'a BTreeMap<String, String>,
+    /// A command that a row of a part asked for.
+    picked: Option<&'static str>,
 }
 
 impl Work<'_> {
@@ -505,6 +511,7 @@ impl Inspector {
             seen,
             events,
             casts,
+            wrong,
         } = self;
         let mut work = Work {
             session,
@@ -514,6 +521,8 @@ impl Inspector {
             files,
             events,
             casts,
+            wrong,
+            picked: None,
         };
         // Drafts and open menus belong to the objects they were made for.
         ui.push_id(&seen.ids, |ui| {
@@ -524,7 +533,7 @@ impl Inspector {
                     rows.section("Place", |rows| place(rows, &mut work, turns));
                     parts(rows, &mut work);
                     values(rows, &mut work, new_property);
-                    let mut picked = None;
+                    let mut picked = work.picked.take();
                     let graph = [("edit_graph", "Edit Graph"), ("new_graph", "Make Graph…")];
                     let offered = |id: &str| commands.get(id).is_some_and(|c| c.enabled);
                     for (id, title, name, icon) in [
@@ -537,6 +546,12 @@ impl Inspector {
                         ),
                         ("edit_decal", "Decal", "Edit Decal", Icon::Image),
                         ("edit_mind", "Mind file", "Edit Mind", Icon::Tree),
+                        (
+                            "edit_sequence",
+                            "Cutscene editor",
+                            "Edit Cutscene",
+                            Icon::Camera,
+                        ),
                     ] {
                         if offered(id) {
                             rows.section(title, |rows| {

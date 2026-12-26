@@ -27,8 +27,8 @@ pub(super) fn range(message: impl Into<String>) -> LevelError {
     LevelError::OutOfRange(message.into())
 }
 
-/// Short names that other lines refer to: assets, prefabs, tags, properties and so on.
-pub(super) fn is_identifier(raw: &str) -> bool {
+/// Whether other lines, and scripts, can call something that: assets, prefabs, tags, properties and so on.
+pub fn is_identifier(raw: &str) -> bool {
     let mut chars = raw.chars();
     raw.len() <= 64
         && chars
@@ -269,6 +269,10 @@ impl LevelDocument {
         at_least_zero("sky colour", &world.sky.top)?;
         at_least_zero("sky colour", &world.sky.horizon)?;
         at_least_zero("sky ambient", &[world.sky.ambient])?;
+        at_least_zero("bounce", &[world.sky.bounce])?;
+        if world.sky.bounce > 1.0 {
+            return Err(range("bounce is a share from 0 to 1"));
+        }
         if let Some(texture) = &world.sky.texture {
             self.check_asset("the sky", texture, AssetKind::Texture)?;
         }
@@ -463,6 +467,9 @@ impl LevelDocument {
         }
         if let Some(joint) = &c.parent_joint {
             display_name(joint)?;
+        }
+        if let Some(grips) = &c.grips {
+            super::grips::check(at, grips)?;
         }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;

@@ -5,7 +5,7 @@ mod common;
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
 use foundation::vec::Vec3;
 use game_script::{
-    EffectChange, LightChange, Look, PlantFound, ScriptBinding, ScriptValue, TaskState,
+    Coloring, EffectChange, LightChange, Look, PlantFound, ScriptBinding, ScriptValue, TaskState,
 };
 use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
@@ -385,6 +385,7 @@ function start()
     entity:set_effect({ on = true, amount = 3, opacity = 2 })
     effects.change(7, { size = 2 })
     entity:set_glow(nil)
+    entity:set_glow(vector.create(2, 0, 0), { material = "barrel", seconds = 1.5 })
 end
 function frame_update() if not shown then shown = true entity.visible = true end end"#;
     let mut game = build().script("a", code).entity(1, "a").start();
@@ -401,6 +402,15 @@ function frame_update() if not shown then shown = true entity.visible = true end
         opacity: Some(1.0),
         ..EffectChange::default()
     };
+    let tint = Coloring {
+        color: Some([0.5, 1.0, 1.0]),
+        ..Coloring::default()
+    };
+    let glow = Coloring {
+        color: Some([2.0, 0.0, 0.0]),
+        material: Some("barrel".to_owned()),
+        seconds: 1.5,
+    };
     let world = game.world();
     assert_eq!(
         world.looks,
@@ -408,9 +418,10 @@ function frame_update() if not shown then shown = true entity.visible = true end
             (1, Look::Visible(false), true),
             (1, Look::Light(Some(light)), true),
             (1, Look::Light(None), true),
-            (1, Look::Tint(Some([0.5, 1.0, 1.0])), true),
+            (1, Look::Tint(tint), true),
             (1, Look::Effect(Some((Some(true), effect))), true),
-            (1, Look::Glow(None), true),
+            (1, Look::Glow(Coloring::default()), true),
+            (1, Look::Glow(glow), true),
             (1, Look::Visible(true), false),
         ]
     );
@@ -426,8 +437,50 @@ function frame_update() if not shown then shown = true entity.visible = true end
             "there is no option `colour`",
         ),
         ("entity:set_tint(vector.create(0/0, 0, 0))", "tint"),
+        (
+            "entity:set_tint(nil, { part = 'barrel' })",
+            "there is no option `part`",
+        ),
+        ("entity:set_glow(nil, { seconds = 0/0 })", "seconds"),
     ] {
         let mut game = single(&format!("function start() {code} end"));
+        steps(&mut game, 1);
+        let fault = fault(&mut game);
+        assert!(fault.message.contains(message), "{fault}");
+    }
+}
+
+#[test]
+fn tags_come_and_go() {
+    let code = r#"
+function start()
+    print(entity:has_tag("ill"), #world.find_all("ill"))
+    entity:add_tag("ill")
+    entity:add_tag("ill")
+    print(entity:has_tag("ill"), #world.find_all("ill"))
+    entity:remove_tag("ill")
+    entity:remove_tag("never.had")
+    print(entity:has_tag("ill"), #world.find_all("ill"))
+end"#;
+    let mut game = build().script("a", code).entity(1, "a").start();
+    steps(&mut game, 1);
+    no_faults(&mut game);
+    assert_eq!(printed(&game), ["false 0", "true 1", "false 0"]);
+    for (code, message) in [
+        (
+            "function start() entity:add_tag('two words') end",
+            "a tag has 1 to 64 letters",
+        ),
+        (
+            "function start() entity:remove_tag('') end",
+            "a tag has 1 to 64 letters",
+        ),
+        (
+            "function frame_update() entity:add_tag('ill') end",
+            "entity:add_tag",
+        ),
+    ] {
+        let mut game = single(code);
         steps(&mut game, 1);
         let fault = fault(&mut game);
         assert!(fault.message.contains(message), "{fault}");

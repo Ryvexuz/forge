@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use asset_db::catalog::{Catalog, Entry};
@@ -173,6 +174,8 @@ pub struct Previews {
     made: Receiver<Made>,
     /// For the threads, until they start.
     results: Option<Sender<Made>>,
+    /// The thread with the graphics card.
+    drawing: Option<JoinHandle<()>>,
     files: HashMap<String, Known>,
     /// Of files that were asked for, until the project changes.
     depends: RefCell<HashMap<String, Depends>>,
@@ -197,6 +200,7 @@ impl Previews {
             }),
             made,
             results: Some(results),
+            drawing: None,
             files: HashMap::new(),
             depends: RefCell::default(),
             kept: HashMap::new(),
@@ -316,20 +320,20 @@ impl Previews {
         if jobs != self.asked {
             self.asked.clone_from(&jobs);
             if let Some(results) = self.results.take_if(|_| !jobs.is_empty()) {
-                self.start(&results);
+                self.drawing = Some(self.start(&results));
             }
             self.shared.state().jobs = jobs;
             self.shared.more.notify_all();
         }
     }
 
-    fn start(&self, results: &Sender<Made>) {
+    fn start(&self, results: &Sender<Made>) -> JoinHandle<()> {
         for _ in 0..READERS {
             let (shared, results) = (self.shared.clone(), results.clone());
             std::thread::spawn(move || read_files(&shared, &results));
         }
         let (shared, results) = (self.shared.clone(), results.clone());
-        std::thread::spawn(move || draw_files(&shared, &results));
+        std::thread::spawn(move || draw_files(&shared, &results))
     }
 
     /// Take over finished pictures, a few in each frame.
@@ -410,8 +414,16 @@ impl Previews {
 
 impl Drop for Previews {
     fn drop(&mut self) {
-        self.shared.state().quit = true;
+        let mut state = self.shared.state();
+        state.quit = true;
+        state.card = None;
+        drop(state);
         self.shared.more.notify_all();
+        // The program may end right after this, and a driver that goes while a thread still uses it
+        // crashes. It has one picture to finish at most.
+        if let Some(drawing) = self.drawing.take() {
+            let _ = drawing.join();
+        }
     }
 }
 
@@ -566,7 +578,9 @@ fn draw_files(shared: &Shared, results: &Sender<Made>) {
         };
         finish(shared, results, job, Some(made));
         // The graphics card is for the 3D view first. This leaves it at least half of the time.
-        std::thread::sleep(begin.elapsed().min(Duration::from_secs(1)));
+        let rest = begin.elapsed().min(Duration::from_secs(1));
+        let waited = (shared.more).wait_timeout_while(shared.state(), rest, |state| !state.quit);
+        drop(waited);
     }
 }
 

@@ -9,6 +9,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use super::grips::{grip, grip_lines};
 use super::scene::role;
 use super::{
     Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
@@ -256,6 +257,9 @@ impl Writer {
         if let Some(joint) = &c.parent_joint {
             self.line(&format!("parent-joint {}", quoted(joint)));
         }
+        for grip in c.grips.iter().flat_map(grip_lines) {
+            self.line(&grip);
+        }
         if let Some(sequence) = &c.sequence {
             self.line(&sequence.write());
             for role in sequence.role_lines() {
@@ -351,6 +355,9 @@ impl Writer {
         self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
         if let Some(texture) = &world.sky.texture {
             self.line(&format!("sky-texture {texture}"));
+        }
+        if world.sky.bounce != 0.0 {
+            self.line(&format!("bounce {}", number(world.sky.bounce)));
         }
         if let Some(sun) = &world.sun {
             self.line(&format!(
@@ -1031,6 +1038,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "wheel" => c.wheel = Some(Wheel::read(line)?),
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
         "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
+        "grip" => grip(line, &mut c.grips)?,
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "mind" => c.mind = Some(line.name("a mind asset")?),
@@ -1173,6 +1181,7 @@ fn repeats(key: &str) -> bool {
         "property"
             | "param"
             | "role"
+            | "grip"
             | "override"
             | "stamp"
             | "row"
@@ -1398,6 +1407,7 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
         "sky-top" => world.sky.top = line.floats("a colour")?,
         "sky-horizon" => world.sky.horizon = line.floats("a colour")?,
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
+        "bounce" => world.sky.bounce = line.parse("a strength")?,
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),
         "sun" => {
             let mut sun = Sun {

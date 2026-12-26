@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use foundation::vec::Vec3;
 use mlua::{
-    Error, Result as Told, Table, UserDataFields, UserDataMethods, UserDataRegistry, Vector,
+    Error, FromLua as _, Result as Told, Table, UserDataFields, UserDataMethods, UserDataRegistry,
+    Value, Vector,
 };
 
 use crate::api::{EntityRef, Options, fail, finite, ray, vec3, vector};
@@ -95,8 +96,14 @@ pub trait LimpHost {
     fn limb_at(&self, entity: EntityId, ray: Ray) -> Result<Option<LimbHit>, String>;
 
     /// Lets it stand up near to where it lies, and go back to its animation in `blend` seconds.
-    /// `None` if it was not limp or if there is no room.
-    fn get_up(&mut self, entity: EntityId, blend: f32) -> Result<Option<LyingOn>, String>;
+    /// `None` if it was not limp or if there is no room. With `when_free` it does so by itself as
+    /// soon as there is, unless it falls again before.
+    fn get_up(
+        &mut self,
+        entity: EntityId,
+        blend: f32,
+        when_free: bool,
+    ) -> Result<Option<LyingOn>, String>;
 
     fn is_limp(&self, entity: EntityId) -> bool;
 }
@@ -187,12 +194,26 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         Ok(Some(table))
     });
     let s = shared.clone();
-    r.add_method("get_up", move |lua, this, blend: Option<f64>| {
+    r.add_method("get_up", move |lua, this, options: Value| {
         s.need_step("entity:get_up")?;
         s.charge(lua, FALL_WORK)?;
-        let blend = finite("the seconds", blend.unwrap_or(UP))?.max(0.0);
+        // Only the seconds, or a table.
+        let (blend, when_free) = match Option::<f64>::from_lua(options.clone(), lua) {
+            Ok(seconds) => (finite("the seconds", seconds.unwrap_or(UP))?, false),
+            Err(_) => {
+                let options = Options::new(
+                    Table::from_lua(options, lua).map(Some)?,
+                    &["seconds", "when_free"],
+                )?;
+                (
+                    options.number("seconds", UP as f32)?,
+                    options.flag("when_free")?,
+                )
+            }
+        };
+        let blend = blend.max(0.0);
         let side = s.host(|host| match host.limp() {
-            Some(host) => host.get_up(this.0, blend),
+            Some(host) => host.get_up(this.0, blend, when_free),
             None => Ok(None),
         })?;
         side.map(|side| side.map(LyingOn::as_str))

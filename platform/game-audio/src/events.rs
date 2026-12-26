@@ -1640,6 +1640,9 @@ pub struct EventPlayOptions<'a> {
     pub seed_override: Option<u64>,
     /// Where the front of the source points. The cone of the event belongs to that.
     pub direction: [f32; 3],
+    /// How many seconds into its files it begins. One that loops begins in the round that it would
+    /// be in by then, and one that is over by then is not heard.
+    pub start: f64,
 }
 
 impl Default for EventPlayOptions<'_> {
@@ -1653,6 +1656,7 @@ impl Default for EventPlayOptions<'_> {
             local_states: &[],
             seed_override: None,
             direction: Source3D::default().direction,
+            start: 0.0,
         }
     }
 }
@@ -2009,11 +2013,20 @@ impl EventSystem {
                             .then(|| LoopRegion::new(0, clip.frames() as u64))
                             .flatten()
                     });
+                    params.start_offset_frames = clip.frame_at(options.start, params.loop_region);
+                    if params.start_offset_frames >= clip.frames() as u64 {
+                        // It is over by then.
+                        continue;
+                    }
                     params.copy_markers_from(&clip);
                     engine.play_memory_with_params(clip, params)?;
                 }
                 EventAsset::Stream { path, limits } => {
                     params.loop_region = def.loop_region;
+                    if options.start > 0.0 {
+                        let rate = crate::stream::rate_of(&path, &limits)?;
+                        params.start_offset_frames = (options.start * f64::from(rate)) as u64;
+                    }
                     engine.play_stream(&path, &limits, def.loop_region, params)?;
                 }
             }
@@ -2037,15 +2050,15 @@ impl EventSystem {
 
         let inst_id = EventInstanceId(self.next_instance_id);
         self.next_instance_id = self.next_instance_id.wrapping_add(1).max(1);
-        self.instances.insert(
-            inst_id,
-            ActiveEventInstance {
+        if !voices.is_empty() {
+            let instance = ActiveEventInstance {
                 def,
                 bank_params,
                 local_params,
                 voices,
-            },
-        );
+            };
+            self.instances.insert(inst_id, instance);
+        }
         Ok(inst_id)
     }
 

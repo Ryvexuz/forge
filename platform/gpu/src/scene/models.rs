@@ -86,6 +86,8 @@ pub(super) struct Shelved {
     pub parts: Vec<Part>,
     /// Simpler versions, from the finest on.
     pub levels: Vec<Level>,
+    /// What bounced light meets. Without it light goes through.
+    pub traced: Option<Arc<super::bounce::Shape>>,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -144,6 +146,8 @@ impl Shelved {
             p.joints
         };
         let transform = after(&p.transform, &part.transform);
+        let paint = (p.paints.iter()).find(|paint| paint.material as usize == part.material);
+        let (tint, glow) = paint.map_or((p.tint, p.glow), |paint| (paint.tint, paint.glow));
         let weights = weights_of(part, p.weights);
         let grow = stretch(&p.transform);
         let mut around = (parts.iter())
@@ -176,8 +180,8 @@ impl Shelved {
             version: if bends { version } else { 0 },
             placement: Placement {
                 transform,
-                tint: halves(p.tint, f32::from(p.takes)),
-                glow: halves(p.glow, 0.0),
+                tint: halves(tint, f32::from(p.takes)),
+                glow: halves(glow, 0.0),
             },
             center,
             radius,
@@ -527,6 +531,11 @@ impl Models {
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
         }
+    }
+
+    /// What bounced light meets of a model.
+    pub(super) fn traced(&self, model: ModelId) -> Option<&Arc<super::bounce::Shape>> {
+        self.get(model)?.traced.as_ref()
     }
 
     /// How many textures the models have between them.

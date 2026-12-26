@@ -17,8 +17,14 @@ fn position(pixel: vec2<i32>) -> vec3<f32> {
     return vec3<f32>(ndc * wide, z);
 }
 
-fn nearer(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
-    return select(b, a, abs(a.z) < abs(b.z));
+// The way to the next pixel, from the one or the other side. Seen from the flatter one both lie on the
+// same surface. Past the border of the picture there is none.
+fn way_along(pixel: vec2<i32>, p: vec3<f32>, step: vec2<i32>) -> vec3<f32> {
+    let a = position(pixel + step) - p;
+    let b = p - position(pixel - step);
+    let first = any(pixel - step < vec2<i32>(0));
+    let last = any(pixel + step > limit());
+    return select(b, a, !last && (first || abs(a.z) < abs(b.z)));
 }
 
 // Ambient occlusion from the depth of the scene at half size (McGuire et al. 2011). Red is the
@@ -31,9 +37,8 @@ fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     if (far > 150.0) {
         return vec4<f32>(1.0, p.z, 0.0, 1.0);
     }
-    // The flatter of the two neighbours on each axis lies on the same surface.
-    let dx = nearer(position(pixel + vec2<i32>(1, 0)) - p, p - position(pixel - vec2<i32>(1, 0)));
-    let dy = nearer(position(pixel + vec2<i32>(0, 1)) - p, p - position(pixel - vec2<i32>(0, 1)));
+    let dx = way_along(pixel, p, vec2<i32>(1, 0));
+    let dy = way_along(pixel, p, vec2<i32>(0, 1));
     var n = normalize(cross(dx, dy));
     n = n * select(1.0, -1.0, dot(n, select(p, vec3<f32>(0.0, 0.0, 1.0), is_parallel())) > 0.0);
 

@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Makes every sound and the music of the foundry: sounds/*.wav and audio/foundry.bsbank.
+"""Makes every sound and the music of the foundry: sounds/ and audio/foundry.bsbank.
 
     python3 make_sounds.py          all of them, with a table of how loud they are
     python3 make_sounds.py boom     only those whose name starts so
 
 Nothing is recorded: metal is a sum of tones that die away, fire and steam are filtered noise.
+
+Music and other long sounds are Ogg Vorbis files, a tenth of the size, and short ones WAV. The library
+libsndfile of the system writes the Vorbis files.
 """
+
+import ctypes
+import ctypes.util
 
 import json
 import math
+import struct
 import sys
 import wave
 from pathlib import Path
@@ -484,6 +491,8 @@ SOUNDS = {
 # Long and dark: nothing is lost with half of the rows.
 DARK = ("colossus", "horn", "big_boom", "furnace_low", "furnace_hit", "yard_air", "won", "lost", "wall_falls", "ram", "boom")
 LOOPS = ("furnace_low", "furnace_high", "yard_air")
+# Seconds from which on a sound is compressed.
+LONG = 4.0
 MUSIC = {"air": (music_air, -23), "bass": (music_bass, -24), "drums": (music_drums, -23), "strings": (music_strings, -26), "horns": (music_horns, -25)}
 
 
@@ -503,6 +512,70 @@ def loudness(x, rate):
     return level(np.max(blocks)), level(np.mean(loud)) if len(loud) else -99
 
 
+def write_wave(path, x, rate):
+    noise = np.random.default_rng(1).uniform(-0.5, 0.5, len(x))
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(np.round(x * 32767 + noise).astype("<i2").tobytes())
+
+
+class SoundInfo(ctypes.Structure):
+    """SF_INFO of libsndfile."""
+    _fields_ = [("frames", ctypes.c_int64)] + [(name, ctypes.c_int) for name in ("samplerate", "channels", "format", "sections", "seekable")]
+
+
+def write_vorbis(path, x, rate, quality=0.5):
+    lib = ctypes.CDLL(ctypes.util.find_library("sndfile") or "libsndfile.so.1")
+    lib.sf_open.restype = ctypes.c_void_p
+    lib.sf_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(SoundInfo)]
+    lib.sf_command.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    lib.sf_writef_float.restype = ctypes.c_int64
+    lib.sf_writef_float.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+    lib.sf_close.argtypes = [ctypes.c_void_p]
+    write, ogg_vorbis, set_quality = 0x20, 0x200060, 0x1300
+    info = SoundInfo(samplerate=rate, channels=1, format=ogg_vorbis)
+    file = lib.sf_open(str(path).encode(), write, ctypes.byref(info))
+    if not file:
+        raise SystemExit(f"libsndfile cannot write {path}")
+    quality = ctypes.c_double(quality)
+    lib.sf_command(file, set_quality, ctypes.byref(quality), ctypes.sizeof(quality))
+    rows = np.ascontiguousarray(x, dtype=np.float32)
+    # The library has too little room for the whole of a long sound at once.
+    done = sum(lib.sf_writef_float(file, rows[k : k + 1024].ctypes.data, len(rows[k : k + 1024])) for k in range(0, len(rows), 1024))
+    lib.sf_close(file)
+    if done != len(rows):
+        raise SystemExit(f"{path}: only {done} of {len(rows)} rows are written")
+    path.write_bytes(same_number(path.read_bytes()))
+
+
+def same_number(data):
+    """An Ogg file with 1 for the random number of its stream, so that the same sound is the same file."""
+    out, at = bytearray(data), 0
+    while at < len(out):
+        assert out[at : at + 4] == b"OggS"
+        count = out[at + 26]
+        end = at + 27 + count + sum(out[at + 27 : at + 27 + count])
+        out[at + 14 : at + 18], out[at + 22 : at + 26] = struct.pack("<I", 1), bytes(4)
+        check = 0
+        for byte in out[at:end]:
+            check = (check << 8 & 0xFFFFFFFF) ^ CHECKS[check >> 24 ^ byte]
+        out[at + 22 : at + 26] = struct.pack("<I", check)
+        at = end
+    return bytes(out)
+
+
+def check_of(byte):
+    value = byte << 24
+    for _ in range(8):
+        value = (value << 1 ^ (0x04C11DB7 if value >> 31 else 0)) & 0xFFFFFFFF
+    return value
+
+
+CHECKS = [check_of(byte) for byte in range(256)]
+
+
 def store(name, x, rate, loop, peak=None, lufs=None):
     x = x - np.mean(x)
     if name[:-2] in DARK:
@@ -518,12 +591,12 @@ def store(name, x, rate, loop, peak=None, lufs=None):
     top = np.max(np.abs(x))
     if top > 0.98:
         raise SystemExit(f"{name}: {top:.2f} is over the top")
-    noise = np.random.default_rng(1).uniform(-0.5, 0.5, len(x))
-    with wave.open(str(HERE / "sounds" / f"{name}.wav"), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(rate)
-        out.writeframes(np.round(x * 32767 + noise).astype("<i2").tobytes())
+    for old in (HERE / "sounds").glob(f"{name}.*"):
+        old.unlink()
+    if len(x) / rate >= LONG:
+        write_vorbis(HERE / "sounds" / f"{name}.ogg", x, rate)
+    else:
+        write_wave(HERE / "sounds" / f"{name}.wav", x, rate)
     short, whole = loudness(x, rate)
     print(f"{name:16} {len(x) / rate:6.2f} s  peak {20 * math.log10(top):6.1f} dB  loudest {short:6.1f}  whole {whole:6.1f} LUFS")
     return x
@@ -533,8 +606,7 @@ def store(name, x, rate, loop, peak=None, lufs=None):
 
 def bank():
     def files(name):
-        count = len(list((HERE / "sounds").glob(f"{name}_[0-9].wav")))
-        return [f"../sounds/{name}_{k + 1}.wav" for k in range(count)]
+        return [f"../sounds/{path.name}" for path in sorted((HERE / "sounds").glob(f"{name}_[0-9].*"))]
 
     def event(name, near, far, group, priority=128, volume=0, wide=1.0, bus="effects", files_of=None, **more):
         """`near` metres: full loudness; `far`: silent. Without `far` it is heard everywhere."""
@@ -569,12 +641,12 @@ def bank():
         "bell": event("bell", 14, 120, "calls", 210, wide=0.1),
         "ui_press": event("ui_press", 5, None, "small", 200, wide=0, bus="interface"), "ui_move": event("ui_move", 5, None, "small", 100, wide=0, bus="interface"),
         "ui_back": event("ui_back", 5, None, "small", 200, wide=0, bus="interface"),
-        "yard_air": {"bus": "effects", "priority": 60, "loop": True, "virtual": "play_when_silent", "sound": "../sounds/yard_air_1.wav"},
+        "yard_air": {"bus": "effects", "priority": 60, "loop": True, "virtual": "play_when_silent", "sound": files("yard_air")[0]},
         # The fire roars more the hotter it is.
         "furnace": {
             "bus": "effects", "priority": 130, "loop": True, "virtual": "play_when_silent",
             "attenuation": {"type": "inverse", "ref": 5, "max": 60, "rolloff": 1.0},
-            "container": {"type": "layered", "layers": [{"name": "low", "sound": "../sounds/furnace_low_1.wav"}, {"name": "high", "sound": "../sounds/furnace_high_1.wav"}]},
+            "container": {"type": "layered", "layers": [{"name": "low", "sound": files("furnace_low")[0]}, {"name": "high", "sound": files("furnace_high")[0]}]},
             "bindings": [
                 {"param": "heat", "target": "layer_blend", "layer": "high", "curve": [[0, 0], [0.3, 0.25], [1, 1]]},
                 {"param": "heat", "target": "volume_db", "curve": [[0, -14], [0.25, -5], [1, 0]]},
@@ -591,7 +663,7 @@ def bank():
         "concurrency": [{"name": n, "max": m, "rule": r} for n, (m, r) in groups.items()],
         "events": events,
         "music": {"segments": {"works": {"bpm": 112, "time_signature": [4, 4], "layers": [
-            {"name": n, "sound": f"../sounds/music_{n}.wav", "gain": 1.0, "param": "danger", "curve": when[n]} for n in MUSIC]}}},
+            {"name": n, "sound": f"../sounds/music_{n}.ogg", "gain": 1.0, "param": "danger", "curve": when[n]} for n in MUSIC]}}},
         "snapshots": {"normal": {"fade": 0.4, "buses": {"effects": {"volume": 1.0}}}},
     }
     (HERE / "audio" / "foundry.bsbank").write_text(json.dumps(whole, indent=1) + "\n")
@@ -601,7 +673,7 @@ if __name__ == "__main__":
     wanted = tuple(sys.argv[1:]) or ("",)
     for name, (make, peak) in SOUNDS.items():
         if name.startswith(wanted):
-            for old in (HERE / "sounds").glob(f"{name}_[0-9].wav"):
+            for old in (HERE / "sounds").glob(f"{name}_[0-9].*"):
                 old.unlink()
             for k, x in enumerate(make()):
                 store(f"{name}_{k + 1}", x, RATE, name in LOOPS, peak=peak)

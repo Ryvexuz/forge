@@ -487,11 +487,13 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Surroundings ----
     let indirect = baked(in.world, smooth_normal);
-    let open = min(baked_open, crevices(in.clip, in.world));
-    let around = (hemisphere(s.normal, indirect.open) + indirect.bounce) * open;
+    let near = nearby(in.clip, in.world);
+    let open = min(baked_open, near.open);
+    let even = surrounding_near(near, in.world, smooth_normal, s.normal, s.view, indirect);
+    let around = even * open;
     let shut = narrowed(s.n_dot_v, open, roughness);
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
-    let mirror = reflected(lobe, roughness, indirect.open) * shut;
+    let mirror = reflected_near(near, in.world, smooth_normal, lobe, s.view, roughness, indirect) * shut;
     let once = s.f0 * table.x + s.f90 * table.y;
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
@@ -501,7 +503,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     color = color + mirror * once + around * again + s.albedo * left * around;
 
     if (has(LEAF)) {
-        color = color + leaf * (hemisphere(-s.normal, indirect.open) + indirect.bounce) * (left * open);
+        color = color + leaf * (left * open)
+            * surrounding_near(near, in.world, -smooth_normal, -s.normal, s.view, indirect);
     }
     if (has(THROUGH)) {
         let thickness = finish.body.x * in.scale * textureSampleBias(thickness_map, thickness_way,
@@ -533,7 +536,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let shine = split_at(coat_rough, c.n_dot_v);
         let coat_mirror = reflect(-c.view, c.normal);
         let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
-        let glow = reflected(coat_lobe, coat_rough, indirect.open)
+        let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect)
             * narrowed(c.n_dot_v, open, coat_rough);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * (c.f0 * shine.x + shine.y));

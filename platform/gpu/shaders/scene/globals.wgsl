@@ -33,6 +33,8 @@ struct Globals {
     cells: vec4<f32>,       // from the logarithm of the distance to the slice: factor and offset;
                             // words of each cell
     decals: vec4<f32>,      // the same for decals, how many there are, and which of their layers the ground takes
+    probes: array<vec4<f32>, 3>,    // where the lowest probe of each grid is, in steps, and the metres of a step
+    bounced: vec4<f32>,     // how much of the light that falls on them surfaces pass on, or nothing without probes
     // For pictures that add up over time, see past.wgsl.
     before: mat4x4<f32>,    // from metres around the eye to where the last picture showed them
     shift: vec4<f32>,       // how far this picture is moved in clip space, a number that moves noise,

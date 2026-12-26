@@ -23,6 +23,7 @@ function on_event(name, data)
     elseif name == "kicked" then
         entity:go_limp({ push = vector.create(0, 0, -220), at = entity.position + vector.create(0, 0.5, 0) })
     elseif name == "up" then print(entity:get_up(0.4), entity.limp)
+    elseif name == "up when free" then print(entity:get_up({ seconds = 0.4, when_free = true }))
     elseif name == "brace" then entity:go_limp({ stiff = 1 })
     elseif name == "tire" then entity:go_limp({ stiff = 1, soften = 1 })
     elseif name == "walk" then entity:play_animation("walk", { loop = true })
@@ -248,14 +249,13 @@ fn who_gets_up_stands_where_they_lay_and_looks_the_right_way() {
     }
 }
 
-#[test]
-fn nobody_stands_up_under_a_low_ceiling() {
-    let ceiling = "entity 5 \"Ceiling\"\n  position 0 1.4 0\n  collider box 12 0.2 12 static\n";
-    let body = format!("{FLOOR}{}{ceiling}", person(1, "Guy", "0 0.9 9", ""));
-    let (_folder, mut game) = game("ceiling", &[], &body);
-    let guy = id(&game, "Guy");
-    tell(&mut game, "Guy", "drop");
-    wait(&mut game, 120);
+const CEILING: &str = "entity 5 \"Ceiling\"\n  position 0 1.4 0\n  collider box 12 0.2 12 static\n";
+
+/// Lets somebody fall and puts them where they have no room to stand.
+fn lie_under_the_ceiling(game: &mut Game) {
+    let guy = id(game, "Guy");
+    tell(game, "Guy", "drop");
+    wait(game, 120);
     let there = game.world().transform(guy).unwrap();
     game.world_mut()
         .set_transform(
@@ -266,13 +266,63 @@ fn nobody_stands_up_under_a_low_ceiling() {
             },
         )
         .unwrap();
-    wait(&mut game, 30);
-    said(&mut game);
+    wait(game, 30);
+    said(game);
+}
+
+#[test]
+fn nobody_stands_up_under_a_low_ceiling() {
+    let body = format!("{FLOOR}{}{CEILING}", person(1, "Guy", "0 0.9 9", ""));
+    let (_folder, mut game) = game("ceiling", &[], &body);
+    lie_under_the_ceiling(&mut game);
     tell(&mut game, "Guy", "up");
     step(&mut game);
     assert_eq!(said(&mut game), ["nil true"]);
     let at = position(&game, "Guy");
     assert!(at.x.abs() < 0.3 && at.z.abs() < 0.3, "{at:?}");
+}
+
+#[test]
+fn who_waits_for_room_gets_up_when_there_is_some() {
+    let folder = Folder::new("limp-room");
+    let guy = person(1, "Guy", "0 0.9 9", "");
+    let body = format!("world\n  gravity 0 -9.81 0\n  remember\n{FLOOR}{guy}{CEILING}");
+    let level = write(&folder, &[], &body);
+    let data = folder.0.join("data");
+    let play = || {
+        let options = GameOptions {
+            saves: Saves::open(&data, "one").unwrap(),
+            ..GameOptions::default()
+        };
+        Game::new(Project::open(&level).unwrap(), options).unwrap()
+    };
+    let is_limp = |game: &Game| game.world().is_limp(1);
+    let mut game = play();
+    lie_under_the_ceiling(&mut game);
+    // Who falls again waits no longer.
+    tell(&mut game, "Guy", "up when free");
+    wait(&mut game, 2);
+    assert_eq!(said(&mut game), ["nil"]);
+    tell(&mut game, "Guy", "drop");
+    wait(&mut game, 2);
+    game.world_mut().destroy(5);
+    wait(&mut game, 60);
+    assert!(is_limp(&game));
+    drop(game);
+
+    let mut game = play();
+    lie_under_the_ceiling(&mut game);
+    tell(&mut game, "Guy", "up when free");
+    wait(&mut game, 60);
+    assert!(is_limp(&game));
+    game.save().unwrap();
+    drop(game);
+    let mut game = play();
+    wait(&mut game, 60);
+    assert!(is_limp(&game));
+    game.world_mut().destroy(5);
+    wait(&mut game, 12);
+    assert!(!is_limp(&game));
 }
 
 #[test]

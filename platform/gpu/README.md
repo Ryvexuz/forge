@@ -59,6 +59,58 @@ It takes 20 to 650 ms for each model, on the thread that loads it.
 Unreal's Nanite goes further for things that are large and near: it chooses for every group of about a hundred
 triangles by itself. Here a model is one piece, so one that somebody stands in has all its triangles.
 
+## Light that bounces
+
+With `Environment::bounce` surfaces pass on the light that falls on them. Nothing is prepared: lamps, the sun,
+doors and walls may all move, and the light follows.
+
+Three grids of 16 × 8 × 16 probes go along with the eye, 1.25, 3.75 and 11.25 metres apart. In each frame some
+of the probes send 64 rays through trees of the triangles in the scene. Where a ray ends, the sun, one lamp
+chosen by how much light it gives there, the glow of the surface and what the probes already know light it, so
+light goes on from wall to wall. A probe keeps what comes from every direction, and how far away things are in
+it, so that it does not light what is behind a wall
+([Majercik et al. 2019](https://jcgt.org/published/0008/02/01/)). It mixes in what it finds, first quickly and
+then ever more slowly, and stops when nothing around it changes. The picture then asks the probes for one pixel
+in four.
+
+- A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
+  90. What a lamp or the sun gives directly changes at once.
+- Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
+  frame of a window, light is less exact.
+- Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
+  and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
+- A smooth surface mirrors the sky as far as it is open, and never what stands around it.
+- Something small that glows brightly gives less light than it should when hardly any ray meets it. Put a lamp
+  there.
+- `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
+  `best`. At `low` there is no bounced light.
+
+`tests/scene/bounce.rs` compares a room of ten metres by eight, with two windows and coloured walls, with a
+path tracer that it brings along. On the whole a picture is 3.9 of 255 off, and 121 without bounced light.
+In a closed room whose walls glow the light adds up to within 0.4 % of what it has to be.
+
+What it costs at 1920 × 1080 on a Radeon 740M (best of rounds taken in turns):
+
+| | Bounced light itself | Solid surfaces | Whole picture |
+|---|---|---|---|
+| A house with two rooms | 1.3 ms | 3.9 → 4.8 ms | 7.3 → 9.7 ms |
+| The yard of the Foundry at night | 2.2 ms | 6.8 → 8.7 ms | 13.4 → 17.6 ms |
+| A wood with grass | 3.7 ms | 13.2 → 16.4 ms | 31.5 → 38.0 ms |
+
+The first column is with probes that are still learning. Once nothing changes any more they rest.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | Probes that trace triangles | Things with joints, grass, traced reflections |
+| [Godot's SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) | Probes that trace a field of distances | Things that move do not block light, and what glows must not change |
+| [Unity's probe volumes](https://docs.unity3d.com/Manual/urp/probevolumes.html) | Probes that are baked in the editor | Whatever is not baked, except for the colour of the sky |
+| [Unreal's Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | Rays from the picture and its surroundings, against fields of distances or triangles | Things with joints without ray tracing hardware |
+
+Lumen is more exact where things are close to each other, as its rays start at the picture and not at probes,
+and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p on a current console
+([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
+which has several times the speed of the graphics card above.
+
 ## Decals and tracks
 
 `gpu::scene::Decal` is a box that lays a picture onto the surfaces in it, and `Track` draws one out along a

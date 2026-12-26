@@ -23,6 +23,7 @@ mod assets;
 mod catalog;
 mod convert;
 mod expand;
+mod grips;
 mod moving;
 mod plants;
 mod refresh;
@@ -35,6 +36,7 @@ mod validate;
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
+pub use grips::{Grip, Grips};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use plants::{
     Clearing, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_CLEARING, MAX_CLEARINGS, MAX_PLANT_ROWS,
@@ -43,6 +45,7 @@ pub use plants::{
 pub use refresh::Refreshed;
 pub use scene::Sequence;
 pub use thinking::Senses;
+pub use validate::is_identifier;
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -53,6 +56,8 @@ pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
 /// Entities after every prefab has been unfolded.
 pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
+/// Hands and feet that hold on to one thing.
+pub const MAX_GRIPS: usize = 16;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
 pub const MAX_GROUND_LAYERS: usize = 8;
 pub const MAX_WORLD_LAYERS: usize = 64;
@@ -203,6 +208,9 @@ pub struct Sky {
     pub ambient: f32,
     /// Panorama from the asset table, drawn instead of the two colours.
     pub texture: Option<String>,
+    /// How much of the light that falls on them surfaces pass on to others: one as they are. With
+    /// zero light does not bounce, and the sky lights rooms like open land.
+    pub bounce: f32,
 }
 
 impl Default for Sky {
@@ -212,6 +220,7 @@ impl Default for Sky {
             horizon: [0.62, 0.74, 0.88],
             ambient: 0.3,
             texture: None,
+            bounce: 0.0,
         }
     }
 }
@@ -478,6 +487,7 @@ pub enum ComponentKind {
     Wheel,
     Ragdoll,
     ParentJoint,
+    Grips,
     Sequence,
     Spawn,
     Mind,
@@ -488,7 +498,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -507,6 +517,7 @@ impl ComponentKind {
         Self::Wheel,
         Self::Ragdoll,
         Self::ParentJoint,
+        Self::Grips,
         Self::Sequence,
         Self::Spawn,
         Self::Mind,
@@ -536,6 +547,7 @@ impl ComponentKind {
             Self::Wheel => "wheel",
             Self::Ragdoll => "ragdoll",
             Self::ParentJoint => "parent-joint",
+            Self::Grips => "grip",
             Self::Sequence => "sequence",
             Self::Spawn => "spawn",
             Self::Mind => "mind",
@@ -568,6 +580,8 @@ pub struct Components {
     pub ragdoll: Option<Ragdoll>,
     /// A joint in the model of its parent that it hangs on, instead of the parent as a whole.
     pub parent_joint: Option<String>,
+    /// Where the hands of whoever carries it go.
+    pub grips: Option<Grips>,
     pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,

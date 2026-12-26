@@ -9,8 +9,8 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 KINDS = {".glb": ("model", "models"), ".luau": ("script", "scripts"), ".bsfx": ("effect", "effects"),
-         ".bsdecal": ("decal", "decals"), ".bsmind": ("mind", "minds"),
-         ".wav": ("sound", "sounds"), ".bsbank": ("sound-bank", "audio"), ".bsanim": ("animation", "models"),
+         ".bsdecal": ("decal", "decals"), ".bsmind": ("mind", "minds"), ".wav": ("sound", "sounds"),
+         ".ogg": ("sound", "sounds"), ".bsbank": ("sound-bank", "audio"), ".bsanim": ("animation", "models"),
          ".jpg": ("texture", "textures"), ".png": ("texture", "textures")}
 
 

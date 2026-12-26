@@ -15,7 +15,7 @@ const NEAR: f32 = 0.02;
 const FAR: f32 = 1e5;
 
 impl LevelEditor {
-    /// The level as it is now, dragged objects included. `None` for a view
+    /// The level as it is now, dragged objects and what a cutscene does included. `None` for a view
     /// without perspective, which pictures cannot have.
     pub fn picture(&self, view: &View) -> Option<Picture<'_>> {
         let Lens::Perspective { fov_y } = view.lens() else {
@@ -32,14 +32,21 @@ impl LevelEditor {
         let mut lights = Vec::new();
         for entity in self.objects() {
             let (model, light) = (self.model(entity), self.light(entity));
-            if model.is_none() && light.is_none() {
+            if (model.is_none() && light.is_none()) || self.is_unseen(entity) {
                 continue;
             }
             let at = self.world(entity);
+            let look = self.look(entity);
             if let Some(model) = model {
-                models.push(ShownModel::new(entity, &model.asset, rows(at.to_mat4())));
+                let posed = self.acted(entity).and_then(|acted| acted.pose.as_ref());
+                let mut shown = ShownModel::new(entity, &model.asset, rows(at.to_mat4()));
+                shown.pose = posed.map(|posed| posed.shown.clone());
+                if let Some(look) = look {
+                    (shown.tint, shown.glow) = (look.tint, look.glow);
+                }
+                models.push(shown);
             }
-            if let Some(light) = light {
+            if let Some(light) = light.filter(|_| look.is_none_or(|look| look.lit)) {
                 lights.push(ShownLight {
                     entity: Some(entity),
                     kind: light.kind,

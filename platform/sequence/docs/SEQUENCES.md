@@ -39,21 +39,39 @@ goes on from there:
 | `"linear"` | Goes straight to the next key |
 | `"hold"` | Stays, and jumps at the next key |
 | `[a, b, c, d]` | Goes by handles: it arrives with a slope of `a` in values per second, by a handle that reaches over the share `b` of the time to the key before, and leaves with `c` and `d`. A third is the usual reach |
+| `[a, b, "linear"]`, `[a, b, "hold"]` | Arrives by such a handle, and then goes straight on or stays |
+
+A curve can go on past its keys. It is written with them as `keys`, and with `before` and `after`:
+
+```json
+{ "keys": [[0, 1], [0.5, 0, "hold"], [0.6, 1]], "after": "again" }
+```
+
+| `before`, `after` | The curve |
+|---|---|
+| `stay` | Has the value of the last key, as usual |
+| `on` | Goes straight on, the way it goes at that key |
+| `again` | Begins again and again |
+| `further` | Begins again and again, each time from where it was |
+| `mirror` | Goes back and forth |
 
 ## The sequence
 
 | Field | Meaning |
 |---|---|
 | `length` | Seconds |
+| `frames` | Frames per second that it is made in, usually 30. Editors snap to them, the game shows as many as it can |
 | `ends` | `back`: everything is as it was before. `stay`: everything stays as at the end. `again`: from the beginning |
 | `roles` | Who takes part |
 | `cuts` | `at`, `camera` is the role whose camera shows from then on, or none for that of the game. In `blend` seconds the view goes over |
-| `sounds` | `at`, `sound` is a file. `event` for one of a sound bank, `from` is a role, `volume`, `length` with `fade` ends it early |
+| `sounds` | `at`, `sound` is a file. `event` for one of a sound bank, `from` is a role, `start` is where in the sound it begins, `volume`, `length` with `fade` ends it early |
 | `marks` | `at`, `name` is an event for scripts, `to` a role that hears it too. `always` also when it is skipped |
 | `lines` | `at`, `length`, `text` on the screen, and `who` says it |
 | `shots` | `at`, `length`, `sequence` is another file that plays then, from its time `start` and with `speed` |
-| `fade`, `fade_color` | How much of the picture is covered, from 0 to 1, and by which colour |
+| `fade`, `fade_color` | How much of the picture is covered, from 0 to 1, and by which colour: red, green and blue from 0 to 1 as in colour codes |
 | `bars` | How much of the picture's height the black bars take together |
+| `off` | Tracks that are left out: `cuts`, `shots`, `sounds`, `marks`, `lines`, `fade`, `bars` |
+| `locked`, `notes` | For editors only: tracks that are not to be changed, and remarks with `at`, `text` and `color` |
 
 Files are named from the folder that the sequence is in.
 
@@ -68,8 +86,10 @@ axis, clip and value.
 | `spawn` | A prefab to make when nobody does |
 | `position`, `turn`, `size` | Three curves each, next to what the sequence belongs to. `turn` is in degrees around x, y and z, and can be more than a whole turn. An axis without keys stays as it was when the sequence took over |
 | `holds` | From `at`, for `length` seconds, it moves along with the role `to`, or with a `joint` of its figure. Its position is next to that |
-| `clips` | From `at`, for `length` seconds, the figure plays `clip`, of its own model or of `file`. `start` is where in the clip it begins, and it can have a `speed` and be `looping`. `blend_in` and `blend_out` are the seconds in which it takes over from what the figure does otherwise. Where two clips overlap, one goes over into the other |
-| `values` | `of` names something that changes, with one curve for a number and three for a colour |
+| `clips` | From `at`, for `length` seconds, the figure plays `clip`, of its own model or of `file`. `start` is where in the clip it begins, and it can have a `speed` and be `looping`. `blend_in` and `blend_out` are the seconds in which it takes over from what the figure does otherwise. Where two clips overlap, one goes over into the other: `blend` of the one that comes is `soft`, `even`, `early` or `late`. `before` and `after` say what the figure does from the clip before and up to the next one: `nothing` of its own, `stay` as at the edge of the clip, or `on`, with the clip going on. It goes over into the next clip in the `blend_in` of that one then |
+| `values` | `of` names something that changes, with one curve for a number and three for a colour. It can be `off` or `locked` |
+| `off` | Tracks that are left out: `all`, `position`, `turn`, `size`, `holds`, `clips` |
+| `locked`, `folder`, `color` | For editors only: tracks that are not to be changed, the folder it is shown in, such as `Crowd/Left`, and its colour there |
 
 ## Values
 
