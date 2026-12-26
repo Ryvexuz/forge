@@ -446,16 +446,18 @@ fn wind_moves_grass_and_plants_without_a_blur() {
         ..Frame::new(view(0.0), day())
     };
     let truth = truth(&mut scene, &frame(30));
-    add_up(&mut scene, 1.0);
-    let moving = clip(&mut scene, 31, |scene, i| shot(scene, &frame(i)));
-    scene
-        .renderer_mut()
-        .set_quality(quality(Smoothing::Samples));
-    let samples = shot(&mut scene, &frame(30));
-    let [moving, samples] = [moving, samples].map(|image| apart(&image, &truth));
-    println!("{moving} in the wind, {samples} with samples");
-    // At full size one sample for each pixel comes close to four, though all of it moves.
-    assert!(moving < 1.15 * samples, "{moving} {samples}");
+    // Where all of it moves, little adds up. At full size four samples for each pixel are better then,
+    // and at the smaller ones that pictures are drawn at in practice they are not.
+    for (scale, most) in [(1.0, 1.3), (0.77, 0.95), (0.6, 0.9)] {
+        add_up(&mut scene, scale);
+        let moving = clip(&mut scene, 31, |scene, i| shot(scene, &frame(i)));
+        let renderer = scene.renderer_mut();
+        renderer.set_quality(quality(Smoothing::Samples));
+        let samples = shot(&mut scene, &frame(30));
+        let [moving, samples] = [moving, samples].map(|image| apart(&image, &truth));
+        println!("{scale}: {moving} in the wind, {samples} with samples");
+        assert!(moving < most * samples, "{scale}: {moving} {samples}");
+    }
 }
 
 #[test]

@@ -59,6 +59,7 @@ fn fs_past(in: Quad) -> Past {
     var mean = vec3<f32>(0.0);
     var square = vec3<f32>(0.0);
     var light: array<f32, 9>;
+    var depths: array<f32, 9>;
     for (var i = 0; i < 9; i = i + 1) {
         let p = clamp(pixel + vec2<i32>(i % 3, i / 3) - 1, vec2<i32>(0), limit);
         let d = textureLoad(depth, p, 0);
@@ -68,6 +69,7 @@ fn fs_past(in: Quad) -> Past {
         }
         let c = split(compressed(textureLoad(color, p, 0).rgb));
         light[i] = c.x;
+        depths[i] = d;
         low = min(low, c);
         high = max(high, c);
         mean = mean + c / 9.0;
@@ -104,6 +106,7 @@ fn fs_past(in: Quad) -> Past {
     let back = in.uv - g.shift.xy * vec2<f32>(0.5, -0.5) - way;
     let before = textureSampleLevel(was_range, smoothly, back, 0.0).rg;
     var keep = 0.0;
+    var clear = 0.0;
     if (g.past.z > 0.5 && clip.w > 0.0 && all(back >= vec2<f32>(0.0)) && all(back <= vec2<f32>(1.0))) {
         // Something else was in front of it.
         let far = farthest_around(back);
@@ -118,7 +121,8 @@ fn fs_past(in: Quad) -> Past {
         if (all(textureDimensions(solid) == textureDimensions(color))) {
             let gap = abs(compressed(textureLoad(color, pixel, 0).rgb)
                 - compressed(textureLoad(solid, pixel, 0).rgb));
-            keep = keep * (1.0 - 0.9 * smoothstep(0.02, 0.2, max(gap.r, max(gap.g, gap.b))));
+            clear = smoothstep(0.02, 0.2, max(gap.r, max(gap.g, gap.b)));
+            keep = keep * (1.0 - 0.9 * clear);
         }
     }
     // What a thin thing leaves in one picture stays allowed until the samples meet it again. Not so when
@@ -131,15 +135,18 @@ fn fs_past(in: Quad) -> Past {
     // Its own, for next to a thin thing that the next sample misses nothing has been hidden.
     keep = keep * (1.0 - 0.6 * clamp(2.0 * parted - 0.5, 0.0, 1.0));
     out.way = vec4<f32>(way, keep, select(FAR, min(distance_of(own_depth), FAR), own_depth > 0.0));
-    // Thin is what differs from both of its sides the same way. The edge of a shadow does not, and what
-    // it passes over takes on the new light at once.
+    // Thin is what is nearer than both of its sides and differs from them the same way. The edge of a
+    // shadow is not, and neither is what a flash lights for a moment. That takes on the new light at once.
     var thin = vec2<f32>(0.0);
     for (var i = 0; i < 4; i = i + 1) {
         let a = light[i];
         let b = light[8 - i];
-        thin = max(thin, vec2<f32>(min(a, b) - light[4], light[4] - max(a, b)));
+        if (depths[4] > 1.002 * max(depths[i], depths[8 - i])) {
+            thin = max(thin, vec2<f32>(min(a, b) - light[4], light[4] - max(a, b)));
+        }
     }
-    thin = max(thin, before * (1.0 - fades));
+    // A spark is thin too, but is gone from here in the next picture.
+    thin = max(thin * (1.0 - clear), before * (1.0 - fades));
     out.range = vec4<f32>(thin, 0.0, 1.0);
 
     let spread = sqrt(max(square - mean * mean, vec3<f32>(0.0))) * WIDE;

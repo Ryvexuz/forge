@@ -7,7 +7,7 @@ use super::{Vec3, dot, sub};
 
 /// What the textures of all surfaces are finer by than one sample for each pixel asks for, in levels:
 /// samples in several places show more than one does.
-const FINER: f32 = 0.7;
+const FINER: f32 = 0.3;
 /// A camera that turns this far from one picture to the next has jumped, and one that goes this far.
 const TURNED: f32 = 0.7;
 const JUMPED_M: f32 = 12.0;

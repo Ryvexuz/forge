@@ -78,8 +78,16 @@ fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
         count = min(before.a * MOST, mix(MOST, MOVING, moves)) * found.z;
     }
 
-    // The four samples around it. Their weights end where the next one takes over. With nothing to add
-    // to they have to fill the pixels between them.
+    let low = unboxed(textureLoad(least, pixel, 0).rgb);
+    let high = unboxed(textureLoad(most, pixel, 0).rgb);
+    let held = split(before.rgb);
+    let kept = clamp(held, low, high);
+    // What had to give way says that the rest is not worth much either.
+    let gone = length(held - kept) / (0.3 * length(high - low) + 0.02);
+    count = count * mix(1.0, 0.1, clamp(gone, 0.0, 1.0));
+
+    // The four samples around it. Their weights end where the next one takes over. The less there is to
+    // add to, the more they have to fill the pixels between them, or a grid stays of what has gone.
     let sharp = SHARE * mix(1.0, grow * grow, clamp(count * 0.5, 0.0, 1.0));
     let corner = vec2<i32>(floor(place - 0.5));
     let f = place - 0.5 - vec2<f32>(corner);
@@ -96,15 +104,7 @@ fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
         return vec4<f32>(expanded(joined(fresh)), 1.0 / MOST);
     }
 
-    let low = unboxed(textureLoad(least, pixel, 0).rgb);
-    let high = unboxed(textureLoad(most, pixel, 0).rgb);
-    let held = split(before.rgb);
-    let kept = clamp(held, low, high);
-    // What had to give way says that the rest is not worth much either.
-    let gone = length(held - kept) / (0.3 * length(high - low) + 0.02);
-    count = count * mix(1.0, 0.1, clamp(gone, 0.0, 1.0));
-
-    let share = max(pow((1.0 - off.x * off.x) * (1.0 - off.y * off.y), SHARE * grow * grow), 0.02);
+    let share = max(pow((1.0 - off.x * off.x) * (1.0 - off.y * off.y), sharp), 0.02);
     let blended = mix(kept, fresh, share / (count + share));
     return vec4<f32>(expanded(joined(blended)), min(count + share, MOST) / MOST);
 }
