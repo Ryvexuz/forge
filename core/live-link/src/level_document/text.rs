@@ -103,6 +103,12 @@ impl Writer {
                 }
                 None => {}
             }
+            for (part, asset) in &model.materials {
+                let _ = write!(line, " material {asset}");
+                if !part.is_empty() {
+                    let _ = write!(line, " on {}", quoted(part));
+                }
+            }
             self.line(&line);
         }
         if let Some(collider) = &c.collider {
@@ -827,6 +833,22 @@ fn breakable(line: &mut Line<'_>) -> Read<Breakable> {
     Ok(out)
 }
 
+/// The materials that a model wears in place of its own.
+fn materials(line: &mut Line<'_>) -> Read<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    while line.take("material") {
+        let asset = line.name("a material asset")?;
+        let part = match line.take("on") {
+            true => line.text("the name of a material of the model")?,
+            false => String::new(),
+        };
+        if out.insert(part, asset).is_some() {
+            return Err(line.error("the model has two materials for the same part".to_owned()));
+        }
+    }
+    Ok(out)
+}
+
 /// Reads one component line. Returns `false` if `key` is no component.
 fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
     match key {
@@ -838,6 +860,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                     Some(_) => Some(Animation::Graph(line.name("an animation asset")?)),
                     None => None,
                 },
+                materials: materials(line)?,
             });
         }
         "collider" => c.collider = Some(collider(line)?),

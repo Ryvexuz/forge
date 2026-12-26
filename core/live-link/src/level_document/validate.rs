@@ -311,6 +311,12 @@ impl LevelDocument {
                 }
                 None => {}
             }
+            for (part, material) in &model.materials {
+                self.check_asset(at, material, AssetKind::Material)?;
+                if !part.is_empty() {
+                    display_name(part)?;
+                }
+            }
         }
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;

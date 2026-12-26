@@ -595,6 +595,20 @@ pub struct Model {
     pub asset: String,
     /// How it moves from the start.
     pub animation: Option<Animation>,
+    /// Assets that take the place of its own materials, by the name of the material in the file. The
+    /// one under `""` is on all that are not named.
+    pub materials: BTreeMap<String, String>,
+}
+
+impl Model {
+    /// One as it is in its file, that does not move.
+    pub fn new(asset: impl Into<String>) -> Self {
+        Self {
+            asset: asset.into(),
+            animation: None,
+            materials: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
