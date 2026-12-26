@@ -7,6 +7,8 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use live_link::level_document::GroundLayer;
+
 use crate::net::{Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 use crate::runtime::Event;
 use crate::value::ScriptValue;
@@ -322,6 +324,11 @@ pub trait GameHost {
 
     /// The nearest hit.
     fn raycast(&self, ray: Ray) -> Option<RayHit>;
+    /// The layer that is most of the ground at a place. With `of` only if the place is where
+    /// something touched that entity, and the entity is the ground.
+    fn ground_material(&self, _at: Vec3, _of: Option<EntityId>) -> Option<GroundLayer> {
+        None
+    }
 
     /// Returns a handle for [`GameHost::stop_sound`].
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String>;

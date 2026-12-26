@@ -89,11 +89,11 @@ out: `speed is {entity.velocity}`. Shift+F6 or **Pause in Script** stops at what
 A game that is played in the level editor stops in that line, in the middle of its step, and the
 editor goes on: it shows the line, and under Debugger who called whom, the locals, what is declared
 around the function, and the global names of the script. Tables and entities unfold. A double click
-or F2 on a value changes it: what is typed is an expression, such as `health / 2`. Settings
-can be changed that way too, though scripts only read them. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes on, F10 goes to the next
-line, F11 into a function that is called there and Shift+F11 out of the one it is in. Shift+F5 ends
-the game. **Stop at Errors** stops where a script is about to fail. Tasks and modules stop like
-everything else.
+or F2 on a value changes it: what is typed is an expression, such as `health / 2`. Settings can be
+changed that way too, though scripts only read them. The pointer over a name tells what it is worth
+now, and expressions can be watched. F5 goes on, F10 goes to the next line, F11 into a function that
+is called there and Shift+F11 out of the one it is in. Shift+F5 ends the game. **Stop at Errors**
+stops where a script is about to fail. Tasks and modules stop like everything else.
 
 While the game runs, or with **Breakpoints** pressed, the panel lists all breakpoints, with how often
 scripts came by. A tick switches one off without losing it. Studio keeps them for the next time, also
@@ -550,6 +550,29 @@ end
   It is nil for a vehicle that somebody else drives far away, of which the server only says where it is.
 
 `headless::HeadlessGame` has no joints and no vehicles.
+
+## Ground
+
+What the ground is like to touch belongs to its layers in the level: friction and bounce for whatever
+lies and rolls on it, grip for tyres, the sounds of steps and hits, and an effect for what flies up.
+The physics follow the first three by themselves. The rest is for scripts, which find it as `material`
+where a ray, a wheel or a blow meets the ground:
+
+```lua
+local hit = world.raycast(from, way, 50)
+local ground = hit and hit.material
+if ground and ground.dust then
+    effects.play(ground.dust, { at = hit.point, direction = hit.normal })
+end
+```
+
+`on_collision` has it in its `hit`, every row of `entity:wheels()` has it, and
+`world.ground_material(entity.position)` tells what a figure walks on, for the sound of its steps. It is
+nil on anything else, such as a wall or a tree, and on ground without layers. Where layers mix, it is the
+one with the largest share, while friction, bounce and grip are mixed in the physics. The name of the
+layer is there as well, for whatever else a game wants to know about it.
+
+Figures walk everywhere alike: a character does not slide on ice unless a script lets it.
 
 ## Falling down
 

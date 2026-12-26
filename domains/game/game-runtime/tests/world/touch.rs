@@ -1,0 +1,186 @@
+//! What the ground is like to touch: how things slide on it, and what scripts hear about it.
+
+use foundation::vec::Vec3;
+use game_runtime::world::Game;
+use game_script::{EntityId, GameHost as _, JointHost as _, Pedals};
+use live_link::land::Land;
+
+use crate::joints::CAR;
+use crate::support::{Folder, position, start, wait};
+
+/// Grass on the left, ice on the right. The sounds are events, which nobody has to have recorded.
+const LAYERS: &str = "  layer Grass step rustle hit thud\n  \
+                      layer Ice friction 0.02 grip 0.1 step crunch\n";
+const MIX: &str = "  heights 2 2\n  row 0 0 0\n  row 1 0 0\n  mix 4 2\n  \
+                   mix-row 0 ff00ff0000ff00ff\n  mix-row 1 ff00ff0000ff00ff\n";
+const SAYS: &str = r#"
+local function told(ground)
+    return ground and `{ground.name} {ground.step} {ground.hit} {ground.dust} {ground.grip}`
+end
+function start()
+    local down = vector.create(0, -1, 0)
+    for _, x in { -60, 60 } do
+        local hit = world.raycast(vector.create(x, 5, 30), down, 10)
+        print(hit and told(hit.material), told(world.ground_material(vector.create(x, 80, 30))))
+    end
+    local hit = world.raycast(vector.create(-60, 5, 0), down, 10)
+    print(hit.entity.name, hit.material, world.ground_material(vector.create(900, 0, 0)))
+end
+"#;
+const HITS: &str = r#"
+function on_collision(other, hit)
+    print(entity.name, other.name, hit.material and hit.material.name)
+end
+"#;
+const TYRES: &str = r#"
+function on_event()
+    local names = {}
+    for _, wheel in entity:wheels() do table.insert(names, wheel.material and wheel.material.name or "-") end
+    print(table.concat(names, " "))
+end
+"#;
+
+const BANK: &str = r#"{
+  "format": "sound-bank", "version": 1,
+  "events": { "rustle": { "sound": "tick.wav" }, "thud": { "sound": "tick.wav" }, "crunch": { "sound": "tick.wav" } }
+}"#;
+
+/// `ground` are the lines of the terrain.
+fn level(folder: &Folder, ground: &str, file: Option<&str>, body: &str) -> Game {
+    for (name, text) in [("says", SAYS), ("hits", HITS), ("driver", TYRES)] {
+        folder.write(&format!("{name}.luau"), text.as_bytes());
+    }
+    folder.write("ground.bsbank", BANK.as_bytes());
+    let silence = mediaio::wav::encode_pcm16_wav_bytes(48_000, &[0; 480]);
+    folder.write("tick.wav", &silence);
+    let mut files = vec![
+        ("says", "says.luau"),
+        ("hits", "hits.luau"),
+        ("driver", "driver.luau"),
+        ("ground", "ground.bsbank"),
+        ("tick", "tick.wav"),
+    ];
+    files.extend(file.map(|file| ("wide", file)));
+    let body = format!("terrain\n{ground}{body}");
+    start(&folder.level("touch", &files, &body))
+}
+
+fn said(game: &mut Game) -> Vec<String> {
+    let log = game.world_mut().take_log().into_iter();
+    log.map(|(_, line)| {
+        line.split_once(": ")
+            .map_or(line.clone(), |(_, text)| text.to_owned())
+    })
+    .collect()
+}
+
+fn block(id: EntityId, x: f32, y: f32) -> String {
+    format!(
+        "entity {id} \"Block {id}\"\n  position {x} {y} 0\n  \
+         collider box 0.6 0.4 0.6 dynamic 5 friction 0.5\n  script hits\n"
+    )
+}
+
+/// How far a block slides from 5 m/s.
+fn slide(game: &mut Game, id: EntityId) -> f32 {
+    let from = position(game, &format!("Block {id}"));
+    let push = Vec3::new(0.0, 0.0, 5.0);
+    game.world_mut().set_velocity(id, push).unwrap();
+    wait(game, 240);
+    (position(game, &format!("Block {id}")) - from).z
+}
+
+/// By the friction of both, which is their mean.
+fn wanted(friction: f32) -> f32 {
+    25.0 / (2.0 * 9.81 * (friction + 0.5) * 0.5)
+}
+
+#[test]
+fn things_slide_and_scripts_hear_by_the_layer_below() {
+    let folder = Folder::new("touch-small");
+    let (left, right) = (block(1, -80.0, 0.5), block(2, 80.0, 0.5));
+    let rest = "entity 5 \"Slab\"\n  position -60 1 0\n  collider box 2 0.2 2 static\n\
+                entity 6 \"Says\"\n  script says\n";
+    let ground = format!("  size 240\n{LAYERS}{MIX}");
+    let mut game = level(&folder, &ground, None, &format!("{left}{right}{rest}"));
+    wait(&mut game, 30);
+    let mut heard = said(&mut game);
+    let hits = heard.split_off(3);
+    assert_eq!(
+        heard,
+        [
+            "Grass rustle thud nil 1 Grass rustle thud nil 1",
+            "Ice crunch nil nil 0.10000000149011612 Ice crunch nil nil 0.10000000149011612",
+            "Slab nil nil"
+        ]
+    );
+    assert_eq!(hits, ["Block 1 Terrain Grass", "Block 2 Terrain Ice"]);
+    for (id, friction) in [(1, 0.5), (2, 0.02)] {
+        let (way, wanted) = (slide(&mut game, id), wanted(friction));
+        assert!(
+            (way - wanted).abs() < wanted * 0.06,
+            "{way} m, not {wanted}"
+        );
+    }
+}
+
+#[test]
+fn a_car_brakes_badly_on_ice() {
+    let folder = Folder::new("touch-car");
+    let ground = format!("  size 1200\n{LAYERS}{MIX}");
+    let way = [-400, 400].map(|x| {
+        let car = CAR.replacen("position 0 0.75 0", &format!("position {x} 0.75 0"), 1);
+        let mut game = level(&folder, &ground, None, &car);
+        wait(&mut game, 60);
+        let ask = game_script::Event {
+            name: "ask".to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        };
+        game.send_event(Some(1), ask);
+        let ahead = Vec3::new(0.0, 0.0, -8.0);
+        game.world_mut().set_velocity(1, ahead).unwrap();
+        let stop = Pedals {
+            brake: 1.0,
+            ..Pedals::default()
+        };
+        game.world_mut().drive(1, stop).unwrap();
+        let from = position(&game, "Car").z;
+        wait(&mut game, 60 * 15);
+        (said(&mut game), from - position(&game, "Car").z)
+    });
+    println!("{way:?}");
+    assert_eq!(way[0].0, ["Grass Grass Grass Grass"]);
+    assert_eq!(way[1].0, ["Ice Ice Ice Ice"]);
+    // 8 m/s, on tyres that hold 1.2 g on the grass and a tenth of that on the ice.
+    assert!((2.5..4.5).contains(&way[0].1), "{way:?}");
+    assert!((22.0..40.0).contains(&way[1].1), "{way:?}");
+}
+
+#[test]
+fn large_ground_is_like_its_layers_too() {
+    let folder = Folder::new("touch-wide");
+    let path = folder.0.join("wide.land");
+    let made = Land::build(&path, 4, 2, 2, |column, _, to| {
+        if column > 256 {
+            to.shares.copy_from_slice(&[0, 255]);
+        }
+    });
+    made.unwrap();
+    let eye = "entity 9 \"Eye\"\n  position 0 5 0\n  camera fov 60 near 0.1 far 500 active\n";
+    let blocks = format!("{}{}{eye}", block(1, -20.0, 0.5), block(2, 20.0, 0.5));
+    let ground = format!("  size 512\n  file wide\n{LAYERS}");
+    let mut game = level(&folder, &ground, Some("wide.land"), &blocks);
+    wait(&mut game, 30);
+    let mut heard = said(&mut game);
+    heard.sort();
+    assert_eq!(heard, ["Block 1 Terrain Grass", "Block 2 Terrain Ice"]);
+    for (id, friction) in [(1, 0.5), (2, 0.02)] {
+        let (way, wanted) = (slide(&mut game, id), wanted(friction));
+        assert!(
+            (way - wanted).abs() < wanted * 0.06,
+            "{way} m, not {wanted}"
+        );
+    }
+}

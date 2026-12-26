@@ -65,6 +65,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod touch;
 mod vehicles;
 mod walk;
 mod window;
@@ -75,8 +76,8 @@ pub use bank::{
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
 pub use costs::{CostReport, LongStep};
-pub use decals::{LoadedDecal, ShownDecal, ShownTrack, hung};
 pub use cover::CoverScreen;
+pub use decals::{LoadedDecal, ShownDecal, ShownTrack, hung};
 pub use effects::{LoadedEffect, Surroundings, air, place_of, tuning_of};
 pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};

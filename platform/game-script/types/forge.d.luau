@@ -245,13 +245,34 @@ export type Wheel = {
 	position: vector?,
 	normal: vector?,
 	ground: Entity?,
+	material: GroundMaterial?,
 	-- Newtons.
 	load: number,
 	-- Metres per second at which its tyre slides.
 	slides_along: number,
 	slides_across: number,
 }
-export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
+export type RayHit = {
+	entity: Entity,
+	point: vector,
+	normal: vector,
+	distance: number,
+	-- Of the ground, if it hit that.
+	material: GroundMaterial?,
+}
+-- A layer of the ground, as the level describes it. Where layers mix, it is the one there is most of.
+export type GroundMaterial = {
+	name: string,
+	friction: number,
+	bounce: number,
+	-- How well tyres hold, 1 as on a dry road.
+	grip: number,
+	-- What a foot sounds like on it, and what hits it, for audio.play.
+	step: string?,
+	hit: string?,
+	-- The effect of what flies up, for effects.play.
+	dust: string?,
+}
 -- `limb` is the name of its joint.
 export type LimbHit = { limb: string, point: vector, normal: vector, distance: number }
 export type Break = {
@@ -265,7 +286,13 @@ export type Break = {
 	-- "impact", "blast", "script", or "load" if it could not carry itself.
 	cause: string,
 }
-export type Hit = { point: vector, normal: vector, impulse: number }
+export type Hit = {
+	point: vector,
+	normal: vector,
+	impulse: number,
+	-- Of the ground, if it hit that.
+	material: GroundMaterial?,
+}
 
 -- The entity this script belongs to.
 declare entity: Entity
@@ -313,6 +340,9 @@ declare world: {
 	broadcast: (name: string, data: any?) -> (),
 	-- The nearest solid thing. Skips `ignore` and its children.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- The layer of the ground at a place, however far above or below it. Nil without layers, beside
+	-- the ground and in a hole.
+	ground_material: (at: vector) -> GroundMaterial?,
 	-- An explosion. Breaks what is breakable within `radius` metres with up to `impulse` newton
 	-- seconds, and throws what is loose outwards at up to `speed` metres per second, usually 10.
 	blast: (at: vector, radius: number, impulse: number, speed: number?) -> (),

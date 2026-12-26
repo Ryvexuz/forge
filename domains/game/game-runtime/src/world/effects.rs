@@ -285,7 +285,7 @@ impl Surroundings {
     ) -> Result<Self, String> {
         let mut bodies = Bodies::new(Vec3::ZERO, 0)?;
         if let Some(ground) = ground {
-            bodies.add_ground(TERRAIN_ENTITY, ground)?;
+            bodies.add_ground(TERRAIN_ENTITY, ground, None)?;
         } else {
             bodies.add_wide_ground(TERRAIN_ENTITY)?;
             bodies.change_ground(TERRAIN_ENTITY, &[], &around.tiles())?;
