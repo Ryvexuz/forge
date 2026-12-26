@@ -269,6 +269,10 @@ impl LevelDocument {
         at_least_zero("sky colour", &world.sky.top)?;
         at_least_zero("sky colour", &world.sky.horizon)?;
         at_least_zero("sky ambient", &[world.sky.ambient])?;
+        at_least_zero("bounce", &[world.sky.bounce])?;
+        if world.sky.bounce > 1.0 {
+            return Err(range("bounce is a share from 0 to 1"));
+        }
         if let Some(texture) = &world.sky.texture {
             self.check_asset("the sky", texture, AssetKind::Texture)?;
         }

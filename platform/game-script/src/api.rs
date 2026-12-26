@@ -1466,3 +1466,71 @@ fn declared(
         _ => fail(format_args!("{what} needs a table with text keys")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
+    use mlua::{Function, Lua, Variadic, ffi};
+
+    use super::{Table, Value, entity, register_entity};
+    use crate::shared::Shared;
+    use crate::{ScriptLimits, TYPE_DEFINITIONS};
+
+    /// The names in the tables that a function of the metatable of entities looks in. Asking an
+    /// entity itself only tells whether it has a name that is known already.
+    fn names(lua: &Lua, find: Function) -> BTreeSet<String> {
+        // SAFETY: the closure only pushes what the function at place 1 holds, one value for each
+        // name that is not null, onto a stack that was checked for them. Nothing in it unwinds or
+        // needs dropping.
+        let held: Variadic<Value> = unsafe {
+            lua.exec_raw(find, |state| {
+                ffi::luaL_checkstack(state, 260, std::ptr::null());
+                // A function holds 255 values at most.
+                for n in 1..=255 {
+                    if ffi::lua_getupvalue(state, 1, n).is_null() {
+                        break;
+                    }
+                }
+                ffi::lua_remove(state, 1);
+            })
+        }
+        .unwrap();
+        let tables = held.iter().filter_map(Value::as_table);
+        tables
+            .flat_map(Table::pairs::<String, Value>)
+            .map(|pair| pair.unwrap().0)
+            .collect()
+    }
+
+    #[test]
+    fn everything_that_entities_have_is_declared() {
+        let lua = Lua::new();
+        let shared = Rc::new(Shared::new(ScriptLimits::default()));
+        register_entity(&lua, &shared).unwrap();
+        let meta = entity(&lua, 1).unwrap().metatable().unwrap();
+        let read = names(&lua, meta.get("__index").unwrap());
+        let written = names(&lua, meta.get("__newindex").unwrap());
+        // One field, one method and one that can be set, so the lists are what they should be.
+        assert!(
+            read.contains("valid") && read.contains("walk_to"),
+            "{read:?}"
+        );
+        assert!(written.contains("velocity"), "{written:?}");
+
+        let mut lines = TYPE_DEFINITIONS.lines();
+        assert!(lines.any(|line| line == "declare extern type Entity with"));
+        let declared: BTreeSet<String> = lines
+            .take_while(|line| *line != "end")
+            .filter_map(|line| line.strip_prefix('\t'))
+            .filter_map(|line| {
+                let line = line.strip_prefix("function ").unwrap_or(line);
+                let end = line.find(|c: char| c != '_' && !c.is_ascii_alphanumeric())?;
+                (end > 0).then(|| line[..end].to_owned())
+            })
+            .collect();
+        assert_eq!(read, declared);
+        assert_eq!(written.difference(&declared).count(), 0, "{written:?}");
+    }
+}

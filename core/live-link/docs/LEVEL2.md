@@ -28,6 +28,7 @@ world
   sky-top 0.18 0.36 0.72
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.3
+  bounce 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
 
@@ -61,7 +62,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
@@ -387,6 +388,12 @@ ones go without.
 A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as much light as they did
 where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
 painted from `sky-top` and `sky-horizon`.
+
+`bounce AMOUNT` from 0 to 1 lets surfaces pass light on to each other: 1 is as much as they do in the
+world, and without the line they pass on none. A room then gets light only through its windows and
+from its lamps, a red wall colours the floor next to it, and what glows lights what is around it.
+Nothing is prepared, so all of it follows when lamps, doors and the sun move. The quality `low`
+leaves it out. [How it works and what it costs](../../../platform/gpu/README.md#light-that-bounces).
 
 ## Ground
 

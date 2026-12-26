@@ -14,7 +14,8 @@ use game_editor::session::{NavShown, Session};
 use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::LogLevel;
 use live_link::level_document::{
-    AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID, Shape,
+    AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID,
+    Script, Shape,
 };
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
@@ -61,6 +62,7 @@ use messages::Messages;
 use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
+use script_screen::{Place, Scripts, Wish};
 use view::{Seen, ViewPanel};
 pub use wearing::Wearing;
 
@@ -177,6 +179,9 @@ pub struct LevelScreen {
     request: Option<Request>,
     playing: Option<Playing>,
     messages: Messages,
+    scripts: Scripts,
+    /// Scripts and places in them that the person came from.
+    trail: Vec<(String, Place)>,
     beside: Beside,
     staging: Staging,
     burning: Burning,
@@ -209,12 +214,17 @@ struct Panels<'a> {
     seen: Option<Seen>,
     playing: &'a mut Option<Playing>,
     messages: &'a mut Messages,
+    /// Where in a file the person wants to be.
+    place: Option<(String, Place)>,
     beside: &'a mut Beside,
+    scripts: &'a mut Scripts,
     staging: &'a mut Staging,
     /// The file whose panel somebody works in.
     active: Option<String>,
     /// Whether the game goes on after this frame.
     game: Result<bool, String>,
+    /// Whether the game was in front in this frame.
+    game_seen: bool,
 }
 
 impl DockContent for Panels<'_> {
@@ -227,7 +237,10 @@ impl DockContent for Panels<'_> {
             FILES => "Project Files".into(),
             PROPERTIES => "Properties".into(),
             GROUND => "Ground".into(),
-            MESSAGES => "Messages".into(),
+            MESSAGES => match self.messages.mistakes() {
+                0 => "Messages".into(),
+                many => format!("Messages ({many})"),
+            },
             VIEW if self.playing.is_some() => "Game".into(),
             _ => self.session.editor.level().name.clone(),
         }
@@ -242,6 +255,7 @@ impl DockContent for Panels<'_> {
             FILES => Icon::Folder,
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
+            MESSAGES if self.messages.mistakes() > 0 => Icon::Error,
             MESSAGES => Icon::Info,
             VIEW if self.playing.is_some() => Icon::Play,
             _ => Icon::Grid,
@@ -266,6 +280,7 @@ impl DockContent for Panels<'_> {
             let id = ui.make_persistent_id("game");
             self.view.measure(ui, ui.available_rect_before_wrap());
             self.game = playing.show(ui, id, self.picture, self.messages);
+            self.game_seen = true;
             return;
         }
         if panel == VIEW {
@@ -286,6 +301,7 @@ impl DockContent for Panels<'_> {
                 viewport: self.viewport,
                 staging: self.staging,
                 wearing: self.wearing,
+                scripts: self.scripts,
                 game: self.playing.as_ref().map(|playing| playing.game().0),
             };
             let active = self.active.as_deref() == Some(path);
@@ -317,7 +333,7 @@ impl DockContent for Panels<'_> {
                         Err(error) => self.problems.push(error),
                     }
                 }
-                MESSAGES => self.messages.show(ui),
+                MESSAGES => self.place = self.messages.show(ui),
                 _ => {}
             };
         });
@@ -328,6 +344,8 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            scripts: Scripts::new(session.root()),
+            trail: Vec::new(),
             hanging: Hanging::new(session.root()),
             wearing: Wearing::new(session.root()),
             staging: Staging::new(session.root()),
@@ -470,8 +488,26 @@ impl LevelScreen {
                     self.dock.open(if below { FILES } else { VIEW });
                 }
                 self.dock.open(&panel);
+                // Whoever opens a script wants to write, even while a game has the keyboard.
+                if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+                    script.focus();
+                }
             }
             Err(error) => self.toasts.push(ToastKind::Error, error),
+        }
+    }
+
+    /// Show a place in a file.
+    fn go_to(&mut self, path: &str, at: Place) {
+        if !path.ends_with(&format!(".{}", script_screen::ENDING)) {
+            // Settings, for example.
+            self.files.reveal(path);
+            self.dock.open(FILES);
+            return;
+        }
+        self.open_file(path);
+        if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+            script.go_to(at);
         }
     }
 
@@ -581,10 +617,13 @@ impl LevelScreen {
             seen: None,
             playing: &mut self.playing,
             messages: &mut self.messages,
+            place: None,
             beside: &mut self.beside,
+            scripts: &mut self.scripts,
             staging: &mut self.staging,
             active,
             game: Ok(true),
+            game_seen: false,
         };
         panels.beside.showing.clear();
         let closed = CentralPanel::default()
@@ -598,13 +637,20 @@ impl LevelScreen {
             brush,
             seen,
             game,
+            game_seen,
+            place,
             ..
         } = panels;
+        if let Some(playing) = self.playing.as_mut().filter(|_| !game_seen) {
+            // Another panel lies in front of it.
+            playing.lose_keyboard();
+        }
         let wanted = self.beside.after(&mut Level {
             session: &mut self.session,
             viewport: &mut self.viewport,
             staging: &mut self.staging,
             wearing: &self.wearing,
+            scripts: &mut self.scripts,
             game: None,
         });
         for path in wanted {
@@ -693,6 +739,23 @@ impl LevelScreen {
             self.pick(file, &ctx);
         }
 
+        if let Some((path, at)) = place {
+            self.go_to(&path, at);
+        }
+        for wish in self.beside.take_wishes() {
+            match wish {
+                (path, Wish::Show { path: to, at, from }) => {
+                    self.trail.push((path, from));
+                    self.go_to(&to, at);
+                }
+                (_, Wish::Back) => {
+                    if let Some((path, at)) = self.trail.pop() {
+                        self.go_to(&path, at);
+                    }
+                }
+            }
+        }
+
         picked.extend(self.palette.show(&ctx, &mut self.commands));
         picked.extend(self.toasts.show(&ctx));
         for id in picked {
@@ -714,6 +777,7 @@ impl LevelScreen {
         }
         self.staging.update(ctx, &mut self.session);
         self.watch_files(ctx);
+        self.watch_scripts(ctx);
         if self.session.loading() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -739,6 +803,28 @@ impl LevelScreen {
                 self.told = true;
                 self.question = Some(Question::Changed);
             }
+        }
+    }
+
+    /// Check scripts that changed, and give them to the game that runs.
+    fn watch_scripts(&mut self, ctx: &Context) {
+        let files = self.files.by_kind().get(&AssetKind::Script);
+        let files = files.map_or(&[][..], Vec::as_slice);
+        // Closed panels are the end of what was written there and not saved.
+        let open = |path: &str| self.beside.get(path).is_some();
+        self.scripts.close_others(open);
+        self.scripts.update(ctx, files);
+        let changed = self.scripts.take_changed();
+        if let Some(playing) = &mut self.playing {
+            playing.reload(self.session.root(), &changed, &mut self.messages);
+        }
+        if self.messages.follow(&self.scripts) {
+            let wrong = self.scripts.problems().keys().filter_map(|path| {
+                let text = self.scripts.in_short(path)?;
+                Some((path.clone(), text))
+            });
+            self.files.wrong = Arc::new(wrong.collect());
+            self.inspector.wrong = self.files.wrong.clone();
         }
     }
 
@@ -780,6 +866,7 @@ impl LevelScreen {
             ("new_graph", graphs::figure_of_selection(session).is_some()),
             ("edit_bank", bank_of_selection(session).is_some()),
             ("edit_effect", effect_of_selection(session).is_some()),
+            ("edit_script", script_of_selection(session).is_some()),
             ("edit_decal", decal_of_selection(session).is_some()),
             ("edit_material", material_of_selection(session).is_some()),
             ("edit_mind", thinking::of_selection(session).is_some()),
@@ -911,6 +998,11 @@ impl LevelScreen {
             1 => parts.push("1 file has a problem".to_owned()),
             many => parts.push(format!("{many} files have problems")),
         }
+        match self.messages.mistakes() {
+            0 => {}
+            1 => parts.push("1 mistake in scripts".to_owned()),
+            many => parts.push(format!("{many} mistakes in scripts")),
+        }
         if self.files.scanning() {
             parts.push("looking for files".to_owned());
         }
@@ -1026,6 +1118,11 @@ impl LevelScreen {
                     self.open_file(&path);
                 }
             }
+            "edit_script" => {
+                if let Some(path) = script_of_selection(&self.session) {
+                    self.open_file(&path);
+                }
+            }
             "edit_decal" => {
                 if let Some(path) = decal_of_selection(&self.session) {
                     self.open_file(&path);
@@ -1047,10 +1144,11 @@ impl LevelScreen {
                 }
             }
             "new_bank" | "new_effect" | "new_decal" | "new_material" | "new_mind" | "new_menu"
-            | "new_sequence" => {
+            | "new_script" | "new_sequence" => {
                 let new = match id {
                     "new_bank" => NEW_BANK,
                     "new_effect" => NEW_EFFECT,
+                    "new_script" => NEW_SCRIPT,
                     "new_decal" => NEW_DECAL,
                     "new_material" => NEW_MATERIAL,
                     "new_mind" => NEW_MIND,
@@ -1063,9 +1161,11 @@ impl LevelScreen {
                     .iter()
                     .filter_map(|kind| self.files.by_kind().get(kind));
                 let folder = others.find_map(|files| files.first()?.rsplit_once('/'));
-                let stem = folder.map_or(new.stem.to_owned(), |(folder, _)| {
-                    format!("{folder}/{}", new.stem)
-                });
+                let stem = match folder {
+                    Some((folder, _)) => format!("{folder}/{}", new.stem),
+                    None if id == "new_script" => format!("scripts/{}", new.stem),
+                    None => new.stem.to_owned(),
+                };
                 self.question = Some(Question::New {
                     name: beside::free_path(self.session.root(), &stem, new.ending),
                     new,
@@ -1163,6 +1263,7 @@ impl LevelScreen {
             viewport: &mut self.viewport,
             staging: &mut self.staging,
             wearing: &self.wearing,
+            scripts: &mut self.scripts,
             game: None,
         });
         let session = &mut self.session;
@@ -1199,6 +1300,8 @@ impl LevelScreen {
             self.toasts.push(ToastKind::Error, error);
             return;
         }
+        // The game that runs takes a script over in the next frame.
+        self.scripts.look_again();
         let assets = &self.session.editor.level().assets;
         if clean && assets.values().any(|asset| asset.path == path) {
             self.write(false, None);
@@ -1361,7 +1464,13 @@ impl LevelScreen {
                 match new_file(ctx, words, new.ending, name, problem.as_deref()) {
                     Named::Open(name) => self.question = Some(Question::New { new, name, problem }),
                     Named::Done(name, path) => match (new.create)(self.session.root(), &path) {
-                        Ok(()) => self.open_new(ctx, &path),
+                        Ok(()) => {
+                            self.open_new(ctx, &path);
+                            if new.ending == script_screen::ENDING {
+                                let done = give_script(&mut self.session, &path);
+                                self.report(done);
+                            }
+                        }
                         Err(error) => {
                             let problem = Some(error);
                             self.question = Some(Question::New { new, name, problem });
@@ -1531,6 +1640,40 @@ fn effect_of_selection(session: &Session) -> Option<String> {
     Some(inspector::asset_path(editor.level(), &effect.asset))
 }
 
+/// The script of the selected object.
+fn script_of_selection(session: &Session) -> Option<String> {
+    let editor = &session.editor;
+    let parts = editor.components(*editor.selection().first()?)?;
+    let script = parts.script.as_ref()?;
+    Some(inspector::asset_path(editor.level(), &script.asset))
+}
+
+/// Gives a new script to the selected objects that have none.
+fn give_script(session: &mut Session, path: &str) -> Result<(), EditError> {
+    let editor = &session.editor;
+    let free = |id: &u64| {
+        editor
+            .components(*id)
+            .is_some_and(|parts| parts.script.is_none())
+    };
+    let ids: Vec<u64> = editor.selection().iter().copied().filter(free).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let label = "New Script";
+    // One step, whose number nothing else uses.
+    let token = u64::MAX - editor.revision();
+    let asset = session.use_file(path, label, token)?;
+    let give = |_: u64, parts: &mut Components| {
+        parts.script = Some(Script {
+            asset: asset.clone(),
+            ..Script::default()
+        });
+    };
+    let done = (session.editor).change_components(label, Some(token), &ids, give);
+    done.map(|_| ())
+}
+
 /// The decal of the selected object.
 fn decal_of_selection(session: &Session) -> Option<String> {
     let editor = &session.editor;
@@ -1580,6 +1723,16 @@ const NEW_EFFECT: NewFile = NewFile {
     stem: "effect",
     near: &[AssetKind::Effect],
     create: effect_screen::create,
+};
+
+const NEW_SCRIPT: NewFile = NewFile {
+    title: "New Script",
+    button: "Make Script",
+    about: "It says what an object does. The selected object gets it, unless it has one already.",
+    ending: script_screen::ENDING,
+    stem: "script",
+    near: &[AssetKind::Script],
+    create: script_screen::create,
 };
 
 const NEW_DECAL: NewFile = NewFile {

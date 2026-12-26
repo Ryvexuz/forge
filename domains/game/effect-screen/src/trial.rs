@@ -96,7 +96,7 @@ impl Light {
                 top: dim(sky.top),
                 horizon: dim(sky.horizon),
                 ambient: sky.ambient * share,
-                texture: None,
+                ..sky
             },
             Sun {
                 intensity: sun.intensity * share,

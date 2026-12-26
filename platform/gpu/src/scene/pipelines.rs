@@ -127,8 +127,11 @@ impl Layouts {
         ];
         Self {
             caster: layout("light", &[uniform]),
-            frame: layout(
+            // Rays that look for bounced light read the same as what they light.
+            frame: self::layout(
+                device,
                 "frame",
+                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 &[
                     uniform,
                     filtering,
@@ -148,6 +151,11 @@ impl Layouts {
                     storage,
                     image(D2Array),
                     image(D2Array),
+                    image(D2Array),
+                    image(D2Array),
+                    image(D2Array),
+                    image(D2),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -331,7 +339,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 21] = [
+pub(super) const SHADERS: [(&str, &str); 24] = [
     (
         "scene",
         wgsl!(
@@ -339,6 +347,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
@@ -352,6 +361,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
@@ -367,6 +377,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
@@ -382,6 +393,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "puffs.wgsl"
         ),
@@ -476,6 +488,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "packed.wgsl",
@@ -495,6 +508,30 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
     (
         "surroundings",
         wgsl!("globals.wgsl", "air.wgsl", "surroundings.wgsl"),
+    ),
+    (
+        "trace",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "rays.wgsl",
+            "trace.wgsl"
+        ),
+    ),
+    ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
+    (
+        "nearby",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "nearby.wgsl"
+        ),
     ),
 ];
 
@@ -570,11 +607,11 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
-/// How a surface is drawn without decals, and with them.
+/// How a surface that the depth pass has is drawn without decals, and with them.
 fn with_and_without(recipe: &Recipe, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
-    [without::DECALS, 0].map(|without| {
+    [without::DECALS, 0].map(|lacks| {
         Recipe {
-            switches: &[("without", f64::from(without))],
+            switches: &[("without", f64::from(lacks | without::UNSEEN))],
             ..recipe.clone()
         }
         .build(device)
@@ -938,6 +975,10 @@ pub(super) mod without {
     /// Shadows whose edge widens with distance.
     pub const SOFT_EDGES: u32 = 2;
     pub const DECALS: u32 = 4;
+    pub const BOUNCE: u32 = 8;
+    /// Surfaces that are not in the depth pass, or not alone at their pixel. All others find their
+    /// bounced light where a pass has left it, and need not ask the probes.
+    pub const UNSEEN: u32 = 16;
 }
 
 impl ModelPipelines {
@@ -1012,7 +1053,10 @@ impl ModelPipelines {
 
     /// The key of the pipeline that has only what the picture needs.
     pub(super) fn fitted(&self, key: ModelKey) -> ModelKey {
-        let without = self.without.load(Ordering::Relaxed);
+        let mut without = self.without.load(Ordering::Relaxed);
+        if key.features & (BLENDED | THROUGH) == 0 {
+            without |= without::UNSEEN;
+        }
         ModelKey { without, ..key }
     }
 

@@ -39,6 +39,7 @@
 //! adapters, and the overlay stays at full size.
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
+mod bounce;
 mod capture;
 mod decals;
 mod describe;

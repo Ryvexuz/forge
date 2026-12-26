@@ -1,6 +1,6 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects, decals, materials, minds, menus and
-//! cutscenes.
+//! panel: animation graphs, sound banks, particle effects, decals, materials, minds, menus,
+//! scripts and cutscenes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,6 +16,7 @@ use material_screen::MaterialScreen;
 use menu_screen::{Available, MenuScreen};
 use mind_screen::MindScreen;
 use preview_stage::{Scene, Sheet};
+use script_screen::{ScriptScreen, Scripts, Wish};
 use sequence_screen::{Around, SequenceScreen};
 use sound_screen::{SoundScreen, Sounds};
 use studio_ui::{Icon, TextureId, Ui};
@@ -37,6 +38,7 @@ pub enum Editor {
     Material(Box<MaterialScreen>),
     Mind(Box<MindScreen>),
     Menu(Box<MenuScreen>),
+    Script(Box<ScriptScreen>),
     Sequence(Box<SequenceScreen>),
 }
 
@@ -46,6 +48,7 @@ pub struct Level<'a> {
     pub viewport: &'a mut Viewport,
     pub staging: &'a mut Staging,
     pub wearing: &'a Wearing,
+    pub scripts: &'a mut Scripts,
     /// The one that plays now.
     pub game: Option<&'a Game>,
 }
@@ -73,6 +76,7 @@ macro_rules! each {
             Editor::Material($screen) => $call,
             Editor::Mind($screen) => $call,
             Editor::Menu($screen) => $call,
+            Editor::Script($screen) => $call,
             Editor::Sequence($screen) => $call,
         }
     };
@@ -101,6 +105,9 @@ impl Editor {
             Some(AssetKind::Mind) => Self::Mind(Box::new(MindScreen::open(session.root(), path)?)),
             Some(AssetKind::Screen) => {
                 Self::Menu(Box::new(MenuScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Script) => {
+                Self::Script(Box::new(ScriptScreen::open(session.root(), path)?))
             }
             Some(AssetKind::Sequence) => {
                 Self::Sequence(Box::new(SequenceScreen::open(session.root(), path)?))
@@ -137,7 +144,9 @@ impl Editor {
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
             Self::Graph(graph) => graph.trial().scene(),
-            Self::Bank(_) | Self::Menu(_) | Self::Mind(_) | Self::Sequence(_) => None,
+            Self::Bank(_) | Self::Menu(_) | Self::Mind(_) | Self::Script(_) | Self::Sequence(_) => {
+                None
+            }
             Self::Effect(effect) => effect.trial().scene(),
             Self::Decal(decal) => decal.trial().scene(),
             Self::Material(material) => material.trial().scene(),
@@ -263,6 +272,17 @@ impl Beside {
         open.try_for_each(Editor::save)
     }
 
+    /// Where scripts lead, and from which one.
+    pub fn take_wishes(&mut self) -> Vec<(String, Wish)> {
+        let wishes = self.open.iter_mut().filter_map(|(path, editor)| {
+            let Editor::Script(script) = editor else {
+                return None;
+            };
+            Some((path.clone(), script.take_wish()?))
+        });
+        wishes.collect()
+    }
+
     /// Another program may have changed files.
     pub fn refresh(&mut self) {
         self.open.values_mut().for_each(Editor::refresh);
@@ -326,6 +346,7 @@ impl Beside {
         ui.push_id(path, |ui| match editor {
             Editor::Graph(graph) => graph.show(ui, of(AssetKind::Model), picture),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
+            Editor::Script(script) => script.show(ui, level.scripts),
             Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
             Editor::Material(material) => {
                 let files = material_screen::Files {

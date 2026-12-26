@@ -376,6 +376,7 @@ impl ModelLoader {
             levels.clear();
             triangles.truncate(model.indices.len());
         }
+        let traced = super::bounce::Shape::of_model(model, &triangles, &levels).map(Arc::new);
         let indices = buffer("model indices", cast_slice(&triangles), Usage::INDEX);
         let bending = bending.then(|| {
             [
@@ -403,6 +404,7 @@ impl ModelLoader {
                 solids: solids(&model.parts, &materials),
                 parts: model.parts.clone(),
                 levels,
+                traced,
                 materials,
                 pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),

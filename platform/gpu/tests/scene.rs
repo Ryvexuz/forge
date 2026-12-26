@@ -8,6 +8,8 @@ use gpu::scene::{
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[path = "scene/bounce.rs"]
+mod bounce;
 #[path = "scene/decals.rs"]
 mod decals;
 #[path = "scene/graphs.rs"]

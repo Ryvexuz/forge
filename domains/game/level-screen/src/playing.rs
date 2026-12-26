@@ -2,6 +2,8 @@
 //!
 //! The game works on a copy. Whatever it does, the level in the editor stays.
 
+use std::path::Path;
+
 use game_editor::session::Session;
 use game_runtime::world::{Game, GameOptions, STEP, Speaker};
 use game_script::LogLevel;
@@ -104,6 +106,47 @@ impl Playing {
         (&self.game, self.seconds as f32)
     }
 
+    /// Goes on with what the files of these scripts say now, and tells which objects run it.
+    pub fn reload(&mut self, root: &Path, changed: &[String], messages: &mut Messages) {
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+        for path in changed {
+            let Some(source) = read(path).filter(|_| self.game.has_script(path)) else {
+                continue;
+            };
+            // It may require modules that nothing in the game has required until now.
+            let mut wanted = game_script::requires(path, &source);
+            while let Some(module) = wanted.pop() {
+                if !self.game.has_script(&module)
+                    && let Some(source) = read(&module)
+                    && self.game.reload_script(&module, &source).is_ok()
+                {
+                    wanted.extend(game_script::requires(&module, &source));
+                }
+            }
+            match self.game.reload_script(path, &source) {
+                Ok(done) => {
+                    let objects = match done.entities {
+                        1 => "1 object runs".to_owned(),
+                        many => format!("{many} objects run"),
+                    };
+                    let mut text = format!("{path}: {objects} the new version");
+                    if !done.dropped_state.is_empty() {
+                        let lost: Vec<_> = done.dropped_state.into_iter().collect();
+                        text += &format!(
+                            ". Not kept, because it is declared differently now: {}",
+                            lost.join(", ")
+                        );
+                    }
+                    messages.add(LogLevel::Info, text);
+                }
+                Err(fault) => {
+                    let text = format!("{fault}\nThe game goes on with the version before");
+                    messages.add(LogLevel::Error, text);
+                }
+            }
+        }
+    }
+
     /// Show the picture of the game and let time pass. `false` once the player
     /// quits. An error means that the game cannot go on.
     pub fn show(
@@ -140,6 +183,15 @@ impl Playing {
         Ok(going)
     }
 
+    /// The keyboard belongs to something else now.
+    pub fn lose_keyboard(&mut self) {
+        self.mouse.free();
+        if std::mem::take(&mut self.focused) {
+            // Nobody tells the game that a key was let go from now on.
+            self.game.event(&DesktopEvent::KillFocus);
+        }
+    }
+
     fn pass(
         &mut self,
         ui: &Ui,
@@ -170,10 +222,10 @@ impl Playing {
                 self.game.event(&event);
             }
         }
-        if std::mem::replace(&mut self.focused, focused) && !focused {
-            // Nobody tells the game that a key was let go from now on.
-            self.game.event(&DesktopEvent::KillFocus);
+        if !focused {
+            self.lose_keyboard();
         }
+        self.focused = focused;
 
         let now = ui.input(|input| input.time);
         let passed = self.last.replace(now).map_or(0.0, |last| now - last);

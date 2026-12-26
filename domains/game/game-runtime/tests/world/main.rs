@@ -29,6 +29,7 @@ mod plants;
 mod pushes;
 mod quality;
 mod rehearsals;
+mod reload;
 mod screens;
 mod sequences;
 mod shapes;

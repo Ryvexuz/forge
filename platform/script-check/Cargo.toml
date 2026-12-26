@@ -1,0 +1,19 @@
+[package]
+name = "script-check"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Checks game scripts while they are written: errors, completion, types and definitions, by Luau's own type checker."
+
+[dependencies]
+game-script = { path = "../game-script" }
+
+[dev-dependencies]
+live-link = { path = "../../core/live-link" }
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[lints]
+workspace = true

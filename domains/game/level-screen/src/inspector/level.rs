@@ -181,6 +181,13 @@ fn sky(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
     world.number(rows, "Light", strength(), sky.ambient, |world, to| {
         world.sky.ambient = to;
     });
+    let share = NumberSpec {
+        max: 1.0,
+        ..strength()
+    };
+    world.number(rows, "Bounced Light", share, sky.bounce, |world, to| {
+        world.sky.bounce = to;
+    });
     let level = world.session.editor.level();
     let mut picture = [sky.texture.as_ref().map(|name| asset_path(level, name))];
     let edit = file_row(rows, "Panorama", AssetKind::Texture, files, &mut picture);

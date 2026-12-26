@@ -336,7 +336,8 @@ fn vs_blade(
     let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
     let sun = g.sun_color.rgb * (lit / PI)
         * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
-    var color = sun + (hemisphere(up, indirect.open) + indirect.bounce) * (0.45 + 0.55 * along);
+    let even = surrounding_seen(root, up, indirect);
+    var color = sun + even * (0.45 + 0.55 * along);
     var walk = lamps_at(root);
     for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
         let ray = local_light(lights[i], root, up, 1.0);
@@ -381,7 +382,8 @@ fn vs_sprite(
     if (color.a > 0.0) {
         let up = vec3<f32>(0.0, 1.0, 0.0);
         let sun = g.sun_color.rgb * (sunlight(at.xyz, up, -1.0) * 0.55 / PI);
-        rgb = rgb * select(sun + hemisphere(up, 1.0), vec3<f32>(1.0), is_flat()) * color.a;
+        let even = surrounding(at.xyz, up, up, up, Indirect(vec3<f32>(0.0), 1.0));
+        rgb = rgb * select(sun + even, vec3<f32>(1.0), is_flat()) * color.a;
     }
     var out: SpriteOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
