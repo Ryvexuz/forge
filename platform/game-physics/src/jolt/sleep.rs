@@ -100,8 +100,10 @@ impl Jolt {
             bodies.push((body, ready));
         }
         let mut islands: Vec<usize> = (0..bodies.len()).collect();
-        for (&(a, b), &sensor) in &self.touching {
-            if !sensor && let (Some(&a), Some(&b)) = (awake.get(&a), awake.get(&b)) {
+        let touching = self.touching.iter().filter(|(_, sensor)| !**sensor);
+        let joined = self.joints.values().filter_map(|j| Some((j.a?, j.b)));
+        for (a, b) in touching.map(|(&pair, _)| pair).chain(joined) {
+            if let (Some(&a), Some(&b)) = (awake.get(&a), awake.get(&b)) {
                 let (a, b) = (root(&mut islands, a), root(&mut islands, b));
                 islands[a.max(b)] = a.min(b);
             }
@@ -111,12 +113,17 @@ impl Jolt {
             let island = root(&mut islands, at);
             restless[island] |= !ready;
         }
-        let asleep: Vec<BodyId> = bodies
+        let mut asleep: Vec<BodyId> = bodies
             .iter()
             .enumerate()
             .filter(|&(at, _)| !restless[root(&mut islands, at)])
             .map(|(_, &(body, _))| body)
             .collect();
+        // Jolt wakes what is joined to a body that is awake, so a kinematic one that is not
+        // going anywhere sleeps too.
+        let ends = self.joints.values();
+        let ends = ends.flat_map(|joint| joint.a.into_iter().chain([joint.b]));
+        asleep.extend(ends.filter_map(|id| self.entities.get(&id)?.idle()));
         self.jolt.sleep(&asleep);
     }
 }

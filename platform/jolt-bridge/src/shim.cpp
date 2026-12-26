@@ -27,6 +27,11 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
@@ -36,6 +41,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -77,6 +84,20 @@ struct BroadFilter final : ObjectVsBroadPhaseLayerFilter {
     }
 };
 
+constexpr uint32_t WORLD = 0xffffffff;
+enum : uint32_t { FIXED, SWING_TWIST, HINGE, SLIDER, DISTANCE };
+
+// Two bodies and the frame of the joint in each, from their centres of mass.
+struct JointDesc {
+    uint32_t kind;
+    uint32_t a, b;
+    float point_a[3], axis_a[3], normal_a[3];
+    float point_b[3], axis_b[3], normal_b[3];
+    float low, high;
+    float swing;
+    float frequency, damping;
+};
+
 struct Contact {
     uint64_t a, b;
     uint32_t sub_a, sub_b;
@@ -88,6 +109,17 @@ struct Contact {
 };
 
 struct Listener final : ContactListener {
+    // Pairs of bodies that pass through each other, counted. Changed only between steps.
+    std::map<uint64_t, uint32_t> ignored;
+    static uint64_t key(const BodyID &a, const BodyID &b) {
+        const uint32_t x = a.GetIndexAndSequenceNumber(), y = b.GetIndexAndSequenceNumber();
+        return uint64_t(std::min(x, y)) << 32 | std::max(x, y);
+    }
+    ValidateResult OnContactValidate(const Body &one, const Body &two, RVec3Arg, const CollideShapeResult &) override {
+        return ignored.count(key(one.GetID(), two.GetID())) ? ValidateResult::RejectAllContactsForThisBodyPair
+                                                            : ValidateResult::AcceptAllContactsForThisBodyPair;
+    }
+
     std::vector<Contact> found;
     std::atomic<uint32_t> count{0};
     uint32_t iterations = 10;
@@ -329,6 +361,191 @@ const Contact *jb_world_contacts(const World *world, uint32_t *count) {
     return world->listener.found.data();
 }
 
+// Has two bodies pass through each other, or takes that back once.
+void jb_world_ignore(World *world, uint32_t a, uint32_t b, uint32_t pass) {
+    auto &ignored = world->listener.ignored;
+    const uint64_t key = Listener::key(BodyID(a), BodyID(b));
+    if (pass) {
+        ++ignored[key];
+    } else {
+        auto found = ignored.find(key);
+        if (found != ignored.end() && --found->second == 0) ignored.erase(found);
+    }
+    // What was found between them before would otherwise be used again.
+    BodyInterface &bodies = world->system.GetBodyInterfaceNoLock();
+    for (uint32_t id : {a, b})
+        if (bodies.IsAdded(BodyID(id))) bodies.InvalidateContactCache(BodyID(id));
+}
+
+Constraint *jb_joint_add(World *world, const JointDesc *d) {
+    const BodyLockInterface &locks = world->system.GetBodyLockInterfaceNoLock();
+    Body *a = d->a == WORLD ? &Body::sFixedToWorld : locks.TryGetBody(BodyID(d->a));
+    Body *b = locks.TryGetBody(BodyID(d->b));
+    if (a == nullptr || b == nullptr) return nullptr;
+    const EConstraintSpace space = EConstraintSpace::LocalToBodyCOM;
+    Ref<TwoBodyConstraint> made;
+    switch (d->kind) {
+        case FIXED: {
+            FixedConstraintSettings s;
+            s.mSpace = space;
+            s.mPoint1 = place(d->point_a);
+            s.mPoint2 = place(d->point_b);
+            s.mAxisX1 = vec(d->axis_a);
+            s.mAxisY1 = vec(d->normal_a);
+            s.mAxisX2 = vec(d->axis_b);
+            s.mAxisY2 = vec(d->normal_b);
+            made = s.Create(*a, *b);
+            break;
+        }
+        case SWING_TWIST: {
+            SwingTwistConstraintSettings s;
+            s.mSpace = space;
+            s.mPosition1 = place(d->point_a);
+            s.mPosition2 = place(d->point_b);
+            s.mTwistAxis1 = vec(d->axis_a);
+            s.mTwistAxis2 = vec(d->axis_b);
+            // The third of the axes, so that the space of the constraint is the joint's own.
+            s.mPlaneAxis1 = vec(d->axis_a).Cross(vec(d->normal_a));
+            s.mPlaneAxis2 = vec(d->axis_b).Cross(vec(d->normal_b));
+            s.mSwingType = ESwingType::Pyramid;
+            s.mNormalHalfConeAngle = s.mPlaneHalfConeAngle = d->swing;
+            s.mTwistMinAngle = d->low;
+            s.mTwistMaxAngle = d->high;
+            made = s.Create(*a, *b);
+            break;
+        }
+        case HINGE: {
+            HingeConstraintSettings s;
+            s.mSpace = space;
+            s.mPoint1 = place(d->point_a);
+            s.mPoint2 = place(d->point_b);
+            s.mHingeAxis1 = vec(d->axis_a);
+            s.mHingeAxis2 = vec(d->axis_b);
+            s.mNormalAxis1 = vec(d->normal_a);
+            s.mNormalAxis2 = vec(d->normal_b);
+            s.mLimitsMin = d->low;
+            s.mLimitsMax = d->high;
+            made = s.Create(*a, *b);
+            break;
+        }
+        case SLIDER: {
+            SliderConstraintSettings s;
+            s.mSpace = space;
+            s.mPoint1 = place(d->point_a);
+            s.mPoint2 = place(d->point_b);
+            s.mSliderAxis1 = vec(d->axis_a);
+            s.mSliderAxis2 = vec(d->axis_b);
+            s.mNormalAxis1 = vec(d->normal_a);
+            s.mNormalAxis2 = vec(d->normal_b);
+            s.mLimitsMin = d->low;
+            s.mLimitsMax = d->high;
+            made = s.Create(*a, *b);
+            break;
+        }
+        case DISTANCE: {
+            DistanceConstraintSettings s;
+            s.mSpace = space;
+            s.mPoint1 = place(d->point_a);
+            s.mPoint2 = place(d->point_b);
+            s.mMinDistance = d->low;
+            s.mMaxDistance = d->high;
+            if (d->frequency > 0.0f)
+                s.mLimitsSpringSettings = SpringSettings(ESpringMode::FrequencyAndDamping, d->frequency, d->damping);
+            made = s.Create(*a, *b);
+            break;
+        }
+        default:
+            return nullptr;
+    }
+    // The system holds the only reference.
+    world->system.AddConstraint(made);
+    return made.GetPtr();
+}
+
+void jb_joint_remove(World *world, Constraint *joint) { world->system.RemoveConstraint(joint); }
+
+// What moves a hinge or slider: nothing, a speed, a spring of some frequency to a place, or one of
+// some stiffness, with `frequency` as newton metres per radian.
+void jb_joint_motor(Constraint *joint, uint32_t kind, uint32_t mode, float target, float frequency, float damping,
+                    float force) {
+    MotorSettings motor(frequency > 0.0f ? frequency : 1.0f, damping);
+    if (mode == 3) motor.mSpringSettings = SpringSettings(ESpringMode::StiffnessAndDamping, frequency, damping);
+    motor.SetForceLimit(force);
+    motor.SetTorqueLimit(force);
+    const EMotorState state = mode == 0 ? EMotorState::Off : mode == 1 ? EMotorState::Velocity : EMotorState::Position;
+    if (kind == HINGE) {
+        HingeConstraint &hinge = static_cast<HingeConstraint &>(*joint);
+        hinge.GetMotorSettings() = motor;
+        hinge.SetMotorState(state);
+        if (mode == 1) hinge.SetTargetAngularVelocity(target);
+        if (mode >= 2) hinge.SetTargetAngle(target);
+    } else if (kind == SLIDER) {
+        SliderConstraint &slider = static_cast<SliderConstraint &>(*joint);
+        slider.GetMotorSettings() = motor;
+        slider.SetMotorState(state);
+        if (mode == 1) slider.SetTargetVelocity(target);
+        if (mode >= 2) slider.SetTargetPosition(target);
+    }
+}
+
+// Pulls a swing-twist or hinge towards a pose, with a stiffness in newton metres per radian.
+void jb_joint_pose(Constraint *joint, uint32_t kind, uint32_t on, const float *pose, float angle, float stiffness,
+                   float damping, float torque) {
+    MotorSettings motor;
+    motor.mSpringSettings = SpringSettings(ESpringMode::StiffnessAndDamping, stiffness, damping);
+    motor.SetTorqueLimit(torque);
+    const EMotorState state = on ? EMotorState::Position : EMotorState::Off;
+    if (kind == SWING_TWIST) {
+        SwingTwistConstraint &limb = static_cast<SwingTwistConstraint &>(*joint);
+        limb.GetSwingMotorSettings() = motor;
+        limb.GetTwistMotorSettings() = motor;
+        limb.SetSwingMotorState(state);
+        limb.SetTwistMotorState(state);
+        if (on) limb.SetTargetOrientationCS(turn(pose));
+    } else if (kind == HINGE) {
+        HingeConstraint &hinge = static_cast<HingeConstraint &>(*joint);
+        hinge.GetMotorSettings() = motor;
+        hinge.SetMotorState(state);
+        if (on) hinge.SetTargetAngle(angle);
+    }
+}
+
+// The impulses of the last step: what held the bodies together, and what kept them from turning.
+void jb_joint_held(const Constraint *joint, uint32_t kind, float *out) {
+    float push = 0.0f, twist = 0.0f;
+    if (kind == FIXED) {
+        const FixedConstraint &j = static_cast<const FixedConstraint &>(*joint);
+        push = j.GetTotalLambdaPosition().Length();
+        twist = j.GetTotalLambdaRotation().Length();
+    } else if (kind == SWING_TWIST) {
+        const SwingTwistConstraint &j = static_cast<const SwingTwistConstraint &>(*joint);
+        push = j.GetTotalLambdaPosition().Length();
+        twist = Vec3(j.GetTotalLambdaTwist(), j.GetTotalLambdaSwingY(), j.GetTotalLambdaSwingZ()).Length() +
+                j.GetTotalLambdaMotor().Length();
+    } else if (kind == HINGE) {
+        const HingeConstraint &j = static_cast<const HingeConstraint &>(*joint);
+        push = j.GetTotalLambdaPosition().Length();
+        const Vector<2> across = j.GetTotalLambdaRotation();
+        const float about = j.GetTotalLambdaRotationLimits() + j.GetTotalLambdaMotor();
+        twist = std::sqrt(across[0] * across[0] + across[1] * across[1] + about * about);
+    } else if (kind == SLIDER) {
+        const SliderConstraint &j = static_cast<const SliderConstraint &>(*joint);
+        const Vector<2> across = j.GetTotalLambdaPosition();
+        const float along = j.GetTotalLambdaPositionLimits() + j.GetTotalLambdaMotor();
+        push = std::sqrt(across[0] * across[0] + across[1] * across[1] + along * along);
+        twist = j.GetTotalLambdaRotation().Length();
+    } else if (kind == DISTANCE) {
+        push = std::abs(static_cast<const DistanceConstraint &>(*joint).GetTotalLambdaPosition());
+    }
+    out[0] = push;
+    out[1] = twist;
+}
+
+// The centre of mass of a body moved within it, by `by`.
+void jb_joint_reshaped(Constraint *joint, uint32_t body, const float *by) {
+    joint->NotifyShapeChanged(BodyID(body), vec(by));
+}
+
 const Shape *jb_shape_box(const float *half, float radius) {
     ready();
     return keep(BoxShapeSettings(vec(half), radius));
@@ -513,6 +730,22 @@ float jb_body_mass(const World *world, uint32_t id) {
     if (body == nullptr || !body->IsDynamic()) return 0.0f;
     const float inverse = body->GetMotionProperties()->GetInverseMassUnchecked();
     return inverse > 0.0f ? 1.0f / inverse : 0.0f;
+}
+
+// How hard a body is to turn about an axis through a point. Infinite for what nothing turns.
+float jb_body_inertia(const World *world, uint32_t id, const float *point, const float *axis) {
+    const Body *body = world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id));
+    if (body == nullptr || !body->IsDynamic()) return std::numeric_limits<float>::infinity();
+    const MotionProperties *motion = body->GetMotionProperties();
+    const float inverse_mass = motion->GetInverseMassUnchecked();
+    const Vec3 along = vec(axis).Normalized();
+    const Vec3 within = (body->GetRotation() * motion->GetInertiaRotation()).Conjugated() * along;
+    const Vec3 inverse = motion->GetInverseInertiaDiagonal();
+    float inertia = 0.0f;
+    for (uint i = 0; i < 3; i++)
+        if (within[i] != 0.0f) inertia += within[i] * within[i] / inverse[i];
+    const Vec3 away = Vec3(body->GetCenterOfMassPosition() - place(point));
+    return inertia + away.Cross(along).LengthSq() / inverse_mass;
 }
 
 void jb_body_impulse(World *world, uint32_t id, const float *impulse, const float *at, const float *turning) {

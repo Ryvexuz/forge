@@ -158,7 +158,130 @@ pub struct Hit {
     pub distance: f32,
 }
 
+#[repr(C)]
+struct RawJoint {
+    kind: u32,
+    a: u32,
+    b: u32,
+    frames: [f32; 18],
+    low: f32,
+    high: f32,
+    swing: f32,
+    frequency: f32,
+    damping: f32,
+}
+
+/// The kinds of joint, and what each of its numbers means.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JointKind {
+    Fixed,
+    /// Swings up to `swing` about the two axes across the first, and twists within `twist`.
+    SwingTwist {
+        swing: f32,
+        twist: [f32; 2],
+    },
+    /// Turns about the first axis, within limits that hold zero and no more than a half turn
+    /// either way.
+    Hinge {
+        limits: [f32; 2],
+    },
+    /// Slides along the first axis, within limits that hold zero.
+    Slider {
+        limits: [f32; 2],
+    },
+    /// Keeps the points within this range of each other, firmly, or on a spring that swings
+    /// `frequency` times a second if that is more than zero.
+    Distance {
+        range: [f32; 2],
+        frequency: f32,
+        damping: f32,
+    },
+}
+
+/// Where a joint sits in a body: a point from its centre of mass, the axis of the joint and one
+/// across it, in the body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub point: [f32; 3],
+    pub axis: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// A joint in one world, until it is removed.
+#[derive(Debug)]
+pub struct Joint {
+    raw: NonNull<c_void>,
+    kind: u32,
+}
+
+// SAFETY: it is only used through the world that made it, which says how.
+unsafe impl Send for Joint {}
+// SAFETY: as above.
+unsafe impl Sync for Joint {}
+
+/// What moves a hinge or slider by itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Motor {
+    Off,
+    /// Keeps a speed with at most `force` newtons or newton metres.
+    Velocity {
+        speed: f32,
+        force: f32,
+    },
+    /// A spring to a place, that swings `frequency` times a second.
+    Position {
+        target: f32,
+        frequency: f32,
+        damping: f32,
+        force: f32,
+    },
+    /// A spring to a place, with `stiffness` in newton metres per radian.
+    Spring {
+        target: f32,
+        stiffness: f32,
+        damping: f32,
+        force: f32,
+    },
+}
+
+/// Pulls a joint into a pose.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    /// Of a swing-twist joint: how the second frame is turned from the first.
+    pub turn: [f32; 4],
+    /// Of a hinge: its angle.
+    pub angle: f32,
+    /// Newton metres per radian, and per radian per second.
+    pub stiffness: f32,
+    pub damping: f32,
+    pub torque: f32,
+}
+
 unsafe extern "C" {
+    fn jb_world_ignore(world: *mut RawWorld, a: u32, b: u32, pass: u32);
+    fn jb_joint_add(world: *mut RawWorld, desc: *const RawJoint) -> *mut c_void;
+    fn jb_joint_remove(world: *mut RawWorld, joint: *mut c_void);
+    fn jb_joint_motor(
+        joint: *mut c_void,
+        kind: u32,
+        mode: u32,
+        target: f32,
+        frequency: f32,
+        damping: f32,
+        force: f32,
+    );
+    fn jb_joint_pose(
+        joint: *mut c_void,
+        kind: u32,
+        on: u32,
+        pose: *const f32,
+        angle: f32,
+        stiffness: f32,
+        damping: f32,
+        torque: f32,
+    );
+    fn jb_joint_held(joint: *const c_void, kind: u32, out: *mut f32);
+    fn jb_joint_reshaped(joint: *mut c_void, body: u32, by: *const f32);
     fn jb_world_new(
         threads: u32,
         max_bodies: u32,
@@ -220,6 +343,8 @@ unsafe extern "C" {
     fn jb_body_set_damping(world: *mut RawWorld, id: u32, linear: f32, angular: f32);
     fn jb_body_set_dofs(world: *mut RawWorld, id: u32, dofs: u8);
     fn jb_body_mass(world: *const RawWorld, id: u32) -> f32;
+    fn jb_body_inertia(world: *const RawWorld, id: u32, point: *const f32, axis: *const f32)
+    -> f32;
     fn jb_body_impulse(
         world: *mut RawWorld,
         id: u32,
@@ -554,6 +679,12 @@ impl World {
         unsafe { jb_body_mass(self.ptr(), id.0) }
     }
 
+    /// How hard a body is to turn about an axis through a point. Infinite for what nothing turns.
+    pub fn inertia(&self, id: BodyId, point: [f32; 3], axis: [f32; 3]) -> f32 {
+        // SAFETY: two arrays of the lengths read.
+        unsafe { jb_body_inertia(self.ptr(), id.0, point.as_ptr(), axis.as_ptr()) }
+    }
+
     /// An impulse, at the centre of mass or at a point, without waking the body.
     pub fn impulse(&mut self, id: BodyId, impulse: [f32; 3], at: Option<[f32; 3]>) {
         let at = at.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
@@ -602,6 +733,147 @@ impl World {
         // SAFETY: six floats are written.
         unsafe { jb_body_bounds(self.ptr(), id.0, out.as_mut_ptr().cast()) }
         out
+    }
+
+    /// Has two bodies pass through each other, or with `pass` false takes that back once.
+    pub fn ignore(&mut self, a: BodyId, b: BodyId, pass: bool) {
+        // SAFETY: ids that are not there are only remembered.
+        unsafe { jb_world_ignore(self.ptr(), a.0, b.0, pass.into()) }
+    }
+
+    /// Joins `b` to `a`, or to the world itself. `None` if a body is not there.
+    pub fn add_joint(
+        &mut self,
+        a: Option<BodyId>,
+        b: BodyId,
+        frames: [Frame; 2],
+        kind: JointKind,
+    ) -> Option<Joint> {
+        let mut raw = RawJoint {
+            kind: 0,
+            a: a.map_or(u32::MAX, |a| a.0),
+            b: b.0,
+            frames: [0.0; 18],
+            low: 0.0,
+            high: 0.0,
+            swing: 0.0,
+            frequency: 0.0,
+            damping: 0.0,
+        };
+        let parts = frames.iter().flat_map(|f| [f.point, f.axis, f.normal]);
+        for (to, from) in raw.frames.iter_mut().zip(parts.flatten()) {
+            *to = from;
+        }
+        match kind {
+            JointKind::Fixed => {}
+            JointKind::SwingTwist { swing, twist } => {
+                raw.kind = 1;
+                raw.swing = swing;
+                [raw.low, raw.high] = twist;
+            }
+            JointKind::Hinge { limits } => {
+                raw.kind = 2;
+                [raw.low, raw.high] = limits;
+            }
+            JointKind::Slider { limits } => {
+                raw.kind = 3;
+                [raw.low, raw.high] = limits;
+            }
+            JointKind::Distance {
+                range,
+                frequency,
+                damping,
+            } => {
+                raw.kind = 4;
+                [raw.low, raw.high] = range;
+                raw.frequency = frequency;
+                raw.damping = damping;
+            }
+        }
+        // SAFETY: a description of the layout read.
+        let made = unsafe { jb_joint_add(self.ptr(), &raw) };
+        NonNull::new(made).map(|made| Joint {
+            raw: made,
+            kind: raw.kind,
+        })
+    }
+
+    /// Takes a joint out, which has to be one of this world.
+    pub fn remove_joint(&mut self, joint: Joint) {
+        // SAFETY: a joint of this world, which owns it, and it is given up.
+        unsafe { jb_joint_remove(self.ptr(), joint.raw.as_ptr()) }
+    }
+
+    /// For hinges and sliders.
+    pub fn set_motor(&mut self, joint: &Joint, motor: Motor) {
+        let (mode, target, frequency, damping, force) = match motor {
+            Motor::Off => (0, 0.0, 0.0, 0.0, 0.0),
+            Motor::Velocity { speed, force } => (1, speed, 0.0, 0.0, force),
+            Motor::Position {
+                target,
+                frequency,
+                damping,
+                force,
+            } => (2, target, frequency, damping, force),
+            Motor::Spring {
+                target,
+                stiffness,
+                damping,
+                force,
+            } => (3, target, stiffness, damping, force),
+        };
+        // SAFETY: a live joint of this world, of the kind it is taken for.
+        unsafe {
+            jb_joint_motor(
+                joint.raw.as_ptr(),
+                joint.kind,
+                mode,
+                target,
+                frequency,
+                damping,
+                force,
+            )
+        }
+    }
+
+    /// For swing-twist joints and hinges.
+    pub fn set_pose(&mut self, joint: &Joint, pose: Option<Pose>) {
+        let on = u32::from(pose.is_some());
+        let pose = pose.unwrap_or(Pose {
+            turn: [0.0, 0.0, 0.0, 1.0],
+            angle: 0.0,
+            stiffness: 0.0,
+            damping: 0.0,
+            torque: 0.0,
+        });
+        // SAFETY: a live joint of this world; four floats are read.
+        unsafe {
+            jb_joint_pose(
+                joint.raw.as_ptr(),
+                joint.kind,
+                on,
+                pose.turn.as_ptr(),
+                pose.angle,
+                pose.stiffness,
+                pose.damping,
+                pose.torque,
+            )
+        }
+    }
+
+    /// The impulses of the last step that held the bodies together, and that kept them from
+    /// turning.
+    pub fn held(&self, joint: &Joint) -> [f32; 2] {
+        let mut out = [0.0; 2];
+        // SAFETY: a live joint of this world; two floats are written.
+        unsafe { jb_joint_held(joint.raw.as_ptr(), joint.kind, out.as_mut_ptr()) };
+        out
+    }
+
+    /// Tells a joint that the centre of mass of one of its bodies moved within it.
+    pub fn joint_reshaped(&mut self, joint: &Joint, body: BodyId, by: [f32; 3]) {
+        // SAFETY: a live joint of this world; three floats are read.
+        unsafe { jb_joint_reshaped(joint.raw.as_ptr(), body.0, by.as_ptr()) }
     }
 
     /// Advances by `dt`. The bits of what there was no room for: 0 is all well.

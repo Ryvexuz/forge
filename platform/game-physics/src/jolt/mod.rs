@@ -5,6 +5,7 @@
 
 mod character;
 mod ground;
+mod joint;
 mod missing;
 mod outline;
 mod query;
@@ -21,6 +22,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use ground::Tiled;
+use joint::Joined;
 use jolt_bridge::{
     ALL_DOFS, BodyDesc, BodyId, Contact, Filter, GROUND, Motion, State, object_layer,
 };
@@ -39,6 +41,9 @@ const SLOP: f32 = 0.004;
 const TOUCHING: f32 = 0.002;
 /// And one that counts is kept until it is further apart than this.
 const PARTED: f32 = 0.005;
+
+/// Pairs of bodies that pass through each other.
+type Passed = Vec<(BodyId, BodyId)>;
 
 pub(crate) struct Entity {
     /// One, or one for each part of a body of parts until it is taken away. Ground has none.
@@ -128,6 +133,14 @@ impl Entity {
         self.bodies.iter().flatten().next().copied()
     }
 
+    /// The body of a kinematic one that is staying where it is.
+    fn idle(&self) -> Option<BodyId> {
+        let going = self.driven || self.target.is_some();
+        let going = going || self.drive.is_some() || self.spin.is_some();
+        self.body()
+            .filter(|_| self.kind == Kind::Kinematic && !going)
+    }
+
     fn moves(&self) -> bool {
         matches!(self.kind, Kind::Dynamic | Kind::Kinematic | Kind::Character)
     }
@@ -146,6 +159,11 @@ pub(crate) struct Jolt {
     dt: f32,
     /// Where those moved by hand are to be when the step is over.
     arrivals: Vec<(BodyId, [f32; 3], [f32; 4])>,
+    joints: BTreeMap<u64, Joined>,
+    next_joint: u64,
+    broken_joints: Vec<BrokenJoint>,
+    /// Pairs without a joint that pass through each other, and their bodies.
+    through: Vec<((Id, Id), Passed)>,
     #[cfg(feature = "parallel")]
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     /// Pairs now in contact, keyed as their events report them, with whether
@@ -251,6 +269,10 @@ impl Jolt {
             struck: BTreeMap::new(),
             dt: 1.0 / 60.0,
             arrivals: Vec::new(),
+            joints: BTreeMap::new(),
+            next_joint: 0,
+            broken_joints: Vec::new(),
+            through: Vec::new(),
             #[cfg(feature = "parallel")]
             pool,
             touching: BTreeMap::new(),
@@ -510,14 +532,16 @@ impl Jolt {
         }
         // What touched it looks again in the next step.
         self.wake_neighbours(id);
-        let Some(entity) = self.entities.get_mut(&id) else {
-            return Err(Error::Unknown(id));
-        };
-        for part in gone {
-            if let Some(body) = entity.bodies[part].take() {
-                self.jolt.remove(body);
+        self.refasten(id, |world| {
+            let Some(entity) = world.entities.get_mut(&id) else {
+                return;
+            };
+            for &part in &gone {
+                if let Some(body) = entity.bodies[part].take() {
+                    world.jolt.remove(body);
+                }
             }
-        }
+        });
         Ok(())
     }
 
@@ -546,6 +570,11 @@ impl Jolt {
                 () if b == id => Some(a),
                 () => None,
             })
+            .chain(self.joints.values().filter_map(|joint| match joint.a {
+                Some(a) if a == id => Some(joint.b),
+                Some(a) if joint.b == id => Some(a),
+                _ => None,
+            }))
             .collect();
         self.stir(&others);
     }
@@ -555,6 +584,7 @@ impl Jolt {
             return Err(Error::Unknown(id));
         }
         self.wake_neighbours(id);
+        self.part(id);
         let Some(entity) = self.entities.remove(&id) else {
             return Err(Error::Unknown(id));
         };
@@ -854,7 +884,14 @@ impl Jolt {
         let entity = self.entity(id)?;
         let moves = entity.moves();
         self.wake_neighbours(id);
+        let centre_of = |state: State| {
+            let into = Quat::from_xyzw(state.rotation).conjugate();
+            into.rotate_vec(vec3(state.centre) - vec3(state.position))
+        };
+        let before = centre_of(self.jolt.state(body));
         self.jolt.reshape(body, &shape);
+        let moved = centre_of(self.jolt.state(body)) - before;
+        self.reshaped(id, body, moved);
         if lift != 0.0 {
             let mut state = self.jolt.state(body);
             state.position[1] += lift;
@@ -941,6 +978,7 @@ impl Jolt {
         self.hold_back();
         crate::character::character_contacts(self);
         self.note_sensors();
+        self.break_joints();
         // Each pair's own events keep their order.
         self.events.sort_by_key(ContactEvent::pair);
         self.rest(dt);

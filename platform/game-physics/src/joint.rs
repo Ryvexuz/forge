@@ -38,7 +38,7 @@ impl Joint {
     }
 }
 
-fn check_settings(spec: &JointSpec, settings: &JointSettings) -> Result<(), Error> {
+pub(crate) fn check_settings(spec: &JointSpec, settings: &JointSettings) -> Result<(), Error> {
     let above = |value: f32| value.is_finite() && value > 0.0;
     let breaks = [settings.break_force, settings.break_torque];
     let moves = matches!(spec, JointSpec::Hinge { .. } | JointSpec::Slider { .. });
@@ -50,7 +50,7 @@ fn check_settings(spec: &JointSpec, settings: &JointSettings) -> Result<(), Erro
     }
 }
 
-fn drive_ok(drive: &JointDrive) -> bool {
+pub(crate) fn drive_ok(drive: &JointDrive) -> bool {
     match *drive {
         JointDrive::Motor { speed, force } => speed.is_finite() && force >= 0.0,
         JointDrive::Spring {
@@ -106,7 +106,7 @@ fn drive(
     }
 }
 
-fn muscle_ok(muscle: &Muscle) -> bool {
+pub(crate) fn muscle_ok(muscle: &Muscle) -> bool {
     let numbers = [muscle.stiffness, muscle.damping, muscle.torque];
     let turn = |turn: &Quat| (turn.norm() - 1.0).abs() < 1e-3;
     numbers.into_iter().all(|x| x.is_finite() && x >= 0.0)
@@ -144,7 +144,7 @@ fn flex(joint: &mut GenericJoint, turned_round: bool, muscle: Option<&Muscle>) {
     }
 }
 
-fn check(spec: &JointSpec) -> Result<(), Error> {
+pub(crate) fn check(spec: &JointSpec) -> Result<(), Error> {
     let range = |[low, high]: [f32; 2]| low.is_finite() && high.is_finite() && low <= high;
     let axis_ok = |a: Vec3| finite(a) && a != Vec3::ZERO;
     let ok = match *spec {
