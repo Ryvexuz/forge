@@ -615,7 +615,6 @@ pub const KINDS: &[Kind] = &[
                fract({frame}))",
         needs: &["page"],
         points: false,
-        ..PLAIN
     },
     // ---- Patterns ----
     Kind {
@@ -1197,7 +1196,24 @@ mod tests {
             for need in kind.needs {
                 assert!(crate::library::part(need).is_some(), "{word}: {need}");
             }
+            let row = format!("| `{word}` | {} | {} |", kind.title, kind.about);
+            assert!(DOCS.contains(&row), "MATERIALS.md does not say: {row}");
         }
+    }
+
+    const DOCS: &str = include_str!("../docs/MATERIALS.md");
+
+    #[test]
+    fn the_examples_of_the_docs_are_materials() {
+        let examples = DOCS.split("```json\n").skip(1);
+        let examples = examples.map(|part| part.split("```").next().unwrap());
+        let files: Vec<_> = examples
+            .map(|text| crate::MaterialFile::from_json(text).unwrap())
+            .collect();
+        let [nodes, instance] = files.try_into().unwrap();
+        let (def, wrong) = instance.unfold(|_| Ok(nodes.clone())).unwrap();
+        assert_eq!(wrong, [""; 0]);
+        crate::compile(&def, false).unwrap();
     }
 
     #[test]

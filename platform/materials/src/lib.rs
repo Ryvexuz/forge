@@ -12,6 +12,7 @@ mod compile;
 mod def;
 mod edit;
 mod file;
+mod files;
 mod kinds;
 mod library;
 mod ready;
@@ -25,6 +26,7 @@ pub use def::{
     PictureOf, Sides, Value, Wire, Wrap,
 };
 pub use file::{MATERIAL_FORMAT, MATERIAL_VERSION, MAX_FILE_BYTES};
+pub use files::FileUse;
 pub use kinds::{
     Choice, GROUPS, Input, KINDS, Kind, OUTPUT, Opt, Port, Usual, Width, inputs_of, kind_of,
     outputs_of,

@@ -67,8 +67,8 @@ pub struct MaterialDef {
     pub sides: Sides,
     /// No light falls on it, and it shows its colour as it is.
     pub unlit: bool,
-    /// Metres that its offset moves anything at most. What is out of view without that could be
-    /// left out too early otherwise.
+    /// Metres that its offset moves anything at most, so that nothing is left out of a picture
+    /// that it moves into. Zero stands for 1.
     pub reach: f32,
     /// In the order in which people see them.
     pub parameters: Vec<Parameter>,

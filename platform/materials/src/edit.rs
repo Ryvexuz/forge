@@ -95,12 +95,8 @@ impl MaterialDef {
     /// Wires from nodes that did not come along stay if there is such a node here. Parameters come
     /// along unless there is one of the same name.
     pub fn paste(&mut self, part: &Self, by: [f32; 2]) -> Vec<u32> {
-        let mut free = self.free_id();
-        let mut new = BTreeMap::new();
-        for node in &part.nodes {
-            new.insert(node.id, free);
-            free += 1;
-        }
+        let old = part.nodes.iter().map(|node| node.id);
+        let new: BTreeMap<u32, u32> = old.zip(self.free_id()..).collect();
         let there: BTreeSet<u32> = self.nodes.iter().map(|node| node.id).collect();
         for node in &part.nodes {
             let mut node = node.clone();

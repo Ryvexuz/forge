@@ -264,7 +264,8 @@ impl MaterialFile {
 }
 
 impl MaterialDef {
-    fn check(&self) -> Result<(), String> {
+    /// What no file may say. An editor asks before each change.
+    pub fn check(&self) -> Result<(), String> {
         if self.nodes.len() > MAX_NODES {
             return Err(format!("has more than {MAX_NODES} nodes"));
         }
@@ -283,7 +284,7 @@ impl MaterialDef {
         let mut names = std::collections::BTreeSet::new();
         for parameter in &self.parameters {
             let name = parameter.name.as_str();
-            if name.is_empty() || name.trim() != name || name.contains([':', '\n']) {
+            if name.is_empty() || name.trim() != name || name.contains([':', '\n', '.']) {
                 return Err(format!("a parameter cannot be called `{name}`"));
             }
             if !names.insert(name) {

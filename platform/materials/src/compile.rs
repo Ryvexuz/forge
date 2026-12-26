@@ -76,7 +76,7 @@ pub struct Compiled {
     pub blend: Blend,
     pub sides: Sides,
     pub unlit: bool,
-    /// Metres that points move at most.
+    /// Metres that points move at most. Zero if they do not.
     pub reach: f32,
     /// It asks for the material of the model.
     pub own: bool,
@@ -204,7 +204,12 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         blend: def.blend,
         sides: def.sides,
         unlit: def.unlit,
-        reach: def.reach,
+        reach: match (moved, def.reach) {
+            (false, _) => 0.0,
+            // Nobody has said anything about it.
+            (true, 0.0) => 1.0,
+            (true, reach) => reach,
+        },
         own: maker.own,
         relief: maker.relief,
         offset: moved,
