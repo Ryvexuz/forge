@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_ui::{PartDef, READY_MADE, ScreenDef, Value};
@@ -9,6 +10,7 @@ use menu_screen::{Available, Chosen, MenuScreen};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, Pos2, Vec2, pos2, vec2};
+use words::{Book, Language, Table};
 
 const PATH: &str = "menus/start.bsui";
 
@@ -59,7 +61,16 @@ fn open_in(folder: &Folder, size: [f32; 2]) -> Screen {
     let mut h = Harness::new(size, screen, move |ui, screen| {
         let fonts = &[];
         let pictures = &pictures;
-        screen.show(ui, Available { pictures, fonts }, None);
+        let words = None;
+        screen.show(
+            ui,
+            Available {
+                pictures,
+                fonts,
+                words,
+            },
+            None,
+        );
     });
     h.settle();
     h
@@ -439,4 +450,81 @@ fn little_room_is_enough() {
     assert_eq!(*h.state.chosen(), Chosen::Parts(vec![part(&h, "title").id]));
     assert!(h.try_find(Role::TextInput, "Name").is_some());
     assert!(canvas.contains(pos2(700.0, 400.0)));
+}
+
+/// The same start screen with the texts of a game in two languages.
+fn open_with_words(folder: &Folder) -> Screen {
+    let mut english = Table::new(Language::new("en").unwrap());
+    english.source = true;
+    english.set("title", "Harbour", None).unwrap();
+    english
+        .set("coins", "{n, plural, one {# coin} other {# coins}}", None)
+        .unwrap();
+    let mut arabic = Table::new(Language::new("ar").unwrap());
+    arabic.set("title", "الميناء", Some("Harbour")).unwrap();
+    let book = Arc::new(Book::new([english, arabic]).unwrap());
+    let screen = MenuScreen::open(&folder.0, PATH).unwrap();
+    let mut h = Harness::new([1600.0, 1700.0], screen, move |ui, screen| {
+        let available = Available {
+            words: Some(&book),
+            ..Available::default()
+        };
+        screen.show(ui, available, None);
+    });
+    h.settle();
+    h
+}
+
+#[test]
+fn words_can_come_from_the_languages_of_the_game() {
+    let folder = folder("languages", START);
+    let mut h = open_with_words(&folder);
+    choose(&mut h, "title");
+    h.click(Role::ComboBox, "Words key");
+    h.frame();
+    h.type_text("coin");
+    h.key(Key::Enter);
+    h.settle();
+    let words = |h: &Screen| part(h, "title").text[0].text.clone();
+    assert_eq!(words(&h), words::live("coins", &Default::default()));
+    // Its values are for trying it, and for a text that never changes.
+    fill(&mut h, Role::TextInput, "Words {n}", "3");
+    let three = [("n".to_owned(), words::Value::Number(3.0))].into();
+    assert_eq!(words(&h), words::live("coins", &three));
+    h.state.save().unwrap();
+    let file = fs::read_to_string(folder.0.join(PATH)).unwrap();
+    assert!(file.contains(r#""key": "coins""#), "{file}");
+    // Without the key, the words stay.
+    h.click(Role::Button, "Clear Words key");
+    h.frame();
+    assert_eq!(words(&h), "3 coins");
+    h.state.command("undo");
+    assert_eq!(words(&h), words::live("coins", &three));
+}
+
+#[test]
+fn a_screen_shows_in_the_language_of_a_player() {
+    let folder = folder("player", START);
+    let mut h = open_with_words(&folder);
+    let list = |h: &Screen| h.state.trial().place(part(h, "list").id).unwrap().rect;
+    let frame = h.state.trial().frame();
+    let before = list(&h);
+    h.click(Role::ComboBox, "Language");
+    h.click(Role::ListBoxOption, "العربية (ar)");
+    h.settle();
+    assert_eq!(h.state.trial().language, Some(Language::new("ar").unwrap()));
+    // What was so far from the left is so far from the right now.
+    let after = list(&h);
+    let right = |rect: [f32; 4]| frame[2] - (rect[0] + rect[2]);
+    assert!(
+        (right(after) - before[0]).abs() < 2.0,
+        "{before:?} {after:?} {frame:?}"
+    );
+
+    // Longer words show which ones are cut off.
+    h.click(Role::ComboBox, "Language");
+    h.click(Role::ListBoxOption, "[Ļöñğ ~~~] (en-XA)");
+    h.settle();
+    assert!((list(&h)[0] - before[0]).abs() < 2.0);
+    assert!(!h.state.is_dirty(), "none of it is in the file");
 }

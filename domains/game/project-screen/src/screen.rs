@@ -765,6 +765,7 @@ impl ProjectScreen {
         };
         match (FileKind::of(&path), asset_kind(&path)) {
             (FileKind::Level, _) => Some(Pick::Level(path)),
+            (FileKind::Texts, _) => Some(Pick::Edit(path)),
             (
                 _,
                 Some(
@@ -772,6 +773,7 @@ impl ProjectScreen {
                     | AssetKind::SoundBank
                     | AssetKind::Effect
                     | AssetKind::Decal
+                    | AssetKind::Material
                     | AssetKind::Mind
                     | AssetKind::Screen
                     | AssetKind::Script

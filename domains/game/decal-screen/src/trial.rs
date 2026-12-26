@@ -278,6 +278,8 @@ impl Trial {
             effects: Vec::new(),
             decals: self.marks(),
             tracks: self.tracks(),
+            materials: Vec::new(),
+            seconds: 0.0,
             pictures: (self.pictures.iter())
                 .map(|(path, picture)| (path.as_str(), picture))
                 .collect(),

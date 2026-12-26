@@ -1,0 +1,40 @@
+{
+  "format": "material",
+  "version": 1,
+  "blend": "blended",
+  "reach": 1,
+  "parameters": [
+    {"name": "height", "type": "number", "value": 0.06, "range": [0, 1], "about": "Metres that the waves rise"},
+    {"name": "scale", "type": "number", "value": 0.8, "range": [0.05, 10], "about": "How many waves a metre has"},
+    {"name": "speed", "type": "number", "value": 0.6, "range": [0, 4], "about": "How fast they go"},
+    {"name": "deep", "type": "color", "value": [0.01, 0.06, 0.09, 1], "about": "What one sees looking down"},
+    {"name": "shallow", "type": "color", "value": [0.12, 0.4, 0.42, 1], "about": "What one sees looking along it"}
+  ],
+  "nodes": [
+    {"id": 1, "kind": "parameter", "at": [-1000, 132], "set": {"name": "height"}},
+    {"id": 2, "kind": "parameter", "at": [-2000, 132], "set": {"name": "scale"}},
+    {"id": 3, "kind": "parameter", "at": [-3000, 0], "set": {"name": "speed"}},
+    {"id": 4, "kind": "parameter", "at": [-500, 0], "set": {"name": "deep"}},
+    {"id": 5, "kind": "parameter", "at": [-500, 132], "set": {"name": "shallow"}},
+    {"id": 6, "kind": "time", "at": [-2750, 0], "in": {"speed": "3"}},
+    {"id": 7, "kind": "join", "name": "One Way", "at": [-2250, 0], "set": {"y": 0}, "in": {"x": "6", "z": "8"}},
+    {"id": 8, "kind": "multiply", "at": [-2500, 0], "set": {"b": 0.4}, "in": {"a": "6"}},
+    {"id": 9, "kind": "multiply", "name": "The Other Way", "at": [-2000, 264], "set": {"b": -0.7}, "in": {"a": "7"}},
+    {"id": 10, "kind": "position", "at": [-2000, 0], "set": {"in": "world"}},
+    {"id": 11, "kind": "add", "at": [-1500, 0], "in": {"a": "10", "b": "7"}},
+    {"id": 12, "kind": "add", "at": [-1750, 0], "in": {"a": "10", "b": "9"}},
+    {"id": 13, "kind": "multiply", "at": [-1750, 132], "set": {"b": 2.7}, "in": {"a": "2"}},
+    {"id": 14, "kind": "noise", "name": "Large Waves", "at": [-1250, 0], "set": {"style": "gradient"}, "in": {"position": "11", "scale": "2"}},
+    {"id": 15, "kind": "noise", "name": "Small Waves", "at": [-1500, 132], "set": {"detail": 2, "style": "gradient"}, "in": {"position": "12", "scale": "13"}},
+    {"id": 16, "kind": "multiply", "at": [-1250, 156], "set": {"b": 0.35}, "in": {"a": "15"}},
+    {"id": 17, "kind": "add", "name": "Waves", "at": [-1000, 0], "in": {"a": "14", "b": "16"}},
+    {"id": 18, "kind": "bump", "at": [-750, 0], "in": {"height": "17", "strength": "1"}},
+    {"id": 19, "kind": "fresnel", "at": [-500, 264], "set": {"power": 4, "least": 0.05}, "in": {"normal": "18"}},
+    {"id": 20, "kind": "mix", "at": [-250, 0], "in": {"a": "4", "b": "5", "share": "19"}},
+    {"id": 21, "kind": "remap", "at": [-250, 156], "set": {"new_low": 0.82, "new_high": 1}, "in": {"x": "19"}},
+    {"id": 22, "kind": "subtract", "at": [-750, 132], "set": {"b": 0.67}, "in": {"a": "17"}},
+    {"id": 23, "kind": "multiply", "at": [-500, 420], "in": {"a": "22", "b": "1"}},
+    {"id": 24, "kind": "join", "at": [-250, 312], "set": {"x": 0, "z": 0}, "in": {"y": "23"}}
+  ],
+  "output": {"at": [0, 0], "set": {"metallic": 0, "roughness": 0.06}, "in": {"color": "20", "alpha": "21", "normal": "18", "offset": "24"}}
+}

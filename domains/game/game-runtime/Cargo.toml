@@ -15,6 +15,7 @@ adaptive-geom = { path = "../../../core/adaptive-geom" }
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
 decals = { path = "../../../platform/decals" }
+materials = { path = "../../../platform/materials" }
 destruction-kit = { path = "../../../platform/destruction-kit" }
 foundation = { path = "../../../core/foundation" }
 game-audio = { path = "../../../platform/game-audio" }
@@ -32,6 +33,7 @@ sequence = { path = "../../../platform/sequence" }
 text = { path = "../../../platform/text" }
 vfx = { path = "../../../platform/vfx" }
 window-input = { path = "../../../platform/window-input" }
+words = { path = "../../../platform/words" }
 rapier3d = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]

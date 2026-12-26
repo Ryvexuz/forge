@@ -67,6 +67,8 @@ fn a_package_has_exactly_the_listed_files_and_runs_elsewhere() {
         "levels/input.toml",
         "levels/network.toml",
         "levels/vault.bslevel",
+        "words/de.bswords",
+        "words/en.bswords",
     ];
     assert_eq!(others.into_iter().collect::<Vec<_>>(), rest);
     assert_eq!(package.project().unwrap().network, project.network);

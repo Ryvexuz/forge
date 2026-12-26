@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use game_audio::{
     AssetRequirement, AudioEngine, AudioLimits, EngineConfig, EventBank, EventParseLimits,
-    EventSystem, LimiterConfig, MixerConfig, ReverbParams, SoundData, SpeakerLayout,
+    EventPlayOptions, EventSystem, LimiterConfig, MixerConfig, ReverbParams, SoundData,
+    SpeakerLayout,
 };
 
 const SR: u32 = 48_000;
@@ -541,6 +542,37 @@ fn what_plays_follows_a_bank_that_an_editor_changes() {
     // Another sound is for the next time.
     let other = step(&mut events, bank("0", "(0:-20, 1:0)", "other.wav"));
     assert!((other - 0.25).abs() < 0.01, "other sound: {other}");
+}
+
+#[test]
+fn an_event_that_plays_gets_faster_and_higher() {
+    let text = "version 1\nparam near default 0 min 0 max 1\nevent hum {\n  \
+                mod near -> pitch_st (0:0, 1:12)\n  clip \"hum.wav\"\n}\n";
+    let bank = EventBank::from_text(text).unwrap();
+    let mut engine = offline_engine();
+    let mut events = EventSystem::new(bank, 1, &mut engine).unwrap();
+    events.register_memory("hum.wav", make_sine_mono(480.0, SR as usize * 4, 0.4));
+    let options = EventPlayOptions {
+        pitch_scale: 0.5,
+        ..EventPlayOptions::default()
+    };
+    let id = events.play_with_options("hum", 0, None, &options, &mut engine);
+    let id = id.unwrap();
+    let loudest = |engine: &mut AudioEngine| {
+        engine.render_frames(4_800).unwrap();
+        let block = engine.render_frames(9_600).unwrap();
+        let left: Vec<f32> = block.iter().step_by(2).copied().collect();
+        let all = [240.0, 480.0, 720.0, 960.0, 1_440.0];
+        let louder = |a: &f64, b: &f64| goertzel_amp(&left, *a).total_cmp(&goertzel_amp(&left, *b));
+        all.into_iter().max_by(louder).unwrap()
+    };
+    assert_eq!(loudest(&mut engine), 240.0);
+    events.set_instance_pitch(id, 1.5, &mut engine).unwrap();
+    assert_eq!(loudest(&mut engine), 720.0);
+    // What its parameters say comes on top.
+    let done = events.set_instance_param(id, "near", 1.0, &mut engine);
+    done.unwrap();
+    assert_eq!(loudest(&mut engine), 1_440.0);
 }
 
 #[test]

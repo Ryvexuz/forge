@@ -44,10 +44,7 @@ fn a_level_still_loads_after_its_files_were_reorganised() {
         let asset = Asset::from_file(root, kind, path).unwrap();
         level.assets.insert(name.into(), asset);
     }
-    let model = Model {
-        asset: "tree".into(),
-        animation: None,
-    };
+    let model = Model::new("tree");
     let components = Components {
         model: Some(model),
         ..Components::default()

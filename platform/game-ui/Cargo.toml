@@ -10,6 +10,7 @@ description = "Menus and displays inside games: layout, text, images, controls, 
 foundation = { path = "../../core/foundation" }
 taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
 text = { path = "../text" }
+words = { path = "../words" }
 
 [lints]
 workspace = true

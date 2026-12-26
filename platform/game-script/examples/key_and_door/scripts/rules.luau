@@ -68,7 +68,7 @@ local function run_clock()
 		local left = entity:get("left") - 1
 		entity:set("left", left)
 		if left <= 0 then
-			lose("Time is up.")
+			lose(text.get("lost.time"))
 		end
 		return nil
 	end)
@@ -90,14 +90,27 @@ local function show()
 		ui.text("clock", string.format("%d", left), { x = 0.48, size = 0.06 })
 	end
 	if lost then
-		ui.menu("lost", lost, { "Try again" })
+		ui.menu("lost", lost, { text.get("lost.again") })
 	elseif won then
-		ui.menu("won", won, { "Play again" })
+		ui.menu("won", won, { text.get("won.again") })
 	end
 end
 
 client_start = show
 on_net_change = show
+
+function frame_update()
+	-- The next language of those that the game has. What is on the screen follows by itself.
+	if input.pressed("language") then
+		local languages = text.languages()
+		for at, language in languages do
+			if language.code == text.language() then
+				text.set_language(languages[at % #languages + 1].code)
+				return
+			end
+		end
+	end
+end
 
 function on_event(name: string, data: any)
 	if name == "menu" then
@@ -119,8 +132,9 @@ function on_event(name: string, data: any)
 		local wins = save.get("wins", 0) + 1
 		save.set("wins", wins)
 		state.won = true
-		local text = `You escaped with {entity:get("left")} seconds left.`
-		game.win(text)
-		entity:set("won", text)
+		-- The key and the number go to every player, who read it in their own language.
+		local message = text.get("won.escaped", { seconds = entity:get("left") })
+		game.win(message)
+		entity:set("won", message)
 	end
 end

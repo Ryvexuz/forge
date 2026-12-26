@@ -58,14 +58,36 @@ impl Destruction {
             .filter(|(_, c)| c.object == object)
             .map(|(&body, c)| (body, c))
             .collect();
-        w.size(mine.len());
+        // What waits to come apart is written as the clusters it will be, so
+        // a game saved in between loads with all of it apart.
+        let mut found = Vec::new();
         for (body, cluster) in mine {
             let state = world.body(body).ok_or(Error::Unknown(body))?;
-            w.size(cluster.chunks.first().copied().unwrap_or(0));
+            let first = cluster.chunks.first().copied().unwrap_or(0);
+            let Some(pushes) = self.waiting.get(&body) else {
+                found.push((first, state.velocity, state, cluster));
+                continue;
+            };
+            let from = Self::motion(world, body, cluster)?;
+            for group in entry.groups(&cluster.chunks) {
+                let middle = DVec3::from_array(entry.mass(&group).centroid);
+                let middle = to_world(&state.transform, middle);
+                let velocity = if entry.anchored(&group) {
+                    Vec3::ZERO
+                } else {
+                    let start = from.at(middle);
+                    pushes.iter().fold(start, |v, push| push.throws(middle, v))
+                };
+                found.push((group[0], velocity, state, cluster));
+            }
+        }
+        w.size(found.len());
+        for (first, velocity, state, cluster) in found {
+            w.size(first);
             w.vec3(state.transform.translation);
             let q = state.transform.rotation;
             [q.x, q.y, q.z, q.w].into_iter().for_each(|v| w.f32(v));
-            w.vec3(state.velocity);
+            w.vec3(velocity);
             w.vec3(state.angular_velocity);
             w.f32(cluster.age);
             w.u8(cluster.fading.is_some().into());
@@ -156,7 +178,7 @@ impl Destruction {
                 spin: record.spin,
                 centre: to_world(&record.transform, centre),
             };
-            match self.spawn(world, object, group, motion) {
+            match self.spawn(world, object, group, motion, &[]) {
                 Ok(body) => {
                     if let Some(cluster) = self.clusters.get_mut(&body) {
                         cluster.age = record.age;

@@ -1,4 +1,4 @@
-//! Pictures of levels, particle effects and decals, drawn with the renderer of the game.
+//! Pictures of levels, particle effects, decals and materials, drawn with the renderer of the game.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,15 +11,16 @@ use decals::Spot;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{
-    self, LoadedDecal, LoadedEffect, Model, Project, ShownDecal, ShownEffect, ShownLight,
-    ShownModel, air, hung, lamps_of, place_of, tuning_of,
+    self, LoadedDecal, LoadedEffect, LoadedMaterial, Model, Project, ShownDecal, ShownDress,
+    ShownEffect, ShownLight, ShownModel, air, hung, lamps_of, materials_named, place_of, tuning_of,
 };
 use game_script::space::place;
 use gpu::scene::Picture;
 use live_link::LevelError;
 use live_link::land::Land;
 use live_link::level_document::{LevelDocument, ResolvedEntity, Sky, Sun, Terrain};
-use preview_stage::{Floor, LOOK_STEP, extent};
+use materials::MaterialFile;
+use preview_stage::{Floor, LOOK_STEP, extent, solids};
 use vfx::{Air, Place, Running, Tuning};
 use viewport_tools::{Camera, Lens, Up};
 
@@ -33,6 +34,9 @@ const PATIENCE: Duration = Duration::from_secs(1);
 const DUSK: f32 = 0.2;
 /// The effects of a level burn for so many steps before the picture.
 const BURNING: u32 = 60;
+
+/// How long shaders may take on a busy computer.
+const SHADERS: Duration = Duration::from_secs(30);
 
 type Pictures = BTreeMap<String, Arc<Picture>>;
 type Files = BTreeMap<String, Vec<u8>>;
@@ -69,6 +73,32 @@ fn read_decal(root: &Path, path: &str, pictures: &mut Pictures) -> Result<Loaded
     })?;
     for path in loaded.pictures.iter().flatten() {
         read_picture(root, path, pictures)?;
+    }
+    Ok(loaded)
+}
+
+/// The material at `path` in the project, with the nodes and values of what it is an instance of.
+fn read_material(
+    root: &Path,
+    path: &str,
+    pictures: &mut Pictures,
+) -> Result<LoadedMaterial, String> {
+    let read = |path: &str| {
+        let text = fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
+        let mut file = MaterialFile::from_json(&text)?;
+        file.files_mut(&mut |_, file| {
+            *file = resolve_uri(folder_of(path), file)
+                .ok_or_else(|| format!("`{file}` points outside the project"))?;
+            Ok(())
+        })?;
+        Ok(file)
+    };
+    let (def, _) = read(path)?.unfold(read)?;
+    let loaded = LoadedMaterial::new(def, false, |path| Ok(path.to_owned()));
+    let loaded = loaded.map_err(|fault| fault.to_string())?;
+    for path in loaded.pictures.iter().flatten() {
+        // Without its picture it is white there, as in the game.
+        let _ = read_picture(root, path, pictures);
     }
     Ok(loaded)
 }
@@ -134,6 +164,8 @@ impl Painter {
             sky: &sky,
             sun: Some(&sun),
             fog: None,
+            mist: None,
+            look: Default::default(),
             wind: [0.0; 3],
             models: Vec::new(),
             far: Vec::new(),
@@ -145,6 +177,7 @@ impl Painter {
         };
         let there = There {
             models: None,
+            materials: None,
             pictures: &pictures,
             ground: Some(&ground),
             files: &Files::new(),
@@ -191,6 +224,8 @@ impl Painter {
             sky: &Sky::default(),
             sun: Some(&Sun::default()),
             fog: None,
+            mist: None,
+            look: Default::default(),
             wind: [0.0; 3],
             models: Vec::new(),
             far: Vec::new(),
@@ -202,8 +237,60 @@ impl Painter {
         };
         let there = There {
             models: None,
+            materials: None,
             pictures: &pictures,
             ground: Some(&ground),
+            files: &Files::new(),
+            sky: None,
+        };
+        self.scene(&there, &picture, [side; 2], edge)
+    }
+
+    /// A ball of it, by day.
+    pub(crate) fn material(
+        &mut self,
+        root: &Path,
+        path: &str,
+        edge: usize,
+    ) -> Result<Small, Failed> {
+        const BALL: &str = "ball";
+        let mut pictures = Pictures::new();
+        let material = read_material(root, path, &mut pictures).map_err(Failed::File)?;
+        let materials = BTreeMap::from([(path.to_owned(), Arc::new(material))]);
+        let ball = Arc::new(solids::ball().map_err(Failed::File)?);
+        let (middle, radius) = bounds(ball.solid.vertices()).unwrap_or((Vec3::ZERO, 1.0));
+        let models = BTreeMap::from([(BALL.to_owned(), ball)]);
+        let [x, y, z, _] = Transform::IDENTITY.to_mat4().to_rows();
+        let mut shown = ShownModel::new(1, BALL, [x, y, z]);
+        shown.dresses.push(ShownDress {
+            part: None,
+            material: path,
+            values: Vec::new(),
+        });
+        let side = edge as u32 * 2;
+        // The corners of the room around a ball are empty.
+        let view = look_at(middle.into(), f64::from(radius) * 0.62, [side; 2]);
+        let picture = world::Picture {
+            view: view.ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?,
+            sky: &Sky::default(),
+            sun: Some(&Sun::default()),
+            fog: None,
+            mist: None,
+            look: Default::default(),
+            wind: [0.0; 3],
+            models: vec![shown],
+            far: Vec::new(),
+            lights: Vec::new(),
+            effects: Vec::new(),
+            decals: Vec::new(),
+            tracks: Vec::new(),
+            finishing: world::Finishing::default(),
+        };
+        let there = There {
+            models: Some(&models),
+            materials: Some(&materials),
+            pictures: &pictures,
+            ground: None,
             files: &Files::new(),
             sky: None,
         };
@@ -225,6 +312,7 @@ impl Painter {
         let mut models: BTreeMap<String, Arc<Model>> = BTreeMap::new();
         let mut effects: BTreeMap<String, LoadedEffect> = BTreeMap::new();
         let mut decals: BTreeMap<String, LoadedDecal> = BTreeMap::new();
+        let mut worn: BTreeMap<String, Arc<LoadedMaterial>> = BTreeMap::new();
         let mut pictures = Pictures::new();
         let grown = level.terrain.iter().flat_map(|ground| &ground.plants);
         for name in grown.filter_map(|plant| plant.model.as_ref()) {
@@ -241,6 +329,18 @@ impl Painter {
                 && let Some(Ok(read)) = path_of(&model.asset).map(|path| read_model(root, path))
             {
                 models.insert(model.asset.clone(), Arc::new(read));
+            }
+            let dresses = parts
+                .model
+                .iter()
+                .flat_map(|model| model.materials.values());
+            for asset in dresses {
+                if !worn.contains_key(asset)
+                    && let Some(Ok(read)) =
+                        path_of(asset).map(|path| read_material(root, path, &mut pictures))
+                {
+                    worn.insert(asset.clone(), Arc::new(read));
+                }
             }
             if let Some(effect) = &parts.effect
                 && !effects.contains_key(&effect.asset)
@@ -264,10 +364,24 @@ impl Painter {
         for entity in &entities {
             let (parts, at) = (&entity.components, places[&entity.id]);
             if let Some(model) = &parts.model
-                && models.contains_key(&model.asset)
+                && let Some(file) = models.get(&model.asset)
             {
                 let [x, y, z, _] = at.to_mat4().to_rows();
-                shown.push(ShownModel::new(entity.id, &model.asset, [x, y, z]));
+                let mut one = ShownModel::new(entity.id, &model.asset, [x, y, z]);
+                for (part, material) in &model.materials {
+                    let dress = |part| ShownDress {
+                        part,
+                        material: material.as_str(),
+                        values: Vec::new(),
+                    };
+                    if part.is_empty() {
+                        one.dresses.push(dress(None));
+                    } else {
+                        let parts = materials_named(file, part);
+                        one.dresses.extend(parts.map(|part| dress(Some(part))));
+                    }
+                }
+                shown.push(one);
             }
             if let Some(light) = &parts.light {
                 lights.push(ShownLight {
@@ -348,6 +462,8 @@ impl Painter {
             sky: &level.world.sky,
             sun: level.world.sun.as_ref(),
             fog: level.world.fog.as_ref(),
+            mist: level.world.mist.as_ref(),
+            look: level.world.look,
             wind: level.world.wind,
             models: shown,
             far: Vec::new(),
@@ -359,6 +475,7 @@ impl Painter {
         };
         let there = There {
             models: Some(&models),
+            materials: Some(&worn),
             pictures: &pictures,
             ground: ground.as_ref(),
             files: &files,
@@ -388,6 +505,9 @@ impl Painter {
         show.set_pictures(pictures.filter(|(name, _)| puffs.contains(name)), renderer);
         let decals = picture.decals.iter().map(|shown| shown.decal);
         show.set_decals(decals, |name| there.pictures.get(name), renderer);
+        let worn = there.materials.into_iter().flatten();
+        let worn = worn.map(|(name, material)| (name.as_str(), material));
+        show.set_materials(worn, |name| there.pictures.get(name), renderer);
         let file = |name: &str| there.files.get(name).map(Vec::as_slice);
         let set = (show.set_ground(there.ground, file, renderer)).and_then(|()| {
             show.set_sky(there.sky, renderer)
@@ -399,16 +519,30 @@ impl Painter {
             std::thread::sleep(Duration::from_millis(1));
         }
         let drawn = match set {
-            Ok(()) => show.frame(picture, 0.0, |frame| {
-                let drawn = capture.capture(frame, size[0], size[1]);
-                drawn.map_err(|e| e.to_string())
-            }),
+            Ok(()) => {
+                let begin = Instant::now();
+                loop {
+                    let drawn = show.frame(picture, 0.0, |frame| {
+                        let drawn = capture.capture(frame, size[0], size[1]);
+                        drawn.map_err(|e| e.to_string())
+                    });
+                    // Until its shaders are there a thing looks as it would without the material.
+                    if drawn.is_err() || !show.wardrobe().waits(capture.renderer()) {
+                        break drawn;
+                    }
+                    if begin.elapsed() > SHADERS {
+                        break Err("its shaders take too long".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
             Err(error) => Err(error),
         };
         let renderer = capture.renderer_mut();
         show.set_models(std::iter::empty(), renderer);
         show.set_pictures(std::iter::empty(), renderer);
         show.set_decals(std::iter::empty(), |_| None, renderer);
+        show.set_materials(std::iter::empty(), |_| None, renderer);
         let freed =
             (show.set_ground(None, |_| None, renderer)).and_then(|()| show.set_sky(None, renderer));
         show.take_notes();
@@ -422,6 +556,7 @@ impl Painter {
 /// What a scene needs besides its [`world::Picture`].
 struct There<'a> {
     models: Option<&'a BTreeMap<String, Arc<Model>>>,
+    materials: Option<&'a BTreeMap<String, Arc<LoadedMaterial>>>,
     pictures: &'a Pictures,
     ground: Option<&'a Terrain>,
     /// The pictures of the ground, by the names of their assets.

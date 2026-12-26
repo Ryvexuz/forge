@@ -456,6 +456,7 @@ impl SoundScreen {
         let p = Palette::of(ui);
         let text = match (&self.document.problem, &self.trial.problem) {
             (Some(problem), _) | (None, Some(problem)) => (problem.as_str(), p.error),
+            _ if self.trial.opens() => ("Opening the sound output…", p.text_weak),
             _ if self.trial.waits() => ("Reading files…", p.text_weak),
             _ => return,
         };

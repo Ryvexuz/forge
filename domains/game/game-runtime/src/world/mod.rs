@@ -30,6 +30,7 @@ mod ground;
 mod input;
 mod joints;
 mod kept;
+mod languages;
 mod limp;
 mod lives;
 mod look;
@@ -37,6 +38,7 @@ mod looks;
 mod loose;
 mod map;
 mod marks;
+mod materials;
 mod meet;
 mod memory;
 mod minds;
@@ -66,6 +68,7 @@ mod speaker;
 mod state;
 mod stream;
 mod touch;
+mod translating;
 mod vehicles;
 mod walk;
 mod window;
@@ -83,10 +86,14 @@ pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
 pub use game_physics::Mesh;
+/// What a parameter of a material is on one thing.
+pub use gpu::scene::GraphValue as MaterialValue;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
-pub use look::{SceneDress, scene_looks};
+pub use languages::{LanguageChoice, Languages, WORDS_ENDING, WORDS_FOLDER};
+pub use look::{SCENE_MATERIAL, SceneDress, materials_named, scene_looks};
 pub use looks::{GpuTime, Looks};
+pub use materials::{LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
 pub use models::{
@@ -113,6 +120,10 @@ pub use sound::{SCRIPT_RANGE, SoundCommand, Voice};
 pub use speaker::Speaker;
 pub use state::{STEP, TERRAIN_ENTITY, World};
 pub use stream::PartsReport;
+pub use translating::{
+    check_words, export_words, find_uses, import_and_save, import_words, save_table, uses_of,
+    words_report,
+};
 pub use vfx::Air;
 pub use walk::{GoalTo, NavDrawing, NavPreview, WalkGoal};
 pub use window::play;

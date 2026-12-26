@@ -35,7 +35,10 @@ pub enum ScriptTag {
     Arabic,
     Hebrew,
     Devanagari,
+    /// Signs that every script uses.
     Common,
+    /// Any other script. Its name is that of the Unicode standard.
+    Other(unicode_script::Script),
 }
 
 impl ScriptTag {
@@ -46,6 +49,7 @@ impl ScriptTag {
             ScriptTag::Hebrew => "Hebrew",
             ScriptTag::Devanagari => "Devanagari",
             ScriptTag::Common => "Common",
+            ScriptTag::Other(script) => script.full_name(),
         }
     }
 
@@ -56,7 +60,10 @@ impl ScriptTag {
             "hebrew" | "hebr" => Ok(ScriptTag::Hebrew),
             "devanagari" | "deva" | "dev2" => Ok(ScriptTag::Devanagari),
             "common" | "zyyy" => Ok(ScriptTag::Common),
-            _ => Err(TextError::InvalidArg(format!("unknown script: {s}"))),
+            _ => unicode_script::Script::from_full_name(s)
+                .or_else(|| unicode_script::Script::from_short_name(s))
+                .map(ScriptTag::Other)
+                .ok_or_else(|| TextError::InvalidArg(format!("unknown script: {s}"))),
         }
     }
 
@@ -67,15 +74,29 @@ impl ScriptTag {
             ScriptTag::Hebrew => script::HEBREW,
             ScriptTag::Devanagari => script::DEVANAGARI,
             ScriptTag::Common => script::COMMON,
+            ScriptTag::Other(other) => {
+                let tag = Tag(other.as_iso15924_tag());
+                Script::from_iso15924_tag(tag).unwrap_or(script::COMMON)
+            }
         }
     }
 
     pub fn default_direction(self) -> TextDirection {
         match self {
             ScriptTag::Arabic | ScriptTag::Hebrew => TextDirection::Rtl,
-            ScriptTag::Latin | ScriptTag::Devanagari | ScriptTag::Common => TextDirection::Ltr,
+            ScriptTag::Other(other) if is_right_to_left(other) => TextDirection::Rtl,
+            _ => TextDirection::Ltr,
         }
     }
+}
+
+/// Scripts besides Arabic and Hebrew that games may meet and that run to the left.
+fn is_right_to_left(script: unicode_script::Script) -> bool {
+    use unicode_script::Script::{Adlam, Hanifi_Rohingya, Nko, Samaritan, Syriac, Thaana};
+    matches!(
+        script,
+        Adlam | Hanifi_Rohingya | Nko | Samaritan | Syriac | Thaana
+    )
 }
 
 /// OpenType feature toggle (e.g. `liga=0` or `liga=1`).
@@ -92,7 +113,11 @@ impl FeatureSetting {
 
     pub fn from_tag_str(tag_str: &str, enabled: bool) -> Result<Self, TextError> {
         let bytes = tag_str.as_bytes();
-        if bytes.len() != 4 || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b' ') {
+        if bytes.len() != 4
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b' ')
+        {
             return Err(TextError::InvalidArg(format!(
                 "OpenType feature tag must be 4 ASCII chars: {tag_str}"
             )));
@@ -123,6 +148,19 @@ pub fn shape_run(
     direction: TextDirection,
     features: &[FeatureSetting],
 ) -> Result<Vec<ShapedGlyph>, TextError> {
+    shape_run_in(font, text, (script_tag, ""), direction, features)
+}
+
+/// Like [`shape_run`], in the forms that a language prefers where a font has several: Chinese and
+/// Japanese write some letters differently, and so do Serbian and Russian. `language` is a tag like
+/// `zh-Hant`, or empty.
+pub fn shape_run_in(
+    font: &FontFace,
+    text: &str,
+    (script_tag, language): (ScriptTag, &str),
+    direction: TextDirection,
+    features: &[FeatureSetting],
+) -> Result<Vec<ShapedGlyph>, TextError> {
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -131,6 +169,9 @@ pub fn shape_run(
     let mut buffer = UnicodeBuffer::new();
     buffer.push_str(text);
     buffer.set_script(script_tag.to_rb_script());
+    if let Ok(language) = language.parse() {
+        buffer.set_language(language);
+    }
     buffer.set_direction(match direction {
         TextDirection::Ltr => Direction::LeftToRight,
         TextDirection::Rtl => Direction::RightToLeft,

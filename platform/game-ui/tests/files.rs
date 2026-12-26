@@ -80,6 +80,48 @@ fn a_background_of_its_own_holds_in_all_states() {
     assert_eq!(colored(&def), [green]);
 }
 
+/// Texts of the languages are named by their keys and come out as they were.
+#[test]
+fn a_text_can_be_the_key_of_one() {
+    let json = MENU
+        .replace(r#""text": "Paused""#, r#""text": { "key": "pause.title" }"#)
+        .replace(
+            r##"{ "text": "12", "color""##,
+            r##"{ "key": "coins", "values": { "count": 12, "who": "Ada" }, "color""##,
+        )
+        .replace(
+            r#"{ "kind": "slider""#,
+            r#"{ "kind": "field", "hint": { "key": "your.name" } }, { "kind": "slider""#,
+        );
+    let menu = ScreenDef::from_json(&json).unwrap();
+    let title = &menu.root.children[0].text[0].text;
+    assert_eq!(*title, words::live("pause.title", &Default::default()));
+    let text = menu.to_json().unwrap();
+    assert_eq!(ScreenDef::from_json(&text).unwrap(), menu);
+    for piece in [
+        "pause.title",
+        "your.name",
+        "coins",
+        "\"count\": 12",
+        "\"who\": \"Ada\"",
+    ] {
+        assert!(text.contains(piece), "{piece} is not in {text}");
+    }
+    assert!(!text.contains("\\u00"), "marks are only for programs");
+
+    let wrong = |from: &str, to: &str| wrong(from, to);
+    let error = wrong(r#""text": "Paused""#, r#""text": { "kez": "pause.title" }"#);
+    assert!(
+        error.contains("in the label `title`: a piece of text has no `text` and no `key`"),
+        "{error}"
+    );
+    let error = wrong(
+        r#""text": "Paused""#,
+        r#""text": { "key": "a", "values": { "n": [] } }"#,
+    );
+    assert!(error.contains("the value `n` of `a`"), "{error}");
+}
+
 #[test]
 fn mistakes_are_named() {
     let cases = [
@@ -277,6 +319,7 @@ fn every_property_can_be_written_as_it_is_read() {
         ("text_shadow", shadow()),
         ("text_align", "center".into()),
         ("text_wrap", false.into()),
+        ("mirror", false.into()),
     ];
     for (name, value) in cases {
         let prop = Prop::parse(name, &value).unwrap().unwrap();

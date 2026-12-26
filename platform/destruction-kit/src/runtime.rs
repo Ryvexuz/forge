@@ -22,7 +22,7 @@ use foundation::vec::{DVec3, Vec3};
 use game_physics::{
     BodySpec, BodyType, ContactEvent, Error, Id, Layer, MassFrame, ReadyShape, Shape, World,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -72,6 +72,12 @@ pub struct Limits {
     /// structure is worked out over several updates. Counted, not timed, so
     /// that every machine breaks the same thing in the same update.
     pub load_work: usize,
+    /// The most new bodies one update makes of bodies that have come apart.
+    /// What is over it waits whole, still shown and collided with as before,
+    /// and comes apart in later updates, so that many walls blown at once do
+    /// not all start moving in one step. A loose body of more pieces than this
+    /// comes apart in one go, in an update of its own.
+    pub release: usize,
 }
 
 impl Default for Limits {
@@ -88,6 +94,7 @@ impl Default for Limits {
             small_layer: None,
             // 3 to 5 ms on a laptop core of the 2020s.
             load_work: 60_000,
+            release: 1000,
         }
     }
 }
@@ -156,6 +163,8 @@ struct Object {
     volume: f64,
     /// Pieces without children under each piece.
     leaves: Vec<usize>,
+    /// For one that only does what it is told: what it has been told is gone.
+    gone: Marks,
     /// How far each chunk gave when its load was last worked out.
     give: Vec<Six>,
     /// If it only does what it is told: the first chunks of the clusters that
@@ -224,6 +233,19 @@ struct Push {
     speed: f32,
 }
 
+impl Push {
+    /// The velocity of what had `velocity` at `centre` before the push.
+    fn throws(&self, centre: Vec3, velocity: Vec3) -> Vec3 {
+        let out = sub(centre, self.at);
+        let distance = length(out);
+        if distance >= self.radius || distance <= 1e-6 {
+            return velocity;
+        }
+        let speed = self.speed * (1.0 - distance / self.radius);
+        add(velocity, scale(out, speed / distance))
+    }
+}
+
 /// A bond that broke this step.
 struct Broken {
     object: u64,
@@ -241,6 +263,14 @@ pub struct Destruction {
     viewer: Option<Vec3>,
     blows: Vec<Blow>,
     pushes: Vec<Push>,
+    /// Bodies whose bonds have broken and which are not apart yet, each with
+    /// the pushes that its pieces are still to get, and the order they go in.
+    waiting: BTreeMap<Id, Vec<Push>>,
+    order: VecDeque<Id>,
+    /// New bodies made of bodies that came apart, since the last update ended.
+    released: usize,
+    /// Objects of which a body came apart in the last update.
+    apart: BTreeSet<u64>,
     /// Bonds broken by name, waiting for the next update.
     cuts: Vec<(u64, usize)>,
     /// Anchored bodies whose joints should be checked against their weight.
@@ -470,6 +500,10 @@ impl Destruction {
             viewer: None,
             blows: Vec::new(),
             pushes: Vec::new(),
+            waiting: BTreeMap::new(),
+            order: VecDeque::new(),
+            released: 0,
+            apart: BTreeSet::new(),
             cuts: Vec::new(),
             unchecked: BTreeSet::new(),
             checks: BTreeMap::new(),
@@ -507,7 +541,7 @@ impl Destruction {
             centre: position,
         };
         for group in groups {
-            self.spawn(world, object, group, motion)?;
+            self.spawn(world, object, group, motion, &[])?;
         }
         Ok(())
     }
@@ -582,6 +616,7 @@ impl Destruction {
             }
         }
         Ok(Object {
+            gone: Marks::new(chunks.len()),
             leaves,
             give: vec![Six::default(); chunks.len()],
             guided: None,
@@ -746,12 +781,28 @@ impl Destruction {
         self.unchecked.len()
     }
 
+    /// How many bodies have broken and are still to come apart. See
+    /// [`Limits::release`].
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The objects of which a body came apart in the last update, or in a call
+    /// to [`Destruction::follow`] since it.
+    pub fn came_apart(&self) -> &BTreeSet<u64> {
+        &self.apart
+    }
+
     /// Takes in the blows of the last step, breaks what they and gravity
     /// break, and clears away old debris.
     pub fn update(&mut self, world: &mut World, dt: f32) -> Result<(), Error> {
         self.breaks.clear();
         self.sounds.clear();
         self.removed.clear();
+        // What a follow since the last update released stays in the list.
+        if self.released == 0 {
+            self.apart.clear();
+        }
         self.collect_impacts(world);
 
         let mut broken = Vec::new();
@@ -760,10 +811,12 @@ impl Destruction {
         self.apply_cuts(&mut broken, &mut shaken);
         self.check_loads(world, dt, &mut broken, &mut shaken);
         self.report(world, &broken);
-        for body in shaken {
-            self.split(world, body)?;
-        }
+        self.queue(world, shaken)?;
+        // Before anything comes apart, so that what waits notes the push and
+        // what comes out of it now is not pushed twice.
         self.apply_pushes(world)?;
+        self.release(world)?;
+        self.released = 0;
         self.clear_debris(world, dt)
     }
 
@@ -1000,14 +1053,14 @@ impl Destruction {
         }
         let mut work = self.limits.load_work.max(1);
         // Bodies about to be split take their share of the update.
-        if !shaken.is_empty() {
+        if !shaken.is_empty() || !self.waiting.is_empty() {
             work = (work / 4).max(1);
         }
         let waiting: Vec<Id> = self
             .unchecked
             .iter()
             .copied()
-            .filter(|body| !shaken.contains(body))
+            .filter(|body| !shaken.contains(body) && !self.waiting.contains_key(body))
             .collect();
         for body in waiting {
             if work == 0 {
@@ -1121,19 +1174,72 @@ impl Destruction {
         );
     }
 
+    /// Puts the bodies whose bonds broke in line to come apart, those nearest
+    /// to a push first.
+    fn queue(&mut self, world: &World, shaken: BTreeSet<Id>) -> Result<(), Error> {
+        let mut new: Vec<(f32, Id)> = Vec::new();
+        for body in shaken {
+            if self.waiting.contains_key(&body) {
+                continue;
+            }
+            let Some(cluster) = self.clusters.get(&body) else {
+                continue;
+            };
+            let Some(object) = self.objects.get(&cluster.object) else {
+                continue;
+            };
+            if object.groups(&cluster.chunks).len() < 2 {
+                continue;
+            }
+            let centre = Self::motion(world, body, cluster)?.centre;
+            let near = (self.pushes.iter())
+                .map(|push| length(sub(centre, push.at)))
+                .fold(f32::INFINITY, f32::min);
+            new.push((near, body));
+        }
+        new.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, body) in new {
+            self.waiting.insert(body, Vec::new());
+            self.order.push_back(body);
+            // What a check was working out is no longer there.
+            self.drop_check(body);
+            self.unchecked.remove(&body);
+        }
+        Ok(())
+    }
+
+    /// Takes apart what waits, in turn, as far as this update may.
+    fn release(&mut self, world: &mut World) -> Result<(), Error> {
+        while let Some(&body) = self.order.front() {
+            if !self.split(world, body)? {
+                break;
+            }
+            self.order.pop_front();
+            self.waiting.remove(&body);
+        }
+        Ok(())
+    }
+
     /// Replaces a body whose bonds broke by one per group still joined. Of a
     /// standing one, the largest group that still stands keeps the body, and
-    /// only what came off is taken from it.
-    fn split(&mut self, world: &mut World, body: Id) -> Result<(), Error> {
+    /// only what came off is taken from it. False if some or all of it is left
+    /// for a later update.
+    fn split(&mut self, world: &mut World, body: Id) -> Result<bool, Error> {
+        let room = self.limits.release.max(1).saturating_sub(self.released);
         let Some(cluster) = self.clusters.get(&body) else {
-            return Ok(());
+            return Ok(true);
         };
         let Some(object) = self.objects.get(&cluster.object) else {
-            return Ok(());
+            return Ok(true);
         };
         let mut groups = object.groups(&cluster.chunks);
+        // What only does what it is told is never checked: it would break on its own.
+        let led = object.guided.is_some();
         if groups.len() < 2 {
-            return Ok(());
+            if cluster.anchored && !led {
+                self.unchecked.insert(body);
+            }
+            return Ok(true);
         }
         let motion = Self::motion(world, body, cluster)?;
         let (id, age) = (cluster.object, cluster.age);
@@ -1146,14 +1252,38 @@ impl Destruction {
                 .max_by_key(|&(i, g)| (g.len(), std::cmp::Reverse(i)))
                 .map(|(i, _)| i)
         });
+        let new = groups.len() - usize::from(keep.is_some());
+        // Only what stands can give up some of its pieces and keep the rest.
+        if new > room && (room == 0 || keep.is_none() && self.released > 0) {
+            return Ok(false);
+        }
+        let pushes = self.waiting.get(&body).cloned().unwrap_or_default();
         self.unchecked.remove(&body);
         self.checks.remove(&body);
+        self.apart.insert(id);
+        let mut whole = true;
         if let Some(keep) = keep {
-            let kept = groups.remove(keep);
+            let mut kept = groups.remove(keep);
+            if new > room {
+                // The outermost first: they fly off with nothing in their way.
+                let off = |push: &&Push| length(sub(motion.centre, push.at));
+                let nearest = pushes.iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+                if let Some(push) = nearest {
+                    let far = |group: &Vec<usize>| {
+                        let piece = &object.asset.shape.pieces[object.chunks[group[0]]];
+                        let at = DVec3::from_array(piece.mass.centroid);
+                        length(sub(to_world(&motion.transform, at), push.at))
+                    };
+                    groups.sort_by(|a, b| far(b).total_cmp(&far(a)).then(a[0].cmp(&b[0])));
+                }
+                kept.extend(groups.split_off(room).into_iter().flatten());
+                kept.sort_unstable();
+                whole = false;
+            }
             let mass = object.mass(&kept);
             let pieces = object.cover(&kept);
             let Some(cluster) = self.clusters.get_mut(&body) else {
-                return Ok(());
+                return Ok(true);
             };
             let mut gone = Vec::new();
             if let Some(standing) = &mut cluster.standing {
@@ -1163,19 +1293,27 @@ impl Destruction {
             }
             (cluster.chunks, cluster.mass, cluster.pieces) = (kept, mass, pieces);
             world.remove_parts(body, &gone)?;
-            self.unchecked.insert(body);
+            if whole && !led {
+                self.unchecked.insert(body);
+            }
         } else {
             world.remove(body)?;
             self.clusters.remove(&body);
         }
         for group in groups {
-            let spawned = self.spawn(world, id, group, motion)?;
+            self.released += 1;
+            let spawned = self.spawn(world, id, group, motion, &pushes)?;
             if let Some(cluster) = self.clusters.get_mut(&spawned) {
                 // Its age counts from when it first came loose.
                 cluster.age = if cluster.anchored { 0.0 } else { age };
+                let told = self.objects.get(&id);
+                let first = cluster.chunks.first().copied().unwrap_or(0);
+                if told.is_some_and(|object| object.gone.get(first)) {
+                    cluster.fading = Some(1.0);
+                }
             }
         }
-        Ok(())
+        Ok(whole)
     }
 
     /// Adds the body for a group of chunks, moving as `from` did there.
@@ -1185,6 +1323,7 @@ impl Destruction {
         object: u64,
         chunks: Vec<usize>,
         from: Motion,
+        pushes: &[Push],
     ) -> Result<Id, Error> {
         let entry = self.objects.get(&object).ok_or(Error::Unknown(object))?;
         let mass = entry.mass(&chunks);
@@ -1265,7 +1404,10 @@ impl Destruction {
             let frame = mass_frame(&mass);
             let centre = to_world(&from.transform, wide(frame.centre));
             spec.mass_frame = Some(frame);
-            spec.velocity = from.at(centre);
+            let middle = to_world(&from.transform, DVec3::from_array(mass.centroid));
+            spec.velocity = pushes
+                .iter()
+                .fold(from.at(centre), |v, push| push.throws(middle, v));
             spec.angular_velocity = from.spin;
         }
         let body = self.next;
@@ -1303,7 +1445,8 @@ impl Destruction {
     }
 
     /// Throws the loose clusters of one object, or of all that are not told what to do.
-    fn push(&self, world: &mut World, only: Option<u64>, push: &Push) -> Result<(), Error> {
+    /// What waits to come apart is thrown when it does.
+    fn push(&mut self, world: &mut World, only: Option<u64>, push: &Push) -> Result<(), Error> {
         for (&body, cluster) in &self.clusters {
             let told = || {
                 let object = self.objects.get(&cluster.object);
@@ -1313,21 +1456,24 @@ impl Destruction {
                 Some(only) => cluster.object != only,
                 None => told(),
             };
-            if cluster.anchored || cluster.guided || other {
+            if other {
+                continue;
+            }
+            if let Some(later) = self.waiting.get_mut(&body) {
+                later.push(*push);
+                continue;
+            }
+            if cluster.anchored || cluster.guided {
                 continue;
             }
             let Some(state) = world.body(body) else {
                 continue;
             };
             let centre = to_world(&state.transform, DVec3::from_array(cluster.mass.centroid));
-            let out = sub(centre, push.at);
-            let distance = length(out);
-            if distance >= push.radius || distance <= 1e-6 {
-                continue;
+            let velocity = push.throws(centre, state.velocity);
+            if velocity != state.velocity {
+                world.set_velocity(body, velocity)?;
             }
-            let speed = push.speed * (1.0 - distance / push.radius);
-            let velocity = add(state.velocity, scale(out, speed / distance));
-            world.set_velocity(body, velocity)?;
         }
         Ok(())
     }
@@ -1337,6 +1483,9 @@ impl Destruction {
             world.remove(body)?;
             self.unchecked.remove(&body);
             self.checks.remove(&body);
+            if self.waiting.remove(&body).is_some() {
+                self.order.retain(|&waits| waits != body);
+            }
             self.removed.push((cluster.object, body));
         }
         Ok(())

@@ -8,6 +8,7 @@ description = "Cutscenes for games: curves, clips, camera cuts, sounds and marks
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+words = { path = "../words" }
 
 [lints]
 workspace = true

@@ -567,3 +567,50 @@ fn a_frame_need_not_wait_for_the_fastest_shaders() {
     };
     assert_eq!(furthest(&last, &shot(true, Quality::LOW).0), 0);
 }
+
+#[test]
+fn the_glass_of_a_lamp_lets_its_light_out() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(20.0)],
+        materials: vec![grey(0.6, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    // A ball of one metre whose upper half is of metal, so that it is two draws of one model.
+    let whole = ball(24);
+    let mut bulb = |glow: f32| {
+        let glass = format!(r#"{{"emissiveFactor":[{glow},{glow},{glow}]}}"#);
+        let middle = whole.indices.len() / 2;
+        let half = |range: std::ops::Range<usize>| whole.indices[range].to_vec();
+        let upper = Mesh {
+            indices: half(0..middle),
+            ..whole.clone()
+        };
+        let mut file = File::new(&upper, &format!("{{}},{glass}"));
+        file.piece(&half(middle..whole.indices.len()), 1);
+        scene.renderer_mut().add_model(&file.read()).unwrap()
+    };
+    let (glowing, dark) = (bulb(0.01), bulb(0.0));
+    let lamp = [PointLight {
+        position: [0.0, 1.9, 0.0],
+        color: [10.0; 3],
+        range: 12.0,
+        shadow: true,
+        ..PointLight::default()
+    }];
+    let mut floor = |models: &[Placed]| {
+        let frame = Frame {
+            models,
+            lights: &lamp,
+            ..Frame::new(overhead(0.0, 0.0, 12.0), super::dark())
+        };
+        // Beside the ball, which hides what is under it.
+        let image = scene.capture(&frame, 160, 160).expect("render");
+        mean(&image, 104..110, 76..84)[1]
+    };
+    let place = |id| [Placed::new(id, at([0.0, 2.0, 0.0]))];
+    let (bare, lit, shut) = (floor(&[]), floor(&place(glowing)), floor(&place(dark)));
+    println!("{bare} without a ball, {lit} in one that glows, {shut} in one that does not");
+    assert!(bare > 60.0 && (bare - lit).abs() < 2.0 && shut < 3.0);
+}

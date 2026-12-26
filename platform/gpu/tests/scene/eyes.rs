@@ -1,0 +1,220 @@
+//! Exposure that follows the picture, dark and bright parts of one, and the curve that keeps colours.
+use super::*;
+use gpu::scene::{Adapt, Tone};
+
+/// What a value of the picture shows, from 0 to 1.
+fn shown_by(value: f32) -> f32 {
+    let v = value / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// What the natural curve makes of a grey.
+fn curve(light: f32) -> f32 {
+    if light > 0.5 {
+        let start = curve(0.5);
+        let slope = GAIN * (0.25 + TOE) / (0.5 + TOE).powi(2);
+        1.0 - (1.0 - start) * (slope * (0.5 - light) / (1.0 - start)).exp()
+    } else {
+        GAIN * light * light / (light + TOE)
+    }
+}
+
+const TOE: f32 = 0.025;
+const GAIN: f32 = 1.0 + TOE / 0.18;
+
+/// The light that reached the curve, for a value of a grey picture.
+fn light_of(value: f32) -> f32 {
+    let shown = shown_by(value);
+    let (mut low, mut high) = (0.0, 4.0);
+    for _ in 0..30 {
+        let half = 0.5 * (low + high);
+        if curve(half) < shown {
+            low = half;
+        } else {
+            high = half;
+        }
+    }
+    low
+}
+
+/// Boards side by side that glow with these colours and fill the view.
+fn boards(colors: &[[f32; 3]]) -> World {
+    let wide = 8.0 / colors.len() as f32;
+    let board = |(i, color): (usize, &[f32; 3])| {
+        let mut material = grey(0.0, 1.0);
+        material.surface.emissive = *color;
+        let x = (i as f32 + 0.5) * wide - 4.0;
+        (material, Instance::at(0, i as u32, [-x, 0.0, 2.0]))
+    };
+    let (materials, instances) = colors.iter().enumerate().map(board).unzip();
+    World {
+        meshes: vec![Mesh::cuboid([0.5 * wide, 4.0, 0.1])],
+        materials,
+        instances,
+        ..World::default()
+    }
+}
+
+fn looking(post: impl Fn(&mut gpu::scene::Post), time: f32) -> Frame<'static> {
+    let mut env = dark();
+    env.post.tone = Tone::Natural;
+    post(&mut env.post);
+    Frame {
+        time,
+        ..Frame::new(Camera::look_at([0.0; 3], [0.0, 0.0, 1.0], 1.2), env)
+    }
+}
+
+fn adapting(share: f32, stops: [f32; 2]) -> impl Fn(&mut gpu::scene::Post) {
+    move |post| {
+        post.adapt = Some(Adapt {
+            share,
+            stops,
+            ..Adapt::default()
+        });
+    }
+}
+
+fn middle(scene: &mut SceneCapture, frame: &Frame) -> f32 {
+    let image = scene.capture(frame, 128, 72).expect("render");
+    light_of(mean(&image, 56..72, 30..42)[1])
+}
+
+#[test]
+fn exposure_goes_as_far_as_it_is_told() {
+    let _gpu = serial();
+    for (light, share, stops, right) in [
+        (0.02, 1.0, [-8.0, 8.0], 0.18),
+        (3.0, 1.0, [-8.0, 8.0], 0.18),
+        (0.045, 0.5, [-8.0, 8.0], 0.09),
+        (0.02, 1.0, [-1.0, 2.0], 0.08),
+        (1.44, 1.0, [-1.5, 2.0], 0.51),
+    ] {
+        let mut scene = capture(&boards(&[[light; 3]]));
+        let shown = middle(&mut scene, &looking(adapting(share, stops), 0.0));
+        println!("{light} by {share} within {stops:?}: {shown:.3}, {right} would be right");
+        assert!((shown / right - 1.0).abs() < 0.05);
+    }
+}
+
+#[test]
+fn eyes_take_longer_to_get_used_to_the_dark() {
+    let _gpu = serial();
+    let (dim, bright) = (boards(&[[0.01; 3]]), boards(&[[1.0; 3]]));
+    let mut scene = capture(&dim);
+    // How far they have come after half a second.
+    let mut half = |from: (&World, f32), to: (&World, f32)| {
+        let eyes = adapting(1.0, [-8.0, 8.0]);
+        scene.load(from.0).expect("load");
+        middle(&mut scene, &looking(&eyes, 0.0));
+        scene.load(to.0).expect("load");
+        let mut last = 0.0;
+        // What a screen would show at first if it could.
+        let start = to.1 * 0.18 / from.1;
+        for i in 1..32 {
+            last = middle(&mut scene, &looking(&eyes, i as f32 / 60.0));
+        }
+        // From a pause on they start anew.
+        let after = middle(&mut scene, &looking(&eyes, 100.0));
+        assert!((after / 0.18 - 1.0).abs() < 0.05);
+        println!("{start:.4} at first, {last:.4} after half a second");
+        (last / start).log2() / (0.18 / start).log2()
+    };
+    let darker = half((&bright, 1.0), (&dim, 0.01));
+    println!("{darker:.2} of the way into the dark");
+    let brighter = half((&dim, 0.01), (&bright, 1.0));
+    println!("{brighter:.2} of the way into the light");
+    assert!(darker > 0.3 && darker < 0.6);
+    assert!(brighter > darker + 0.2);
+}
+
+#[test]
+fn dark_parts_come_up_and_keep_what_they_show() {
+    let _gpu = serial();
+    // Two dark boards that differ by a quarter, then two bright ones that do.
+    let mut colors = Vec::new();
+    for light in [0.01_f32, 0.0125, 0.01, 0.0125, 0.36, 0.45, 0.36, 0.45] {
+        colors.push([light; 3]);
+    }
+    let mut scene = capture(&boards(&colors));
+    let mut row = |even| {
+        let frame = looking(|post| post.even = even, 0.0);
+        let image = scene.capture(&frame, 256, 144).expect("render");
+        let line: Vec<f32> = (0..256)
+            .map(|x| light_of(mean(&image, x..x + 1, 60..84)[1]))
+            .collect();
+        line
+    };
+    let (plain, evened) = (row([0.0; 2]), row([0.5, 0.5]));
+    let gain = |x: usize| (evened[x] / plain[x]).log2();
+    println!("{:?}", (8..256).step_by(16).map(gain).collect::<Vec<_>>());
+    // From 0.011 halfway to 0.18 is two stops, and from 0.4 down half a stop.
+    assert!((gain(40) - 2.0).abs() < 0.3, "{}", gain(40));
+    assert!((gain(200) + 0.55).abs() < 0.25, "{}", gain(200));
+    let borders = |line: &[f32]| -> Vec<usize> {
+        let far = |x: &usize| (line[*x] / line[*x - 1]).log2().abs() > 0.1;
+        (1..256).filter(far).collect()
+    };
+    let edges = borders(&plain);
+    assert!(edges.len() >= 5, "{edges:?}");
+    // The steps between boards stay, and there are no new ones.
+    for x in 2..254 {
+        let near = edges.iter().any(|edge| edge.abs_diff(x) < 3);
+        if !near {
+            let step = (evened[x] / evened[x - 1]).log2().abs();
+            assert!(step < 0.12, "a step of {step} at {x}");
+        }
+    }
+    let step = |line: &[f32], edge: usize| (line[edge + 3] / line[edge - 3]).log2();
+    for edge in edges.iter().filter(|edge| edge.abs_diff(128) > 8) {
+        if *edge < 4 || *edge > 250 {
+            continue;
+        }
+        let [before, after] = [&plain, &evened].map(|line| step(line, *edge));
+        assert!(after / before > 0.6, "{before} became {after} at {edge}");
+    }
+}
+
+#[test]
+fn the_natural_curve_keeps_colours() {
+    let _gpu = serial();
+    let shades = [0.02, 0.05, 0.1, 0.18, 0.3, 0.45];
+    let greys = shades.map(|v| [v; 3]);
+    let mut scene = capture(&boards(&greys));
+    let frame = looking(|_| {}, 0.0);
+    let image = scene.capture(&frame, 256, 144).expect("render");
+    let of = |image: &CapturedImage, i: usize, count: usize| {
+        // The view is a little narrower than the boards.
+        let half = 0.6_f32.tan() * 256.0 / 144.0 * 1.9;
+        let x = ((i as f32 + 0.5) * 8.0 / count as f32 - 4.0) / half;
+        let x = ((x * 0.5 + 0.5) * 256.0).clamp(2.0, 253.0) as u32;
+        mean(image, x - 2..x + 2, 68..76).map(shown_by)
+    };
+    for (i, shade) in shades.iter().enumerate().skip(1).take(4) {
+        let shown = of(&image, i, shades.len())[1];
+        println!("{shade}: {shown:.4}, {:.4} would be right", curve(*shade));
+        assert!((shown / curve(*shade) - 1.0).abs() < 0.04);
+        // Middle grey is what it was.
+        assert!(*shade != 0.18 || (shown / shade - 1.0).abs() < 0.02);
+    }
+    // Lamps and fire that get brighter: always more light, and never another colour than on the way to white.
+    let strengths = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+    let fire = strengths.map(|v| [v, 0.4 * v, 0.1 * v]);
+    let mut scene = capture(&boards(&fire));
+    let image = scene.capture(&frame, 256, 144).expect("render");
+    let mut last = 0.0;
+    for (i, strength) in strengths.iter().enumerate().skip(1).take(4) {
+        let [r, g, b] = of(&image, i, strengths.len());
+        println!("{strength}: {r:.3} {g:.3} {b:.3}");
+        assert!(r >= g && g >= b);
+        assert!(r + g + b > last);
+        last = r + g + b;
+    }
+    // At four times white it is still a colour.
+    let [r, _, b] = of(&image, 3, strengths.len());
+    assert!(b < 0.75 * r, "{r} {b}");
+}

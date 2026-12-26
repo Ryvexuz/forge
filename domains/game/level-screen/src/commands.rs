@@ -60,10 +60,12 @@ pub fn all() -> CommandSet {
         new("new_script", "Create", "Script…").icon(Icon::Script),
         new("edit_script", "Edit", "Edit Script").icon(Icon::Script),
         new("new_decal", "Create", "Decal…").icon(Icon::Image),
+        new("new_material", "Create", "Material…").icon(Icon::Material),
         new("new_mind", "Create", "Mind…").icon(Icon::Tree),
         new("new_menu", "Create", "Menu or Display…").icon(Icon::Select),
         new("edit_effect", "Edit", "Edit Particle Effect").icon(Icon::Sparks),
         new("edit_decal", "Edit", "Edit Decal").icon(Icon::Image),
+        new("edit_material", "Edit", "Edit Material").icon(Icon::Material),
         new("edit_mind", "Edit", "Edit Mind").icon(Icon::Tree),
         new("new_sequence", "Create", "Cutscene…").icon(Icon::Camera),
         new("edit_sequence", "Edit", "Edit Cutscene").icon(Icon::Camera),
@@ -123,6 +125,7 @@ pub fn all() -> CommandSet {
         new("panel_properties", "View", "Properties"),
         new("panel_ground", "View", "Ground"),
         new("panel_messages", "View", "Messages"),
+        new("texts", "View", "Texts and Languages").icon(Icon::Letter),
         new("panel_debugger", "View", "Debugger"),
         new("rescan", "View", "Look for New Files"),
         new("palette", "View", "Find Command…")
@@ -167,7 +170,7 @@ pub fn all() -> CommandSet {
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 19] = [
+pub const CREATE: [&str; 20] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -184,6 +187,7 @@ pub const CREATE: [&str; 19] = [
     "new_bank",
     "new_effect",
     "new_decal",
+    "new_material",
     "new_mind",
     "new_menu",
     "new_sequence",
@@ -226,6 +230,7 @@ pub fn menus() -> Vec<Menu> {
                 Command("edit_bank"),
                 Command("edit_effect"),
                 Command("edit_decal"),
+                Command("edit_material"),
                 Command("edit_mind"),
                 Command("edit_sequence"),
                 Submenu(Menu::new(
@@ -275,6 +280,7 @@ pub fn menus() -> Vec<Menu> {
                         "panels",
                     ]),
                 )),
+                Command("texts"),
                 Command("rescan"),
                 Command("palette"),
             ],

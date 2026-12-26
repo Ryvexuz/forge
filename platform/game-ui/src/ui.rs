@@ -1,11 +1,13 @@
 //! All screens of a game, and what the player does with them.
 
+use words::Reader;
+
 use crate::fonts::{Atlas, Fonts};
 use crate::layout::{Images, Room, Texts};
 use crate::node::{Kind, Node, When};
-use crate::paint::{Paint, Source};
+use crate::paint::{Paint, Source, caret_at, caret_places, caret_width, field_shift};
 use crate::screen::{Affine, Busy, Held, Item};
-use crate::style::TextStyle;
+use crate::style::Style;
 
 /// Units from the top to the bottom of a screen.
 const UNITS: f32 = 1080.0;
@@ -146,6 +148,8 @@ pub struct Ui {
     pub(crate) atlas: Atlas,
     texts: Texts,
     images: Images,
+    /// The words of the player's language.
+    pub(crate) words: Reader,
     screens: Vec<Screen>,
     ids: u64,
     pointer: Option<[f32; 2]>,
@@ -166,6 +170,7 @@ impl Default for Ui {
             atlas: Atlas::default(),
             texts: Texts::default(),
             images: Images::new(),
+            words: Reader::default(),
             screens: Vec::new(),
             ids: 0,
             pointer: None,
@@ -190,10 +195,29 @@ impl Ui {
     /// Adds a font file under the name that texts use.
     pub fn add_font(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
         self.fonts.add(name, bytes)?;
+        // It may be one that the language wants.
+        let language = self.words.language();
+        self.fonts
+            .prefer(self.words.book().fonts(language), language);
         self.texts.clear();
         self.atlas.clear();
         self.arrange_again();
         Ok(())
+    }
+
+    /// Shows [live texts](words::live) in the language of `words`, and everything else in the
+    /// manner of that language: its fonts go before others, and one that is read from the right
+    /// turns screens around. Open screens follow at once.
+    pub fn set_words(&mut self, words: Reader) {
+        let fonts = words.book().fonts(words.language());
+        self.fonts.prefer(fonts, words.language());
+        self.words = words;
+        self.texts.clear();
+        self.arrange_again();
+    }
+
+    pub fn words(&self) -> &Reader {
+        &self.words
     }
 
     /// Tells how many pixels a picture has. Unknown pictures take no room.
@@ -368,9 +392,9 @@ impl Ui {
     /// Texts and controls, the front screen first. A control has the texts in it, so they are not
     /// listed by themselves.
     pub fn shown(&self) -> Vec<Shown> {
-        fn text(item: &Item, out: &mut String) {
+        fn text(item: &Item, reader: &Reader, out: &mut String) {
             let part = match (&item.node.kind, &item.held) {
-                (Kind::Text(spans), _) => spans.iter().map(|span| span.text.as_str()).collect(),
+                (Kind::Text(spans), _) => spans.iter().map(|s| reader.show(&s.text)).collect(),
                 (_, Held::Text(text)) => text.clone(),
                 _ => String::new(),
             };
@@ -378,7 +402,9 @@ impl Ui {
                 out.push(' ');
             }
             out.push_str(&part);
-            item.children.iter().for_each(|child| text(child, out));
+            item.children
+                .iter()
+                .for_each(|child| text(child, reader, out));
         }
         fn go<'a>(item: &'a Item, out: &mut Vec<&'a Item>) {
             if item.leaving.is_some() {
@@ -402,7 +428,7 @@ impl Ui {
                 let at = item.forth.at([left + width / 2.0, top + height / 2.0]);
                 let hit = self.under(at, &|item| item.node.reacts());
                 let mut words = String::new();
-                text(item, &mut words);
+                text(item, &self.words, &mut words);
                 out.push(Shown {
                     screen: screen.name.clone(),
                     key: item.node.key.clone(),
@@ -443,14 +469,18 @@ impl Ui {
         self.hover();
         let scale = self.scale();
         for screen in &mut self.screens {
-            let texts = TextStyle::default();
-            let moving = screen.root.restyle(&texts, &screen.busy, seconds, false);
+            let around = Style {
+                from_right: self.words.language().is_right_to_left(),
+                ..Style::default()
+            };
+            let moving = screen.root.restyle(&around, &screen.busy, seconds, false);
             // While something moves, a style that takes room may change, too.
             if moving || screen.stale {
                 let mut room = Room {
                     fonts: &self.fonts,
                     texts: &mut self.texts,
                     images: &self.images,
+                    words: &self.words,
                     scale,
                 };
                 room.arrange(&mut screen.root, size, screen.options.placed);
@@ -501,6 +531,7 @@ impl Ui {
                 atlas: &mut self.atlas,
                 texts: &mut self.texts,
                 images: &self.images,
+                words: &self.words,
                 busy: &screen.busy,
                 scale,
                 blink: self.blink < 0.5,
@@ -714,6 +745,11 @@ impl Ui {
             let [x, _] = item.back.at(point);
             // The knob is as wide as the slider is high, and stays inside.
             let part = (x - left - height / 2.0) / (width - height).max(1.0);
+            let part = if item.style.turned() {
+                1.0 - part
+            } else {
+                part
+            };
             self.slide(at, id, min + (max - min) * part.clamp(0.0, 1.0));
         }
     }
@@ -801,11 +837,8 @@ impl Ui {
             && let Held::Value(value) = usable[now].held
         {
             let step = if step > 0.0 { step } else { (max - min) / 20.0 };
-            let to = if go == Go::Left {
-                value - step
-            } else {
-                value + step
-            };
+            let back = (go == Go::Left) != usable[now].style.turned();
+            let to = if back { value - step } else { value + step };
             let id = usable[now].id;
             self.screens[at].busy.visible = true;
             self.slide(at, id, to);
@@ -878,6 +911,12 @@ impl Ui {
             return true;
         }
         self.edit(|text, caret, _| {
+            // The letters of a text that runs to the left follow each other to the left.
+            let key = match (::text::bidi::paragraph_level(text), key) {
+                (1, Key::Left) => Key::Right,
+                (1, Key::Right) => Key::Left,
+                _ => key,
+            };
             let before = |at: usize| text[..at].char_indices().next_back().map(|(i, _)| i);
             let after = |at: usize| text[at..].chars().next().map(|c| at + c.len_utf8());
             match key {
@@ -911,8 +950,16 @@ impl Ui {
             return;
         };
         let [x, _] = item.back.at(point);
-        let x = x - item.rect[0] - (item.style.padding[0] + item.style.border) * scale;
-        let places = crate::paint::caret_places(&self.fonts, &mut self.texts, item, scale);
+        let [left, _, right, _] = item.style.padding_seen();
+        let edge = |side: f32| (side + item.style.border) * scale;
+        let width = item.rect[2] - edge(left) - edge(right);
+        let from = (&self.fonts, &self.words);
+        let places = caret_places(from, &mut self.texts, item, scale);
+        let long = places.iter().map(|p| p.1).fold(0.0, f32::max);
+        let caret = caret_at(&places, item.caret);
+        let thick = caret_width(scale);
+        let shift = field_shift(item, Some(caret), (width, long), thick);
+        let x = x - item.rect[0] - edge(left) - shift;
         // The first place whose middle to the next one is behind the pointer.
         let near =
             |a: &&(usize, f32), b: &&(usize, f32)| (a.1 - x).abs().total_cmp(&(b.1 - x).abs());
@@ -937,7 +984,10 @@ fn turn(item: &mut Item, outer: Affine, scale: f32) {
     let [left, top, width, height] = item.rect;
     let middle = [left + width / 2.0, top + height / 2.0];
     let look = &item.shown;
-    let offset = look.offset.map(|v| v * scale);
+    let mut offset = look.offset.map(|v| v * scale);
+    if item.style.in_turned {
+        offset[0] = -offset[0];
+    }
     let forth = match (look.scale, look.rotate, offset) {
         (1.0, 0.0, [0.0, 0.0]) => outer,
         (size, degrees, offset) => outer.after(Affine::around(middle, size, degrees, offset)),
@@ -998,8 +1048,12 @@ fn bring_into_view(item: &mut Item, id: u64) -> Option<[f32; 4]> {
     if let Kind::Scroll { across } = item.node.kind {
         let side = usize::from(!across);
         let (start, length) = (item.rect[side], item.rect[side + 2]);
-        // Where it is when nothing is scrolled.
-        let from = found[side] - start + item.scroll.round();
+        // Where it is when nothing is scrolled, from the side where the content starts.
+        let near = match across && item.style.turned() {
+            true => start + length - found[side] - found[side + 2],
+            false => found[side] - start,
+        };
+        let from = near + item.scroll.round();
         let to = from + found[side + 2];
         // Some of the neighbour shows that there is more.
         let edge = (length * 0.15).min(found[side + 2]);

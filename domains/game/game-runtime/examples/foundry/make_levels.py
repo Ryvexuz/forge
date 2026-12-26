@@ -16,13 +16,15 @@ WARM = "color 1 0.62 0.30"
 
 
 def looks(level, night):
-    level.world += ["size 200 60 200", "gravity 0 -9.81 0", "wind 0.8 0 0.3"]
+    level.world += ["size 200 60 200", "gravity 0 -9.81 0", "wind 0.8 0 0.3", "bounce 1", "mirrors 1"]
     if night:
-        level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.8", "sky-texture @textures/sky_night.jpg",
-                        "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 1.1 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25"]
+        level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.6", "sky-texture @textures/sky_night.jpg",
+                        "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 0.8 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25", "mist 0.014 height 15",
+                        "look natural adapt 0.4 even 0.1 0.15"]
     else:
         level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",
-                        "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30"]
+                        "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30", "mist 0.006 height 15",
+                        "look natural adapt 0.4 even 0.1 0.15"]
 
 
 def solid(x, y, z, side=0.0, up=None):
@@ -35,8 +37,8 @@ def scenery(level):
     level.prefab("column", ("Column", ["model @models/column.glb", solid(0.8, 3.6, 0.8)]))
     level.prefab("solid_wall", ("Wall", ["model @models/solid_wall.glb", solid(4, 2.6, 0.5)]))
     level.prefab("lamp_post", ("Lamp post", ["model @models/lamp_post.glb", solid(0.4, 4, 0.4)]),
-                 ("Light", 1, ["position 0 3.3 -0.95", f"light point 12 {WARM} intensity 13"]))
-    level.prefab("column_light", ("Light", [f"light point 10 {WARM} intensity 12"]))
+                 ("Light", 1, ["position 0 3.3 -0.95", f"light point 16 {WARM} intensity 36"]))
+    level.prefab("column_light", ("Light", [f"light point 14 {WARM} intensity 30"]))
     for kind in "abc":
         level.prefab(f"yard_wall_{kind}", ("Yard wall", [f"model @models/yard_wall_{kind}.glb", solid(8, 5.5, 1.1)]))
     level.prefab("yard_gate", ("Yard gate", ["model @models/yard_gate.glb", solid(1.7, 5.8, 1.5, -3.2)]),
@@ -149,7 +151,7 @@ def machines(level):
         level.prefab(kind, *nodes)
     level.prefab("steam_gun", ("Steam gun", ["model @models/turret_base.glb", solid(1.2, 1.8, 1.2)]),
                  ("Gun", 1, ["position 0 1.16 0", 'model @models/turret_gun.glb animation "idle"', "script @scripts/gun.luau"]))
-    level.prefab("slag", ("Slag", ["model @models/slag_ball.glb", "light point 4 color 1 0.45 0.12 intensity 5", "script @scripts/slag.luau"]))
+    level.prefab("slag", ("Slag", ["model @models/slag_ball.glb", "light point 4 color 1 0.45 0.12 intensity 12", "script @scripts/slag.luau"]))
     level.prefab("scrap", ("Scrap", ["model @models/scrap.glb", "effect @effects/glint.bsfx", "script @scripts/scrap.luau"]))
     for kind in "abcd":
         level.prefab(f"wreck_{kind}", ("Wreck", [f"model @models/wreck_{kind}.glb", "script @scripts/wreck.luau"]))
@@ -214,7 +216,7 @@ def menu():
 def fire_light(level):
     """In front of both mouths of the furnace. Its script makes them as bright as the fire."""
     for z in (-3.6, 3.6):
-        level.entity("Fire light", (0, 1.3, z), 0, "light point 9 color 1 0.42 0.12 intensity 14", "tags fire_light")
+        level.entity("Fire light", (0, 1.3, z), 0, "light point 14 color 1 0.42 0.12 intensity 36", "tags fire_light")
 
 
 def everything(level, ui_only=False):

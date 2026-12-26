@@ -337,6 +337,8 @@ impl Look {
             },
             post: Post {
                 exposure: 1.0,
+                adapt: None,
+                even: [0.0; 2],
                 tone: Tone::Neutral,
                 bloom,
                 saturation,
@@ -347,6 +349,7 @@ impl Look {
             wind: [0.75, 0.45],
             bounce: 0.0,
             mirrors: 0.0,
+            mist: None,
         }
     }
 }

@@ -25,6 +25,7 @@ function on_event(name, data)
     elseif name == "seek" then entity.sequence_time = 1.5
     elseif name == "pause" then entity.sequence_speed = 0
     elseif name == "on" then entity.sequence_speed = 1
+    elseif name == "slow" then entity.sequence_speed = 0.5
     elseif name == "wrong" then
         print(pcall(entity.play_sequence, entity, { sequence = "none" }))
         print(pcall(entity.play_sequence, entity, { roles = { Nobody = entity } }))
@@ -532,6 +533,58 @@ fn sounds_and_marks_come_in_time_and_once() {
         ["first", "look", "I", "gate", "last", "end"],
         "{lines:?}"
     );
+}
+
+#[test]
+fn sounds_pause_with_it_and_take_on_its_speed() {
+    let sounds = r#""roles": [], "sounds": [{ "at": 0.2, "sound": "../sounds/boots.wav" }]"#;
+    let (_folder, mut game) = game(
+        "pause",
+        &[("scene", json(4.0, "back", sounds))],
+        &format!("{FLOOR}{}", scene(&[])),
+    );
+    wait(&mut game, 2);
+    game.take_sounds();
+    tell(&mut game, "Scene", "play");
+    wait(&mut game, 30);
+    let begun = game.take_sounds();
+    let [SoundCommand::Start(first, voice)] = begun.as_slice() else {
+        panic!("{begun:?}");
+    };
+    assert_eq!((voice.pitch, voice.start), (1.0, 0.0));
+    let (first, seed) = (*first, voice.seed);
+
+    tell(&mut game, "Scene", "slow");
+    wait(&mut game, 3);
+    assert_eq!(game.take_sounds(), [SoundCommand::Pitch(first, 0.5)]);
+
+    tell(&mut game, "Scene", "pause");
+    wait(&mut game, 60);
+    let paused = game.take_sounds();
+    let stops = matches!(paused.as_slice(), [SoundCommand::StopFade(ended, _)] if *ended == first);
+    assert!(stops, "{paused:?}");
+    let there = time(&game).unwrap();
+
+    // It goes on where the cutscene is, with what chance had picked before.
+    tell(&mut game, "Scene", "slow");
+    wait(&mut game, 3);
+    let again = game.take_sounds();
+    let [SoundCommand::Start(second, voice)] = again.as_slice() else {
+        panic!("{again:?}");
+    };
+    assert!(
+        (voice.start - (there - 0.2)).abs() < 1e-3,
+        "{voice:?} at {there}"
+    );
+    assert_eq!((voice.pitch, voice.seed), (0.5, seed));
+
+    // Backwards nothing is heard.
+    let second = *second;
+    tell(&mut game, "Scene", "back");
+    wait(&mut game, 3);
+    let turned = game.take_sounds();
+    let stops = matches!(turned.as_slice(), [SoundCommand::StopFade(ended, _)] if *ended == second);
+    assert!(stops, "{turned:?}");
 }
 
 #[test]

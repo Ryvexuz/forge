@@ -1,0 +1,146 @@
+//! Small things that glow light what is around them.
+use super::bounce::light_of;
+use super::*;
+use gpu::scene::Panel;
+
+/// What a floor sends back from beside a bar that glows with a radiance of one, by adding up its side
+/// and its ends as seen from there.
+fn beside(bar: Vec3, half: Vec3, at: Vec3) -> f32 {
+    let mut sum = 0.0;
+    let steps = 60;
+    for axis in [0, 2] {
+        let side = (at[axis] - bar[axis]).signum();
+        let front = side * (at[axis] - bar[axis]) - half[axis];
+        if front <= 0.0 {
+            continue;
+        }
+        let other = 2 - axis;
+        for (i, j) in (0..steps).flat_map(|i| (0..steps).map(move |j| (i, j))) {
+            let part = |i: i32| (i as f32 + 0.5) / steps as f32 * 2.0 - 1.0;
+            let mut p = bar;
+            p[axis] += side * half[axis];
+            p[other] += part(i) * half[other];
+            p[1] += part(j) * half[1];
+            let ray = [p[0] - at[0], p[1] - at[1], p[2] - at[2]];
+            let long = dot(ray, ray);
+            let area = 4.0 * half[other] * half[1] / (steps * steps) as f32;
+            sum += area * ray[1].max(0.0) * front / (long * long);
+        }
+    }
+    sum
+}
+
+fn glowing(radiance: f32) -> Material {
+    let mut out = grey(0.0, 1.0);
+    out.surface.emissive = [radiance; 3];
+    out
+}
+
+#[test]
+fn a_bar_that_glows_lights_the_floor_beside_it() {
+    let _gpu = serial();
+    let (bar, half) = ([0.0, 0.1, 0.0], [0.6, 0.1, 0.1]);
+    let mut scene = capture(&World {
+        meshes: vec![plane(20.0), Mesh::cuboid(half)],
+        materials: vec![grey(0.5, 1.0), glowing(2.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3]), Instance::at(1, 1, bar)],
+        ..World::default()
+    });
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let camera = overhead(0.0, 0.0, 2.0);
+    let frame = Frame::new(camera, env);
+    let mut picture = |lights: &[PointLight]| {
+        let frame = Frame { lights, ..frame };
+        for _ in 0..60 {
+            scene.capture(&frame, 64, 64).expect("render");
+        }
+        scene.capture(&frame, 256, 256).expect("render")
+    };
+    let image = picture(&[]);
+    let pixel = |x: f32, z: f32| {
+        let at = |v: f32| (128.0 + v * 128.0) as u32;
+        (at(x), at(z))
+    };
+    let mut far_off = 0.0_f32;
+    for (x, z) in [
+        (0.0, 0.25),
+        (0.0, 0.5),
+        (0.3, 0.8),
+        (0.5, -0.5),
+        (0.9, 0.0),
+        (-0.9, 0.3),
+    ] {
+        let (column, row) = pixel(x, z);
+        let light = light_of(f32::from(image.pixel(column, row)[1]));
+        // The middle of the pixel.
+        let place = |i: u32| (i as f32 + 0.5 - 128.0) / 128.0;
+        let exact =
+            0.5 / std::f32::consts::PI * 2.0 * beside(bar, half, [place(column), 0.0, place(row)]);
+        println!("{x} {z}: {light:.4}, {exact:.4} would be right");
+        far_off = far_off.max((light / exact - 1.0).abs());
+    }
+    assert!(far_off < 0.12, "{far_off}");
+
+    // A lamp that somebody has put there is for the same light.
+    let lamp = PointLight {
+        position: [0.0, 0.4, 0.0],
+        color: [0.5; 3],
+        radius: 0.1,
+        ..PointLight::default()
+    };
+    let both = picture(&[lamp]);
+    let (column, row) = pixel(0.0, 0.8);
+    let light = light_of(f32::from(both.pixel(column, row)[1]));
+    let long = 0.8_f32 * 0.8 + 0.4 * 0.4;
+    let alone = 0.5 / std::f32::consts::PI * 0.5 * 0.4 / long.powf(1.5);
+    println!("with a lamp {light:.4}, {alone:.4} would be right");
+    assert!((light / alone - 1.0).abs() < 0.12);
+}
+
+/// The same bar with lamps that somebody has placed on its sides, which have exact highlights.
+#[test]
+fn a_bar_that_glows_shines_on_a_floor_as_placed_lamps_do() {
+    let _gpu = serial();
+    let (bar, half) = ([0.0, 0.15, 0.0], [0.8, 0.15, 0.1]);
+    let world = |bar_material| World {
+        meshes: vec![plane(20.0), Mesh::cuboid(half)],
+        materials: vec![grey(0.1, 0.5), bar_material],
+        instances: vec![Instance::at(0, 0, [0.0; 3]), Instance::at(1, 1, bar)],
+        ..World::default()
+    };
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let camera = Camera::look_at([0.0, 0.8, 3.0], [0.0, 0.0, 0.6], 0.6);
+    let side = PointLight {
+        position: [0.0, 0.15, 0.11],
+        color: [3.0 * 4.0 * half[0] * half[1]; 3],
+        range: 30.0,
+        panel: Some(Panel {
+            across: [half[0], 0.0, 0.0],
+            along: [0.0, half[1], 0.0],
+        }),
+        ..PointLight::default()
+    };
+    let picture = |world: World, lights: &[PointLight]| {
+        let mut scene = capture(&world);
+        let frame = Frame {
+            lights,
+            ..Frame::new(camera, env)
+        };
+        scene.capture(&frame, 256, 256).expect("render")
+    };
+    let glowing = picture(world(glowing(3.0)), &[]);
+    let placed = picture(world(grey(0.0, 1.0)), &[side]);
+    let mut worst = 0.0_f32;
+    for row in (140..250).step_by(12) {
+        let light = |image: &CapturedImage| light_of(mean(image, 118..138, row..row + 4)[1]);
+        let (a, b) = (light(&glowing), light(&placed));
+        println!("row {row}: {a:.4} for what glows, {b:.4} for a lamp");
+        worst = worst.max((a / b - 1.0).abs());
+    }
+    println!("{worst:.2} off at most");
+    assert!(worst < 0.2, "{worst}");
+}

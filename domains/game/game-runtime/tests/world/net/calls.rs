@@ -128,6 +128,7 @@ fn heard(game: &mut Game) -> Vec<String> {
         }
         SoundCommand::Stop(_) | SoundCommand::StopFade(_, _) => Some("stop".to_owned()),
         SoundCommand::Move(..)
+        | SoundCommand::Pitch(..)
         | SoundCommand::StopAll
         | SoundCommand::SetParam { .. }
         | SoundCommand::SetState { .. }

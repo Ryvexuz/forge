@@ -314,7 +314,7 @@ pub struct NoteDef {
     pub color: Option<[f32; 3]>,
 }
 
-/// What somebody says, as text on the screen.
+/// What somebody says, as text on the screen. Both texts can be live ones, see [`words::live`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LineDef {
     pub at: f32,

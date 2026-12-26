@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
+use foundation::json_form::Form as _;
+use words::Words;
 
 use crate::def::{LookDef, MAX_DEPTH, PartDef, PieceDef, ScreenDef};
 use crate::make::{Part, Values, is_state};
@@ -25,8 +27,20 @@ fn read_text(name: &str, value: &JsonValue) -> Result<String, String> {
     text.ok_or_else(|| format!("`{name}` needs a text"))
 }
 
+/// Words, or the key of a text that is in the files of the languages.
+fn read_words(name: &str, value: &JsonValue) -> Result<String, String> {
+    let words = Words::read(value).map_err(|e| format!("`{name}` {e}"))?;
+    Ok(words.0)
+}
+
+fn write_words(words: &str) -> JsonValue {
+    Words(words.to_owned()).write()
+}
+
 fn read_value(name: &str, value: &JsonValue) -> Result<Value, String> {
     Ok(match value {
+        // A text that is in the files of the languages.
+        JsonValue::Object(_) => Value::Text(read_words(name, value)?),
         JsonValue::Bool(v) => Value::Flag(*v),
         JsonValue::String(v) => Value::Text(v.clone()),
         JsonValue::Array(list) => {
@@ -43,7 +57,7 @@ fn read_value(name: &str, value: &JsonValue) -> Result<Value, String> {
 fn write_value(value: &Value) -> JsonValue {
     match value {
         Value::Flag(v) => JsonValue::Bool(*v),
-        Value::Text(v) => text(v),
+        Value::Text(v) => write_words(v),
         Value::List(list) => JsonValue::Array(list.iter().map(write_value).collect()),
         Value::Number(v) if v.fract() == 0.0 && v.abs() < 1.0e6 => JsonValue::Int(*v as i64),
         // The shortest text for the number, not all the digits of its nearest f64.
@@ -101,24 +115,41 @@ fn read_piece(value: &JsonValue) -> Result<PieceDef, String> {
     let from = value
         .as_object()
         .ok_or("a piece of text needs a text or { }")?;
-    let words = from.get("text").ok_or("a piece of text has no `text`")?;
+    let is_key = |name: &str| matches!(name, "key" | "values");
+    let text = match from.get("text") {
+        Some(words) => read_words("text", words)?,
+        // Its key may stand beside its look.
+        None if from.contains_key("key") => {
+            let own = from.iter().filter(|(name, _)| is_key(name));
+            let own = own.map(|(name, value)| (name.clone(), value.clone()));
+            read_words("text", &JsonValue::Object(own.collect()))?
+        }
+        None => return Err("a piece of text has no `text` and no `key`".to_owned()),
+    };
+    let given = from.contains_key("text");
+    let look = (from.iter()).filter(|(name, _)| *name != "text" && (given || !is_key(name)));
     Ok(PieceDef {
-        text: read_text("text", words)?,
-        values: read_values(from.iter().filter(|(name, _)| *name != "text"))?,
+        text,
+        values: read_values(look)?,
     })
 }
 
 fn write_pieces(pieces: &[PieceDef]) -> JsonValue {
     let write = |piece: &PieceDef| {
         if piece.values.is_empty() {
-            return text(&piece.text);
+            return write_words(&piece.text);
         }
         let mut out = write_values(&piece.values);
-        out.insert("text".to_owned(), text(&piece.text));
+        match write_words(&piece.text) {
+            JsonValue::Object(key) => out.extend(key),
+            words => {
+                out.insert("text".to_owned(), words);
+            }
+        }
         JsonValue::Object(out)
     };
     match pieces {
-        [only] if only.values.is_empty() => text(&only.text),
+        [only] if only.values.is_empty() => write_words(&only.text),
         _ => JsonValue::Array(pieces.iter().map(write).collect()),
     }
 }
