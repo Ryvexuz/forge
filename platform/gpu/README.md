@@ -485,8 +485,8 @@ moves in the wind without a blur.
 
 On an integrated Radeon 740M at 1920 × 1080 with everything at `high`, growing takes 1.5 to 1.9 ms where grass fills the
 view. Drawing a field of it takes 5 to 6 ms more than the bare ground, and the same as the earlier grass that had
-one wide blade for each root. With temporal smoothing it is less than half of that. Nearly all of it is the cost
-of thin things in depth with four samples; the order in which the rings are drawn makes no difference.
+one wide blade for each root. All solid things of that picture take 19 ms with four samples and 9 ms with temporal
+smoothing: most of it is the cost of thin things in depth with four samples; the order in which the rings are drawn makes no difference.
 
 | | What it is | What it leaves out |
 |---|---|---|
