@@ -5,6 +5,7 @@ use super::describe::Projection;
 use super::describe::{
     Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World, is_finite,
 };
+use super::eyes::{self, Eyes};
 use super::glows;
 use super::governor::Governor;
 use super::grass::{self, Grass, Meadow};
@@ -89,6 +90,7 @@ struct Globals {
     before: [f32; 16],
     mirrors: Vec4,
     mist: Vec4,
+    eyes: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -531,6 +533,7 @@ pub struct SceneRenderer {
     grounds: Grounds,
     bounce: Bounce,
     mist: mist::Air,
+    eyes: Eyes,
     marks: Marks,
     particles: Particles,
     quality: Quality,
@@ -703,6 +706,7 @@ impl SceneRenderer {
             grounds: Grounds::default(),
             bounce: Bounce::new(device),
             mist: mist::Air::new(device),
+            eyes: Eyes::new(device),
             marks: Marks::new(format),
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx),
@@ -2102,6 +2106,10 @@ impl SceneRenderer {
         if let Some(mirrors) = &targets.mirrors {
             mirrors.keep(enc, (&ctx, &self.layouts), models.pipelines(), stamps);
         }
+        if eyes::wanted(&frame.environment.post) && frame.display == Display::Lit {
+            let post = (&frame.environment.post, frame.time);
+            self.eyes.look(&ctx, enc, &targets.resolved, post, stamps);
+        }
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
         let steps = targets.bloom_from.iter().zip(&targets.bloom);
@@ -2320,6 +2328,8 @@ impl SceneRenderer {
                     TextureView(&bloom[0]),
                     TextureView(&overlay_view),
                     Sampler(&self.clamped),
+                    self.eyes.state.as_entire_binding(),
+                    TextureView(&self.eyes.around),
                 ],
             ),
             // New textures read as zero, so an empty overlay is already on the GPU.
@@ -2877,6 +2887,8 @@ fn pack_globals(
             contrast: 1.0,
             vignette: 0.0,
             occlusion: 0.0,
+            adapt: None,
+            even: [0.0; 2],
         },
     };
     let [tan_x, tan_y] = view.tan;
@@ -2930,7 +2942,11 @@ fn pack_globals(
         ground: with(sky.ground, sky.ambient),
         tint: [
             sky.tint.clamp(0.0, 1.0),
-            f32::from(u8::from(post.tone == super::Tone::Film)),
+            match post.tone {
+                super::Tone::Neutral => 0.0,
+                super::Tone::Film => 1.0,
+                super::Tone::Natural => 2.0,
+            },
             0.0,
             0.0,
         ],
@@ -2962,6 +2978,12 @@ fn pack_globals(
         before: [0.0; 16],
         mirrors: [0.0; 4],
         mist: [0.0; 4],
+        eyes: [
+            f32::from(u8::from(post.adapt.is_some())),
+            post.even[0].clamp(0.0, 1.0),
+            post.even[1].clamp(0.0, 1.0),
+            0.0,
+        ],
     }
 }
 

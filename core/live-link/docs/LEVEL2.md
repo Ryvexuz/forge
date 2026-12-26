@@ -33,6 +33,7 @@ world
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
   mist 0.02 height 4
+  look natural adapt 0.4 even 0.1 0.15
 
 asset coin model "models/coin.glb"
   sha256 <64 hexadecimal digits>
@@ -64,7 +65,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
@@ -139,6 +140,7 @@ The lines of `world` that have several words:
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
+look CURVE [adapt SHARE] [stops DOWN UP] [even DARK BRIGHT]
 parts CELL [reach METRES] [far METRES] [memory MIB]
 layer NAME [off]
 navigation [NAME] radius R height H climb C slope DEGREES [cell S]
@@ -411,6 +413,16 @@ a third of it is left that far above the `floor`, so it lies on the ground. `for
 light goes on the way it came, from 0 for dust to 0.8 for drops: then lamps that shine towards the eye
 have a strong glow. `color` below 1 makes dark smoke. It is there up to 128 metres from the eye, and `fog`
 hides what is further. [How it works and what it costs](../../../platform/gpu/README.md#light-in-the-air).
+
+`look CURVE` says how light becomes colours on the screen. `natural` is for lamps, fire and sun: what is
+bright keeps most of its colour on the way to white, and shadows are deep, as on film. `neutral`, as
+without the line, shows things in plain light in exactly their colours, and `film` is soft and pale. With
+`adapt` the exposure follows the picture, as eyes get used to the dark: the share says how far, so at 0.6
+a night is still darker than a day, and `stops` how far down and up it may go, -3 and 2 if nothing is
+said. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
+that shadows show what is in them and bright windows what is behind them. What a script does with
+`screen.finish` comes on top.
+[How it works and what it costs](../../../platform/gpu/README.md#exposure).
 
 ## Ground
 

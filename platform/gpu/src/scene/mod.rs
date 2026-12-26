@@ -41,6 +41,7 @@ mod bounce;
 mod capture;
 mod decals;
 mod describe;
+mod eyes;
 mod glows;
 mod governor;
 mod grass;
@@ -73,10 +74,11 @@ pub use decals::{
     TrackPoint,
 };
 pub use describe::{
-    Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog, Frame,
-    Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel, Particle,
-    ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality, RibbonBatch,
-    RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Adapt, Backdrop, Blade, Blend, Camera, Clouds, Cone, Cover, Display, Environment, Facing, Fog,
+    Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist, Outline, Paint, Panel,
+    Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Projection, Quality,
+    RibbonBatch, RibbonPoint, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone,
+    Vertex, World,
 };
 pub use grass::Meadow;
 pub use ground::{Ground, GroundId, GroundLayer, GroundMix, MAX_GROUND_LAYERS, Region};

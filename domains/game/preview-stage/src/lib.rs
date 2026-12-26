@@ -218,6 +218,7 @@ impl PreviewStage {
                 sun: scene.sun.as_ref(),
                 fog: None,
                 mist: None,
+                look: Default::default(),
                 wind: [0.0; 3],
                 models: models.collect(),
                 far: Vec::new(),

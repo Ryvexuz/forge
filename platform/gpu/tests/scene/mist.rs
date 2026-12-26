@@ -246,8 +246,10 @@ fn time_of_mist() {
             ..PointLight::default()
         })
         .collect();
-    let mut env = Environment::default();
-    env.mist = Some(Mist::default());
+    let env = Environment {
+        mist: Some(Mist::default()),
+        ..Environment::default()
+    };
     let frame = Frame {
         lights: &lamps,
         ..Frame::new(view(), env)

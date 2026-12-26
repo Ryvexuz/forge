@@ -184,7 +184,15 @@ impl Layouts {
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
-                &[uniform, image(D2), image(D2), image(D2), filtering],
+                &[
+                    uniform,
+                    image(D2),
+                    image(D2),
+                    image(D2),
+                    filtering,
+                    storage,
+                    image(D3),
+                ],
             ),
             finish: layout("finish", &finish),
             holes: layout("holes", &[uniform, image(D2), filtering]),
@@ -347,7 +355,10 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 28] = [
+pub(super) const SHADERS: [(&str, &str); 31] = [
+    ("eyes tiles", wgsl!("stops.wgsl", "eyes_tiles.wgsl")),
+    ("eyes soften", wgsl!("eyes_soften.wgsl")),
+    ("eyes adapt", wgsl!("stops.wgsl", "eyes_adapt.wgsl")),
     ("mist deep", wgsl!("mist_deep.wgsl")),
     (
         "mist",
@@ -505,7 +516,12 @@ pub(super) const SHADERS: [(&str, &str); 28] = [
     ("bloom", wgsl!("fullscreen.wgsl", "bloom.wgsl")),
     (
         "present",
-        wgsl!("globals.wgsl", "fullscreen.wgsl", "present.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "fullscreen.wgsl",
+            "stops.wgsl",
+            "present.wgsl"
+        ),
     ),
     (
         "model",

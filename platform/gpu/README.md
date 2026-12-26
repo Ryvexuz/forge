@@ -252,6 +252,27 @@ rays. Surfaces that are too rough send none.
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
 world where the picture ends, which this renderer does not.
 
+## Exposure
+
+Light has no upper end, and a screen has. Three steps bring one to the other:
+
+- `Post::adapt` changes exposure by how bright the picture is. The brightness of every part of it, the middle
+  counting for more, goes into 32 steps of 0.6 stops each, and what is between the darkest tenth and the
+  brightest twelfth of them sets the goal. `share` is how far exposure goes towards it: with 0.6 a night is
+  still darker than a day. It takes about a second to get used to the light and three to get used to the dark.
+- `Post::even` brings dark and bright parts of one picture nearer to each other. The picture is cut into
+  32 × 18 tiles, each of which knows how bright it is at each of the 32 steps (a bilateral grid, Chen et al.
+  2007). A pixel is moved by what is around it at a similar brightness, not by its own, so that bricks keep
+  their joints and edges have no shine.
+- `Tone::Natural` leaves middle grey as it is, makes the dark darker, as film does (light of 0.025 to about
+  half), and bends what is brighter than half of what a screen can show towards white. Half of that is done for
+  each colour by itself, which turns bright fire yellow and then white, and half for the brightness alone,
+  which keeps the colour of a lamp. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 %
+  away from everything, which leaves nights black, and turns fire pink.
+
+`tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
+steps between surfaces stay when dark parts come up by two stops.
+
 ## Decals and tracks
 
 `gpu::scene::Decal` is a box that lays a picture onto the surfaces in it, and `Track` draws one out along a

@@ -8,7 +8,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::{Camera, Fog, LightKind, Mist, Sky, Sun};
+use live_link::level_document::{Camera, Fog, LightKind, Look, Mist, Sky, Sun};
 use vfx::Running;
 
 use super::decals::{ShownDecal, ShownTrack, hung};
@@ -117,6 +117,7 @@ pub struct Picture<'a> {
     pub sun: Option<&'a Sun>,
     pub fog: Option<&'a Fog>,
     pub mist: Option<&'a Mist>,
+    pub look: Look,
     /// Metres per second. Where the level has none, plants still move in a breeze.
     pub wind: [f32; 3],
     /// In ascending entity order.
@@ -365,6 +366,7 @@ impl Game {
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
             mist: settings.mist.as_ref(),
+            look: settings.look,
             wind: settings.wind,
             models,
             far: world.far.shown().collect(),

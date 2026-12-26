@@ -12,6 +12,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 mod bounce;
 #[path = "scene/decals.rs"]
 mod decals;
+#[path = "scene/eyes.rs"]
+mod eyes;
 #[path = "scene/glows.rs"]
 mod glows;
 #[path = "scene/ground.rs"]

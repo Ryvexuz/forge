@@ -138,6 +138,7 @@ pub struct WorldSettings {
     pub sun: Option<Sun>,
     pub fog: Option<Fog>,
     pub mist: Option<Mist>,
+    pub look: Look,
     /// `None` keeps the whole level loaded.
     pub parts: Option<Parts>,
     /// Groups of entities that scripts switch on and off, and whether they are on at the start.
@@ -191,6 +192,7 @@ impl Default for WorldSettings {
             sun: Some(Sun::default()),
             fog: None,
             mist: None,
+            look: Look::default(),
             parts: None,
             layers: BTreeMap::new(),
             remember: false,
@@ -247,6 +249,50 @@ impl Default for Sun {
             color: [1.0, 0.96, 0.9],
             intensity: 3.0,
             shadows: true,
+        }
+    }
+}
+
+/// How light of any strength becomes a colour on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Curve {
+    /// Colours of things in plain light come out as they are.
+    #[default]
+    Neutral,
+    /// Like film: soft in bright parts, and pale in deep colours.
+    Film,
+    /// For lamps, fire and sun: what is bright keeps most of its colour.
+    Natural,
+}
+
+impl Curve {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Neutral, "neutral"),
+        (Self::Film, "film"),
+        (Self::Natural, "natural"),
+    ];
+}
+
+/// How the picture gets from light to the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub curve: Curve,
+    /// How far exposure goes on the way to an even brightness when the picture gets darker or brighter,
+    /// from 0 to 1.
+    pub adapt: f32,
+    /// How many stops it may go down and up.
+    pub stops: [f32; 2],
+    /// How far dark and bright parts of a picture go on the way to middle grey, from 0 to 1.
+    pub even: [f32; 2],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            curve: Curve::Neutral,
+            adapt: 0.0,
+            stops: [-3.0, 2.0],
+            even: [0.0; 2],
         }
     }
 }
