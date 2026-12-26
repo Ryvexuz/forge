@@ -240,6 +240,7 @@ impl Layouts {
                     texture(float(false), D2, false),
                     image(D2),
                     image(D3),
+                    image(D2Array),
                 ],
             ),
             globals: layout("globals", &[uniform]),

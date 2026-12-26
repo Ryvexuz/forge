@@ -2835,6 +2835,7 @@ impl SceneRenderer {
                 TextureView(nearest),
                 TextureView(seen),
                 TextureView(mist.map_or(&self.mist.nothing, |cells| &cells.sum)),
+                TextureView(&self.bounce.views[3]),
             ],
         )
     }

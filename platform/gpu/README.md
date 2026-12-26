@@ -122,7 +122,10 @@ in four.
   frame of a window, light is less exact.
 - Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
   and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
-- A smooth surface mirrors the sky as far as it is open. [Mirrors](#mirrors) add what stands around it.
+- Metal and other smooth surfaces show the room around them, also what is not in the picture. Probes keep the
+  colour of what they see in 14 × 14 directions, from the same rays, and how far away it is, so that it stands
+  in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
+  around them, and from 0.65 on they take only that. [Mirrors](#mirrors) add what is sharp.
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
@@ -130,6 +133,9 @@ in four.
 `tests/scene/bounce.rs` compares a room of ten metres by eight, with two windows and coloured walls, with a
 path tracer that it brings along. On the whole a picture is 3.9 of 255 off, and 121 without bounced light.
 In a closed room whose walls glow the light adds up to within 0.4 % of what it has to be.
+A floor of metal between walls of different colours, none of them in the picture, is 25 % off what the sum over
+all directions says at a roughness of 0.25, 23 % at 0.4 and 16 % at 0.6, mostly as it is too even. Without
+what the probes see it was 100 %, 85 % and 44 %.
 
 What it costs at 1920 × 1080 on a Radeon 740M (best of rounds taken in turns):
 
@@ -333,8 +339,8 @@ parts in large steps and stops at the exact pixel where it meets something, as i
 this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
 
 - What is outside of the picture, or hidden behind something in it, is not in the mirror. There the surface
-  shows bounced light or the sky, as it does without mirrors, and towards the edges of the picture one blends
-  into the other.
+  shows what [probes](#light-that-bounces) see from there, softly, or the sky, as it does without mirrors, and
+  towards the edges of the picture one blends into the other.
 - Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
@@ -359,7 +365,7 @@ rays. Surfaces that are too rough send none.
 
 [Unreal's screen space reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine)
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
-world where the picture ends, which this renderer does not.
+world where the picture ends. Here the soft view of the probes takes over.
 
 ## Exposure
 

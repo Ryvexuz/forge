@@ -497,6 +497,12 @@ fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
     return (light.rgb * open + g.ground.rgb * light.a) * g.ground.w;
 }
 
+// How much of what a surface mirrors comes from what probes see in that direction, and not from the light all
+// around it. Only for metal and the like, as it takes time.
+fn by_sight(roughness: f32, once: f32) -> f32 {
+    return (1.0 - smoothstep(0.15, 0.65, roughness)) * smoothstep(0.1, 0.2, once);
+}
+
 // Share of the light nearby that `nearby_shine` reflects as if it came from one place, which is so as far
 // as most of it comes from one side: from something that glows, or a sunlit wall. Mirrors show those on
 // smooth surfaces.
@@ -516,7 +522,8 @@ fn one_sided(near: Nearby, alpha: f32) -> f32 {
 // from it, and `once` how much of it goes to the eye.
 fn reflected_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
     roughness: f32, known: Indirect, shut: f32, once: vec3<f32>) -> vec3<f32> {
-    let scene = mirrored_scene(pos, face, dir, roughness, max(once.r, max(once.g, once.b)));
+    let most = max(once.r, max(once.g, once.b));
+    let scene = mirrored_scene(pos, face, dir, roughness, most);
     if (scene.share >= 1.0) {
         return scene.light;
     }
@@ -524,11 +531,23 @@ fn reflected_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>,
     if (is_bounced()) {
         let around = surrounding_near(near, pos, face, dir, view, known);
         let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
-        let open = clamp(brightness(around) / brightness(even), 0.0, 1.0);
+        // As much of it as comes from the sky. Where it is darker than that something is in front, and where it
+        // is brighter it comes from something else.
+        let ratio = brightness(around) / brightness(even);
+        let open = min(ratio, 1.0 / max(ratio, 1e-6));
         let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
         other = around * mix(vec3<f32>(1.0), other / even, detail);
         // The rest is in `nearby_shine`.
         other = other * (1.0 - one_sided(near, roughness * roughness));
+        let share = by_sight(roughness, most);
+        if (share > 0.0) {
+            let sight = sighted(pos, face, dir, view);
+            // The sky has more detail than probes see.
+            let sky = reflected(dir, max(roughness, 0.35), known.open);
+            let clear = reflected(dir, roughness, known.open) / max(sky, vec3<f32>(1e-4));
+            let shown = sight.light.rgb * mix(vec3<f32>(1.0), clear, min(sight.far, 1.0));
+            other = mix(other, shown / max(sight.light.w, 1e-4), share * smoothstep(0.0, 0.5, sight.light.w));
+        }
     }
     return mix(other * shut, scene.light, scene.share);
 }
@@ -704,7 +723,12 @@ fn reflect_light(s: Lit, ray: Ray, boost: vec3<f32>) -> vec3<f32> {
 
 // Highlight of the light nearby.
 fn nearby_shine(near: Nearby, s: Lit, boost: vec3<f32>) -> vec3<f32> {
-    let share = one_sided(near, s.alpha);
+    var share = one_sided(near, s.alpha);
+    if (share > 0.0) {
+        // Probes see all but small things that glow.
+        let once = max(s.f0.r, max(s.f0.g, s.f0.b));
+        share = share * (1.0 - by_sight(sqrt(s.alpha), once) * near.wide);
+    }
     let way = near.lean / max(length(near.lean), 1e-6);
     let n_dot_l = dot(s.normal, way);
     if (share <= 0.0 || n_dot_l <= 0.0) {

@@ -90,7 +90,11 @@ impl File {
         self.count - 1
     }
 
-    pub(super) fn attribute<const N: usize>(&mut self, name: &str, values: impl Iterator<Item = [f32; N]>) {
+    pub(super) fn attribute<const N: usize>(
+        &mut self,
+        name: &str,
+        values: impl Iterator<Item = [f32; N]>,
+    ) {
         let at = self.floats(values);
         let comma = if self.attributes.is_empty() { "" } else { "," };
         write!(self.attributes, r#"{comma}"{name}":{at}"#).unwrap();
