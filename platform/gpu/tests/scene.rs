@@ -10,6 +10,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "scene/decals.rs"]
 mod decals;
+#[path = "scene/graphs.rs"]
+mod graphs;
 #[path = "scene/ground.rs"]
 mod ground;
 #[path = "scene/levels.rs"]

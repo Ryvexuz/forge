@@ -278,6 +278,9 @@ pub struct Placed<'a> {
     pub glow: [f32; 3],
     /// For materials that differ from the rest of the model.
     pub paints: &'a [Paint],
+    /// Materials made of nodes that it wears in place of those of its model. Tint, glow and decals
+    /// go on top of them as well.
+    pub dresses: &'a [super::Dress<'a>],
     /// Otherwise it is not there, and neither is its shadow.
     pub visible: bool,
     /// The layers of decals that may lie on it, a bit for each, as in [`super::Decal::on`]. All of
@@ -297,6 +300,7 @@ impl Placed<'_> {
             tint: [1.0; 3],
             glow: [0.0; 3],
             paints: &[],
+            dresses: &[],
             visible: true,
             takes: u8::MAX,
         }

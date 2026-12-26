@@ -8,7 +8,7 @@ use super::renderer::{
     PackedInstance, PackedSprite, PackedVertex, bind, color_target, extent, texture,
 };
 use crate::GpuContext;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -42,6 +42,8 @@ pub(super) struct Layouts {
     /// The material of a model part, and as much of it as a depth pass needs.
     pub finish: wgpu::BindGroupLayout,
     pub holes: wgpu::BindGroupLayout,
+    /// What the nodes of a material can change without other shaders.
+    pub values: wgpu::BindGroupLayout,
     /// The shape of a ground, and the same together with its layers.
     pub land_shape: wgpu::BindGroupLayout,
     pub land: wgpu::BindGroupLayout,
@@ -164,6 +166,14 @@ impl Layouts {
             ),
             finish: layout("finish", &finish),
             holes: layout("holes", &[uniform, image(D2), filtering]),
+            values: layout(
+                "graph values",
+                &[wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                }],
+            ),
             land_shape: layout("ground shape", &land[..2]),
             land: layout("ground", &land),
             wide_shape: layout("wide ground shape", &wide[..2]),
@@ -471,6 +481,9 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "packed.wgsl",
             "material.wgsl",
             "sway.wgsl",
+            "relief.wgsl",
+            "graph.wgsl",
+            "graph_none.wgsl",
             "model.wgsl"
         ),
     ),
@@ -484,6 +497,40 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
         wgsl!("globals.wgsl", "air.wgsl", "surroundings.wgsl"),
     ),
 ];
+
+/// What comes before and after the text of a material made of nodes: in the shader for colours, and
+/// in the one for depth.
+pub(super) const fn graph_parts() -> [[&'static str; 2]; 2] {
+    [
+        [
+            wgsl!(
+                "globals.wgsl",
+                "stored.wgsl",
+                "air.wgsl",
+                "lens.wgsl",
+                "light.wgsl",
+                "decals.wgsl",
+                "packed.wgsl",
+                "material.wgsl",
+                "sway.wgsl",
+                "relief.wgsl",
+                "graph.wgsl"
+            ),
+            wgsl!("model.wgsl"),
+        ],
+        [
+            wgsl!(
+                "globals.wgsl",
+                "packed.wgsl",
+                "material.wgsl",
+                "sway.wgsl",
+                "relief.wgsl",
+                "graph.wgsl"
+            ),
+            wgsl!("graph_depth.wgsl"),
+        ],
+    ]
+}
 
 fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -807,7 +854,7 @@ impl Pipelines {
 }
 
 /// Which sides of a triangle show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Faces {
     pub both: bool,
     /// The transform turns triangles inside out.
@@ -815,7 +862,7 @@ pub(super) struct Faces {
 }
 
 /// What sets the pipelines of one model part apart from those of another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ModelKey {
     /// The bits of `features` in model.wgsl.
     pub features: u32,
@@ -824,6 +871,23 @@ pub(super) struct ModelKey {
     /// Its texture has holes.
     pub cut: bool,
     pub faces: Faces,
+    pub graph: GraphKey,
+}
+
+/// Which nodes a material is made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct GraphKey {
+    /// Zero for the materials that come with models.
+    pub module: u32,
+    /// They move points or cut holes, so passes without colours need them too.
+    pub shapes: bool,
+}
+
+/// The shaders of a material made of nodes.
+#[derive(Clone)]
+pub(super) struct GraphModules {
+    pub model: wgpu::ShaderModule,
+    pub depth: wgpu::ShaderModule,
 }
 
 /// The passes that draw models.
@@ -851,6 +915,7 @@ pub(super) struct ModelPipelines {
     bloom: wgpu::ShaderModule,
     light: wgpu::TextureFormat,
     made: Arc<Mutex<BTreeMap<(Stage, ModelKey), wgpu::RenderPipeline>>>,
+    graphs: Arc<Mutex<BTreeMap<u32, GraphModules>>>,
     /// What the last picture did without. New models get pipelines for that as well.
     without: Arc<AtomicU32>,
     /// Average a texture into the next level, in linear light, sRGB and that of the scene.
@@ -862,6 +927,9 @@ pub(super) struct ModelPipelines {
 const BLENDED: u32 = 4;
 const THROUGH: u32 = 256;
 const UNLIT: u32 = 8;
+const RELIEF: u32 = 1;
+const TANGENTS: u32 = 2;
+const GRAPH: u32 = 2048;
 
 /// Bits of `without` in light.wgsl.
 pub(super) mod without {
@@ -884,6 +952,7 @@ impl ModelPipelines {
             bloom: module(device, "bloom"),
             light,
             made: Arc::default(),
+            graphs: Arc::default(),
             without: Arc::new(AtomicU32::new(without::SPECIAL_LAMPS | without::DECALS)),
             halve: Vec::new(),
             smooth: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -968,6 +1037,10 @@ impl ModelPipelines {
     const fn relevant(stage: Stage, key: ModelKey) -> ModelKey {
         let features = match stage {
             Stage::Scene => key.features,
+            // Edges show what moves points.
+            Stage::Wire => key.features & GRAPH,
+            // Holes may come from the way a relief bends.
+            _ if key.graph.shapes && key.cut => key.features & (RELIEF | TANGENTS),
             _ => 0,
         };
         let without = match stage {
@@ -987,6 +1060,30 @@ impl ModelPipelines {
             without,
             cut: key.cut && !matches!(stage, Stage::Wire),
             faces,
+            graph: match stage {
+                Stage::Scene | Stage::Wire => key.graph,
+                _ if key.graph.shapes => key.graph,
+                _ => GraphKey {
+                    module: 0,
+                    shapes: false,
+                },
+            },
+        }
+    }
+
+    pub(super) fn add_graph(&self, id: u32, modules: GraphModules) {
+        let mut graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+        graphs.insert(id, modules);
+    }
+
+    /// Drops the shaders and pipelines of all others.
+    pub(super) fn keep_graphs(&self, used: &BTreeSet<u32>) {
+        let mut graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = graphs.len();
+        graphs.retain(|id, _| used.contains(id));
+        if graphs.len() < before {
+            let kept = |key: &ModelKey| key.graph.module == 0 || used.contains(&key.graph.module);
+            self.made().retain(|(_, key), _| kept(key));
         }
     }
 
@@ -1041,10 +1138,26 @@ impl ModelPipelines {
             ("features", f64::from(key.features)),
             ("without", f64::from(key.without)),
         ];
+        let nodes = match key.graph.module {
+            0 => None,
+            id => {
+                let graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(modules) = graphs.get(&id) else {
+                    return;
+                };
+                Some(modules.clone())
+            }
+        };
+        let whole = [
+            &layouts.frame,
+            &layouts.world,
+            &layouts.finish,
+            &layouts.values,
+        ];
         let scene = Recipe {
             label: "models",
-            layouts: &[&layouts.frame, &layouts.world, &layouts.finish],
-            module: &self.model,
+            layouts: &whole[..3 + usize::from(nodes.is_some())],
+            module: nodes.as_ref().map_or(&self.model, |nodes| &nodes.model),
             vertex: "vs_model",
             fragment: Some("fs_model"),
             buffers: &buffers,
@@ -1069,7 +1182,9 @@ impl ModelPipelines {
             Stage::Shadow => &layouts.caster,
             _ => &layouts.globals,
         };
+        let reliefs = [("features", f64::from(key.features))];
         let holed = [first, &layouts.holes];
+        let noded = [first, &layouts.finish, &layouts.values];
         let recipe = match stage {
             Stage::Scene => scene,
             Stage::Wire => scene.wire(),
@@ -1079,8 +1194,11 @@ impl ModelPipelines {
                     Stage::Depth => "model depth",
                     _ => "model shape",
                 },
-                layouts: &holed[..1 + usize::from(key.cut)],
-                module: &self.cutout,
+                layouts: match nodes {
+                    Some(_) => &noded,
+                    None => &holed[..1 + usize::from(key.cut)],
+                },
+                module: nodes.as_ref().map_or(&self.cutout, |nodes| &nodes.depth),
                 format: MASK,
                 blend: mark_blend(stage),
                 vertex: match (stage, key.cut) {
@@ -1104,7 +1222,7 @@ impl ModelPipelines {
                     _ => mark_depth(stage),
                 },
                 samples: if stage == Stage::Shadow { 1 } else { SAMPLES },
-                switches: &[],
+                switches: if nodes.is_some() { &reliefs } else { &[] },
                 ..scene
             },
         };

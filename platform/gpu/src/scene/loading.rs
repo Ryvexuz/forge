@@ -4,6 +4,7 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
+use super::graphs::OWN_MAPS;
 use super::levels;
 use super::model::{COLORED, Model, Part, Picture, maps_of};
 use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
@@ -238,6 +239,29 @@ impl ModelLoader {
 
     pub(super) const fn pipelines(&self) -> &ModelPipelines {
         &self.pipelines
+    }
+
+    pub(super) const fn layouts(&self) -> &Layouts {
+        &self.layouts
+    }
+
+    pub(super) const fn context(&self) -> &Arc<GpuContext> {
+        &self.ctx
+    }
+
+    pub(super) const fn white(&self) -> &wgpu::TextureView {
+        &self.white
+    }
+
+    /// A texture with this picture, whose bytes are all on their way when this returns.
+    pub(super) fn picture_now(&self, picture: &Picture, colored: bool) -> wgpu::TextureView {
+        let shared = self.share(picture, colored);
+        let made = (shared.made).get_or_init(|| self.upload(picture, colored));
+        let pieces: Vec<_> = lock(&made.pieces).drain(..).collect();
+        for piece in pieces {
+            crate::submit(&self.ctx.queue, Some(piece.commands));
+        }
+        made.view.clone()
     }
 
     /// How many textures the models have between them.
@@ -509,6 +533,10 @@ impl ModelLoader {
         let cut = material.alpha_mode == GlbAlphaMode::Mask;
         Look {
             features,
+            maps: std::iter::zip(views.iter().cloned(), ways.iter().cloned())
+                .take(OWN_MAPS)
+                .collect(),
+            finish: uniform.clone(),
             cut,
             blended: material.alpha_mode == GlbAlphaMode::Blend,
             both_sides: material.double_sided,
@@ -556,7 +584,7 @@ impl ModelLoader {
         }
     }
 
-    fn sampler(&self, way: GlbSampler) -> wgpu::Sampler {
+    pub(super) fn sampler(&self, way: GlbSampler) -> wgpu::Sampler {
         let flags = [
             way.nearest_mag,
             way.nearest_min,
