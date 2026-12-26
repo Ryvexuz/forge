@@ -239,6 +239,8 @@ impl Studio {
                 // Not in the project, where they are already.
                 self.files.ask(ctx, Question::BringIn, None);
             }
+            Request::HeightsFrom => self.files.ask(ctx, Question::HeightsFrom, self.folder()),
+            Request::HeightsTo => self.files.ask(ctx, Question::HeightsTo, self.folder()),
             Request::Close => self.leave(),
             Request::Quit => {
                 self.leave();
@@ -282,6 +284,16 @@ impl Studio {
         };
         match question {
             Question::BringIn => {}
+            Question::HeightsFrom => {
+                if let Some(screen) = &mut self.level {
+                    screen.heights_from(&path);
+                }
+            }
+            Question::HeightsTo => {
+                if let Some(screen) = &mut self.level {
+                    screen.heights_to(path);
+                }
+            }
             Question::OpenLevel => match &mut self.level {
                 // It may have changes to save first.
                 Some(screen) => screen.leave(Request::Open(path)),

@@ -42,6 +42,7 @@ words-screen = { path = "../words-screen" }
 
 [dev-dependencies]
 game-ui = { path = "../../../platform/game-ui" }
+mediaio = { path = "../../../platform/mediaio" }
 
 [lints]
 workspace = true

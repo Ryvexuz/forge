@@ -443,12 +443,21 @@ than the heights. Its `mix-row` lines hold two hexadecimal digits for every laye
 the order of the `layer` lines. They add up to 255. Without `mix` the first layer covers everything,
 and without layers the game chooses a look by `surface`.
 
+A `layer` line can go on with what the ground is like to touch:
+`[friction F] [bounce B] [grip G] [step SOUND] [hit SOUND] [dust EFFECT]`. `friction` is 0.5 and
+`bounce` 0 unless given, as for a `collider`. `grip` is how well tyres hold, 1 as on a dry road, and
+goes by the friction without it, so 0.5 gives 1. Where layers mix, these three mix as they do.
+`step` and `hit` name sounds or events of a sound bank and `dust` an effect. The game itself plays none
+of them: a script finds them where something steps or hits
+([Ground](../../../platform/game-script/README.md#ground)).
+
 Ground with more than 1,025 points along a side is in a file of its own. `file ASSET` names it, an
 asset of the kind `ground` (`.land`), and takes the place of `stamp`, `heights` and `mix`. It holds
 heights, the mix and holes in tiles of 128 by 128 cells, at several levels of detail, so that a game
 only reads what is near. `size` stays the side in metres and `layer` lines stay here, as many as the
 file has. The format is described in [`land.rs`](../src/land.rs): up to 32,768 cells along a side,
-heights up to 16,000 m in steps of 1/512 m.
+heights up to 16,000 m in steps of 1/512 m. The level editor reads and writes the heights of both kinds of ground as
+pictures ([Heights as pictures](../../../domains/game/game-runtime/docs/STREAMING.md#heights-as-pictures)).
 
 ### Plants
 

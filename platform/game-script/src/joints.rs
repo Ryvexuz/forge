@@ -9,7 +9,7 @@ use mlua::{
 };
 
 use crate::api::{
-    EntityRef, Options, entity, entity_id, entity_or_nil, fail, finite, vec3, vector,
+    EntityRef, Options, entity, entity_id, entity_or_nil, fail, finite, set_material, vec3, vector,
 };
 use crate::host::EntityId;
 use crate::shared::Shared;
@@ -333,6 +333,9 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
             if let Some([at, up]) = wheel.contact {
                 row.raw_set("position", vector(at))?;
                 row.raw_set("normal", vector(up))?;
+                if let Some(ground) = wheel.ground {
+                    set_material(lua, &s, &row, at, ground)?;
+                }
             }
             row.raw_set("ground", entity_or_nil(lua, wheel.ground)?)?;
             row.raw_set("load", wheel.load)?;

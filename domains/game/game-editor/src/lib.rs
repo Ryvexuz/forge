@@ -10,6 +10,7 @@ use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, 
 mod habit;
 pub use habit::{HabitPie, HabitProject};
 
+pub mod heights;
 pub mod level_edit;
 pub mod session;
 

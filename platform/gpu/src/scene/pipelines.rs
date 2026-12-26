@@ -262,7 +262,10 @@ impl Layouts {
                 types.push(uniform);
                 self::layout(device, "nearest", wgpu::ShaderStages::COMPUTE, &types)
             },
-            occlusion: layout("occlusion", &[uniform, texture(float(false), D2, false)]),
+            occlusion: {
+                let types = [uniform, texture(float(false), D2, false), storage, storage];
+                layout("occlusion", &types)
+            },
             blur: layout("blur", &[image(D2)]),
             resolve: both("resolve", &|several| vec![plain(several), uniform]),
             bloom: layout("bloom", &[image(D2), filtering]),
@@ -489,6 +492,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "mist.wgsl"
@@ -502,6 +506,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
@@ -548,6 +553,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
@@ -565,6 +571,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
@@ -582,6 +589,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "puffs.wgsl"
@@ -651,6 +659,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "globals.wgsl",
             "lens.wgsl",
             "fullscreen.wgsl",
+            "lamps.wgsl",
             "occlusion.wgsl"
         ),
     ),
@@ -684,6 +693,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
@@ -713,6 +723,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "rays.wgsl",
@@ -728,6 +739,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
             "nearby.wgsl"
@@ -762,6 +774,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                 "air.wgsl",
                 "lens.wgsl",
                 "probes.wgsl",
+                "lamps.wgsl",
                 "light.wgsl",
                 "mirrors.wgsl",
                 "decals.wgsl",

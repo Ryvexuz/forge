@@ -22,7 +22,8 @@ use game_script::{
 };
 use gpu::scene::{Quality, Smoothing};
 use live_link::level_document::{
-    self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
+    self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, GroundLayer,
+    ResolvedEntity, Shape,
 };
 
 use super::assets::Assets;
@@ -62,6 +63,7 @@ use super::sight::Sight;
 use super::solid::{SolidGround, could_fall, lots};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
+use super::touch::{layer_at, surfaces};
 use super::walk::Walk;
 
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
@@ -350,13 +352,15 @@ impl World {
                 prefab: None,
             };
             self.entities.add(vec![entity]);
+            let terrain = level.document.terrain.as_ref();
             let added = match (&level.ground, &level.land) {
-                (Some(ground), _) => self.bodies.add_ground(TERRAIN_ENTITY, ground),
+                (Some(ground), _) => self.bodies.add_ground(TERRAIN_ENTITY, ground, terrain),
                 (None, Some(land)) => {
-                    let terrain = level.document.terrain.as_ref();
                     let size = terrain.map_or(1.0, |t| t.size);
                     let grove = self.planted.grove.clone();
-                    self.solid = Some(SolidGround::new(land.clone(), size, grove));
+                    let surfaces = terrain.map(|terrain| surfaces(&terrain.layers));
+                    let solid = SolidGround::new(land.clone(), size, grove);
+                    self.solid = Some(solid.with_surfaces(surfaces.unwrap_or_default()));
                     self.bodies.add_wide_ground(TERRAIN_ENTITY)
                 }
                 (None, None) => Ok(()),
@@ -1450,6 +1454,16 @@ impl GameHost for World {
     fn raycast(&self, ray: Ray) -> Option<RayHit> {
         let ignored = ray.ignore.map(|id| self.own_things(id));
         self.bodies.raycast(ray, &ignored.unwrap_or_default())
+    }
+
+    fn ground_material(&self, at: Vec3, of: Option<EntityId>) -> Option<GroundLayer> {
+        if of.is_some_and(|entity| entity != TERRAIN_ENTITY) {
+            return None;
+        }
+        let level = &self.level;
+        let terrain = level.document.terrain.as_ref()?;
+        let (ground, land) = (level.ground.as_ref(), level.land.as_ref());
+        layer_at(terrain, ground, land, at, of.is_some()).cloned()
     }
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {

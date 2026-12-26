@@ -150,6 +150,8 @@ one checksum for the whole file.
 - **To edit.** The level editor makes such ground of 1, 2, 4 or 8 km, and its tools work on the part
   around the brush: raise, lower, smooth, flatten, noise, ramps, painting, and cutting and filling
   holes. Changes stay in memory as tiles until the level is saved, and each step can be undone.
+- **To take elsewhere.** The heights come in and go out as a grey PNG with 16 bits or as `.r16` or
+  `.raw` with nothing but the numbers, small ground as well ([below](#heights-as-pictures)).
 
 Compared with the documentation of Unreal Landscape and Unity Terrain, read in December 2026:
 
@@ -162,13 +164,14 @@ Compared with the documentation of Unreal Landscape and Unity Terrain, read in D
 | Layers | As many as the material allows, joined by component | Any number, four to a pass | 8 |
 | Holes | In the material | A picture of holes, also for the collider | One for each square, also for physics |
 | Collision | Own, coarser if wished | The heights | The finest heights, near what can fall |
+| Friction, bounce | By layer: the largest share has it | One for each terrain | By layer, mixed as the layers are; also grip for tyres |
+| Height pictures | PNG, R16, in tiles too | RAW | PNG, R16, RAW, one picture for all |
 
 What the two have and this does not:
 
-- Reading and writing height pictures (PNG, R16, RAW) for large ground.
+- Pictures of the layers' shares and of holes, pictures in several tiles, and pictures that are not square.
 - Edit layers, which keep changes apart and can be switched off, and splines for roads and rivers that
   shape the ground.
-- A physical material for each layer, for sounds and friction.
 - Slopes at full precision on far tiles: here they are as coarse as the tile, so far mountains look
   smoother.
 - Rays and bodies far away from everybody: what is not loaded cannot be hit.
@@ -176,7 +179,8 @@ What the two have and this does not:
 - Painting by rule, such as rock on slopes, over more than 1,024 tiles at once.
 - Erosion and copying of a region.
 
-The number of points and of layers in Unity are from general knowledge.
+The number of points and of layers in Unity are from general knowledge, and so are the rows on friction
+and pictures.
 
 A `.land` file that another program changes while the editor or the game is running is not read again.
 Ground in the level file itself has no holes.
@@ -188,6 +192,21 @@ and [Splines](https://dev.epicgames.com/documentation/en-us/unreal-engine/landsc
 Unity [Terrain settings](https://docs.unity3d.com/Manual/terrain-OtherSettings.html),
 [Holes](https://docs.unity3d.com/Manual/terrain-PaintHoles.html) and
 [Neighbours](https://docs.unity3d.com/Manual/terrain-CreateNeighborTerrains.html).
+
+#### Heights as pictures
+
+The panel Ground of the level editor has **Import Heights…** and **Export…** under Heights. Black and
+White say how high the darkest and the brightest value are, in metres. They start at -256 and 255.99,
+which is what Unreal makes of a picture at a Z scale of 100. For another scale there, it is the
+distance from black to white in metres times 100 / 511.99. **Fit** sets both to the lowest and the
+highest point, for the finest steps, and the numbers are to be typed in again where the picture is
+read next.
+
+A picture for a level without ground makes ground with a metre between points, in the level itself up to
+1,025 points along a side and in a `.land` file beyond. Ground that exists keeps its size, layers, their
+shares, plants and holes. Large ground keeps its number of points too, and a picture with another number
+is spread over it. The layers' sounds and friction are part of the level and not of the picture.
+Reading and writing go on beside the editor, and reading can be undone.
 
 #### What grows on it
 
