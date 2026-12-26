@@ -1097,6 +1097,16 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             roles: [("Guard".to_owned(), 1)].into(),
             ..Sequence::new("intro.bsseq")
         }),
+        path: Some(Path {
+            closed: true,
+            points: [[0.0; 3], [5.0, 0.0, 0.0], [5.0, 0.0, 5.0]]
+                .map(PathPoint::new)
+                .into(),
+            road: Some(Road::new(Lies::Follow)),
+            rows: vec![PathRow::new(InRow::Model("door.glb".into()), 2.0)],
+            ..Path::default()
+        }),
+        rides: Some(Rides::new(1, 3.0)),
         spawn: Some("player".into()),
         script: Some(Script {
             asset: "door.luau".into(),

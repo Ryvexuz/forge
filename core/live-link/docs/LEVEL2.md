@@ -99,6 +99,8 @@ vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D] [down D] [
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
 grip "JOINT" at X Y Z [degrees X Y Z]
+path [closed] [width METRES]
+rides ENTITY speed S [start METRES] [again | back] [near TAG] [turned | facing]
 sequence ASSET [speed S] [start]
 spawn GROUP
 script ASSET
@@ -120,6 +122,7 @@ property NAME TYPE VALUE
 | `walker`, `nav-link`, `nav-volume` | See [Navigation](#navigation) |
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
 | `grip` | Where a hand goes while something is carried, one line for each. See [On a joint](#on-a-joint) |
+| `path`, `rides` | See [Paths](#paths). `point`, `road` and `along` lines after `path` say where it goes and what is on it |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -350,6 +353,78 @@ like that next to the thing. Two things can both have a grip for the same hand: 
 and goes back to the other one when that is gone. Joints that the figure does not have are left out. A grip that
 the arm does not get at for half a second is said once in the log.
 
+## Paths
+
+```text
+entity 20 "Country road"
+  position 0 0 40
+  path width 6
+  point 0 0 0
+  point 40 2 -10
+  point 90 2 -60 width 8 roll 4
+  road shape 6 wider 1 paint Gravel texture asphalt
+  along model lamp every 25 side 4.5 turn 90 upright
+
+entity 21 "Bus"
+  rides 20 speed 8 back turned
+```
+
+A path is a smooth line through the points of its entity, in the space of that. It needs two points, or
+three if it is `closed` and leads back to the first. `width` is 4 metres without the word. The lines
+after it:
+
+```path
+point X Y Z [width W] [roll DEGREES]
+point X Y Z corner [width W] [roll DEGREES]
+point X Y Z in X Y Z out X Y Z [width W] [roll DEGREES]
+road follow [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road shape FADE [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road free [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road shape FADE [wider M] [paint LAYER] bare
+along (model ASSET | copy-of PREFAB) every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] [bend] [not-solid]
+along model ASSET every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] bend solid-box
+```
+
+| Line | What to know |
+|---|---|
+| `point` | The path goes through it smoothly. At a `corner` it goes straight to the point and straight on. With `in` and `out` it is a cubic Bézier curve, and these are the handles before and after the point, counted from the point. `width` and `roll` go over evenly from point to point. A positive `roll` leans to the right |
+| `road` | One for each path. `follow` lies on the ground, wherever that is, and the heights of the points do not matter. `shape` brings the ground to the height of the path, and back to its own within FADE metres beside it. `free` leaves the ground alone, such as on a bridge, and has an underside |
+| `wider`, `paint` | So many metres on each side belong to the road for the ground. `paint` covers the ground below with one of its layers. A `bare` road is only that: a path trodden in the ground, or a flat strip to build on |
+| `tile` | Metres of the picture across and along, 0 4 without the word. 0 across is the whole width. The upper side of the picture points along the path |
+| `thick` | How far the sides go down, 0.2 metres without the word. `roughness` is 0.9, `friction` 0.5 |
+| `along` | The same thing over and over, up to 16 lines for each path. -Z points along the path, and `turn` turns that. `side` is to the right, `gaps` keep the beginning and the end free. `fit` changes the distance a little, so that the last one is at the end of the path |
+| `ground`, `upright` | Stands on the ground instead of the path, and does not lean on slopes |
+| `bend` | The model is bent like the path, for fences, rails and walls. All of its length along Z becomes one step of `every` metres |
+| `not-solid` | Nothing collides with a `model`. The colliders of a prefab are its own matter |
+| `solid-box` | What bends collides as its bent box. A long wall of many triangles takes much less memory with it |
+
+The file only has the path. A game makes the rest when it loads the level: the ground is another one then, and
+roads and the things along them are entities like any other, with the `layer` and `always` of the path's
+entity and a property `path` that names it. So walkers, colliders, `parts` and other players know them. They
+stay where they are when a script moves the entity of the path. A path in a prefab that a script spawns is
+there for rides and scripts, but has no road and nothing along it.
+
+`rides ENTITY` moves something along the path of another entity from the beginning of the game, at `speed`
+metres per second. Below zero it goes backwards. It starts `start` metres from the beginning of the path and stops at the
+end. With `again` it begins anew, with `back` it turns around. On a closed path it goes round and round. `turned`
+keeps -Z along the path. It carries who stands on it if it has a `kinematic` collider. A `character` walks
+along the path on its feet.
+
+With `near TAG` it goes to the place on the path next to the nearest thing with this tag, at `speed` at most.
+`facing` keeps -Z towards that. So a camera on a rail is
+
+```text
+entity 30 "Camera"
+  camera fov 50 active
+  rides 20 speed 12 near player facing
+```
+
+Scripts know `entity:path_at(metres)`, `entity:path_nearest(point)`, `entity:path_length()` and `entity:ride(path)`.
+
+In the level editor, Create > Path and Create > Road put a point with each click on the ground. A click on
+the first point closes the path, Escape ends it, and Draw Path (L) goes on with the selected one. Its points,
+the marks between them for new ones and the handles beside them can be pulled in the view. Everything else is in the inspector.
+
 ## Cutscenes
 
 ```text
@@ -415,5 +490,7 @@ them. `LevelDocument::read_asset` checks the bytes it returns.
 Cells at least 8 m wide, a `reach` of at most 32 cells, 64 layers of entities, four navigation sizes
 and 63 kinds of ground besides `ground`.
 
-100,000 entities in the file, 400,000 after prefabs are unfolded, 1,000 nodes per prefab, 64
+4,096 points and 16 `along` lines for each path, and 65,535 things and pieces of road along it.
+
+100,000 entities in the file, 400,000 after prefabs are unfolded and paths have put theirs in, 1,000 nodes per prefab, 64
 parents above an entity, 64 MiB per file. A prefab cannot contain another prefab.

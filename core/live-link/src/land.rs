@@ -11,13 +11,15 @@
 //! A [`Land`] is also what an editor works on. Tiles that were changed stay in memory, and copies
 //! of a land share all tiles they have in common, so each step of an undo history can keep one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::groundwork::Groundwork;
 
 /// Cells along a side of a tile.
 pub const TILE: usize = 128;
@@ -129,6 +131,8 @@ pub struct Land {
     layers: usize,
     file: Option<Arc<LandFile>>,
     changed: Arc<BTreeMap<TileId, Arc<LandTile>>>,
+    /// What roads do to it, for those who look at it and walk on it.
+    roads: Option<Arc<Groundwork>>,
 }
 
 impl fmt::Debug for Land {
@@ -154,7 +158,13 @@ impl PartialEq for Land {
                 && (self.changed.iter().zip(&*other.changed))
                     .all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y))
         };
+        let same_roads = match (&self.roads, &other.roads) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (None, None) => true,
+            _ => false,
+        };
         same_file
+            && same_roads
             && (self.tiles, self.layers) == (other.tiles, other.layers)
             && (Arc::ptr_eq(&self.changed, &other.changed) || same_tiles())
     }
@@ -195,6 +205,7 @@ impl Land {
             layers,
             file: None,
             changed: Arc::default(),
+            roads: None,
         })
     }
 
@@ -206,6 +217,7 @@ impl Land {
             layers: file.layers,
             file: Some(Arc::new(file)),
             changed: Arc::default(),
+            roads: None,
         })
     }
 
@@ -243,12 +255,46 @@ impl Land {
         self.file.is_none() || !self.changed.is_empty()
     }
 
+    /// Roads belong to the level and not into the file.
+    fn can_change(&self) -> Result<(), String> {
+        match self.roads {
+            Some(_) => Err("land with roads in it is only to look at".to_owned()),
+            None => Ok(()),
+        }
+    }
+
     fn holds(&self, id: TileId) -> bool {
         id.level < self.levels() && id.column.max(id.row) < self.tiles_at(id.level)
     }
 
+    /// The same land with roads in it, to look at and to walk on. It cannot be changed.
+    #[must_use]
+    pub fn with_roads(&self, roads: Arc<Groundwork>) -> Self {
+        Self {
+            roads: Some(roads),
+            ..self.clone()
+        }
+    }
+
+    /// The land as it was made, without any roads.
+    #[must_use]
+    pub fn without_roads(&self) -> Self {
+        Self {
+            roads: None,
+            ..self.clone()
+        }
+    }
+
     /// A tile, from memory or from the file. Works on any thread.
     pub fn tile(&self, id: TileId) -> Result<Arc<LandTile>, String> {
+        let tile = self.plain_tile(id)?;
+        Ok(match &self.roads {
+            Some(roads) => roads.tile(id, tile, self.last(id.level), self.layers),
+            None => tile,
+        })
+    }
+
+    fn plain_tile(&self, id: TileId) -> Result<Arc<LandTile>, String> {
         if let Some(tile) = self.changed.get(&id) {
             return Ok(tile.clone());
         }
@@ -261,13 +307,17 @@ impl Land {
         }
     }
 
-    /// Lowest and highest point of a tile, without reading it.
+    /// Lowest and highest point of a tile, without reading it. Below roads it may be a little more.
     #[must_use]
     pub fn span(&self, id: TileId) -> [f32; 2] {
-        match (self.changed.get(&id), &self.file) {
+        let plain = match (self.changed.get(&id), &self.file) {
             (Some(tile), _) => tile.span(),
             (None, Some(file)) => file.entry(id).map_or([0.0; 2], |entry| entry.span),
             (None, None) => [0.0; 2],
+        };
+        match &self.roads {
+            Some(roads) => roads.span(id, plain),
+            None => plain,
         }
     }
 
@@ -288,6 +338,21 @@ impl Land {
             .map(|(id, _)| *id)
             .collect();
         out.extend(b.keys().filter(|id| !a.contains_key(id)));
+        let differs = |id: &TileId| match (&self.roads, &other.roads) {
+            (Some(a), b) => a.differs(b.as_deref(), *id),
+            (None, Some(b)) => b.differs(None, *id),
+            (None, None) => false,
+        };
+        let same_roads = match (&self.roads, &other.roads) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_roads {
+            let known: BTreeSet<TileId> = out.iter().copied().collect();
+            let more = self.all_tiles().filter(|id| !known.contains(id));
+            out.extend(more.filter(differs));
+        }
         out
     }
 
@@ -395,6 +460,7 @@ impl Land {
     /// Puts changed points into the land and brings the coarser levels up to date. Returns the
     /// tiles that are different now.
     pub fn put(&mut self, patch: &Patch) -> Result<Vec<TileId>, String> {
+        self.can_change()?;
         self.check_rect(&patch.rect)?;
         let count = patch.columns() * patch.rows();
         if patch.heights.len() != count
@@ -544,6 +610,7 @@ impl Land {
         layers: usize,
         change: impl Fn(&[u8], &mut [u8]),
     ) -> Result<(), String> {
+        self.can_change()?;
         check_size(self.tiles, layers)?;
         let old = self.clone();
         let whole = [255, 0, 0, 0, 0, 0, 0, 0];
@@ -585,6 +652,7 @@ impl Land {
     /// Writes all of it to a file. Tiles that did not change are copied as they are. This does not
     /// work in place: `path` must not be the file it was opened from.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.can_change()?;
         let out = File::create(path).map_err(shown)?;
         let mut out = Writer::new(BufWriter::new(out), self.tiles, self.layers)?;
         for id in self.all_tiles() {
@@ -668,6 +736,7 @@ impl Land {
                         layers,
                         file: Some(Arc::new(file)),
                         changed: Arc::default(),
+                        roads: None,
                     })
                 }
             };
@@ -723,7 +792,7 @@ pub struct PointOf<'a> {
 
 /// The height on one of the two triangles of a cell, from its corners at (0, 0), (1, 0), (0, 1)
 /// and (1, 1).
-fn on_cell([a, b, c, d]: [f64; 4], [x, z]: [f64; 2]) -> f64 {
+pub(crate) fn on_cell([a, b, c, d]: [f64; 4], [x, z]: [f64; 2]) -> f64 {
     if x + z <= 1.0 {
         a + (b - a) * x + (c - a) * z
     } else {

@@ -85,16 +85,18 @@ pub(super) fn role(line: &mut Line<'_>, sequence: &mut Option<Sequence>) -> Read
 }
 
 impl Components {
-    /// Every entity that a joint or a cutscene here names. Values of scripts and properties can name
+    /// Every entity that a joint, a ride or a cutscene here names. Values of scripts and properties can name
     /// some too.
     pub fn links_mut(&mut self) -> impl Iterator<Item = &mut u64> {
         let joint = self.joint.iter_mut().flat_map(super::Joint::links_mut);
+        let joint = joint.chain(self.rides.iter_mut().map(|rides| &mut rides.path));
         joint.chain((self.sequence.iter_mut()).flat_map(|s| s.roles.values_mut()))
     }
 
     /// See [`links_mut`](Self::links_mut).
     pub fn links(&self) -> impl Iterator<Item = u64> {
         let joint = self.joint.iter().flat_map(super::Joint::links);
+        let joint = joint.chain(self.rides.iter().map(|rides| rides.path));
         joint.chain((self.sequence.iter()).flat_map(|s| s.roles.values().copied()))
     }
 }
