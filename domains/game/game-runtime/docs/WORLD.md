@@ -651,9 +651,10 @@ Where the time goes at three places in that wave and in a level with almost noth
 
 - `temporal` takes one sample for each pixel, in another place for each picture, and lets pictures add up. When
   the scene has fewer pixels than the window, it brings back detail that is otherwise lost, on leaves, grass and
-  far floors above all. All levels of quality start with it.
+  far floors above all. It takes the card longer.
 - `samples` takes four samples of the edges, and every picture stands alone. It is the sharper one while the
-  camera moves and the scene has all its pixels, and thin wires flicker less.
+  camera moves and the scene has all its pixels, and thin wires flicker less. All levels of quality start
+  with it.
 
 [How it works, what it costs and how both compare](../../../../platform/gpu/README.md#smooth-edges-and-pictures-made-larger).
 A game has nothing to do for it. A plain `picture` of a rehearsal always has four samples.

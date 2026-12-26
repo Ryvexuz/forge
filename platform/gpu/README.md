@@ -115,7 +115,7 @@ which has several times the speed of the graphics card above.
 
 `Smoothing::Samples` takes four samples of the shape of things for each pixel, and every picture stands alone.
 `Smoothing::Temporal` takes one, in another place for each picture, and pictures add up at the full size of the
-target. All levels of quality start with that, and a player can choose.
+target. All levels of quality start with samples, and a player can choose.
 
 - Everything that moves says where it was: things, joints, morph targets, plants and grass in the wind, and the
   camera. Things need a `Placed::key` for that. Zero is

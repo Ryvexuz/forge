@@ -383,5 +383,8 @@ fn renderer(output: &GpuOutput) -> Result<SceneRenderer, String> {
     let renderer = SceneRenderer::new(ctx, output.format(), detail);
     let mut renderer = renderer.map_err(|e| e.to_string())?;
     renderer.set_budget(BUDGET_MS);
+    // The view is only drawn when something changes, so there are no later pictures that what is gone
+    // could fade in.
+    renderer.set_stills(true);
     Ok(renderer)
 }

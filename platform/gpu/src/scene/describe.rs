@@ -926,7 +926,7 @@ pub struct Quality {
 
 impl Quality {
     pub const LOW: Self = Self {
-        smoothing: Smoothing::Temporal,
+        smoothing: Smoothing::Samples,
         soft_shadows: false,
         occlusion: false,
         bloom: false,
@@ -938,7 +938,7 @@ impl Quality {
         bounce: 0,
     };
     pub const MEDIUM: Self = Self {
-        smoothing: Smoothing::Temporal,
+        smoothing: Smoothing::Samples,
         soft_shadows: false,
         occlusion: true,
         bloom: true,
