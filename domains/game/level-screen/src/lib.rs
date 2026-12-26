@@ -604,9 +604,10 @@ impl LevelScreen {
         self.toasts.push(ToastKind::Warning, problem.into());
     }
 
-    /// The breakpoints of the project, to keep for the next time.
-    pub fn breakpoints(&self) -> String {
-        self.scripts.stops.save(self.session.root())
+    /// The breakpoints of the project, to keep for the next time, if there are any.
+    pub fn breakpoints(&self) -> Option<String> {
+        let stops = &self.scripts.stops;
+        (!stops.is_empty()).then(|| stops.save(self.session.root()))
     }
 
     /// Another number whenever they change.

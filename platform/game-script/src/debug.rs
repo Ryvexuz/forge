@@ -927,14 +927,25 @@ impl Stop<'_> {
                     there && !ffi::lua_setupvalue(desk, -2, n).is_null()
                 }
                 Kept::Entry(thing, key) => {
-                    ffi::lua_pushcfunction(desk, write);
                     ffi::lua_rawgeti(desk, ffi::LUA_REGISTRYINDEX, thing.into());
+                    // Scripts must not write into settings, but the person who looks may.
+                    let locked = ffi::lua_type(desk, -1) == ffi::LUA_TTABLE
+                        && ffi::lua_getreadonly(desk, -1) != 0;
+                    if locked {
+                        ffi::lua_setreadonly(desk, -1, 0);
+                    }
+                    ffi::lua_pushcfunction(desk, write);
+                    ffi::lua_pushvalue(desk, -2);
                     ffi::lua_rawgeti(desk, ffi::LUA_REGISTRYINDEX, key.into());
                     ffi::lua_pushvalue(desk, bottom + 1);
                     let shared = &self.watched.shared;
                     let kept = shared.keep();
                     let failed = ffi::lua_pcall(desk, 3, 0, 0) != ffi::LUA_OK;
                     shared.put_back(kept);
+                    if locked {
+                        // Below what the call left.
+                        ffi::lua_setreadonly(desk, bottom + 2, 1);
+                    }
                     if failed {
                         let problem = self.problem();
                         ffi::lua_settop(desk, bottom);

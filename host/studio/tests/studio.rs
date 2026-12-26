@@ -328,6 +328,47 @@ fn settings_come_back_and_a_damaged_file_is_kept() {
 }
 
 #[test]
+fn breakpoints_are_there_again_even_after_a_crash() {
+    let folder = Folder::new("breakpoints");
+    let level = Template::FirstLevel.make(&folder.0.join("game")).unwrap();
+    let open = || {
+        let mut h = window(folder.settings(), &Dialogs::default());
+        h.state.studio.open(&level);
+        h.settle();
+        loaded(&mut h);
+        let screen = h.state.studio.level_mut().unwrap();
+        screen.sound = false;
+        screen.open_file("scripts/player.luau");
+        h.settle();
+        h
+    };
+    let mut h = open();
+    h.key_with(Modifiers::CTRL, Key::G);
+    h.type_text("10");
+    h.key(Key::Enter);
+    h.key(Key::F9);
+    assert!(has_text(&h, "·   Breakpoint"), "{}", h.tree_text());
+    // Nobody tells Studio that it is over.
+    drop(h);
+    let mut h = open();
+    assert!(!has_text(&h, "·   Breakpoint"));
+    h.key_with(Modifiers::CTRL, Key::G);
+    h.type_text("10");
+    h.key(Key::Enter);
+    h.settle();
+    assert!(has_text(&h, "·   Breakpoint"), "{}", h.tree_text());
+    // Without any, nothing is left of them.
+    h.key(Key::F9);
+    drop(h);
+    let settings = folder.settings().load().unwrap();
+    assert!(
+        settings.breakpoints.is_empty(),
+        "{:?}",
+        settings.breakpoints
+    );
+}
+
+#[test]
 fn the_figure_of_the_first_level_walks_runs_and_jumps() {
     const STEP: f64 = 1.0 / 60.0;
     let (w, shift, space) = (0x57, 0x10, 0x20);

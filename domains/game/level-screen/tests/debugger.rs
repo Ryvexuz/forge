@@ -221,6 +221,9 @@ fn values_are_looked_at_and_watched() {
     let row = row.expect("the settings").rect;
     h.double_click_at(row.center());
     h.settle();
+    // It is the last line that shows, and what is in it comes below.
+    h.wheel(vec2(0.0, -3.0));
+    h.settle();
     let speed = "TreeItem \"speed = 4\"";
     assert!(shows(&h, speed), "{}", h.tree_text());
     h.key(Key::F10);
@@ -404,7 +407,7 @@ fn breakpoints_are_listed_and_there_again() {
     );
 
     // Somebody writes a line above while the editor is closed.
-    let saved = h.state.breakpoints();
+    let saved = h.state.breakpoints().unwrap();
     drop(h);
     let file = folder.0.join(PLAYER);
     let text = fs::read_to_string(&file).unwrap();
@@ -422,5 +425,5 @@ fn breakpoints_are_listed_and_there_again() {
     h.click(Role::Button, "Remove scripts/player.luau:21");
     h.settle();
     assert!(!shows(&h, "player.luau:21"), "{}", h.tree_text());
-    assert_ne!(h.state.breakpoints(), saved);
+    assert_ne!(h.state.breakpoints().unwrap(), saved);
 }

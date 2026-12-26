@@ -42,13 +42,16 @@ impl Settings {
     }
 
     /// Keeps the breakpoints of a project, as long as one of its levels is on the start page.
-    pub fn set_breakpoints(&mut self, project: &Path, breakpoints: String) {
+    pub fn set_breakpoints(&mut self, project: &Path, breakpoints: Option<String>) {
         let recent = &self.recent;
         (self.breakpoints)
             .retain(|project, _| recent.iter().any(|level| level.starts_with(project)));
         // As with levels, a path that is not text is not remembered.
         if let Some(project) = project.to_str() {
-            self.breakpoints.insert(project.to_owned(), breakpoints);
+            match breakpoints {
+                Some(breakpoints) => _ = self.breakpoints.insert(project.to_owned(), breakpoints),
+                None => _ = self.breakpoints.remove(project),
+            }
         }
     }
 

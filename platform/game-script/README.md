@@ -89,8 +89,8 @@ out: `speed is {entity.velocity}`. Shift+F6 or **Pause in Script** stops at what
 A game that is played in the level editor stops in that line, in the middle of its step, and the
 editor goes on: it shows the line, and under Debugger who called whom, the locals, what is declared
 around the function, and the global names of the script. Tables and entities unfold. A double click
-or F2 on a value changes it: what is typed is an expression, such as `health / 2`. The pointer over a
-name tells what it is worth now, and expressions can be watched. F5 goes on, F10 goes to the next
+or F2 on a value changes it: what is typed is an expression, such as `health / 2`. Settings
+can be changed that way too, though scripts only read them. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes on, F10 goes to the next
 line, F11 into a function that is called there and Shift+F11 out of the one it is in. Shift+F5 ends
 the game. **Stop at Errors** stops where a script is about to fail. Tasks and modules stop like
 everything else.

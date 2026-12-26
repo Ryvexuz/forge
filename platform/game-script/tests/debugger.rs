@@ -455,7 +455,7 @@ fn a_pause_stops_wherever_a_script_runs_next() {
 #[test]
 fn values_can_be_changed() {
     let source = "\
-local settings = { speed = 2, [1] = \"a\", deep = { on = true } }
+local settings = { speed = 2, [1] = \"a\", deep = table.freeze({ on = true }) }
 score = 7
 function fixed_update(dt)
 	local text, count = \"say\", 1
@@ -465,6 +465,7 @@ function fixed_update(dt)
 		return what, text, count
 	end
 	local own, seen = inner(1)
+	assert(table.isfrozen(settings.deep))
 	print(own, seen, text, count, settings.speed, settings[1], settings.deep.on, score, entity.position)
 end
 ";
