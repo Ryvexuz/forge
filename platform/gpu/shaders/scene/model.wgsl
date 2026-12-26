@@ -501,7 +501,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let plain_once = plain_f0 * table.x + factor * table.y;
     let plain_all = plain_once + scattered_again(plain_f0, table);
     let left = 1.0 - max(plain_all.r, max(plain_all.g, plain_all.b));
-    color = color + mirror * once + around * again + s.albedo * left * around;
+    color = color + mirror * once + around * again + s.albedo * left * around
+        + nearby_shine(near, s, boost) * open;
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
@@ -541,7 +542,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let glow = reflected_near(near, in.world, smooth_normal, coat_lobe, c.view, coat_rough, indirect,
             narrowed(c.n_dot_v, open, coat_rough), once);
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
-            + coat * (coat_light + glow * once);
+            + coat * (coat_light + glow * once + nearby_shine(near, c, vec3<f32>(1.0)) * open);
     }
     return vec4<f32>(stored(hazed(color, in.world) * alpha, in.clip.xy), alpha);
 }

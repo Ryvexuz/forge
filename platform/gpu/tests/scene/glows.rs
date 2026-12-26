@@ -1,6 +1,7 @@
 //! Small things that glow light what is around them.
 use super::bounce::light_of;
 use super::*;
+use gpu::scene::Panel;
 
 /// What a floor sends back from beside a bar that glows with a radiance of one, by adding up its side
 /// and its ends as seen from there.
@@ -96,4 +97,50 @@ fn a_bar_that_glows_lights_the_floor_beside_it() {
     let alone = 0.5 / std::f32::consts::PI * 0.5 * 0.4 / long.powf(1.5);
     println!("with a lamp {light:.4}, {alone:.4} would be right");
     assert!((light / alone - 1.0).abs() < 0.12);
+}
+
+/// The same bar with lamps that somebody has placed on its sides, which have exact highlights.
+#[test]
+fn a_bar_that_glows_shines_on_a_floor_as_placed_lamps_do() {
+    let _gpu = serial();
+    let (bar, half) = ([0.0, 0.15, 0.0], [0.8, 0.15, 0.1]);
+    let world = |bar_material| World {
+        meshes: vec![plane(20.0), Mesh::cuboid(half)],
+        materials: vec![grey(0.1, 0.5), bar_material],
+        instances: vec![Instance::at(0, 0, [0.0; 3]), Instance::at(1, 1, bar)],
+        ..World::default()
+    };
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let camera = Camera::look_at([0.0, 0.8, 3.0], [0.0, 0.0, 0.6], 0.6);
+    let side = PointLight {
+        position: [0.0, 0.15, 0.11],
+        color: [3.0 * 4.0 * half[0] * half[1]; 3],
+        range: 30.0,
+        panel: Some(Panel {
+            across: [half[0], 0.0, 0.0],
+            along: [0.0, half[1], 0.0],
+        }),
+        ..PointLight::default()
+    };
+    let picture = |world: World, lights: &[PointLight]| {
+        let mut scene = capture(&world);
+        let frame = Frame {
+            lights,
+            ..Frame::new(camera, env)
+        };
+        scene.capture(&frame, 256, 256).expect("render")
+    };
+    let glowing = picture(world(glowing(3.0)), &[]);
+    let placed = picture(world(grey(0.0, 1.0)), &[side]);
+    let mut worst = 0.0_f32;
+    for row in (140..250).step_by(12) {
+        let light = |image: &CapturedImage| light_of(mean(image, 118..138, row..row + 4)[1]);
+        let (a, b) = (light(&glowing), light(&placed));
+        println!("row {row}: {a:.4} for what glows, {b:.4} for a lamp");
+        worst = worst.max((a / b - 1.0).abs());
+    }
+    println!("{worst:.2} off at most");
+    assert!(worst < 0.2, "{worst}");
 }

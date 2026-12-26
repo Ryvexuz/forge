@@ -29,12 +29,21 @@ fn way_along(pixel: vec2<i32>, p: vec4<f32>, step: vec2<i32>, limit: vec2<i32>) 
 struct Glowing {
     light: vec3<f32>,   // on the surface as it faces, as a white one sends it back
     way: vec3<f32>,     // where it comes from, as long as it is bright
+    wide: f32,          // brightness times the solid angle of the source, over pi
 };
+
+// Area that a lamp shows.
+fn shown(light: Light) -> f32 {
+    if (light.across.w > 0.5) {
+        return 4.0 * length(cross(light.across.xyz, light.along.xyz));
+    }
+    return PI * light.size.x * light.size.x;
+}
 
 // Light of small things that glow, from the lamps that stand for them. It is as soft as bounced light,
 // and mirrors show the things themselves.
 fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
-    var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0));
+    var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
     let first = u32(g.cells.w);
     var walk = lamps_at(pos);
     if (walk.word + first / 32u >= walk.last) {
@@ -52,7 +61,9 @@ fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
         }
         let open = lamplight(lights[i], pos, face, -1.0);
         out.light = out.light + light * (slant * open);
-        out.way = out.way + ray.matte * (brightness(light) * open);
+        let bright = brightness(light) * open;
+        out.way = out.way + ray.matte * bright;
+        out.wide = out.wide + bright * min(ray.power * shown(lights[i]) / PI, 1.0);
     }
     return out;
 }
@@ -81,6 +92,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     let found = probed(p.xyz, face, face, view);
     var lean = found.lean / max(length(found.lean), 1.0);
     var light = found.light;
+    var narrow = 0.0;
     let glows = from_glows(p.xyz, face);
     if (glows.light.r + glows.light.g + glows.light.b > 0.0) {
         // Where probes know little, `surrounding_near` takes that much less of it.
@@ -91,7 +103,9 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         let all = brightness(light.rgb + more);
         lean = way / max(all - dot(way, face), max(length(way), 1e-9));
         light = vec4<f32>(light.rgb + more, light.w);
+        // Only where all of the light comes from one side is there room for how wide that is.
+        narrow = (1.0 - glows.wide / max(length(glows.way), 1e-9)) * smoothstep(0.85, 1.0, length(lean));
     }
     textureStore(light_out, pixel, vec4<f32>(light.rgb / max(1.0 + dot(lean, face), 0.1), light.w));
-    textureStore(lean_out, pixel, vec4<f32>(lean, p.w));
+    textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), p.w));
 }

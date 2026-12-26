@@ -161,11 +161,12 @@ small things that glow become lamps by themselves. When a model is loaded its gl
 to at most twelve flat rectangles, by the way they face and where they are, each with the light that its picture
 has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
 does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
-together with the bounced light, for one pixel in four. Lamps that somebody has placed keep their highlights;
-for these, [mirrors](#mirrors) show the thing itself.
+together with the bounced light, for one pixel in four, and so is where it comes from and how wide it is. From
+that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the thing itself.
 
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
-  stayed dark.
+  stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
+  beside it.
 - What is larger than 2.5 metres both ways, and solid things thicker than 0.9 metres that glow as a whole, stay
   with the probes.
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
