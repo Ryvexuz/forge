@@ -747,7 +747,18 @@ fn a_cutscene_shows_in_the_view() {
     let folder = Folder::new("stage-cutscene");
     let mut level = LevelDocument::load_from_path(&folder.level()).unwrap();
     let nothing = r#"{ "format": "sequence", "version": 1, "length": 4 }"#;
-    for (id, name, text) in [(90, "nothing", nothing), (91, "scene", SCENE)] {
+    let painted = |look: &str, color: &str| {
+        let values = format!(r#""values": [{{ "of": "{look}", "parts": {color} }}]"#);
+        let roles = format!(r#""roles": [{{ "name": "Door", {values} }}]"#);
+        format!(r#"{{ "format": "sequence", "version": 1, "length": 4, {roles} }}"#)
+    };
+    let (tint, glow) = (painted("tint", "[1, 0, 0]"), painted("glow", "[0, 4, 0]"));
+    for (id, name, text) in [
+        (90, "nothing", nothing),
+        (91, "scene", SCENE),
+        (92, "tint", &tint),
+        (93, "glow", &glow),
+    ] {
         let file = format!("{name}.bsseq");
         std::fs::write(folder.0.join(&file), text).unwrap();
         let asset = Asset::from_file(&folder.0, AssetKind::Sequence, &file).unwrap();
@@ -778,6 +789,22 @@ fn a_cutscene_shows_in_the_view() {
     let back = window.settled();
     let other = changed(&view(&before), &view(&back));
     assert!(other < 20, "nothing is left of the other one: {other}");
+
+    // Pixels in which one of red, green and blue is far above the others.
+    let full_of = |image: &Image, one: usize| {
+        let above = |pixel: &&Color32| {
+            let parts = pixel.to_array();
+            (0..3).all(|c| c == one || parts[one] > parts[c].saturating_add(60))
+        };
+        view(image).pixels.iter().filter(above).count()
+    };
+    for (look, color) in [("tint", 0), ("glow", 1)] {
+        window.screen.open_file(&format!("{look}.bsseq"));
+        let after = window.settled();
+        keep(&after, &format!("cutscene with {look}"));
+        let (was, is) = (full_of(&before, color), full_of(&after, color));
+        assert!(is > was + 100, "{look} shows on the door: {was}, {is}");
+    }
 }
 
 /// Halfway from one camera to another, with everything that covers the picture.

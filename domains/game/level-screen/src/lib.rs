@@ -706,12 +706,14 @@ impl LevelScreen {
             picture: self.view.pixels,
             ..ScreenOutput::default()
         };
-        if let Some(seen) = seen {
-            let plays = self.playing.is_some();
+        let plays = self.playing.is_some();
+        if seen.is_some() || plays {
             (self.wearing).update(&ctx, &self.session, &self.beside, plays);
             for problem in self.wearing.take_problems() {
                 self.messages.add(LogLevel::Error, problem);
             }
+        }
+        if let Some(seen) = seen {
             // Nobody sees them while a game runs or the view is behind others.
             if self.playing.is_none() {
                 let changes = self.changes;
