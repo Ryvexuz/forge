@@ -95,7 +95,9 @@ What it costs at 1920 × 1080 on a Radeon 740M (best of rounds taken in turns):
 |---|---|---|---|
 | A house with two rooms | 1.3 ms | 3.9 → 4.8 ms | 7.3 → 9.7 ms |
 | The yard of the Foundry at night | 2.2 ms | 6.8 → 8.7 ms | 13.4 → 17.6 ms |
-| A wood with grass | 1.9 ms | 13.0 → 16.2 ms | 30.7 → 36.4 ms |
+| A wood with grass | 3.7 ms | 13.2 → 16.4 ms | 31.5 → 38.0 ms |
+
+The first column is with probes that are still learning. Once nothing changes any more they rest.
 
 | | What it is | What it leaves out |
 |---|---|---|
