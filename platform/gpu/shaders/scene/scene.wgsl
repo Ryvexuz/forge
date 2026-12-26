@@ -266,6 +266,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     b.roughness = look.roughness;
     b.soft = 0.0;
     b.open = in.color.a * look.cavity;
+    b.sun = 1.0;
     b.thin = info.y;
     // Meshes are drawn from both sides, so the normal turns towards the eye. Leaves keep theirs.
     let flat = cross(at.pos_dy, at.pos_dx);

@@ -48,6 +48,7 @@
 mod bounce;
 mod capture;
 mod clouds;
+mod cover;
 mod decals;
 mod describe;
 mod eyes;

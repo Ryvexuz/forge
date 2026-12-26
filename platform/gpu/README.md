@@ -474,10 +474,13 @@ eight rings around the eye.
 - They stand in tufts that lean one way, bend in the wind, and some are dry.
 - Sun, lamps and bounced light are found once for a root. Only the nearest ring is lit for each pixel.
 - `Quality::plants` takes away roots and blades alike.
-- Grass casts no shadow, and the ground below it gets the light of open ground. What it knows of bounced light
-  is what the picture showed there last, or probes where something is in front.
+- Ground gets as much less sun and sky as the leaves over it take. A meadow knows how many square metres of leaf
+  it has over each cell of 0.375 metres, and a picture of 144 metres around the eye, made anew every few metres,
+  holds the sum. Blades throw no shadows of their own, and only a `Ground` is darker below them.
+- What it knows of bounced light is what the picture showed there last, or probes where something is in front.
 
-`tests/scene/plants.rs` checks how much light it sends back from near and far, and `tests/scene/temporal.rs` that it
+`tests/scene/plants.rs` checks how much light it sends back from near and far, and that the ground below keeps the
+share of the light that theory says, within 0.05, `tests/scene/temporal.rs` that it
 moves in the wind without a blur.
 
 On an integrated Radeon 740M at 1920 × 1080 with everything at `high`, growing takes 1.5 to 1.9 ms where grass fills the

@@ -1,6 +1,7 @@
 //! Device resources and the frame graph.
 use super::bounce::{self, Bounce};
 use super::clouds::{Clouds, Given, Weather};
+use super::cover::Cover;
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
@@ -588,6 +589,7 @@ pub struct SceneRenderer {
     painted: Surroundings,
     atmosphere: Atmosphere,
     clouds: Clouds,
+    cover: Cover,
     /// The sky and the direction of the sun that are in `painted`.
     painted_as: Option<(Sky, Vec3, Vec3)>,
     panorama: Option<Surroundings>,
@@ -786,6 +788,7 @@ impl SceneRenderer {
             painted: blurrer.blank(&ctx, atmosphere.picture()),
             atmosphere,
             clouds: Clouds::new(&ctx.device),
+            cover: Cover::new(&ctx.device),
             painted_as: None,
             panorama: None,
             blurrer,
@@ -1817,6 +1820,9 @@ impl SceneRenderer {
             Vec::new()
         } else {
             let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
+            let [x, _, z] = frame.camera.eye;
+            self.cover
+                .show(&ctx, [x, z], self.quality.plants, meadows.clone());
             self.grass.gather(&ctx, &view, self.quality.plants, meadows)
         };
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
@@ -2941,6 +2947,7 @@ impl SceneRenderer {
                 TextureView(&self.bounce.views[3]),
                 TextureView(&self.clouds.views[0]),
                 TextureView(&self.clouds.views[1]),
+                TextureView(&self.cover.view),
             ],
         )
     }

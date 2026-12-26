@@ -738,6 +738,11 @@ fn the_overlay_lands_exactly_and_only_where_it_covers() {
 fn a_smaller_scene_keeps_the_picture_and_a_sharp_overlay() {
     let _gpu = serial();
     let mut scene = capture(&busy_world());
+    // A smaller picture has fewer and wider blades of grass. At a quarter there is one for each root in both.
+    scene.renderer_mut().set_quality(Quality {
+        plants: 25,
+        ..Quality::HIGH
+    });
     with_busy_frame(|frame| {
         let (w, h) = (320, 180);
         let mut overlay = vec![0; (w * h * 4) as usize];
@@ -761,6 +766,7 @@ fn a_smaller_scene_keeps_the_picture_and_a_sharp_overlay() {
                 count += 1.0;
             }
         }
+        println!("{} levels apart", off / count);
         assert_ne!(full, small);
         assert!(off / count < 4.0, "{} levels apart", off / count);
         scene.renderer_mut().set_scale(1.0);

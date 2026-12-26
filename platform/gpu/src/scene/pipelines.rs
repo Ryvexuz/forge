@@ -245,6 +245,7 @@ impl Layouts {
                     image(D2Array),
                     image(D2Array),
                     image(D2Array),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),

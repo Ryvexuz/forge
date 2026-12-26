@@ -18,6 +18,7 @@
 @group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
 @group(0) @binding(27) var cloud_maps: texture_2d_array<f32>;   // both from clouds.wgsl
 @group(0) @binding(28) var cloud_shade: texture_2d_array<f32>;
+@group(0) @binding(29) var grass_cover: texture_2d<f32>;       // from cover.rs
 @group(0) @binding(12) var<storage, read> lights: array<Light>;
 @group(0) @binding(13) var<storage, read> cells: array<u32>;
 @group(0) @binding(14) var<storage, read> tiles: array<LampTile>;
@@ -648,6 +649,15 @@ fn regained(f0: vec3<f32>, table: vec2<f32>) -> vec3<f32> {
 // from the eye lies behind what it turns towards it, and has no highlight to show.
 fn relief_seen(normal: vec3<f32>, face: vec3<f32>, view: vec3<f32>) -> f32 {
     return clamp((dot(normal, view) + 0.02) / (max(dot(face, view), 0.0) + 0.02), 0.0, 1.0);
+}
+
+// Shares of the sun and of the light from all around that grass leaves for the ground below it. Its blades
+// stand upright and face all ways.
+fn grass_over(pos: vec3<f32>) -> vec2<f32> {
+    // Square metres of leaf over one of ground.
+    let leaf = textureSampleLevel(grass_cover, tiled, pos.xz / 144.0, 0.0).r * 4.0;
+    let up = clamp(g.sun_dir.y, 0.1, 1.0);
+    return exp(-leaf * vec2<f32>(sqrt(1.0 - up * up) / up * 2.0 / PI, 0.9));
 }
 
 // Share of even light that leaves after more than one bounce.

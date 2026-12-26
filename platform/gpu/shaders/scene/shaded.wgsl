@@ -7,6 +7,7 @@ struct Bare {
     normal: vec3<f32>,
     face: vec3<f32>,        // the normal without relief
     open: f32,              // share of the surroundings that reaches it
+    sun: f32,               // share of the sun that what stands on it leaves
     thin: f32,              // share of sunlight that passes through
 };
 
@@ -40,7 +41,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let facing = dot(b.face, g.sun_dir.xyz);
     let shines = max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0;
     if (shines && ((facing > -0.05 && faces(s.normal, sun_ray())) || b.thin > 0.0)) {
-        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * near.sun;
+        lit = sunlight(pos, b.face * select(1.0, -1.0, facing < 0.0), turn) * near.sun * b.sun;
     }
     let sun = g.sun_color.rgb * lit;
     var color = sun * reflect_light(s, sun_ray(), boost);

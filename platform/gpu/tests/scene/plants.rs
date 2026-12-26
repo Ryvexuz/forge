@@ -2,8 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Meadow, Model, ModelId, Placed, Quality, Rows, Smoothing, Stand, StandCopy,
-    StandLevel, StandPatch,
+    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Placed, Quality, Rows, Smoothing, Stand,
+    StandCopy, StandLevel, StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -584,6 +584,77 @@ fn grass_comes_in_patches_and_thins_with_distance() {
         poor.push(scene.renderer_mut().stats().blades);
     }
     assert_eq!(poor, [2560, counts[2].min(2560), 0]);
+}
+
+/// Black grass on white ground, seen from above. Between the blades it is as dark as leaves make it that stand
+/// upright and face all ways.
+#[test]
+fn grass_takes_light_from_the_ground_below_it() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let layers = [GroundLayer {
+        tint: [0.7; 3],
+        roughness: 1.0,
+        ..GroundLayer::default()
+    }];
+    let ground = Ground {
+        center: [0.0; 3],
+        size: [64.0; 2],
+        columns: 65,
+        rows: 65,
+        heights: &[0.0; 65 * 65],
+        layers: &layers,
+        mix: None,
+    };
+    let ground = scene.renderer_mut().add_ground(&ground).expect("ground");
+    let height = 0.4_f32;
+    let blades: Vec<Blade> = (0..80 * 160)
+        .map(|i| Blade {
+            root: [
+                -16.0 + 0.2 * (i % 80) as f32,
+                0.0,
+                -16.0 + 0.2 * (i / 80) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height,
+            lean: 0.0,
+            color: [0.0; 3],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 0.0).unwrap();
+    // Four blades on each of 25 roots a square metre.
+    let leaf = 25.0 * 2.0 * (0.0024 + 0.009 * height) * height * 0.7 * 3.55;
+    let light: [f32; 256] = std::array::from_fn(|value| super::bounce::light_of(value as f32));
+    let up = 0.5_f32;
+    let sun = [(1.0 - up * up).sqrt(), up, 0.0];
+    let slant = (1.0 - up * up).sqrt() / up * 2.0 / PI;
+    for (env, expected) in [
+        (sunny(sun, 1.0), (-leaf * slant).exp()),
+        (uniform(0.5), (-leaf * 0.9).exp()),
+    ] {
+        let mut below = |x: f32| {
+            let frame = Frame {
+                meadows: &[&meadow],
+                grounds: &[ground],
+                ..Frame::new(overhead(x, 0.0, 6.0), env)
+            };
+            let image = scene.capture(&frame, 256, 256).expect("capture");
+            let mut all: Vec<f32> = image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| light[usize::from(p[1])])
+                .collect();
+            all.sort_by(f32::total_cmp);
+            // Neither blades nor their edges.
+            all[all.len() * 3 / 4]
+        };
+        let (under, open) = (below(-7.0), below(7.0));
+        let left = under / open;
+        println!("{leaf:.2} of leaf leaves {left:.3}, and {expected:.3} by the sum");
+        assert!((left - expected).abs() < 0.05, "{left} {expected}");
+    }
 }
 
 /// Far away a root has fewer blades, which are wider by as much.

@@ -1,4 +1,5 @@
 //! Blades of grass, packed for the card in patches that can be culled.
+use super::cover::{Leaves, cell_of};
 use super::describe::Blade;
 use super::light::View;
 use super::pipelines::{Layouts, Sampling, layout, source};
@@ -36,6 +37,7 @@ pub struct Meadow {
     tallest: f32,
     /// How far other blades grow from a root.
     spread: f32,
+    leaves: Leaves,
 }
 
 impl Meadow {
@@ -48,6 +50,7 @@ impl Meadow {
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         let mut tallest = 0.0_f32;
         let mut packed = Vec::with_capacity(blades.len());
+        let mut leaves: BTreeMap<[i32; 2], f32> = BTreeMap::new();
         for blade in blades {
             let numbers = blade.root.iter().chain(&blade.color);
             let numbers = numbers.chain([&blade.yaw, &blade.height, &blade.lean]);
@@ -59,6 +62,9 @@ impl Meadow {
                 hi[k] = hi[k].max(blade.root[k]);
             }
             tallest = tallest.max(blade.height);
+            *leaves
+                .entry(cell_of(blade.root[0], blade.root[2]))
+                .or_default() += leaf_area(blade.height);
             let turn = (blade.yaw / std::f32::consts::TAU).rem_euclid(1.0);
             // Anything that differs between neighbours will do to stagger where blades fade.
             let luck = (blade.root[0] * 7.13 + blade.root[2] * 3.71 + turn * 7.31).rem_euclid(1.0);
@@ -94,7 +100,28 @@ impl Meadow {
             // As far as half of the way to the next root, more or less.
             spread: (0.6 * (span[0] * span[2] / blades.len().max(1) as f32).sqrt())
                 .clamp(0.01, 0.12),
+            leaves: leaves.into_iter().collect(),
         })
+    }
+
+    pub(super) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn leaves(&self) -> &Leaves {
+        &self.leaves
+    }
+
+    /// The first and the last cell of the ground that it may have leaves over.
+    pub(super) fn cells(&self) -> ([i32; 2], [i32; 2]) {
+        let [x, _, z] = self.center;
+        let r = self.radius;
+        (cell_of(x - r, z - r), cell_of(x + r, z + r))
+    }
+
+    /// Share of its blades that one sees from so far away.
+    pub(super) fn share_at(&self, away: f32) -> f32 {
+        ((1.0 - away / self.reach) / (1.0 - THINS)).clamp(0.0, 1.0)
     }
 
     #[must_use]
@@ -122,6 +149,17 @@ impl Meadow {
         self.blades
             .partition_point(|blade| f32::from(luck_of(blade)) >= least) as u32
     }
+}
+
+/// Square metres of all blades that grow from a root of this height, as grass.wgsl makes them: a full shape
+/// has 0.7 of the area around it, and all but the first blade are 0.85 times as tall on average.
+fn leaf_area(height: f32) -> f32 {
+    2.0 * half_width(height) * height * 0.7 * (0.15 + 0.85 * MOST)
+}
+
+/// Half the width of a blade that has all others beside it.
+fn half_width(height: f32) -> f32 {
+    0.0024 + 0.009 * height
 }
 
 const fn luck_of(blade: &PackedBlade) -> u8 {
@@ -313,7 +351,7 @@ impl Grass {
         let mut room = [0_u64; 8];
         for patch in patches {
             let [near, far] = [patch.away, patch.away + patch.deep].map(|d| pixel(d).max(1e-6));
-            let thin = 0.0024 + 0.009 * patch.tallest;
+            let thin = half_width(patch.tallest);
             let many = (MOST * thin / (WIDE * near) + 0.2).min(most).ceil() as u64;
             let ring = |pixel: f32| RINGS.iter().filter(|r| patch.tallest < **r * pixel).count();
             for room in &mut room[ring(near)..=ring(far)] {
