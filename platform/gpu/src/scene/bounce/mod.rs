@@ -542,7 +542,7 @@ struct Works {
     trace_from: Option<wgpu::BindGroup>,
     keep_from: Option<wgpu::BindGroup>,
     spacings: wgpu::Buffer,
-    known: [wgpu::Buffer; 2],
+    known: [wgpu::Buffer; 3],
     /// Turns that send rays in this frame, and all.
     now: [u32; 2],
 }
@@ -556,11 +556,11 @@ pub(super) struct Nearby {
 
 pub(super) struct Bounce {
     works: Option<Works>,
-    pictures: [wgpu::Texture; 3],
-    pub views: [wgpu::TextureView; 3],
+    pictures: [wgpu::Texture; 4],
+    pub views: [wgpu::TextureView; 4],
 }
 
-fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 3] {
+fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 4] {
     let make = |label, side| {
         let (across, down) = if whole {
             ((CELLS[0] * CELLS[1]) as u32 * side, CELLS[2] as u32 * side)
@@ -576,10 +576,11 @@ fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 3] {
         make("bounced light", LIGHT.0),
         make("reach of probes", REACH.0),
         make("lean of light", 1),
+        make("sight of probes", REACH.0),
     ]
 }
 
-fn viewed(pictures: &[wgpu::Texture; 3]) -> [wgpu::TextureView; 3] {
+fn viewed(pictures: &[wgpu::Texture; 4]) -> [wgpu::TextureView; 4] {
     std::array::from_fn(|i| {
         pictures[i].create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -705,7 +706,9 @@ impl Works {
         let compute = wgpu::ShaderStages::COMPUTE;
         let trace = [uniform, read, read, read, read, read, read, write];
         let trace_layout = layout(device, "rays", compute, &trace);
-        let keep = [uniform, read, read, write, write, shown, shown, shown];
+        let keep = [
+            uniform, read, read, write, write, shown, shown, shown, write, shown,
+        ];
         let keep_layout = layout(device, "probes", compute, &keep);
         let plain = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -782,6 +785,7 @@ impl Works {
             known: [
                 known("light that probes know", LIGHT.1, 8),
                 known("reach that probes know", REACH.1, 4),
+                known("sight that probes know", REACH.1, 8),
             ],
             now: [0; 2],
         }
@@ -805,7 +809,7 @@ impl Works {
         ctx: &GpuContext,
         setting: Setting,
         waits: bool,
-        views: &[wgpu::TextureView; 3],
+        views: &[wgpu::TextureView; 4],
     ) -> Rule {
         self.now = [0; 2];
         if !self.is_ready(waits) {
@@ -945,6 +949,8 @@ impl Works {
                     wgpu::BindingResource::TextureView(&views[0]),
                     wgpu::BindingResource::TextureView(&views[1]),
                     wgpu::BindingResource::TextureView(&views[2]),
+                    self.known[2].as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&views[3]),
                 ],
             ));
         }
