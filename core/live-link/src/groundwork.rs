@@ -4,6 +4,8 @@
 //! roads in it, and so a road can move and the ground closes behind it. Large ground is worked on
 //! tile by tile, when somebody needs one.
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use foundation::transform::Transform;
@@ -25,6 +27,12 @@ const BUNCH: usize = 16;
 const KEPT_TILES: usize = 64;
 /// Points of the mix are at most so many metres apart where a road is painted.
 const MIX_STEP: f64 = 0.5;
+/// Places on a road are rounded to so many parts of a metre. When one point of a path moves, the
+/// places beyond its neighbours are then the very same as before.
+const FINEST: f64 = (1 << 20) as f64;
+
+/// Smallest and largest x and z.
+type Area = [[f64; 2]; 2];
 
 /// One road as the ground knows it.
 struct Lane {
@@ -33,12 +41,13 @@ struct Lane {
     place: Transform,
     steps: Vec<Step>,
     /// Smallest and largest x and z of every [`BUNCH`] of steps, with all that they reach.
-    boxes: Vec<[[f64; 2]; 2]>,
+    boxes: Vec<Area>,
     shapes: Option<Shapes>,
     /// Index of a layer, and metres beyond the sides of the road.
     paints: Option<(usize, f64)>,
 }
 
+#[derive(PartialEq)]
 struct Shapes {
     /// Metres beyond the sides that go with the road, and metres after that back to the ground.
     full: f64,
@@ -48,7 +57,7 @@ struct Shapes {
 }
 
 /// From one place on a road to the next.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Step {
     from: [f64; 2],
     way: [f64; 2],
@@ -118,8 +127,32 @@ fn smooth(share: f64) -> f64 {
     share * share * (3.0 - 2.0 * share)
 }
 
+fn rounded(value: f64) -> f64 {
+    (value * FINEST).round() / FINEST
+}
+
 fn mix([from, to]: [f64; 2], part: f64) -> f64 {
     from + (to - from) * part
+}
+
+/// Whether an area, with `more` metres around it, has any place between these.
+fn meets([from, to]: &Area, low: [f64; 2], high: [f64; 2], more: f64) -> bool {
+    (0..2).all(|axis| from[axis] - more <= high[axis] && to[axis] + more >= low[axis])
+}
+
+/// Where two lists begin and end to differ, in each of them.
+fn differ<T: PartialEq>(a: &[T], b: &[T]) -> ([usize; 2], [usize; 2]) {
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let ends = a[same..].iter().rev().zip(b[same..].iter().rev());
+    let ends = ends.take_while(|(a, b)| a == b).count();
+    ([same, a.len() - ends], [same, b.len() - ends])
+}
+
+/// The points from `low` to `high`, and one more at each end.
+fn within(points: &[f64], low: f64, high: f64) -> Range<usize> {
+    let first = points.partition_point(|at| *at < low).saturating_sub(1);
+    let last = points.partition_point(|at| *at <= high) + 1;
+    first..last.min(points.len())
 }
 
 impl Lane {
@@ -151,16 +184,18 @@ impl Lane {
             .map(|spot| {
                 let right = spot.right;
                 let level = right.x.hypot(right.z).max(0.1);
-                (spot.at, spot.width * 0.5 * level, right.y / level)
+                let [x, y, z] = spot.at.to_array().map(rounded);
+                let half = rounded(spot.width * 0.5 * level);
+                ([x, z], y, half, rounded(right.y / level))
             })
             .collect();
         let steps: Vec<Step> = (spots.windows(2))
             .map(|ends| {
-                let [(a, half_a, tilt_a), (b, half_b, tilt_b)] = [ends[0], ends[1]];
+                let [(a, low, half_a, tilt_a), (b, high, half_b, tilt_b)] = [ends[0], ends[1]];
                 Step {
-                    from: [a.x, a.z],
-                    way: [b.x - a.x, b.z - a.z],
-                    height: [a.y, b.y],
+                    from: a,
+                    way: [b[0] - a[0], b[1] - a[1]],
+                    height: [low, high],
                     half: [half_a, half_b],
                     tilt: [tilt_a, tilt_b],
                 }
@@ -174,7 +209,13 @@ impl Lane {
             shapes,
             paints,
         };
-        let most = lane.beyond();
+        lane.boxes = lane.boxes_of(&lane.steps);
+        Some(lane)
+    }
+
+    /// What some of the steps reach, for every [`BUNCH`] of them.
+    fn boxes_of(&self, steps: &[Step]) -> Vec<Area> {
+        let most = self.beyond();
         let boxed = |steps: &[Step]| {
             let mut out = [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]];
             for step in steps {
@@ -187,8 +228,19 @@ impl Lane {
             }
             out
         };
-        lane.boxes = lane.steps.chunks(BUNCH).map(boxed).collect();
-        Some(lane)
+        steps.chunks(BUNCH).map(boxed).collect()
+    }
+
+    /// Where the ground may differ if this road is there instead of another one.
+    fn changes(&self, old: &Self, out: &mut Vec<Area>) {
+        if self.shapes != old.shapes || self.paints != old.paints {
+            out.extend(self.boxes.iter().chain(&old.boxes));
+            return;
+        }
+        let (new, old_steps) = (&self.steps, &old.steps);
+        let ([before, after], [_, after_old]) = differ(new, old_steps);
+        out.extend(self.boxes_of(&new[before..after]));
+        out.extend(old.boxes_of(&old_steps[before..after_old]));
     }
 
     /// Metres beyond the sides of the road that anything changes.
@@ -200,9 +252,7 @@ impl Lane {
 
     /// Whether anything between these places may change. `more` is added around it.
     fn touches(&self, low: [f64; 2], high: [f64; 2], more: f64) -> bool {
-        self.boxes.iter().any(|[from, to]| {
-            (0..2).all(|axis| from[axis] - more <= high[axis] && to[axis] + more >= low[axis])
-        })
+        self.boxes.iter().any(|area| meets(area, low, high, more))
     }
 
     /// Calls `with` for every point that is within so many metres of the sides of the road: the
@@ -399,9 +449,8 @@ impl Groundwork {
             return out;
         }
         if self.lanes.iter().any(|lane| lane.shapes.is_some()) {
-            let factor = self.size / (self.cell * coarsest(terrain) as f64);
             let field = out.settle();
-            *field = finer(field, factor.round() as usize);
+            *field = finer(field, self.factor(terrain));
             let axes = [field.ncols, field.nrows].map(|count| self.even(count));
             let points = Points {
                 x: &axes[0],
@@ -413,9 +462,10 @@ impl Groundwork {
         }
         let layers = out.layers.len();
         if layers > 1 && self.lanes.iter().any(|lane| lane.paints.is_some()) {
-            let most = ((self.size / MIX_STEP).ceil() as usize + 1).min(MAX_HEIGHTFIELD_SIDE);
-            let mix = out.mix.take();
-            let mut mix = mix.map_or_else(|| plain(most, layers), |mix| finer_mix(mix, most));
+            let mut mix = match &terrain.mix {
+                Some(mix) => finer_mix(mix, self.mix_side()),
+                None => plain(self.mix_side(), layers),
+            };
             let axes = [mix.ncols, mix.nrows].map(|count| self.even(count));
             let points = Points {
                 x: &axes[0],
@@ -426,6 +476,92 @@ impl Groundwork {
                 lane.paint(&points, cell, layers, &mut mix.shares);
             }
             out.mix = Some(mix);
+        }
+        out
+    }
+
+    /// How many times finer the ground has to be than it is stored.
+    fn factor(&self, terrain: &Terrain) -> usize {
+        (self.size / (self.cell * coarsest(terrain) as f64)).round() as usize
+    }
+
+    /// Points of the mix along a side at least, unless that is too many.
+    fn mix_side(&self) -> usize {
+        ((self.size / MIX_STEP).ceil() as usize + 1).min(MAX_HEIGHTFIELD_SIDE)
+    }
+
+    /// Where the ground may differ if these roads are there instead of others.
+    fn changes(&self, old: &Self) -> Vec<Area> {
+        let mut out = Vec::new();
+        if self.lanes.len() == old.lanes.len() {
+            for (new, old) in self.lanes.iter().zip(&old.lanes) {
+                new.changes(old, &mut out);
+            }
+            return out;
+        }
+        let ([first, last], [_, last_old]) = differ(&self.lanes, &old.lanes);
+        let changed = self.lanes[first..last].iter();
+        for lane in changed.chain(&old.lanes[first..last_old]) {
+            out.extend(&lane.boxes);
+        }
+        out
+    }
+
+    /// As [`Self::lay`], but quicker when little has changed: `shown` is what other roads made of
+    /// the very same ground.
+    pub fn lay_again(self: &Arc<Self>, terrain: &Terrain, old: &Self, shown: &Terrain) -> Terrain {
+        let does = |work: &Self| {
+            let shapes = work.lanes.iter().any(|lane| lane.shapes.is_some());
+            let paints = work.lanes.iter().any(|lane| lane.paints.is_some());
+            (shapes, paints)
+        };
+        let same = (self.size, self.cell, does(self)) == (old.size, old.cell, does(old));
+        if terrain.land.is_some() || !same {
+            return self.lay(terrain);
+        }
+        let mut out = shown.clone();
+        let areas = self.changes(old);
+        if let (true, Some(field)) = (does(self).0, &mut out.heightfield) {
+            let stored = settled(terrain);
+            let factor = self.factor(terrain);
+            let axes = [field.ncols, field.nrows].map(|count| self.even(count));
+            for [low, high] in &areas {
+                let columns = within(&axes[0], low[0], high[0]);
+                let rows = within(&axes[1], low[1], high[1]);
+                let points = Points {
+                    x: &axes[0][columns.clone()],
+                    z: &axes[1][rows.clone()],
+                };
+                let mut part = finer_part(&stored, factor, columns.clone(), rows.clone());
+                for lane in &self.lanes {
+                    lane.shape(&points, &mut part);
+                }
+                put_back(&mut field.heights, field.ncols, &part, columns, rows, 1);
+            }
+        }
+        let layers = out.layers.len();
+        if let (true, Some(mix)) = (layers > 1 && does(self).1, &mut out.mix) {
+            let axes = [mix.ncols, mix.nrows].map(|count| self.even(count));
+            let cell = self.size / (mix.ncols - 1) as f64;
+            for [low, high] in &areas {
+                let columns = within(&axes[0], low[0] - cell, high[0] + cell);
+                let rows = within(&axes[1], low[1] - cell, high[1] + cell);
+                let points = Points {
+                    x: &axes[0][columns.clone()],
+                    z: &axes[1][rows.clone()],
+                };
+                let mut part = match &terrain.mix {
+                    Some(stored) => {
+                        let factors = mix_factors(stored, self.mix_side());
+                        finer_mix_part(stored, factors, columns.clone(), rows.clone())
+                    }
+                    None => first_layer(columns.len() * rows.len(), layers),
+                };
+                for lane in &self.lanes {
+                    lane.paint(&points, cell, layers, &mut part);
+                }
+                put_back(&mut mix.shares, mix.ncols, &part, columns, rows, layers);
+            }
         }
         out
     }
@@ -461,14 +597,9 @@ impl Groundwork {
         };
         let [low, high] = self.corners(id);
         let more = self.blur(id.level);
-        let near = |work: &Self| -> Vec<usize> {
-            let lanes = work.lanes.iter().enumerate();
-            let near = lanes.filter(|(_, lane)| lane.touches(low, high, more));
-            near.map(|(index, _)| index).collect()
-        };
-        let (mine, theirs) = (near(self), near(other));
-        mine.len() != theirs.len()
-            || (mine.iter().zip(&theirs)).any(|(a, b)| self.lanes[*a] != other.lanes[*b])
+        self.changes(other)
+            .iter()
+            .any(|area| meets(area, low, high, more))
     }
 
     /// Lowest and highest point of a tile with the roads in it, or a little more.
@@ -553,6 +684,30 @@ fn factor_for<'a>(terrain: &Terrain, paths: impl Iterator<Item = &'a Path>) -> u
     (factor.ceil() as usize).clamp(1, room.max(1))
 }
 
+/// The stored heights, with the round strokes in them.
+fn settled(terrain: &Terrain) -> Cow<'_, TerrainHeightfield> {
+    match &terrain.heightfield {
+        Some(field) if terrain.stamps.is_empty() => Cow::Borrowed(field),
+        _ => Cow::Owned(terrain.clone().settle().clone()),
+    }
+}
+
+/// Puts a part of a grid back to where it belongs. Each point has so many values.
+fn put_back<T: Copy>(
+    grid: &mut [T],
+    ncols: usize,
+    part: &[T],
+    columns: Range<usize>,
+    rows: Range<usize>,
+    values: usize,
+) {
+    let wide = columns.len() * values;
+    for (row, part) in rows.zip(part.chunks_exact(wide.max(1))) {
+        let first = (row * ncols + columns.start) * values;
+        grid[first..first + wide].copy_from_slice(part);
+    }
+}
+
 /// The same ground with every cell cut into `factor` by `factor` of them. The new points are on the
 /// two triangles of the old cell, so that nothing changes.
 fn finer(field: &TerrainHeightfield, factor: usize) -> TerrainHeightfield {
@@ -560,11 +715,30 @@ fn finer(field: &TerrainHeightfield, factor: usize) -> TerrainHeightfield {
         return field.clone();
     }
     let [ncols, nrows] = [field.ncols, field.nrows].map(|count| (count - 1) * factor + 1);
-    let mut heights = Vec::with_capacity(ncols * nrows);
-    for row in 0..nrows {
+    TerrainHeightfield {
+        ncols,
+        nrows,
+        heights: finer_part(field, factor, 0..ncols, 0..nrows),
+    }
+}
+
+/// Some columns and rows of [`finer`].
+fn finer_part(
+    field: &TerrainHeightfield,
+    factor: usize,
+    columns: Range<usize>,
+    rows: Range<usize>,
+) -> Vec<f32> {
+    let mut heights = Vec::with_capacity(columns.len() * rows.len());
+    for row in rows {
+        if factor < 2 {
+            let first = row * field.ncols;
+            heights.extend(&field.heights[first + columns.start..first + columns.end]);
+            continue;
+        }
         let down = (row / factor).min(field.nrows - 2);
         let v = (row - down * factor) as f32 / factor as f32;
-        for column in 0..ncols {
+        for column in columns.clone() {
             let across = (column / factor).min(field.ncols - 2);
             let u = (column - across * factor) as f32 / factor as f32;
             let corner = |x: usize, z: usize| field.heights[(down + z) * field.ncols + across + x];
@@ -577,42 +751,68 @@ fn finer(field: &TerrainHeightfield, factor: usize) -> TerrainHeightfield {
             });
         }
     }
-    TerrainHeightfield {
-        ncols,
-        nrows,
-        heights,
-    }
+    heights
+}
+
+/// So many points that are all of the first layer.
+fn first_layer(points: usize, layers: usize) -> Vec<u8> {
+    let mut shares = vec![0; points * layers];
+    shares.iter_mut().step_by(layers).for_each(|s| *s = 255);
+    shares
 }
 
 /// A mix that is all of the first layer.
 fn plain(side: usize, layers: usize) -> LayerMix {
-    let mut shares = vec![0; side * side * layers];
-    shares.iter_mut().step_by(layers).for_each(|s| *s = 255);
     LayerMix {
         ncols: side,
         nrows: side,
-        shares,
+        shares: first_layer(side * side, layers),
     }
 }
 
-/// A mix with at least so many points along a side, unless it cannot have them.
-fn finer_mix(mix: LayerMix, side: usize) -> LayerMix {
-    let layers = mix.shares.len() / (mix.ncols * mix.nrows);
-    let factor = |count: usize| {
+/// How many times finer a mix has to be, across and down, for at least so many points along a side.
+fn mix_factors(mix: &LayerMix, side: usize) -> [usize; 2] {
+    [mix.ncols, mix.nrows].map(|count| {
         let cells = (count - 1).max(1);
         let room = (MAX_HEIGHTFIELD_SIDE - 1) / cells;
         (side - 1).div_ceil(cells).clamp(1, room.max(1))
-    };
-    let [fx, fz] = [factor(mix.ncols), factor(mix.nrows)];
-    if fx == 1 && fz == 1 {
-        return mix;
+    })
+}
+
+/// A mix with at least so many points along a side, unless it cannot have them.
+fn finer_mix(mix: &LayerMix, side: usize) -> LayerMix {
+    let factors = mix_factors(mix, side);
+    if factors == [1, 1] {
+        return mix.clone();
     }
-    let (ncols, nrows) = ((mix.ncols - 1) * fx + 1, (mix.nrows - 1) * fz + 1);
-    let mut shares = Vec::with_capacity(ncols * nrows * layers);
-    for row in 0..nrows {
+    let ncols = (mix.ncols - 1) * factors[0] + 1;
+    let nrows = (mix.nrows - 1) * factors[1] + 1;
+    LayerMix {
+        ncols,
+        nrows,
+        shares: finer_mix_part(mix, factors, 0..ncols, 0..nrows),
+    }
+}
+
+/// Some columns and rows of [`finer_mix`].
+fn finer_mix_part(
+    mix: &LayerMix,
+    [fx, fz]: [usize; 2],
+    columns: Range<usize>,
+    rows: Range<usize>,
+) -> Vec<u8> {
+    let layers = mix.shares.len() / (mix.ncols * mix.nrows);
+    let mut shares = Vec::with_capacity(columns.len() * rows.len() * layers);
+    for row in rows {
+        if [fx, fz] == [1, 1] {
+            let first = row * mix.ncols;
+            let [from, to] = [columns.start, columns.end].map(|column| (first + column) * layers);
+            shares.extend(&mix.shares[from..to]);
+            continue;
+        }
         let down = (row / fz).min(mix.nrows - 2);
         let v = row - down * fz;
-        for column in 0..ncols {
+        for column in columns.clone() {
             let across = (column / fx).min(mix.ncols - 2);
             let u = column - across * fx;
             let first = shares.len();
@@ -635,11 +835,7 @@ fn finer_mix(mix: LayerMix, side: usize) -> LayerMix {
             }
         }
     }
-    LayerMix {
-        ncols,
-        nrows,
-        shares,
-    }
+    shares
 }
 
 #[cfg(test)]
@@ -768,7 +964,7 @@ mod tests {
             nrows: 2,
             shares: vec![255, 0, 0, 255, 100, 155, 0, 255, 128, 127, 1, 254],
         };
-        let fine = finer_mix(mix.clone(), 9);
+        let fine = finer_mix(&mix, 9);
         assert_eq!((fine.ncols, fine.nrows), (9, 9));
         assert_eq!(fine.shares[..2], mix.shares[..2]);
         assert_eq!(fine.shares[8 * 2..9 * 2], mix.shares[4..6]);
@@ -855,5 +1051,64 @@ mod tests {
                 .differences(&Arc::new(same).lay(&terrain).land.unwrap())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_what_a_moved_point_reaches_is_laid_again() {
+        let mut terrain = hills(65, 512.0);
+        let long: Vec<[f32; 3]> = (0..12)
+            .map(|i| [i as f32 * 40.0 - 220.0, 5.0, (i % 3) as f32 * 15.0])
+            .collect();
+        let across = [[30.0, 8.0, -200.0], [35.0, 4.0, 0.0], [20.0, 6.0, 200.0]];
+        let paths = [
+            road(Lies::Shape(6.0), &long),
+            road(Lies::Shape(3.0), &across),
+        ];
+        let work = |terrain: &Terrain, paths: &[Path]| {
+            let paths = paths.iter().map(|path| (path, Transform::IDENTITY));
+            Arc::new(Groundwork::new(terrain, paths).unwrap())
+        };
+        let mut moved = paths.clone();
+        moved[0].points[5].at = [-15.0, 9.0, 40.0];
+        let mut wide = paths.clone();
+        wide[1].width = 9.0;
+        let mut leveled = paths.clone();
+        leveled[0].points.remove(3);
+        let fewer = paths[..1].to_vec();
+        let mut more = moved.to_vec();
+        more.insert(
+            1,
+            road(Lies::Shape(6.0), &[[-90.0, 1.0, -90.0], [90.0, 2.0, 90.0]]),
+        );
+        // With heights as fine as the road needs them, without, and with a mix of its own.
+        for painted in [false, true] {
+            if painted {
+                let shares =
+                    (0..33 * 33).flat_map(|i| [(i % 200) as u8, 55, 200 - (i % 200) as u8]);
+                terrain.mix = Some(LayerMix {
+                    ncols: 33,
+                    nrows: 33,
+                    shares: shares.collect(),
+                });
+            }
+            let old = work(&terrain, &paths);
+            let shown = old.lay(&terrain);
+            let all = [&moved[..], &wide, &leveled, &fewer, &more];
+            for (n, paths) in all.into_iter().enumerate() {
+                let new = work(&terrain, paths);
+                let fresh = new.lay(&terrain);
+                assert!(fresh != shown, "{painted} {n}");
+                assert!(
+                    new.lay_again(&terrain, &old, &shown) == fresh,
+                    "{painted} {n}"
+                );
+            }
+            // The rest of the road is not touched.
+            let changes = work(&terrain, &moved).changes(&old);
+            let least = changes.iter().map(|[from, _]| from[0]).fold(0.0, f64::min);
+            let most = changes.iter().map(|[_, to]| to[0]).fold(0.0, f64::max);
+            assert!((-130.0..-90.0).contains(&least), "{least}");
+            assert!((60.0..105.0).contains(&most), "{most}");
+        }
     }
 }

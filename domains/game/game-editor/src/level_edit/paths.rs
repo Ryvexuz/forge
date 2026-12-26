@@ -390,16 +390,21 @@ impl LevelEditor {
         if same_ground && same_roads {
             return known.shown.clone();
         }
-        if !same_roads {
-            known.work = work.map(Arc::new);
-        }
+        let old = known.work.take();
+        known.work = match same_roads {
+            true => old.clone(),
+            false => work.map(Arc::new),
+        };
         let stored = match &known.stored {
             Some(stored) if same_ground => stored.clone(),
             _ => Arc::new(terrain.clone()),
         };
-        let shown = match &known.work {
-            Some(work) => Arc::new(work.lay(terrain)),
-            None => stored.clone(),
+        let shown = match (&known.work, &old, &known.shown) {
+            (Some(work), Some(old), Some(shown)) if same_ground => {
+                Arc::new(work.lay_again(terrain, old, shown))
+            }
+            (Some(work), ..) => Arc::new(work.lay(terrain)),
+            (None, ..) => stored.clone(),
         };
         known.stored = Some(stored);
         known.shown = Some(shown.clone());
