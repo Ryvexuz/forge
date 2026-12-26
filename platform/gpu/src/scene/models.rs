@@ -2,7 +2,7 @@
 use super::levels::{Level, Sight, choose};
 use super::loading::{ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
-use super::pieces::{Fine, Pieces};
+use super::pieces::{Fine, Pieces, Sought};
 use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
 use super::renderer::bind;
 use super::texture::half;
@@ -24,6 +24,13 @@ type Vec4 = [f32; 4];
 pub struct ModelId {
     slot: u32,
     turn: u32,
+}
+
+#[cfg(test)]
+impl ModelId {
+    pub(super) const fn test(slot: u32) -> Self {
+        Self { slot, turn: 0 }
+    }
 }
 
 /// The same bits as in model.wgsl.
@@ -68,6 +75,8 @@ pub(super) struct Look {
     pub cut: bool,
     pub blended: bool,
     pub both_sides: bool,
+    /// All over, as the glass of a lamp does.
+    pub glows: bool,
     pub group: wgpu::BindGroup,
     /// For passes that only draw depth.
     pub holes: Option<wgpu::BindGroup>,
@@ -119,8 +128,10 @@ pub(super) fn solids(parts: &[Part], materials: &[Option<Look>]) -> Vec<Range<us
         }
         let joins = |before: &Part| {
             let (a, b) = (&before.geometry, &part.geometry);
-            let same = look(before)
-                .is_some_and(|l| !l.cut && !own.cut && !clear(l) && l.both_sides == own.both_sides);
+            let same = look(before).is_some_and(|l| {
+                let alike = l.both_sides == own.both_sides && l.glows == own.glows;
+                alike && !l.cut && !own.cut && !clear(l)
+            });
             same && a.first_index + a.indices == b.first_index
                 && before.skinned == part.skinned
                 && before.transform == part.transform
@@ -195,6 +206,7 @@ impl Shelved {
             radius,
             half,
             still: p.still && posed.is_none(),
+            glows: look.glows,
             blended: look.blended && look.features & feature::THROUGH == 0,
             through: look.features & feature::THROUGH != 0,
             fine: false,
@@ -311,6 +323,7 @@ pub(super) struct Drawn {
     /// Half the size of a box around the center.
     pub half: Vec3,
     pub still: bool,
+    glows: bool,
     /// Blended over the rest.
     pub blended: bool,
     /// Lets light through, so it needs a picture of what is behind it.
@@ -426,6 +439,12 @@ impl Drawn {
     }
 
     /// Names what its shadow looks like. `placed` is the list it came from.
+    /// Whether it is the glass of a lamp there, or its flame. The light comes out of it, so it throws no
+    /// shadow in that.
+    pub(super) fn covers(&self, lamp: Vec3) -> bool {
+        self.glows && (0..3).all(|k| (lamp[k] - self.center[k]).abs() <= self.half[k])
+    }
+
     pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
         placed[self.of as usize].model.hash(hash);
         (self.part, self.first_index, self.indices, self.version).hash(hash);
@@ -924,7 +943,7 @@ impl Models {
         ctx: &GpuContext,
         sight: &Sight,
         parts: &[Drawn],
-        views: &[[Vec4; 6]],
+        views: &[Sought],
     ) {
         let slots = &self.slots;
         let find = |slot: u32| slots[slot as usize].model.as_ref()?.fine.as_ref();
@@ -991,7 +1010,7 @@ pub(super) fn key_of(look: &Look, part: &Part, mirrored: bool) -> ModelKey {
 }
 
 /// The smallest sphere around two.
-fn join((a, ra): (Vec3, f32), (b, rb): (Vec3, f32)) -> (Vec3, f32) {
+pub(super) fn join((a, ra): (Vec3, f32), (b, rb): (Vec3, f32)) -> (Vec3, f32) {
     let gap = super::sub(b, a);
     let far = super::dot(gap, gap).sqrt();
     if far + rb <= ra {

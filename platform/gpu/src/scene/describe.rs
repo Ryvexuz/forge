@@ -267,8 +267,8 @@ pub struct Placed<'a> {
     /// the first node that has any, then those of the next. When empty the weights of the file
     /// apply.
     pub weights: &'a [f32],
-    /// Expected to stay where it is. Its far shadow is then kept from frame to frame and only
-    /// drawn again when something that is still changes. What moves has no shadow beyond a third
+    /// Expected to stay where it is. Its shadow is then kept from frame to frame, except close to the
+    /// eye, and drawn again only when it changes. What moves has no shadow beyond a third
     /// of [`Sun::shadow_distance`].
     pub still: bool,
     /// Linear. Multiplies the base colour of all its materials.

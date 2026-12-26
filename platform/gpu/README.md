@@ -197,6 +197,34 @@ another place within them each time, and go on with what the frames before have 
   probes do not know about it.
 - Shadows of things thinner than a cell, about a hundredth of the picture, are soft.
 
+## Shadows of the sun that stay
+
+Three maps of 2,048 texels hold the shadows of the sun: up to a tenth, a third and all of
+`Sun::shadow_distance`. What stands still does not have to be drawn into them again and again
+(`src/scene/keep.rs`), as in the cached shadow maps of Unreal and of Unity's HDRP. The world, ground, plants and
+models with `Placed::still` count as still.
+
+- The middle map without what moves is kept in a texture of its own. Each frame puts it together again only
+  where something moved in this frame or the last one, and draws what moves on top.
+- When the eye moves on, what a map holds moves along by whole texels, and only the strips that come in are
+  drawn. When something comes, goes or moves that stood still, only the places around it are.
+- Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
+  by less than a texel in eight frames. The far map shows them at rest.
+- The nearest map is drawn anew in every frame.
+- A shadow that is kept has the level of detail that its model had when it was drawn. It can be a pixel off at
+  its edge when somebody comes nearer.
+
+On a Radeon 740M with 1920 × 1080 pixels, `high`, walking, the median of 120 pictures, two rounds each that
+differed by up to 7 %:
+
+| Middle map | Drawn anew | Kept |
+|---|---|---|
+| Foundry at night | 0.95 to 1.0 ms | 0.17 ms |
+| Wood | 1.8 to 1.9 ms | 0.29 ms |
+
+`tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
+renderer that has just started: at most 0.05 % of their pixels may differ.
+
 ## Corners, and small things in the sun
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`

@@ -535,6 +535,9 @@ impl ModelLoader {
             cut,
             blended: material.alpha_mode == GlbAlphaMode::Blend,
             both_sides: material.double_sided,
+            glows: material.emissive_texture.is_none()
+                && material.emissive_strength > 0.0
+                && material.emissive_factor.iter().any(|c| *c > 0.0),
             group: bind(device, "finish", &self.layouts.finish, &all),
             holes: cut.then(|| {
                 let holes = [all[0].clone(), all[1].clone(), all[1 + views.len()].clone()];

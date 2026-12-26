@@ -781,6 +781,8 @@ fn solid_pieces_of_a_model_hide_and_shade_together() {
         let mirrored = [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], HERE[2]];
         [HERE, mirrored].map(|place| {
             let placed: Vec<Placed> = ids.iter().map(|id| Placed::new(*id, place)).collect();
+            // What stands still is in the shadow maps from the first picture on.
+            shot(&mut scene, camera, &env, &placed);
             let image = shot(&mut scene, camera, &env, &placed);
             (image, scene.renderer().stats().draws)
         })

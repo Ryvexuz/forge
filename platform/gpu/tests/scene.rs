@@ -18,6 +18,8 @@ mod eyes;
 mod glows;
 #[path = "scene/ground.rs"]
 mod ground;
+#[path = "scene/kept.rs"]
+mod kept;
 #[path = "scene/levels.rs"]
 mod levels;
 #[path = "scene/lights.rs"]
