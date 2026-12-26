@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish = false
 description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta snapshot replication, and standalone portable build bundler (Node 4.1)."
 
+[features]
+# Lets an editor stop scripts in the middle of a step. Games for players are built without it.
+debugger = ["game-script/debugger"]
+
 [dependencies]
 adaptive-geom = { path = "../../../core/adaptive-geom" }
 animation-core = { path = "../../../platform/animation-core" }
@@ -38,6 +42,10 @@ audio-device = { path = "../../../platform/audio-device" }
 [[bin]]
 name = "broadsword-game"
 path = "src/bin/broadsword_game.rs"
+
+[[example]]
+name = "debugger_bench"
+required-features = ["debugger"]
 
 [lints]
 workspace = true

@@ -204,6 +204,10 @@ impl Stage {
         screen: &LevelScreen,
         size: [u32; 2],
     ) -> Result<bool, String> {
+        if screen.stands_still() && self.generation == output.generation() {
+            // Nobody can have the game in the middle of a step. Its last picture stays.
+            return Ok(false);
+        }
         let before = self.picture();
         self.current = false;
         self.coming = false;
@@ -227,7 +231,7 @@ impl Stage {
             let format = output.format();
             done.and_then(|_| self.overlay.draw(game, ctx, format, view, size.into()))
                 .map(|()| true)
-        } else if let Some(view) = screen.viewport().view() {
+        } else if let Some(view) = screen.viewport().view().filter(|_| !screen.stands_still()) {
             self.update(screen);
             let editor = &screen.session().editor;
             let Some(mut picture) = editor.picture(&view) else {

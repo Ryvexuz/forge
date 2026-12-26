@@ -79,3 +79,53 @@ fn every_other_example() {
         assert!(found.iter().any(|found| found == name), "{found:?}");
     }
 }
+
+/// Every script of the examples can be put in order, and is in order after that.
+#[test]
+fn examples_are_put_in_order() {
+    let forge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let (mut lines, mut changed) = (0, 0);
+    let took = std::time::Instant::now();
+    for folder in [
+        "platform/game-script/examples",
+        "domains/game/game-runtime/examples",
+        "host/studio/templates",
+    ] {
+        let root = forge.join(folder);
+        let mut paths = Vec::new();
+        scripts(&root, &root, &mut paths);
+        assert!(!paths.is_empty(), "{folder}");
+        for path in paths {
+            let text = std::fs::read_to_string(root.join(&path)).unwrap();
+            let text = text.replace("\r\n", "\n");
+            let unit = match text.contains("\n\t") {
+                true => "\t",
+                false => "    ",
+            };
+            let edits = script_screen::format(&text, unit);
+            let edits = edits.unwrap_or_else(|problem| panic!("{path}: {problem}"));
+            let mut new = text.clone();
+            for edit in edits.iter().rev() {
+                let old = &text[edit.range.clone()];
+                println!("{path}\n- {old:?}\n+ {:?}", edit.text);
+                new.replace_range(edit.range.clone(), &edit.text);
+            }
+            lines += text.lines().count();
+            changed += edits.len();
+            assert_eq!(script_screen::format(&new, unit).unwrap(), [], "{path}");
+            if text.contains("[[") || text.contains("[=") {
+                continue;
+            }
+            // How far lines stand in comes back when it is lost.
+            let flat = text.lines().map(str::trim_start).collect::<Vec<_>>();
+            let mut flat = flat.join("\n") + "\n";
+            for edit in script_screen::format(&flat, unit).unwrap().iter().rev() {
+                flat.replace_range(edit.range.clone(), &edit.text);
+            }
+            for (at, (is, was)) in flat.lines().zip(text.lines()).enumerate() {
+                assert_eq!(is, was, "{path}:{}", at + 1);
+            }
+        }
+    }
+    println!("{changed} of {lines} lines changed, {:?}", took.elapsed());
+}

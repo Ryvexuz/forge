@@ -72,6 +72,9 @@ pub struct GameOptions {
     pub walk_threads: usize,
     /// Lets scripts host and join while the game runs.
     pub doors: Option<Box<dyn Doors>>,
+    /// Who may stop the scripts.
+    #[cfg(feature = "debugger")]
+    pub debugger: Option<Rc<game_script::debug::Debugger>>,
 }
 
 impl Default for GameOptions {
@@ -85,6 +88,8 @@ impl Default for GameOptions {
             walk_threads: std::thread::available_parallelism()
                 .map_or(1, |all| (all.get() / 3).clamp(1, 4)),
             doors: None,
+            #[cfg(feature = "debugger")]
+            debugger: None,
         }
     }
 }
@@ -144,6 +149,8 @@ impl Game {
             smooth,
             walk_threads,
             doors,
+            #[cfg(feature = "debugger")]
+            debugger,
         } = options;
         let files = Arc::new(project.files());
         let linked = !matches!(role, Role::Alone);
@@ -195,6 +202,10 @@ impl Game {
             costs: None,
             loading: None,
         };
+        #[cfg(feature = "debugger")]
+        if let Some(debugger) = debugger {
+            game.scripts.set_debugger(debugger);
+        }
         game.add_scripts(&level)?;
         start_scripts(&mut game.scripts, scripts);
         game.begin_level()?;
