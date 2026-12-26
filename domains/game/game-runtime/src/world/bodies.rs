@@ -803,6 +803,7 @@ impl Bodies {
         self.limps.after_step(&mut self.physics);
         self.breaking.step(&mut self.physics, seconds)?;
         let broke = self.breaking.broke().iter().map(|broke| broke.entity);
+        let broke = broke.chain(self.breaking.came_apart());
         self.joints.after_step(&self.physics, broke);
         Ok(out)
     }
