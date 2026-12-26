@@ -2,7 +2,7 @@
 
 use crate::shape::{positive, vector};
 use crate::types::{BodySpec, BodyType, Error, Id, Shape};
-use crate::world::World;
+use crate::rapier::Rapier;
 use foundation::vec::Vec3;
 use rapier3d::parry::shape::{
     Capsule, HeightField, HeightFieldCellStatus, HeightFieldFlags, SharedShape,
@@ -95,8 +95,7 @@ fn upright(posts: &[Post]) -> Result<Option<SharedShape>, Error> {
     Ok((!shapes.is_empty()).then(|| SharedShape::compound(shapes)))
 }
 
-impl World {
-    /// Adds fixed ground without any tiles yet.
+impl Rapier {
     pub fn add_ground(&mut self, id: Id) -> Result<(), Error> {
         if self.contains(id) {
             return Err(Error::Exists(id));
@@ -106,8 +105,6 @@ impl World {
         Ok(())
     }
 
-    /// Puts a tile into the ground, with its middle at `at`. `key` is up to the caller. A tile that
-    /// has the same one is replaced, and what lies on it stays there if the new one is under it.
     pub fn put_ground_tile(
         &mut self,
         id: Id,
@@ -131,8 +128,6 @@ impl World {
         Ok(())
     }
 
-    /// Puts other posts on a tile and leaves its ground as it is. There may also be posts under a
-    /// key that has no ground.
     pub fn put_posts(
         &mut self,
         id: Id,
@@ -184,7 +179,6 @@ impl World {
         collider
     }
 
-    /// Takes a tile out of the ground. Returns whether there was one.
     pub fn take_ground_tile(&mut self, id: Id, key: [u32; 2]) -> Result<bool, Error> {
         let tiles = self.grounds.get_mut(&id).ok_or(Error::Unknown(id))?;
         let Some(tile) = tiles.remove(&key) else {

@@ -19,11 +19,18 @@ fn main() {
         .define("NDEBUG", None)
         .warnings(false)
         .include(&jolt);
+    // Positions in double precision, which worlds of many kilometres need. The interface is in
+    // single precision either way.
+    if std::env::var_os("CARGO_FEATURE_SINGLE_PRECISION").is_none() {
+        build.define("JPH_DOUBLE_PRECISION", None);
+    }
     let msvc = build.get_compiler().is_like_msvc();
     if msvc {
         build.flag("/GR-").define("_CRT_SECURE_NO_WARNINGS", None);
     } else {
         build.flag("-fno-rtti").flag("-fno-exceptions");
+        // A note about code that all gets the same flags.
+        build.flag_if_supported("-Wno-psabi");
     }
     // As far as any x86-64 processor of the last fifteen years goes, and no further: the rest of
     // Forge is built for no more either.

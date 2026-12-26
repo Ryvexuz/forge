@@ -12,7 +12,8 @@ use crate::shape::{finite, vec3, vector};
 use crate::types::{
     Error, Id, VehicleInput, VehicleMotion, VehicleSpec, VehicleState, WheelSpec, WheelState,
 };
-use crate::world::{Kind, World};
+use crate::rapier::Rapier;
+use crate::world::Kind;
 use rapier3d::prelude::*;
 use tyre::{Touch, Ways};
 
@@ -136,9 +137,7 @@ pub fn guess_engine(spec: &VehicleSpec, input: &VehicleInput, speed: f32) -> (i8
     engine::guess(spec, input, speed)
 }
 
-impl World {
-    /// Puts wheels on the dynamic body `chassis`. It faces its +z, with its
-    /// right hand side at -x, unless `backwards` turns that around.
+impl Rapier {
     pub fn add_vehicle(&mut self, chassis: Id, spec: &VehicleSpec) -> Result<(), Error> {
         let body = self
             .entities
@@ -200,13 +199,11 @@ impl World {
         Ok(())
     }
 
-    /// Takes the wheels off again. The body stays.
     pub fn remove_vehicle(&mut self, chassis: Id) -> Result<(), Error> {
         let gone = self.vehicles.remove(&chassis);
         gone.map(|_| ()).ok_or(Error::Unknown(chassis))
     }
 
-    /// Sets the pedals and wheel, which stay where put.
     pub fn drive(&mut self, chassis: Id, input: VehicleInput) -> Result<(), Error> {
         let parts = [input.throttle, input.steer, input.brake, input.hand_brake];
         if !parts.into_iter().all(f32::is_finite) {
@@ -233,13 +230,10 @@ impl World {
         Ok(())
     }
 
-    /// What of a vehicle goes on by itself, next to its body.
     pub fn vehicle_motion(&self, chassis: Id) -> Option<&VehicleMotion> {
         self.vehicles.get(&chassis).map(|vehicle| &vehicle.motion)
     }
 
-    /// Lets a vehicle go on from there. Together with the body and the input that is all of it.
-    /// Without speeds for its wheels they turn as fast as the body moves now.
     pub fn set_vehicle_motion(&mut self, chassis: Id, motion: &VehicleMotion) -> Result<(), Error> {
         let vehicle = self
             .vehicles

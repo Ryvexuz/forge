@@ -9,6 +9,8 @@ description = "Jolt Physics behind a small C interface, for game-physics."
 [features]
 # Bit-identical results across platforms, at some cost in speed.
 cross-platform-determinism = []
+# Positions in single precision inside Jolt, to measure what double precision costs.
+single-precision = []
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

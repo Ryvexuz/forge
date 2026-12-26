@@ -2,7 +2,8 @@
 
 use crate::shape::{self, finite, pose, vec3, vector};
 use crate::types::{Error, Hit, Id, QueryFilter, Shape};
-use crate::world::{Kind, World};
+use crate::rapier::Rapier;
+use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::parry::bounding_volume::BoundingVolume as _;
@@ -21,7 +22,7 @@ fn unit(direction: Vec3) -> Option<Vec3> {
     })
 }
 
-impl World {
+impl Rapier {
     fn allows(
         &self,
         filter: &QueryFilter<'_>,
@@ -40,8 +41,6 @@ impl World {
                     .is_some_and(|e| e.kind != Kind::Sensor))
     }
 
-    /// The first thing a ray meets within `max_distance`. A ray starting inside
-    /// a solid hits it at distance zero.
     pub fn raycast(
         &self,
         origin: Vec3,
@@ -67,8 +66,6 @@ impl World {
         })
     }
 
-    /// Where a ray would meet a single body if it were somewhere else, such as where it was a moment
-    /// ago. Nothing else is looked at.
     pub fn raycast_moved(
         &self,
         id: Id,
@@ -96,7 +93,6 @@ impl World {
         })
     }
 
-    /// The first thing a shape meets when swept without turning.
     pub fn shape_cast(
         &self,
         shape: &Shape,
@@ -138,7 +134,6 @@ impl World {
             }))
     }
 
-    /// Everything whose bounds come within `reach` of those of a body, by ascending id.
     pub fn near(&self, id: Id, reach: f32) -> Vec<Id> {
         let entity = self.entities.get(&id);
         let own = entity.and_then(|entity| self.rapier.colliders.get(entity.collider));
@@ -159,13 +154,11 @@ impl World {
         found
     }
 
-    /// All pairs that touch now, without those of sensors.
     pub fn touching(&self) -> impl Iterator<Item = (Id, Id)> + '_ {
         let pairs = self.touching.iter();
         pairs.filter(|(_, sensor)| !**sensor).map(|(pair, _)| *pair)
     }
 
-    /// Everything a shape placed here overlaps, by ascending id.
     pub fn overlap(
         &self,
         shape: &Shape,

@@ -213,10 +213,6 @@ inline void put(float *out, Vec3Arg v) {
     out[1] = v.GetY();
     out[2] = v.GetZ();
 }
-#ifdef JPH_DOUBLE_PRECISION
-#error "the bridge is written for single precision"
-#endif
-
 // How hard a shape of this mass is to turn goes by the shape, wherever its centre of mass was
 // moved to.
 MassProperties shaped(const Shape *shape, float kilograms) {
@@ -564,7 +560,7 @@ uint32_t jb_overlap(const World *world, const Shape *shape, const float *positio
     settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
     AllHitCollisionCollector<CollideShapeCollector> all;
     const Accept accept(*filter);
-    world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sOne(), at, settings, RVec3::sZero(), all,
+    world->system.GetNarrowPhaseQueryNoLock().CollideShape(shape, Vec3::sOne(), at, settings, at.GetTranslation(), all,
                                                            {}, {}, accept);
     const BodyLockInterface &locks = world->system.GetBodyLockInterfaceNoLock();
     uint32_t count = 0;

@@ -8,7 +8,8 @@
 use crate::shape::{finite, pose, vec3, vector};
 use crate::sweep::{Obstacle, Push, SKIN, Sweeper};
 use crate::types::{CharacterMotion, CharacterSpec, CharacterState, ContactEvent, Error, Id};
-use crate::world::{Kind, World};
+use crate::rapier::Rapier;
+use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::control::{CharacterCollision, CharacterLength, KinematicCharacterController};
@@ -166,8 +167,7 @@ fn travel(body: &RigidBody, point: Vector) -> Vector {
         - point
 }
 
-impl World {
-    /// Adds a character standing at `position`.
+impl Rapier {
     pub fn add_character(
         &mut self,
         id: Id,
@@ -199,9 +199,6 @@ impl World {
         Ok(())
     }
 
-    /// Sets the horizontal velocity the character tries to walk at, until told
-    /// otherwise. The vertical part is ignored: falling goes on as before.
-    /// [`World::set_velocity`] sets that too.
     pub fn walk(&mut self, id: Id, velocity: Vec3) -> Result<(), Error> {
         if !finite(velocity) {
             return Err(Error::Invalid("velocity"));
@@ -211,8 +208,6 @@ impl World {
         Ok(())
     }
 
-    /// Leaves the ground at `speed` metres per second, if standing on it at the
-    /// next step.
     pub fn jump(&mut self, id: Id, speed: f32) -> Result<(), Error> {
         if !(speed.is_finite() && speed > 0.0) {
             return Err(Error::Invalid("jump speed"));
@@ -228,7 +223,6 @@ impl World {
         Some(state)
     }
 
-    /// All that the next step of a character depends on, apart from the world around it.
     pub fn motion(&self, id: Id) -> Option<CharacterMotion> {
         let character = self.characters.get(&id)?;
         Some(CharacterMotion {
@@ -243,8 +237,6 @@ impl World {
         })
     }
 
-    /// Puts a character back into a state that [`World::motion`] gave, here or in another world. From
-    /// there on it moves as it did then, if the world around it is the same.
     pub fn set_motion(&mut self, id: Id, motion: &CharacterMotion) -> Result<(), Error> {
         let speeds = [motion.vertical, motion.jump, Some(motion.rise)];
         let speeds = speeds.into_iter().flatten();

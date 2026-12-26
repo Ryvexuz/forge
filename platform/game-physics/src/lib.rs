@@ -33,6 +33,7 @@ mod joint;
 mod load;
 mod mesh;
 mod query;
+mod rapier;
 mod shape;
 mod sweep;
 mod types;

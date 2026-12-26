@@ -6,7 +6,7 @@ use crate::types::{
     BrokenJoint, Error, Id, Joining, JointDrive, JointId, JointSettings, JointSpec, JointState,
     Muscle, RagdollSpec,
 };
-use crate::world::World;
+use crate::rapier::Rapier;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::prelude::*;
@@ -298,9 +298,7 @@ fn free(spec: &JointSpec) -> Option<JointAxis> {
     }
 }
 
-impl World {
-    /// Joins two bodies as they stand now. They no longer collide with each
-    /// other.
+impl Rapier {
     pub fn add_joint(&mut self, a: Id, b: Id, spec: &JointSpec) -> Result<JointId, Error> {
         self.join(&Joining {
             a: Some(a),
@@ -311,7 +309,6 @@ impl World {
         })
     }
 
-    /// Joins two bodies, or one to the world.
     pub fn join(&mut self, joining: &Joining) -> Result<JointId, Error> {
         let Joining {
             a,
@@ -400,7 +397,6 @@ impl World {
         }
     }
 
-    /// Sets what moves a hinge or slider from now on, or lets it swing freely.
     pub fn set_joint_drive(
         &mut self,
         joint: JointId,
@@ -434,8 +430,6 @@ impl World {
         Ok(())
     }
 
-    /// Lets a joint that turns pull itself into a pose from now on, as far as its limits allow, or
-    /// hang without strength. A hinge has either this or a drive.
     pub fn set_muscle(&mut self, joint: JointId, muscle: Option<&Muscle>) -> Result<(), Error> {
         if !muscle.is_none_or(muscle_ok) {
             return Err(Error::Invalid("muscle"));
@@ -553,12 +547,10 @@ impl World {
         }
     }
 
-    /// The joints that gave way in the last step. They are gone.
     pub fn broken_joints(&self) -> &[BrokenJoint] {
         &self.broken_joints
     }
 
-    /// Adds every bone and joint of a ragdoll, or nothing if one is refused.
     pub fn add_ragdoll(&mut self, ragdoll: &RagdollSpec) -> Result<Vec<JointId>, Error> {
         let mut added = Vec::new();
         let result = self.build_ragdoll(ragdoll, &mut added);
@@ -593,7 +585,6 @@ impl World {
         Ok(joints)
     }
 
-    /// Two bodies do not collide with each other from now on, for as long as both exist.
     pub fn let_through(&mut self, a: Id, b: Id) -> Result<(), Error> {
         let body = |id: Id| Ok(self.entities.get(&id).ok_or(Error::Unknown(id))?.body);
         let (first, second) = (body(a)?, body(b)?);
