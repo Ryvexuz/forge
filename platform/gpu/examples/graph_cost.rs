@@ -250,9 +250,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let worn = [Placed {
             dresses: &dress,
-            ..bare[0].clone()
+            ..bare[0]
         }];
-        frame.models = &worn;
+        let frame = Frame {
+            models: &worn,
+            ..frame
+        };
         let start = Instant::now();
         scene.capture(&frame, SIZE.0, SIZE.1)?;
         let first = start.elapsed().as_secs_f64() * 1e3;
@@ -347,7 +350,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ..Placed::new(ball, spot(i))
             })
             .collect();
-        frame.models = &placed;
+        let frame = Frame {
+            models: &placed,
+            ..frame
+        };
         let start = Instant::now();
         scene.capture(&frame, SIZE.0, SIZE.1)?;
         let first = start.elapsed().as_secs_f64() * 1e3;

@@ -341,7 +341,7 @@ fn code<F: FnOnce(&mut MaterialFile) -> Result<(), String>>(
     set: impl FnOnce(String) -> F,
 ) {
     let ui = rows.ui();
-    let id = ui.id().with("own code");
+    let id = ui.scope_id().with("own code");
     let kept = id.with("typed");
     let mut text = ui
         .data(|data| data.get_temp::<String>(kept))

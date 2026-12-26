@@ -1,6 +1,6 @@
 //! The material on something, while it is made.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -309,20 +309,22 @@ impl Trial {
             }
             return self.model.clone();
         }
-        if !self.solids.contains_key(&on) {
-            let made = match on {
-                On::Ball | On::Model => solids::ball(),
-                On::Cube => solids::cube(),
-                On::Plane => solids::plane(),
-            };
-            match made {
-                Ok(made) => {
-                    self.solids.insert(on, Arc::new(made));
-                }
-                Err(error) => self.problem = Some(error),
+        let place = match self.solids.entry(on) {
+            Entry::Occupied(there) => return Some(there.get().clone()),
+            Entry::Vacant(place) => place,
+        };
+        let made = match on {
+            On::Ball | On::Model => solids::ball(),
+            On::Cube => solids::cube(),
+            On::Plane => solids::plane(),
+        };
+        match made {
+            Ok(made) => Some(place.insert(Arc::new(made)).clone()),
+            Err(error) => {
+                self.problem = Some(error);
+                None
             }
         }
-        self.solids.get(&on).cloned()
     }
 
     pub fn look_at_all(&mut self) {

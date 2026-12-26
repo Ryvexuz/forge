@@ -240,7 +240,7 @@ impl PreviewStage {
             };
             let target = self.target.view(output, size, "Preview");
             let renderer = &mut self.renderer;
-            let done = self.show.frame(&picture, scene.seconds, |frame| {
+            let done = self.show.frame(&picture, scene.seconds as f32, |frame| {
                 renderer.render(frame, target, size.into())
             });
             done.map_err(|e| e.to_string())?;

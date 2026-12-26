@@ -1090,8 +1090,10 @@ fn a_model_wears_materials_on_all_of_it_or_by_their_names() {
         asset("wet", "material", "wet.bsmat"),
     );
     let level = LevelDocument::from_text(&text).unwrap();
-    let model = level.entities[&1].content.components();
-    let model = model.unwrap().model.clone().unwrap();
+    let Content::Own(own) = &level.entities[&1].content else {
+        panic!("it has components of its own");
+    };
+    let model = own.model.clone().unwrap();
     let of = |part: &str| model.materials.get(part).map(String::as_str);
     assert_eq!(
         [of(""), of("Old \"Iron\""), of("Wood")],

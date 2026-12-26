@@ -94,7 +94,7 @@ impl Finder {
                 enabled: true,
             });
         }
-        let id = ui.id().with("find a node");
+        let id = ui.scope_id().with("find a node");
         let mut open = true;
         let mut picked = None;
         let anchor = PopupAnchor::Position(self.at);

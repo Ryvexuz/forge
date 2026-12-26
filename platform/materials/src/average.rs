@@ -471,9 +471,9 @@ impl Compiled {
             let own = (steps.color.as_ref()).map_or(usual, |from| read(from, 3, &at, &done));
             let shine = (steps.glow.as_ref()).map_or([0.0; 4], |from| read(from, 3, &at, &done));
             for k in 0..3 {
-                // `max` also takes away what is not a number.
-                color[k] += own[k].max(0.0).min(1.0);
-                glow[k] += shine[k].max(0.0).min(65408.0);
+                // `max` takes away what is not a number.
+                color[k] += own[k].max(0.0).clamp(0.0, 1.0);
+                glow[k] += shine[k].max(0.0).clamp(0.0, 65408.0);
             }
         }
         let share = over(there);

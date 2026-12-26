@@ -155,7 +155,7 @@ pub fn all() -> CommandSet {
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 19] = [
+pub const CREATE: [&str; 20] = [
     "add_empty",
     "add_start",
     "add_wall",

@@ -199,6 +199,7 @@ pub struct LevelScreen {
 struct Panels<'a> {
     session: &'a mut Session,
     viewport: &'a mut Viewport,
+    wearing: &'a Wearing,
     commands: &'a mut CommandSet,
     view: &'a mut ViewPanel,
     outline: &'a mut Outline,
@@ -602,6 +603,7 @@ impl LevelScreen {
         let active = self.active_file().map(str::to_owned);
         let mut panels = Panels {
             session: &mut self.session,
+            wearing: &self.wearing,
             viewport: &mut self.viewport,
             commands: &mut self.commands,
             view: &mut self.view,
@@ -1267,7 +1269,7 @@ impl LevelScreen {
             game: None,
         });
         let session = &mut self.session;
-        match Playing::start(session, self.sound, &mut self.messages) {
+        match Playing::start(session, self.sound) {
             Ok(game) => {
                 let unsaved: Vec<_> = (self.beside.unsaved())
                     .map(|path| file_name(Path::new(path)))

@@ -457,7 +457,7 @@ fn a_cutscene_changes_the_parameters_of_a_material() {
     let given = editor.given(GUARD);
     assert_eq!(given.len(), 1);
     assert_eq!(&*given[0].name, number.name);
-    assert_eq!(given[0].numbers.x, made);
+    assert_eq!(given[0].numbers[0], made);
 }
 
 /// The first key of a value of the guard.

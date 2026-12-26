@@ -454,11 +454,12 @@ mod tests {
             let there = if i / width < height / 2 { 255 } else { 0 };
             [shade, shade, shade, there]
         });
-        let small = Small::new(&Picture {
+        let picture = Picture {
             width,
             height,
             rgba: rgba.collect(),
-        });
+        };
+        let small = Small::new(&picture, linear);
         assert!((small.whole[0] - 0.5).abs() < 0.02 && (small.whole[3] - 0.5).abs() < 0.02);
         let near = |u: f32, v: f32| [[u, v], [u + 0.01, v], [u, v + 0.01]];
         let wrap = [GlbWrap::Repeat; 2];

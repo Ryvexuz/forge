@@ -101,8 +101,13 @@ fn add_ball(scene: &mut SceneCapture, material: &str) -> ModelId {
 
 /// How many pixels of two pictures are more than `far` apart.
 fn others(a: &CapturedImage, b: &CapturedImage, far: u8) -> usize {
-    let pixels = a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4));
-    let apart = |(a, b): (&[u8], &[u8])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > far);
+    let pixels = a
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0);
+    let apart = |(a, b): (&[u8; 4], &[u8; 4])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > far);
     pixels.filter(|pair| apart(*pair)).count()
 }
 
@@ -278,9 +283,9 @@ fn holes_let_the_view_and_the_light_through() {
         image.rgba[at..at + 3].to_vec()
     };
     let covered = (0..240).filter(|y| at(&whole, 160, *y) != at(&none, 160, *y));
-    let lowest = { covered }.last().unwrap();
+    let lowest = { covered }.next_back().unwrap();
     let covered = (0..240).filter(|y| at(&have, 160, *y) != at(&none, 160, *y));
-    let left = { covered }.last().unwrap();
+    let left = { covered }.next_back().unwrap();
     assert!(left + 10 < lowest, "{left} {lowest}");
 }
 

@@ -75,11 +75,7 @@ impl Drop for Mouse {
 }
 
 impl Playing {
-    pub fn start(
-        session: &mut Session,
-        sound: bool,
-        messages: &mut Messages,
-    ) -> Result<Self, String> {
+    pub fn start(session: &mut Session, sound: bool) -> Result<Self, String> {
         // As a player's computer runs it: files are read and surfaces built
         // beside the game's steps, which wait for neither.
         let game = session.play(GameOptions {
