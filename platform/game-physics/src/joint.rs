@@ -1,12 +1,12 @@
 //! Joints and ragdolls.
 
 use crate::load::{held, inertia};
+use crate::rapier::Rapier;
 use crate::shape::{finite, pose, rotation, vector};
 use crate::types::{
     BrokenJoint, Error, Id, Joining, JointDrive, JointId, JointSettings, JointSpec, JointState,
     Muscle, RagdollSpec,
 };
-use crate::rapier::Rapier;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::prelude::*;

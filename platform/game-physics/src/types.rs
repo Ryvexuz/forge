@@ -580,8 +580,28 @@ pub struct Muscle {
     pub torque: f32,
 }
 
+/// What simulates a [`crate::World`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Rapier,
+    Jolt,
+}
+
+/// Rapier, or Jolt where the `jolt-default` feature asks for it.
+impl Default for Engine {
+    fn default() -> Self {
+        if cfg!(feature = "jolt-default") {
+            Engine::Jolt
+        } else {
+            Engine::Rapier
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// What simulates the world. Everything else means the same to both.
+    pub engine: Engine,
     pub gravity: Vec3,
     pub layers: LayerMatrix,
     /// Solver threads. The result is the same for any number.
@@ -596,6 +616,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            engine: Engine::default(),
             gravity: Vec3::new(0.0, -9.81, 0.0),
             layers: LayerMatrix::default(),
             threads: 1,

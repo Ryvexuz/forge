@@ -4,10 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Rigid-body simulation for games: bodies, sensors, contact events, queries, characters, vehicles and ragdolls on Rapier."
+description = "Rigid-body simulation for games: bodies, sensors, contact events, queries, characters, vehicles and ragdolls on Rapier or Jolt."
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+jolt-bridge = { path = "../jolt-bridge" }
 rapier3d = { workspace = true }
 rayon = { version = "1", optional = true }
 
@@ -16,7 +17,12 @@ default = ["parallel"]
 # Solve on several threads. The result does not depend on the thread count.
 parallel = ["dep:rayon", "rapier3d/parallel"]
 # Bit-identical results across platforms, at some cost in speed.
-cross-platform-determinism = ["rapier3d/enhanced-determinism"]
+cross-platform-determinism = [
+    "rapier3d/enhanced-determinism",
+    "jolt-bridge/cross-platform-determinism",
+]
+# Make worlds simulate with Jolt unless told otherwise, so that the tests run on it.
+jolt-default = []
 
 [lints]
 workspace = true

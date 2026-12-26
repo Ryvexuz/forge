@@ -1,4 +1,4 @@
-//! Rigid-body simulation for games, on Rapier.
+//! Rigid-body simulation for games, on Rapier or Jolt: see [`Engine`].
 //!
 //! The game names every object with its own `u64` entity id. Bodies, sensors,
 //! characters and vehicles share that id space, one collider each. Only ground
@@ -30,6 +30,7 @@ mod character;
 mod gap;
 mod ground;
 mod joint;
+mod jolt;
 mod load;
 mod mesh;
 mod query;

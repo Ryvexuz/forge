@@ -1565,6 +1565,7 @@ name = "game-physics"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "jolt-bridge",
  "rapier3d",
  "rayon",
 ]

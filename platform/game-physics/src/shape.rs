@@ -1,11 +1,11 @@
 //! Level shapes to Rapier colliders.
 
-use crate::types::{BodySpec, BodyType, Error, Shape};
+use crate::types::{BodySpec, BodyType, Engine, Error, Shape};
 use foundation::vec::Vec3;
 use rapier3d::parry::shape::{HeightFieldFlags, SharedShape, TriMeshFlags};
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::{Pose, Rotation, Vector};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) fn vector(v: Vec3) -> Vector {
     Vector::new(v.x, v.y, v.z)
@@ -18,7 +18,13 @@ pub(crate) fn vec3(v: Vector) -> Vec3 {
 /// A shape already built, for any number of bodies to share. Building a convex
 /// hull is far dearer than adding a body that has one.
 #[derive(Clone)]
-pub struct ReadyShape(SharedShape);
+pub struct ReadyShape(Arc<Ready>);
+
+struct Ready {
+    source: Shape,
+    rapier: OnceLock<SharedShape>,
+    jolt: OnceLock<Arc<jolt_bridge::Shape>>,
+}
 
 // A built shape is never changed, so a panic cannot leave one half-changed.
 impl std::panic::UnwindSafe for ReadyShape {}
@@ -31,21 +37,49 @@ impl ReadyShape {
             Shape::Compound(_) | Shape::TriMesh { .. } | Shape::Heightfield { .. } => {
                 Err(Error::Invalid("ready shape"))
             }
-            _ => build(shape, Vec3::ONE, false).map(Self),
+            Shape::Ready(ready) => Ok(ready.clone()),
+            _ => {
+                let ready = Self(Arc::new(Ready {
+                    source: shape.clone(),
+                    rapier: OnceLock::new(),
+                    jolt: OnceLock::new(),
+                }));
+                match Engine::default() {
+                    Engine::Rapier => drop(ready.rapier()?),
+                    Engine::Jolt => drop(ready.jolt()?),
+                }
+                Ok(ready)
+            }
         }
+    }
+
+    pub(crate) fn rapier(&self) -> Result<SharedShape, Error> {
+        if let Some(shape) = self.0.rapier.get() {
+            return Ok(shape.clone());
+        }
+        let shape = build(&self.0.source, Vec3::ONE, false)?;
+        Ok(self.0.rapier.get_or_init(|| shape).clone())
+    }
+
+    pub(crate) fn jolt(&self) -> Result<Arc<jolt_bridge::Shape>, Error> {
+        if let Some(shape) = self.0.jolt.get() {
+            return Ok(shape.clone());
+        }
+        let shape = crate::jolt::build(&self.0.source, Vec3::ONE, false)?;
+        Ok(self.0.jolt.get_or_init(|| shape).clone())
     }
 }
 
 impl std::fmt::Debug for ReadyShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ReadyShape({:?})", self.0.shape_type())
+        write!(f, "ReadyShape({:?})", self.0.source)
     }
 }
 
 /// The same built shape, not merely the same measurements.
 impl PartialEq for ReadyShape {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::addr_eq(Arc::as_ptr(&self.0.0), Arc::as_ptr(&other.0.0))
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -204,7 +238,7 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
             if s != Vec3::ONE {
                 return Err(Error::Invalid("scale of a ready shape"));
             }
-            ready.0.clone()
+            ready.rapier()?
         }
     })
 }

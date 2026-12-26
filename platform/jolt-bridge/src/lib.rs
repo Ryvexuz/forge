@@ -29,6 +29,9 @@ pub fn object_layer(layer: u8, motion: Motion, sensor: bool) -> u16 {
     u16::from(layer & 31) | moving | sensor
 }
 
+/// Added to an object layer: fixed ground, which holds nothing from below.
+pub const GROUND: u16 = 128;
+
 /// The bits of [`BodyDesc::dofs`]: moving along x, y, z, then turning about them.
 pub const ALL_DOFS: u8 = 0b11_1111;
 
@@ -213,12 +216,7 @@ unsafe extern "C" {
         rotation: *const f32,
         dt: f32,
     );
-    fn jb_body_set_velocity(
-        world: *mut RawWorld,
-        id: u32,
-        velocity: *const f32,
-        spin: *const f32,
-    );
+    fn jb_body_set_velocity(world: *mut RawWorld, id: u32, velocity: *const f32, spin: *const f32);
     fn jb_body_set_damping(world: *mut RawWorld, id: u32, linear: f32, angular: f32);
     fn jb_body_set_dofs(world: *mut RawWorld, id: u32, dofs: u8);
     fn jb_body_mass(world: *const RawWorld, id: u32) -> f32;
@@ -329,9 +327,7 @@ impl Shape {
 
     pub fn hull(points: &[[f32; 3]], rounding: f32) -> Option<Self> {
         // SAFETY: `count` points are read.
-        Self::new(unsafe {
-            jb_shape_hull(points.as_ptr().cast(), points.len() as u32, rounding)
-        })
+        Self::new(unsafe { jb_shape_hull(points.as_ptr().cast(), points.len() as u32, rounding) })
     }
 
     /// Triangles without volume, for fixed bodies only. Every index must be of a point.
@@ -626,12 +622,7 @@ impl World {
     }
 
     /// The first thing on the way from `origin` to `origin + travel`.
-    pub fn cast_ray(
-        &self,
-        origin: [f32; 3],
-        travel: [f32; 3],
-        filter: &Filter<'_>,
-    ) -> Option<Hit> {
+    pub fn cast_ray(&self, origin: [f32; 3], travel: [f32; 3], filter: &Filter<'_>) -> Option<Hit> {
         let mut hit = Hit::default();
         let filter = filter.raw();
         // SAFETY: arrays of the lengths read; the filter borrows its list for the call.

@@ -1,8 +1,8 @@
 //! Ground of many tiles that come and go, all under one id.
 
-use crate::shape::{positive, vector};
-use crate::types::{BodySpec, BodyType, Error, Id, Shape};
 use crate::rapier::Rapier;
+use crate::shape::{positive, vector};
+use crate::types::{BodySpec, BodyType, Engine, Error, Id, Shape};
 use foundation::vec::Vec3;
 use rapier3d::parry::shape::{
     Capsule, HeightField, HeightFieldCellStatus, HeightFieldFlags, SharedShape,
@@ -10,6 +10,7 @@ use rapier3d::parry::shape::{
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::*;
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 /// Something upright that stands on a tile, such as the trunk of a tree.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,8 +26,19 @@ pub struct Post {
 /// [`World`] is quick. Copies share everything.
 #[derive(Clone)]
 pub struct GroundTile {
-    shape: SharedShape,
-    posts: Option<SharedShape>,
+    grid: Arc<Grid>,
+    posts: Vec<Post>,
+    rapier: OnceLock<(SharedShape, Option<SharedShape>)>,
+    jolt: OnceLock<crate::jolt::Tile>,
+}
+
+/// What a tile was made of.
+pub(crate) struct Grid {
+    pub(crate) heights: Vec<f32>,
+    pub(crate) columns: usize,
+    pub(crate) size: [f32; 2],
+    /// By rows of cells.
+    pub(crate) holes: Vec<bool>,
 }
 
 impl std::fmt::Debug for GroundTile {
@@ -50,9 +62,60 @@ impl GroundTile {
         if !sound || !heights.iter().all(|h| h.is_finite()) {
             return Err(Error::Invalid("ground tile"));
         }
+        positive(size[0])?;
+        positive(size[1])?;
+        let holes = (0..rows - 1)
+            .flat_map(|row| (0..columns - 1).map(move |column| (column, row)))
+            .map(|(column, row)| is_hole(column, row))
+            .collect();
+        let tile = Self {
+            grid: Arc::new(Grid {
+                heights: heights.to_vec(),
+                columns,
+                size,
+                holes,
+            }),
+            posts: Vec::new(),
+            rapier: OnceLock::new(),
+            jolt: OnceLock::new(),
+        };
+        tile.make()?;
+        Ok(tile)
+    }
+
+    /// Puts these on the tile, at places counted from its middle.
+    pub fn with_posts(mut self, posts: &[Post]) -> Result<Self, Error> {
+        posts.iter().try_for_each(sound)?;
+        self.posts = posts.to_vec();
+        (self.rapier, self.jolt) = (OnceLock::new(), OnceLock::new());
+        self.make()?;
+        Ok(self)
+    }
+
+    /// Makes the form of the usual engine now, so that putting the tile into a world is quick.
+    fn make(&self) -> Result<(), Error> {
+        match Engine::default() {
+            Engine::Rapier => drop(self.rapier()?),
+            Engine::Jolt => drop(self.jolt()?),
+        }
+        Ok(())
+    }
+
+    fn rapier(&self) -> Result<&(SharedShape, Option<SharedShape>), Error> {
+        if let Some(made) = self.rapier.get() {
+            return Ok(made);
+        }
+        let Grid {
+            heights,
+            columns,
+            size,
+            holes,
+        } = &*self.grid;
+        let columns = *columns;
+        let rows = heights.len() / columns;
         // Rapier stores the grid column by column.
         let data = (0..columns).flat_map(|c| (0..rows).map(move |r| heights[r * columns + c]));
-        let size = Vec3::new(positive(size[0])?, 1.0, positive(size[1])?);
+        let size = Vec3::new(size[0], 1.0, size[1]);
         let mut field = HeightField::with_flags(
             Array2::new(rows, columns, data.collect()),
             vector(size),
@@ -60,33 +123,40 @@ impl GroundTile {
         );
         for row in 0..rows - 1 {
             for column in 0..columns - 1 {
-                if is_hole(column, row) {
+                if holes[row * (columns - 1) + column] {
                     field.set_cell_status(row, column, HeightFieldCellStatus::CELL_REMOVED);
                 }
             }
         }
         field.set_flags(HeightFieldFlags::FIX_INTERNAL_EDGES);
-        Ok(Self {
-            shape: SharedShape::new(field),
-            posts: None,
-        })
+        let made = (SharedShape::new(field), upright(&self.posts)?);
+        Ok(self.rapier.get_or_init(|| made))
     }
 
-    /// Puts these on the tile, at places counted from its middle.
-    pub fn with_posts(mut self, posts: &[Post]) -> Result<Self, Error> {
-        self.posts = upright(posts)?;
-        Ok(self)
+    pub(crate) fn jolt(&self) -> Result<&crate::jolt::Tile, Error> {
+        if let Some(made) = self.jolt.get() {
+            return Ok(made);
+        }
+        let made = crate::jolt::Tile::new(&self.grid, &self.posts)?;
+        Ok(self.jolt.get_or_init(|| made))
     }
+}
+
+pub(crate) fn sound(post: &Post) -> Result<(), Error> {
+    positive(post.radius)?;
+    positive(post.height)?;
+    if !crate::shape::finite(post.at) {
+        return Err(Error::Invalid("place of a post"));
+    }
+    Ok(())
 }
 
 /// The shape of all of them together.
 fn upright(posts: &[Post]) -> Result<Option<SharedShape>, Error> {
     let mut shapes = Vec::with_capacity(posts.len());
     for post in posts {
-        let (radius, height) = (positive(post.radius)?, positive(post.height)?);
-        if !crate::shape::finite(post.at) {
-            return Err(Error::Invalid("place of a post"));
-        }
+        sound(post)?;
+        let (radius, height) = (post.radius, post.height);
         // It begins below the ground, so that there is no gap around its round end.
         let top = post.at + Vec3::new(0.0, (height - radius).max(0.0), 0.0);
         let shape = Capsule::new(vector(post.at), vector(top), radius);
@@ -117,7 +187,8 @@ impl Rapier {
         }
         let body = self.ground_body(id)?;
         self.take_ground_tile(id, key)?;
-        let shapes = [Some(&tile.shape), tile.posts.as_ref()];
+        let (shape, posts) = tile.rapier()?;
+        let shapes = [Some(shape), posts.as_ref()];
         let colliders = shapes.map(|shape| Some(self.ground_collider(id, body, shape?, at)));
         if let Some(tiles) = self.grounds.get_mut(&id) {
             tiles.insert(key, colliders);

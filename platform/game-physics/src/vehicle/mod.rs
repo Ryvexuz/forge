@@ -8,11 +8,11 @@
 mod engine;
 mod tyre;
 
+use crate::rapier::Rapier;
 use crate::shape::{finite, vec3, vector};
 use crate::types::{
     Error, Id, VehicleInput, VehicleMotion, VehicleSpec, VehicleState, WheelSpec, WheelState,
 };
-use crate::rapier::Rapier;
 use crate::world::Kind;
 use rapier3d::prelude::*;
 use tyre::{Touch, Ways};

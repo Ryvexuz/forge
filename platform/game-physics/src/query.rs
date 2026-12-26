@@ -1,8 +1,8 @@
 //! Ray casts, shape casts and overlaps.
 
+use crate::rapier::Rapier;
 use crate::shape::{self, finite, pose, vec3, vector};
 use crate::types::{Error, Hit, Id, QueryFilter, Shape};
-use crate::rapier::Rapier;
 use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;

@@ -5,10 +5,10 @@
 //! them moved, so the plans can be made on several threads and the result is
 //! the same for any number. Pushes are then applied in id order.
 
+use crate::rapier::Rapier;
 use crate::shape::{finite, pose, vec3, vector};
 use crate::sweep::{Obstacle, Push, SKIN, Sweeper};
 use crate::types::{CharacterMotion, CharacterSpec, CharacterState, ContactEvent, Error, Id};
-use crate::rapier::Rapier;
 use crate::world::Kind;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;

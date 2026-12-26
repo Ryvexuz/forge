@@ -7,7 +7,7 @@ use foundation::vec::Vec3;
 use rapier3d::parry::shape::{Shape as Solid, SharedShape};
 
 use crate::shape;
-use crate::types::Error;
+use crate::types::{Engine, Error};
 
 /// A surface made of triangles. Bodies of the same size share what physics needs of it.
 ///
@@ -18,12 +18,15 @@ pub struct Mesh {
     indices: Vec<[u32; 3]>,
     /// By the bits of the scale.
     built: Mutex<BTreeMap<[u32; 3], Weak<dyn Solid>>>,
+    /// The same for Jolt.
+    jolted: Mutex<BTreeMap<[u32; 3], Weak<jolt_bridge::Shape>>>,
 }
 
 /// Keeps a prepared size of a [`Mesh`] until a body uses it.
 #[derive(Clone)]
 pub struct Prepared {
-    _shape: SharedShape,
+    _rapier: Option<SharedShape>,
+    _jolt: Option<Arc<jolt_bridge::Shape>>,
 }
 
 impl Mesh {
@@ -32,6 +35,7 @@ impl Mesh {
             vertices,
             indices,
             built: Mutex::default(),
+            jolted: Mutex::default(),
         }
     }
 
@@ -45,8 +49,29 @@ impl Mesh {
 
     /// Makes adding a body of this `scale` quick for as long as the result is kept.
     pub fn prepare(&self, scale: Vec3) -> Result<Prepared, Error> {
-        let _shape = self.at(scale)?;
-        Ok(Prepared { _shape })
+        Ok(match Engine::default() {
+            Engine::Rapier => Prepared {
+                _rapier: Some(self.at(scale)?),
+                _jolt: None,
+            },
+            Engine::Jolt => Prepared {
+                _rapier: None,
+                _jolt: Some(self.jolt_at(scale)?),
+            },
+        })
+    }
+
+    pub(crate) fn jolt_at(&self, scale: Vec3) -> Result<Arc<jolt_bridge::Shape>, Error> {
+        let key = scale.to_array().map(f32::to_bits);
+        let known = || self.jolted.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shape) = known().get(&key).and_then(Weak::upgrade) {
+            return Ok(shape);
+        }
+        let new = crate::jolt::surface(&self.vertices, &self.indices, scale)?;
+        let mut built = known();
+        built.retain(|_, shape| shape.strong_count() > 0);
+        built.insert(key, Arc::downgrade(&new));
+        Ok(new)
     }
 
     pub(crate) fn at(&self, scale: Vec3) -> Result<SharedShape, Error> {

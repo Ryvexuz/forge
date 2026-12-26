@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -48,6 +49,7 @@ namespace {
 constexpr ObjectLayer LAYER = 31;
 constexpr ObjectLayer MOVING = 32;
 constexpr ObjectLayer SENSOR = 64;
+constexpr ObjectLayer GROUND = 128;
 
 struct PairFilter final : ObjectLayerPairFilter {
     uint32_t rows[32];
@@ -90,8 +92,41 @@ struct Listener final : ContactListener {
     std::atomic<uint32_t> count{0};
     uint32_t iterations = 10;
 
+    // Whether this is a push from the border of a ground tile on what is past that border. The
+    // tile next to it holds it there, and Jolt only smooths over edges within one body: a ball
+    // would hop at each one.
+    static bool seam(const Body &ground, const Body &other, const ContactManifold &manifold, bool first) {
+        const auto &points = first ? manifold.mRelativeContactPointsOn1 : manifold.mRelativeContactPointsOn2;
+        if (points.empty()) return false;
+        const RVec3 at = manifold.mBaseOffset + points[0];
+        const Vec3 face = ground.GetWorldSpaceSurfaceNormal(first ? manifold.mSubShapeID1 : manifold.mSubShapeID2, at);
+        const Vec3 push = first ? manifold.mWorldSpaceNormal : -manifold.mWorldSpaceNormal;
+        if (push.Dot(face) > 0.9994f) return false;  // flat on a triangle
+        const AABox &bounds = ground.GetWorldSpaceBounds();
+        const RVec3 middle = other.GetCenterOfMassPosition();
+        for (int axis : {0, 2}) {
+            for (bool far : {false, true}) {
+                const float border = far ? bounds.mMax[axis] : bounds.mMin[axis];
+                const float beyond = (float(middle[axis]) - border) * (far ? 1.0f : -1.0f);
+                if (beyond <= 0.0f) continue;
+                bool all = true;
+                for (Vec3 point : points) all &= std::abs(float((manifold.mBaseOffset + point)[axis]) - border) < 0.002f;
+                if (all) return true;
+            }
+        }
+        return false;
+    }
+
     void note(const Body &one, const Body &two, const ContactManifold &manifold,
-              const ContactSettings &settings, bool added) {
+              ContactSettings &settings, bool added) {
+        // Ground holds only from above. Jolt would push a body that is half through a triangle
+        // to whichever side is nearer.
+        const float up = manifold.mWorldSpaceNormal.GetY();
+        if (((one.GetObjectLayer() & GROUND) && (up < 0.0f || seam(one, two, manifold, true))) ||
+            ((two.GetObjectLayer() & GROUND) && (up > 0.0f || seam(two, one, manifold, false)))) {
+            settings.mIsSensor = true;
+            return;
+        }
         uint32_t at = count.fetch_add(1, std::memory_order_relaxed);
         if (at >= found.size()) return;
         Contact &c = found[at];
@@ -232,7 +267,16 @@ const Shape *keep(const ShapeSettings &settings) {
     return shape;
 }
 
-std::once_flag registered;
+// Jolt's allocator and types, needed before anything of it is made. Shapes can be made before
+// there is a world.
+void ready() {
+    static std::once_flag registered;
+    std::call_once(registered, [] {
+        RegisterDefaultAllocator();
+        Factory::sInstance = new Factory();
+        RegisterTypes();
+    });
+}
 
 }  // namespace
 
@@ -241,11 +285,7 @@ extern "C" {
 World *jb_world_new(uint32_t threads, uint32_t max_bodies, uint32_t max_pairs, uint32_t max_contacts,
                     const float *gravity, uint32_t velocity_steps, uint32_t position_steps, float slop,
                     const uint32_t *rows) {
-    std::call_once(registered, [] {
-        RegisterDefaultAllocator();
-        Factory::sInstance = new Factory();
-        RegisterTypes();
-    });
+    ready();
     World *world = new World();
     std::memcpy(world->pairs.rows, rows, sizeof(world->pairs.rows));
     world->system.Init(max_bodies, 0, max_pairs, max_contacts, world->broad, world->broad_pairs, world->pairs);
@@ -289,21 +329,31 @@ const Contact *jb_world_contacts(const World *world, uint32_t *count) {
     return world->listener.found.data();
 }
 
-const Shape *jb_shape_box(const float *half, float radius) { return keep(BoxShapeSettings(vec(half), radius)); }
-const Shape *jb_shape_sphere(float radius) { return keep(SphereShapeSettings(radius)); }
+const Shape *jb_shape_box(const float *half, float radius) {
+    ready();
+    return keep(BoxShapeSettings(vec(half), radius));
+}
+const Shape *jb_shape_sphere(float radius) {
+    ready();
+    return keep(SphereShapeSettings(radius));
+}
 const Shape *jb_shape_capsule(float half_height, float radius) {
+    ready();
     return keep(CapsuleShapeSettings(half_height, radius));
 }
 const Shape *jb_shape_cylinder(float half_height, float radius, float rounding) {
+    ready();
     return keep(CylinderShapeSettings(half_height, radius, rounding));
 }
 const Shape *jb_shape_hull(const float *points, uint32_t count, float rounding) {
+    ready();
     Array<Vec3> all;
     all.reserve(count);
     for (uint32_t i = 0; i < count; ++i) all.push_back(vec(points + 3 * i));
     return keep(ConvexHullShapeSettings(all, rounding));
 }
 const Shape *jb_shape_mesh(const float *points, uint32_t count, const uint32_t *indices, uint32_t triangles) {
+    ready();
     VertexList vertices;
     vertices.reserve(count);
     for (uint32_t i = 0; i < count; ++i)
@@ -316,6 +366,7 @@ const Shape *jb_shape_mesh(const float *points, uint32_t count, const uint32_t *
 }
 const Shape *jb_shape_compound(const Shape *const *parts, const float *positions, const float *rotations,
                                uint32_t count) {
+    ready();
     // Jolt wants two or more.
     if (count == 1) return keep(RotatedTranslatedShapeSettings(vec(positions), turn(rotations), parts[0]));
     StaticCompoundShapeSettings settings;
@@ -324,10 +375,12 @@ const Shape *jb_shape_compound(const Shape *const *parts, const float *positions
     return keep(settings);
 }
 const Shape *jb_shape_placed(const Shape *shape, const float *position, const float *rotation) {
+    ready();
     return keep(RotatedTranslatedShapeSettings(vec(position), turn(rotation), shape));
 }
 // The same shape with its centre of mass moved to `centre`, in the shape's own space.
 const Shape *jb_shape_centred(const Shape *shape, const float *centre) {
+    ready();
     return keep(OffsetCenterOfMassShapeSettings(vec(centre) - shape->GetCenterOfMass(), shape));
 }
 void jb_shape_release(const Shape *shape) { shape->Release(); }
@@ -360,6 +413,8 @@ uint32_t jb_body_add(World *world, const BodyDesc *desc) {
         settings.mMaxAngularVelocity = 1.0e3f;
         settings.mAllowedDOFs = EAllowedDOFs(desc->dofs);
         settings.mMotionQuality = desc->ccd ? EMotionQuality::LinearCast : EMotionQuality::Discrete;
+        // Else rolling things catch on the edges between the triangles of flat ground.
+        settings.mEnhancedInternalEdgeRemoval = true;
         MassProperties mass;
         const float *i = desc->inertia;
         if (i[0] != 0.0f || i[4] != 0.0f || i[8] != 0.0f) {

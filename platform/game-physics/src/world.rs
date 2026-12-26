@@ -1,5 +1,6 @@
 //! The world the game sees, and behind it the engine that simulates it.
 
+use crate::jolt::Jolt;
 use crate::rapier::Rapier;
 use crate::types::*;
 use crate::{GroundTile, Post, VehicleMotion};
@@ -20,12 +21,14 @@ pub struct World(Inner);
 
 enum Inner {
     Rapier(Box<Rapier>),
+    Jolt(Box<Jolt>),
 }
 
 macro_rules! each {
     ($self:ident, $world:ident => $call:expr) => {
         match &$self.0 {
             Inner::Rapier($world) => $call,
+            Inner::Jolt($world) => $call,
         }
     };
 }
@@ -34,13 +37,17 @@ macro_rules! each_mut {
     ($self:ident, $world:ident => $call:expr) => {
         match &mut $self.0 {
             Inner::Rapier($world) => $call,
+            Inner::Jolt($world) => $call,
         }
     };
 }
 
 impl World {
     pub fn new(config: Config) -> Result<Self, Error> {
-        Ok(Self(Inner::Rapier(Box::new(Rapier::new(config)?))))
+        Ok(Self(match config.engine {
+            Engine::Rapier => Inner::Rapier(Box::new(Rapier::new(config)?)),
+            Engine::Jolt => Inner::Jolt(Box::new(Jolt::new(config)?)),
+        }))
     }
 
     /// Every id in the world, ascending.
