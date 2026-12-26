@@ -42,6 +42,8 @@ mod pieces;
 mod plants;
 #[path = "scene/temporal.rs"]
 mod temporal;
+#[path = "scene/sky.rs"]
+mod sky;
 #[path = "scene/views.rs"]
 mod views;
 

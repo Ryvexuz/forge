@@ -274,6 +274,7 @@ impl Painter {
         let view = look_at(middle.into(), f64::from(radius) * 0.62, [side; 2]);
         let picture = world::Picture {
             view: view.ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?,
+            lenses: Default::default(),
             sky: &Sky::default(),
             sun: Some(&Sun::default()),
             fog: None,

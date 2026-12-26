@@ -464,6 +464,36 @@ pub struct Sky {
     pub tint: f32,
     /// Shows a panorama and takes light from it in place of the colours above.
     pub panorama: Option<Surrounded>,
+    /// Works out the colours above, and those of the sun and the clouds, from where the sun stands.
+    pub air: Option<Air>,
+}
+
+/// The air around the planet. With it [`Sun::color`] is what the sun sends to the top of it, and the light
+/// that gets through is less and redder the lower the sun stands. The sun may be a moon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Air {
+    /// How much there is, 1 as on Earth. It makes the sky blue, and red in the evening.
+    pub density: f32,
+    /// How much dust and moisture there is, 1 as on a clear day. It makes a white glow around the sun.
+    pub dust: f32,
+    /// 1 as on Earth. It keeps the sky blue after the sun has set.
+    pub ozone: f32,
+    /// Metres from the sea to where the scene is.
+    pub height: f32,
+    /// How much of each colour the land around sends back.
+    pub land: [f32; 3],
+}
+
+impl Default for Air {
+    fn default() -> Self {
+        Self {
+            density: 1.0,
+            dust: 1.0,
+            ozone: 1.0,
+            height: 100.0,
+            land: [0.2, 0.19, 0.17],
+        }
+    }
 }
 
 /// Distance fades into the sky behind it.
@@ -610,6 +640,7 @@ impl Default for Environment {
                 ambient: 1.0,
                 tint: 1.0,
                 panorama: None,
+                air: None,
             },
             fog: Fog {
                 start: 40.0,
