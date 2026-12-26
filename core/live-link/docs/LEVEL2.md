@@ -65,7 +65,7 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sky-air`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
@@ -137,6 +137,7 @@ property NAME TYPE VALUE
 The lines of `world` that have several words:
 
 ```world
+sky-air DUST [density AIR] [clouds SHARE] [above METRES] [land R G B]
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
@@ -393,6 +394,15 @@ ones go without.
 A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as much light as they did
 where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
 painted from `sky-top` and `sky-horizon`.
+
+`sky-air DUST` works the sky out from where the sun stands: blue by day, red in the evening, dark once it
+has set. The `color` and `intensity` of the sun are then what it sends to the top of the air. What gets through
+to the level is less and redder the lower it stands, and clouds, shade and what is far away follow as well. A
+clear day has a `DUST` of 1, and at 10 it is hazy, with a white glow around the sun. `density` is how much air
+there is, 1 as on Earth, `clouds` the share of the sky behind clouds, 0.25 if nothing is said, `above` how high the
+level is over the sea and `land` the colour of the land around it. With a sun that is no line in `world` but a
+`light directional` of an entity, a script that turns the entity makes days and nights.
+[How it works and what it costs](../../../platform/gpu/README.md#computed-sky).
 
 `bounce AMOUNT` from 0 to 1 lets surfaces pass light on to each other: 1 is as much as they do in the
 world, and without the line they pass on none. A room then gets light only through its windows and

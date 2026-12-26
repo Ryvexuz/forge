@@ -3,7 +3,8 @@ use super::bounce::{self, Bounce};
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
-    Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World, is_finite,
+    Air, Environment, Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World,
+    is_finite,
 };
 use super::eyes::{self, Eyes};
 use super::glows;
@@ -29,6 +30,7 @@ use super::pipelines::{
     Stage, source, without,
 };
 use super::plants;
+use super::sky::Atmosphere;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
@@ -549,8 +551,9 @@ pub struct SceneRenderer {
     waits: bool,
     blurrer: Blurrer,
     painted: Surroundings,
+    atmosphere: Atmosphere,
     /// The sky and the direction of the sun that are in `painted`.
-    painted_as: Option<(Sky, Vec3)>,
+    painted_as: Option<(Sky, Vec3, Vec3)>,
     panorama: Option<Surroundings>,
     /// Something to read in place of [`Targets::behind`].
     nothing: wgpu::TextureView,
@@ -705,6 +708,7 @@ impl SceneRenderer {
         let anisotropy = if compact { 2 } else { 4 };
         let models = ModelPipelines::new(device, &layouts, light);
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
+        let atmosphere = Atmosphere::new(device, source("sky"));
         let blurrer = Blurrer::new(device, source("surroundings"), globals.clone());
         Self {
             globals_only: bind(
@@ -738,7 +742,8 @@ impl SceneRenderer {
             eyes: Eyes::new(device),
             marks: Marks::new(format),
             particles: Particles::new(light),
-            painted: blurrer.blank(&ctx),
+            painted: blurrer.blank(&ctx, atmosphere.picture()),
+            atmosphere,
             painted_as: None,
             panorama: None,
             blurrer,
@@ -1157,6 +1162,17 @@ impl SceneRenderer {
     }
 
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
+        // Above the air the sun has the colour that it was given, and on the ground what gets through.
+        let above = frame.environment.sun.color;
+        let mut through = *frame;
+        let (sun, sky) = (&mut through.environment.sun, &frame.environment.sky);
+        if let (Some(air), None) = (sky.air, sky.panorama) {
+            let up = unit(sun.direction, [0.0, 1.0, 0.0])[1];
+            let part = air.sunlight(air.height * 1e-3, up, sun.size);
+            sun.color = std::array::from_fn(|k| sun.color[k] * part[k]);
+            self.atmosphere.prepare(&self.ctx, air, up, sun.size);
+        }
+        let frame = &through;
         if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
             self.governor.observe(times);
         }
@@ -1787,6 +1803,9 @@ impl SceneRenderer {
         }
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
+        if let (Some(air), None) = (frame.environment.sky.air, frame.environment.sky.panorama) {
+            compute_sky(&mut globals, &air, &frame.environment, above);
+        }
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
         globals.air[3] = map_size as f32 / MAP_SIZE as f32;
         if !self.quality.occlusion {
@@ -1808,9 +1827,11 @@ impl SceneRenderer {
             disc: 0.0,
             ..frame.environment.sky
         };
-        if sky.panorama.is_none() && self.painted_as != Some((sky, sun)) {
+        // The land around is part of a computed sky, and that is lit by the sun.
+        let lit_by = if sky.air.is_some() { above } else { [0.0; 3] };
+        if sky.panorama.is_none() && self.painted_as != Some((sky, sun, lit_by)) {
             self.blurrer.paint(&self.ctx, &self.painted);
-            self.painted_as = Some((sky, sun));
+            self.painted_as = Some((sky, sun, lit_by));
         }
         let matrices = maps.iter().map(|m| &m.matrix);
         let renewed_maps = || {
@@ -3153,6 +3174,31 @@ fn pack_globals(
             0.0,
         ],
     }
+}
+
+/// Has the shaders take the sky from its tables. `above` is the sun over the air.
+fn compute_sky(globals: &mut Globals, air: &Air, environment: &Environment, above: Vec3) {
+    /// Light does not get brighter than this in the picture, so that the bloom of the sun stays in bounds.
+    const DISC: f32 = 400.0;
+    /// Kilometres. There it still shines on clouds when it has set on the ground.
+    const CLOUDS: f32 = 3.0;
+    let sun = &environment.sun;
+    let up = globals.sun_dir[1];
+    let size = sun.size.clamp(1e-3, 0.2);
+    let [x, y, z] = above;
+    globals.glow = [x, y, z, 0.0];
+    globals.tint[3] = 1.0;
+    let [x, y, z] = air.land;
+    globals.below = [x, y, z, air.dip()];
+    let [x, y, z] = air.thickness();
+    globals.haze = [x, y, z, size];
+    if environment.sky.disc > 0.0 {
+        let round = std::f32::consts::PI * size * size;
+        globals.sun_color[3] = (1.0 / round).min(DISC);
+    }
+    let lit = air.sunlight(CLOUDS, up, size);
+    let color: Vec3 = std::array::from_fn(|k| (0.2 * above[k] * lit[k]).max(0.0).powf(1.0 / 2.2));
+    globals.cloud[..3].copy_from_slice(&color);
 }
 
 // ---- Descriptors --------------------------------------------------------------------------------

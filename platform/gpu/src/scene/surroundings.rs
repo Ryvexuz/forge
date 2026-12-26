@@ -223,8 +223,9 @@ impl Blurrer {
     }
 
     /// Room for the light of the painted sky. [`Blurrer::paint`] fills it.
-    pub(super) fn blank(&self, ctx: &GpuContext) -> Surroundings {
-        Surroundings::new(&ctx.device, PAINTED_SIDE, upload_picture(ctx, 1, 1, &[0]))
+    /// `computed` is that of [`super::sky::Atmosphere`].
+    pub(super) fn blank(&self, ctx: &GpuContext, computed: &wgpu::TextureView) -> Surroundings {
+        Surroundings::new(&ctx.device, PAINTED_SIDE, computed.clone())
     }
 
     pub(super) fn unroll(&self, ctx: &GpuContext, panorama: &Panorama) -> Surroundings {

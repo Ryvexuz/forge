@@ -484,6 +484,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         ambient,
         bounce,
         mirrors,
+        air,
         ..
     } = *picture.sky;
     let mut out = Environment::default();
@@ -512,8 +513,15 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.bounce = bounce;
     out.mirrors = mirrors;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
-        cover: 0.25,
+        cover: air.map_or(0.25, |air| air.clouds),
         ..clouds
+    });
+    out.sky.air = air.map(|air| gpu::scene::Air {
+        density: air.density,
+        dust: air.dust,
+        height: air.above,
+        land: air.land,
+        ..gpu::scene::Air::default()
     });
     match picture.fog {
         Some(fog) => {

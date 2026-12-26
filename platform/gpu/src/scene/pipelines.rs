@@ -362,7 +362,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 32] = [
+pub(super) const SHADERS: [(&str, &str); 33] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     ("eyes tiles", wgsl!("stops.wgsl", "eyes_tiles.wgsl")),
     ("eyes soften", wgsl!("eyes_soften.wgsl")),
@@ -571,6 +571,7 @@ pub(super) const SHADERS: [(&str, &str); 32] = [
             "trace.wgsl"
         ),
     ),
+    ("sky", wgsl!("sky.wgsl")),
     ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
     (
         "nearby",

@@ -9,7 +9,9 @@ struct Globals {
     forward: vec4<f32>,     // w: 1 when light is stored in the compact format
     sun_dir: vec4<f32>,     // towards the sun
     sun_color: vec4<f32>,   // w: disc radiance
-    // Sky colours are in display space, where blends between them look even.
+    // Sky colours are in display space, where blends between them look even. With a computed sky `below` is the
+    // colour of the land around, then how far below the horizon it ends, `haze` what each metre of air takes,
+    // then half the width of the sun, and `glow` the light of the sun above the air.
     zenith: vec4<f32>,
     horizon: vec4<f32>,
     below: vec4<f32>,
@@ -18,7 +20,7 @@ struct Globals {
     cloud: vec4<f32>,       // w: cover
     ground: vec4<f32>,      // linear; w: ambient scale
     tint: vec4<f32>,        // how much of its colour the light of the painted sky keeps, 1 for the film curve,
-                            // tangent of half the sun's width for soft shadows
+                            // tangent of half the sun's width for soft shadows, 1 when the sky is computed
     fog: vec4<f32>,         // start, 1 / range, limit, falloff
     air: vec4<f32>,         // fog floor, wind x, wind z, share of a side that a shadow map of the sun
                             // takes of its layer

@@ -401,6 +401,12 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         mirror_normal = normalize(mix(normalize(bow), s.normal, k * k * k * k));
     }
 
+    if (has(LEAF)) {
+        // Leaves lie in all directions, whatever the normals of a crown say. Those that lie edge on hide behind
+        // the others, so together they are as glossy as one that is seen like this.
+        s.n_dot_v = max(s.n_dot_v, 0.45);
+    }
+
     // ---- Lights ----
     let turn = turn_at(in.clip.xy);
     let near = nearby(in.clip, in.world);
@@ -449,9 +455,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if (!has(LEAF)) {
             color = color + light * reflect_light(s, ray, boost);
         } else if (faces(s.normal, ray)) {
-            // Leaves lie in all directions, whatever the normals of a crown say. The more the light
-            // comes from ahead, the fewer of them have it and the eye on the same side, and only
-            // those are glossy.
+            // The more the light comes from ahead, the fewer leaves have it and the eye on the same
+            // side, and only those are glossy.
             let same = 0.5 + 0.5 * dot(s.view, ray.shine);
             color = color + light * reflect_light(s, ray, boost * same * same);
         }
@@ -501,8 +506,13 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let plain_once = plain_f0 * table.x + factor * table.y;
     let plain_all = plain_once + scattered_again(plain_f0, table);
     let left = 1.0 - max(plain_all.r, max(plain_all.g, plain_all.b));
+    var glossy = 1.0;
+    if (has(LEAF)) {
+        let same = 0.5 + 0.5 * dot(s.view, near.lean / max(length(near.lean), 1e-6));
+        glossy = same * same;
+    }
     color = color + mirror * once + around * again + s.albedo * left * around
-        + nearby_shine(near, s, boost) * open;
+        + nearby_shine(near, s, boost * glossy) * open;
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
