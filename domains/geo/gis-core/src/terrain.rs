@@ -4,7 +4,7 @@
 //! grids); Earth curvature and atmospheric refraction are ignored.
 
 use crate::raster::DemGrid;
-use foundation::jobs::ThreadPool;
+use threads::Pool;
 
 /// DEMs with fewer cells than this are shaded inline by [`compute_hillshade`], where starting
 /// worker threads would cost more than it saves.
@@ -103,9 +103,8 @@ pub fn compute_hillshade(
     compute_hillshade_with_workers(dem, params, workers)
 }
 
-/// [`compute_hillshade`] with an explicit worker-thread count.
-///
-/// At most one worker per DEM row is started. A count of `0` or `1` runs on the calling thread.
+/// [`compute_hillshade`] with an explicit choice: a count of `0` or `1` runs on the calling thread,
+/// any other in the shared pool.
 /// The output is bit-identical for every worker count.
 pub fn compute_hillshade_with_workers(
     dem: &DemGrid,
@@ -166,7 +165,7 @@ pub fn compute_hillshade_with_workers(
         return Ok(out);
     }
     // `parallel_reduce` concatenates the rows in index order, whichever worker finished first.
-    ThreadPool::new(workers)
+    Pool::shared()
         .parallel_reduce(
             dem.nrows,
             out,

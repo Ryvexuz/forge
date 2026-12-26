@@ -17,6 +17,7 @@ game-runtime = { path = "../game-runtime" }
 game-script = { path = "../../../platform/game-script" }
 game-ui = { path = "../../../platform/game-ui" }
 sequence = { path = "../../../platform/sequence" }
+threads = { path = "../../../core/threads" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 

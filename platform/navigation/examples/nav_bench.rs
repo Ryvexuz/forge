@@ -15,6 +15,7 @@ use navigation::{
     AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Filter, Geometry, NavMesh,
     NavPoint, Status,
 };
+use threads::Pool;
 
 const THREADS: usize = 4;
 const SIZE: f32 = 1000.0;
@@ -116,7 +117,7 @@ fn ground(mesh: &NavMesh, knots: &[f32], x: f32, z: f32) -> Option<NavPoint> {
 /// Fifteen seconds of the walkers, timing each step of the crowd.
 fn walk(surfaces: &[NavMesh], walkers: &[(Vec3, Vec3)], threads: usize) {
     let mut crowd = Crowd::new(CrowdSettings {
-        threads,
+        pool: Pool::new(threads),
         ..CrowdSettings::default()
     });
     for (id, &(from, to)) in walkers.iter().enumerate() {
@@ -185,7 +186,7 @@ fn main() {
     println!("triangles: {}", geometry.triangles.len());
     let geometry = Arc::new(geometry);
     let settings = BuildSettings {
-        threads: THREADS,
+        pool: Pool::new(THREADS),
         ..BuildSettings::default()
     };
 
@@ -205,7 +206,7 @@ fn main() {
     let bytes = mesh.to_bytes();
     let saved = started.elapsed().as_secs_f64();
     let started = Instant::now();
-    NavMesh::from_bytes(&bytes, 1).unwrap();
+    NavMesh::from_bytes(&bytes, Pool::one()).unwrap();
     println!(
         "saved: {:.1} MiB in {:.0} ms, loaded in {:.0} ms",
         bytes.len() as f64 / 1_048_576.0,

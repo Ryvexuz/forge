@@ -4,10 +4,10 @@
 
 use crate::vec3::Vec3;
 use crate::Beam;
-use foundation::jobs::ThreadPool;
+use threads::Pool;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// Default minimum beam count before [`BeamExecMode::Auto`] dispatches across worker threads.
 /// Below this threshold, thread-pool wake/barrier overhead exceeds serial Euler step cost.
@@ -23,7 +23,7 @@ pub enum BeamExecMode {
     SoA,
     /// Single-threaded Reverse Cuthill-McKee (RCM) node/beam permutation + SoA layout.
     RcmSoA,
-    /// Graph-colored + RCM SoA two-phase lock-free parallel compute & nodal gather via `ThreadPool`.
+    /// Graph-colored + RCM SoA two-phase lock-free parallel compute & nodal gather in a pool.
     ParallelColored,
     /// `Serial` below [`COLOR_PARALLEL_THRESHOLD`] beams; `ParallelColored` at or above threshold.
     Auto,
@@ -198,10 +198,8 @@ pub struct SymplecticEuler {
     error: Option<String>,
     /// Selected execution strategy.
     mode: BeamExecMode,
-    /// Optional worker count override (`None` -> available parallelism clamped to 2..=16).
-    threads: Option<usize>,
-    /// Lazy persistent worker pool (zero threads allocated on serial runs).
-    pool: Option<Arc<ThreadPool>>,
+    /// Who computes the parallel mode.
+    pool: Pool,
     /// Working buffers, kept between substeps so the step allocates nothing once warm.
     force: Vec<Vec3>,
     new_vel: Vec<Vec3>,
@@ -216,8 +214,7 @@ impl Default for SymplecticEuler {
             substep: 0,
             error: None,
             mode: BeamExecMode::Serial,
-            threads: None,
-            pool: None,
+            pool: Pool::shared(),
             force: Vec::new(),
             new_vel: Vec::new(),
             new_pos: Vec::new(),
@@ -232,7 +229,7 @@ impl std::fmt::Debug for SymplecticEuler {
             .field("substep", &self.substep)
             .field("error", &self.error)
             .field("mode", &self.mode)
-            .field("threads", &self.threads)
+            .field("pool", &self.pool)
             .field("num_colors", &self.accel.num_colors)
             .finish()
     }
@@ -270,7 +267,7 @@ impl SymplecticEuler {
     pub fn with_mode_and_threads(mode: BeamExecMode, threads: usize) -> Self {
         Self {
             mode,
-            threads: Some(threads.max(1)),
+            pool: Pool::new(threads),
             ..Self::default()
         }
     }
@@ -300,21 +297,6 @@ impl SymplecticEuler {
         if self.error.is_none() {
             self.error = Some(msg);
         }
-    }
-
-    fn ensure_pool(&mut self) -> Arc<ThreadPool> {
-        if let Some(pool) = &self.pool {
-            return pool.clone();
-        }
-        let workers = self.threads.unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 16)
-        });
-        let pool = Arc::new(ThreadPool::new(workers));
-        self.pool = Some(pool.clone());
-        pool
     }
 
     fn prepare_accel(&mut self, beams: &[Beam], n_nodes: usize, mode: BeamExecMode) -> Result<(), String> {
@@ -764,8 +746,8 @@ impl SymplecticEuler {
         extra: Option<&[Vec3]>,
         h: f64,
     ) -> bool {
-        let pool = self.ensure_pool();
-        let workers = pool.worker_count();
+        let pool = self.pool.clone();
+        let workers = pool.size();
         let acc = &mut self.accel;
         let nn = acc.n_nodes;
         let nb = acc.bm_a.len();

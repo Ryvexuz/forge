@@ -424,7 +424,7 @@ pub fn dqs_skin_positions_into(
     if v_count >= 2048 && threads > 1 {
         let t = threads.min(8);
         let chunk = v_count.div_ceil(t);
-        std::thread::scope(|scope| {
+        threads::scope(|scope| {
             let mut rem = out.as_mut_slice();
             let mut off = 0usize;
             while off < v_count {

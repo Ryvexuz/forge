@@ -196,7 +196,7 @@ pub(crate) fn resample_to_project_rate(source: &[[f64; 2]], rate: u32) -> Vec<[i
         .min(frames.div_ceil(RESAMPLE_FRAMES_PER_THREAD));
     let mut out = vec![[0_i16; 2]; frames];
     let share = frames.div_ceil(threads);
-    std::thread::scope(|scope| {
+    threads::scope(|scope| {
         for (i, chunk) in out.chunks_mut(share).enumerate() {
             let at = &at;
             scope.spawn(move || {

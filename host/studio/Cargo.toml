@@ -18,6 +18,7 @@ game-runtime = { path = "../../domains/game/game-runtime" }
 level-screen = { path = "../../domains/game/level-screen" }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 studio-ui = { path = "../../platform/ui" }
+threads = { path = "../../core/threads" }
 
 [dev-dependencies]
 game-script = { path = "../../platform/game-script" }

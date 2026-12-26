@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Tier 0 std-only foundation crate for Broadsword: math, data structures, jobs, serialization, undo, plugin host, tracing and logging."
+description = "Tier 0 std-only foundation crate for Broadsword: math, data structures, serialization, undo, plugin host, tracing and logging."
 
 [dependencies]
 

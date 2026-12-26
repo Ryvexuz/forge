@@ -24,10 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
-use foundation::jobs::ThreadPool;
 use foundation::json::{JsonValue, parse_json, to_json_pretty};
 use foundation::native::validate_relative_path;
 use rkyv::{Archive, Deserialize, Serialize};
+use threads::Pool;
 
 pub use added::Additions;
 pub use gltf::{Gltf, json as gltf_json, relative_uri, resolve_uri};
@@ -835,7 +835,6 @@ impl Scan {
             entries.push(same.cloned());
         }
 
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
         let read = |(_, slot): &(usize, Mutex<Option<Entry>>)| {
             let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = slot.as_mut() {
@@ -846,7 +845,7 @@ impl Scan {
             to_read.iter().for_each(read);
         } else {
             // A panic is a bug in one format. It must not take the whole list down with it.
-            let _ = ThreadPool::new(workers).parallel_for(to_read.len(), |i| read(&to_read[i]));
+            let _ = Pool::beside().parallel_for(to_read.len(), |i| read(&to_read[i]));
         }
         let count = to_read.len();
         for (i, slot) in to_read {

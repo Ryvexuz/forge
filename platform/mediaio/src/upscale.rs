@@ -7,8 +7,8 @@
 //! - [`UpscaleAlgorithm::EdgeDirected`] (gradient structure-tensor anisotropic reconstruction)
 
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
-use foundation::jobs::ThreadPool;
 
 /// Supported faithful reconstruction upscaling algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,11 +371,6 @@ fn upscale_separable_region(
 
     let mut horiz = vec![0.0_f32; inter_rows * rw * 4];
     let workers = threads.max(1).min(inter_rows.max(rh).max(1));
-    let pool = if workers > 1 {
-        Some(ThreadPool::new(workers))
-    } else {
-        None
-    };
 
     // Pass 1: Horizontal resampling for required source rows only.
     let horiz_row_fn = |rel_row: usize, out_row: &mut [f32]| {
@@ -398,25 +393,8 @@ fn upscale_separable_region(
         }
     };
 
-    if let Some(ref p) = pool {
-        let horiz_ptr = horiz.as_mut_ptr() as usize;
-        let row_floats_out = rw * 4;
-        p.parallel_for(inter_rows, |rel_row| {
-            // SAFETY: Disjoint row slices of length `rw * 4`.
-            let out_row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (horiz_ptr as *mut f32).add(rel_row * row_floats_out),
-                    row_floats_out,
-                )
-            };
-            horiz_row_fn(rel_row, out_row);
-        })
+    each_row(&mut horiz, rw * 4, workers, horiz_row_fn)
         .map_err(|idx| UpscaleError::WorkerFailure(format!("horizontal pass panic at {idx}")))?;
-    } else {
-        for (rel_row, out_row) in horiz.chunks_exact_mut(rw * 4).enumerate() {
-            horiz_row_fn(rel_row, out_row);
-        }
-    }
 
     // Pass 2: Vertical resampling into `dst_region`.
     let vert_row_fn = |dy: usize, dst_row: &mut [f32]| {
@@ -440,27 +418,33 @@ fn upscale_separable_region(
         }
     };
 
-    if let Some(ref p) = pool {
-        let dst_ptr = dst_region.as_mut_ptr() as usize;
-        let row_floats_out = rw * 4;
-        p.parallel_for(rh, |dy| {
-            // SAFETY: Disjoint row slices of length `rw * 4`.
-            let dst_row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (dst_ptr as *mut f32).add(dy * row_floats_out),
-                    row_floats_out,
-                )
-            };
-            vert_row_fn(dy, dst_row);
-        })
-        .map_err(|idx| UpscaleError::WorkerFailure(format!("vertical pass panic at {idx}")))?;
-    } else {
-        for (dy, dst_row) in dst_region.chunks_exact_mut(rw * 4).enumerate() {
-            vert_row_fn(dy, dst_row);
-        }
-    }
+    each_row(dst_region, rw * 4, workers, vert_row_fn)
+        .map_err(|idx| UpscaleError::WorkerFailure(format!("vertical pass panic at {idx}")))
+}
 
-    Ok(())
+/// Fills every row of `out`, at most `workers` of them at the same time. If that panics, the first
+/// row of the part it happened in is the error.
+fn each_row(
+    out: &mut [f32],
+    row: usize,
+    workers: usize,
+    fill: impl Fn(usize, &mut [f32]) + Sync,
+) -> Result<(), usize> {
+    if workers < 2 {
+        for (y, out) in out.chunks_exact_mut(row).enumerate() {
+            fill(y, out);
+        }
+        return Ok(());
+    }
+    let share = (out.len() / row).div_ceil(workers);
+    let parts: Vec<_> = out.chunks_mut(share * row).map(Mutex::new).collect();
+    let done = threads::Pool::shared().parallel_for(parts.len(), |part| {
+        let mut out = parts[part].lock().unwrap_or_else(PoisonError::into_inner);
+        for (y, out) in out.chunks_exact_mut(row).enumerate() {
+            fill(part * share + y, out);
+        }
+    });
+    done.map_err(|part| part * share)
 }
 
 #[inline]
@@ -660,26 +644,6 @@ fn upscale_edge_directed_region(
     };
 
     let workers = threads.max(1).min(rh.max(1));
-    if workers > 1 {
-        let pool = ThreadPool::new(workers);
-        let dst_ptr = dst_region.as_mut_ptr() as usize;
-        let row_floats_out = rw * 4;
-        pool.parallel_for(rh, |dy| {
-            // SAFETY: Each worker owns a distinct output row `dy` (`dy < rh`) of `dst_region` and `parallel_for` joins before returning.
-            let dst_row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (dst_ptr as *mut f32).add(dy * row_floats_out),
-                    row_floats_out,
-                )
-            };
-            row_fn(dy, dst_row);
-        })
-        .map_err(|idx| UpscaleError::WorkerFailure(format!("edge-directed panic at {idx}")))?;
-    } else {
-        for (dy, dst_row) in dst_region.chunks_exact_mut(rw * 4).enumerate() {
-            row_fn(dy, dst_row);
-        }
-    }
-
-    Ok(())
+    each_row(dst_region, rw * 4, workers, row_fn)
+        .map_err(|idx| UpscaleError::WorkerFailure(format!("edge-directed panic at {idx}")))
 }

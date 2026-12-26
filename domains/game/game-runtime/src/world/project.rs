@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
@@ -16,11 +15,11 @@ use live_link::level_document::{
 };
 use minds::{MindDef, Plan};
 use sequence::{FileUse as SceneFile, Sequence, SequenceDef};
+use threads::Pool;
 
 use super::assets::Need;
 use super::bank::{LevelSoundBanks, SoundBank};
 use super::breaking::cook;
-use super::crew::Crew;
 use super::decals::LoadedDecal;
 use super::effects::LoadedEffect;
 use super::ground::Ground;
@@ -790,35 +789,10 @@ pub(super) fn graph_on(graph: &str, model: &str) -> String {
     format!("animation graph `{graph}` on model `{model}`")
 }
 
-/// Does something with every item, on several threads if there are several items.
+/// Does something with every item, on several threads if there are several items. As it may read
+/// files, the threads are those for loading.
 fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = Crew::default().size().min(items.len());
-    if threads < 2 {
-        return items.iter().map(work).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let turn = || {
-        let mut done = Vec::new();
-        while let index = next.fetch_add(1, Ordering::Relaxed)
-            && let Some(item) = items.get(index)
-        {
-            done.push((index, work(item)));
-        }
-        done
-    };
-    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..threads).map(|_| scope.spawn(turn)).collect();
-        let mut done = turn();
-        for other in others {
-            match other.join() {
-                Ok(more) => done.extend(more),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        done
-    });
-    done.sort_unstable_by_key(|(index, _)| *index);
-    done.into_iter().map(|(_, result)| result).collect()
+    Pool::beside().each(items.len(), |index| work(&items[index]))
 }
 
 impl Project {

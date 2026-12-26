@@ -74,6 +74,7 @@ name = "adaptive-geom"
 version = "0.1.0"
 dependencies = [
  "meshopt",
+ "threads",
 ]
 
 [[package]]
@@ -160,6 +161,7 @@ dependencies = [
  "clip-pack",
  "foundation",
  "scene",
+ "threads",
 ]
 
 [[package]]
@@ -202,6 +204,7 @@ dependencies = [
  "foundation",
  "lz4_flex",
  "rkyv",
+ "threads",
 ]
 
 [[package]]
@@ -564,6 +567,7 @@ name = "cam"
 version = "0.1.0"
 dependencies = [
  "brep-kernel",
+ "threads",
 ]
 
 [[package]]
@@ -653,6 +657,7 @@ name = "color"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "threads",
 ]
 
 [[package]]
@@ -672,6 +677,7 @@ dependencies = [
  "foundation",
  "mediaio",
  "nodegraph",
+ "threads",
 ]
 
 [[package]]
@@ -753,6 +759,7 @@ dependencies = [
  "foundation",
  "libm",
  "numerics",
+ "threads",
 ]
 
 [[package]]
@@ -935,6 +942,7 @@ dependencies = [
  "studio-render",
  "text",
  "texture-author",
+ "threads",
  "timeline",
  "vector2d",
  "window-input",
@@ -955,6 +963,7 @@ dependencies = [
  "foundation",
  "game-physics",
  "mesh-kernel",
+ "threads",
 ]
 
 [[package]]
@@ -1400,6 +1409,7 @@ version = "0.1.0"
 dependencies = [
  "foundation",
  "numerics",
+ "threads",
 ]
 
 [[package]]
@@ -1431,6 +1441,9 @@ dependencies = [
 [[package]]
 name = "fluids"
 version = "0.1.0"
+dependencies = [
+ "threads",
+]
 
 [[package]]
 name = "fnv"
@@ -1545,6 +1558,7 @@ dependencies = [
  "live-link",
  "minds",
  "sequence",
+ "threads",
  "vfx",
  "viewport-tools",
 ]
@@ -1566,7 +1580,7 @@ version = "0.1.0"
 dependencies = [
  "foundation",
  "rapier3d",
- "rayon",
+ "threads",
 ]
 
 [[package]]
@@ -1594,6 +1608,7 @@ dependencies = [
  "scene",
  "sequence",
  "text",
+ "threads",
  "vfx",
  "window-input",
  "words",
@@ -1775,6 +1790,7 @@ name = "gis-core"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "threads",
 ]
 
 [[package]]
@@ -1916,6 +1932,7 @@ dependencies = [
  "numerics",
  "pollster 0.4.0",
  "scene",
+ "threads",
  "wgpu",
 ]
 
@@ -2292,6 +2309,7 @@ dependencies = [
  "asset-db",
  "foundation",
  "lz4_flex",
+ "threads",
 ]
 
 [[package]]
@@ -2398,6 +2416,7 @@ dependencies = [
  "foundation",
  "jpeg-encoder",
  "png",
+ "threads",
  "zune-jpeg",
 ]
 
@@ -2726,8 +2745,8 @@ dependencies = [
  "foundation",
  "glam 0.33.12",
  "libm",
- "rayon",
  "rerecast",
+ "threads",
 ]
 
 [[package]]
@@ -3123,6 +3142,7 @@ dependencies = [
  "gpu",
  "mediaio",
  "scene",
+ "threads",
 ]
 
 [[package]]
@@ -3382,6 +3402,7 @@ dependencies = [
  "mediaio",
  "preview-stage",
  "studio-ui",
+ "threads",
  "vfx",
  "viewport-tools",
  "words",
@@ -3551,6 +3572,7 @@ dependencies = [
  "bytemuck",
  "gpu",
  "pollster 0.4.0",
+ "threads",
  "wgpu",
 ]
 
@@ -4218,6 +4240,7 @@ dependencies = [
  "numerics",
  "rigid-body",
  "scene",
+ "threads",
 ]
 
 [[package]]
@@ -4325,6 +4348,7 @@ dependencies = [
  "level-screen",
  "rfd",
  "studio-ui",
+ "threads",
  "window-input",
 ]
 
@@ -4356,6 +4380,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "threads",
  "ttf-parser",
  "window-input",
 ]
@@ -4574,6 +4599,7 @@ dependencies = [
  "mediaio",
  "png",
  "scene",
+ "threads",
 ]
 
 [[package]]
@@ -4624,6 +4650,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "threads"
+version = "0.1.0"
+dependencies = [
+ "num_cpus",
+ "rayon",
 ]
 
 [[package]]

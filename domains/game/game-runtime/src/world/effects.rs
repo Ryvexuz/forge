@@ -11,6 +11,7 @@ use foundation::vec::Vec3;
 use game_physics::Mesh;
 use game_script::{EffectChange, EffectRequest, EntityId, Ray};
 use live_link::level_document::{self, Collider};
+use threads::Pool;
 use vfx::{Air, Effect, EffectDef, Place, Running, Solid, Tuning};
 
 use super::bodies::Bodies;
@@ -283,7 +284,7 @@ impl Surroundings {
         around: &GroundAround,
         mesh: impl Fn(&str) -> Option<&'m Arc<Mesh>>,
     ) -> Result<Self, String> {
-        let mut bodies = Bodies::new(Vec3::ZERO, 0)?;
+        let mut bodies = Bodies::new(Vec3::ZERO, 0, Pool::shared())?;
         if let Some(ground) = ground {
             bodies.add_ground(TERRAIN_ENTITY, ground)?;
         } else {

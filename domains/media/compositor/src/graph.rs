@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
 use color::{ColorPipeline, ColorPipelineSpec};
-use foundation::jobs::ThreadPool;
+use threads::Pool;
 
 use crate::grade::{
     ColorWheelsGrade, Lut3DInterpolation, Lut3DSource, apply_color_grade, apply_color_pipeline,
@@ -401,24 +401,15 @@ impl CompGraph {
         self.eval_fused_inner(root, None)
     }
 
-    /// Parallel variant of [`CompGraph::eval_fused`] executing independent fused tiles on `pool`
-    /// via `foundation::jobs`.
+    /// Parallel variant of [`CompGraph::eval_fused`] executing independent fused tiles on `pool`.
     ///
     /// Output pixels are bit-exact across 1 and N workers because each tile computes identical
     /// floating-point operations into disjoint frame bands or stack tile buffers.
-    pub fn eval_fused_with_pool(
-        &self,
-        root: NodeId,
-        pool: &ThreadPool,
-    ) -> Result<ImageRgba, GraphError> {
+    pub fn eval_fused_with_pool(&self, root: NodeId, pool: &Pool) -> Result<ImageRgba, GraphError> {
         self.eval_fused_inner(root, Some(pool))
     }
 
-    fn eval_fused_inner(
-        &self,
-        root: NodeId,
-        pool: Option<&ThreadPool>,
-    ) -> Result<ImageRgba, GraphError> {
+    fn eval_fused_inner(&self, root: NodeId, pool: Option<&Pool>) -> Result<ImageRgba, GraphError> {
         let plan = FusedPlan::compile(&self.nodes, root)?;
         if plan.has_unfused_op || plan.path_ops > 256 || plan.max_transform_depth > 8 {
             return self.eval_unfused_readonly(root);
@@ -439,9 +430,9 @@ impl CompGraph {
         let total_tiles = tiles_x * tiles_y;
 
         match pool {
-            Some(p) if p.worker_count() > 1 && total_tiles > 1 => {
+            Some(p) if p.size() > 1 && total_tiles > 1 => {
                 let first_err: Mutex<Option<(usize, GraphError)>> = Mutex::new(None);
-                if tiles_y >= p.worker_count() {
+                if tiles_y >= p.size() {
                     let bands: Vec<Mutex<&mut [[f32; 4]]>> =
                         pixels.chunks_mut(tile_dim * w).map(Mutex::new).collect();
                     let plan_ref = &plan;
@@ -552,13 +543,13 @@ impl CompGraph {
     }
 
     /// Parallel variant of [`CompGraph::eval_fused_rgba8`] executing independent `32x32` fused
-    /// tiles on `pool` via `foundation::jobs`.
+    /// tiles on `pool`.
     ///
     /// Output pixels are bit-exact across 1 and N workers.
     pub fn eval_fused_rgba8_with_pool(
         &self,
         root: NodeId,
-        pool: &ThreadPool,
+        pool: &Pool,
     ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
         self.eval_fused_rgba8_inner(root, Some(pool))
     }
@@ -566,7 +557,7 @@ impl CompGraph {
     fn eval_fused_rgba8_inner(
         &self,
         root: NodeId,
-        pool: Option<&ThreadPool>,
+        pool: Option<&Pool>,
     ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
         let plan = FusedPlan::compile(&self.nodes, root)?;
         if plan.has_unfused_op || plan.path_ops > 256 || plan.max_transform_depth > 8 {
@@ -585,9 +576,9 @@ impl CompGraph {
         let total_tiles = tiles_x * tiles_y;
 
         match pool {
-            Some(p) if p.worker_count() > 1 && total_tiles > 1 => {
+            Some(p) if p.size() > 1 && total_tiles > 1 => {
                 let first_err: Mutex<Option<(usize, GraphError)>> = Mutex::new(None);
-                if tiles_y >= p.worker_count() {
+                if tiles_y >= p.size() {
                     let bands: Vec<Mutex<&mut [[u8; 4]]>> =
                         out.chunks_mut(32 * w).map(Mutex::new).collect();
                     let plan_ref = &plan;

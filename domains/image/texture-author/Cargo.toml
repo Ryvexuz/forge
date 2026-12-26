@@ -11,6 +11,7 @@ png.workspace = true
 foundation = { path = "../../../core/foundation" }
 mediaio = { path = "../../../platform/mediaio" }
 scene = { path = "../../../core/scene" }
+threads = { path = "../../../core/threads" }
 
 [dev-dependencies]
 

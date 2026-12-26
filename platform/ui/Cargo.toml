@@ -15,6 +15,7 @@ gpu = { path = "../gpu" }
 png = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+threads = { path = "../../core/threads" }
 ttf-parser = { workspace = true }
 window-input = { path = "../window-input" }
 

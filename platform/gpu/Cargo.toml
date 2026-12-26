@@ -11,6 +11,7 @@ mediaio = { path = "../mediaio" }
 numerics = { path = "../../core/numerics", features = ["nedo"] }
 pollster = { workspace = true }
 scene = { path = "../../core/scene" }
+threads = { path = "../../core/threads" }
 wgpu = { workspace = true }
 
 [dev-dependencies]

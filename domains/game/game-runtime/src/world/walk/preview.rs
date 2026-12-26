@@ -13,6 +13,7 @@ use live_link::level_document::{
     Body, Collider, LevelDocument, NavLink, NavSize, NavVolume, ResolvedEntity, Shape, Terrain,
 };
 use navigation::NavMesh;
+use threads::Pool;
 
 use super::super::ground::Ground;
 use super::super::map::Cell;
@@ -43,7 +44,7 @@ struct Part {
 /// start counts, also in a level that is played in parts, but large ground only around a place.
 #[derive(Default)]
 pub struct NavPreview {
-    threads: usize,
+    pool: Pool,
     sizes: Vec<NavSize>,
     areas: BTreeMap<String, u8>,
     meshes: Vec<NavMesh>,
@@ -57,10 +58,10 @@ pub struct NavPreview {
 }
 
 impl NavPreview {
-    /// `threads` is how many build tiles at a time.
-    pub fn new(threads: usize) -> Self {
+    /// `pool` builds the tiles.
+    pub fn new(pool: Pool) -> Self {
         Self {
-            threads,
+            pool,
             ..Self::default()
         }
     }
@@ -86,7 +87,7 @@ impl NavPreview {
         if level.world.navigation != self.sizes || areas != self.areas {
             self.sizes = level.world.navigation.clone();
             self.areas = areas;
-            self.meshes = meshes(&self.sizes, self.threads)?;
+            self.meshes = meshes(&self.sizes, &self.pool)?;
             self.parts.clear();
             self.terrain = None;
             self.raster = None;
@@ -341,7 +342,7 @@ mod tests {
     #[test]
     fn the_surface_follows_the_level_through_changes() {
         let mut level = level();
-        let mut preview = NavPreview::new(2);
+        let mut preview = NavPreview::new(Pool::new(2));
         let update = |preview: &mut NavPreview, level: &LevelDocument| {
             preview.update(level, Vec3::ZERO, |_| None).unwrap();
         };
@@ -393,7 +394,7 @@ mod tests {
             bytes: 1,
         };
         level.assets.insert("wide".to_owned(), file);
-        let mut preview = NavPreview::new(4);
+        let mut preview = NavPreview::new(Pool::new(4));
         let mut update = |level: &LevelDocument, x: f32| {
             let near = Vec3::new(x, 0.0, 0.0);
             preview.update(level, near, |_| None).unwrap();

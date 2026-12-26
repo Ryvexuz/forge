@@ -155,7 +155,7 @@ pub fn encode_lut3d_rgba8_parallel(
     let rows_per_chunk = (height as usize).div_ceil(threads).max(1);
     let is_srgb = lut.is_display_srgb;
 
-    std::thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut src = hdr_rgba32f;
         let mut dst = out.as_mut_slice();
         while !src.is_empty() {
@@ -283,7 +283,7 @@ pub fn apply_khronos_hdr_to_rgba8_parallel(
     let rows_per_chunk = (height as usize).div_ceil(threads).max(1);
     let exp = f64::from(exposure_scale);
 
-    std::thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut src = hdr_rgba32f;
         let mut dst = out.as_mut_slice();
         while !src.is_empty() {

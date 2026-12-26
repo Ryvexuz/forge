@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use foundation::vec::Vec3;
 use game_runtime::world::{Mesh, NavDrawing, NavPreview};
 use live_link::level_document::LevelDocument;
+use threads::Pool;
 
 use super::Session;
 
@@ -139,16 +140,16 @@ impl SurfaceView {
 fn start() -> Worker {
     let (jobs, todo) = channel::<Job>();
     let (send, done) = channel();
-    let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 2).clamp(1, 4));
     // It ends once the sender of jobs is gone.
-    std::thread::spawn(move || {
-        let mut preview = NavPreview::new(threads);
+    let thread = threads::spawn_beside("navigation preview", move || {
+        let mut preview = NavPreview::new(Pool::shared());
         while let Ok(job) = todo.recv() {
             if send.send(build(&mut preview, &job)).is_err() {
                 break;
             }
         }
     });
+    thread.expect("a thread for navigation");
     Worker { jobs, done }
 }
 

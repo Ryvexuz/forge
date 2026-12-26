@@ -42,6 +42,7 @@ use super::map::{Area, Cell, cell_of};
 use super::plants::{self, Grove};
 use super::solid::lots;
 use super::state::{STEP, TERRAIN_ENTITY, World};
+use threads::Pool;
 
 /// The polygons that the ways scripts wait for may look at in one step, all together.
 const ASKED_PER_STEP: usize = 2048;
@@ -287,7 +288,6 @@ pub(super) struct Walk {
     events: Vec<(EntityId, WalkEvent)>,
     asked: Asked,
     steps: u32,
-    threads: usize,
 }
 
 impl std::fmt::Debug for Walk {
@@ -305,19 +305,19 @@ fn shape_of(size: &NavSize) -> AgentShape {
     }
 }
 
-fn settings_of(size: &NavSize, threads: usize) -> BuildSettings {
+fn settings_of(size: &NavSize, pool: Pool) -> BuildSettings {
     BuildSettings {
         cell_size: size.cell_size(),
-        threads,
+        pool,
         ..BuildSettings::default()
     }
 }
 
-fn meshes(sizes: &[NavSize], threads: usize) -> Result<Vec<NavMesh>, String> {
+fn meshes(sizes: &[NavSize], pool: &Pool) -> Result<Vec<NavMesh>, String> {
     sizes
         .iter()
         .map(|size| {
-            NavMesh::new(shape_of(size), settings_of(size, threads))
+            NavMesh::new(shape_of(size), settings_of(size, pool.clone()))
                 .map_err(|e| format!("navigation: {e}"))
         })
         .collect()
@@ -370,11 +370,11 @@ fn apply(meshes: &mut [NavMesh], change: &Change) -> Result<(), String> {
 /// The whole of a level at once.
 fn whole(
     sizes: &[NavSize],
-    threads: usize,
+    pool: Pool,
     changes: Vec<Change>,
     terrain: Option<Ground>,
 ) -> Result<Vec<NavMesh>, String> {
-    let mut meshes = meshes(sizes, threads)?;
+    let mut meshes = meshes(sizes, &pool)?;
     if let Some(terrain) = terrain {
         let geometry = Arc::new(ground::terrain(&terrain, None));
         apply(&mut meshes, &Change::Source(TERRAIN_ENTITY, Some(geometry)))?;
@@ -410,13 +410,10 @@ fn across(a: Vec3, b: Vec3) -> f32 {
 }
 
 impl Walk {
-    pub fn new(document: &LevelDocument, threads: usize) -> Self {
+    pub fn new(document: &LevelDocument, pool: Pool) -> Self {
         let sizes = document.world.navigation.clone();
         if sizes.is_empty() {
-            return Self {
-                threads,
-                ..Self::default()
-            };
+            return Self::default();
         }
         let (areas, filter) = areas_of(&document.world);
         Self {
@@ -425,17 +422,12 @@ impl Walk {
             areas,
             filter,
             crowd: Some(Crowd::new(CrowdSettings {
-                threads,
+                pool,
                 ..CrowdSettings::default()
             })),
             cell: document.world.parts.map(|parts| parts.cell),
-            threads,
             ..Self::default()
         }
-    }
-
-    pub fn threads(&self) -> usize {
-        self.threads
     }
 
     fn off(&self) -> bool {
@@ -567,10 +559,10 @@ impl World {
         if let (Some(land), Some(terrain)) = (&self.level.land, &self.level.document.terrain) {
             self.walk.wide = Some(Wide::new(land.clone(), terrain.size));
         }
-        let (sizes, threads) = (self.walk.sizes.clone(), self.walk.threads);
+        let (sizes, pool) = (self.walk.sizes.clone(), self.pool.clone());
         if self.walk.cell.is_some() {
             self.walk.terrain = self.level.ground.clone().map(Arc::new);
-            let mut meshes = meshes(&sizes, threads)?;
+            let mut meshes = meshes(&sizes, &pool)?;
             for change in &changes {
                 apply(&mut meshes, change)?;
             }
@@ -584,10 +576,10 @@ impl World {
             }
         }
         self.walk.surfaces = if self.stream.is_smooth() {
-            let work = move || whole(&sizes, threads, changes, terrain);
+            let work = move || whole(&sizes, pool, changes, terrain);
             Surfaces::Building(self.crew.run(work), Vec::new())
         } else {
-            Surfaces::Ready(whole(&sizes, threads, changes, terrain)?, None)
+            Surfaces::Ready(whole(&sizes, pool, changes, terrain)?, None)
         };
         Ok(())
     }

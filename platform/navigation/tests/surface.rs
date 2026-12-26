@@ -11,6 +11,7 @@ use navigation::{
     AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, NavMesh, PathError, PathQuery,
     Volume,
 };
+use threads::Pool;
 
 #[test]
 fn the_way_around_a_box_has_the_shortest_length() {
@@ -513,16 +514,16 @@ fn the_number_of_threads_changes_no_byte_of_the_surface() {
         let (x, z) = (f32::from(i * 17 % 44) + 1.0, f32::from(i * 29 % 44) + 1.0);
         solid(&mut geometry, v(x, 0.0, z), v(x + 1.3, 1.0, z + 0.7));
     }
-    let bytes = |threads| {
+    let bytes = |pool| {
         let settings = BuildSettings {
-            threads,
+            pool,
             ..BuildSettings::default()
         };
         build_with(geometry.clone(), AgentShape::default(), settings).to_bytes()
     };
-    let one = bytes(1);
-    assert_eq!(one, bytes(4));
-    assert_eq!(one, bytes(1));
+    let one = bytes(Pool::one());
+    assert_eq!(one, bytes(Pool::new(4)));
+    assert_eq!(one, bytes(Pool::one()));
 }
 
 #[test]
@@ -541,7 +542,7 @@ fn a_saved_surface_answers_like_the_one_that_was_saved() {
     mesh.set_link_enabled(5, false);
     let bytes = mesh.to_bytes();
 
-    let mut loaded = NavMesh::from_bytes(&bytes, 1).unwrap();
+    let mut loaded = NavMesh::from_bytes(&bytes, Pool::one()).unwrap();
     assert_eq!(loaded.to_bytes(), bytes);
     assert_eq!(loaded.polygon_count(), mesh.polygon_count());
     let (from, to) = (v(2.0, 0.0, 15.0), v(38.0, 0.0, 15.0));
@@ -554,7 +555,8 @@ fn a_saved_surface_answers_like_the_one_that_was_saved() {
     assert_eq!((report.built, report.removed), (0, 0), "{report:?}");
     assert!(report.unchanged > 0);
 
-    let refused = |bytes: &[u8]| matches!(NavMesh::from_bytes(bytes, 1), Err(Error::Load(_)));
+    let refused =
+        |bytes: &[u8]| matches!(NavMesh::from_bytes(bytes, Pool::one()), Err(Error::Load(_)));
     assert!(refused(b""));
     assert!(refused(b"FGNV"));
     assert!(refused(&bytes[..bytes.len() - 1]));
@@ -584,7 +586,7 @@ fn contents_that_lie_are_refused_even_with_a_right_checksum() {
         damaged[at..at + 4].fill(0xff);
         let digest = foundation::sha256::sha256(&damaged);
         damaged.extend_from_slice(&digest);
-        if let Ok(mesh) = NavMesh::from_bytes(&damaged, 1) {
+        if let Ok(mesh) = NavMesh::from_bytes(&damaged, Pool::one()) {
             let _ = mesh.find_path(v(1.0, 0.0, 1.0), v(7.0, 0.0, 7.0), &Filter::default());
         } else {
             refused += 1;

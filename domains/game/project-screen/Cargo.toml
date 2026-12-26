@@ -21,6 +21,7 @@ live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
 preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
+threads = { path = "../../../core/threads" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 words = { path = "../../../platform/words" }

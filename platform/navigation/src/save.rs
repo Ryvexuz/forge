@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use foundation::sha256::sha256;
 use foundation::vec::Vec3;
+use threads::Pool;
 
 use crate::mesh::NavMesh;
 use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
@@ -92,7 +93,7 @@ impl NavMesh {
         out.0.extend_from_slice(MAGIC);
         out.u32(VERSION);
         out.u64(0);
-        let (shape, settings) = (self.shape, self.settings);
+        let (shape, settings) = (self.shape, &self.settings);
         for value in [shape.radius, shape.height, shape.max_climb, shape.max_slope] {
             out.f32(value);
         }
@@ -157,9 +158,9 @@ impl NavMesh {
         out.0
     }
 
-    /// A surface saved by [`NavMesh::to_bytes`], built by `threads` threads
-    /// from then on.
-    pub fn from_bytes(bytes: &[u8], threads: usize) -> Result<Self, Error> {
+    /// A surface saved by [`NavMesh::to_bytes`], built by `pool` from then
+    /// on.
+    pub fn from_bytes(bytes: &[u8], pool: Pool) -> Result<Self, Error> {
         if bytes.len() < HEADER + DIGEST || &bytes[..4] != MAGIC {
             return Err(Error::Load("this is not a saved surface"));
         }
@@ -188,7 +189,7 @@ impl NavMesh {
             max_simplification_error: input.f32()?,
             detail_sample_distance: input.f32()?,
             detail_max_error: input.f32()?,
-            threads,
+            pool,
         };
         let mut mesh = NavMesh::new(shape, settings)?;
         let mut coords = BTreeSet::new();

@@ -3,10 +3,10 @@
 use crate::config::FemConfig;
 use crate::mesh::{TetMesh, Vec3, tet_det6};
 use crate::solver::{CsrBuilder, CsrMatrix, SolverError};
-use foundation::jobs::ThreadPool;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
+use threads::Pool;
 
 mod pressure;
 pub use pressure::{PressureLoadError, pressure_traction_faces};
@@ -17,12 +17,7 @@ pub use pressure::{PressureLoadError, pressure_traction_faces};
 pub const PARALLEL_ELEMENT_THRESHOLD: usize = 256;
 
 fn default_worker_count() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-}
-
-fn default_pool() -> &'static ThreadPool {
-    static POOL: OnceLock<ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| ThreadPool::new(default_worker_count()))
+    Pool::shared().size()
 }
 
 type ChunkSlot<T> = Mutex<Option<Result<Vec<T>, SolverError>>>;
@@ -60,29 +55,18 @@ where
 
     let ranges = element_chunk_ranges(n_elems, workers);
     let num_chunks = ranges.len();
-    let effective_workers = workers.min(num_chunks);
     let slots: Vec<ChunkSlot<T>> = (0..num_chunks).map(|_| Mutex::new(None)).collect();
 
-    let run_on_pool = |pool: &ThreadPool| -> Result<(), SolverError> {
-        let run_res = pool.parallel_for(num_chunks, |chunk_idx| {
-            let res = compute_chunk(ranges[chunk_idx].clone());
-            *slots[chunk_idx]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(res);
-        });
-        if run_res.is_err() {
-            return Err(SolverError::InvalidInput(
-                "element stiffness worker panicked",
-            ));
-        }
-        Ok(())
-    };
-
-    if effective_workers == default_worker_count() {
-        run_on_pool(default_pool())?;
-    } else {
-        let pool = ThreadPool::new(effective_workers);
-        run_on_pool(&pool)?;
+    let run_res = Pool::shared().parallel_for(num_chunks, |chunk_idx| {
+        let res = compute_chunk(ranges[chunk_idx].clone());
+        *slots[chunk_idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(res);
+    });
+    if run_res.is_err() {
+        return Err(SolverError::InvalidInput(
+            "element stiffness worker panicked",
+        ));
     }
 
     let mut chunks = Vec::with_capacity(num_chunks);

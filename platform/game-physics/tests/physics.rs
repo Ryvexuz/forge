@@ -6,6 +6,7 @@ use common::*;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_physics::*;
+use threads::Pool;
 
 fn at(w: &World, id: Id) -> Vec3 {
     w.body(id).unwrap().transform.translation
@@ -860,7 +861,7 @@ fn bad_input_is_refused() {
 /// Boxes, balls, ropes, a vehicle and a character all interacting.
 fn busy(threads: usize) -> u64 {
     let mut w = World::new(Config {
-        threads,
+        pool: Pool::new(threads),
         ..Config::default()
     })
     .unwrap();

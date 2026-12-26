@@ -23,6 +23,7 @@ foundation = { path = "../../../core/foundation" }
 gpu = { path = "../../../platform/gpu" }
 mediaio = { path = "../../../platform/mediaio" }
 scene = { path = "../../../core/scene" }
+threads = { path = "../../../core/threads" }
 
 [dev-dependencies]
 

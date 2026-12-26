@@ -6,6 +6,7 @@ use common::*;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_physics::*;
+use threads::Pool;
 
 const HERO: Id = 5;
 
@@ -545,7 +546,7 @@ fn two_characters_walking_into_each_other_stop_without_passing() {
 fn a_crowd_does_the_same_on_any_number_of_threads() {
     let crowd = |threads: usize| {
         let mut w = World::new(Config {
-            threads,
+            pool: Pool::new(threads),
             ..Config::default()
         })
         .unwrap();

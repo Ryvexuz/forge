@@ -18,6 +18,7 @@ use rapier3d::parry::shape::Capsule;
 use rapier3d::prelude::*;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use threads::prelude::*;
 
 /// Characters touch what is this close, in metres. They keep [`SKIN`] to it.
 const TOUCH: f32 = 2.0 * SKIN;
@@ -275,18 +276,14 @@ impl World {
         Ok(())
     }
 
-    /// Calls `work` for every character, on the solver's threads if there are
-    /// several, and returns the results in id order.
+    /// Calls `work` for every character, on several threads if there are many,
+    /// and returns the results in id order.
     fn for_characters<T: Send>(&self, work: impl Fn(Id, &Character) -> T + Sync) -> Vec<T> {
-        #[cfg(feature = "parallel")]
-        if self.config.threads > 1
-            && self.characters.len() > 16
-            && let Some(pool) = self.rapier.thread_pool()
-        {
-            use rayon::prelude::*;
+        let pool = &self.config.pool;
+        if self.characters.len() > 16 && pool.size() > 1 {
             let all: Vec<(Id, &Character)> =
                 self.characters.iter().map(|(&id, c)| (id, c)).collect();
-            return pool.install(|| all.par_iter().map(|&(id, c)| work(id, c)).collect());
+            return pool.run(|| all.par_iter().map(|&(id, c)| work(id, c)).collect());
         }
         self.characters.iter().map(|(&id, c)| work(id, c)).collect()
     }

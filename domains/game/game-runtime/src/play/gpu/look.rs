@@ -34,21 +34,13 @@ pub(super) const MARKER: u32 = 9;
 pub(super) fn textures() -> Vec<Texture> {
     static MADE: OnceLock<Vec<Texture>> = OnceLock::new();
     let make = || {
-        std::thread::scope(|scope| {
-            [
-                Texture::turf,
-                Texture::rock,
-                Texture::snow,
-                Texture::cracked,
-            ]
-            .map(|make| scope.spawn(move || make(TEXTURE_SIZE)))
-            .into_iter()
-            .map(|job| {
-                job.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-        })
+        let kinds = [
+            Texture::turf,
+            Texture::rock,
+            Texture::snow,
+            Texture::cracked,
+        ];
+        threads::each(kinds.len(), |kind| kinds[kind](TEXTURE_SIZE))
     };
     MADE.get_or_init(make).clone()
 }

@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use foundation::dynlib::DynLib;
-use foundation::jobs::ThreadPool;
 use foundation::native::{NativeLib, NativeLocator};
 
 /// Verified upstream `RenderKit/oidn` release metadata (Apache-2.0, zero GPL).
@@ -522,11 +521,7 @@ impl ImageDenoiser for JointATrousDenoiser {
         // Step 3: Multi-pass Feature-Guided Joint À-Trous Wavelet filter.
         const KERNEL_1D: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
         let iters = self.config.iterations.clamp(1, 6);
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(h.max(1));
-        let pool = ThreadPool::new(workers);
+        let pool = threads::Pool::shared();
 
         let mut next_rgb = vec![[0.0_f32; 3]; pixels];
         let mut next_var = vec![0.0_f32; pixels];
@@ -1390,7 +1385,7 @@ pub fn restore_detail_over_oidn(
         .min(h.max(1));
     let rows_per_chunk = h.div_ceil(thread_count);
 
-    std::thread::scope(|scope| {
+    threads::scope(|scope| {
         for (chunk_idx, out_chunk) in oidn_rgba32f.chunks_mut(rows_per_chunk * w * 4).enumerate() {
             let y_start = chunk_idx * rows_per_chunk;
             let chunk_rows = out_chunk.len() / (w * 4);

@@ -327,7 +327,7 @@ fn a_level_shows_its_large_ground() {
     // Red to the left of the middle, and blue to the right. The colours are in the level.
     let half = 8 * TILE / 2;
     let path = folder.0.join("wide.land");
-    Land::build(&path, 8, 2, 2, |column, _, to| {
+    Land::build(&path, 8, 2, |column, _, to| {
         if column > half {
             to.shares.copy_from_slice(&[0, 255]);
         }

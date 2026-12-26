@@ -290,7 +290,7 @@ where
     let row_rgb = (w as usize) * 3;
     let row_s = w as usize;
 
-    thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut a_rest = albedo.as_mut_slice();
         let mut n_rest = normal.as_mut_slice();
         let mut r_rest = roughness.as_mut_slice();
@@ -357,7 +357,7 @@ where
     let row_rgb = (w as usize) * 3;
     let row_s = w as usize;
 
-    thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut a_rest = albedo.as_mut_slice();
         let mut n_rest = normal.as_mut_slice();
         let mut r_rest = roughness.as_mut_slice();
@@ -409,7 +409,7 @@ where
     let rows_per_chunk = (h as usize).div_ceil(num_threads.max(1)).max(1);
     let row_rgb = (w as usize) * 3;
 
-    thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut a_rest = albedo.as_mut_slice();
         let mut y_start = 0_u32;
 

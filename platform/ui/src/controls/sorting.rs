@@ -72,7 +72,7 @@ impl Sorting {
         let threads = if rows < ALONE {
             1
         } else {
-            std::thread::available_parallelism().map_or(1, usize::from)
+            threads::Pool::shared().size() + 1
         };
         loop {
             if self.run >= rows.max(1) {
@@ -114,7 +114,7 @@ impl Sorting {
             if threads == 1 {
                 worker();
             } else {
-                std::thread::scope(|scope| {
+                threads::scope(|scope| {
                     for _ in 1..threads {
                         scope.spawn(worker);
                     }

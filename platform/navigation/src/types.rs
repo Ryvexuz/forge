@@ -3,6 +3,7 @@
 use std::fmt;
 
 use foundation::vec::Vec3;
+use threads::Pool;
 
 /// Coordinates further from the origin than this are refused: beyond it a
 /// `f32` cannot tell two points a centimetre apart.
@@ -37,7 +38,7 @@ impl Default for AgentShape {
 }
 
 /// How finely a surface is built.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BuildSettings {
     /// Width of the voxels, along x and z. The surface keeps an agent's radius to
     /// walls; at a corner its straight edges can cut up to 1.5 voxels into it.
@@ -60,8 +61,8 @@ pub struct BuildSettings {
     pub detail_sample_distance: f32,
     /// How far the surface may stray from the voxels, in metres.
     pub detail_max_error: f32,
-    /// Threads that build tiles. The result does not depend on it.
-    pub threads: usize,
+    /// Who builds tiles. The result does not depend on it.
+    pub pool: Pool,
 }
 
 impl Default for BuildSettings {
@@ -76,7 +77,7 @@ impl Default for BuildSettings {
             max_simplification_error: 1.3,
             detail_sample_distance: 1.2,
             detail_max_error: 0.1,
-            threads: 1,
+            pool: Pool::one(),
         }
     }
 }

@@ -12,6 +12,7 @@ use game_physics::{
 };
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit, Shove};
 use live_link::level_document::{Body, Collider, Falling, Shape};
+use threads::Pool;
 
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline, Whole};
 use super::carry::pace;
@@ -63,20 +64,14 @@ impl std::fmt::Debug for Bodies {
     }
 }
 
-/// Threads that step the physics: half of the computer's, which leaves the rest to drawing and
-/// walkers, and no more than six, past which a large pile gains little. The game is the same with
-/// any number.
-fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |all| (all.get() / 2).clamp(1, 6))
-}
-
 impl Bodies {
-    /// `room` is how many there will be, as far as anybody knows.
-    pub fn new(gravity: Vec3, room: usize) -> Result<Self, String> {
+    /// `room` is how many there will be, as far as anybody knows. The game is the same on any
+    /// `pool`.
+    pub fn new(gravity: Vec3, room: usize, pool: Pool) -> Result<Self, String> {
         let mut config = Config {
             gravity,
             room,
-            threads: threads(),
+            pool,
             ..Config::default()
         };
         config.layers.set(CRUMBS, CHARACTERS, false);

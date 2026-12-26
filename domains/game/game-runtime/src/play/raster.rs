@@ -46,7 +46,7 @@ fn draw_rows(
         render(0, buf, depth);
         return;
     }
-    std::thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut bands = buf[..w * h * 4]
             .chunks_mut(rows * w * 4)
             .zip(depth.chunks_mut(rows * w))

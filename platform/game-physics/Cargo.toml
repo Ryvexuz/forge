@@ -9,12 +9,12 @@ description = "Rigid-body simulation for games: bodies, sensors, contact events,
 [dependencies]
 foundation = { path = "../../core/foundation" }
 rapier3d = { workspace = true }
-rayon = { version = "1", optional = true }
+threads = { path = "../../core/threads" }
 
 [features]
 default = ["parallel"]
 # Solve on several threads. The result does not depend on the thread count.
-parallel = ["dep:rayon", "rapier3d/parallel"]
+parallel = ["rapier3d/parallel"]
 # Bit-identical results across platforms, at some cost in speed.
 cross-platform-determinism = ["rapier3d/enhanced-determinism"]
 

@@ -335,10 +335,12 @@ impl Previews {
     fn start(&self, results: &Sender<Made>) -> JoinHandle<()> {
         for _ in 0..READERS {
             let (shared, results) = (self.shared.clone(), results.clone());
-            std::thread::spawn(move || read_files(&shared, &results));
+            let read = move || read_files(&shared, &results);
+            threads::spawn_beside("preview files", read).expect("a thread for files");
         }
         let (shared, results) = (self.shared.clone(), results.clone());
-        std::thread::spawn(move || draw_files(&shared, &results))
+        let draw = move || draw_files(&shared, &results);
+        threads::spawn_beside("previews", draw).expect("a thread for previews")
     }
 
     /// Take over finished pictures, a few in each frame.

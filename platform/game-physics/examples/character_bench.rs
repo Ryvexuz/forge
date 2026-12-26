@@ -4,6 +4,7 @@
 use foundation::vec::Vec3;
 use game_physics::{BodySpec, BodyType, CharacterSpec, Config, Shape, World};
 use std::time::Instant;
+use threads::Pool;
 
 const COUNT: u64 = 1_000;
 const STEPS: usize = 600;
@@ -12,7 +13,7 @@ const DT: f32 = 1.0 / 60.0;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads: usize = std::env::args().nth(1).map_or(Ok(1), |text| text.parse())?;
     let mut world = World::new(Config {
-        threads,
+        pool: Pool::new(threads),
         ..Config::default()
     })?;
     let floor = BodySpec::new(

@@ -10,6 +10,7 @@ path = "examples/acceptance.rs"
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+threads = { path = "../../core/threads" }
 
 [lints]
 workspace = true

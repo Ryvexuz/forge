@@ -1,4 +1,4 @@
-use foundation::spatial_hash::{FlatAabbSpatialHash, FlatPointSpatialHash};
+use foundation::spatial_hash::{FlatAabbSpatialHash, FlatPointSpatialHash, cells_of};
 use foundation::vec::DVec3;
 use rigid_body::Vec3;
 
@@ -27,7 +27,19 @@ impl AabbSpatialHash {
         self.aabbs_scratch.clear();
         self.aabbs_scratch
             .extend(aabbs.iter().map(|&(bmin, bmax)| (to_dvec3(bmin), to_dvec3(bmax))));
-        self.inner.rebuild(&self.aabbs_scratch, cell_size, threads);
+        self.inner
+            .rebuild_with(&self.aabbs_scratch, cell_size, |boxes, inv_cell, ranges, large| {
+                if boxes.len() < 4096 || threads < 2 {
+                    return cells_of(boxes, inv_cell, ranges, large);
+                }
+                let share = boxes.len().div_ceil(threads.min(8));
+                threads::scope(|scope| {
+                    let parts = boxes.chunks(share).zip(ranges.chunks_mut(share));
+                    for ((boxes, ranges), large) in parts.zip(large.chunks_mut(share)) {
+                        scope.spawn(move || cells_of(boxes, inv_cell, ranges, large));
+                    }
+                });
+            });
     }
 
     #[inline]

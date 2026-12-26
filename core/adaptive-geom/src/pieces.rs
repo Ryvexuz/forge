@@ -11,7 +11,6 @@ use meshopt::{
     simplify_with_attributes_and_locks, spatial_sort_triangles, typed_to_bytes,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// No piece has more triangles.
 pub const PIECE_TRIANGLES: usize = 128;
@@ -168,7 +167,7 @@ impl Maker<'_> {
         }
         let sorted = spatial_sort_triangles(all, &adapter(self.of.positions));
         let parts: Vec<&[u32]> = sorted.chunks(3 * AT_ONCE).collect();
-        let cut = each(parts.len(), |i| self.cut(parts[i], None));
+        let cut = threads::each(parts.len(), |i| self.cut(parts[i], None));
         cut.into_iter().flatten().collect()
     }
 
@@ -340,37 +339,6 @@ impl Local {
     }
 }
 
-/// Does the same with each of them, on half the threads there are when they are many.
-fn each<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-    let threads = threads.min(count).max(1);
-    let next = AtomicUsize::new(0);
-    let run = || {
-        let mut out = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= count {
-                return out;
-            }
-            out.push((i, work(i)));
-        }
-    };
-    let mut all = std::thread::scope(|scope| {
-        let others: Vec<_> = (1..threads).map(|_| scope.spawn(run)).collect();
-        let mut all = run();
-        for other in others {
-            all.extend(
-                other
-                    .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
-            );
-        }
-        all
-    });
-    all.sort_unstable_by_key(|(i, _)| *i);
-    all.into_iter().map(|(_, out)| out).collect()
-}
-
 impl Surface<'_> {
     /// Cuts it into pieces and makes coarser ones.
     ///
@@ -396,7 +364,7 @@ impl Surface<'_> {
         while !clusters.is_empty() {
             let groups = maker.groups(clusters);
             let shared = maker.shared(&groups);
-            let coarser = each(groups.len(), |i| maker.coarser(&groups[i], &shared));
+            let coarser = threads::each(groups.len(), |i| maker.coarser(&groups[i], &shared));
             clusters = Vec::new();
             for (group, (next, made)) in groups.iter().zip(coarser) {
                 out.add(group, next);

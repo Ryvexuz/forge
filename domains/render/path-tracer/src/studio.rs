@@ -1737,7 +1737,7 @@ fn render_tile_impl(
         .clamp(1, ph);
         let rows_per_chunk = ph.div_ceil(threads);
 
-        std::thread::scope(|scope| {
+        threads::scope(|scope| {
             let mut r_chunks = pad_rad.chunks_mut(rows_per_chunk * pw);
             let mut a_chunks = pad_alb.chunks_mut(rows_per_chunk * pw);
             let mut n_chunks = pad_nrm.chunks_mut(rows_per_chunk * pw);
@@ -1816,7 +1816,7 @@ fn render_tile_impl(
     }
 }
 
-/// Multi-threaded (`std::thread::scope`) halo-overlapped tile renderer,
+/// Multi-threaded halo-overlapped tile renderer,
 /// producing bit-identical output to `render_tile_st`.
 #[must_use]
 pub fn render_tile_mt(scene: &StudioScene, params: TileRenderParams) -> TileOutput {

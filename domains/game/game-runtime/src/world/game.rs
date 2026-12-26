@@ -12,6 +12,7 @@ use game_script::{
     ScriptRuntime, ScriptValue, WordHost as _,
 };
 use gpu::scene::Quality;
+use threads::Pool;
 use window_input::desktop::DesktopEvent;
 
 use super::costs::{CostReport, Costs, Lap};
@@ -68,9 +69,8 @@ pub struct GameOptions {
     /// still being read, as somebody who plays wants it. Without it the game waits for them, so
     /// that it does not depend on how fast the computer is.
     pub smooth: bool,
-    /// Threads that build navigation surfaces and lead walkers. The game is the same with any
-    /// number.
-    pub walk_threads: usize,
+    /// Who computes what a step waits for. The game is the same with any number of threads.
+    pub pool: Pool,
     /// Lets scripts host and join while the game runs.
     pub doors: Option<Box<dyn Doors>>,
     /// What the player reads. Without a choice that is the language the texts are written in
@@ -89,8 +89,7 @@ impl Default for GameOptions {
             saves: Saves::in_memory(),
             role: Role::Alone,
             smooth: false,
-            walk_threads: std::thread::available_parallelism()
-                .map_or(1, |all| (all.get() / 3).clamp(1, 4)),
+            pool: Pool::shared(),
             doors: None,
             language: LanguageChoice::default(),
             #[cfg(feature = "debugger")]
@@ -152,7 +151,7 @@ impl Game {
             saves,
             role,
             smooth,
-            walk_threads,
+            pool,
             doors,
             language,
             #[cfg(feature = "debugger")]
@@ -187,7 +186,7 @@ impl Game {
             crew: Arc::default(),
             smooth,
             seed,
-            walk_threads,
+            pool,
             meet: Meet::new(doors),
             spoken,
         };

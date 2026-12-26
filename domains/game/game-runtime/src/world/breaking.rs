@@ -32,6 +32,7 @@ use scene::gltf::{
     GlbDocument, GlbImage, GlbMaterial, GlbMesh, GlbNode, GlbPlace, GlbPrimitive, GlbSampler,
     GlbSkin, GlbTextureInfo, GlbTextureTransform,
 };
+use threads::Pool;
 
 use super::models::{Model, Rows};
 
@@ -47,8 +48,6 @@ pub const CRUMBS: Layer = Layer(1);
 pub const CHARACTERS: Layer = Layer(2);
 /// The slot of faces that cutting lays open.
 const INSIDE: u32 = u32::MAX;
-/// Threads that cut one model. The pieces are the same with any number.
-const THREADS: usize = 2;
 
 /// Everything that decides into which pieces a model breaks.
 #[derive(Clone, Debug, PartialEq)]
@@ -186,7 +185,7 @@ fn fracture(mesh: &Mesh, recipe: &Recipe) -> Result<Shells, String> {
         density: recipe.breakable.density,
         inner_material: INSIDE,
         uv_scale: 1.0,
-        threads: THREADS,
+        pool: Pool::shared(),
     };
     let made = Fractured::of_model(mesh, &settings);
     made.map_err(|error| format!("it cannot break: {error}"))

@@ -27,6 +27,7 @@ use game_runtime::world::{Game, GameOptions, Project, STEP};
 use game_script::{GameHost as _, NavHost as _, Walking};
 use live_link::land::{Land, TILE};
 use live_link::level_document::{Asset, AssetKind};
+use threads::Pool;
 
 /// Goes somewhere near, and from there somewhere else.
 const WANDERER: &str = "
@@ -102,6 +103,7 @@ struct Options {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    threads::for_frames();
     let mut options = Options {
         walkers: 200,
         size: 128.0,
@@ -151,9 +153,9 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
         ..GameOptions::default()
     };
     if let Some(threads) = options.threads {
-        settings.walk_threads = threads;
+        settings.pool = Pool::new(threads);
     }
-    println!("threads for walking: {}", settings.walk_threads);
+    println!("threads: {:?}", settings.pool);
     let start = Instant::now();
     let mut game = Game::new(Project::open(level)?, settings)?;
     println!("level is there: {:.2} s", start.elapsed().as_secs_f64());
@@ -281,8 +283,7 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     if options.land {
         let file = folder.join("hills.land");
         let place = |point: usize| point as f32 - edge;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        Land::build(&file, size as usize / TILE, 0, threads, |x, z, to| {
+        Land::build(&file, size as usize / TILE, 0, |x, z, to| {
             *to.height = height(place(x), place(z));
         })?;
         let asset = Asset::from_file(folder, AssetKind::Ground, "hills.land")?;

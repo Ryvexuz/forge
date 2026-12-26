@@ -84,12 +84,12 @@ The four layers form an acyclic dependency graph. ADR 0005 is in the separate Br
 
 | Layer | Members | Local dependency scope |
 | --- | ---: | --- |
-| `core/*` | 9 | Core alone. `foundation` has no dependencies. |
+| `core/*` | 10 | Core alone. `foundation` has no dependencies. |
 | `platform/*` | 11 | Core and platform, including `timeline` |
 | `domains/*/*` | 42 | Core, platform and crates in the same domain |
 | `host/*` | 2 | All four layers |
 
-- Core contains `foundation`, `numerics`, `reflect`, `asset-db`, `mesh-kernel`, `adaptive-geom`, `scene`, `live-link` and `agent-api`.
+- Core contains `foundation`, `numerics`, `reflect`, `asset-db`, `mesh-kernel`, `adaptive-geom`, `scene`, `live-link`, `agent-api` and `threads`.
 - Platform contains `animation-core`, `audio-device`, `color`, `editor-shell`, `gpu`, `mediaio`, `nodegraph`, `text`, `timeline`, `vector2d` and `window-input`.
 - The twelve domains are audio (2), CAD (5), dev (3), EDA (1), game (3), Geo (1), image (3), media (3), model (4), physics (7), render (4) and Sim (6). The package in `domains/model/sculpting` is `sculpt`. Physics owns `crash-sim`, `crash-sim-core` and `crash-sim-io`. Game owns `crash-race`.
 - [agent-model](host/agent-model/Cargo.toml) builds `forge-model`. Its [five MCP tools](host/agent-model/src/mcp.rs) are `eval`, `inspect`, `tx`, `export` and `asset_gen`.

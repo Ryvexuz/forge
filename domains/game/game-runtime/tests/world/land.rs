@@ -7,6 +7,7 @@ use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, Project, STEP};
 use game_script::{GameHost as _, NavHost as _, Ray, ScriptValue, Walking};
 use live_link::land::Land;
+use threads::Pool;
 
 use crate::breaking::pieces;
 use crate::limp::{around, corners};
@@ -46,20 +47,14 @@ fn level(folder: &Folder, body: &str) -> PathBuf {
 pub fn level_with(folder: &Folder, world: &str, files: &[(&str, &str)], body: &str) -> PathBuf {
     folder.write("walker.luau", WALKER.as_bytes());
     let place = |point: usize| point as f32 - SIDE / 2.0;
-    Land::build(
-        &folder.0.join("wide.land"),
-        TILES,
-        2,
-        2,
-        |column, row, to| {
-            let (x, z) = (place(column), place(row));
-            *to.height = height(x, z);
-            *to.hole = hole(x, z);
-            if x > 0.0 {
-                to.shares.copy_from_slice(&[55, 200]);
-            }
-        },
-    )
+    Land::build(&folder.0.join("wide.land"), TILES, 2, |column, row, to| {
+        let (x, z) = (place(column), place(row));
+        *to.height = height(x, z);
+        *to.hole = hole(x, z);
+        if x > 0.0 {
+            to.shares.copy_from_slice(&[55, 200]);
+        }
+    })
     .unwrap();
     folder.write("falls.luau", FALLS.as_bytes());
     folder.write("cube.glb", &cube(6));
@@ -350,9 +345,9 @@ fn walkers_find_their_way_beside_the_steps_of_a_played_game() {
 fn walks_on_large_ground_are_the_same_every_time() {
     let folder = Folder::new("land-walks-same");
     let level = walks(&folder);
-    let run = |walk_threads: usize| {
+    let run = |threads| {
         let options = GameOptions {
-            walk_threads,
+            pool: Pool::new(threads),
             ..GameOptions::default()
         };
         let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();

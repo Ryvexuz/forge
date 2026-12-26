@@ -53,6 +53,7 @@ struct Options {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    threads::for_frames();
     let mut options = Options {
         entities: 100_000,
         size: 10_000.0,
@@ -358,9 +359,8 @@ fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     if options.land {
         let start = Instant::now();
         let tiles = (size / TILE as f32) as usize;
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
         let place = |point: usize| point as f32 - size / 2.0;
-        Land::build(&folder.join("hills.land"), tiles, 3, threads, |x, z, to| {
+        Land::build(&folder.join("hills.land"), tiles, 3, |x, z, to| {
             let height = hill(place(x), place(z));
             *to.height = height;
             // Rock on the heights, earth in the valleys, and grass between them.

@@ -2,7 +2,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use threads::Pool;
 
 use crate::config::{
     FluidsConfig, check_no_reparse_point, validate_physical_f64, validate_relative_path,
@@ -263,47 +265,15 @@ where
         start = end;
     }
 
-    let mut slots: Vec<Option<Result<R, FluidsError>>> = (0..chunk_count).map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let chunk_fn_ref = &chunk_fn;
-        let mut handles = Vec::with_capacity(chunk_count);
-        for (chunk_idx, range) in ranges.into_iter().enumerate() {
-            handles.push(scope.spawn(move || {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    chunk_fn_ref(chunk_idx, range)
-                }));
-                match res {
-                    Ok(inner) => (chunk_idx, inner),
-                    Err(_) => (
-                        chunk_idx,
-                        Err(FluidsError::worker_failure(format!(
-                            "worker panicked on chunk {chunk_idx}"
-                        ))),
-                    ),
-                }
-            }));
-        }
-        for handle in handles {
-            match handle.join() {
-                Ok((idx, res)) => {
-                    slots[idx] = Some(res);
-                }
-                Err(_) => {
-                    return Err(FluidsError::worker_failure("scoped worker thread panicked"));
-                }
-            }
-        }
-        Ok(())
-    })?;
-
-    let mut out = Vec::with_capacity(chunk_count);
-    for (idx, slot) in slots.into_iter().enumerate() {
-        let res = slot.ok_or_else(|| {
-            FluidsError::worker_failure(format!("missing worker result for chunk {idx}"))
-        })?;
-        out.push(res?);
-    }
-    Ok(out)
+    let done = threads::each(chunk_count, |chunk_idx| {
+        let work = AssertUnwindSafe(|| chunk_fn(chunk_idx, ranges[chunk_idx].clone()));
+        catch_unwind(work).unwrap_or_else(|_| {
+            Err(FluidsError::worker_failure(format!(
+                "worker panicked on chunk {chunk_idx}"
+            )))
+        })
+    });
+    done.into_iter().collect()
 }
 
 pub fn parallel_for_chunks<T, F>(
@@ -335,43 +305,25 @@ where
     let base = total_items / chunk_count;
     let rem = total_items % chunk_count;
 
-    let mut results: Vec<Result<(), FluidsError>> = Vec::with_capacity(chunk_count);
-    std::thread::scope(|scope| {
-        let chunk_fn_ref = &chunk_fn;
-        let mut handles = Vec::with_capacity(chunk_count);
-        let mut rest = slice;
-        let mut offset = 0usize;
-        for chunk_idx in 0..chunk_count {
-            let len = base + usize::from(chunk_idx < rem);
-            let (head, tail) = rest.split_at_mut(len);
-            rest = tail;
-            let chunk_start = offset;
-            offset += len;
-            handles.push(scope.spawn(move || {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    chunk_fn_ref(chunk_idx, chunk_start, head)
-                })) {
-                    Ok(r) => r,
-                    Err(_) => Err(FluidsError::worker_failure(format!(
-                        "worker panicked on mutable chunk {chunk_idx}"
-                    ))),
-                }
-            }));
-        }
-        for handle in handles {
-            match handle.join() {
-                Ok(r) => results.push(r),
-                Err(_) => results.push(Err(FluidsError::worker_failure(
-                    "scoped worker thread panicked",
-                ))),
-            }
-        }
-    });
-
-    for res in results {
-        res?;
+    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut rest = slice;
+    let mut offset = 0usize;
+    for chunk_idx in 0..chunk_count {
+        let len = base + usize::from(chunk_idx < rem);
+        let (head, tail) = rest.split_at_mut(len);
+        rest = tail;
+        chunks.push((chunk_idx, offset, head));
+        offset += len;
     }
-    Ok(())
+    let done = Pool::shared().map(chunks, |(chunk_idx, start, chunk)| {
+        let work = AssertUnwindSafe(|| chunk_fn(chunk_idx, start, chunk));
+        catch_unwind(work).unwrap_or_else(|_| {
+            Err(FluidsError::worker_failure(format!(
+                "worker panicked on mutable chunk {chunk_idx}"
+            )))
+        })
+    });
+    done.into_iter().collect()
 }
 
 #[derive(Debug)]

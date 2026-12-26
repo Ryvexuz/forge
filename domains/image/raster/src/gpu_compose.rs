@@ -1,16 +1,16 @@
-//! Hardware `wgpu` 50-layer tile and stack compositor for `raster` with persistent-pool CPU fallback.
+//! Hardware `wgpu` 50-layer tile and stack compositor for `raster` with a CPU fallback.
 //!
 //! Explicitly inspects `adapter.get_info()` and rejects `wgpu::DeviceType::Cpu` (such as DX12 WARP /
 //! Microsoft Basic Render Driver) unless `allow_software_adapter` is forced, routing cleanly to a
-//! persistent multi-threaded CPU pool implementing identical W3C compositing math.
+//! CPU threads implementing identical W3C compositing math.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use gpu::{GpuContext, GpuContextOptions, shared_context_with};
+use threads::Pool;
+use threads::prelude::*;
 use wgpu::util::DeviceExt;
 
 use crate::layer::BlendMode;
@@ -101,188 +101,33 @@ struct CpuLayerOp {
     brightness_contrast: Option<(f32, f32)>,
 }
 
-#[derive(Clone, Copy)]
-struct CpuDispatchJob {
-    fb_ptr: usize,
-    pixel_count: usize,
+/// Composites layers over `fb`, which stands in for a GPU where there is none.
+fn run_batch(
+    pool: &Pool,
+    fb: &mut [[f32; 4]],
     clear_fb: bool,
-    ops_ptr: usize,
-    ops_len: usize,
-    srcs_ptr: usize,
-}
-
-struct PoolShared {
-    next_chunk: AtomicUsize,
-    active_workers: AtomicUsize,
-    generation: Mutex<(u64, bool, Option<CpuDispatchJob>)>,
-    cv_work: Condvar,
-    cv_done: Condvar,
-}
-
-/// Persistent worker-thread pool used when hardware GPU is unavailable or software/WARP is rejected.
-struct CpuPersistentPool {
-    shared: Arc<PoolShared>,
-    dispatch: Mutex<()>,
-    threads: usize,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl CpuPersistentPool {
-    fn new(threads: usize) -> Self {
-        let threads = threads.max(1);
-        let shared = Arc::new(PoolShared {
-            next_chunk: AtomicUsize::new(0),
-            active_workers: AtomicUsize::new(0),
-            generation: Mutex::new((0, false, None)),
-            cv_work: Condvar::new(),
-            cv_done: Condvar::new(),
-        });
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            let s = Arc::clone(&shared);
-            handles.push(thread::spawn(move || {
-                let mut seen_gen = 0_u64;
-                loop {
-                    let job = {
-                        let mut guard = s.generation.lock().expect("pool mutex poisoned");
-                        while guard.0 == seen_gen && !guard.1 {
-                            guard = s.cv_work.wait(guard).expect("pool condvar wait");
-                        }
-                        if guard.1 {
-                            return;
-                        }
-                        seen_gen = guard.0;
-                        guard.2.expect("job missing on generation bump")
-                    };
-
-                    // SAFETY: `job.ops_ptr` points to a valid slice of `job.ops_len` `CpuLayerOp` items kept alive until `active_workers == 0`.
-                    let ops = unsafe {
-                        std::slice::from_raw_parts(job.ops_ptr as *const CpuLayerOp, job.ops_len)
-                    };
-                    // SAFETY: `job.srcs_ptr` points to `job.ops_len` valid layer base pointers kept alive until `active_workers == 0`.
-                    let srcs = unsafe {
-                        std::slice::from_raw_parts(
-                            job.srcs_ptr as *const *const [f32; 4],
-                            job.ops_len,
-                        )
-                    };
-                    let chunk_sz = 1024_usize;
-                    let total_chunks = job.pixel_count.div_ceil(chunk_sz);
-                    loop {
-                        let c = s.next_chunk.fetch_add(1, Ordering::Relaxed);
-                        if c >= total_chunks {
-                            break;
-                        }
-                        let start = c * chunk_sz;
-                        let end = (start + chunk_sz).min(job.pixel_count);
-                        // SAFETY: Only the worker claiming this chunk creates a
-                        // mutable slice of it. Other workers use disjoint chunks.
-                        let fb = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (job.fb_ptr as *mut [f32; 4]).add(start),
-                                end - start,
-                            )
-                        };
-                        for (local_i, pixel) in fb.iter_mut().enumerate() {
-                            let src_i = start + local_i;
-                            let mut acc = if job.clear_fb {
-                                [0.0_f32; 4]
-                            } else {
-                                *pixel
-                            };
-                            for (layer_idx, &op) in ops.iter().enumerate() {
-                                // SAFETY: `src_i < total_pixels` within each source layer slice kept alive for the dispatch.
-                                let raw = unsafe { *srcs[layer_idx].add(src_i) };
-                                acc = cpu_composite_one(acc, raw, op);
-                            }
-                            *pixel = acc;
-                        }
-                    }
-
-                    if s.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        let _g = s.generation.lock().expect("pool mutex poisoned");
-                        s.cv_done.notify_one();
-                    }
-                }
-            }));
-        }
-        Self {
-            shared,
-            dispatch: Mutex::new(()),
-            threads,
-            handles,
-        }
-    }
-
-    fn run_batch(
-        &self,
-        fb: &mut [[f32; 4]],
-        clear_fb: bool,
-        ops: &[CpuLayerOp],
-        sources: &[&[[f32; 4]]],
-    ) {
-        let pixel_count = fb.len();
-        assert_eq!(ops.len(), sources.len());
-        assert!(sources.iter().all(|src| src.len() == pixel_count));
-        if pixel_count == 0 || ops.is_empty() {
-            if clear_fb {
-                fb.fill([0.0; 4]);
+    ops: &[CpuLayerOp],
+    sources: &[&[[f32; 4]]],
+) {
+    assert_eq!(ops.len(), sources.len());
+    assert!(sources.iter().all(|src| src.len() == fb.len()));
+    let composite = |start: usize, fb: &mut [[f32; 4]]| {
+        for (i, pixel) in fb.iter_mut().enumerate() {
+            let mut acc = if clear_fb { [0.0; 4] } else { *pixel };
+            for (source, &op) in sources.iter().zip(ops) {
+                acc = cpu_composite_one(acc, source[start + i], op);
             }
-            return;
+            *pixel = acc;
         }
-        if pixel_count <= 4096 || self.threads == 1 {
-            for idx in 0..pixel_count {
-                let mut acc = if clear_fb { [0.0_f32; 4] } else { fb[idx] };
-                for (layer_idx, &op) in ops.iter().enumerate() {
-                    let raw = sources[layer_idx][idx];
-                    acc = cpu_composite_one(acc, raw, op);
-                }
-                fb[idx] = acc;
-            }
-            return;
-        }
-
-        // Multiple callers may share a compositor. Keep this dispatch and
-        // its borrowed pointers live until all workers finish this job.
-        let _dispatch = self.dispatch.lock().expect("pool dispatch poisoned");
-        let srcs: Vec<_> = sources.iter().map(|src| src.as_ptr()).collect();
-        self.shared.next_chunk.store(0, Ordering::Release);
-        self.shared
-            .active_workers
-            .store(self.threads, Ordering::Release);
-        let job = CpuDispatchJob {
-            fb_ptr: fb.as_mut_ptr() as usize,
-            pixel_count,
-            clear_fb,
-            ops_ptr: ops.as_ptr() as usize,
-            ops_len: ops.len(),
-            srcs_ptr: srcs.as_ptr() as usize,
-        };
-        {
-            let mut guard = self.shared.generation.lock().expect("pool mutex poisoned");
-            guard.0 += 1;
-            guard.2 = Some(job);
-            self.shared.cv_work.notify_all();
-        }
-        let mut guard = self.shared.generation.lock().expect("pool mutex poisoned");
-        while self.shared.active_workers.load(Ordering::Acquire) > 0 {
-            guard = self.shared.cv_done.wait(guard).expect("pool done wait");
-        }
-        guard.2 = None;
+    };
+    const PART: usize = 1024;
+    if fb.len() <= 4 * PART || pool.size() == 1 {
+        return composite(0, fb);
     }
-}
-
-impl Drop for CpuPersistentPool {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.shared.generation.lock() {
-            guard.1 = true;
-            guard.0 += 1;
-            self.shared.cv_work.notify_all();
-        }
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
-    }
+    pool.run(|| {
+        let parts = fb.par_chunks_mut(PART).enumerate();
+        parts.for_each(|(part, fb)| composite(part * PART, fb));
+    });
 }
 
 enum CompositorBackend {
@@ -294,7 +139,7 @@ enum CompositorBackend {
         pipeline: wgpu::ComputePipeline,
     },
     CpuFallback {
-        pool: CpuPersistentPool,
+        pool: Pool,
     },
 }
 
@@ -302,7 +147,7 @@ enum CompositorBackend {
 ///
 /// Selects a hardware `wgpu` GPU adapter when available, actively avoiding `wgpu::DeviceType::Cpu`
 /// (Microsoft Basic Render Driver / DX12 WARP) unless forced, and routing cleanly to
-/// [`CpuPersistentPool`] otherwise.
+/// the CPU otherwise.
 pub struct GpuTileCompositor {
     backend: CompositorBackend,
     adapter_name: String,
@@ -380,14 +225,14 @@ fn build_gpu_compositor(context: Arc<GpuContext>) -> GpuTileCompositor {
 impl GpuTileCompositor {
     /// Connects to a hardware Vulkan/DX12 adapter via the shared [`GpuContext`] and builds the compute pipeline,
     /// rejecting `wgpu::DeviceType::Cpu` (DX12 WARP) and falling back cleanly to
-    /// `raster`'s persistent-pool CPU backend.
+    /// `raster`'s CPU backend with threads of its own.
     pub fn new() -> Result<Self, String> {
         Self::new_with_allow_software_adapter(false)
     }
 
     /// Connects with explicit policy for software adapters (`DeviceType::Cpu` / WARP).
     /// When `allow_software_adapter` is `false` and only a CPU/WARP adapter is present,
-    /// falls back cleanly to [`CpuPersistentPool`] without creating a WARP `wgpu::Device`.
+    /// falls back cleanly to the CPU without creating a WARP `wgpu::Device`.
     pub fn new_with_allow_software_adapter(allow_software_adapter: bool) -> Result<Self, String> {
         match shared_context_with(GpuContextOptions {
             preferred_backend: None,
@@ -396,14 +241,10 @@ impl GpuTileCompositor {
         }) {
             Ok(context) => Ok(build_gpu_compositor(context)),
             Err(err) if !allow_software_adapter => {
-                let threads = thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4);
+                let pool = Pool::shared();
                 Ok(Self {
-                    backend: CompositorBackend::CpuFallback {
-                        pool: CpuPersistentPool::new(threads),
-                    },
-                    adapter_name: format!("CpuPersistentPool ({threads} threads; {err})"),
+                    adapter_name: format!("CPU ({} threads; {err})", pool.size()),
+                    backend: CompositorBackend::CpuFallback { pool },
                     hardware_gpu: false,
                 })
             }
@@ -428,15 +269,13 @@ impl GpuTileCompositor {
         Ok(build_gpu_compositor(context))
     }
 
-    /// Explicitly constructs `raster`'s persistent-pool CPU backend (useful for deterministic parity tests).
+    /// Explicitly constructs `raster`'s CPU backend with threads of its own (useful for deterministic parity tests).
     #[must_use]
     pub fn new_cpu_fallback(threads: usize) -> Self {
-        let threads = threads.max(1);
+        let pool = Pool::new(threads);
         Self {
-            backend: CompositorBackend::CpuFallback {
-                pool: CpuPersistentPool::new(threads),
-            },
-            adapter_name: format!("CpuPersistentPool ({threads} threads)"),
+            adapter_name: format!("CPU ({} threads)", pool.size()),
+            backend: CompositorBackend::CpuFallback { pool },
             hardware_gpu: false,
         }
     }
@@ -503,7 +342,7 @@ impl GpuTileCompositor {
                         })
                         .collect();
                     let srcs: Vec<_> = chunk.iter().map(|l| l.pixels).collect();
-                    pool.run_batch(&mut fb, chunk_idx == 0, &ops, &srcs);
+                    run_batch(pool, &mut fb, chunk_idx == 0, &ops, &srcs);
                 }
                 Ok(fb)
             }
@@ -878,7 +717,7 @@ impl GpuTileCompositor {
                         let srcs: Vec<_> = (0..chunk.len())
                             .map(|i| s.layer_buffers[base + i][slot].as_slice())
                             .collect();
-                        pool.run_batch(dst, below_end == 0 && chunk_idx == 0, &ops, &srcs);
+                        run_batch(pool, dst, below_end == 0 && chunk_idx == 0, &ops, &srcs);
                     }
                 }
             }
@@ -966,7 +805,7 @@ struct CpuViewportStack {
 }
 
 impl CpuViewportStack {
-    fn sync_below_dirty(&mut self, pool: &CpuPersistentPool) {
+    fn sync_below_dirty(&mut self, pool: &Pool) {
         let below_end = self.adjust_layer.min(self.layers.len());
         if below_end == 0 || !self.below_dirty.iter().any(|&d| d) {
             return;
@@ -990,8 +829,7 @@ impl CpuViewportStack {
                 let srcs: Vec<_> = (0..chunk.len())
                     .map(|s| self.layer_buffers[base + s][slot].as_slice())
                     .collect();
-                pool.run_batch(
-                    &mut self.below_cache[offset_px..offset_px + TILE_PIXEL_COUNT],
+                run_batch(pool, &mut self.below_cache[offset_px..offset_px + TILE_PIXEL_COUNT],
                     chunk_idx == 0,
                     &ops,
                     &srcs,
@@ -1330,7 +1168,7 @@ mod tests {
             assert!(!comp.is_hardware_gpu(), "WARP must be rejected by GPU guard");
             assert!(
                 comp.is_cpu_fallback(),
-                "WARP must route cleanly to CpuPersistentPool: {}",
+                "WARP must route cleanly to the CPU: {}",
                 comp.adapter_name()
             );
             assert!(
@@ -1389,7 +1227,7 @@ mod tests {
                 assert!(result.iter().all(|&pixel| pixel == ink));
             }
         };
-        thread::scope(|threads| {
+        std::thread::scope(|threads| {
             threads.spawn(|| run([0.25, 0.125, 0.0, 0.5]));
             threads.spawn(|| run([0.0, 0.5, 0.75, 1.0]));
         });

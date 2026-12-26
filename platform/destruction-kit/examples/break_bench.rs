@@ -12,13 +12,14 @@ use foundation::quat::Quat;
 use game_physics::{BodySpec, BodyType, Config, ContactEvent, Layer, LayerMatrix, Shape, World};
 use std::sync::Arc;
 use std::time::Instant;
+use threads::Pool;
 
 const DT: f32 = 1.0 / 60.0;
 
 fn cut(mesh: &Mesh, pieces: usize, threads: usize) -> Fractured {
     let settings = Settings {
         levels: vec![Pattern::Voronoi { pieces, seed: 1 }],
-        threads,
+        pool: Pool::new(threads),
         ..Settings::default()
     };
     Fractured::new(mesh, &settings).unwrap()
@@ -33,7 +34,7 @@ fn world(threads: usize, piled: bool) -> World {
     layers.set(Layer(1), Layer(1), piled);
     let mut world = World::new(Config {
         layers,
-        threads,
+        pool: Pool::new(threads),
         ..Config::default()
     })
     .unwrap();

@@ -1273,7 +1273,7 @@ pub fn cpu_trace_with_accel(
 
         let num_chunks = hdr_chunks.len();
         struct SyncChunkSlot<'a>(UnsafeCell<Option<RowSlice<'a>>>);
-        // SAFETY: `ThreadPool::parallel_for` executes each `c_idx` in `0..num_chunks` at most once,
+        // SAFETY: `Pool::parallel_for` executes each `c_idx` in `0..num_chunks` at most once,
         // guaranteeing disjoint mutable access to `slots[c_idx]`.
         unsafe impl<'a> Sync for SyncChunkSlot<'a> {}
 
@@ -1298,11 +1298,7 @@ pub fn cpu_trace_with_accel(
         }
 
         let total_rays = AtomicU64::new(0);
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(num_chunks.max(1));
-        let pool = foundation::jobs::ThreadPool::new(n_threads);
+        let pool = threads::Pool::shared();
         if let Err(panicked_chunk) = pool.parallel_for(num_chunks, |c_idx| {
             // SAFETY: `parallel_for` visits each `c_idx` in `0..num_chunks` once.
             let Some(mut slice) = (unsafe { &mut *slots[c_idx].0.get() }).take() else {

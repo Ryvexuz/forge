@@ -2672,17 +2672,11 @@ fn texture_arrays(ctx: &GpuContext, textures: &[Texture]) -> [wgpu::TextureView;
     let mips = size.ilog2() + 1;
     let mut bytes = [Vec::new(), Vec::new()];
     // Mip chains are the slow part of a load, and every texture is independent.
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = textures.iter().map(|t| scope.spawn(|| t.mips())).collect();
-        for job in jobs {
-            let chains = job
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (bytes, chain) in bytes.iter_mut().zip(chains) {
-                bytes.extend(chain.iter().flat_map(|level| level.as_flattened()));
-            }
+    for chains in threads::each(textures.len(), |i| textures[i].mips()) {
+        for (bytes, chain) in bytes.iter_mut().zip(chains) {
+            bytes.extend(chain.iter().flat_map(|level| level.as_flattened()));
         }
-    });
+    }
     if textures.is_empty() {
         bytes = [vec![255; 4], vec![128, 128, 255, 255]];
     }

@@ -18,6 +18,8 @@ use studio_ui::gpu_screens::GpuScreens;
 use studio_ui::software_screens::SoftwareScreens;
 
 fn main() -> ExitCode {
+    // Levels are edited and played in here.
+    threads::for_frames();
     let mut arguments = std::env::args_os().skip(1);
     let level = arguments.next().map(PathBuf::from);
     let unknown = level

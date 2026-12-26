@@ -14,7 +14,7 @@ rerecast = { version = "=1.0.0", default-features = false, features = ["std", "l
 # The vector types rerecast takes.
 glam = "0.33"
 libm = { workspace = true }
-rayon = "1.12"
+threads = { path = "../../core/threads" }
 
 [lints]
 workspace = true

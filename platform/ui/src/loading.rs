@@ -86,7 +86,7 @@ impl<T: Send + Sync + 'static> Library<T> {
         self.known.insert(path.to_owned(), known);
         let (root, path, read) = (self.root.clone(), path.to_owned(), self.read);
         let (send, ctx) = (self.send.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        let thread = threads::spawn_beside("loading", move || {
             // A broken file may surprise the code that reads it. That must not
             // take the editor with it.
             let made = std::panic::catch_unwind(|| read(&root, &path));
@@ -95,6 +95,7 @@ impl<T: Send + Sync + 'static> Library<T> {
             let _ = send.send((path, made.map(Arc::new)));
             ctx.request_repaint();
         });
+        thread.expect("a thread for loading");
         None
     }
 }

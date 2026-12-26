@@ -4,7 +4,6 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use foundation::jobs::ThreadPool;
 use foundation::log::{Level, Logger, MemorySink};
 use foundation::trace;
 
@@ -38,7 +37,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     trace::clear();
     trace::set_enabled(true);
 
-    let pool = ThreadPool::new(4);
     {
         let _frame = trace::span("frame");
         {
@@ -47,18 +45,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         {
             let _physics = trace::span("physics_broadphase");
-            assert!(
-                pool.parallel_for(16, |idx| {
-                    let _worker = trace::span("physics_chunk");
-                    let mut acc = idx as u64;
-                    for k in 0..25_000 {
-                        acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(k);
-                    }
-                    black_box(acc);
-                    trace::flush_thread();
-                })
-                .is_ok()
-            );
+            std::thread::scope(|scope| {
+                for worker in 0..4_u64 {
+                    scope.spawn(move || {
+                        for idx in 4 * worker..4 * worker + 4 {
+                            let _worker = trace::span("physics_chunk");
+                            let mut acc = idx;
+                            for k in 0..25_000 {
+                                acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(k);
+                            }
+                            black_box(acc);
+                        }
+                        trace::flush_thread();
+                    });
+                }
+            });
         }
         {
             let _cull = trace::span("cull");
@@ -73,7 +74,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(1_u64);
         }
     }
-    drop(pool);
     trace::set_enabled(false);
 
     let out_path = find_broadsword_root()

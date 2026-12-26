@@ -13,8 +13,7 @@ name = "acceptance"
 path = "examples/acceptance.rs"
 
 [dependencies]
-
-[dev-dependencies]
+threads = { path = "../../../core/threads" }
 
 [lints]
 workspace = true

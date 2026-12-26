@@ -11,6 +11,7 @@ use game_physics::{
     BodySpec, BodyType, Config, ContactEvent, Id, Layer, LayerMatrix, Shape, World,
 };
 use std::sync::Arc;
+use threads::Pool;
 
 const DT: f32 = 1.0 / 60.0;
 const FIRST: Id = 1 << 48;
@@ -19,7 +20,7 @@ const G: f64 = 9.81;
 fn world(gravity: f32, threads: usize) -> World {
     World::new(Config {
         gravity: v(0.0, gravity, 0.0),
-        threads,
+        pool: Pool::new(threads),
         ..Config::default()
     })
     .unwrap()

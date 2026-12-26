@@ -186,12 +186,6 @@ impl World {
         ] {
             *length /= LENGTH_UNIT;
         }
-        // Without its own pool Rapier would use every core through Rayon's
-        // global one.
-        #[cfg(feature = "parallel")]
-        rapier
-            .configure_thread_pool(config.threads.max(1))
-            .map_err(|_| Error::Invalid("thread count"))?;
         Ok(Self {
             config,
             rapier,
@@ -1013,7 +1007,9 @@ impl World {
         let (forces, _) = mpsc::channel();
         let (tears, _) = mpsc::channel();
         let collector = ChannelEventCollector::new(collisions, forces, tears);
-        self.rapier.step_with_events(&(), &collector);
+        // Rapier works on the threads of whichever pool it is called from.
+        let rapier = &mut self.rapier;
+        (self.config.pool).run(|| rapier.step_with_events(&(), &collector));
         drop(collector);
         self.end_forces();
         for event in received.try_iter() {

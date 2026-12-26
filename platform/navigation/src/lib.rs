@@ -55,7 +55,6 @@ mod regions;
 mod save;
 mod tile;
 mod types;
-mod workers;
 
 pub use crowd::{AgentParams, AgentState, Crowd, CrowdSettings, Status};
 pub use mesh::{BuildReport, BuiltTile, NavMesh, Sorted, Sorter, TileJob};

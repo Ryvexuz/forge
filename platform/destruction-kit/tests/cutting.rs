@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use destruction_kit::{Axis, FractureError, Fractured, Mesh, MeshError, Pattern, Settings};
+use threads::Pool;
 
 fn settings(levels: Vec<Pattern>) -> Settings {
     Settings {
@@ -240,7 +241,7 @@ fn cutting_gives_the_same_pieces_on_any_number_of_threads() {
         let shape = Fractured::new(
             &join(sphere(1.0, 16, 24), &inside_out(sphere(0.6, 8, 12))),
             &Settings {
-                threads,
+                pool: Pool::new(threads),
                 ..settings(vec![Pattern::Voronoi {
                     pieces: 80,
                     seed: 11,

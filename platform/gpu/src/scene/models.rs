@@ -852,9 +852,8 @@ impl Models {
             work();
             return false;
         }
-        let thread = std::thread::Builder::new().name("pipelines".into());
         // Without a thread the general ones go on.
-        self.tailor = Tailor(thread.spawn(work).ok());
+        self.tailor = Tailor(threads::spawn_beside("pipelines", work).ok());
         true
     }
 

@@ -3,8 +3,8 @@ use std::fs;
 use std::path::Path;
 
 // Pressure dynamics and dab coverage come from this same-domain sibling.
-const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["brush_engine", "bytemuck", "gpu", "pollster", "wgpu"];
-const ALLOWED_MANIFEST_DEPS: &[&str] = &["brush-engine", "bytemuck", "gpu", "pollster", "wgpu"];
+const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["brush_engine", "bytemuck", "gpu", "pollster", "threads", "wgpu"];
+const ALLOWED_MANIFEST_DEPS: &[&str] = &["brush-engine", "bytemuck", "gpu", "pollster", "threads", "wgpu"];
 const MANIFEST: &str = include_str!("../Cargo.toml");
 
 // This is intentionally a restricted manifest grammar, not a partial TOML
@@ -56,6 +56,10 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
                     return Err(format!(
                         "gpu dependency must use canonical ADR 0005 path: {line}"
                     ));
+                }
+            } else if dep == "threads" {
+                if val.trim() != "{ path = \"../../../core/threads\" }" {
+                    return Err(format!("threads dependency must be the workspace's own: {line}"));
                 }
             } else if dep == "brush-engine" {
                 if val.trim() != "{ path = \"../brush-engine\" }" {

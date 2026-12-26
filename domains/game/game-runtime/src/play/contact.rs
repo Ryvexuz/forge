@@ -134,7 +134,7 @@ impl PlayableGame {
             render(0, top);
             return;
         }
-        std::thread::scope(|scope| {
+        threads::scope(|scope| {
             for (i, band) in bands.enumerate() {
                 scope.spawn(move || render((i + 1) * rows, band));
             }
