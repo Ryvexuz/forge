@@ -3,6 +3,7 @@
 //! Copies come in patches that never change once they are made. For each frame the processor picks
 //! those in reach and in view, how fine each has to be, and draws all copies of a model at once.
 //! Far away a picture stands in for the model, see [`super::Model::impostor`].
+use super::bounce;
 use super::describe::is_finite;
 use super::impostor::{SIDES, facing, side_for};
 use super::light::{Cascade, Tile, View};
@@ -34,6 +35,8 @@ pub struct StandPatch {
     copies: Vec<Copy>,
     center: Vec3,
     radius: f32,
+    /// The radius of the largest copy.
+    largest: f32,
 }
 
 /// One fineness of the model of a [`Stand`].
@@ -70,6 +73,7 @@ struct Copy {
     tall: f32,
     sway: f32,
     tint: [u16; 4],
+    color: Vec3,
 }
 
 pub(super) fn next_id() -> u64 {
@@ -105,6 +109,7 @@ impl StandPatch {
                 sway: copy.sway.max(0.0),
                 // It takes no decals.
                 tint: halves(copy.tint, 0.0),
+                color: copy.tint,
             });
         }
         let (center, _) = sphere(all.iter().map(|copy| copy.center));
@@ -116,6 +121,7 @@ impl StandPatch {
             id: next_id(),
             radius: radius.fold(0.0, f32::max),
             center,
+            largest: all.iter().map(|copy| copy.radius).fold(0.0, f32::max),
             copies: all,
         })
     }
@@ -314,6 +320,48 @@ pub(super) struct Planted {
     pub near: Vec<Vec<ModelBatch>>,
     /// How many copies are in view.
     pub copies: u32,
+}
+
+/// Plants smaller than this around the middle neither block bounced light nor pass it on, in metres.
+const LARGE: f32 = 0.5;
+/// How far away they do, by that size.
+const BLOCKS: f32 = 40.0;
+
+/// Plants that light bounces off, each with the box around it.
+pub(super) fn traced<'a>(
+    stands: &'a [Stand],
+    models: &'a Models,
+    eye: Vec3,
+) -> impl Iterator<Item = (bounce::Placed<'a>, (Vec3, Vec3))> {
+    let away = move |center: Vec3| {
+        let gap = sub(center, eye);
+        dot(gap, gap).sqrt()
+    };
+    let near = move |stand: &&Stand| {
+        let (patch, size) = (stand.patch, stand.patch.largest);
+        size > LARGE && away(patch.center) - patch.radius < (size * BLOCKS).min(stand.reach)
+    };
+    stands.iter().filter(near).flat_map(move |stand| {
+        // The simplest one will do.
+        let shape = stand.levels.last().and_then(|l| models.traced(l.model));
+        let copies = shape.into_iter().flat_map(|shape| {
+            let copies = stand.patch.copies.iter();
+            copies.map(move |copy| (shape, copy))
+        });
+        copies.filter_map(move |(shape, copy)| {
+            let far = (copy.radius * BLOCKS).min(stand.reach * (0.7 + 0.3 * copy.luck));
+            let blocks = copy.radius > LARGE && away(copy.center) < far;
+            blocks.then(|| {
+                let placed = bounce::Placed {
+                    shape,
+                    transform: copy.place,
+                    tint: copy.color,
+                    glow: [0.0; 3],
+                };
+                (placed, (copy.center, [copy.radius; 3]))
+            })
+        })
+    })
 }
 
 /// How far behind the middle of a tree its flat shadow stands, by its radius. The flat picture that

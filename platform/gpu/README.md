@@ -77,8 +77,8 @@ in four.
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
-- Characters and other things with joints get bounced light, and neither block it nor pass it on. The same goes
-  for plants. The ground counts within its fine part, and not in the far distance.
+- Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
+  and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
 - A smooth surface mirrors the sky as far as it is open, and never what stands around it.
 - Something small that glows brightly gives less light than it should when hardly any ray meets it. Put a lamp
   there.
@@ -99,7 +99,7 @@ What it costs at 1920 × 1080 on a Radeon 740M (best of rounds taken in turns):
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Probes that trace triangles | Things with joints, plants, traced reflections |
+| Here | Probes that trace triangles | Things with joints, grass, traced reflections |
 | [Godot's SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) | Probes that trace a field of distances | Things that move do not block light, and what glows must not change |
 | [Unity's probe volumes](https://docs.unity3d.com/Manual/urp/probevolumes.html) | Probes that are baked in the editor | Whatever is not baked, except for the colour of the sky |
 | [Unreal's Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | Rays from the picture and its surroundings, against fields of distances or triangles | Things with joints without ray tracing hardware |

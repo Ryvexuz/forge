@@ -490,10 +490,9 @@ impl Models {
         }
     }
 
-    /// What bounced light meets of a placed model.
-    pub(super) fn traced(&self, placed: &Placed) -> Option<&Arc<super::bounce::Shape>> {
-        let model = self.get(placed.model)?;
-        model.traced.as_ref().filter(|_| placed.visible)
+    /// What bounced light meets of a model.
+    pub(super) fn traced(&self, model: ModelId) -> Option<&Arc<super::bounce::Shape>> {
+        self.get(model)?.traced.as_ref()
     }
 
     /// How many textures the models have between them.
