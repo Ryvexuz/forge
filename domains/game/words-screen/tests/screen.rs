@@ -135,6 +135,14 @@ fn write_in(h: &mut Screen, cell: &str, value: &str) {
     checked(h);
 }
 
+/// Writes the window to the folder in `WORDS_SCREEN_PICTURES`, for people to look at.
+fn picture(h: &Screen, name: &str) {
+    if let Some(folder) = std::env::var_os("WORDS_SCREEN_PICTURES") {
+        let path = PathBuf::from(folder).join(format!("{name}.png"));
+        fs::write(path, h.image().encode_png().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn the_table_has_what_every_language_says() {
     let folder = Folder::with_texts("table");
@@ -343,6 +351,7 @@ fn texts_are_added_found_and_deleted() {
     assert_eq!(text(&h, "en", "bag").as_deref(), Some("Your bag"));
     assert_eq!(h.state.chosen(), &Chosen::Text("bag".into()));
 
+    picture(&h, "text");
     // By what any language says.
     fill(&mut h, Role::TextInput, "Find", "geht");
     h.frame();
@@ -354,6 +363,7 @@ fn texts_are_added_found_and_deleted() {
     assert_eq!(text(&h, "de", "door.open"), None);
     assert!(text(&h, "en", "bag").is_some());
 
+    picture(&h, "language");
     // A language without a column is still there.
     h.click(Role::Button, "Hide de");
     h.frame();
