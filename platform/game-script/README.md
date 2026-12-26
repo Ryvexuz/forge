@@ -68,6 +68,57 @@ file:
 luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-luaurc=.luaurc scripts
 ```
 
+Ctrl+Shift+F searches all scripts of the project, open or not, and replaces what it found in one
+go. Files that are open and not saved are changed in the editor only. The last replacement can be
+taken back as a whole, unless a file changed since. More than 5000 places are not replaced at once.
+There is no preview of each change, and files cannot be left out by name.
+
+Shift+Alt+F puts a script in order: how far lines stand in, the spaces between words and signs, and
+empty lines. Only white space changes, which is checked before anything is written, and a script
+with something left open stays as it is. Unlike StyLua it never breaks or joins lines, changes no
+quotes, has no settings, and does the whole script, not a part of it and not by itself when saving.
+
+## Looking into a running script
+
+A click beside the number of a line, or F9, sets a breakpoint. Shift+F9 gives it a condition, such as
+`other.name == "Guard"`. A game that is played in the level editor stops in that line, in the middle
+of its step, and the editor goes on: it shows the line, and under Debugger who called whom, the
+locals, what is declared around the function, and the global names of the script. Tables and entities
+unfold. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes
+on, F10 goes to the next line, F11 into a function that is called there and Shift+F11 out of the one
+it is in. Shift+F5 ends the game. **Stop at Errors** stops where a script is about to fail. Tasks and
+modules stop like everything else.
+
+Breakpoints move with their lines while somebody writes, and are there again in the next game. A line
+that is not saved yet has an empty circle, because the game cannot know it. A script that is saved
+while it stands still is taken over when it goes on. The step goes on where it was, as if nothing had
+happened: time, limits and random numbers do not count while somebody looks, unless an expression
+itself changes something.
+
+Worth knowing:
+
+- Luau turns locals that never change into their values. A file that has a breakpoint when the game
+  loads it keeps them, and runs slower. Others lack them until the game is started again.
+- A breakpoint on the `function` line of a function stops while the file is loaded, and not when the
+  function is called.
+- A condition costs about 8 µs each time the line is reached, so one in a loop with thousands of
+  passes slows the game down. Without a breakpoint the Foundry plays within 2 % of a game that has no
+  debugger, and within 5 % with Stop at Errors (`debugger_bench` of `game-runtime`, on a busy
+  computer).
+- At an error only the inner script can be looked at. It cannot go on from there.
+- What a script prints in a step shows when the step is over.
+- Others in the same game wait for a host that stands still, and lose it after a while.
+
+Not there, though other editors have it: breakpoints that write to the log or count, a button that
+stops the game wherever it is, changing a value by hand, choosing which line comes next, going back
+in time, a list of all breakpoints, breakpoints that are still there after the editor was closed, that
+follow a renamed file or a change another program makes, and debugging a game that runs outside of
+the editor.
+
+This is behind the feature `debugger` of `game-script` and `game-runtime`. Build a game for players
+without it: `cargo build --release -p game-runtime`. Together with the editor in one build it would
+be switched on for both, and do nothing.
+
 ## Order
 
 One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending id.
