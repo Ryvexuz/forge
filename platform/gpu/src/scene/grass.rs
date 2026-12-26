@@ -2,7 +2,7 @@
 use super::describe::Blade;
 use super::light::View;
 use super::plants::next_id;
-use super::renderer::{bind, tint, unorm8x4};
+use super::renderer::{tint, unorm8x4};
 use super::texture::half;
 use super::{Vec3, dot, sub};
 use crate::GpuContext;
@@ -13,25 +13,14 @@ use wgpu::util::DeviceExt;
 const PATCH_M: f32 = 12.0;
 /// How far one sees the grass of a [`super::World`].
 const REACH_M: f32 = 42.0;
-/// The first blades vanish at this share of the reach. blade.wgsl has the same number.
+/// The first blades vanish at this share of the reach. scene.wgsl has the same number.
 const THINS: f32 = 0.38;
-/// Half of the pixels that a blade is wide at least. As in blade.wgsl.
-const BOLD: f32 = 0.75;
-/// Blades that bend by less than this many pixels are drawn straight.
-const STRAIGHT: f32 = 1.0;
 /// Frames that the blades of a patch stay on the card while nobody sees them.
 const IDLE: u32 = 240;
 
 /// Root, then unorm8x4 yaw, sway, lean and luck, then unorm8x4 colour, then reach and height in half
 /// floats.
 pub(super) type PackedBlade = [u32; 6];
-/// The light at the root, half way and at the tip, see `pack_light` in blade.wgsl.
-pub(super) type BladeLight = [u32; 3];
-
-/// As many blades as one step lights at once.
-const GROUP: u32 = 64;
-/// A step cannot have more groups than that. Both buffers may be cut there.
-const MOST: usize = GROUP as usize * 65_535 / 256 * 256;
 
 /// Blades of grass that stand close together. A frame draws those in reach and in view.
 #[derive(Debug)]
@@ -42,9 +31,6 @@ pub struct Meadow {
     center: Vec3,
     radius: f32,
     reach: f32,
-    tallest: f32,
-    /// How far the middle of a blade is off the straight line from its root to its tip, for most of them.
-    bend: f32,
 }
 
 impl Meadow {
@@ -55,7 +41,7 @@ impl Meadow {
             return Err(format!("grass that reaches {reach} m and sways by {sway}"));
         }
         let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        let (mut tallest, mut bends) = (0.0_f32, 0.0_f32);
+        let mut tallest = 0.0_f32;
         let mut packed = Vec::with_capacity(blades.len());
         for blade in blades {
             let numbers = blade.root.iter().chain(&blade.color);
@@ -68,9 +54,6 @@ impl Meadow {
                 hi[k] = hi[k].max(blade.root[k]);
             }
             tallest = tallest.max(blade.height);
-            // As in blade.wgsl, with a breeze.
-            let bend = 0.25 * blade.height * (0.6 * blade.lean.abs() + 0.1 * sway.abs());
-            bends += bend * bend;
             let turn = (blade.yaw / std::f32::consts::TAU).rem_euclid(1.0);
             // Anything that differs between neighbours will do to stagger where blades fade.
             let luck = (blade.root[0] * 7.13 + blade.root[2] * 3.71 + turn * 7.31).rem_euclid(1.0);
@@ -102,8 +85,6 @@ impl Meadow {
                 0.5 * dot(span, span).sqrt() + tallest * 1.2
             },
             reach,
-            tallest,
-            bend: (bends / blades.len().max(1) as f32).sqrt(),
         })
     }
 
@@ -117,9 +98,8 @@ impl Meadow {
         self.blades.is_empty()
     }
 
-    /// How many of its blades, from the first, somebody there may see. A pixel is so many metres wide one
-    /// metre away.
-    fn seen_by(&self, view: &View, pixel: f32) -> u32 {
+    /// How many of its blades, from the first, somebody there may see.
+    fn seen_by(&self, view: &View) -> u32 {
         if self.is_empty() || !view.sees(self.center, self.radius) {
             return 0;
         }
@@ -129,22 +109,10 @@ impl Meadow {
         } else {
             away - self.radius
         };
-        if nearest >= self.reach {
-            return 0;
-        }
-        let far = ((nearest / self.reach - THINS) / (1.0 - THINS)).max(0.0);
-        // Where they are drawn wider than they are there are fewer.
-        let wide = 1.16 * (0.012 + 0.022 * self.tallest.min(1.0));
-        let share = wide / (BOLD * pixel * widened(view, nearest)).max(1e-9);
-        let least = (1.0 - (1.0 - far) * share.min(1.0)) * 255.0 - 0.01;
+        let least = (nearest / self.reach - THINS) / (1.0 - THINS) * 255.0;
         self.blades
             .partition_point(|blade| f32::from(luck_of(blade)) >= least) as u32
     }
-}
-
-/// How much wider than one metre away the view is there.
-fn widened(view: &View, away: f32) -> f32 {
-    if view.parallel { 1.0 } else { away }
 }
 
 const fn luck_of(blade: &PackedBlade) -> u8 {
@@ -164,123 +132,48 @@ pub(super) fn meadows(blades: &[Blade]) -> Result<Vec<Meadow>, String> {
         .collect()
 }
 
-/// Blades to draw.
-pub(super) struct Blades {
-    pub buffer: wgpu::Buffer,
-    /// The [`BladeLight`] of each.
-    pub light: wgpu::Buffer,
-    /// What finds it, for [`MOST`] of them each.
-    groups: Vec<wgpu::BindGroup>,
-    pub count: u32,
-    /// The vertices of one, see blade.wgsl.
-    pub corners: std::ops::Range<u32>,
-    /// How far away the nearest is.
-    pub away: f32,
-}
-
-impl Blades {
-    /// Lights those that are drawn. The pass has the pipeline for it, the frame and the world.
-    pub(super) fn light(&self, pass: &mut wgpu::ComputePass) {
-        for (i, group) in self.groups.iter().enumerate() {
-            let count = self.count.saturating_sub((i * MOST) as u32);
-            if count > 0 {
-                pass.set_bind_group(2, group, &[]);
-                pass.dispatch_workgroups(count.min(MOST as u32).div_ceil(GROUP), 1, 1);
-            }
-        }
-    }
-}
-
-/// A patch on the card.
-struct Patch {
-    blades: wgpu::Buffer,
-    light: wgpu::Buffer,
-    groups: Vec<wgpu::BindGroup>,
-    idle: u32,
-}
-
-impl Patch {
-    fn new(ctx: &GpuContext, layout: &wgpu::BindGroupLayout, meadow: &Meadow) -> Self {
-        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE;
-        let blades = wgpu::util::BufferInitDescriptor {
-            label: Some("grass"),
-            contents: bytemuck::cast_slice(&meadow.blades),
-            usage,
-        };
-        let blades = ctx.device.create_buffer_init(&blades);
-        let light = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light on grass"),
-            size: (meadow.len() * size_of::<BladeLight>()) as u64,
-            usage,
-            mapped_at_creation: false,
-        });
-        let part = |buffer, first: usize, count: usize, each: usize| {
-            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset: (first * each) as u64,
-                size: std::num::NonZeroU64::new((count * each) as u64),
-            })
-        };
-        let group = |first: usize| {
-            let count = (meadow.len() - first).min(MOST);
-            let parts = [
-                part(&blades, first, count, size_of::<PackedBlade>()),
-                part(&light, first, count, size_of::<BladeLight>()),
-            ];
-            bind(&ctx.device, "grass", layout, &parts)
-        };
-        let groups = (0..meadow.len()).step_by(MOST).map(group).collect();
-        Self {
-            blades,
-            light,
-            groups,
-            idle: 0,
-        }
-    }
-}
-
 /// The blades that are on the card.
 #[derive(Default)]
-pub(super) struct Grass(BTreeMap<u64, Patch>);
+pub(super) struct Grass(BTreeMap<u64, (wgpu::Buffer, u32)>);
 
 impl Grass {
     /// Finds what is in view of all patches, how many blades of each, and how far away they are. Sends
     /// those that the card does not have yet.
     pub(super) fn gather<'a>(
         &mut self,
-        (ctx, layout): (&GpuContext, &wgpu::BindGroupLayout),
-        (view, pixel): (&View, f32),
+        ctx: &GpuContext,
+        view: &View,
         percent: u32,
         all: impl Iterator<Item = &'a Meadow>,
-    ) -> Vec<Blades> {
-        self.0.retain(|_, patch| {
-            patch.idle += 1;
-            patch.idle < IDLE
+    ) -> Vec<(wgpu::Buffer, u32, f32)> {
+        self.0.retain(|_, (_, idle)| {
+            *idle += 1;
+            *idle < IDLE
         });
         let mut out = Vec::new();
         for meadow in all {
             // The ones that go first are spread evenly, as with distance.
             let most = meadow.len() as u64 * u64::from(percent) / 100;
-            let count = u64::from(meadow.seen_by(view, pixel)).min(most) as u32;
+            let count = u64::from(meadow.seen_by(view)).min(most) as u32;
             if count == 0 {
                 continue;
             }
-            let patch = self.0.entry(meadow.id);
-            let patch = patch.or_insert_with(|| Patch::new(ctx, layout, meadow));
-            patch.idle = 0;
-            let away = (view.looks_away(meadow.center) - meadow.radius).max(0.0);
-            let bends = meadow.bend > STRAIGHT * pixel * widened(view, away);
-            out.push(Blades {
-                buffer: patch.blades.clone(),
-                light: patch.light.clone(),
-                groups: patch.groups.clone(),
-                count,
-                corners: if bends { 0..5 } else { 5..8 },
-                away,
+            let (buffer, idle) = self.0.entry(meadow.id).or_insert_with(|| {
+                let buffer = ctx
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("grass"),
+                        contents: bytemuck::cast_slice(&meadow.blades),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                (buffer, 0)
             });
+            *idle = 0;
+            let away = view.looks_away(meadow.center);
+            out.push((buffer.clone(), count, (away - meadow.radius).max(0.0)));
         }
         // Near ones hide what is behind them.
-        out.sort_by(|a, b| a.away.total_cmp(&b.away));
+        out.sort_by(|(.., a), (.., b)| a.total_cmp(b));
         out
     }
 }
@@ -320,11 +213,7 @@ mod tests {
     #[test]
     fn only_blades_that_nobody_can_see_are_left_out() {
         let meadow = Meadow::new(&blades(), 200.0, 1.0).unwrap();
-        let eyes = [0.0_f32, 90.0, 150.0, 230.0, 400.0];
-        for (eye, high) in eyes
-            .into_iter()
-            .flat_map(|eye| [(eye, 100.0), (eye, 2000.0)])
-        {
+        for eye in [0.0_f32, 90.0, 150.0, 230.0, 400.0] {
             let camera = super::super::Camera {
                 eye: [eye, 3.0, 0.0],
                 forward: [-1.0, 0.0, 0.0],
@@ -334,24 +223,13 @@ mod tests {
                 parallel: None,
             };
             let view = View::new(&camera, 1.5);
-            // As large as in a picture that is 100 or 2000 pixels high.
-            let pixel = 2.0 * view.tan[1] / high;
-            let drawn = meadow.seen_by(&view, pixel) as usize;
+            let drawn = meadow.seen_by(&view) as usize;
             for (i, blade) in meadow.blades.iter().enumerate() {
                 let root: Vec3 = std::array::from_fn(|k| f32::from_bits(blade[k]));
                 let luck = f32::from(luck_of(blade)) / 255.0;
-                let away = view.looks_away(root);
-                // `blade_end` in blade.wgsl.
-                let whole = 1.16 * (0.012 + 0.022 * 0.3) / (BOLD * pixel);
-                let early = (1.0 - luck).max(1e-4);
-                let end = (200.0 * (THINS + (1.0 - THINS) * luck))
-                    .min(whole / early)
-                    .min(1.6129 * whole / (early + whole / (0.62 * 200.0)));
-                if view.sees(root, 0.3) && away < end {
-                    assert!(
-                        i < drawn,
-                        "blade {i} of {drawn} from {eye} m, {high} pixels"
-                    );
+                let reach = 200.0 * (THINS + (1.0 - THINS) * luck);
+                if view.sees(root, 0.3) && view.looks_away(root) < reach {
+                    assert!(i < drawn, "blade {i} of {drawn} from {eye} m");
                 }
             }
         }

@@ -1,6 +1,6 @@
 //! Bind group layouts and pipelines. All of them are built once, with the renderer.
 use super::Line;
-use super::grass::{BladeLight, PackedBlade};
+use super::grass::PackedBlade;
 use super::ground::{MAX_GROUND_LAYERS, Piece};
 use super::model::PackedLook;
 use super::models::Placement;
@@ -99,8 +99,6 @@ pub(super) struct Layouts {
     /// Just the globals. The depth pass cannot read the occlusion that is made from it.
     pub globals: wgpu::BindGroupLayout,
     pub world: wgpu::BindGroupLayout,
-    /// Blades of grass, and the light on them.
-    pub grass: wgpu::BindGroupLayout,
     /// For each [`Sampling`], like all others here that read what the scene pass draws to.
     pub distance: [wgpu::BindGroupLayout; 2],
     /// Distances, each level of what [`Pipelines::nearest`] makes of them, and the globals.
@@ -246,21 +244,10 @@ impl Layouts {
                 ],
             ),
             globals: layout("globals", &[uniform]),
-            world: self::layout(
-                device,
+            world: layout(
                 "world",
-                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
-            grass: {
-                let lit = wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                };
-                let compute = wgpu::ShaderStages::COMPUTE;
-                self::layout(device, "grass", compute, &[storage, lit])
-            },
             distance: both("distance", &|several| vec![uniform, depth(D2, several)]),
             nearest: {
                 let level = wgpu::BindingType::StorageTexture {
@@ -450,8 +437,6 @@ pub(super) struct Pipelines {
     /// Edges of meshes, where the graphics card can draw them.
     pub wire: Option<wgpu::RenderPipeline>,
     pub blade: wgpu::RenderPipeline,
-    /// The light on blades of grass.
-    pub grass: wgpu::ComputePipeline,
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
     pub resolve: wgpu::RenderPipeline,
@@ -475,20 +460,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 37] = [
-    (
-        "grass",
-        wgsl!(
-            "globals.wgsl",
-            "air.wgsl",
-            "lens.wgsl",
-            "probes.wgsl",
-            "light.wgsl",
-            "mirrors.wgsl",
-            "blade.wgsl",
-            "grass.wgsl"
-        ),
-    ),
+pub(super) const SHADERS: [(&str, &str); 36] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -861,7 +833,6 @@ impl Pipelines {
             bloom,
             present,
             kept,
-            grass,
         ] = [
             "scene",
             "shadow",
@@ -873,7 +844,6 @@ impl Pipelines {
             "bloom",
             "present",
             "sun kept",
-            "grass",
         ]
         .map(|name| module(device, sampling, name));
 
@@ -892,7 +862,6 @@ impl Pipelines {
             wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32];
         let blade =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2];
-        let blade_light = wgpu::vertex_attr_array![4 => Uint32x3];
         let sprite = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let meshes = [
             buffer(stride::<PackedVertex>(), Vertex, &vertex),
@@ -902,10 +871,7 @@ impl Pipelines {
             buffer(stride::<PackedVertex>(), Vertex, &vertex[..1]),
             buffer(stride::<PackedInstance>(), Instance, &instance[..3]),
         ];
-        let blades = [
-            buffer(stride::<PackedBlade>(), Instance, &blade),
-            buffer(stride::<BladeLight>(), Instance, &blade_light),
-        ];
+        let blades = [buffer(stride::<PackedBlade>(), Instance, &blade)];
         let sprites = [buffer(stride::<PackedSprite>(), Instance, &sprite)];
 
         let depth = depth_state;
@@ -962,7 +928,7 @@ impl Pipelines {
                     module: &moved,
                     vertex: "vs_blade",
                     fragment: Some("fs_moved"),
-                    buffers: &blades[..1],
+                    buffers: &blades,
                     strip: true,
                     format: WAY,
                     depth: depth(false, wgpu::CompareFunction::Equal),
@@ -979,22 +945,6 @@ impl Pipelines {
                     None,
                 ),
             }
-        };
-        let compute = |label, layouts: &[&wgpu::BindGroupLayout], module, entry| {
-            let layouts: Vec<_> = layouts.iter().map(|of| Some(*of)).collect();
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &layouts,
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
         };
         let one = sampling == Sampling::One;
         let filled =
@@ -1112,13 +1062,21 @@ impl Pipelines {
                 DISTANCE,
                 None,
             ),
-            nearest: compute("nearest", &[&layouts.nearest], &nearest, "cs_nearest"),
-            grass: compute(
-                "light on grass",
-                &[&layouts.frame, &layouts.world, &layouts.grass],
-                &grass,
-                "cs_grass",
-            ),
+            nearest: {
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("nearest"),
+                    bind_group_layouts: &[Some(&layouts.nearest)],
+                    immediate_size: 0,
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("nearest"),
+                    layout: Some(&layout),
+                    module: &nearest,
+                    entry_point: Some("cs_nearest"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            },
             occlusion: full(
                 "occlusion",
                 &layouts.occlusion,

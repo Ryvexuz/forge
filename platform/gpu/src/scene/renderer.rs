@@ -1768,10 +1768,7 @@ impl SceneRenderer {
             Vec::new()
         } else {
             let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
-            let percent = self.quality.plants;
-            let layout = &self.layouts.grass;
-            self.grass
-                .gather((&ctx, layout), (&view, pixel), percent, meadows)
+            self.grass.gather(&ctx, &view, self.quality.plants, meadows)
         };
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
         for outline in frame.outlines {
@@ -2243,19 +2240,6 @@ impl SceneRenderer {
             full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
 
-        if !grass.is_empty() {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("light on grass"),
-                timestamp_writes: stamps.compute(Part::Solid),
-            });
-            pass.set_pipeline(&p.grass);
-            pass.set_bind_group(0, &targets.frame, &[]);
-            pass.set_bind_group(1, &loaded.bindings, &[]);
-            for some in &grass {
-                some.light(&mut pass);
-            }
-        }
-
         let mut blades = 0;
         let backdrop = match frame.backdrop {
             Backdrop::Sky => clear,
@@ -2313,11 +2297,10 @@ impl SceneRenderer {
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
                 pass.set_pipeline(&p.blade);
-                for some in &grass {
-                    pass.set_vertex_buffer(0, some.buffer.slice(..));
-                    pass.set_vertex_buffer(1, some.light.slice(..));
-                    pass.draw(some.corners.clone(), 0..some.count);
-                    blades += some.count;
+                for (buffer, count, _) in &grass {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..5, 0..*count);
+                    blades += count;
                 }
             }
             pass.set_pipeline(mesh_pipeline);
@@ -2436,7 +2419,7 @@ impl SceneRenderer {
             (&self.temporal, &targets.turns, &p.adding)
         {
             // Depth, and what else has to be there, is final by now.
-            let moves = grass.iter().any(|some| some.away < sways);
+            let moves = grass.iter().any(|(.., away)| *away < sways);
             let moves = moves || !displaced.is_empty() || !swayers.is_empty();
             let ways = turns.movers.as_ref().filter(|_| moves && !wire);
             if let Some(ways) = ways {
@@ -2460,9 +2443,9 @@ impl SceneRenderer {
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
                 pass.set_pipeline(&adding.blade);
-                for some in grass.iter().filter(|some| some.away < sways) {
-                    pass.set_vertex_buffer(0, some.buffer.slice(..));
-                    pass.draw(some.corners.clone(), 0..some.count);
+                for (buffer, count, _) in grass.iter().filter(|(.., away)| *away < sways) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..5, 0..*count);
                 }
             }
             use wgpu::BindingResource::{Sampler, TextureView};

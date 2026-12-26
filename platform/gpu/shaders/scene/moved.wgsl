@@ -42,14 +42,14 @@ fn vs_moved(
 
 @vertex
 fn vs_blade(
-    @builtin(vertex_index) vertex: u32,
+    @builtin(vertex_index) index: u32,
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
     @location(3) size: vec2<f32>,       // reach and height
 ) -> MovedOut {
     let dist = looks_away(distance(g.eye.xyz, root));
-    let index = blade_corner(vertex);
-    let reach = blade_end(shape.w, size, dist);
+    // As in scene.wgsl.
+    let reach = size.x * (0.38 + 0.62 * shape.w);
     if (dist > reach) {
         var none: MovedOut;
         none.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
