@@ -84,14 +84,7 @@ impl Playing {
             smooth: true,
             ..GameOptions::default()
         })?;
-        let speaker = match sound.then(Speaker::live) {
-            Some(Ok(speaker)) => Some(speaker),
-            Some(Err(error)) => {
-                messages.add(LogLevel::Warning, format!("There is no sound: {error}"));
-                None
-            }
-            None => None,
-        };
+        let speaker = sound.then(Speaker::live);
         Ok(Self {
             game,
             speaker,

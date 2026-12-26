@@ -59,15 +59,9 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> R
         game.set_gpu_ms(ms)?;
     }
     announce(&game);
-    let mut speaker = match Speaker::live() {
-        Ok(speaker) => Some(speaker),
-        Err(error) => {
-            eprintln!("warning: there is no sound: {error}");
-            None
-        }
-    };
+    let mut speaker = Speaker::live();
     let mut display = Display::open(&title)?;
-    let result = turn(&mut game, &mut display, speaker.as_mut(), looks.stats);
+    let result = turn(&mut game, &mut display, &mut speaker, looks.stats);
     // Also after an error, so that nothing the player did is lost.
     let saved = game.save();
     game.leave_and_wait();
@@ -83,7 +77,7 @@ pub(super) fn seed() -> u64 {
 fn turn(
     game: &mut Game,
     display: &mut Display,
-    mut speaker: Option<&mut Speaker>,
+    speaker: &mut Speaker,
     stats: bool,
 ) -> Result<(), String> {
     let start = Instant::now();
@@ -120,11 +114,9 @@ fn turn(
             return Ok(());
         }
         display.window.hold_mouse(game.holds_mouse());
-        if let Some(speaker) = &mut speaker {
-            let view = game.picture().view;
-            for problem in speaker.play(game, &view) {
-                eprintln!("warning: {problem}");
-            }
+        let view = game.picture().view;
+        for problem in speaker.play(game, &view) {
+            eprintln!("warning: {problem}");
         }
         match size {
             Some(size) => display.draw(game, size, start.elapsed().as_secs_f32())?,

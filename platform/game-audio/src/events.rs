@@ -1665,6 +1665,8 @@ struct ActiveEventInstance {
     def: Arc<EventDef>,
     bank_params: Arc<BTreeMap<String, ParamDef>>,
     local_params: BTreeMap<String, f32>,
+    /// What its pitch was multiplied with, see [`EventPlayOptions::pitch_scale`].
+    pitch_scale: f32,
     voices: Vec<InstanceVoice>,
 }
 
@@ -1971,6 +1973,7 @@ impl EventSystem {
         let mut files = Vec::new();
         files_of(&def.root, None, 0.0, &mut files);
 
+        let pitch_scale = options.pitch_scale.max(0.01);
         for leaf in leaves {
             let asset = self.assets.get(&leaf.clip.path).cloned().ok_or_else(|| {
                 AudioError::InvalidConfig(format!(
@@ -1981,8 +1984,8 @@ impl EventSystem {
 
             let base_gain = db_to_linear(rand_vol_db + leaf.layer_gain_db + leaf.clip.gain_db)
                 * options.volume_scale.max(0.0);
-            let base_pitch = 2.0_f32.powf((rand_pitch_st + leaf.clip.pitch_st) / 12.0)
-                * options.pitch_scale.max(0.01);
+            let base_pitch =
+                2.0_f32.powf((rand_pitch_st + leaf.clip.pitch_st) / 12.0) * pitch_scale;
             let layer_mult = leaf
                 .layer_name
                 .as_deref()
@@ -2055,6 +2058,7 @@ impl EventSystem {
                 def,
                 bank_params,
                 local_params,
+                pitch_scale,
                 voices,
             };
             self.instances.insert(inst_id, instance);
@@ -2082,6 +2086,25 @@ impl EventSystem {
             }
         }
         Ok(())
+    }
+
+    /// Plays a running event faster and higher, or slower and lower, as
+    /// [`EventPlayOptions::pitch_scale`] does from the start.
+    pub fn set_instance_pitch(
+        &mut self,
+        instance_id: EventInstanceId,
+        pitch_scale: f32,
+        engine: &mut AudioEngine,
+    ) -> Result<(), AudioError> {
+        let Some(inst) = self.instances.get_mut(&instance_id) else {
+            return Ok(());
+        };
+        let pitch_scale = pitch_scale.max(0.01);
+        let change = pitch_scale / std::mem::replace(&mut inst.pitch_scale, pitch_scale);
+        for v in &mut inst.voices {
+            v.base_pitch *= change;
+        }
+        self.apply_instance_params(instance_id, engine)
     }
 
     /// Removes a finished voice ID from tracked instances to keep memory bounded.

@@ -209,7 +209,10 @@ end
   never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
 - `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
 - A sound begins at its `start`. When a cutscene begins or jumps into the middle of one, what is left of it is heard,
-  in the same round if it is an event that loops. While it stands still or goes backwards no sound begins.
+  in the same round if it is an event that loops. While it stands still or goes backwards nothing is heard, and then it
+  goes on where the cutscene is. At another speed sounds are faster and higher or slower and lower, as on a tape, so
+  that words stay with the lips. Unity's Timeline does the same with the speed of a clip. In Unreal's Sequencer the play
+  rate leaves sound waves as fast as they are, and they come out of step.
 - A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
   the same names.
 - What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).

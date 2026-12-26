@@ -149,7 +149,7 @@ fn sounds_of_the_game_can_be_heard_where_they_are() {
         game.frame(STEP).unwrap();
         let view = game.picture().view;
         assert_eq!(speaker.play(&mut game, &view), [""; 0]);
-        let engine = speaker.engine_mut();
+        let engine = speaker.engine_mut().unwrap();
         let frames = engine.sample_rate() as usize / 60;
         for frame in engine.render_frames(frames).unwrap().chunks(2) {
             sides[0] += f64::from(frame[0]).powi(2);
@@ -192,7 +192,7 @@ fn sounds_of_a_world_in_parts_are_read_when_they_are_heard() {
         game.frame(STEP).unwrap();
         let view = game.picture().view;
         problems.extend(speaker.play(&mut game, &view));
-        let engine = speaker.engine_mut();
+        let engine = speaker.engine_mut().unwrap();
         let frames = engine.sample_rate() as usize / 60;
         let heard = engine.render_frames(frames).unwrap();
         loud += heard.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
