@@ -273,6 +273,7 @@ impl Painter {
             sky: &Sky::default(),
             sun: Some(&Sun::default()),
             fog: None,
+            mist: None,
             wind: [0.0; 3],
             models: vec![shown],
             far: Vec::new(),
