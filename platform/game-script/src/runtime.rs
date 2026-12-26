@@ -19,7 +19,7 @@ use crate::nav::WalkEvent;
 use crate::net::{self, Audience, Call, NetDeclaration, PlayerId};
 use crate::shared::{Action, Loading, Phase, ScriptLimits, Shared, Timer};
 use crate::value::ScriptValue;
-use crate::vm::{HOOKS, ScriptVm, Sources, compile, module_path};
+use crate::vm::{HOOKS, ScriptVm, Sources, compile, invoke, module_path};
 
 const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_PATH: usize = 200;
@@ -218,6 +218,23 @@ impl ScriptRuntime {
         }
     }
 
+    /// Lets somebody stop the scripts that are loaded from now on.
+    #[cfg(feature = "debugger")]
+    pub fn set_debugger(&mut self, debugger: Rc<crate::debug::Debugger>) {
+        self.shared.debugger.replace(Some(debugger));
+    }
+
+    /// Takes over breakpoints that were set since the last time.
+    fn follow_debugger(&self) {
+        #[cfg(feature = "debugger")]
+        if self.shared.debugger.borrow().is_some() {
+            for vm in self.running_vms() {
+                // It only fails without memory, and the script notices that itself.
+                let _ = crate::debug::refresh(&vm.lua);
+            }
+        }
+    }
+
     /// Forgets every entity, timer and event and starts again at time zero. Scripts stay.
     pub fn restart(&mut self, seed: u64) {
         let limits = self.shared.limits;
@@ -227,7 +244,10 @@ impl ScriptRuntime {
         self.runaways.clear();
         self.warned.clear();
         self.arrivals.clear();
-        self.shared = Rc::new(Shared::new(limits));
+        let shared = Rc::new(Shared::new(limits));
+        #[cfg(feature = "debugger")]
+        shared.debugger.swap(&self.shared.debugger);
+        self.shared = shared;
         self.seed = seed;
     }
 
@@ -474,6 +494,7 @@ impl ScriptRuntime {
     /// Order: new scripts load and start, contacts, screens, events, timers, `fixed_update`, and last
     /// `on_destroy`. Within each part entities go by ascending id.
     pub fn fixed_update(&mut self, host: &mut dyn GameHost, dt: f64, contacts: &[Contact]) {
+        self.follow_debugger();
         let shared = self.shared.clone();
         shared.lend(host, || self.step(dt, contacts));
     }
@@ -490,6 +511,7 @@ impl ScriptRuntime {
         if !self.has_control(entity) {
             return;
         }
+        self.follow_debugger();
         let shared = self.shared.clone();
         let before = shared.time.replace(time);
         shared.replay.set(replay);
@@ -536,6 +558,7 @@ impl ScriptRuntime {
         (time, dt): (f64, f64),
         contacts: &[Contact],
     ) {
+        self.follow_debugger();
         let shared = self.shared.clone();
         shared.time.set(time);
         shared.lend(host, || {
@@ -648,6 +671,7 @@ impl ScriptRuntime {
     ///
     /// `dt` is how far the time of the game went, and `real` how long the frame took.
     pub fn frame_update(&mut self, host: &mut dyn GameHost, dt: f64, real: f64) {
+        self.follow_debugger();
         let shared = self.shared.clone();
         shared.lend(host, || {
             self.renew_work();
@@ -888,7 +912,8 @@ impl ScriptRuntime {
             let Some(spec) = self.shared.run_of(&call) else {
                 continue;
             };
-            let run = |_: &Hooks, lua: &Lua| spec.run.call::<()>(net::arguments(lua, &call)?);
+            let run =
+                |_: &Hooks, lua: &Lua| invoke::<()>(lua, &spec.run, net::arguments(lua, &call)?);
             let Some(player) = call.from else {
                 self.call(call.entity, Phase::Client, "call", run);
                 continue;
@@ -1281,7 +1306,7 @@ impl ScriptRuntime {
         args: impl FnOnce(&Lua) -> mlua::Result<A>,
     ) -> bool {
         self.call(id, phase, hook, |hooks, lua| match hooks.get(hook) {
-            Some(function) => function.call::<()>(args(lua)?),
+            Some(function) => invoke(lua, function, args(lua)?),
             None => Ok(()),
         })
     }

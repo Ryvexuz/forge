@@ -947,13 +947,18 @@ impl Session {
     /// Play the level as it is now, saved or not. The editor and the file stay
     /// as they are, whatever happens in the game.
     pub fn play(&mut self, options: GameOptions) -> Result<Game, String> {
+        Game::new(self.to_play()?, options)
+    }
+
+    /// What [`Self::play`] plays, for somebody who starts the game themselves.
+    pub fn to_play(&mut self) -> Result<Project, String> {
         let (level, problems) = self.current();
         if !problems.is_empty() {
             return Err(problems.join("\n"));
         }
         let mut project = Project::with_document(&self.path, level)?;
         project.known = self.files.known();
-        Game::new(project, options)
+        Ok(project)
     }
 }
 

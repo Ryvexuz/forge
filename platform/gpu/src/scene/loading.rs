@@ -8,6 +8,7 @@ use super::graphs::OWN_MAPS;
 use super::levels;
 use super::model::{COLORED, Model, Part, Picture, maps_of};
 use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
+use super::pieces::{self, Fine};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
 use crate::{GpuContext, GpuError};
@@ -70,6 +71,8 @@ pub struct ModelLoader {
     samplers: Samplers,
     pictures: Pictures,
     white: wgpu::TextureView,
+    /// For [`Fine`].
+    pub(super) fine_layout: wgpu::BindGroupLayout,
     anisotropy: u16,
 }
 
@@ -233,6 +236,7 @@ impl ModelLoader {
             samplers: Samplers::default(),
             pictures: Pictures::default(),
             white,
+            fine_layout: pieces::model_layout(&ctx.device),
             anisotropy,
         }
     }
@@ -370,14 +374,26 @@ impl ModelLoader {
         );
         let looks = buffer("model looks", cast_slice(&model.looks), Usage::VERTEX);
         let mut triangles = model.indices.clone();
-        let mut levels = levels::make(model, &mut triangles);
-        if size_of_val(&triangles[..]) as u64 > self.ctx.limits.max_buffer_size {
+        let (mut levels, mut cut) = levels::make(model, &mut triangles);
+        let limits = &self.ctx.limits;
+        let size = size_of_val(&triangles[..]) as u64;
+        if size > limits.max_buffer_size {
             // It goes without rather than not at all.
             levels.clear();
+            cut = None;
             triangles.truncate(model.indices.len());
+        } else if size > limits.max_storage_buffer_binding_size {
+            cut = None;
         }
         let traced = super::bounce::Shape::of_model(model, &triangles, &levels).map(Arc::new);
-        let indices = buffer("model indices", cast_slice(&triangles), Usage::INDEX);
+        let read = if cut.is_some() {
+            Usage::STORAGE
+        } else {
+            Usage::empty()
+        };
+        let indices = buffer("model indices", cast_slice(&triangles), Usage::INDEX | read);
+        let packed = cut.as_ref().map(pieces::packed);
+        let cut_up = (packed.as_ref()).map(|all| buffer("model pieces", all, Usage::STORAGE));
         let bending = bending.then(|| {
             [
                 buffer("skin", cast_slice(&skin), Usage::STORAGE),
@@ -388,15 +404,20 @@ impl ModelLoader {
 
         let mut cargo = Vec::new();
         let shape = [&positions, &frames, &looks, &indices].into_iter();
-        for filled in shape.chain(bending.iter().flatten()) {
+        for filled in shape.chain(&cut_up).chain(bending.iter().flatten()) {
             for (i, bytes) in filled.bytes.chunks(PIECE).enumerate() {
                 let at = (i * PIECE) as u64;
                 cargo.push(Cargo::Bytes(filled.buffer.clone(), at, bytes));
             }
         }
         let pieces = self.pack(&cargo);
+        let fine = cut.zip(cut_up).map(|(cut, all)| {
+            let from = (&self.ctx.device, &self.fine_layout);
+            Fine::new(from, cut.parts, [&all.buffer, &indices.buffer])
+        });
         LoadedModel {
             shelved: Some(Shelved {
+                fine,
                 positions: positions.buffer,
                 frames: frames.buffer,
                 looks: looks.buffer,

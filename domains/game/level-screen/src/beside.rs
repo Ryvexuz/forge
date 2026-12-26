@@ -257,6 +257,17 @@ impl Beside {
         })
     }
 
+    /// The scripts that are open.
+    pub fn scripts(&mut self) -> BTreeMap<String, &mut ScriptScreen> {
+        let open = self.open.iter_mut().filter_map(|(path, editor)| {
+            let Editor::Script(script) = editor else {
+                return None;
+            };
+            Some((path.clone(), &mut **script))
+        });
+        open.collect()
+    }
+
     pub fn close(&mut self, path: &str) {
         self.open.remove(path);
     }

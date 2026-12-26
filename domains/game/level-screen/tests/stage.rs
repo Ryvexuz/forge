@@ -931,3 +931,53 @@ fn a_cutscene_looks_as_it_does_in_the_game() {
         "{moment} of the picture is not the same, {before} of an earlier one"
     );
 }
+
+#[test]
+fn the_last_picture_stays_while_a_script_stands_still() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-halted");
+    let mut window = Window::open(&folder);
+    let panels = window.screen.arrangement();
+    window.keys = vec![Key::F5];
+    window.settled();
+    let player = "scripts/player.luau";
+    window.screen.open_file(player);
+    window.frame();
+    let Some(Editor::Script(script)) = window.screen.editor_of(player) else {
+        panic!("no script");
+    };
+    script.go_to(script_screen::Place::new(20, 0));
+    window.frame();
+    window.keys = vec![Key::F9];
+    window.frame();
+    // The game goes on in front, and stands still in the next step.
+    window.screen.arrange(&panels).unwrap();
+    let view = |window: &mut Window| {
+        let mut image = inside(&window.frame());
+        image.height = 380;
+        image.pixels.truncate(image.width * image.height);
+        image
+    };
+    view(&mut window);
+    assert!(window.screen.stands_still());
+    keep(&window.settled(), "halted-script");
+    window.screen.arrange(&panels).unwrap();
+    let still = view(&mut window);
+    keep(&window.settled(), "halted-game");
+    assert!(window.stage.picture().is_some());
+    assert_eq!(changed(&still, &view(&mut window)), 0, "nothing moves");
+
+    // One step later it looks almost the same, so this was the game and not something else.
+    window.keys = vec![Key::F10];
+    window.frame();
+    window.screen.arrange(&panels).unwrap();
+    let next = view(&mut window);
+    assert!(window.screen.stands_still());
+    assert_eq!(changed(&still, &next), 0, "still in the same step");
+    window.keys = vec![Key::F5];
+    window.frame();
+    window.screen.arrange(&panels).unwrap();
+    let next = view(&mut window);
+    let differs = changed(&still, &next);
+    assert!(differs < 20_000, "{differs}");
+}

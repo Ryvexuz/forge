@@ -1,23 +1,34 @@
 //! Scripts of a game, checked and written beside its level.
 //!
 //! [`Scripts`] checks all scripts of a project while they change. [`ScriptScreen`] is the editor
-//! for one of them.
+//! for one of them. [`DebugPanel`] shows what a script of a running game has in its hands while it
+//! stands still.
 
 use std::path::Path;
 
 mod colors;
+mod debugging;
 mod document;
 mod editing;
 mod find;
+mod format;
 mod popups;
 mod project;
 mod screen;
+mod search;
+mod stops;
 mod text;
 mod view;
 
+pub use debugging::{DebugPanel, Halt, Question, Tell, Wanted};
+pub use format::format;
+pub use game_script::debug::Shown;
 pub use project::{Scripts, is_error};
 pub use screen::{ScriptScreen, Wish};
 pub use script_check::{Place, Problem, Range, Severity};
+pub use search::{Found, Search};
+pub use stops::{Breakpoint, Standing, Stops};
+pub use text::Edit;
 
 /// The ending of script files.
 pub const ENDING: &str = "luau";

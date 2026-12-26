@@ -13,6 +13,7 @@ use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::{NavShown, Session};
 use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::LogLevel;
+use game_script::debug::Go;
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID,
     Script, Shape,
@@ -25,7 +26,8 @@ use studio_ui::controls::text::TextField;
 use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::toolbar;
 use studio_ui::{
-    CentralPanel, CommandSet, Context, Frame, Icon, Margin, Palette, Panel, RichText, TextureId, Ui,
+    CentralPanel, CommandSet, Context, Frame, Icon, Key, Margin, Modifiers, Palette, Panel,
+    RichText, Shortcut, TextureId, Ui,
 };
 use viewport_tools::{Mode, Side, Space};
 
@@ -45,6 +47,7 @@ mod navigation;
 mod outline;
 mod playing;
 mod stage;
+mod stepping;
 mod thinking;
 mod view;
 mod wearing;
@@ -62,7 +65,8 @@ use messages::Messages;
 use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
-use script_screen::{Place, Scripts, Wish};
+pub use script_screen::Halt;
+use script_screen::{DebugPanel, Found, Place, Scripts, Search, Standing, Wanted, Wish};
 use view::{Seen, ViewPanel};
 pub use wearing::Wearing;
 
@@ -72,7 +76,11 @@ const FILES: &str = "files";
 const PROPERTIES: &str = "properties";
 const GROUND: &str = "ground";
 const MESSAGES: &str = "messages";
-const PANELS: [&str; 6] = [OBJECTS, VIEW, FILES, PROPERTIES, GROUND, MESSAGES];
+const DEBUGGER: &str = "debugger";
+const SEARCH: &str = "search";
+const PANELS: [&str; 8] = [
+    OBJECTS, VIEW, FILES, PROPERTIES, GROUND, MESSAGES, DEBUGGER, SEARCH,
+];
 
 /// Seconds between looks at whether another program changed the level file.
 const LOOK: f64 = 1.0;
@@ -180,6 +188,12 @@ pub struct LevelScreen {
     playing: Option<Playing>,
     messages: Messages,
     scripts: Scripts,
+    debug: DebugPanel,
+    search: Search,
+    /// Counts how often scripts stood still.
+    halts: u64,
+    /// Whether the game was in front in the last frame.
+    game_seen: bool,
     /// Scripts and places in them that the person came from.
     trail: Vec<(String, Place)>,
     beside: Beside,
@@ -219,6 +233,12 @@ struct Panels<'a> {
     place: Option<(String, Place)>,
     beside: &'a mut Beside,
     scripts: &'a mut Scripts,
+    debug: &'a mut DebugPanel,
+    search: &'a mut Search,
+    /// What the person wants of places in the scripts.
+    found: Option<Found>,
+    /// What the person wants of a script that stands still.
+    wanted: Option<Wanted>,
     staging: &'a mut Staging,
     /// The file whose panel somebody works in.
     active: Option<String>,
@@ -238,6 +258,8 @@ impl DockContent for Panels<'_> {
             FILES => "Project Files".into(),
             PROPERTIES => "Properties".into(),
             GROUND => "Ground".into(),
+            DEBUGGER => "Debugger".into(),
+            SEARCH => "Find in Scripts".into(),
             MESSAGES => match self.messages.mistakes() {
                 0 => "Messages".into(),
                 many => format!("Messages ({many})"),
@@ -256,6 +278,8 @@ impl DockContent for Panels<'_> {
             FILES => Icon::Folder,
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
+            DEBUGGER => Icon::Script,
+            SEARCH => Icon::Search,
             MESSAGES if self.messages.mistakes() > 0 => Icon::Error,
             MESSAGES => Icon::Info,
             VIEW if self.playing.is_some() => Icon::Play,
@@ -303,7 +327,7 @@ impl DockContent for Panels<'_> {
                 staging: self.staging,
                 wearing: self.wearing,
                 scripts: self.scripts,
-                game: self.playing.as_ref().map(|playing| playing.game().0),
+                game: (self.playing.as_ref()).and_then(|playing| Some(playing.game()?.0)),
             };
             let active = self.active.as_deref() == Some(path);
             self.beside.show(ui, path, &mut level, files, active);
@@ -335,6 +359,28 @@ impl DockContent for Panels<'_> {
                     }
                 }
                 MESSAGES => self.place = self.messages.show(ui),
+                SEARCH => {
+                    let files = self.files.by_kind().get(&AssetKind::Script);
+                    let files = files.map_or(&[][..], Vec::as_slice);
+                    let beside = &*self.beside;
+                    let open = |path: &str| match beside.get(path) {
+                        Some(Editor::Script(script)) => Some(&**script),
+                        _ => None,
+                    };
+                    self.found = self.search.show(ui, files, &open);
+                }
+                DEBUGGER => {
+                    self.wanted = match self.playing {
+                        Some(playing) => {
+                            let (halt, mut tell) = playing.standing();
+                            self.debug.show(ui, halt, &mut tell)
+                        }
+                        None => {
+                            let mut nobody = |_| Err("no game runs".to_owned());
+                            self.debug.show(ui, None, &mut nobody)
+                        }
+                    };
+                }
                 _ => {}
             };
         });
@@ -346,6 +392,10 @@ impl LevelScreen {
         Self {
             burning: Burning::new(session.root()),
             scripts: Scripts::new(session.root()),
+            debug: DebugPanel::default(),
+            search: Search::new(session.root()),
+            halts: 0,
+            game_seen: false,
             trail: Vec::new(),
             hanging: Hanging::new(session.root()),
             wearing: Wearing::new(session.root()),
@@ -406,7 +456,18 @@ impl LevelScreen {
     /// The game that runs in the place of the 3D view, and for how many
     /// seconds it has.
     pub fn game(&self) -> Option<(&Game, f32)> {
-        self.playing.as_ref().map(Playing::game)
+        self.playing.as_ref().and_then(Playing::game)
+    }
+
+    /// Whether a script of the game stands still, and with it the game. Then [`Self::game`] has
+    /// nothing.
+    pub fn stands_still(&self) -> bool {
+        self.halt().is_some()
+    }
+
+    /// Where a script of the game stands still.
+    pub fn halt(&self) -> Option<&Halt> {
+        self.playing.as_ref()?.halt()
     }
 
     /// Where the selected object breaks, or why it cannot.
@@ -622,6 +683,10 @@ impl LevelScreen {
             place: None,
             beside: &mut self.beside,
             scripts: &mut self.scripts,
+            debug: &mut self.debug,
+            search: &mut self.search,
+            found: None,
+            wanted: None,
             staging: &mut self.staging,
             active,
             game: Ok(true),
@@ -641,8 +706,11 @@ impl LevelScreen {
             game,
             game_seen,
             place,
+            wanted: steps,
+            found,
             ..
         } = panels;
+        self.game_seen = game_seen;
         if let Some(playing) = self.playing.as_mut().filter(|_| !game_seen) {
             // Another panel lies in front of it.
             playing.lose_keyboard();
@@ -674,10 +742,19 @@ impl LevelScreen {
         match game {
             Ok(true) => {}
             Ok(false) => self.stop(),
-            Err(error) => {
-                self.messages.add(LogLevel::Error, error);
-                self.stop();
-            }
+            Err(error) => self.give_up(error),
+        }
+        match steps {
+            Some(Wanted::Go(go)) => self.go_on(go),
+            Some(Wanted::See) => self.show_halt(),
+            None => {}
+        }
+        self.watch_halt(&ctx);
+        match found {
+            Some(Found::Show { path, at }) => self.go_to(&path, at),
+            Some(Found::Replace(only)) => self.replace_in_scripts(Some(only)),
+            Some(Found::Undo) => self.replace_in_scripts(None),
+            None => {}
         }
         for path in closed.iter().filter_map(|panel| beside::path_of(panel)) {
             if self.beside.get(path).is_some_and(Editor::is_dirty) {
@@ -820,7 +897,13 @@ impl LevelScreen {
         self.scripts.update(ctx, files);
         let changed = self.scripts.take_changed();
         if let Some(playing) = &mut self.playing {
-            playing.reload(self.session.root(), &changed, &mut self.messages);
+            let root = self.session.root();
+            playing.changed(root, &changed);
+            playing.set_stops(&self.scripts.stops, self.debug.at_errors);
+            let done = playing.reload(root, &mut self.messages);
+            if let Err(error) = done {
+                self.give_up(error);
+            }
         }
         if self.messages.follow(&self.scripts) {
             let wrong = self.scripts.problems().keys().filter_map(|path| {
@@ -844,9 +927,12 @@ impl LevelScreen {
             playing,
             beside,
             burning,
+            scripts,
+            debug,
             ..
         } = self;
         let editor = &session.editor;
+        let halted = (playing.as_ref()).is_some_and(|playing| playing.halt().is_some());
         let mut set = |id: &str, enabled: bool, checked: Option<bool>| {
             if let Some(command) = commands.get_mut(id) {
                 command.enabled = enabled;
@@ -875,7 +961,15 @@ impl LevelScreen {
             ("edit_material", material_of_selection(session).is_some()),
             ("edit_mind", thinking::of_selection(session).is_some()),
             ("edit_sequence", cutscene::of_selection(session).is_some()),
-            ("step", playing.as_ref().is_some_and(|game| game.paused)),
+            (
+                "step",
+                !halted && playing.as_ref().is_some_and(|game| game.paused),
+            ),
+            ("go_on", halted),
+            ("step_over", halted),
+            ("step_into", halted),
+            ("step_out", halted),
+            ("clear_stops", !scripts.stops.is_empty()),
         ] {
             set(id, enabled, None);
         }
@@ -898,12 +992,21 @@ impl LevelScreen {
             set(id, true, checked);
         }
         let paused = playing.as_ref().is_some_and(|game| game.paused);
-        set("pause", playing.is_some(), Some(paused));
+        set("pause", playing.is_some() && !halted, Some(paused));
+        set("stop_at_errors", true, Some(debug.at_errors));
         if let Some(command) = commands.get_mut("play") {
             (command.title, command.icon) = match playing {
                 Some(_) => ("Stop".to_owned(), Some(Icon::Stop)),
                 None => ("Play".to_owned(), Some(Icon::Play)),
             };
+            // As elsewhere, the key goes on while a script stands still.
+            command.shortcut = Some(match halted {
+                true => Shortcut::new(Modifiers::SHIFT, Key::F5),
+                false => Shortcut::plain(Key::F5),
+            });
+        }
+        if let Some(command) = commands.get_mut("go_on") {
+            command.shortcut = halted.then_some(Shortcut::plain(Key::F5));
         }
         let file = file.and_then(|path| beside.get(&path));
         let (undo, redo) = match undone.and_then(|path| beside.get(&path)) {
@@ -1240,6 +1343,24 @@ impl LevelScreen {
             "rescan" => self.files.rescan(ctx, self.session.root()),
             "palette" => self.palette.open(),
             "panel_messages" => self.dock.open(MESSAGES),
+            "panel_debugger" => self.dock.open(DEBUGGER),
+            "find_scripts" => {
+                let chosen = match self.active_file().and_then(|path| self.beside.get(path)) {
+                    Some(Editor::Script(script)) => script.selected().concat(),
+                    _ => String::new(),
+                };
+                self.search.start(&chosen);
+                if !self.dock.is_open(SEARCH) {
+                    self.dock.open(MESSAGES);
+                }
+                self.dock.open(SEARCH);
+            }
+            "go_on" => self.go_on(Go::On),
+            "step_over" => self.go_on(Go::Over),
+            "step_into" => self.go_on(Go::Into),
+            "step_out" => self.go_on(Go::Out),
+            "stop_at_errors" => self.debug.at_errors ^= true,
+            "clear_stops" => self.scripts.stops.clear(),
             "play" if self.playing.is_some() => self.stop(),
             "play" => self.play(),
             "pause" => {
@@ -1271,7 +1392,8 @@ impl LevelScreen {
             game: None,
         });
         let session = &mut self.session;
-        match Playing::start(session, self.sound) {
+        let stops = (&self.scripts.stops, self.debug.at_errors);
+        match Playing::start(session, self.sound, stops, &mut self.messages) {
             Ok(game) => {
                 let unsaved: Vec<_> = (self.beside.unsaved())
                     .map(|path| file_name(Path::new(path)))
@@ -1287,8 +1409,81 @@ impl LevelScreen {
         }
     }
 
+    /// The game cannot go on.
+    fn give_up(&mut self, error: String) {
+        self.messages.add(LogLevel::Error, error);
+        self.stop();
+    }
+
+    /// Lets the script go on that stands still.
+    fn go_on(&mut self, go: Go) {
+        let Some(playing) = &mut self.playing else {
+            return;
+        };
+        let done = playing.go(go, &mut self.messages);
+        if done.is_ok() && playing.halt().is_none() && !self.game_seen {
+            // The game goes on only where somebody can see it.
+            self.dock.open(VIEW);
+        }
+        if let Err(error) = done {
+            self.give_up(error);
+        }
+    }
+
+    /// Shows where a script stands still, and finds out what somebody points at there.
+    fn watch_halt(&mut self, ctx: &Context) {
+        let Some(playing) = &mut self.playing else {
+            self.scripts.standing = None;
+            return;
+        };
+        if playing.take_halted() {
+            self.debug.halted();
+            self.halts += 1;
+            if !self.dock.is_showing(DEBUGGER) {
+                // It is about as wide as the messages, and nobody needs both at once.
+                self.dock.open(MESSAGES);
+                self.dock.open(DEBUGGER);
+            }
+            self.show_halt();
+            ctx.request_repaint();
+            return;
+        }
+        let (halt, mut tell) = playing.standing();
+        let Some(halt) = halt else {
+            self.scripts.standing = None;
+            return;
+        };
+        if let Some(standing) = &mut self.scripts.standing
+            && let Some(text) = standing.wanted().map(str::to_owned)
+        {
+            let chosen = (self.debug.frame(halt)).filter(|frame| frame.file == standing.path);
+            let worth = chosen.and_then(|frame| {
+                let question = script_screen::Question::Value(frame.clone(), text);
+                Some(tell(question).ok()?.first()?.text.clone())
+            });
+            standing.answer(worth);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Shows the line of the chosen function of the script that stands still.
+    fn show_halt(&mut self) {
+        let halt = self.playing.as_ref().and_then(Playing::halt);
+        let Some(frame) = halt.and_then(|halt| self.debug.frame(halt)).cloned() else {
+            return;
+        };
+        // The same stop can show at another function.
+        self.halts += 1;
+        self.scripts.standing = Some(Standing::new(frame.file.clone(), frame.line, self.halts));
+        self.open_file(&frame.file);
+        if let Some(Editor::Script(script)) = self.beside.get_mut(&frame.file) {
+            script.go_to(script.place_of(frame.line.saturating_sub(1)));
+        }
+    }
+
     fn stop(&mut self) {
         self.playing = None;
+        self.scripts.standing = None;
         // The renderer has the game's level now.
         self.changes += 1;
     }
@@ -1304,6 +1499,10 @@ impl LevelScreen {
             self.toasts.push(ToastKind::Error, error);
             return;
         }
+        if let Editor::Script(script) = file {
+            // Before the game has the new lines.
+            script.keep_stops(&mut self.scripts);
+        }
         // The game that runs takes a script over in the next frame.
         self.scripts.look_again();
         let assets = &self.session.editor.level().assets;
@@ -1311,6 +1510,27 @@ impl LevelScreen {
             self.write(false, None);
         } else {
             self.toasts.push(ToastKind::Success, "Saved");
+        }
+    }
+
+    /// Replaces what was found, in one script or in all, or takes that back.
+    fn replace_in_scripts(&mut self, what: Option<Option<String>>) {
+        let clean = !self.session.editor.is_dirty() && !self.session.changed_outside();
+        let mut editors = self.beside.scripts();
+        let open = |path: &str| editors.remove(path);
+        let written = match what {
+            Some(only) => self.search.replace(only.as_deref(), open),
+            None => self.search.undo(open),
+        };
+        for script in self.beside.scripts().into_values() {
+            script.keep_stops(&mut self.scripts);
+        }
+        self.scripts.look_again();
+        let assets = &self.session.editor.level().assets;
+        let known = |path: &String| assets.values().any(|asset| asset.path == *path);
+        if clean && written.iter().any(known) {
+            // As when a script is saved, for the level says what is in it.
+            self.write(false, None);
         }
     }
 

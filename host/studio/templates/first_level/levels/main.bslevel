@@ -9,6 +9,7 @@ world
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.3
   bounce 1
+  mirrors 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
 
 asset camera script "scripts/camera.luau"

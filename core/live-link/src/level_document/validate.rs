@@ -273,6 +273,10 @@ impl LevelDocument {
         if world.sky.bounce > 1.0 {
             return Err(range("bounce is a share from 0 to 1"));
         }
+        at_least_zero("mirrors", &[world.sky.mirrors])?;
+        if world.sky.mirrors > 1.0 {
+            return Err(range("mirrors is a share from 0 to 1"));
+        }
         if let Some(texture) = &world.sky.texture {
             self.check_asset("the sky", texture, AssetKind::Texture)?;
         }

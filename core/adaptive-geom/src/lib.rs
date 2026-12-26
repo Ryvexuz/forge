@@ -8,6 +8,7 @@ pub mod coarser;
 pub mod dag;
 pub mod mutable;
 pub mod optimize;
+pub mod pieces;
 pub mod quant;
 pub mod scene;
 pub mod scenery;
@@ -21,6 +22,7 @@ pub use cluster::{
 pub use coarser::{Surface, welded};
 pub use dag::{CameraView, ClusterDag, CutConfig, CutSelection, DagLevel};
 pub use mutable::{DEFAULT_CHUNKS_X, DEFAULT_CHUNKS_Z, MutableClusterGrid, RefitStats};
+pub use pieces::{Bound, PIECE_TRIANGLES, Piece, Pieces};
 pub use quant::{
     compute_aabb, compute_bounding_sphere, compute_normal_cone, compute_scale_inv,
     decode_oct_normal, dequantize_pos, encode_oct_normal, is_cone_backfacing,

@@ -12,7 +12,15 @@ game-ui = { path = "../game-ui" }
 live-link = { path = "../../core/live-link" }
 mlua = { version = "0.12.3", default-features = false, features = ["luau"] }
 
+[features]
+# Lets an editor stop scripts. Games that are given to players are built without it.
+debugger = []
+
 [dev-dependencies]
+
+[[test]]
+name = "debugger"
+required-features = ["debugger"]
 
 [lints]
 workspace = true

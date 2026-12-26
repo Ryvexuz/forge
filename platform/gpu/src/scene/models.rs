@@ -4,9 +4,11 @@ use super::graphs::{Graphs, Tone, Worn, dress_of};
 use super::levels::{Level, Sight, choose};
 use super::loading::{ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
+use super::pieces::{Fine, Pieces};
 use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage};
 use super::renderer::bind;
 use super::texture::half;
+use super::timing::Stamps;
 use super::{Placed, Rows, Vec3};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -42,6 +44,11 @@ pub(super) mod feature {
     pub const FLAT: u32 = 1024;
     pub const GRAPH: u32 = 2048;
 }
+
+/// Models further away than so many times their radius are as fine everywhere, and so are those with
+/// fewer triangles left than this.
+const NEARBY: f32 = 1.0;
+const FEW_LEFT: usize = 50_000;
 
 /// As in material.wgsl: eleven rows, then two for each of the maps.
 pub(super) type PackedFinish = [Vec4; 49];
@@ -92,6 +99,8 @@ pub(super) struct Shelved {
     pub parts: Vec<Part>,
     /// Simpler versions, from the finest on.
     pub levels: Vec<Level>,
+    /// The pieces of a large one.
+    pub fine: Option<Fine>,
     /// What bounced light meets. Without it light goes through.
     pub traced: Option<Arc<Shape>>,
     pub solids: Vec<Range<usize>>,
@@ -199,10 +208,35 @@ impl Shelved {
             still: p.still && posed.is_none() && !worn.is_some_and(|worn| worn.moves),
             blended: worn.map_or(look.blended && !through, |worn| worn.blended),
             through: through && worn.is_none(),
+            fine: false,
             key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
             dress: worn.map(|worn| worn.place),
             stamp: worn.map_or(0, |worn| worn.stamp),
         })
+    }
+
+    /// Whether some of it has to be much finer than the rest.
+    fn varies(&self, p: &Placed, parts: &[Drawn], level: Option<&Level>, sight: &Sight) -> bool {
+        let count = level.map_or_else(
+            || {
+                self.parts
+                    .iter()
+                    .map(|part| part.geometry.indices as usize)
+                    .sum()
+            },
+            |level| level.count,
+        );
+        if self.fine.is_none() || sight.slope().is_none() || count < 3 * FEW_LEFT {
+            return false;
+        }
+        let eye = sight.eye();
+        let away = |d: &Drawn| {
+            let gap = super::sub(d.center, eye);
+            super::dot(gap, gap).sqrt() - d.radius
+        };
+        let nearest = parts.iter().map(away).fold(f32::INFINITY, f32::min);
+        let widest = parts.iter().map(|d| d.radius).fold(0.0, f32::max);
+        p.weights.is_empty() && nearest < NEARBY * widest
     }
 
     /// Which of its versions to draw when this is all of it.
@@ -294,6 +328,8 @@ pub(super) struct Drawn {
     pub blended: bool,
     /// Lets light through, so it needs a picture of what is behind it.
     pub through: bool,
+    /// As fine as each of its pieces has to be, where [`Pieces`] have a list of them.
+    pub fine: bool,
     key: ModelKey,
     /// What [`Graphs::set`] needs, if it is made of nodes.
     dress: Option<(u32, u32)>,
@@ -329,23 +365,26 @@ impl Order {
 
 pub(super) struct ModelBatch {
     drawn: u32,
+    /// Which list has its triangles, if one does.
+    list: Option<u32>,
     pub instances: Range<u32>,
 }
 
 pub(super) struct Models {
     slots: Vec<Slot>,
     posed: Vec<Posed>,
-    pieces: Vec<Piece>,
+    subsets: Vec<Subset>,
     poses: u64,
     pub loader: ModelLoader,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
     tailor: Tailor,
     pub graphs: Graphs,
+    pieces: Pieces,
 }
 
 /// The triangles of a model that have some of its materials, for bounced light.
-struct Piece {
+struct Subset {
     model: ModelId,
     materials: Vec<u32>,
     /// Without it they have their own colours, and otherwise one that a dress gives them.
@@ -364,21 +403,21 @@ pub(super) struct Traced {
 }
 
 /// Finds the triangles with these materials, or makes a list of them.
-fn piece(
-    pieces: &mut Vec<Piece>,
+fn subset(
+    subsets: &mut Vec<Subset>,
     model: ModelId,
     whole: &Shape,
     materials: Vec<u32>,
     sides: Option<Sides>,
 ) -> Option<Arc<Shape>> {
-    let same = |p: &&mut Piece| p.model == model && p.sides == sides && p.materials == materials;
-    if let Some(piece) = pieces.iter_mut().find(same) {
-        piece.idle = 0;
-        return piece.shape.clone();
+    let same = |p: &&mut Subset| p.model == model && p.sides == sides && p.materials == materials;
+    if let Some(known) = subsets.iter_mut().find(same) {
+        known.idle = 0;
+        return known.shape.clone();
     }
     let shape = whole.only(|material| materials.contains(&material), sides);
     let shape = shape.map(Arc::new);
-    pieces.push(Piece {
+    subsets.push(Subset {
         model,
         materials,
         sides,
@@ -426,11 +465,23 @@ pub(super) fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
 impl ModelBatch {
     /// Copies of one of the parts in a list.
     pub(super) const fn new(drawn: u32, instances: Range<u32>) -> Self {
-        Self { drawn, instances }
+        Self {
+            drawn,
+            list: None,
+            instances,
+        }
     }
 }
 
 impl Drawn {
+    pub(super) const fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub(super) const fn part(&self) -> u32 {
+        self.part
+    }
+
     pub(super) const fn transform(&self) -> Rows {
         self.placement.transform
     }
@@ -467,7 +518,12 @@ impl Drawn {
 }
 
 impl Models {
-    pub(super) fn new(device: &wgpu::Device, loader: ModelLoader, pose_source: &str) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        loader: ModelLoader,
+        pose_source: &str,
+        pieces_source: &str,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pose"),
             source: wgpu::ShaderSource::Wgsl(pose_source.into()),
@@ -498,10 +554,12 @@ impl Models {
             compilation_options: Default::default(),
             cache: None,
         });
+        let pieces = Pieces::new(device, loader.fine_layout.clone(), pieces_source.into());
         Self {
+            pieces,
             slots: Vec::new(),
             posed: Vec::new(),
-            pieces: Vec::new(),
+            subsets: Vec::new(),
             poses: 0,
             loader,
             bend,
@@ -574,7 +632,7 @@ impl Models {
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
-        self.pieces.retain(|p| p.model != id);
+        self.subsets.retain(|p| p.model != id);
     }
 
     pub(super) fn remove(&mut self, id: ModelId) {
@@ -583,14 +641,14 @@ impl Models {
             slot.model = None;
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
-            self.pieces.retain(|p| p.model != id);
+            self.subsets.retain(|p| p.model != id);
         }
     }
 
     /// What bounced light meets of the placed models, each with its tint and glow. What wears a
     /// material of nodes is by itself, all in one colour that can change at any time.
     pub(super) fn met(&mut self, placed: &[Placed]) -> Vec<Traced> {
-        self.pieces.retain_mut(|piece| {
+        self.subsets.retain_mut(|piece| {
             piece.idle += 1;
             piece.idle < 8
         });
@@ -641,12 +699,12 @@ impl Models {
             let rest: Vec<u32> = (0..model.materials.len() as u32)
                 .filter(|material| !dressed(material))
                 .collect();
-            if let Some(shape) = piece(&mut self.pieces, p.model, shape, rest, None) {
+            if let Some(shape) = subset(&mut self.subsets, p.model, shape, rest, None) {
                 put(shape, [1.0; 3], [0.0; 3]);
             }
             for (tone, materials) in groups.into_iter().filter(|(tone, _)| !tone.clear) {
                 let sides = Some(tone.sides);
-                if let Some(shape) = piece(&mut self.pieces, p.model, shape, materials, sides) {
+                if let Some(shape) = subset(&mut self.subsets, p.model, shape, materials, sides) {
                     put(shape, tone.of.color, tone.of.glow);
                 }
             }
@@ -717,20 +775,31 @@ impl Models {
         // Nodes that move points count on having all of them.
         let sight = sight.filter(|_| worn.iter().flatten().all(|worn| worn.reach == 0.0));
         let level = model.level(p, &parts[first..], sight);
+        let fine = sight.is_some_and(|sight| model.varies(p, &parts[first..], level, sight));
         for part in &mut parts[first..] {
             part.simplify(level, 1);
+            part.fine = fine && posed.is_none() && !part.blended && !part.through;
         }
-        if worn.iter().any(Option::is_some) {
+        let dressed = worn.iter().any(Option::is_some);
+        if dressed {
             // Which of its parts hide things is another matter now.
             let hiding = parts[first..].iter().filter(|d| !d.blended && !d.through);
             solids.extend(hiding.filter(|d| d.indices > 0).map(Drawn::bare));
         }
-        let usual = if worn.iter().any(Option::is_some) {
+        let single: Vec<Range<usize>>;
+        let ranges = if dressed {
             &[][..]
+        } else if fine {
+            // Every part has a list of its own.
+            let all = model.solids.iter();
+            single = all
+                .flat_map(|range| range.clone().map(|i| i..i + 1))
+                .collect();
+            &single
         } else {
             &model.solids[..]
         };
-        for range in usual {
+        for range in ranges {
             // Most have one part, which is there already.
             let known = parts[first..]
                 .iter()
@@ -881,11 +950,12 @@ impl Models {
     }
 
     /// Groups equal parts into instanced draws of `stage`, appending where they are to `stream`.
-    /// With `ordered` only neighbours are merged.
+    /// With `ordered` only neighbours are merged. What has a list of its triangles for `view` is drawn
+    /// from that, by itself.
     pub(super) fn batch(
         &mut self,
         (device, layouts): (&wgpu::Device, &Layouts),
-        stage: Stage,
+        (stage, view): (Stage, Option<usize>),
         all: &[Drawn],
         chosen: impl Iterator<Item = u32>,
         order: Order,
@@ -909,8 +979,13 @@ impl Models {
             let drawn = &all[i as usize];
             let at = stream.len() as u32;
             stream.push(drawn.placement);
+            let list = view.and_then(|view| self.pieces.list(view, drawn));
             match out.last_mut() {
-                Some(last) if same(&all[last.drawn as usize]) == same(drawn) => {
+                Some(last)
+                    if list.is_none()
+                        && last.list.is_none()
+                        && same(&all[last.drawn as usize]) == same(drawn) =>
+                {
                     last.instances.end = at + 1;
                 }
                 _ => {
@@ -919,6 +994,7 @@ impl Models {
                         .need(device, layouts, stage, drawn.key);
                     out.push(ModelBatch {
                         drawn: i,
+                        list,
                         instances: at..at + 1,
                     });
                 }
@@ -1016,12 +1092,53 @@ impl Models {
                 }
                 last = Some((d.key, d.slot, part.material, d.posed, d.dress));
             }
+            if let Some(list) = b.list {
+                // Not every card can begin with another instance than the first here.
+                let own = u64::from(b.instances.start) * size_of::<Placement>() as u64;
+                pass.set_vertex_buffer(3, placements.slice(own..));
+                self.pieces.draw(pass, list);
+                pass.set_vertex_buffer(3, placements.slice(..));
+                last = None;
+                continue;
+            }
             let indices = d.first_index..d.first_index + d.indices;
             pass.draw_indexed(indices, 0, b.instances.clone());
         }
     }
 
+    /// Finds out what the lists of large models have for these views, see [`Pieces::plan`].
+    pub(super) fn plan(
+        &mut self,
+        ctx: &GpuContext,
+        sight: &Sight,
+        parts: &[Drawn],
+        views: &[[Vec4; 6]],
+    ) {
+        let slots = &self.slots;
+        let find = |slot: u32| slots[slot as usize].model.as_ref()?.fine.as_ref();
+        self.pieces.plan(ctx, sight, parts, views, find);
+    }
+
+    /// Has the lists written.
+    pub(super) fn choose(&self, encoder: &mut wgpu::CommandEncoder, stamps: Stamps) {
+        let find = |slot: u32| self.slots[slot as usize].model.as_ref()?.fine.as_ref();
+        self.pieces.run(encoder, stamps, find);
+    }
+
+    pub(super) fn submitted(&self) {
+        self.pieces.submitted();
+    }
+
+    /// How many triangles the last picture had from the lists, as far as is known.
+    pub(super) const fn chosen(&self) -> u64 {
+        self.pieces.triangles
+    }
+
+    /// Those of a list are not among them.
     pub(super) fn triangles(all: &[Drawn], batch: &ModelBatch) -> u64 {
+        if batch.list.is_some() {
+            return 0;
+        }
         let count = all[batch.drawn as usize].indices / 3;
         u64::from(count) * batch.instances.len() as u64
     }

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use mlua::chunk::{ChunkMode, Compiler};
-use mlua::{Error, Function, Lua, LuaOptions, StdLib, Table, Value};
+use mlua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value};
 
 use crate::api;
 use crate::host::EntityId;
@@ -86,9 +86,32 @@ pub(crate) fn compile(
         .load(source)
         .set_name(format!("={path}"))
         .set_mode(ChunkMode::Text);
-    match env {
+    #[cfg(feature = "debugger")]
+    let chunk = match crate::debug::compiler(lua, path) {
+        Some(compiler) => chunk.set_compiler(compiler),
+        None => chunk,
+    };
+    let function = match env {
         Some(env) => chunk.set_environment(env).into_function(),
         None => chunk.into_function(),
+    }?;
+    #[cfg(feature = "debugger")]
+    crate::debug::compiled(lua, path, &function)?;
+    Ok(function)
+}
+
+/// Calls a function of a script from outside of all scripts.
+pub(crate) fn invoke<R: FromLuaMulti>(
+    lua: &Lua,
+    function: &Function,
+    args: impl IntoLuaMulti,
+) -> mlua::Result<R> {
+    #[cfg(feature = "debugger")]
+    return crate::debug::call(lua, function, args);
+    #[cfg(not(feature = "debugger"))]
+    {
+        let _ = lua;
+        function.call(args)
     }
 }
 
@@ -113,6 +136,12 @@ impl ScriptVm {
         lua.set_memory_limit(shared.limits.memory_per_script)?;
         // Level 1 keeps every line and function in tracebacks.
         lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(1));
+        #[cfg(feature = "debugger")]
+        if crate::debug::listen(&lua, shared)? {
+            // Level 2 also keeps the names of locals. The code is the same, except in files that
+            // have breakpoints.
+            lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(2));
+        }
         let watch = shared.clone();
         lua.set_interrupt(move |lua| watch.safepoint(lua));
 
@@ -162,7 +191,7 @@ impl ScriptVm {
         env.set_safeenv(true);
         let body = self.main.deep_clone()?;
         body.set_environment(env.clone())?;
-        body.call::<()>(())?;
+        invoke::<()>(&self.lua, &body, ())?;
         Ok(env)
     }
 
@@ -227,7 +256,7 @@ impl Loader {
         let env = new_env(lua, &self.env_meta)?;
         env.raw_set("require", self.clone().function(lua, path)?)?;
         env.set_safeenv(true);
-        let value: Value = compile(lua, path, source, Some(env))?.call(())?;
+        let value: Value = invoke(lua, &compile(lua, path, source, Some(env))?, ())?;
         if value.is_nil() {
             return Err(Error::runtime(format!(
                 "module `{path}` must return a value"
