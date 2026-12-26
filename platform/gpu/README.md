@@ -102,6 +102,28 @@ much memory as the triangles again. There is nothing on the disk to spare that t
 | Loaded | As a whole | In pages, as they are needed |
 | Models that bend | Whole versions | Pieces as well |
 
+## Grass
+
+Meadows are blades in patches. A blade is never drawn thinner than 1.5 pixels at its root, so that it does not
+sparkle far away. Where that makes it wider than it is, there are fewer blades by as much, and they cover the same
+([Cook et al. 2007](https://graphics.pixar.com/library/StochasticSimplification/)). Which ones stay follows from
+the blade, so they go one by one, and each shrinks into the ground first. Where blades bend by less than a pixel
+they are one triangle instead of three. A compute step lights each blade once, and not its five vertices.
+
+`tests/scene/plants.rs` compares the area that a meadow covers with the same at eight times the size. It is within
+2.5 % from 25, 45 and 90 metres away, with 344 blades instead of 2840 at the last.
+
+A picture of the level "wood" at 1920 × 1080 on a Radeon 740M, quality `high`, in milliseconds:
+
+| | Before | Now |
+|---|---|---|
+| All pixels | 36.1 | 32.3 |
+| 0.5 of its size | 16.6 | 14.0 |
+
+What other things hide is still drawn. In that level more than half of the plants in view are hidden, but they
+are the far and simple ones: without them a picture takes 2.2 ms less with all pixels and 0.4 ms less at half of
+the size, before the time that finding them would take.
+
 ## Light that bounces
 
 With `Environment::bounce` surfaces pass on the light that falls on them. Nothing is prepared: lamps, the sun,

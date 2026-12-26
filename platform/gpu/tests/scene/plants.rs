@@ -586,6 +586,53 @@ fn grass_comes_in_patches_and_thins_with_distance() {
     assert_eq!(poor, [2560, counts[2].min(2560), 0]);
 }
 
+/// Blades thinner than a pixel are drawn wider, and there are fewer of them by as much.
+#[test]
+fn far_grass_covers_as_much_with_fewer_blades() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let blades: Vec<Blade> = (0..6400)
+        .map(|i| Blade {
+            root: [
+                (i % 80) as f32 * 0.4 - 16.0 + 0.13 * (i % 3) as f32,
+                0.0,
+                (i / 80) as f32 * 0.4 - 16.0 + 0.11 * (i % 7) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.3 * (i as f32 * 1.7).sin(),
+            color: [0.1, 0.6, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 1000.0, 1.0).unwrap();
+    for away in [25.0_f32, 45.0, 90.0] {
+        // From all sides, and from so high up that hardly any blade hides another.
+        let mut look = |side: u32| {
+            let (mut share, mut blades) = (0.0, 0);
+            for turn in 0..8 {
+                let (sin, cos) = (turn as f32 * 0.8).sin_cos();
+                let camera = looking([away * sin, 0.8 * away, away * cos], [0.0; 3]);
+                let frame = Frame {
+                    meadows: &[&meadow],
+                    backdrop: Backdrop::Clear,
+                    ..Frame::new(camera, day())
+                };
+                let image = scene.capture(&frame, side, side).expect("capture");
+                share += covered(&image).0 / (8 * side * side) as f32;
+                blades += scene.renderer_mut().stats().blades / 8;
+            }
+            (share, blades)
+        };
+        let ((fine, all), (coarse, few)) = (look(1280), look(160));
+        println!("{away} m: {coarse} with {few} blades, {fine} with {all}");
+        assert!(
+            (coarse / fine - 1.0).abs() < 0.12,
+            "{away} m: {coarse} {fine}"
+        );
+        assert!(away < 40.0 || few * 3 < all, "{away} m: {few} of {all}");
+    }
+}
+
 #[test]
 fn stands_that_cannot_be_drawn_are_refused() {
     let _gpu = serial();

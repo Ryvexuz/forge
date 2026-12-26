@@ -294,51 +294,28 @@ struct BladeOut {
     @location(0) color: vec3<f32>,
 };
 
-// A blade is lit at the root and the tip, which is ample for
-// something a few pixels wide.
+// The light comes from grass.wgsl.
 @vertex
 fn vs_blade(
-    @builtin(vertex_index) index: u32,
+    @builtin(vertex_index) vertex: u32,
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
-    @location(2) tint: vec4<f32>,
     @location(3) size: vec2<f32>,       // reach and height
+    @location(4) light: vec3<u32>,
 ) -> BladeOut {
-    let along = f32(index / 2u) * 0.5;
+    var out: BladeOut;
+    let index = blade_corner(vertex);
     let dist = looks_away(distance(g.eye.xyz, root));
-    // Every blade has its own reach, so a meadow thins with distance instead of ending.
-    let reach = size.x * (0.38 + 0.62 * shape.w);
+    let reach = blade_end(shape.w, size, dist);
     if (dist > reach) {
         // Behind the far side of the clip volume, so nothing more is spent on it.
-        var none: BladeOut;
-        none.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-        none.color = vec3<f32>(0.0);
-        return none;
+        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        return out;
     }
     let grow = smoothstep(reach, reach * 0.72, dist);
-    let tall = size.y * grow;
-    let lean = blade_lean(root, shape, g.eye.w);
-    let pos = blade_at(root, shape, size.y, index, grow, lean);
-
-    let up = normalize(vec3<f32>(lean.x * along * 0.5, 1.0, lean.z * along * 0.5));
-    let lit = sunlight_at(root + vec3<f32>(0.0, tall * 0.6, 0.0));
-    let tip = tint.rgb * tint.rgb;
-    let albedo = tip * mix(0.28, 1.0, along);
-    let back = pow(max(dot(-toward_eye(root), g.sun_dir.xyz), 0.0), 2.0);
-    let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
-    let sun = g.sun_color.rgb * (lit / PI)
-        * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
-    let even = surrounding_seen(root, up, indirect);
-    var color = sun + even * (0.45 + 0.55 * along);
-    var walk = lamps_at(root);
-    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
-        let ray = local_light(lights[i], root, up, 1.0);
-        color = color + lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
-    }
-
-    var out: BladeOut;
+    let pos = blade_at(root, shape, size.y, index, grow, blade_lean(root, shape, g.eye.w));
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    out.color = select(hazed(color * albedo, pos), albedo, is_flat());
+    out.color = unpack_light(light[index / 2u]);
     return out;
 }
 
