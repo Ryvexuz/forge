@@ -240,7 +240,7 @@ impl Find {
 }
 
 impl Wanted {
-    fn regex(&self) -> Result<Option<Regex>, String> {
+    pub fn regex(&self) -> Result<Option<Regex>, String> {
         if self.text.is_empty() {
             return Ok(None);
         }

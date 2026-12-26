@@ -65,7 +65,7 @@ use outline::Outline;
 use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
 pub use script_screen::Halt;
-use script_screen::{DebugPanel, Place, Scripts, Standing, Wanted, Wish};
+use script_screen::{DebugPanel, Found, Place, Scripts, Search, Standing, Wanted, Wish};
 use view::{Seen, ViewPanel};
 
 const OBJECTS: &str = "objects";
@@ -75,7 +75,10 @@ const PROPERTIES: &str = "properties";
 const GROUND: &str = "ground";
 const MESSAGES: &str = "messages";
 const DEBUGGER: &str = "debugger";
-const PANELS: [&str; 7] = [OBJECTS, VIEW, FILES, PROPERTIES, GROUND, MESSAGES, DEBUGGER];
+const SEARCH: &str = "search";
+const PANELS: [&str; 8] = [
+    OBJECTS, VIEW, FILES, PROPERTIES, GROUND, MESSAGES, DEBUGGER, SEARCH,
+];
 
 /// Seconds between looks at whether another program changed the level file.
 const LOOK: f64 = 1.0;
@@ -184,6 +187,7 @@ pub struct LevelScreen {
     messages: Messages,
     scripts: Scripts,
     debug: DebugPanel,
+    search: Search,
     /// Counts how often scripts stood still.
     halts: u64,
     /// Whether the game was in front in the last frame.
@@ -226,6 +230,9 @@ struct Panels<'a> {
     beside: &'a mut Beside,
     scripts: &'a mut Scripts,
     debug: &'a mut DebugPanel,
+    search: &'a mut Search,
+    /// What the person wants of places in the scripts.
+    found: Option<Found>,
     /// What the person wants of a script that stands still.
     wanted: Option<Wanted>,
     staging: &'a mut Staging,
@@ -248,6 +255,7 @@ impl DockContent for Panels<'_> {
             PROPERTIES => "Properties".into(),
             GROUND => "Ground".into(),
             DEBUGGER => "Debugger".into(),
+            SEARCH => "Find in Scripts".into(),
             MESSAGES => match self.messages.mistakes() {
                 0 => "Messages".into(),
                 many => format!("Messages ({many})"),
@@ -267,6 +275,7 @@ impl DockContent for Panels<'_> {
             PROPERTIES => Icon::Settings,
             GROUND => Icon::Curve,
             DEBUGGER => Icon::Script,
+            SEARCH => Icon::Search,
             MESSAGES if self.messages.mistakes() > 0 => Icon::Error,
             MESSAGES => Icon::Info,
             VIEW if self.playing.is_some() => Icon::Play,
@@ -345,6 +354,16 @@ impl DockContent for Panels<'_> {
                     }
                 }
                 MESSAGES => self.place = self.messages.show(ui),
+                SEARCH => {
+                    let files = self.files.by_kind().get(&AssetKind::Script);
+                    let files = files.map_or(&[][..], Vec::as_slice);
+                    let beside = &*self.beside;
+                    let open = |path: &str| match beside.get(path) {
+                        Some(Editor::Script(script)) => Some(&**script),
+                        _ => None,
+                    };
+                    self.found = self.search.show(ui, files, &open);
+                }
                 DEBUGGER => {
                     self.wanted = match self.playing {
                         Some(playing) => {
@@ -369,6 +388,7 @@ impl LevelScreen {
             burning: Burning::new(session.root()),
             scripts: Scripts::new(session.root()),
             debug: DebugPanel::default(),
+            search: Search::new(session.root()),
             halts: 0,
             game_seen: false,
             trail: Vec::new(),
@@ -652,6 +672,8 @@ impl LevelScreen {
             beside: &mut self.beside,
             scripts: &mut self.scripts,
             debug: &mut self.debug,
+            search: &mut self.search,
+            found: None,
             wanted: None,
             staging: &mut self.staging,
             active,
@@ -673,6 +695,7 @@ impl LevelScreen {
             game_seen,
             place,
             wanted: steps,
+            found,
             ..
         } = panels;
         self.game_seen = game_seen;
@@ -714,6 +737,12 @@ impl LevelScreen {
             None => {}
         }
         self.watch_halt(&ctx);
+        match found {
+            Some(Found::Show { path, at }) => self.go_to(&path, at),
+            Some(Found::Replace(only)) => self.replace_in_scripts(Some(only)),
+            Some(Found::Undo) => self.replace_in_scripts(None),
+            None => {}
+        }
         for path in closed.iter().filter_map(|panel| beside::path_of(panel)) {
             if self.beside.get(path).is_some_and(Editor::is_dirty) {
                 self.dock.open(&beside::panel_of(path));
@@ -1286,6 +1315,17 @@ impl LevelScreen {
             "palette" => self.palette.open(),
             "panel_messages" => self.dock.open(MESSAGES),
             "panel_debugger" => self.dock.open(DEBUGGER),
+            "find_scripts" => {
+                let chosen = match self.active_file().and_then(|path| self.beside.get(path)) {
+                    Some(Editor::Script(script)) => script.selected().concat(),
+                    _ => String::new(),
+                };
+                self.search.start(&chosen);
+                if !self.dock.is_open(SEARCH) {
+                    self.dock.open(MESSAGES);
+                }
+                self.dock.open(SEARCH);
+            }
             "go_on" => self.go_on(Go::On),
             "step_over" => self.go_on(Go::Over),
             "step_into" => self.go_on(Go::Into),
@@ -1440,6 +1480,27 @@ impl LevelScreen {
             self.write(false, None);
         } else {
             self.toasts.push(ToastKind::Success, "Saved");
+        }
+    }
+
+    /// Replaces what was found, in one script or in all, or takes that back.
+    fn replace_in_scripts(&mut self, what: Option<Option<String>>) {
+        let clean = !self.session.editor.is_dirty() && !self.session.changed_outside();
+        let mut editors = self.beside.scripts();
+        let open = |path: &str| editors.remove(path);
+        let written = match what {
+            Some(only) => self.search.replace(only.as_deref(), open),
+            None => self.search.undo(open),
+        };
+        for script in self.beside.scripts().into_values() {
+            script.keep_stops(&mut self.scripts);
+        }
+        self.scripts.look_again();
+        let assets = &self.session.editor.level().assets;
+        let known = |path: &String| assets.values().any(|asset| asset.path == *path);
+        if clean && written.iter().any(known) {
+            // As when a script is saved, for the level says what is in it.
+            self.write(false, None);
         }
     }
 

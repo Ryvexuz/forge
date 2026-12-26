@@ -116,7 +116,7 @@ fn read(file: &Path, path: &str) -> Result<String, String> {
 }
 
 /// One text for every way to end lines.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 

@@ -28,6 +28,8 @@ use crate::stops::{Breakpoint, carry};
 use crate::text::{Edit, follow};
 use crate::view::{Look, Mark, Stop, View};
 
+/// The step that replacing in all scripts makes in one of them.
+const REPLACED: &str = "Replace in Scripts";
 /// Seconds that the pointer rests on something before it is explained.
 const REST: f64 = 0.35;
 
@@ -130,7 +132,7 @@ pub struct ScriptScreen {
 }
 
 /// The menu on the text.
-const MENU: [&str; 16] = [
+const MENU: [&str; 17] = [
     "cut",
     "copy",
     "paste",
@@ -141,6 +143,7 @@ const MENU: [&str; 16] = [
     "explain",
     "",
     "comment",
+    "format",
     "find",
     "replace",
     "line",
@@ -173,6 +176,8 @@ fn commands() -> CommandSet {
         new("rename", "Rename…").shortcut(plain(Key::F2)),
         new("explain", "What Is This").shortcut(ctrl(Key::I)),
         new("comment", "Comment").shortcut(ctrl(Key::Slash)),
+        new("format", "Put in Order")
+            .shortcut(Shortcut::new(Modifiers::SHIFT | Modifiers::ALT, Key::F)),
         new("find", "Find…").shortcut(ctrl(Key::F)),
         new("replace", "Replace…").shortcut(ctrl(Key::H)),
         new("line", "Go to Line…").shortcut(ctrl(Key::G)),
@@ -254,6 +259,42 @@ impl ScriptScreen {
 
     pub fn save(&mut self) -> Result<(), String> {
         self.document.save()
+    }
+
+    /// Changes a text that somebody else has seen, and saves it if there was nothing to save before.
+    /// Tells whether it is saved.
+    pub(crate) fn replace(&mut self, before: &str, edits: Vec<Edit>) -> Result<bool, String> {
+        if self.text() != before || self.document.is_contested() {
+            return Err(format!(
+                "{} changed meanwhile and stays as it is",
+                self.path()
+            ));
+        }
+        let clean = !self.is_dirty();
+        let kind = (Kind::Whole, self.now);
+        self.document.change(REPLACED, kind, edits, None);
+        if clean {
+            self.save()?;
+        }
+        Ok(clean)
+    }
+
+    /// Goes back from one text to the one before, if the last step made it.
+    pub(crate) fn take_back(&mut self, after: &str, before: &str) -> Result<bool, String> {
+        let clean = !self.is_dirty();
+        if self.text() == after && self.undo_label() == Some(REPLACED) {
+            self.document.undo();
+        }
+        if self.text() != before {
+            return Err(format!(
+                "{} changed meanwhile and stays as it is",
+                self.path()
+            ));
+        }
+        if clean {
+            self.save()?;
+        }
+        Ok(clean)
     }
 
     /// Another program may have changed the file.
@@ -692,6 +733,19 @@ impl ScriptScreen {
             "comment" => {
                 editing::comment(&mut self.document, self.now);
                 self.show_caret();
+            }
+            "format" => {
+                let unit = editing::indent_unit(self.document.text());
+                match crate::format::format(self.text(), unit) {
+                    Ok(edits) if edits.is_empty() => {
+                        self.notice = Some("The script is in order".to_owned());
+                    }
+                    Ok(edits) => {
+                        let kind = (Kind::Whole, self.now);
+                        self.document.change("Put in Order", kind, edits, None);
+                    }
+                    Err(problem) => self.notice = Some(problem),
+                }
             }
             "find" | "replace" => {
                 self.close_popups();

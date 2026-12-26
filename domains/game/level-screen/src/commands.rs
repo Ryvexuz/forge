@@ -33,6 +33,9 @@ pub fn all() -> CommandSet {
             .shortcut(plain(Key::Delete)),
         new("select_all", "Edit", "Select All").shortcut(ctrl(Key::A)),
         new("select_none", "Edit", "Select Nothing").shortcut(ctrl_shift(Key::A)),
+        new("find_scripts", "Edit", "Find in Scripts…")
+            .icon(Icon::Search)
+            .shortcut(ctrl_shift(Key::F)),
         new("group", "Edit", "Group").shortcut(ctrl(Key::G)),
         new("to_top", "Edit", "Move Out of Group").shortcut(ctrl_shift(Key::G)),
         new("prefab_make", "Prefab", "Make Prefab…"),
@@ -211,6 +214,7 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("select_all"),
                 Command("select_none"),
+                Command("find_scripts"),
                 Separator,
                 Command("group"),
                 Command("to_top"),

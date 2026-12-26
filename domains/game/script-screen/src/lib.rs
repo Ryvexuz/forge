@@ -11,19 +11,24 @@ mod debugging;
 mod document;
 mod editing;
 mod find;
+mod format;
 mod popups;
 mod project;
 mod screen;
+mod search;
 mod stops;
 mod text;
 mod view;
 
 pub use debugging::{DebugPanel, Halt, Question, Tell, Wanted};
+pub use format::format;
 pub use game_script::debug::Shown;
 pub use project::{Scripts, is_error};
 pub use screen::{ScriptScreen, Wish};
 pub use script_check::{Place, Problem, Range, Severity};
+pub use search::{Found, Search};
 pub use stops::{Breakpoint, Standing, Stops};
+pub use text::Edit;
 
 /// The ending of script files.
 pub const ENDING: &str = "luau";

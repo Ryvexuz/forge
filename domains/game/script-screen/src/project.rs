@@ -14,12 +14,12 @@ const LOOK: f64 = 1.0;
 /// What Luau calls its settings for a folder.
 const SETTINGS: &str = ".luaurc";
 /// A larger file is no script that somebody wrote. The level refuses it, too.
-const MOST_BYTES: u64 = 1 << 20;
+pub const MOST_BYTES: u64 = 1 << 20;
 
 /// When a file was written and how long it is, or nothing if it is not there.
-type Stamp = Option<(SystemTime, u64)>;
+pub type Stamp = Option<(SystemTime, u64)>;
 
-fn stamp(file: &Path) -> Stamp {
+pub fn stamp(file: &Path) -> Stamp {
     let about = std::fs::metadata(file)
         .ok()
         .filter(|about| about.is_file())?;
