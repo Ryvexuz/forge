@@ -43,5 +43,9 @@ audio-device = { path = "../../../platform/audio-device" }
 name = "broadsword-game"
 path = "src/bin/broadsword_game.rs"
 
+[[example]]
+name = "debugger_bench"
+required-features = ["debugger"]
+
 [lints]
 workspace = true
