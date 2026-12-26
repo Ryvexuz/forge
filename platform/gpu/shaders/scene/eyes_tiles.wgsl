@@ -4,6 +4,7 @@
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>, 32>;
 @group(0) @binding(2) var into: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(3) var<uniform> rule: Rule;
 
 const SIDE: u32 = 8u;
 const STEPS: u32 = 32u;
@@ -21,7 +22,7 @@ fn cs_tiles(@builtin(workgroup_id) tile: vec3<u32>, @builtin(local_invocation_id
     for (var k = 0u; k < EACH * EACH; k = k + 1u) {
         let part = (vec2<f32>(at.xy * EACH + vec2<u32>(k % EACH, k / EACH)) + 0.5) / f32(SIDE * EACH);
         let texel = textureLoad(scene, vec2<i32>((vec2<f32>(tile.xy) + part) / tiles * size), 0);
-        if (texel.a < 0.5) {
+        if (texel.a < 0.5 * rule.covers) {
             continue;
         }
         let place = clamp(step_of(light_in(texel.rgb)) - 0.5, 0.0, f32(STEPS) - 1.001);

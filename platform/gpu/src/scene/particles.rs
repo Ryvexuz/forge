@@ -2,7 +2,7 @@
 use super::light::View;
 use super::marks::covered;
 use super::model::Picture;
-use super::pipelines::{DEPTH, Layouts, ModelPipelines, PuffPipelines, VEIL};
+use super::pipelines::{DEPTH, Each, Layouts, ModelPipelines, PuffPipelines, Sampling, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Blend, Facing, Particle, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
 use crate::GpuContext;
@@ -59,7 +59,14 @@ pub(super) struct Layer {
 }
 
 impl Layer {
-    fn new(device: &wgpu::Device, layouts: &Layouts, scene: &Scene, half: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        scene: &Scene,
+        half: bool,
+        sampling: Sampling,
+    ) -> Self {
+        let which = sampling as usize;
         let (width, height) = scene.size;
         let size = if half {
             extent(width.div_ceil(2), height.div_ceil(2), 1)
@@ -86,9 +93,9 @@ impl Layer {
         let from = [globals, TextureView(scene.depth)];
         Self {
             whole: [0, 0, size.width, size.height],
-            lower: bind(device, "layer depth", &layouts.distance, &from),
-            over: bind(device, "veil", &layouts.veil, &all[..4]),
-            resolve: bind(device, "veiled", &layouts.veiled, &all),
+            lower: bind(device, "layer depth", &layouts.distance[which], &from),
+            over: bind(device, "veil", &layouts.veil[which], &all[..4]),
+            resolve: bind(device, "veiled", &layouts.veiled[which], &all),
             color,
             depth,
         }
@@ -162,7 +169,7 @@ struct Part<'a> {
 pub(super) struct Particles {
     slots: Vec<Slot>,
     /// Made with the first particle.
-    pipelines: Option<PuffPipelines>,
+    pipelines: Each<PuffPipelines>,
     light: wgpu::TextureFormat,
     points: Stream,
     order: Stream,
@@ -171,16 +178,20 @@ pub(super) struct Particles {
 }
 
 impl Particles {
-    pub(super) const fn new(light: wgpu::TextureFormat) -> Self {
+    pub(super) fn new(light: wgpu::TextureFormat) -> Self {
         Self {
             slots: Vec::new(),
-            pipelines: None,
+            pipelines: Each::default(),
             light,
             points: Stream::new("particles"),
             order: Stream::new("particle order"),
             sorter: Sorter::new(),
             tiler: Tiler::new(),
         }
+    }
+
+    pub(super) const fn set_sampling(&mut self, sampling: Sampling) {
+        self.pipelines.set(sampling);
     }
 
     fn picture(&self, id: PictureId) -> Option<&(wgpu::TextureView, [u32; 2])> {
@@ -362,7 +373,7 @@ impl Particles {
         }
         let (device, light) = (&ctx.device, self.light);
         self.pipelines
-            .get_or_insert_with(|| PuffPipelines::new(device, layouts, light));
+            .need(|sampling| PuffPipelines::new(device, layouts, light, sampling));
         let sources: Vec<&[u8]> = parts.iter().map(|part| part.bytes).collect();
         self.points.write_parts(ctx, &sources);
         self.order.write(ctx, &order);
@@ -371,6 +382,7 @@ impl Particles {
         };
         let mut first = 0;
         let mut out = Vec::new();
+        let sampling = self.pipelines.sampling();
         for part in parts {
             let picture = part.look.picture.and_then(|id| self.picture(id));
             let packed = pack(&part, picture.map(|p| p.1), first);
@@ -381,7 +393,7 @@ impl Particles {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let layer = layers[usize::from(part.half)]
-                .get_or_insert_with(|| Layer::new(device, layouts, scene, part.half));
+                .get_or_insert_with(|| Layer::new(device, layouts, scene, part.half, sampling));
             use wgpu::BindingResource::TextureView;
             let group = bind(
                 device,
@@ -417,7 +429,7 @@ impl Particles {
         for (half, layer) in layers.iter().enumerate() {
             let on = clouds.iter().filter(|c| usize::from(c.half) == half);
             let (Some(layer), Some(pipelines), true) =
-                (layer, &self.pipelines, on.clone().next().is_some())
+                (layer, self.pipelines.get(), on.clone().next().is_some())
             else {
                 continue;
             };
@@ -456,7 +468,7 @@ impl Particles {
         for (i, group) in (0..).zip(world) {
             pass.set_bind_group(i, group, &[]);
         }
-        let Some(pipelines) = &self.pipelines else {
+        let Some(pipelines) = self.pipelines.get() else {
             return;
         };
         for cloud in clouds {
@@ -476,11 +488,16 @@ impl Particles {
 
     /// Lays a filled layer over the scene. Changes bind group 0 and the scissors.
     pub(super) fn lay(&self, pass: &mut wgpu::RenderPass, layer: &Layer, clouds: &[&Cloud]) {
-        if let (Some(pipelines), Some(first)) = (&self.pipelines, clouds.first()) {
+        if let (Some(pipelines), Some(first)) = (self.pipelines.get(), clouds.first()) {
             let [x, y, width, height] = area(clouds.iter().copied());
             pass.set_scissor_rect(x, y, width, height);
             pass.set_bind_group(0, &layer.over, &[]);
-            for pipeline in &pipelines.veils[usize::from(first.half)] {
+            // With one sample for each pixel none of them is at an edge.
+            let count = match self.pipelines.sampling() {
+                Sampling::Four => 2,
+                Sampling::One => 1,
+            };
+            for pipeline in &pipelines.veils[usize::from(first.half)][..count] {
                 pass.set_pipeline(pipeline);
                 pass.draw(0..3, 0..1);
             }
@@ -489,7 +506,7 @@ impl Particles {
 
     /// Resolves the part of the scene that a filled layer covers, together with the layer.
     pub(super) fn resolve(&self, pass: &mut wgpu::RenderPass, layer: &Layer, clouds: &[&Cloud]) {
-        if let (Some(pipelines), Some(first)) = (&self.pipelines, clouds.first()) {
+        if let (Some(pipelines), Some(first)) = (self.pipelines.get(), clouds.first()) {
             let [x, y, width, height] = area(clouds.iter().copied());
             pass.set_scissor_rect(x, y, width, height);
             pass.set_bind_group(0, &layer.resolve, &[]);
@@ -814,8 +831,11 @@ mod tests {
     fn numbers_lie_where_the_shader_reads_them() {
         assert_eq!(size_of::<Particle>(), 14 * 4);
         assert_eq!(size_of::<RibbonPoint>(), 9 * 4);
-        let module = wgpu::naga::front::wgsl::parse_str(super::super::pipelines::source("puffs"))
-            .expect("puffs");
+        let module = wgpu::naga::front::wgsl::parse_str(&super::super::pipelines::source(
+            Sampling::Four,
+            "puffs",
+        ))
+        .expect("puffs");
         let span = module.types.iter().find_map(|(_, t)| match &t.inner {
             wgpu::naga::TypeInner::Struct { span, .. } if t.name.as_deref() == Some("Puffs") => {
                 Some(*span as usize)

@@ -614,6 +614,10 @@ declare game: {
 	quit: () -> (),
 	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
 	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
+	-- How edges get smooth on this computer. "temporal" adds up pictures over time, so it also finds
+	-- detail when a picture is drawn with fewer pixels. "samples" looks at each pixel four times and
+	-- leaves nothing behind what moves. nil is what the quality says.
+	set_smoothing: (way: ("temporal" | "samples")?) -> (),
 	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
 	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
 	set_gpu_time: (ms: number?) -> (),

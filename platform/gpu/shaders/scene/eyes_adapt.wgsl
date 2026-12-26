@@ -1,13 +1,3 @@
-struct Rule {
-    share: f32,     // of the way to an even brightness that exposure goes
-    lowest: f32,    // in stops
-    highest: f32,
-    step: f32,      // seconds since the last picture, or less than nothing for a new start
-    darker: f32,    // stops a second when it gets brighter, and when it gets darker
-    brighter: f32,
-    pad: vec2<f32>,
-};
-
 @group(0) @binding(0) var<uniform> rule: Rule;
 @group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>, 32>;
 @group(0) @binding(2) var<storage, read_write> eyes: vec4<f32>;     // stops of exposure, 1 once they are known

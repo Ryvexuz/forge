@@ -20,7 +20,7 @@ use game_script::{
     PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
     SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo, WordHost,
 };
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, ResolvedEntity, Shape,
 };
@@ -90,6 +90,8 @@ pub(super) enum Moment {
 #[derive(Debug)]
 pub struct World {
     pub(super) level: Rc<LoadedLevel>,
+    /// How many levels were there before, counting each time that one started over.
+    entered: u32,
     pub(super) entities: Entities,
     pub(super) bodies: Bodies,
     pub(super) animations: Animations,
@@ -101,6 +103,8 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    /// When a player has chosen one. Otherwise the quality says it.
+    pub(super) smoothing: Option<Smoothing>,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
@@ -192,6 +196,7 @@ impl World {
             files,
             crew,
             level,
+            entered: 0,
             entities: Entities::default(),
             animations: Animations::new(),
             sequences: Sequences::default(),
@@ -201,6 +206,7 @@ impl World {
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            smoothing: None,
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
@@ -232,6 +238,11 @@ impl World {
         Ok((world, scripts))
     }
 
+    /// How many levels were there before this one, counting each time that one started over.
+    pub(super) const fn entered(&self) -> u32 {
+        self.entered
+    }
+
     /// Particles go on by one step.
     pub(super) fn step_effects(&mut self) {
         let air = effects::air(&self.level.document.world);
@@ -241,6 +252,7 @@ impl World {
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
+        self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());
@@ -1580,6 +1592,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_smoothing(&mut self, way: Option<&str>) -> Result<(), String> {
+        self.smoothing = way.map(looks::smoothing).transpose()?;
         Ok(())
     }
 

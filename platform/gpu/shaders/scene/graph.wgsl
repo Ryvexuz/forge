@@ -2,6 +2,9 @@
 // `graph_surface`, `graph_alpha`, `graph_offset` and `graph_cut`, which use only what is here, and
 // graphs.rs puts them after this. graph_none.wgsl has them for materials that come with models.
 
+// What pictures are read with, as in `g.shift.w`. A shadow has no use for that.
+var<private> sharper: f32 = 0.0;
+
 // A point of a surface.
 struct At {
     uv: vec2<f32>,
@@ -50,17 +53,16 @@ fn own_material(at: At) -> Own {
         } else {
             grid = grid_from(at.world, normal_uv, at.normal);
         }
-        normal = bent(at.normal, grid, textureSample(normal_map, normal_way, normal_uv).rgb,
+        normal = bent(at.normal, grid, textureSampleBias(normal_map, normal_way, normal_uv, sharper).rgb,
             finish.core.z);
     }
-    let metal_rough = textureSample(metal_rough_map, metal_rough_way, map_at(finish.maps[1], uv));
+    let metal_rough = textureSampleBias(metal_rough_map, metal_rough_way, map_at(finish.maps[1], uv), sharper);
     return Own(
-        finish.base * at.color * textureSample(base_map, base_way, map_at(finish.maps[0], uv)),
+        finish.base * at.color * textureSampleBias(base_map, base_way, map_at(finish.maps[0], uv), sharper),
         vec2<f32>(finish.core.x * metal_rough.b, finish.core.y * metal_rough.g),
         normal,
-        finish.emissive.rgb * textureSample(emissive_map, emissive_way,
-            map_at(finish.maps[4], uv)).rgb,
-        mix(1.0, textureSample(occlusion_map, occlusion_way, map_at(finish.maps[3], uv)).r,
+        finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way, map_at(finish.maps[4], uv), sharper).rgb,
+        mix(1.0, textureSampleBias(occlusion_map, occlusion_way, map_at(finish.maps[3], uv), sharper).r,
             finish.core.w),
     );
 }

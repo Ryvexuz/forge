@@ -24,7 +24,7 @@ use super::greenery::Greenery;
 use super::marks::Marks;
 use super::materials::{LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
-use super::picture::Picture;
+use super::picture::{Lens, Picture};
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -95,6 +95,8 @@ pub struct Show {
     greenery: Greenery,
     /// Where the last picture was seen from.
     eye: Option<Vec3>,
+    /// What the last picture was seen through.
+    lens: Option<Lens>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
@@ -413,6 +415,7 @@ impl Show {
         self.floor.forget();
         self.greenery.forget();
         self.surrounded = false;
+        self.lens = None;
         self.stood.clear();
         self.puffs.forget();
         self.marks.forget();
@@ -468,6 +471,7 @@ impl Show {
                     takes: shown.takes,
                     paints: &shown.paints,
                     dresses: &dresses[worn],
+                    key: key_of(shown.entity),
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -523,6 +527,9 @@ impl Show {
         }
         let view = &picture.view;
         self.eye = Some(view.eye);
+        let [_, now] = picture.lenses;
+        let before = self.lens.replace(now);
+        let cut = before.is_some_and(|before| !picture.lenses.contains(&before));
         let camera = Camera {
             eye: view.eye.to_array(),
             forward: view.forward.to_array(),
@@ -544,9 +551,16 @@ impl Show {
             stands: &self.greenery.stands(),
             meadows: &self.greenery.meadows(),
             lights: &self.lights,
+            cut,
             ..Frame::new(camera, environment)
         })
     }
+}
+
+/// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
+/// one, such as the pieces it broke into, is one model.
+const fn key_of(entity: EntityId) -> u64 {
+    entity.wrapping_add(1)
 }
 
 fn add_model(

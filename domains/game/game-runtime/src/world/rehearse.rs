@@ -13,14 +13,14 @@ use foundation::vec::Vec3;
 use game_net::{Conditions, PublicKey, ServerKey, SimNet};
 use game_script::{Device, EntityId, GameHost as _, HostWish, ScriptValue};
 use game_ui::Shown;
-use gpu::scene::{CapturedImage, Detail, GpuTimes, Quality, SceneCapture};
+use gpu::scene::{CapturedImage, Detail, GpuTimes, Quality, SceneCapture, Smoothing};
 use window_input::desktop::DesktopEvent;
 use window_input::events::{GamepadAxis, MouseButton};
 use window_input::gamepad::GamepadModel;
 
 use super::game::{Game, GameOptions, Outcome};
 use super::input::{Binding, Control, WHEEL_NOTCH};
-use super::looks::{GpuTime, keep_to};
+use super::looks::{GpuTime, keep_to, smoothing};
 use super::meet::Doors;
 use super::nav_picture;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
@@ -98,9 +98,12 @@ enum Act {
     Quality(Quality),
     /// What the player reads from now on.
     Language(String),
+    Smoothing(Option<Smoothing>),
     /// How long the GPU may take for a picture from now on.
     GpuTime(Option<f64>),
     Picture(PathBuf),
+    /// The last of the pictures of so many steps.
+    Film(PathBuf, u32),
     /// A picture with the walking surface of a navigation size drawn over it, and the ways of the
     /// walkers on it.
     NavigationPicture(PathBuf, Option<String>),
@@ -471,8 +474,11 @@ impl Act {
             }
             ["quality", level] => Self::Quality(quality(level, &[])?),
             ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
+            ["smoothing", "normal"] => Self::Smoothing(None),
+            ["smoothing", way] => Self::Smoothing(Some(smoothing(way)?)),
             ["gpu-time", ms] => Self::GpuTime(ms.parse::<GpuTime>()?.0),
             ["picture", path] => Self::Picture(path.into()),
+            ["picture", path, "after", count] => Self::Film(path.into(), steps(count)?.max(1)),
             ["picture", path, "navigation"] => Self::NavigationPicture(path.into(), None),
             ["picture", path, "navigation", size] => {
                 Self::NavigationPicture(path.into(), Some(size.to_owned()))
@@ -1156,6 +1162,7 @@ impl Rehearsal<'_> {
                 // Texts find their new places.
                 self.step()?;
             }
+            Act::Smoothing(way) => self.game_mut().set_smoothing(*way),
             Act::GpuTime(ms) => {
                 self.draw()?;
                 let stage = self.seats[self.at].stage.as_mut();
@@ -1177,6 +1184,7 @@ impl Rehearsal<'_> {
                 network.net.set(*conditions);
             }
             Act::Picture(path) => self.picture(path, None)?,
+            Act::Film(path, count) => self.film(path, *count)?,
             Act::NavigationPicture(path, size) => {
                 self.picture(path, Some(size.as_deref()))?;
             }
@@ -1497,25 +1505,57 @@ impl Rehearsal<'_> {
         for _ in 0..WARM_UP {
             image = Some(self.draw()?);
         }
-        if let Some(image) = image {
-            let (width, height) = self.seats[self.at].size;
-            let mut rgba = image.rgba;
+        if let Some(mut image) = image {
             if let Some(drawing) = &drawing {
                 let view = self.game().picture().view;
-                nav_picture::draw(&mut rgba, width, height, view, drawing);
+                let (width, height) = (image.width, image.height);
+                nav_picture::draw(&mut image.rgba, width, height, view, drawing);
             }
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-            let data = mediaio::export_rgba_png_bytes(width, height, &rgba)?;
-            if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(folder)
-                    .map_err(|e| format!("{}: {e}", folder.display()))?;
-            }
-            std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
-            self.pictures += 1;
+            self.save(path, image)?;
         }
         Ok(())
+    }
+
+    fn save(&mut self, path: &Path, mut image: CapturedImage) -> Result<(), String> {
+        for pixel in image.rgba.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        let data = mediaio::export_rgba_png_bytes(image.width, image.height, &image.rgba)?;
+        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+        std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.pictures += 1;
+        Ok(())
+    }
+
+    /// Plays so many steps with a picture of each, as in a window, and keeps the last.
+    fn film(&mut self, path: &Path, count: u32) -> Result<(), Stop> {
+        for _ in 0..WARM_UP {
+            self.draw()?;
+        }
+        self.add_up(true);
+        let last = self.play_drawn(count);
+        self.add_up(false);
+        self.save(path, last?)?;
+        Ok(())
+    }
+
+    fn play_drawn(&mut self, count: u32) -> Result<CapturedImage, Stop> {
+        for _ in 1..count {
+            self.step()?;
+            self.draw_unread()?;
+        }
+        self.step()?;
+        Ok(self.draw()?)
+    }
+
+    /// Whether the pictures from now on are one after the other, as in a window. Otherwise each stands
+    /// alone, so that it does not matter what was drawn before.
+    fn add_up(&mut self, add: bool) {
+        if let Some(stage) = &mut self.seats[self.at].stage {
+            stage.capture.renderer_mut().set_stills(!add);
+        }
     }
 
     fn draw(&mut self) -> Result<CapturedImage, String> {
@@ -1583,6 +1623,7 @@ impl Rehearsal<'_> {
                 self.draw()?;
             }
         }
+        self.add_up(drawn);
         let limited = |seat: &Seat| seat.stage.as_ref().is_some_and(|s| s.limited);
         if drawn && limited(&self.seats[self.at]) {
             for _ in 0..FITTING {
@@ -1591,16 +1632,23 @@ impl Rehearsal<'_> {
         }
         self.game_mut().count_costs(true);
         let from = self.steps;
-        for _ in 0..count {
-            if plays {
-                self.step()?;
+        let mut play = || -> Result<(), Stop> {
+            for _ in 0..count {
+                if plays {
+                    self.step()?;
+                }
+                if drawn {
+                    pictures.extend(self.draw_unread()?);
+                }
             }
-            if drawn {
-                pictures.extend(self.draw_unread()?);
-            }
-        }
+            Ok(())
+        };
+        let played = play();
         let report = self.game_mut().take_costs();
         self.game_mut().count_costs(false);
+        self.add_up(false);
+        // A `repeat` around it may be over in the middle, and goes on with what comes after it.
+        played?;
         if plays {
             println!("measured from step {} of the rehearsal on", from + 1);
             println!("{report}");
@@ -1685,9 +1733,13 @@ mod tests {
         let text = "# A remark\n\nwait 60\nhold w\nhold pad:left_x -0.5\nlet go w   # stop\n\
                     tap mouse:wheel\nlook 30 -4\npicture \"out/my picture.png\"\n\
                     until 90 there \"Big Door\"\nexpect Door open = true\nexpect Door x < 2.5\n\
-                    picture a.png navigation\npicture b.png navigation \"big ones\"\n";
+                    picture a.png navigation\npicture b.png navigation \"big ones\"\n\
+                    picture c.png after 30\nsmoothing samples\nsmoothing normal\n";
         let acts = read(text).unwrap();
-        assert_eq!(acts.len(), 12);
+        assert_eq!(acts.len(), 15);
+        assert_eq!(acts[12].2, Act::Film("c.png".into(), 30));
+        assert_eq!(acts[13].2, Act::Smoothing(Some(Smoothing::Samples)));
+        assert_eq!(acts[14].2, Act::Smoothing(None));
         assert_eq!(acts[10].2, Act::NavigationPicture("a.png".into(), None));
         let big = Some("big ones".to_owned());
         assert_eq!(acts[11].2, Act::NavigationPicture("b.png".into(), big));
@@ -1720,6 +1772,7 @@ mod tests {
             ("expect won or", "expected won"),
             ("aim Door high", "not a number"),
             ("gpu-time soon", "unlimited"),
+            ("smoothing much", "samples or temporal"),
             ("go Me 1 2 by foot", "by camera"),
             ("show \"Door", "not closed"),
         ] {

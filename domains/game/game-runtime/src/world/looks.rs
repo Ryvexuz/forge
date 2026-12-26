@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use gpu::scene::{Quality, SceneRenderer};
+use gpu::scene::{Quality, SceneRenderer, Smoothing};
 
 /// Half of the time that a picture has at 60 Hz, so that the other half of the GPU stays free.
 pub(super) const GPU_MS: f64 = 8.0;
@@ -11,6 +11,8 @@ pub(super) const GPU_MS: f64 = 8.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Looks {
     pub quality: Option<Quality>,
+    /// Otherwise the quality says it.
+    pub smoothing: Option<Smoothing>,
     /// See [`super::Game::gpu_ms`]. The inner `None` is no limit.
     pub gpu_ms: Option<Option<f64>>,
     /// Shows in a corner what the game costs.
@@ -33,6 +35,14 @@ impl FromStr for GpuTime {
         };
         checked(ms).map(Self)
     }
+}
+
+/// The way to smooth edges with this name.
+pub fn smoothing(name: &str) -> Result<Smoothing, String> {
+    Smoothing::named(name).ok_or_else(|| {
+        let known = Smoothing::WAYS.map(|(name, _)| name).join(" or ");
+        format!("unknown smoothing `{name}` (expected {known})")
+    })
 }
 
 pub(super) fn checked(ms: Option<f64>) -> Result<Option<f64>, String> {
