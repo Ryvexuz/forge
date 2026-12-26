@@ -2,8 +2,8 @@
 use super::models::{File, HERE, at, ball, factors};
 use super::*;
 use gpu::scene::{
-    Backdrop, Display, Line, Meadow, Model, Outline, Particle, ParticleBatch, ParticleLook, Placed,
-    Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
+    Backdrop, Blend, Display, Line, Meadow, Model, Outline, Particle, ParticleBatch, ParticleLook,
+    Placed, Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
 };
 
 const SIZE: (u32, u32) = (240, 160);
@@ -314,6 +314,91 @@ fn nothing_trails_behind_what_moves() {
         }
     }
     assert!(worst < 90.0 / 7.0, "{worst}");
+}
+
+/// How many pixels are clearly unlike all of `truth` within two pixels around them.
+fn strays(image: &CapturedImage, truth: &CapturedImage) -> usize {
+    let (w, h) = (SIZE.0 as usize, SIZE.1 as usize);
+    let at = |image: &CapturedImage, x: usize, y: usize, k: usize| image.rgba[(y * w + x) * 4 + k];
+    let stray = |x: usize, y: usize| {
+        (0..3).any(|k| {
+            let around = (y - 2..=y + 2).flat_map(|v| (x - 2..=x + 2).map(move |u| (u, v)));
+            let all: Vec<u8> = around.map(|(u, v)| at(truth, u, v, k)).collect();
+            let (least, most) = (all.iter().min().unwrap(), all.iter().max().unwrap());
+            let own = at(image, x, y, k);
+            own > most.saturating_add(20) || own < least.saturating_sub(20)
+        })
+    };
+    let places = (2..h - 2).flat_map(|y| (2..w - 2).map(move |x| (x, y)));
+    places.filter(|&(x, y)| stray(x, y)).count()
+}
+
+#[test]
+fn nothing_stays_on_thin_things_that_has_passed_them() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let blades: Vec<Blade> = (0..900)
+        .map(|i| Blade {
+            root: [
+                -2.4 + 0.16 * (i % 30) as f32,
+                -1.0,
+                1.0 - 0.1 * (i / 30) as f32,
+            ],
+            yaw: i as f32,
+            height: 0.9,
+            lean: 0.3,
+            color: [0.2, 0.5, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 30.0, 1.0).unwrap();
+    let look = ParticleLook {
+        blend: Blend::Add,
+        ..ParticleLook::default()
+    };
+    // Sparks that rise in front of grass, and a camera that goes by at six metres a second. When all
+    // that is thin kept what had been in front of it, there were 204 and 1,895 such pixels.
+    for (speed, count, most) in [(0.0, 24, 110), (6.0, 0, 1000)] {
+        let mut strayed = 0;
+        for i in 20..24 {
+            let frame = |i: u32, with: &mut dyn FnMut(&Frame) -> CapturedImage| {
+                let t = i as f32 * STEP;
+                let sparks: Vec<Particle> = (0..count)
+                    .map(|k| Particle {
+                        position: [
+                            -1.1 + 0.095 * k as f32,
+                            -0.9 + (0.37 * k as f32 + 1.8 * t).fract() * 1.2,
+                            1.1,
+                        ],
+                        size: 0.03,
+                        color: [9.0, 3.0, 0.5, 1.0],
+                        ..Particle::default()
+                    })
+                    .collect();
+                let particles = [ParticleBatch {
+                    look,
+                    particles: &sparks,
+                    bounds: ([0.0, -0.3, 1.1], 2.0),
+                }];
+                let x = speed * t - 1.0;
+                let camera = Camera::look_at([x, 0.0, 2.6], [x, 0.0, -1.0], 0.9);
+                with(&Frame {
+                    time: t,
+                    cut: i == 0,
+                    particles: if count > 0 { &particles } else { &[] },
+                    meadows: &[&meadow],
+                    ..Frame::new(camera, day())
+                })
+            };
+            let truth = frame(i, &mut |frame| truth(&mut scene, frame));
+            add_up(&mut scene, 0.6);
+            let last = clip(&mut scene, i + 1, |scene, i| {
+                frame(i, &mut |frame| shot(scene, frame))
+            });
+            strayed += strays(&last, &truth);
+        }
+        println!("{strayed} strays with {count} sparks at {speed} metres a second");
+        assert!(strayed < most, "{strayed}");
+    }
 }
 
 #[test]

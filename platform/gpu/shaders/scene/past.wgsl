@@ -68,8 +68,17 @@ fn fs_past(in: Quad) -> @location(0) vec4<f32> {
         // That something thin is here stays known for a while when samples miss it. It was met by any of
         // the pixels around, for the samples were in other places.
         let four = textureGather(2, was, smoothly, back);
-        let known = max(max(both_of(four.x).y, both_of(four.y).y), max(both_of(four.z).y, both_of(four.w).y));
-        thin = max(thin, keep * (known - FADES - FASTER * min(length(way * size), 1.0)));
+        let a = both_of(four.x);
+        let b = both_of(four.y);
+        let c = both_of(four.z);
+        let d = both_of(four.w);
+        let known = max(max(a.y, b.y), max(c.y, d.y));
+        // Not so where that has gone its own way since, or where a spark or something in front of it was.
+        // They would leave their colour here.
+        let held = min(min(a.x, b.x), min(c.x, d.x));
+        let parted = length((textureSampleLevel(was, smoothly, back, 0.0).xy - way) * size);
+        let stays = held * (1.0 - clamp(2.0 * parted - 0.5, 0.0, 1.0));
+        thin = max(thin, keep * stays * (known - FADES - FASTER * min(length(way * size), 1.0)));
         // Glass and particles have no depth and go their own ways.
         if (textureDimensions(solid).x > 1u) {
             let gap = abs(compressed(textureLoad(color, pixel, 0).rgb)

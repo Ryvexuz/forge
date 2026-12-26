@@ -118,12 +118,13 @@ which has several times the speed of the graphics card above.
 target. All levels of quality start with samples, and a player can choose.
 
 - Everything that moves says where it was: things, joints, morph targets, plants and grass in the wind, and the
-  camera. Things need a `Placed::key` for that. Zero is
-  for what never moves.
+  camera. Things need a `Placed::key` for that. Zero is for what never moves.
 - What was hidden in the last picture starts afresh. What the samples around a pixel do not bear out is pulled to
-  the nearest colour that they do, except for wires and other thin things that they have just missed.
-- Particles and glass have no depth, so the colour they add says where the last picture counts for little. When
-  light changes over a wide area it counts for little too.
+  the nearest colour that they do, except where they have just missed a wire or another thin thing. Thin is what
+  is nearer than both of its sides.
+- Particles and glass have no depth, so the colour they add says where the last picture counts for little.
+- A view that is only drawn when something changes, as in an editor, should call `set_stills(true)`. What has
+  gone would stay in it, as no later picture comes to fade it.
 - The first picture and one after `Frame::cut` stand alone, and so does one after the camera has jumped. When the
   scene gets more or fewer pixels to keep to its time, what has added up stays.
 - The same sequence always gives the same pictures. A `SceneCapture` has four samples unless it is asked to
@@ -136,38 +137,50 @@ The method is written for this renderer from what is published: how to add pictu
 
 `cargo run --release --example smoothing` plays the same clips of a yard with trees, grass, wires, leaves and
 rolling balls both ways and compares them with 16 samples at twice the size. This is how far they are off at
-1280 × 720, of 255, and how much more they change between pictures than they should. Both ways took
-13.7 ms on a Radeon 740M:
+1280 × 720, of 255, and how much more they change between pictures than they should. On a Radeon 740M the
+left one took 13.4 ms and the right one 12.7 ms:
 
 | | Samples, 819 × 461 | | Temporal, 768 × 432 | |
 |---|---|---|---|---|
 | | Off by | Flicker | Off by | Flicker |
-| Nothing moves but the wind | 10.9 | 2.9 | **8.3** | 3.2 |
-| The camera moves slowly | 11.1 | 12.6 | **10.2** | **11.6** |
-| It walks | 10.6 | 14.6 | 10.6 | 14.8 |
-| Balls roll past fast | 10.9 | 3.4 | **8.6** | 4.2 |
-| The camera goes sideways fast | **11.0** | **14.5** | 11.8 | 16.2 |
+| Nothing moves but the wind | 10.9 | 2.9 | **8.5** | 2.9 |
+| The camera moves slowly | 11.1 | 12.6 | **10.2** | **11.5** |
+| It walks | 10.6 | 14.6 | 10.5 | 14.5 |
+| Balls roll past fast | 10.9 | **3.4** | **9.1** | 4.2 |
+| The camera goes sideways fast | **11.0** | **14.5** | 11.8 | 15.9 |
 
 What it is not good at:
 
-- With all pixels and a camera that moves, four samples are closer: 6.6 against 8.1 when it moves slowly, and
-  6.6 against 8.9 when it moves fast. Choose `Samples` where there is time for that.
-- Wires a third of a pixel wide flicker about twice as much as with four samples while the camera moves.
-- The edge of something fast shows small steps at 0.6 of the size, and a surface that moves fast a faint grid,
-  about half a step of 255.
+- With all pixels and a camera that moves, four samples are closer: 6.6 against 8.3 when it moves slowly, and
+  6.6 against 9.1 when it moves fast.
+- A wire a third of a pixel wide looks dotted in places while the camera moves.
+- The edge of something fast shows small steps at 0.6 of the size, and a surface that moves fast a faint grid.
+  Sparks are a little dimmer.
 
-What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds (rounds taken in turns while other programs were
-compiling, a wood with grass):
+What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds. Rounds were taken in turns while other programs
+were compiling, which slows the card down by about half, so compare only within a line:
 
-| Size of the scene | Samples | Temporal | From samples to pixels |
-|---|---|---|---|
-| All of it | 32.8 | 35.5 | 1.6 → 8.4 |
-| 0.77 | 24.6 | 27.1 | |
-| 0.6 | 18.8 | 20.1 | 0.7 → 4.9 |
-| 0.5 | 15.1 | 16.5 | 0.5 → 4.5 |
+| | Samples | Temporal | Finding the way back | From samples to pixels |
+|---|---|---|---|---|
+| The yard, all pixels | 29.8 | 30.7 | 3.2 | 1.3 → 2.3 |
+| 0.77 of its size | 24.4 | 24.9 | 2.2 | 1.0 → 2.4 |
+| 0.6 of its size | 18.4 | 18.7 | 1.4 | 0.7 → 2.5 |
+| The level "wood", all pixels | 23.6 | 20.1 | 0.9 | 0.7 → 1.6 |
+| A wave of Foundry, all pixels | 18.4 | 18.0 | 1.4 | 1.4 → 1.8 |
+| The same, 0.5 of its size | 7.5 | 9.0 | 0.4 | 0.4 → 1.5 |
 
-Depth and solid surfaces get cheaper, by 3.0 and 2.6 ms with all pixels. A scene with little in it saves less
-than the new steps cost.
+Depth and solid surfaces get cheaper. A scene with little in it saves less than the new steps cost. In the two
+games things that move by themselves were not followed yet, which costs a little more.
+
+The two fragment passes of [Snapdragon GSR 2](https://github.com/SnapdragonStudios/snapdragon-gsr) (BSD-3-Clause)
+were tried in place of these on the same clips, with colours compressed first because its limits are made for 0
+to 1. They took about as long, and were further off in every clip at 960 × 540:
+
+| 0.6 of the size, off by | Still | Slow | Walk | Fast balls | Sideways |
+|---|---|---|---|---|---|
+| Four samples | 12.5 | 12.6 | 12.0 | 12.5 | 12.6 |
+| GSR 2 | 11.5 | 13.5 | 13.1 | 12.2 | 14.5 |
+| Here | 9.0 | 10.9 | 11.1 | 9.7 | 12.4 |
 
 | | Pictures add up at | Thin things | Particles and glass | Time its makers name |
 |---|---|---|---|---|
