@@ -21,6 +21,8 @@ use crate::text::{Text, in_word};
 const MOST_LETTERS: usize = 4000;
 /// Around the line numbers.
 const GAP: f32 = 10.0;
+/// For breakpoints, left of the numbers.
+const STRIP: f32 = 16.0;
 /// More marks beside the scroll bar cannot be told apart.
 const MOST_MARKS: usize = 2000;
 
@@ -32,10 +34,22 @@ pub struct Mark {
     pub text: String,
 }
 
+/// A line at which the game stops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stop {
+    /// The first letter in the line. It moves with the text.
+    pub at: usize,
+    pub condition: Option<String>,
+    /// The line is in the file, too, and so in the game.
+    pub known: bool,
+}
+
 /// Where everything was in the last frame.
 #[derive(Clone)]
 struct Seen {
     rows: Rows,
+    /// Where breakpoints end and the numbers begin.
+    strip: f32,
     /// Where the text begins, without scrolling.
     left: f32,
 }
@@ -56,6 +70,9 @@ pub struct Look<'a> {
     pub document: &'a Document,
     pub colors: &'a Colors,
     pub marks: &'a [Mark],
+    pub stops: &'a [Stop],
+    /// A place in the line at which the game stands still.
+    pub standing: Option<usize>,
     pub hits: &'a [Range<usize>],
     /// What an input method is still putting together at the caret.
     pub preedit: &'a str,
@@ -134,6 +151,13 @@ impl View {
         self.seen
             .as_ref()
             .is_some_and(|seen| pos.x < seen.left - GAP / 2.0)
+    }
+
+    /// The line beside which breakpoints are set and taken away.
+    pub fn stop_line(&self, pos: Pos2) -> Option<usize> {
+        let seen = self.seen.as_ref()?;
+        let inside = seen.rows.view.contains(pos) && pos.x < seen.strip;
+        inside.then(|| seen.rows.at(pos.y))?
     }
 
     /// The place in the text that is the closest to one on the screen.
@@ -234,7 +258,7 @@ impl View {
         let height = row_height(ui);
         let letter = ui.fonts_mut(|fonts| fonts.glyph_width(&theme::mono(), '0'));
         let digits = text.lines().ilog10().max(2) as f32 + 1.0;
-        let gutter = (digits * letter + 2.0 * GAP).round();
+        let gutter = (STRIP + digits * letter + 2.0 * GAP).round();
 
         ui.painter().rect_filled(rect, 0.0, p.field);
         // The bar for long lines stays, so that nothing jumps while someone types.
@@ -280,7 +304,8 @@ impl View {
         );
         overview(ui, look, &rows, lines);
         let left = rows.view.left() + gutter;
-        self.seen = Some(Seen { rows, left });
+        let strip = rows.view.left() + STRIP + GAP / 2.0;
+        self.seen = Some(Seen { rows, strip, left });
     }
 }
 
@@ -309,7 +334,11 @@ fn paint(ui: &Ui, look: &Look<'_>, rows: &Rows, (left, across): (f32, f32), stil
             let area = Rect::from_x_y_ranges(x(part.start)..=x(part.end), row.y_range());
             Some((area, of.end > range.end))
         };
-        if line == current && look.focused && main.is_empty() {
+        let here = |at: usize| (range.start..=range.end).contains(&at);
+        let stands = look.standing.is_some_and(here);
+        if stands {
+            painter.rect_filled(row, 0.0, p.warning.gamma_multiply(0.25));
+        } else if line == current && look.focused && main.is_empty() {
             painter.rect_filled(row, 0.0, p.row_hover);
         }
         let first = look.hits.partition_point(|hit| hit.end < range.start);
@@ -414,9 +443,35 @@ fn paint(ui: &Ui, look: &Look<'_>, rows: &Rows, (left, across): (f32, f32), stil
             _ if line == current => p.text,
             _ => p.text_disabled,
         };
+        let middle = pos2(rows.view.left() + STRIP / 2.0 + 3.0, row.center().y);
+        if let Some(stop) = look.stops.iter().find(|stop| here(stop.at)) {
+            sign(whole, middle, stop, p);
+        }
+        if stands {
+            let points = [vec2(-3.0, -4.0), vec2(4.0, 0.0), vec2(-3.0, 4.0)];
+            let points = points.map(|to| middle + to).to_vec();
+            let edge = Stroke::new(1.0, p.field);
+            whole.add(Shape::convex_polygon(points, p.warning, edge));
+        }
         let at = pos2(left - GAP, row.center().y);
         let number = (line + 1).to_string();
         whole.text(at, Align2::RIGHT_CENTER, number, theme::mono(), color);
+    }
+}
+
+/// A breakpoint: a disc, with a line in it if it has a condition, and empty while the game cannot
+/// know the line.
+fn sign(painter: &Painter, middle: Pos2, stop: &Stop, p: &Palette) {
+    let radius = 5.0;
+    if stop.known {
+        painter.circle_filled(middle, radius, p.error);
+    } else {
+        painter.circle_stroke(middle, radius - 0.5, Stroke::new(1.0, p.error));
+    }
+    if stop.condition.is_some() {
+        let color = if stop.known { p.field } else { p.error };
+        let across = middle.x - 3.0..=middle.x + 3.0;
+        painter.hline(across, middle.y, Stroke::new(2.0, color));
     }
 }
 

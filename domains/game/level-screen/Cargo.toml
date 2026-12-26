@@ -10,13 +10,15 @@ description = "The level editor as a screen of Studio: objects, 3D view, propert
 [dependencies]
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
+# A stack for the game, on which a script can stand still.
+corosensei = "0.3"
 decal-screen = { path = "../decal-screen" }
 decals = { path = "../../../platform/decals" }
 effect-screen = { path = "../effect-screen" }
 foundation = { path = "../../../core/foundation" }
 game-editor = { path = "../game-editor" }
-game-runtime = { path = "../game-runtime" }
-game-script = { path = "../../../platform/game-script" }
+game-runtime = { path = "../game-runtime", features = ["debugger"] }
+game-script = { path = "../../../platform/game-script", features = ["debugger"] }
 graph-screen = { path = "../graph-screen" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }

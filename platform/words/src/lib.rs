@@ -33,7 +33,7 @@ pub use csv::{read_csv, write_csv};
 pub use customs::all_languages;
 pub use gather::{How, Use, uses_in_code, uses_in_data};
 pub use language::{Language, choose};
-pub use live::{Value, is_live, live, live_message, taken_apart, without_marks};
+pub use live::{Value, is_live, live, live_message, readable, taken_apart, without_marks};
 pub use message::Message;
 pub use plural::{Form, form as chosen_form, forms, ordinal_forms};
 pub use po::{read_po, write_po};

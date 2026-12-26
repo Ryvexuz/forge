@@ -515,7 +515,7 @@ step is 1/60 s.
 | `listen` | Forgets all sounds until now, for `heard` |
 | `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
-| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce` |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors` |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |

@@ -30,6 +30,7 @@ const SPECIAL_LAMPS: u32 = 1u;  // panels, and lamps with shadow maps
 const SOFT_EDGES: u32 = 2u;     // shadows whose edge widens with distance
 const DECALS: u32 = 4u;
 const BOUNCE: u32 = 8u;
+const MIRRORS: u32 = 32u;       // what stands around in smooth surfaces
 const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or not alone at their pixel
 
 fn lacks(what: u32) -> bool {
@@ -464,18 +465,23 @@ fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
 }
 
 // What a surface mirrors. A rough one shows the light around, and a smooth one the sky as far as it is
-// open.
+// open, and what stands around where that is in the picture. `shut` is what corners and gaps keep away
+// from it, and `once` how much of it goes to the eye.
 fn reflected_near(near: Nearby, pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
-    roughness: f32, known: Indirect) -> vec3<f32> {
-    let sky = reflected(dir, roughness, known.open);
-    if (!is_bounced()) {
-        return sky;
+    roughness: f32, known: Indirect, shut: f32, once: vec3<f32>) -> vec3<f32> {
+    let scene = mirrored_scene(pos, face, dir, roughness, max(once.r, max(once.g, once.b)));
+    if (scene.share >= 1.0) {
+        return scene.light;
     }
-    let around = surrounding_near(near, pos, face, dir, view, known);
-    let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
-    let open = clamp(brightness(around) / brightness(even), 0.0, 1.0);
-    let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
-    return around * mix(vec3<f32>(1.0), sky / even, detail);
+    var other = reflected(dir, roughness, known.open);
+    if (is_bounced()) {
+        let around = surrounding_near(near, pos, face, dir, view, known);
+        let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
+        let open = clamp(brightness(around) / brightness(even), 0.0, 1.0);
+        let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
+        other = around * mix(vec3<f32>(1.0), other / even, detail);
+    }
+    return mix(other * shut, scene.light, scene.share);
 }
 
 // For something small, such as a blade of grass: what is known at the pixel that shows its place, if that

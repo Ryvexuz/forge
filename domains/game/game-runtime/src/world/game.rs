@@ -76,6 +76,9 @@ pub struct GameOptions {
     /// What the player reads. Without a choice that is the language the texts are written in
     /// first.
     pub language: LanguageChoice,
+    /// Who may stop the scripts.
+    #[cfg(feature = "debugger")]
+    pub debugger: Option<Rc<game_script::debug::Debugger>>,
 }
 
 impl Default for GameOptions {
@@ -90,6 +93,8 @@ impl Default for GameOptions {
                 .map_or(1, |all| (all.get() / 3).clamp(1, 4)),
             doors: None,
             language: LanguageChoice::default(),
+            #[cfg(feature = "debugger")]
+            debugger: None,
         }
     }
 }
@@ -150,6 +155,8 @@ impl Game {
             walk_threads,
             doors,
             language,
+            #[cfg(feature = "debugger")]
+            debugger,
         } = options;
         let spoken = Spoken::new(project.languages.clone(), language);
         let files = Arc::new(project.files_in(&spoken.first()));
@@ -203,6 +210,10 @@ impl Game {
             costs: None,
             loading: None,
         };
+        #[cfg(feature = "debugger")]
+        if let Some(debugger) = debugger {
+            game.scripts.set_debugger(debugger);
+        }
         game.add_scripts(&level)?;
         start_scripts(&mut game.scripts, scripts);
         game.begin_level()?;

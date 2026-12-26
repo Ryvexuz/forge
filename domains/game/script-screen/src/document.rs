@@ -116,7 +116,7 @@ fn read(file: &Path, path: &str) -> Result<String, String> {
 }
 
 /// One text for every way to end lines.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
@@ -159,6 +159,16 @@ impl Document {
 
     pub fn is_dirty(&self) -> bool {
         self.state != self.saved
+    }
+
+    /// What the file says, as far as it is known here. The number is another one for every such text
+    /// and every text here.
+    pub fn in_file(&self) -> (String, (u64, u64)) {
+        (plain(&self.there), self.versions())
+    }
+
+    pub fn versions(&self) -> (u64, u64) {
+        (self.state, self.saved)
     }
 
     pub fn take_touched(&mut self) -> Vec<(Option<Touched>, Vec<Edit>)> {

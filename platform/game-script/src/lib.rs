@@ -12,6 +12,8 @@ mod api;
 mod breaking;
 mod carry;
 mod clock;
+#[cfg(feature = "debugger")]
+pub mod debug;
 mod decals;
 mod fault;
 mod forces;

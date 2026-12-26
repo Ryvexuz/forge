@@ -139,6 +139,39 @@ pub fn without_marks(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// The text with its keys and values in a form that a person can read, for tools that show what a
+/// program has: `Open ‹chest.found count=3›`.
+pub fn readable(text: &str) -> Cow<'_, str> {
+    fn value(it: &Value) -> String {
+        match it {
+            Value::Number(number) => number.to_string(),
+            Value::Text(text) => readable(text).into_owned(),
+            Value::List(items) => {
+                let items: Vec<_> = items.iter().map(value).collect();
+                format!("[{}]", items.join(", "))
+            }
+        }
+    }
+    if !is_live(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    for piece in pieces(text) {
+        match piece {
+            Piece::Plain(text) => out += text,
+            Piece::Live(it) => {
+                out.push('‹');
+                out += it.key.strip_prefix(MESSAGE).unwrap_or(&it.key);
+                for (name, it) in &it.values {
+                    out += &format!(" {name}={}", value(it));
+                }
+                out.push('›');
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Splits at `mark` where it is not inside of another live text.
 fn split(text: &str, mark: char) -> Vec<&str> {
     let mut depth = 0_usize;
@@ -283,6 +316,26 @@ mod tests {
             assert_eq!(back.values["name"], (&*without_marks(name)).into());
         }
         assert_eq!(without_marks("a\u{2}b\u{3}"), "ab");
+    }
+
+    #[test]
+    fn a_person_can_read_what_a_program_has() {
+        let coin = live("item.coin", &BTreeMap::new());
+        let list = Value::List(vec![1.0.into(), "b".into()]);
+        let all = values([
+            ("count", 3.0.into()),
+            ("list", list),
+            ("what", Value::Text(coin)),
+        ]);
+        let text = format!("Look: {}!", live("chest.found", &all));
+        let expected = "Look: ‹chest.found count=3 list=[1, b] what=‹item.coin››!";
+        assert_eq!(readable(&text), expected);
+        let part = live_message("{part, number, percent}", &values([("part", 0.5.into())]));
+        assert_eq!(
+            readable(&part.unwrap()),
+            "‹{part, number, percent} part=0.5›"
+        );
+        assert_eq!(readable("plain"), "plain");
     }
 
     #[test]
