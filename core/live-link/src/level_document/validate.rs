@@ -206,7 +206,7 @@ impl LevelDocument {
             .is_some_and(|node| node.parent.is_some())
     }
 
-    fn check_asset(&self, at: &str, name: &str, kind: AssetKind) -> Checked {
+    pub(super) fn check_asset(&self, at: &str, name: &str, kind: AssetKind) -> Checked {
         let asset = self
             .assets
             .get(name)
@@ -222,7 +222,7 @@ impl LevelDocument {
     }
 
     /// A picture whose white is as bright as it gets. Only the sky can be brighter.
-    fn check_picture(&self, at: &str, name: &str) -> Checked {
+    pub(super) fn check_picture(&self, at: &str, name: &str) -> Checked {
         self.check_asset(at, name, AssetKind::Texture)?;
         match self.assets.get(name) {
             Some(asset) if asset.path.ends_with(".hdr") => Err(malformed(format!(
@@ -522,6 +522,19 @@ impl LevelDocument {
         }
         if let Some(grips) = &c.grips {
             super::grips::check(at, grips)?;
+        }
+        if let Some(path) = &c.path {
+            path.check(at, self)?;
+        }
+        if let Some(rides) = &c.rides {
+            rides.check(at, entity_exists)?;
+            let body = c.collider.as_ref().map(|collider| collider.body);
+            if matches!(body, Some(Body::Static | Body::Dynamic { .. })) {
+                return Err(malformed(format!(
+                    "{at} rides along a path, so its collider has to be `kinematic`, `character` or \
+                     `sensor`"
+                )));
+            }
         }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;

@@ -10,12 +10,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use foundation::vec::{DVec3, Vec3};
+use game_editor::level_edit::NewPath;
 use game_editor::session::Session;
 use gpu::{GpuContext, pollster, shared_context, wgpu};
 use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
+use live_link::level::TerrainHeightfield;
 use live_link::level_document::{
     Asset, AssetKind, BreakPattern, Breakable, Camera, Components, Content, Entity, Guide, Held,
-    JointKind, LevelDocument, Model, Script, Sequence,
+    InRow, JointKind, LevelDocument, Model, PathRow, Script, Sequence, Terrain,
 };
 use studio_ui::egui::{Event, RawInput};
 use studio_ui::gpu_output::GpuOutput;
@@ -540,6 +542,76 @@ fn the_walkable_surfaces_show_over_the_picture() {
     window.keys = vec![Key::P];
     let gone = window.settled();
     assert!(changed(&plain, &gone) < 200, "only the menus differ");
+}
+
+#[test]
+fn a_road_with_a_fence_shows_on_its_ground_as_it_is_changed() {
+    let _gpu = serial();
+    let folder = Folder::new("stage-paths");
+    let mut window = Window::open(&folder);
+    let session = window.screen.session_mut();
+    let name = session.use_file("models/wall.glb", "Wall", 1).unwrap();
+    let editor = &mut session.editor;
+    // Hills far from the example game.
+    let side = 81;
+    let hill = |i: usize| {
+        let [x, z] = [i % side, i / side].map(|n| n as f32 * 0.2);
+        x.sin() * z.cos() * 1.5
+    };
+    let ground = Terrain {
+        heightfield: Some(TerrainHeightfield {
+            ncols: side,
+            nrows: side,
+            heights: (0..side * side).map(hill).collect(),
+        }),
+        ..Terrain::flat(160.0)
+    };
+    editor
+        .edit("Ground", |tx| {
+            *tx.terrain() = Some(ground);
+            Ok(())
+        })
+        .unwrap();
+    let places = [[-60.0, 45.0], [-35.0, 60.0], [-10.0, 45.0], [20.0, 55.0]];
+    let places = editor.ground_at(places);
+    let road = editor.add_path(NewPath::Road, &places).unwrap();
+    window.screen.viewport_mut().camera.orbit([0.0, 30.0]);
+    window.keys = vec![Key::F];
+    window.frame();
+    let made = |window: &mut Window| {
+        window.frame();
+        while window.screen.session().laying() {
+            std::thread::sleep(Duration::from_millis(5));
+            window.frame();
+        }
+        window.settled()
+    };
+    let plain = made(&mut window);
+    keep(&plain, "road");
+    let editor = &mut window.screen.session_mut().editor;
+    editor
+        .change_components("Fence", None, &[road], |_, parts| {
+            let path = parts.path.as_mut().unwrap();
+            path.width = 6.0;
+            let mut fence = PathRow::new(InRow::Model(name.clone()), 3.0);
+            (fence.side, fence.bend, fence.fit) = (4.0, true, true);
+            (fence.size, fence.turn) = (0.5, 90.0);
+            path.rows.push(fence);
+        })
+        .unwrap();
+    let fence = made(&mut window);
+    keep(&fence, "road with fence");
+    assert!(changed(&plain, &fence) > 5_000);
+    let screen = &window.screen;
+    assert_eq!(screen.session().path_problems(), Vec::<String>::new());
+
+    let editor = &mut window.screen.session_mut().editor;
+    editor.undo();
+    editor.undo();
+    let bare = made(&mut window);
+    keep(&bare, "without road");
+    assert!(window.screen.session().editor.laid().things.is_empty());
+    assert!(changed(&plain, &bare) > 5_000);
 }
 
 #[test]

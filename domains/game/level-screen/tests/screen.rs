@@ -605,6 +605,55 @@ fn the_brush_shapes_the_ground_where_the_mouse_is() {
 }
 
 #[test]
+fn a_road_is_drawn_from_the_menu_and_changed_in_its_form() {
+    let folder = Folder::new("paths");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    pick_menu(&mut h, "View", "Show Selection");
+    pick_menu(&mut h, "Create", "Road");
+    assert!(text(&h).contains("Escape to end"));
+    let middle = view(&h).center();
+    for by in [vec2(-120.0, 0.0), vec2(0.0, 60.0), vec2(120.0, 0.0)] {
+        h.click_at(middle + by);
+    }
+    h.key(Key::Escape);
+    assert!(h.state.screen.viewport().drawing.is_none());
+    let &[id] = &chosen(&h)[..] else {
+        panic!("the road is selected: {:?}", chosen(&h));
+    };
+    let points = |h: &Screen| {
+        let path = h.state.screen.session().editor.path(id);
+        path.map_or(0, |path| path.points.len())
+    };
+    assert_eq!(points(&h), 3);
+    assert!(text(&h).contains("Click one in the view"));
+
+    // The one in the middle, taken in the view.
+    let editor = &h.state.screen.session().editor;
+    let at = editor.path_points(id)[1];
+    let at = spot(&h, at);
+    h.click_at(at);
+    assert!(text(&h).contains("2 of 3"), "{}", text(&h));
+    h.click(Role::CheckBox, "Own width");
+    fill(&mut h, Role::SpinButton, "Width here", "7");
+    let path = h.state.screen.session().editor.path(id).unwrap();
+    let widths: Vec<_> = path.points.iter().map(|point| point.width).collect();
+    assert_eq!(widths, [None, Some(7.0), None]);
+    h.key(Key::Delete);
+    assert_eq!(points(&h), 2);
+    assert_eq!(chosen(&h), [id]);
+    // Nothing is held any more, so the whole path goes.
+    let at = view(&h).center();
+    h.move_to(at);
+    h.key(Key::Delete);
+    assert!(chosen(&h).is_empty());
+    assert!(level(&h).entities.is_empty());
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(points(&h), 3);
+}
+
+#[test]
 fn unsaved_changes_are_asked_about() {
     let folder = Folder::new("unsaved");
     let mut h = open(&folder);

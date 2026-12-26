@@ -64,7 +64,11 @@ impl Model {
         bytes: Vec<u8>,
         other_file: impl Fn(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
-        let mut document = import_gltf_file(&bytes, &other_file).map_err(|e| e.to_string())?;
+        Self::of(import_gltf_file(&bytes, &other_file).map_err(|e| e.to_string())?)
+    }
+
+    /// A model that is in memory already.
+    pub(super) fn of(mut document: GlbDocument) -> Result<Self, String> {
         let mut triangles = Triangles::default();
         for node in &document.nodes {
             let Some(mesh) = node.mesh.and_then(|mesh| document.meshes.get(mesh)) else {
@@ -110,6 +114,15 @@ impl Model {
             rig,
             pieces: None,
             doll,
+        })
+    }
+
+    /// A model that collides like another one.
+    pub(super) fn with_solid(document: GlbDocument, solid: GlbDocument) -> Result<Self, String> {
+        let solid = Self::of(solid)?.solid;
+        Ok(Self {
+            solid,
+            ..Self::to_look_at(document)
         })
     }
 

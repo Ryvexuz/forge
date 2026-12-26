@@ -250,16 +250,30 @@ fn most_in_a_square(cells: &BTreeMap<Cell, usize>, width: i32) -> usize {
     most
 }
 
-/// The first active camera, else a place where players start.
+/// Where an entity of a level is in the world. `entities` are all of them in ascending order.
+pub fn place_of(entities: &[ResolvedEntity], entity: &ResolvedEntity) -> Transform {
+    let find = |id: EntityId| {
+        let index = entities.binary_search_by_key(&id, |entity| entity.id);
+        entities.get(index.ok()?)
+    };
+    let mut at = entity.transform;
+    let mut above = entity.parent.and_then(find);
+    while let Some(parent) = above {
+        at = place(parent.transform, at);
+        above = parent.parent.and_then(find);
+    }
+    at
+}
+
+/// A place where players start, else the first active camera.
 fn start(entities: &[ResolvedEntity]) -> Vec3 {
-    let whole = |entity: &&ResolvedEntity| entity.parent.is_none();
     let camera = |c: &Components| c.camera.as_ref().is_some_and(|camera| camera.active);
     let first = |right: &dyn Fn(&Components) -> bool| {
-        let mut all = entities.iter().filter(whole);
+        let mut all = entities.iter();
         all.find(|entity| right(&entity.components))
     };
     let found = first(&|c| c.spawn.is_some()).or_else(|| first(&camera));
-    found.map_or(Vec3::ZERO, |entity| entity.transform.translation)
+    found.map_or(Vec3::ZERO, |entity| place_of(entities, entity).translation)
 }
 
 /// Where the members of a group are in the world.

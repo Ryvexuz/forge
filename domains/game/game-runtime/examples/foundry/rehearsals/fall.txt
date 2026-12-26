@@ -13,11 +13,11 @@ until 60 "Rivet gun" y < 0.3
 # The body slides on a moment after the blow. Once it lies still, walking does not move it.
 wait 60
 until 120 me speed < 0.1
+note me z
 hold w
-wait 30
-expect me speed < 0.1
-wait 30
-expect me speed < 0.1
+wait 60
+# A machine that comes by may push it a little. On its feet it would be four metres away.
+expect me z > noted - 1
 let go w
 until 460 me down = false
 wait 5

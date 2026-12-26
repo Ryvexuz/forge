@@ -26,6 +26,7 @@ mod net;
 mod package;
 mod paint;
 mod parts;
+mod paths;
 mod plants;
 mod pushes;
 mod quality;

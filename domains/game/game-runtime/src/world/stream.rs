@@ -23,6 +23,7 @@ use live_link::level_document::{
 
 use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
+use super::laid::spawned_as;
 use super::look::is_on_the_way;
 use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
@@ -135,7 +136,7 @@ pub struct Stream {
     pub changed: BTreeSet<EntityId>,
     /// Groups that could not be loaded, and why, each reason once.
     broken: BTreeSet<EntityId>,
-    told: BTreeSet<String>,
+    pub(super) told: BTreeSet<String>,
     pinned: BTreeSet<EntityId>,
     points: BTreeMap<String, (EntityId, LoadPoint)>,
     sources: Vec<Source>,
@@ -338,7 +339,8 @@ impl Stream {
 
 /// The ids of a copy that was spawned.
 fn spawned_ids(document: &LevelDocument, root: EntityId, prefab: &str) -> std::ops::Range<u64> {
-    let count = document.prefabs.get(prefab).map_or(1, |p| p.nodes.len());
+    let prefab = spawned_as(document, prefab);
+    let count = document.prefabs.get(&*prefab).map_or(1, |p| p.nodes.len());
     root..root + count as u64
 }
 
@@ -349,7 +351,7 @@ pub fn copy_of(
     prefab: &str,
 ) -> Result<Vec<ResolvedEntity>, String> {
     let instance = PrefabInstance {
-        prefab: prefab.to_owned(),
+        prefab: spawned_as(document, prefab).into_owned(),
         overrides: BTreeMap::new(),
     };
     let mut next = root;
@@ -358,7 +360,11 @@ pub fn copy_of(
         next
     };
     let group = document.instantiate(&instance, root, &mut child_id, Transform::IDENTITY);
-    group.map_err(|e| e.to_string())
+    let mut group = group.map_err(|e| e.to_string())?;
+    for entity in &mut group {
+        entity.prefab = Some(prefab.to_owned());
+    }
+    Ok(group)
 }
 
 /// What a group needs from files where it stands.
@@ -739,6 +745,9 @@ impl World {
             if let Some(sequence) = &member.sequence {
                 self.restore_sequence(*id, sequence);
             }
+            if let Some(ride) = &member.ride {
+                self.rides.restore(*id, ride);
+            }
             if let Some(goal) = &member.walk {
                 self.walk_restore(*id, goal.clone());
             }
@@ -896,6 +905,7 @@ impl World {
                     let starts = entity.components.sequence.as_ref();
                     self.sequences.kept(id, starts.is_some_and(|s| s.start))
                 },
+                ride: self.rides.kept(id, entity.components.rides.is_some()),
                 tie,
             };
             if member != Member::default() {

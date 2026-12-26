@@ -15,6 +15,7 @@ use live_link::level_document::{
 use navigation::NavMesh;
 
 use super::super::ground::Ground;
+use super::super::laid::{has_paths, lay_things};
 use super::super::map::Cell;
 use super::super::plants::{self, Grove};
 use super::super::solid::lots;
@@ -75,7 +76,8 @@ impl NavPreview {
     }
 
     /// Brings the surfaces up to date with `level`. Large ground is only looked at around `near`.
-    /// `model` gives the triangles of a model of the asset table, once they are read.
+    /// `model` gives the triangles of a model, once they are read: of the asset table, or of what a
+    /// path puts into the level. The ground has to have the roads in it already.
     pub fn update(
         &mut self,
         level: &LevelDocument,
@@ -96,7 +98,17 @@ impl NavPreview {
         if self.sizes.is_empty() {
             return Ok(());
         }
-        let entities = level.resolve().map_err(|e| format!("navigation: {e}"))?;
+        let mut entities = level.resolve().map_err(|e| format!("navigation: {e}"))?;
+        if has_paths(&entities) {
+            let bare = LevelDocument {
+                terrain: level.terrain.clone(),
+                assets: level.assets.clone(),
+                prefabs: level.prefabs.clone(),
+                ..LevelDocument::new("")
+            };
+            let with = lay_things(bare, entities);
+            entities = with.map_err(|e| format!("navigation: {e}"))?.entities;
+        }
         let places = places(&entities);
 
         if level.terrain != self.terrain {

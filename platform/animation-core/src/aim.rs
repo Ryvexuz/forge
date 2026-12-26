@@ -222,6 +222,20 @@ impl Reach {
         Ok(world[self.joints[2]].translation())
     }
 
+    /// How far a place is beyond the straight limb, or 0.
+    pub fn lacks(
+        &self,
+        skeleton: &Skeleton,
+        above: Mat4,
+        pose: &Pose,
+        to: Vec3,
+    ) -> Result<f64, AnimError> {
+        let world = places(skeleton, above, pose)?;
+        let [top, middle, end] = self.joints.map(|joint| world[joint].translation());
+        let limb = (middle - top).length() + (end - middle).length();
+        Ok(((to - top).length() - limb).max(0.0))
+    }
+
     /// Brings the end to a place, or as close as the limb gets. With less than 1 it goes a `part` of
     /// the way. `turn` is how the end is turned, and how much of that counts.
     pub fn place(

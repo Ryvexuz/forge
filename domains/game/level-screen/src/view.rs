@@ -4,7 +4,9 @@
 use foundation::aabb::DAabb3;
 use foundation::mat::DMat4;
 use foundation::vec::DVec3;
-use game_editor::level_edit::{Button, EditError, Keys, MarkOptions, Role, Shapes, Viewport};
+use game_editor::level_edit::{
+    Button, EditError, Keys, MarkOptions, PathMarkKind, Role, Shapes, Viewport,
+};
 use game_editor::session::{Session, kind_of};
 use studio_ui::controls::drag::{self, Carried};
 use studio_ui::controls::menu::context_menu;
@@ -241,8 +243,11 @@ impl ViewPanel {
                     key: Key::Escape,
                     pressed: true,
                     ..
+                } => {
+                    self.held = None;
+                    viewport.escape(&mut session.editor);
                 }
-                | Event::WindowFocused(false) => {
+                Event::WindowFocused(false) => {
                     self.held = None;
                     viewport.cancel(&mut session.editor);
                 }
@@ -349,7 +354,7 @@ impl ViewPanel {
                 Role::Sound => p.accent,
                 Role::Camera | Role::Facing => p.text,
                 Role::Navigation => p.warning,
-                Role::Moving => p.accent,
+                Role::Moving | Role::Path => p.accent,
             };
             pen.lines(&mark.lines, Stroke::new(1.0, color));
         }
@@ -374,6 +379,7 @@ impl ViewPanel {
         }
         self.handles(&pen, session, viewport, p);
         navigation::end_handle(ui, painter, rect, viewport, &session.editor);
+        pen.path(session, viewport, p);
         if let Some(region) = viewport.rectangle() {
             let [least, most] = region.ends().map(|at| outside(rect, at));
             let area = Rect::from_min_max(least, most);
@@ -460,6 +466,43 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    /// What of the selected path can be taken hold of, and where the next point would come.
+    fn path(&self, session: &Session, viewport: &Viewport, p: &Palette) {
+        let bends = viewport.bend_lines(&session.editor);
+        self.lines(&bends, Stroke::new(1.0, p.warning));
+        let edge = Stroke::new(1.0, Color32::from_black_alpha(160));
+        for mark in viewport.path_marks(&session.editor) {
+            let at = outside(self.rect, mark.at);
+            let fill = if mark.held { p.warning } else { p.selection };
+            match mark.kind {
+                PathMarkKind::Point => {
+                    let place = Rect::from_center_size(at, vec2(11.0, 11.0));
+                    self.painter.rect_filled(place, 2.0, fill);
+                    let outside = studio_ui::egui::StrokeKind::Outside;
+                    self.painter.rect_stroke(place, 2.0, edge, outside);
+                }
+                PathMarkKind::Bend => {
+                    self.painter.circle(at, 5.0, fill, edge);
+                }
+                PathMarkKind::Between => {
+                    let back = Color32::from_black_alpha(130);
+                    self.painter.circle(at, 6.0, back, edge);
+                    let line = Stroke::new(1.5, p.text);
+                    for arm in [vec2(3.5, 0.0), vec2(0.0, 3.5)] {
+                        self.painter.line_segment([at - arm, at + arm], line);
+                    }
+                }
+            }
+        }
+        if let Some([from, to]) = viewport.draft(&session.editor, session.shapes()) {
+            self.lines(&[[from, to]], Stroke::new(2.0, p.warning));
+            if let Some(at) = self.view.project(to) {
+                let at = outside(self.rect, at);
+                self.painter.circle(at, 5.0, p.warning, edge);
+            }
+        }
+    }
+
     fn lines(&self, lines: &[[DVec3; 2]], stroke: Stroke) {
         for &[a, b] in lines {
             if let Some(ends) = self.view.project_line(a, b) {

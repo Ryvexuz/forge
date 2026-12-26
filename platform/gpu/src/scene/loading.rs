@@ -4,6 +4,7 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
+use super::decoded::content_of;
 use super::graphs::OWN_MAPS;
 use super::levels;
 use super::model::{COLORED, Model, Part, Picture, maps_of};
@@ -15,7 +16,6 @@ use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -259,7 +259,7 @@ impl ModelLoader {
 
     /// A texture with this picture, whose bytes are all on their way when this returns.
     pub(super) fn picture_now(&self, picture: &Picture, colored: bool) -> wgpu::TextureView {
-        let shared = self.share(picture, colored);
+        let shared = self.share(picture, content_of(picture), colored);
         let made = (shared.made).get_or_init(|| self.upload(picture, colored));
         let pieces: Vec<_> = lock(&made.pieces).drain(..).collect();
         for piece in pieces {
@@ -534,7 +534,8 @@ impl ModelLoader {
             views.push(match picture {
                 Some((i, picture)) => {
                     let shared = pictures.entry((i, colored));
-                    let shared = shared.or_insert_with(|| self.share(picture, colored));
+                    let shared =
+                        shared.or_insert_with(|| self.share(picture, picture.content(), colored));
                     let made = (shared.made).get_or_init(|| self.upload(picture, colored));
                     made.view.clone()
                 }
@@ -575,10 +576,8 @@ impl ModelLoader {
     }
 
     /// What another model has with the same picture, or something new to fill.
-    fn share(&self, picture: &Picture, colored: bool) -> Arc<Shared> {
-        let mut hash = DefaultHasher::new();
-        picture.rgba.hash(&mut hash);
-        let content = (picture.width, picture.height, colored, hash.finish());
+    fn share(&self, picture: &Picture, content: u64, colored: bool) -> Arc<Shared> {
+        let content = (picture.width, picture.height, colored, content);
         let mut known = lock(&self.pictures);
         known.retain(|_, shared| shared.strong_count() > 0);
         if let Some(there) = known.get(&content).and_then(Weak::upgrade) {

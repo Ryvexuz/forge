@@ -28,6 +28,7 @@ mod meet;
 mod minds;
 mod nav;
 mod net;
+mod paths;
 mod plants;
 mod runtime;
 mod sequence;
@@ -57,6 +58,7 @@ pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use minds::{MindHost, Sensed, TaskState};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
 pub use net::{Audience, Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
+pub use paths::{PathHost, PathSpot, RideRequest, Riding};
 pub use plants::{PlantFound, PlantHost};
 pub use runtime::{
     Contact, ContactKind, Event, KeptScript, ReloadReport, ScriptCost, ScriptRuntime,

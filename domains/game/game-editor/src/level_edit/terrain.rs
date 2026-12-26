@@ -282,6 +282,7 @@ impl LevelEditor {
             window: None,
             problem: None,
         });
+        self.moment += 1;
         Ok(())
     }
 
@@ -295,6 +296,7 @@ impl LevelEditor {
     pub fn stroke_to(&mut self, at: [f64; 2], seconds: f64) -> Option<[[f64; 2]; 2]> {
         let stroke = self.stroke.as_mut()?;
         let terrain = self.level.terrain.as_mut()?;
+        self.moment += 1;
         if !(at.iter().all(|v| v.is_finite()) && seconds.is_finite() && seconds > 0.0) {
             return None;
         }
@@ -347,6 +349,7 @@ impl LevelEditor {
 
     pub fn cancel_stroke(&mut self) {
         if let Some(stroke) = self.stroke.take() {
+            self.moment += 1;
             self.level.terrain = Some(stroke.before);
         }
     }
@@ -359,6 +362,7 @@ impl LevelEditor {
         let label = stroke.tool.label();
         // A stroke that never touched the ground is no step.
         let touched = stroke.last.is_some();
+        self.moment += 1;
         let after = self.level.terrain.replace(stroke.before);
         if let Some(problem) = stroke.problem {
             return refused(problem);
@@ -443,68 +447,92 @@ impl LevelEditor {
         &self,
         look: impl FnOnce(&mut TerrainHeightfield, f64) -> R,
     ) -> Option<R> {
-        let mut terrain = self.level.terrain.clone()?;
-        if terrain.file.is_some() {
-            return None;
-        }
-        let size = terrain.size.into();
-        Some(look(terrain.settle(), size))
+        settled(self.level.terrain.as_ref()?, look)
     }
 
-    /// Where `ray` first meets the ground, from above or below. Holes let it through.
+    /// Where `ray` first meets the ground, from above or below. Holes let it through. Roads have
+    /// shaped it.
     pub fn ground_under(&self, ray: DRay) -> Option<DVec3> {
-        self.meet_ground(ray, false)
+        meet_terrain(self.shown_ground().as_deref()?, ray, false)
     }
 
     /// As [`Self::ground_under`] with every hole closed, so that a brush can fill one.
     pub fn brush_under(&self, ray: DRay) -> Option<DVec3> {
-        self.meet_ground(ray, true)
+        meet_terrain(self.shown_ground().as_deref()?, ray, true)
     }
 
-    fn meet_ground(&self, ray: DRay, closed: bool) -> Option<DVec3> {
-        let terrain = self.level.terrain.as_ref()?;
-        let size = terrain.size.into();
-        match (&terrain.land, &terrain.heightfield) {
-            (Some(land), _) => meet_land(land, size, ray, closed),
-            (None, Some(field)) if terrain.stamps.is_empty() => meet(field, size, ray),
-            _ => self.ground(|field, size| meet(field, size, ray))?,
-        }
+    /// Where `ray` first meets the ground as it is without roads.
+    pub fn stored_ground_under(&self, ray: DRay) -> Option<DVec3> {
+        meet_terrain(self.level.terrain.as_ref()?, ray, false)
     }
 
     /// Points on the ground at these `x` and `z`. Outside the terrain they get
     /// the height of its edge.
     pub fn ground_at(&self, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
-        self.ground_on(0, places)
+        ground_on(self.shown_ground().as_deref(), 0, places)
+    }
+
+    /// As [`Self::ground_at`] for the ground as it is without roads.
+    pub fn stored_ground_at(&self, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
+        ground_on(self.level.terrain.as_ref(), 0, places)
     }
 
     /// As [`Self::ground_at`] for places all over the ground. The heights are rough if it is large.
     pub fn rough_ground_at(&self, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
-        self.ground_on(usize::MAX, places)
+        ground_on(self.shown_ground().as_deref(), usize::MAX, places)
     }
+}
 
-    fn ground_on(&self, level: usize, places: impl IntoIterator<Item = [f64; 2]>) -> Vec<DVec3> {
-        let places = places.into_iter();
-        let terrain = self.level.terrain.as_ref();
-        if let Some((terrain, land)) = terrain.and_then(|t| Some((t, t.land.as_ref()?))) {
-            let size = f64::from(terrain.size);
-            let point = |v: f64| (v / size + 0.5) * land.cells() as f64;
-            let level = level.min(land.levels() - 1);
-            return places
-                .map(|[x, z]| {
-                    // A file that cannot be read is said where the ground is drawn.
-                    let height = land.height_on(level, [point(x), point(z)]);
-                    DVec3::new(x, height.unwrap_or(0.0), z)
-                })
-                .collect();
-        }
-        self.ground(|field, size| {
-            let grid = Grid::new(field, size);
-            places
-                .map(|[x, z]| DVec3::new(x, grid.height([x, z]), z))
-                .collect()
-        })
-        .unwrap_or_default()
+/// Looks at small ground with old strokes worked in.
+fn settled<R>(
+    terrain: &Terrain,
+    look: impl FnOnce(&mut TerrainHeightfield, f64) -> R,
+) -> Option<R> {
+    if terrain.file.is_some() {
+        return None;
     }
+    let mut terrain = terrain.clone();
+    let size = terrain.size.into();
+    Some(look(terrain.settle(), size))
+}
+
+fn meet_terrain(terrain: &Terrain, ray: DRay, closed: bool) -> Option<DVec3> {
+    let size = terrain.size.into();
+    match (&terrain.land, &terrain.heightfield) {
+        (Some(land), _) => meet_land(land, size, ray, closed),
+        (None, Some(field)) if terrain.stamps.is_empty() => meet(field, size, ray),
+        _ => settled(terrain, |field, size| meet(field, size, ray))?,
+    }
+}
+
+fn ground_on(
+    terrain: Option<&Terrain>,
+    level: usize,
+    places: impl IntoIterator<Item = [f64; 2]>,
+) -> Vec<DVec3> {
+    let places = places.into_iter();
+    let Some(terrain) = terrain else {
+        return Vec::new();
+    };
+    if let Some(land) = &terrain.land {
+        let size = f64::from(terrain.size);
+        let point = |v: f64| (v / size + 0.5) * land.cells() as f64;
+        let level = level.min(land.levels() - 1);
+        return places
+            .map(|[x, z]| {
+                // A file that cannot be read is said where the ground is drawn.
+                let height = land.height_on(level, [point(x), point(z)]);
+                DVec3::new(x, height.unwrap_or(0.0), z)
+            })
+            .collect();
+    }
+    settled(terrain, |field, size| {
+        let grid = Grid::new(field, size);
+        places
+            .map(|[x, z]| DVec3::new(x, grid.height([x, z]), z))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// A straight slope between two places.

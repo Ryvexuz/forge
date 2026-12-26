@@ -583,6 +583,10 @@ impl Game {
         self.world.step_sequences(&mut self.scripts, STEP);
         self.send_scenes();
         self.lap(&mut lap, "cutscenes");
+        for (id, event) in self.world.step_rides()? {
+            self.scripts.send_event(Some(id), event);
+        }
+        self.lap(&mut lap, "rides");
         let contacts = self.world.simulate()?;
         self.lap(&mut lap, "physics");
         self.step_graphs()?;
@@ -609,6 +613,8 @@ impl Game {
         self.lap(&mut lap, "scripts");
         self.world.step_loose();
         self.lap(&mut lap, "animation");
+        self.world.follow_paths();
+        self.lap(&mut lap, "rides");
         self.world.party.give_up_entities();
         if let Line::Server(server) = &mut self.line {
             server.end_step(&mut self.world, &self.scripts);

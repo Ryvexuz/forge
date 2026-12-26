@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Animation, Components, Content, LevelDocument, Shape, Value};
+use super::{Animation, Components, Content, LevelDocument, Path, Shape, Value};
 
 impl LevelDocument {
     /// Names from the asset table that the world, the ground, a prefab or an entity uses. What is
@@ -75,6 +75,8 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         ragdoll: _,
         parent_joint: _,
         grips: _,
+        path,
+        rides: _,
         sequence,
         tags: _,
         properties,
@@ -95,6 +97,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         let names = [&breakable.inside, &breakable.dust, &breakable.sound];
         out.extend(names.into_iter().flatten().map(String::as_str));
     }
+    out.extend(path.iter().flat_map(Path::assets));
     out.extend(effect.iter().map(|effect| effect.asset.as_str()));
     out.extend(decal.iter().map(|decal| decal.asset.as_str()));
     out.extend(sound.iter().map(|sound| sound.asset.as_str()));
