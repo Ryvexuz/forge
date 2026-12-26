@@ -24,7 +24,7 @@ pub enum Blocks {
 }
 
 /// Red, green, blue and alpha of a pixel from 0 to 1.
-type Pixel = [f32; 4];
+pub type Pixel = [f32; 4];
 
 impl Blocks {
     /// Bytes of a block.
@@ -581,5 +581,5 @@ pub fn ktx2(data: &[u8]) -> Result<Stored, String> {
 }
 
 #[cfg(test)]
-#[path = "blocks_tests.rs"]
+#[path = "read_tests.rs"]
 mod tests;

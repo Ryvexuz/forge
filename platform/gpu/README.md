@@ -520,3 +520,63 @@ A hundred balls. Those of one material in the last column are from a single run:
 
 Pictures go on meanwhile, and each thing changes as soon as its own shaders are there. Things that wear the same with the
 same numbers are drawn together, and others one by one.
+
+## Compressed pictures
+
+Graphics cards read pictures that are compressed in blocks of 4 × 4 pixels as fast as others, and they take a quarter of
+the memory. `SceneRenderer::compress_pictures` gives the renderer a folder for them (`picture_blocks::Store`). Games and
+Studio use `.broadsword/pictures` in the project, or the cache folder of the user where the project is read-only.
+
+| Picture | Kept as |
+|---|---|
+| Colours, also with holes, and glow | BC7 |
+| Roughness, metalness and others with several numbers | BC7 |
+| Occlusion and others of which one channel counts | BC4, an eighth of the memory |
+| Normal maps | BC5, and shaders work out the third number |
+| Normal maps of ground, whose length counts too | BC7 |
+| Skies | BC6H |
+
+The first start shows every picture as it is. Once nobody has asked for one for two seconds, a single thread compresses
+them with all their smaller sizes and writes them down under a sum of their contents. Models change to them while the
+game runs, 2 MB in each frame. Ground, skies, particles and pictures of node materials have them from the next start on.
+Decals share one texture and are 512 pixels wide, so they are compressed at once, in a quicker way.
+
+These stay as they are: sides that are not multiples of 4, fewer than 64 × 64 pixels, pictures that are to be seen pixel
+by pixel, the normals and roughness of decals, and everything on cards without BC. The folder holds up to 2 GB, and what
+was not used for longest goes first. At most 256 MB wait in memory; what is beyond that has its turn at the next start.
+
+The 55 pictures of the two example levels, measured with `cargo run --release -p picture-blocks --example blocks_cost`:
+
+| | 2048 × 2048 with all sizes | Mean, worst |
+|---|---|---|
+| Colours | 0.29 s on one thread | 43.7 dB, 33.2 |
+| Colours, the quick way of decals | 0.07 s on six threads | 42.0 dB, 32.0 |
+| Roughness and metalness | 0.68 s | 39.0 dB, 31.4 |
+| One channel | 0.19 s | 43.3 dB, 38.6 |
+| Normal maps | 0.47 s | 36.4 dB, 30.5, or 1.6 degrees |
+
+The levels on a Radeon 740M that shares its memory with the processor, while other programs were compiling. Memory is
+what the renderer has given out. A start is the whole program with one picture, the median of eight runs, or of four for
+the second start. Single runs were between 1.7 and 8.6 seconds in the Foundry and between 3.0 and 29 in the wood, with
+and without compressed pictures, so these differences say little:
+
+| | Foundry before | Foundry | Wood before | Wood |
+|---|---|---|---|---|
+| Memory after the first start | 303 MB | 217 MB, 5 s after the first image | 221 MB | 166 MB |
+| Memory from the second start on | 303 MB | 209 MB | 221 MB | 161 MB |
+| GPU at 1920 × 1080 | 14.0 to 15.5 ms | 13.6 to 14.7 ms | 31.5 to 32.4 ms | 30.5 to 30.7 ms |
+| First start | 2.4 s | 2.5 s | 4.0 s | 4.7 s |
+| Second start | | 2.8 s | | 4.6 s |
+
+The images differ by 0.7 of 255 on average in the Foundry (44.7 dB) and by 0.5 in the wood (43.4 dB).
+
+| | Colours | When | Large pictures |
+|---|---|---|---|
+| Here | BC7 | In the background while the picture shows | Whole |
+| [Unreal](https://docs.unrealengine.com/4.27/RenderingAndGraphics/Textures/TextureCompressionSettings) | BC1 or BC3, BC7 if asked for | At import | [Only the sizes in view](https://dev.epicgames.com/documentation/en-us/unreal-engine/streaming-virtual-texturing-in-unreal-engine) |
+| [Unity](https://docs.unity3d.com/2023.2/Documentation/Manual/texture-compression-formats.html) | BC1 or BC3, BC7 if asked for | At import | |
+| [Godot](https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/importing_images.html) | BC1 or BC3, BC7 if asked for | At import | |
+
+BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: loading only the sizes
+that are in view, packages that bring their compressed pictures along, and skipping the reading of a PNG or JPEG whose
+compressed picture is there.

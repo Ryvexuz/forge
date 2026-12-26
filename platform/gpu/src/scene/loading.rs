@@ -4,18 +4,20 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
-use super::decoded::content_of;
+use super::decoded::sum_of;
 use super::graphs::OWN_MAPS;
 use super::levels;
-use super::model::{COLORED, Model, Part, Picture, maps_of};
-use super::models::{Bending, Job, Look, Shelved, key_of, pack_finish, solids};
+use super::model::{KINDS, Model, Part, Picture, maps_of};
+use super::models::{Bending, Bound, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pieces::{self, Fine};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
 use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
+use picture_blocks::{Care, Kind, Packed, Store, Sum};
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -24,20 +26,39 @@ const PIECE: usize = 2 << 20;
 
 type Samplers = Arc<Mutex<BTreeMap<[u8; 6], wgpu::Sampler>>>;
 
-/// Names what is in a texture: size, whether its colours are sRGB, and a hash of the pixels. How
-/// it is filtered and repeated belongs to samplers, so that makes no difference.
-type Content = (u32, u32, bool, u64);
+/// Names what is in a texture. How it is filtered and repeated belongs to samplers, so that makes
+/// no difference.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Content {
+    /// Pixels as they are, and whether their colours are sRGB.
+    Plain(bool, Sum),
+    Packed(Kind, Sum),
+}
 
 type Pictures = Arc<Mutex<BTreeMap<Content, Weak<Shared>>>>;
+
+/// Pictures that were compressed in the background, for models that show them as they are so far.
+type Ready = Arc<Mutex<VecDeque<(Weak<Shared>, Packed)>>>;
+
+/// A compressed picture on its way to the card, a few rows in each frame.
+pub(super) struct Coming {
+    shared: Weak<Shared>,
+    packed: Packed,
+    texture: wgpu::Texture,
+    /// How many pieces of it are there.
+    sent: usize,
+}
 
 /// A texture for all models with the same picture. It is there as long as one of them is.
 #[derive(Default)]
 pub(super) struct Shared {
     made: OnceLock<Made>,
+    /// Whether a compressed one has taken the place of the first.
+    changed: AtomicBool,
 }
 
 struct Made {
-    view: wgpu::TextureView,
+    view: Mutex<wgpu::TextureView>,
     /// What the card has yet to copy. Whichever model is taken first sends it.
     pieces: Mutex<VecDeque<Piece>>,
 }
@@ -70,6 +91,9 @@ pub struct ModelLoader {
     pipelines: ModelPipelines,
     samplers: Samplers,
     pictures: Pictures,
+    /// Pictures are compressed if there is one.
+    store: Option<Arc<Store>>,
+    ready: Ready,
     white: wgpu::TextureView,
     /// For [`Fine`].
     pub(super) fine_layout: wgpu::BindGroupLayout,
@@ -179,28 +203,44 @@ enum Cargo<'a> {
     Rows(&'a wgpu::Texture, u32, &'a [u8]),
     /// Makes the smaller levels.
     Halve(&'a wgpu::Texture),
+    /// Whole rows of the blocks of a level, from this one on.
+    Blocks(&'a wgpu::Texture, u32, u32, &'a [u8]),
+}
+
+/// Bytes between two rows of a picture on the way. The card wants them in multiples of 256.
+fn pitch(row: usize) -> usize {
+    row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
 }
 
 impl Cargo<'_> {
     /// The bytes the card has to go through.
     fn cost(&self) -> usize {
         match self {
-            Self::Bytes(_, _, bytes) | Self::Rows(_, _, bytes) => bytes.len(),
+            Self::Bytes(_, _, bytes) | Self::Rows(_, _, bytes) | Self::Blocks(.., bytes) => {
+                bytes.len()
+            }
             Self::Halve(texture) => (texture.width() as usize * texture.height() as usize * 4) / 3,
         }
     }
 
-    /// Bytes between two rows on the way. The card wants them in multiples of 256.
-    fn pitch(texture: &wgpu::Texture) -> usize {
-        (texture.width() as usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
+    /// Bytes in a row of pixels or blocks.
+    fn row(&self) -> usize {
+        match self {
+            Self::Rows(texture, ..) => texture.width() as usize * 4,
+            Self::Blocks(texture, level, ..) => {
+                let block = texture.format().block_copy_size(None).unwrap_or(16) as usize;
+                (texture.width() >> level).max(1).div_ceil(4) as usize * block
+            }
+            Self::Bytes(..) | Self::Halve(_) => 1,
+        }
     }
 
     /// The room it takes on the way.
     fn room(&self) -> usize {
         match self {
             Self::Bytes(_, _, bytes) => bytes.len(),
-            Self::Rows(texture, _, bytes) => {
-                bytes.len() / (texture.width() as usize * 4) * Self::pitch(texture)
+            Self::Rows(_, _, bytes) | Self::Blocks(.., bytes) => {
+                bytes.len() / self.row() * pitch(self.row())
             }
             Self::Halve(_) => 0,
         }
@@ -235,6 +275,8 @@ impl ModelLoader {
             pipelines,
             samplers: Samplers::default(),
             pictures: Pictures::default(),
+            store: None,
+            ready: Ready::default(),
             white,
             fine_layout: pieces::model_layout(&ctx.device),
             anisotropy,
@@ -257,15 +299,179 @@ impl ModelLoader {
         &self.white
     }
 
+    /// Compresses pictures from now on, unless the card cannot read such ones, and keeps them in
+    /// this store.
+    pub(super) fn keep_in(&mut self, store: Option<Arc<Store>>) {
+        let able = wgpu::Features::TEXTURE_COMPRESSION_BC;
+        self.store = store.filter(|_| self.ctx.features.contains(able));
+    }
+
     /// A texture with this picture, whose bytes are all on their way when this returns.
-    pub(super) fn picture_now(&self, picture: &Picture, colored: bool) -> wgpu::TextureView {
-        let shared = self.share(picture, content_of(picture), colored);
-        let made = (shared.made).get_or_init(|| self.upload(picture, colored));
+    pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> wgpu::TextureView {
+        let content = self.content(picture, |kind| sum_of(picture, kind), kind, false);
+        let shared = self.share(content);
+        let made = self.fill(&shared, content, picture);
+        self.send(made);
+        lock(&made.view).clone()
+    }
+
+    /// The same for light, one color for each pixel. `None` if it is not to be compressed, or if
+    /// that is done in the background, for the next start.
+    pub(super) fn light_now(
+        &self,
+        (width, height): (u32, u32),
+        pixels: &[[f32; 3]],
+    ) -> Option<wgpu::TextureView> {
+        let store = self.store.as_ref()?;
+        if !picture_blocks::fits(width, height) {
+            return None;
+        }
+        let sum = Sum::of(width, height, Kind::Light, cast_slice(pixels));
+        let Some(packed) = store.get(sum) else {
+            let pixels = pixels.to_vec();
+            let work = move || picture_blocks::pack_light(width, height, &pixels);
+            store.later(sum, bytes_of(width, height, 12), work, drop);
+            return None;
+        };
+        let made = self.upload_packed(&packed);
+        self.send(&made);
+        Some(lock(&made.view).clone())
+    }
+
+    /// A compressed picture for somebody who cannot do with it as it is until that is done.
+    pub(super) fn packed(&self, picture: &Picture, kind: Kind) -> Packed {
+        let (size, rgba) = ((picture.width, picture.height), &picture.rgba);
+        match &self.store {
+            Some(store) => store.picture(Sum::of(size.0, size.1, kind, rgba), size, rgba, kind),
+            None => picture_blocks::pack(size.0, size.1, rgba, kind, Care::Quick),
+        }
+    }
+
+    /// Has a picture that is shown as it is compressed in the background. [`Self::improve`] takes it
+    /// from there.
+    fn compress_later(
+        &self,
+        store: &Arc<Store>,
+        shared: &Arc<Shared>,
+        content: (Kind, Sum),
+        picture: &Picture,
+    ) {
+        let (kind, sum) = content;
+        let (width, height, rgba) = (picture.width, picture.height, picture.rgba.clone());
+        let work = move || picture_blocks::pack(width, height, &rgba, kind, Care::Good);
+        // Neither the card nor a model stays because of this.
+        let (shared, ready) = (Arc::downgrade(shared), Arc::downgrade(&self.ready));
+        store.later(sum, bytes_of(width, height, 4), work, move |packed| {
+            if let Some(ready) = ready.upgrade()
+                && shared.strong_count() > 0
+            {
+                lock(&ready).push_back((shared, packed));
+            }
+        });
+    }
+
+    /// Sends some of the pictures that were compressed in the background. Returns whether one of
+    /// them is complete, so that what shows it has to be bound anew, see [`Self::renew`].
+    pub(super) fn improve(&self, coming: &mut Option<Coming>) -> bool {
+        if coming
+            .as_ref()
+            .is_some_and(|it| it.shared.strong_count() == 0)
+        {
+            *coming = None;
+        }
+        if coming.is_none() {
+            let next = std::iter::from_fn(|| lock(&self.ready).pop_front())
+                .find(|(shared, _)| shared.strong_count() > 0);
+            *coming = next.map(|(shared, packed)| Coming {
+                shared,
+                texture: self.room_for(&packed),
+                packed,
+                sent: 0,
+            });
+        }
+        let Some(it) = coming else { return false };
+        let cargo = blocks_of(&it.texture, &it.packed);
+        // About as much as a frame can take without being late.
+        let mut bytes = 0;
+        let some = cargo[it.sent..].iter().take_while(|cargo| {
+            let first = bytes == 0;
+            bytes += cargo.cost();
+            first || bytes <= PIECE
+        });
+        let next = it.sent + some.count();
+        for piece in self.pack(&cargo[it.sent..next]) {
+            crate::submit(&self.ctx.queue, Some(piece.commands));
+        }
+        it.sent = next;
+        if next < cargo.len() {
+            return false;
+        }
+        if let Some(shared) = it.shared.upgrade()
+            && let Some(made) = shared.made.get()
+        {
+            *lock(&made.view) = it.texture.create_view(&Default::default());
+            shared.changed.store(true, Ordering::Release);
+        }
+        *coming = None;
+        true
+    }
+
+    /// Binds the pictures of a material anew if one has changed since. Returns whether it has.
+    pub(super) fn renew(&self, look: &mut Look) -> bool {
+        let same = look
+            .wears
+            .iter()
+            .map(has_changed)
+            .eq(look.bound.changed.iter().copied());
+        if !same {
+            look.bound = self.bound(&look.finish, &look.wears, &look.ways, look.cut);
+        }
+        !same
+    }
+
+    /// Binds the pictures of a material as they are now.
+    fn bound(
+        &self,
+        finish: &wgpu::Buffer,
+        wears: &[Option<Arc<Shared>>],
+        ways: &[wgpu::Sampler],
+        cut: bool,
+    ) -> Bound {
+        // First, so that one that changes meanwhile is bound once more rather than never.
+        let changed = wears.iter().map(has_changed).collect();
+        let view = |shared: &Option<Arc<Shared>>| {
+            let made = shared.as_ref().and_then(|shared| shared.made.get());
+            made.map_or_else(|| self.white.clone(), |made| lock(&made.view).clone())
+        };
+        let views: Vec<_> = wears.iter().map(view).collect();
+        let device = &self.ctx.device;
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let mut all = vec![finish.as_entire_binding()];
+        all.extend(views.iter().map(TextureView));
+        all.extend(ways.iter().map(Sampler));
+        Bound {
+            changed,
+            group: bind(device, "finish", &self.layouts.finish, &all),
+            holes: cut.then(|| {
+                let holes = [all[0].clone(), all[1].clone(), all[1 + views.len()].clone()];
+                bind(device, "holes", &self.layouts.holes, &holes)
+            }),
+            maps: std::iter::zip(views.iter().cloned(), ways.iter().cloned())
+                .take(OWN_MAPS)
+                .collect(),
+        }
+    }
+
+    pub(super) const fn compresses(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Submits all that the card has yet to copy of a picture.
+    fn send(&self, made: &Made) {
         let pieces: Vec<_> = lock(&made.pieces).drain(..).collect();
         for piece in pieces {
             crate::submit(&self.ctx.queue, Some(piece.commands));
         }
-        made.view.clone()
     }
 
     /// How many textures the models have between them.
@@ -326,11 +532,12 @@ impl ModelLoader {
         };
 
         let used: BTreeSet<usize> = model.parts.iter().map(|part| part.material).collect();
+        let uses = uses(model, &used);
         let mut pictures = BTreeMap::new();
         let materials: Vec<_> = (0..model.materials.len())
             .map(|i| {
                 used.contains(&i)
-                    .then(|| self.look(model, i, &mut pictures))
+                    .then(|| self.look(model, i, &uses, &mut pictures))
             })
             .collect();
         for part in &model.parts {
@@ -427,7 +634,7 @@ impl ModelLoader {
                 levels,
                 traced,
                 materials,
-                pictures: pictures.into_values().collect(),
+                pictures: pictures.into_values().map(|(_, shared)| shared).collect(),
                 rest: model.rest.clone(),
                 weights: model.weights,
                 bending: bending.map(|[skin, deltas, places]| Bending {
@@ -469,6 +676,31 @@ impl ModelLoader {
             let mut view = (way.slice(..).get_mapped_range_mut()).expect("the buffer is mapped");
             let mut at = 0;
             for cargo in now {
+                let row = cargo.row();
+                let pitch = pitch(row);
+                // Copies rows to the way, and says how they get from there into a level.
+                let mut send = |bytes: &[u8], (texture, level): (&wgpu::Texture, u32), y, size| {
+                    for (i, texels) in bytes.chunks_exact(row).enumerate() {
+                        let start = at + i * pitch;
+                        view.slice(start..start + row).copy_from_slice(texels);
+                    }
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &way,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: at as u64,
+                                bytes_per_row: Some(pitch as u32),
+                                rows_per_image: None,
+                            },
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            mip_level: level,
+                            origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                            ..texture.as_image_copy()
+                        },
+                        size,
+                    );
+                };
                 match cargo {
                     Cargo::Bytes(to, start, bytes) => {
                         view.slice(at..at + bytes.len()).copy_from_slice(bytes);
@@ -476,30 +708,14 @@ impl ModelLoader {
                         encoder.copy_buffer_to_buffer(&way, at as u64, to, *start, size);
                     }
                     Cargo::Rows(to, first, bytes) => {
-                        let (row, pitch) = (to.width() as usize * 4, Cargo::pitch(to));
-                        for (i, texels) in bytes.chunks_exact(row).enumerate() {
-                            let start = at + i * pitch;
-                            view.slice(start..start + row).copy_from_slice(texels);
-                        }
-                        encoder.copy_buffer_to_texture(
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &way,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset: at as u64,
-                                    bytes_per_row: Some(pitch as u32),
-                                    rows_per_image: None,
-                                },
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: *first,
-                                    z: 0,
-                                },
-                                ..to.as_image_copy()
-                            },
-                            extent(to.width(), (bytes.len() / row) as u32, 1),
-                        );
+                        let size = extent(to.width(), (bytes.len() / row) as u32, 1);
+                        send(bytes, (to, 0), *first, size);
+                    }
+                    Cargo::Blocks(to, level, first, bytes) => {
+                        // Also beyond the edge of a level that is not made of whole blocks.
+                        let wide = (to.width() >> level).max(1).next_multiple_of(4);
+                        let size = extent(wide, (bytes.len() / row) as u32 * 4, 1);
+                        send(bytes, (to, *level), first * 4, size);
                     }
                     Cargo::Halve(texture) => {
                         (self.pipelines).halve(&self.ctx, &self.layouts, &mut encoder, texture);
@@ -521,63 +737,69 @@ impl ModelLoader {
         &self,
         model: &Model,
         index: usize,
-        pictures: &mut BTreeMap<(usize, bool), Arc<Shared>>,
+        uses: &Uses,
+        pictures: &mut BTreeMap<(usize, bool), (Content, Arc<Shared>)>,
     ) -> Look {
         let device = &self.ctx.device;
         let material = &model.materials[index];
         let maps = maps_of(material);
-        let mut views = Vec::new();
+        let mut wears = Vec::new();
         let mut ways = Vec::new();
-        for (map, colored) in maps.iter().zip(COLORED) {
+        for (map, kind) in maps.iter().zip(KINDS) {
             let image = map.and_then(|m| model.textures[m.index]);
             let picture = image.and_then(|i| Some((i, model.images[i].as_ref()?)));
-            views.push(match picture {
-                Some((i, picture)) => {
-                    let shared = pictures.entry((i, colored));
-                    let shared =
-                        shared.or_insert_with(|| self.share(picture, picture.content(), colored));
-                    let made = (shared.made).get_or_init(|| self.upload(picture, colored));
-                    made.view.clone()
-                }
-                None => self.white.clone(),
-            });
+            wears.push(picture.map(|(i, picture)| {
+                let key = (i, kind == Kind::Color);
+                let (content, shared) = pictures.entry(key).or_insert_with(|| {
+                    let (kind, exact) = uses[&key];
+                    let content = self.content(picture, |kind| picture.sum(kind), kind, exact);
+                    (content, self.share(content))
+                });
+                self.fill(shared, *content, picture);
+                shared.clone()
+            }));
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
             ways.push(self.sampler(way));
         }
         let (packed, features) = pack_finish(material, model.flat);
-        let uniform = device.create_buffer_init(&BufferInitDescriptor {
+        let finish = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("finish"),
             contents: cast_slice(&packed),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        use wgpu::BindingResource::{Sampler, TextureView};
-        let mut all = vec![uniform.as_entire_binding()];
-        all.extend(views.iter().map(TextureView));
-        all.extend(ways.iter().map(Sampler));
         let cut = material.alpha_mode == GlbAlphaMode::Mask;
         Look {
             features,
-            maps: std::iter::zip(views.iter().cloned(), ways.iter().cloned())
-                .take(OWN_MAPS)
-                .collect(),
-            finish: uniform.clone(),
             cut,
             blended: material.alpha_mode == GlbAlphaMode::Blend,
             both_sides: material.double_sided,
             glows: material.emissive_texture.is_none()
                 && material.emissive_strength > 0.0
                 && material.emissive_factor.iter().any(|c| *c > 0.0),
-            group: bind(device, "finish", &self.layouts.finish, &all),
-            holes: cut.then(|| {
-                let holes = [all[0].clone(), all[1].clone(), all[1 + views.len()].clone()];
-                bind(device, "holes", &self.layouts.holes, &holes)
-            }),
+            bound: self.bound(&finish, &wears, &ways, cut),
+            finish,
+            wears,
+            ways,
         }
     }
 
+    /// How a picture is kept. If it is `exact`, its pixels are to be seen one by one.
+    fn content(
+        &self,
+        picture: &Picture,
+        sum: impl Fn(Kind) -> Sum,
+        kind: Kind,
+        exact: bool,
+    ) -> Content {
+        if self.compresses() && !exact && picture_blocks::fits(picture.width, picture.height) {
+            return Content::Packed(kind, sum(kind));
+        }
+        let colored = kind == Kind::Color;
+        Content::Plain(colored, sum(if colored { kind } else { Kind::Numbers }))
+    }
+
     /// What another model has with the same picture, or something new to fill.
-    fn share(&self, picture: &Picture, content: u64, colored: bool) -> Arc<Shared> {
-        let content = (picture.width, picture.height, colored, content);
+    fn share(&self, content: Content) -> Arc<Shared> {
         let mut known = lock(&self.pictures);
         known.retain(|_, shared| shared.strong_count() > 0);
         if let Some(there) = known.get(&content).and_then(Weak::upgrade) {
@@ -586,6 +808,24 @@ impl ModelLoader {
         let new = Arc::default();
         known.insert(content, Arc::downgrade(&new));
         new
+    }
+
+    /// Puts a picture into its texture unless it is there: compressed if the store has it like that,
+    /// and otherwise as it is, while it is compressed in the background.
+    fn fill<'a>(&self, shared: &'a Arc<Shared>, content: Content, picture: &Picture) -> &'a Made {
+        shared.made.get_or_init(|| {
+            let (kind, sum) = match content {
+                Content::Plain(colored, _) => return self.upload(picture, colored),
+                Content::Packed(kind, sum) => (kind, sum),
+            };
+            if let Some(store) = &self.store {
+                if let Some(packed) = store.get(sum) {
+                    return self.upload_packed(&packed);
+                }
+                self.compress_later(store, shared, (kind, sum), picture);
+            }
+            self.upload(picture, kind == Kind::Color)
+        })
     }
 
     fn upload(&self, picture: &Picture, colored: bool) -> Made {
@@ -597,16 +837,42 @@ impl ModelLoader {
         let size = (picture.width, picture.height);
         let made = ModelPipelines::picture(&self.ctx.device, size, format);
         let row = made.width() as usize * 4;
-        let rows = (PIECE / Cargo::pitch(&made)).max(1);
+        let rows = (PIECE / pitch(row)).max(1);
         let chunks = picture.rgba.chunks(rows * row).enumerate();
         let mut cargo: Vec<Cargo> = chunks
             .map(|(i, bytes)| Cargo::Rows(&made, (i * rows) as u32, bytes))
             .collect();
         cargo.push(Cargo::Halve(&made));
         Made {
-            view: made.create_view(&Default::default()),
+            view: Mutex::new(made.create_view(&Default::default())),
             pieces: Mutex::new(self.pack(&cargo)),
         }
+    }
+
+    fn upload_packed(&self, packed: &Packed) -> Made {
+        let made = self.room_for(packed);
+        Made {
+            view: Mutex::new(made.create_view(&Default::default())),
+            pieces: Mutex::new(self.pack(&blocks_of(&made, packed))),
+        }
+    }
+
+    /// An empty texture for a compressed picture.
+    fn room_for(&self, packed: &Packed) -> wgpu::Texture {
+        use wgpu::TextureFormat as Format;
+        let format = match packed.kind {
+            Kind::Color => Format::Bc7RgbaUnormSrgb,
+            Kind::Numbers => Format::Bc7RgbaUnorm,
+            Kind::Single => Format::Bc4RUnorm,
+            Kind::Relief => Format::Bc5RgUnorm,
+            Kind::Light => Format::Bc6hRgbUfloat,
+        };
+        let size = extent(packed.width, packed.height, 1);
+        let levels = packed.levels.len() as u32;
+        self.ctx.device.create_texture(&wgpu::TextureDescriptor {
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            ..texture("compressed picture", size, format, levels)
+        })
     }
 
     pub(super) fn sampler(&self, way: GlbSampler) -> wgpu::Sampler {
@@ -651,4 +917,54 @@ impl ModelLoader {
         let mut known = lock(&self.samplers);
         known.entry(key).or_insert_with(make).clone()
     }
+}
+
+/// Everything the card has to copy of a compressed picture.
+fn blocks_of<'a>(to: &'a wgpu::Texture, packed: &'a Packed) -> Vec<Cargo<'a>> {
+    let mut cargo = Vec::new();
+    for (level, bytes) in (0..).zip(&packed.levels) {
+        let row = Cargo::Blocks(to, level, 0, bytes).row();
+        let rows = (PIECE / pitch(row)).max(1);
+        for (i, bytes) in bytes.chunks(rows * row).enumerate() {
+            cargo.push(Cargo::Blocks(to, level, (i * rows) as u32, bytes));
+        }
+    }
+    cargo
+}
+
+/// The memory that this many pixels take.
+const fn bytes_of(width: u32, height: u32, each: usize) -> usize {
+    width as usize * height as usize * each
+}
+
+fn has_changed(shared: &Option<Arc<Shared>>) -> bool {
+    let changed = |shared: &Arc<Shared>| shared.changed.load(Ordering::Acquire);
+    shared.as_ref().is_some_and(changed)
+}
+
+/// For each image of a model, once for colours and once for everything else, what to keep it as,
+/// and whether its pixels are to be seen one by one.
+type Uses = BTreeMap<(usize, bool), (Kind, bool)>;
+
+fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
+    let mut out = Uses::new();
+    for &material in materials {
+        for (map, kind) in maps_of(&model.materials[material]).iter().zip(KINDS) {
+            let Some(map) = map else { continue };
+            let Some(image) = model.textures[map.index] else {
+                continue;
+            };
+            let way = model.samplers[map.index];
+            let exact = way.nearest_mag || way.nearest_min;
+            let known = out
+                .entry((image, kind == Kind::Color))
+                .or_insert((kind, exact));
+            if known.0 != kind {
+                // One picture for several things, such as occlusion beside roughness.
+                known.0 = Kind::Numbers;
+            }
+            known.1 |= exact;
+        }
+    }
+    out
 }

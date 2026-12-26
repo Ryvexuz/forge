@@ -14,6 +14,7 @@ use super::{Placed, renderer::extent};
 use crate::GpuContext;
 use bytemuck::cast_slice;
 use materials::{As, Average, Blend, Compiled, Fault, MAX_ROWS, Sides, Wrap, literal};
+use picture_blocks::Kind;
 use scene::gltf::{GlbMaterial, GlbSampler, GlbWrap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -653,6 +654,11 @@ impl Graphs {
         loader.pipelines().keep_graphs(&used);
     }
 
+    /// Forgets what is bound, because pictures of materials have changed.
+    pub(super) fn unbind(&mut self) {
+        self.groups.clear();
+    }
+
     /// Begins a frame. With `waits` everything that is missing gets compiled right away.
     pub(super) fn begin(&mut self, ctx: &Arc<GpuContext>, loader: &ModelLoader, waits: bool) {
         self.waits = waits;
@@ -888,7 +894,11 @@ impl Graphs {
             loader.white().clone(),
             loader.sampler(GlbSampler::default()),
         );
-        let given = if own.is_some() { &look.maps[..] } else { &[] };
+        let given = if own.is_some() {
+            &look.bound.maps[..]
+        } else {
+            &[]
+        };
         let mut maps: Vec<&(wgpu::TextureView, wgpu::Sampler)> = given.iter().collect();
         maps.resize(OWN_MAPS, &usual);
         maps.extend(&version.pictures);
@@ -1021,7 +1031,14 @@ impl ModelLoader {
             .check(limit)
             .map_err(crate::GpuError::InvalidInput)?;
         guarded(self.context(), || GraphPicture {
-            view: self.picture_now(picture, shows == As::Color),
+            view: self.picture_now(
+                picture,
+                match shows {
+                    As::Color => Kind::Color,
+                    As::Data => Kind::Numbers,
+                    As::Relief => Kind::Relief,
+                },
+            ),
             mean: whole(picture, shows == As::Color),
         })
     }

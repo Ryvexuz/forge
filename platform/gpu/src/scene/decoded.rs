@@ -1,8 +1,7 @@
 //! Pictures of models once they are decoded. Several models can come with the very same picture, such
 //! as all pieces of a road, and that is decoded once.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash as _, Hasher as _};
+use picture_blocks::{Kind, Sum};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use super::model::{Picture, decode_picture};
@@ -15,7 +14,8 @@ const KEPT: usize = 128 << 20;
 #[derive(Debug)]
 pub(super) struct Decoded {
     picture: Picture,
-    hash: OnceLock<u64>,
+    /// For each [`Kind`].
+    sums: [OnceLock<Sum>; 5],
 }
 
 impl std::ops::Deref for Decoded {
@@ -30,21 +30,19 @@ impl Decoded {
     pub fn new(picture: Picture) -> Self {
         Self {
             picture,
-            hash: OnceLock::new(),
+            sums: Default::default(),
         }
     }
 
-    /// See [`content_of`].
-    pub fn content(&self) -> u64 {
-        *self.hash.get_or_init(|| content_of(&self.picture))
+    /// See [`sum_of`].
+    pub fn sum(&self, kind: Kind) -> Sum {
+        *self.sums[kind as usize].get_or_init(|| sum_of(&self.picture, kind))
     }
 }
 
-/// A number that is another one for other pixels.
-pub(super) fn content_of(picture: &Picture) -> u64 {
-    let mut hash = DefaultHasher::new();
-    picture.rgba.hash(&mut hash);
-    hash.finish()
+/// What tells a picture that is used for this apart from others.
+pub(super) fn sum_of(picture: &Picture, kind: Kind) -> Sum {
+    Sum::of(picture.width, picture.height, kind, &picture.rgba)
 }
 
 type Slot = Arc<OnceLock<Result<Arc<Decoded>, String>>>;
@@ -109,7 +107,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &decoded(&other).unwrap()));
         let alone = decoded(&dark).unwrap();
         assert!(!Arc::ptr_eq(&alone, &decoded(&dark).unwrap()));
-        assert_ne!(first.content(), alone.content());
+        assert_ne!(first.sum(Kind::Color), alone.sum(Kind::Color));
         let slot = |shade| {
             let file = picture(shade);
             let slot = Slot::default();

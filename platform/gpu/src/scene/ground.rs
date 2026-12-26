@@ -2,6 +2,7 @@
 //! that come in tiles.
 use super::describe::is_finite;
 use super::light::View;
+use super::loading::ModelLoader;
 use super::model::Picture;
 use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage};
 use super::renderer::{bind, extent, texture};
@@ -13,6 +14,7 @@ use super::wide::{
 use super::{Vec3, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use picture_blocks::Kind;
 use std::ops::Range;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -837,10 +839,10 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         ground: &Ground,
     ) -> GroundId {
-        let shelved = self.shelve(ctx, layouts, pictures, ground);
+        let shelved = self.shelve(ctx, layouts, loader, ground);
         self.store(shelved)
     }
 
@@ -865,11 +867,11 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         id: GroundId,
         ground: &Ground,
     ) {
-        let shelved = self.shelve(ctx, layouts, pictures, ground);
+        let shelved = self.shelve(ctx, layouts, loader, ground);
         self.slots[id.slot as usize].ground = Some(shelved);
     }
 
@@ -885,18 +887,18 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         ground: &WideGround,
     ) -> GroundId {
         let device = &ctx.device;
         self.wide
-            .need(|s| GroundPipelines::new(device, layouts, pictures.light(), (true, s)));
+            .need(|s| GroundPipelines::new(device, layouts, loader.pipelines().light(), (true, s)));
         let cells = ground.tiles * WIDE_TILE;
         let mut shape = Shape::new(ground.center, ground.size, [cells + 1; 2]);
         shape.measure_tiles(ground.tiles, ground.spans);
         let last = (levels_of(ground.tiles) - 1) as f32;
         let traits = [last, ground.tiles as f32];
-        let cover = self.cover(ctx, layouts, pictures, ground.layers);
+        let cover = self.cover(ctx, loader, ground.layers);
         let mixed = ground.layers.len() > 1;
         let land = cover.land(&shape, mixed, traits);
         let tiles = Tiles::new(ground);
@@ -1050,13 +1052,14 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         ground: &Ground,
     ) -> Shelved {
         let device = &ctx.device;
-        self.grid
-            .need(|s| GroundPipelines::new(device, layouts, pictures.light(), (false, s)));
-        let cover = self.cover(ctx, layouts, pictures, ground.layers);
+        self.grid.need(|s| {
+            GroundPipelines::new(device, layouts, loader.pipelines().light(), (false, s))
+        });
+        let cover = self.cover(ctx, loader, ground.layers);
         self.changes += 1;
 
         let field = Field::new(ground);
@@ -1157,14 +1160,7 @@ impl Grounds {
     }
 
     /// Uploads the pictures of layers.
-    fn cover(
-        &mut self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        pictures: &ModelPipelines,
-        layers: &[GroundLayer],
-    ) -> Cover {
-        use wgpu::TextureFormat as Format;
+    fn cover(&mut self, ctx: &GpuContext, loader: &ModelLoader, layers: &[GroundLayer]) -> Cover {
         let device = &ctx.device;
         let tools = self.tools.get_or_insert_with(|| Tools {
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1172,7 +1168,7 @@ impl Grounds {
                 contents: cast_slice(&piece_indices()),
                 usage: wgpu::BufferUsages::INDEX,
             }),
-            white: pictures.upload(ctx, layouts, (1, 1), Format::Rgba8Unorm, &[255; 4]),
+            white: loader.white().clone(),
         });
         let plain = [GroundLayer {
             tint: [0.5; 3],
@@ -1183,10 +1179,10 @@ impl Grounds {
         } else {
             layers
         };
-        let upload = |picture: Option<&Picture>, format| {
+        let upload = |picture: Option<&Picture>, kind| {
             picture.map_or_else(
                 || tools.white.clone(),
-                |p| pictures.upload(ctx, layouts, (p.width, p.height), format, &p.rgba),
+                |picture| loader.picture_now(picture, kind),
             )
         };
         let layer = |i: usize| layers.get(i);
@@ -1203,12 +1199,10 @@ impl Grounds {
                     ],
                 })
             }),
-            colors: std::array::from_fn(|i| {
-                upload(layer(i).and_then(|l| l.color), Format::Rgba8UnormSrgb)
-            }),
-            bumps: std::array::from_fn(|i| {
-                upload(layer(i).and_then(|l| l.normal), Format::Rgba8Unorm)
-            }),
+            colors: std::array::from_fn(|i| upload(layer(i).and_then(|l| l.color), Kind::Color)),
+            // How long the normals are where they are mixed says how rough the ground is from
+            // afar, so all three numbers count.
+            bumps: std::array::from_fn(|i| upload(layer(i).and_then(|l| l.normal), Kind::Numbers)),
         }
     }
 
@@ -1364,7 +1358,7 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         spreads: &[Spread],
         encoder: &mut wgpu::CommandEncoder,
     ) {
@@ -1373,7 +1367,7 @@ impl Grounds {
                 && let Body::Grid(ground) = &mut ground.body
             {
                 for texture in std::mem::take(&mut ground.stale) {
-                    pictures.halve(ctx, layouts, encoder, &texture);
+                    loader.pipelines().halve(ctx, layouts, encoder, &texture);
                 }
             }
         }

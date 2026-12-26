@@ -44,6 +44,7 @@ use super::{
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
 use materials::Compiled;
+use picture_blocks::Store;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -924,6 +925,21 @@ impl SceneRenderer {
         loaded.finished().ok_or_else(missing)
     }
 
+    /// Compresses the pictures of models, materials, ground, particles, decals and skies that come
+    /// from now on, and keeps them in this store. They take a quarter of the memory, and what is
+    /// lost is hard to see. `None` leaves them as they are, which is so at first.
+    ///
+    /// Those that the store has are used at once. All others are shown as they are and compressed
+    /// in the background once loading is over. Models then change to the compressed ones, a few
+    /// megabytes in each frame, and everything else has them at the next start. Decals are the
+    /// exception: they have to be alike, and are small enough to be compressed right away.
+    ///
+    /// Pictures stay as they are if their sides are not multiples of 4, if they are small, if they
+    /// are to be seen pixel by pixel, and on cards that cannot read compressed ones.
+    pub fn compress_pictures(&mut self, store: Option<Arc<Store>>) {
+        self.models.loader.keep_in(store);
+    }
+
     /// Makes models ready on other threads, for [`Self::take_model`].
     #[must_use]
     pub fn loader(&self) -> ModelLoader {
@@ -1002,11 +1018,8 @@ impl SceneRenderer {
         self.check()?;
         let limit = self.ctx.limits.max_texture_dimension_2d;
         picture.check(limit).map_err(GpuError::InvalidInput)?;
-        let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
-        let pictures = self.models.pipelines();
-        guarded(&ctx, || {
-            self.particles.add(&ctx, layouts, pictures, picture)
-        })
+        let loader = self.models.loader();
+        guarded(&self.ctx, || self.particles.add(loader, picture))
     }
 
     /// Frees a picture. Its id is never used again, and removing it twice does nothing.
@@ -1016,13 +1029,15 @@ impl SceneRenderer {
 
     /// Uploads a picture for decals and tracks. It takes memory for 512 by 512 texels, up to three
     /// times: for its colour, its light, and its relief together with how rough and metallic it is.
+    /// The first two are compressed if [`Self::compress_pictures`] was called before the first decal.
     pub fn add_decal_picture(
         &mut self,
         picture: &DecalPicture,
     ) -> Result<DecalPictureId, GpuError> {
         self.check()?;
         let ctx = self.ctx.clone();
-        let id = guarded(&ctx, || self.decals.add(&ctx, picture))?;
+        let loader = self.models.loader();
+        let id = guarded(&ctx, || self.decals.add(loader, picture))?;
         // The textures may be others now.
         self.targets = None;
         id.map_err(GpuError::InvalidInput)
@@ -1040,8 +1055,8 @@ impl SceneRenderer {
         let limit = self.ctx.limits.max_texture_dimension_2d;
         ground.check(limit).map_err(GpuError::InvalidInput)?;
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
-        let pictures = self.models.pipelines();
-        guarded(&ctx, || self.grounds.add(&ctx, layouts, pictures, ground))
+        let loader = self.models.loader();
+        guarded(&ctx, || self.grounds.add(&ctx, layouts, loader, ground))
     }
 
     /// Puts another ground in the place of one. Its id stays the same.
@@ -1051,9 +1066,9 @@ impl SceneRenderer {
         let fits = self.grounds.check(id).and_then(|()| ground.check(limit));
         fits.map_err(GpuError::InvalidInput)?;
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
-        let pictures = self.models.pipelines();
+        let loader = self.models.loader();
         guarded(&ctx, || {
-            self.grounds.replace(&ctx, layouts, pictures, id, ground);
+            self.grounds.replace(&ctx, layouts, loader, id, ground);
         })
     }
 
@@ -1068,9 +1083,9 @@ impl SceneRenderer {
         let limit = self.ctx.limits.max_texture_dimension_2d;
         ground.check(limit).map_err(GpuError::InvalidInput)?;
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
-        let pictures = self.models.pipelines();
+        let loader = self.models.loader();
         guarded(&ctx, || {
-            self.grounds.add_wide(&ctx, layouts, pictures, ground)
+            self.grounds.add_wide(&ctx, layouts, loader, ground)
         })
     }
 
@@ -1157,7 +1172,10 @@ impl SceneRenderer {
             panorama.check(limit).map_err(GpuError::InvalidInput)?;
         }
         self.panorama = match panorama {
-            Some(p) => Some(guarded(&self.ctx, || self.blurrer.unroll(&self.ctx, p))?),
+            Some(p) => {
+                let loader = self.models.loader();
+                Some(guarded(&self.ctx, || self.blurrer.unroll(loader, p))?)
+            }
             None => None,
         };
         // They hold on to the old one.
@@ -2046,9 +2064,9 @@ impl SceneRenderer {
             timer.begin();
         }
         self.models.bend(&mut encoder);
-        let pictures = self.models.pipelines();
+        let loader = self.models.loader();
         self.grounds
-            .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
+            .refresh(&ctx, &self.layouts, loader, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
         self.models.choose(&mut encoder, stamps);
         self.bounce.run(&mut encoder, &targets.before, stamps);

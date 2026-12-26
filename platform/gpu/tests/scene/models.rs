@@ -138,7 +138,7 @@ impl File {
     }
 
     /// The same for one that is `width` texels wide, with this filter where it is large.
-    fn image(&mut self, width: usize, texels: &[[u8; 4]], filter: u32) {
+    pub(super) fn image(&mut self, width: usize, texels: &[[u8; 4]], filter: u32) {
         let (wide, rows) = (width as u32, (texels.len() / width) as u32);
         let png = mediaio::png::export_rgba_png_bytes(wide, rows, texels.as_flattened()).unwrap();
         let (from, len, view) = (self.bin.len(), png.len(), self.count);
@@ -229,7 +229,7 @@ fn lamp(direction: Vec3) -> Environment {
     env
 }
 
-fn front(distance: f32) -> Camera {
+pub(super) fn front(distance: f32) -> Camera {
     Camera {
         eye: [0.0, 0.0, distance],
         forward: [0.0, 0.0, -1.0],
@@ -240,7 +240,7 @@ fn front(distance: f32) -> Camera {
     }
 }
 
-fn shot(
+pub(super) fn shot(
     scene: &mut SceneCapture,
     camera: Camera,
     environment: &Environment,
@@ -472,7 +472,7 @@ fn one_sided(toward: Vec3) -> Panorama {
     }
 }
 
-fn surrounded(turn: f32) -> Environment {
+pub(super) fn surrounded(turn: f32) -> Environment {
     let mut env = dark();
     env.sky.ambient = 1.0;
     env.sky.panorama = Some(Surrounded {

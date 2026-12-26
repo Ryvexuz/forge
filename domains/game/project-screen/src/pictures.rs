@@ -15,8 +15,8 @@ use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
 use mediaio::tiled::{StreamingPngSource, TiledSource};
 
-use crate::blocks::{self, Stored};
 use crate::shrink::{Light, Shrink, Small, light};
+use picture_blocks::read::{self as blocks, Stored};
 
 pub type Sum = [u8; 32];
 

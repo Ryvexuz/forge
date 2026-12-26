@@ -2,7 +2,7 @@
 use super::bounce::Shape;
 use super::graphs::{Graphs, Tone, Worn, dress_of};
 use super::levels::{Level, Sight, choose};
-use super::loading::{ModelLoader, Shared};
+use super::loading::{Coming, ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
 use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage};
@@ -82,12 +82,22 @@ pub(super) struct Look {
     pub both_sides: bool,
     /// All over, as the glass of a lamp does.
     pub glows: bool,
+    pub finish: wgpu::Buffer,
+    /// Its pictures, and how to read them.
+    pub wears: Vec<Option<Arc<Shared>>>,
+    pub ways: Vec<wgpu::Sampler>,
+    pub bound: Bound,
+}
+
+/// The pictures of a material as shaders see them.
+pub(super) struct Bound {
+    /// Which of them were compressed since the model came.
+    pub changed: Vec<bool>,
     pub group: wgpu::BindGroup,
     /// For passes that only draw depth.
     pub holes: Option<wgpu::BindGroup>,
-    /// The first of its maps and its numbers, for nodes that ask for them.
+    /// The first ones, for nodes that ask for them.
     pub maps: Vec<(wgpu::TextureView, wgpu::Sampler)>,
-    pub finish: wgpu::Buffer,
 }
 
 /// What it takes to bend a model.
@@ -427,6 +437,8 @@ pub(super) struct Models {
     subsets: Vec<Subset>,
     poses: u64,
     pub loader: ModelLoader,
+    /// What takes the place of a picture next.
+    coming: Option<Coming>,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
     tailor: Tailor,
@@ -625,6 +637,7 @@ impl Models {
             subsets: Vec::new(),
             poses: 0,
             loader,
+            coming: None,
             bend,
             bend_layout,
             tailor: Tailor::default(),
@@ -677,7 +690,11 @@ impl Models {
         Ok(())
     }
 
-    pub(super) fn add(&mut self, shelved: Shelved) -> ModelId {
+    pub(super) fn add(&mut self, mut shelved: Shelved) -> ModelId {
+        // Pictures may have changed while it was on its way.
+        for look in shelved.materials.iter_mut().flatten() {
+            self.loader.renew(look);
+        }
         let free = self.slots.iter().position(|s| s.model.is_none());
         let slot = free.unwrap_or_else(|| {
             self.slots.push(Slot {
@@ -691,6 +708,19 @@ impl Models {
             slot: slot as u32,
             turn: self.slots[slot].turn,
         }
+    }
+
+    /// Lets a picture that was compressed in the background take the place of what is shown so far.
+    fn improve(&mut self) {
+        if !self.loader.improve(&mut self.coming) {
+            return;
+        }
+        for model in self.slots.iter_mut().filter_map(|slot| slot.model.as_mut()) {
+            for look in model.materials.iter_mut().flatten() {
+                self.loader.renew(look);
+            }
+        }
+        self.graphs.unbind();
     }
 
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
@@ -795,6 +825,7 @@ impl Models {
         sight: &Sight,
         waits: bool,
     ) -> (Vec<Drawn>, Vec<Drawn>) {
+        self.improve();
         self.graphs.begin(ctx, &self.loader, waits);
         // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
         // handed out, because the parts below find theirs by its place in the list.
@@ -1206,9 +1237,11 @@ impl Models {
                 let dress = d
                     .dress
                     .filter(|_| matches!(stage, Stage::Scene | Stage::Wire) || d.key.graph.shapes);
-                match (stage, &look.holes, dress) {
+                match (stage, &look.bound.holes, dress) {
                     (_, _, Some(dress)) => self.graphs.set(pass, stage, dress),
-                    (Stage::Scene | Stage::Wire, ..) => pass.set_bind_group(2, &look.group, &[]),
+                    (Stage::Scene | Stage::Wire, ..) => {
+                        pass.set_bind_group(2, &look.bound.group, &[])
+                    }
                     (_, Some(holes), _) => pass.set_bind_group(1, holes, &[]),
                     (_, None, _) => {}
                 }

@@ -1,12 +1,14 @@
 //! Particles and trails: which are drawn, and in what order.
 use super::light::View;
+use super::loading::ModelLoader;
 use super::marks::covered;
 use super::model::Picture;
-use super::pipelines::{DEPTH, Each, Layouts, ModelPipelines, PuffPipelines, Sampling, VEIL};
+use super::pipelines::{DEPTH, Each, Layouts, PuffPipelines, Sampling, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Blend, Facing, Particle, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use picture_blocks::Kind;
 use std::ops::Range;
 use wgpu::util::DeviceExt;
 
@@ -199,16 +201,9 @@ impl Particles {
         slot.picture.as_ref().filter(|_| slot.turn == id.turn)
     }
 
-    pub(super) fn add(
-        &mut self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        pictures: &ModelPipelines,
-        picture: &Picture,
-    ) -> PictureId {
+    pub(super) fn add(&mut self, loader: &ModelLoader, picture: &Picture) -> PictureId {
         let size = [picture.width, picture.height];
-        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let view = pictures.upload(ctx, layouts, size.into(), format, &picture.rgba);
+        let view = loader.picture_now(picture, Kind::Color);
         let free = self.slots.iter().position(|s| s.picture.is_none());
         let slot = free.unwrap_or_else(|| {
             self.slots.push(Slot {

@@ -15,6 +15,7 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 bytemuck = { version = "1", features = ["derive", "must_cast"] }
+ctt-bc7f = "0.7.1"
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 gltf = { version = "=1.4.1", default-features = false, features = ["import", "names", "utils"] }
 image = { version = "=0.25.2", default-features = false, features = ["png", "jpeg"] }
@@ -90,4 +91,9 @@ opt-level = 2
 [profile.dev.package.mediaio]
 # 4K-to-32K Lanczos3 tiled upscale and H.264 dev tests take ~107s at opt-level = 0; opt-level = 2
 # preserves debug-assertions and overflow-checks while speeding inner pixel loops.
+opt-level = 2
+
+[profile.dev.package.picture-blocks]
+# Compressing one 2K picture takes 0.2 s at opt-level = 2 and several seconds at 0, and games and
+# their tests do that for every picture they load for the first time.
 opt-level = 2

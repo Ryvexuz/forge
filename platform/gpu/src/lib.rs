@@ -622,6 +622,16 @@ pub struct GpuContext {
     lost: Arc<Mutex<Option<String>>>,
 }
 
+impl GpuContext {
+    /// Bytes on the graphics card that everything made with this device takes together, if its
+    /// driver leaves the counting to us. The memory it holds back for more is not in there.
+    #[must_use]
+    pub fn memory(&self) -> Option<u64> {
+        let report = self.device.generate_allocator_report()?;
+        Some(report.total_allocated_bytes)
+    }
+}
+
 impl Drop for GpuContext {
     fn drop(&mut self) {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,6 +914,9 @@ impl GpuContext {
             }
             if avail.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
                 features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+            }
+            if avail.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+                features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
             }
             let hw_rt = ray_query::HW_RT_FEATURES;
             if avail.contains(hw_rt) {
