@@ -1,6 +1,6 @@
 //! glTF models, panoramas and transparent pictures.
 use super::*;
-use gpu::scene::{Backdrop, Model, ModelId, Panorama, Placed, Rows, Surrounded, Tone};
+use gpu::scene::{Backdrop, Model, ModelId, Panorama, Placed, Quality, Rows, Surrounded, Tone};
 use std::fmt::Write as _;
 
 pub(super) const HERE: Rows = [
@@ -114,7 +114,7 @@ impl File {
     }
 
     /// Two joints at the origin, and how much of the second one each corner follows.
-    fn skin(&mut self, second: impl Iterator<Item = f32>) {
+    pub(super) fn skin(&mut self, second: impl Iterator<Item = f32>) {
         let shares: Vec<f32> = second.collect();
         let joints = shares.iter().flat_map(|_| [0, 1, 0, 0]).collect();
         self.accessor(joints, 5121, "VEC4", shares.len(), "");
@@ -249,6 +249,14 @@ fn shot(
     scene.capture(&frame, 128, 128).expect("capture")
 }
 
+/// Draws all triangles of every model from now on, to compare it with something that has as many.
+fn exactly(scene: &mut SceneCapture) {
+    scene.renderer_mut().set_quality(Quality {
+        models: 0,
+        ..Quality::HIGH
+    });
+}
+
 pub(super) fn furthest(a: &CapturedImage, b: &CapturedImage) -> u8 {
     let pairs = a.rgba.iter().zip(&b.rgba);
     pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap()
@@ -283,6 +291,7 @@ fn a_model_looks_like_the_same_mesh_in_a_world() {
         env.sun.color = [3.0; 3];
         let camera = front(4.0);
         let mut scene = capture(&world);
+        exactly(&mut scene);
         let from_world = shot(&mut scene, camera, &env, &[]);
         scene.load(&World::default()).unwrap();
         let id = scene.renderer_mut().add_model(&model).unwrap();
@@ -299,6 +308,7 @@ fn joints_and_morph_targets_move_a_model_like_moved_geometry() {
     let mesh = ball(32);
     let paint = factors([0.7; 3], 0.0, 0.6);
     let mut scene = capture(&World::default());
+    exactly(&mut scene);
     let env = lamp([0.0, 0.0, 1.0]);
     let camera = front(6.0);
 
@@ -533,6 +543,8 @@ fn a_panorama_lights_from_where_its_light_is_and_turns() {
 fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
     let _gpu = serial();
     let mut scene = capture(&World::default());
+    // What is expected is that of a ball which is round.
+    exactly(&mut scene);
     // Brighter towards one side, evenly.
     let light = |to: Vec3| 0.3 + 0.27 * to[0];
     let (width, height) = (128, 64);
@@ -756,6 +768,7 @@ fn solid_pieces_of_a_model_hide_and_shade_together() {
         .collect();
 
     let mut scene = capture(&floor);
+    exactly(&mut scene);
     let env = sunny(unit([0.5, 1.0, 0.4]), 3.0);
     let camera = Camera::look_at([3.0, 2.5, 5.0], [0.0; 3], 0.8);
     let mut look = |models: &[Model]| {
@@ -1053,6 +1066,7 @@ fn each_placement_has_its_own_tint_and_glow_and_can_be_hidden() {
 fn mirrored_models_keep_their_outside() {
     let _gpu = serial();
     let mut scene = capture(&World::default());
+    exactly(&mut scene);
     let model = File::new(&ball(48), &factors([0.7; 3], 0.0, 0.5)).read();
     let id = scene.renderer_mut().add_model(&model).unwrap();
     let env = lamp([0.4, 0.5, 0.8]);

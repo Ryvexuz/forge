@@ -1,4 +1,5 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
+use super::levels::{Level, Sight, choose};
 use super::loading::{ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
@@ -82,6 +83,8 @@ pub(super) struct Shelved {
     pub looks: wgpu::Buffer,
     pub indices: wgpu::Buffer,
     pub parts: Vec<Part>,
+    /// Simpler versions, from the finest on.
+    pub levels: Vec<Level>,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -183,6 +186,14 @@ impl Shelved {
             through: look.features & feature::THROUGH != 0,
             key: key_of(look, part, mirrors(&transform)),
         })
+    }
+
+    /// Which of its versions to draw when this is all of it.
+    fn level(&self, p: &Placed, parts: &[Drawn], sight: Option<&Sight>) -> Option<&Level> {
+        let sight = sight.filter(|_| !self.levels.is_empty())?;
+        let allowed = parts.iter().map(|d| sight.allows((d.center, d.radius)));
+        let allowed = allowed.fold(f32::INFINITY, f32::min);
+        choose(&self.levels, allowed / stretch(&p.transform).max(1e-9))
     }
 }
 
@@ -350,10 +361,19 @@ impl Drawn {
         self.placement.transform
     }
 
+    /// Has it drawn with the triangles of a simpler version. `count` is how many parts are in it.
+    fn simplify(&mut self, level: Option<&Level>, count: usize) {
+        if let Some(level) = level {
+            let parts = &level.parts[self.part as usize..][..count];
+            self.first_index = parts[0].0;
+            self.indices = parts.iter().map(|(_, indices)| indices).sum();
+        }
+    }
+
     /// Names what its shadow looks like. `placed` is the list it came from.
     pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
         placed[self.of as usize].model.hash(hash);
-        (self.part, self.indices, self.version).hash(hash);
+        (self.part, self.first_index, self.indices, self.version).hash(hash);
         hash.write(cast_slice(self.placement.transform.as_flattened()));
     }
 }
@@ -477,6 +497,7 @@ impl Models {
         &mut self,
         ctx: &GpuContext,
         placed: &[Placed],
+        sight: &Sight,
     ) -> (Vec<Drawn>, Vec<Drawn>) {
         // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
         // handed out, because the parts below find theirs by its place in the list.
@@ -486,17 +507,17 @@ impl Models {
         });
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
-            self.shape(ctx, of, p, &mut parts, &mut solids);
+            self.shape(ctx, (of, p), Some(sight), &mut parts, &mut solids);
         }
         (parts, solids)
     }
 
-    /// Adds what one of them is made of.
+    /// Adds what one of them is made of. It is as fine as it can be without `sight`.
     pub(super) fn shape(
         &mut self,
         ctx: &GpuContext,
-        of: u32,
-        p: &Placed,
+        (of, p): (u32, &Placed),
+        sight: Option<&Sight>,
         parts: &mut Vec<Drawn>,
         solids: &mut Vec<Drawn>,
     ) {
@@ -508,18 +529,31 @@ impl Models {
         let first = parts.len();
         let all = (0..model.parts.len()).map(|i| i..i + 1);
         parts.extend(all.filter_map(|i| model.drawn(of, p, posed, version, i)));
+        let level = model.level(p, &parts[first..], sight);
+        for part in &mut parts[first..] {
+            part.simplify(level, 1);
+        }
         for range in &model.solids {
             // Most have one part, which is there already.
             let known = parts[first..]
                 .iter()
                 .find(|d: &&Drawn| d.part == range.start as u32);
             let known = known.filter(|_| range.len() == 1).copied();
-            let solid = known.or_else(|| model.drawn(of, p, posed, version, range.clone()));
-            solids.extend(solid.map(|mut solid| {
+            let solid = known.or_else(|| {
+                let mut solid = model.drawn(of, p, posed, version, range.clone())?;
+                solid.simplify(level, range.len());
+                Some(solid)
+            });
+            solids.extend(solid.filter(|solid| solid.indices > 0).map(|mut solid| {
                 // Colours make no difference to these.
                 solid.key.features = 0;
                 solid
             }));
+        }
+        // Small parts may be left out altogether.
+        if parts[first..].iter().any(|part| part.indices == 0) {
+            let own = parts.split_off(first);
+            parts.extend(own.into_iter().filter(|part| part.indices > 0));
         }
     }
 
@@ -664,7 +698,7 @@ impl Models {
         order: Order,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
-        let same = |d: &Drawn| (d.key, d.slot, d.part, d.indices, d.posed);
+        let same = |d: &Drawn| (d.key, d.slot, d.part, d.first_index, d.indices, d.posed);
         let mut chosen: Vec<u32> = chosen.collect();
         let grouped = !matches!(order, Order::AsGiven);
         if grouped {

@@ -12,6 +12,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 mod decals;
 #[path = "scene/ground.rs"]
 mod ground;
+#[path = "scene/levels.rs"]
+mod levels;
 #[path = "scene/lights.rs"]
 mod lights;
 #[path = "scene/marks.rs"]
