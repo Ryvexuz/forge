@@ -138,6 +138,11 @@ it, so that it does not light what is behind a wall
 then ever more slowly, and stops when nothing around it changes. The picture then asks the probes for one pixel
 in four.
 
+Most turns go to probes that have much to learn. Those that have had 32 rounds share a quarter of them, and those
+next to things that keep moving three eighths. A lamp that changes makes the probes it reaches start again when
+what changes there is more than a fifth of the light of all lamps. So a flame may flicker and sparks may fly, and
+one that dies down is noticed all the same. Rays find the 64 lamps that give the most near the eye.
+
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
@@ -245,10 +250,13 @@ shadows and mirrors. 50 pictures each, two rounds of both in turns, at quality `
 
 | | Samples | Temporal | Finding the way back | From samples to pixels | Bloom |
 |---|---|---|---|---|---|
-| The level "wood", all pixels | 33.5 | 31.0 | 2.3 | 0.6 → 1.7 | 1.1 → 1.5 |
-| 0.5 of its size | 16.7 | 17.9 | 0.7 | 0.2 → 1.5 | 0.6 → 1.5 |
-| The last wave of Foundry, all pixels | 30.7 | 30.3 | 1.4 | 1.2 → 2.0 | 1.2 → 1.7 |
-| 0.5 of its size | 14.5 | 17.1 | 0.4 | 0.4 → 2.0 | 0.7 → 1.8 |
+| The level "wood", all pixels | 35.3 | 31.3 | 2.7 | 0.8 → 1.9 | 0.9 → 1.4 |
+| 0.5 of its size | 15.1 | 15.4 | 0.8 | 0.2 → 1.7 | 0.4 → 1.2 |
+| The last wave of Foundry, all pixels | 32.8 | 32.6 | 1.7 | 1.5 → 2.3 | 1.1 → 1.6 |
+| 0.5 of its size | 15.9 | 17.6 | 0.5 | 0.5 → 2.2 | 0.5 → 1.4 |
+
+Other programs kept the processor busy meanwhile, and so the memory that both share. Numbers of one round go
+with each other, and those of another day may all be a tenth higher or lower.
 
 Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
 There temporal costs more than samples, as its last steps work on all pixels of the screen.
