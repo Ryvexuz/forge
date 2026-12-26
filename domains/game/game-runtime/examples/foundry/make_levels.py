@@ -15,12 +15,15 @@ YARD_X, YARD_Z = 28, 24      # the high wall around the yard
 WARM = "color 1 0.62 0.30"
 
 
-def looks(level, night):
+def looks(level, night, evening=False):
     level.world += ["size 200 60 200", "gravity 0 -9.81 0", "wind 0.8 0 0.3", "bounce 1", "mirrors 1"]
     if night:
         level.world += ["sky-top 0.03 0.05 0.12", "sky-horizon 0.16 0.12 0.16", "sky-ambient 0.6", "sky-texture @textures/sky_night.jpg",
                         "sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 0.8 shadows", "fog 0.05 0.05 0.08 density 0.006 start 25", "mist 0.014 height 15",
                         "look natural adapt 0.4 even 0.1 0.15"]
+    elif evening:
+        level.world += ["sky-ambient 0.3", "sky-air 3 land 0.12 0.1 0.09", "sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows",
+                        "mist 0.006 height 15", "look natural adapt 0.4 even 0.1 0.15"]
     else:
         level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",
                         "sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows", "fog 0.42 0.24 0.16 density 0.0035 start 30", "mist 0.006 height 15",
@@ -159,7 +162,7 @@ def machines(level):
 
 def shift(name, title, night):
     level = Level(title)
-    looks(level, night)
+    looks(level, night, evening=not night)
     level.world += ["navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275",
                     "navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.5",
                     "navigation giant radius 1 height 4.3 climb 0.45 slope 40 cell 0.5"]

@@ -127,7 +127,7 @@ pub(super) fn text(compiled: &Compiled, [before, after]: [&str; 2], group: u32) 
         let map = FREE[i];
         text += &format!(
             "fn picture_{i}(uv: vec2<f32>) -> vec4<f32> {{\n    \
-                 return textureSample({map}_map, {map}_way, uv);\n}}\n\
+                 return textureSampleBias({map}_map, {map}_way, uv, sharper);\n}}\n\
              fn picture_level_{i}(uv: vec2<f32>, level: f32) -> vec4<f32> {{\n    \
                  return textureSampleLevel({map}_map, {map}_way, uv, level);\n}}\n\
              fn picture_wide_{i}(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    \
@@ -185,7 +185,7 @@ enum Checked {
 
 /// Shaders for all materials with the same text.
 struct Module {
-    texts: [Source; 2],
+    texts: [Source; 3],
     compiled: Arc<Compiled>,
     state: Checked,
 }
@@ -279,9 +279,9 @@ struct Plain {
     flat: wgpu::TextureView,
 }
 
-fn made_of(compiled: &Compiled) -> [Source; 2] {
-    let [scene, depth] = super::pipelines::graph_parts();
-    [text(compiled, scene, 3), text(compiled, depth, 2)]
+fn made_of(compiled: &Compiled) -> [Source; 3] {
+    let [scene, depth, single] = super::pipelines::graph_parts();
+    [(scene, 3), (depth, 2), (single, 2)].map(|(parts, group)| text(compiled, parts, group))
 }
 
 /// The stages that have to be there before a part is drawn in a dress.
@@ -299,7 +299,7 @@ fn is_made(loader: &ModelLoader, key: &ModelKey) -> bool {
 }
 
 /// The number of a module, and the shaders for colours and for depth.
-type Unmade = (u32, Arc<Compiled>, [Source; 2]);
+type Unmade = (u32, Arc<Compiled>, [Source; 3]);
 
 /// Work for the other thread.
 struct Job {
@@ -330,7 +330,7 @@ impl Job {
             };
             let made = guarded(ctx, || GraphModules {
                 model: make(&texts[0]),
-                depth: make(&texts[1]),
+                depth: [make(&texts[1]), make(&texts[2])],
             });
             match made {
                 Ok(modules) => {

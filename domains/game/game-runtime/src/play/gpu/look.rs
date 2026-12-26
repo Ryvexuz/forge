@@ -327,6 +327,7 @@ impl Look {
                 ambient: self.ambient,
                 tint: 1.0,
                 panorama: None,
+                air: None,
             },
             fog: Fog {
                 start,

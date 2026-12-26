@@ -226,6 +226,7 @@ impl PreviewStage {
                     near: 0.02,
                     far: 1e4,
                 },
+                lenses: Default::default(),
                 sky: &scene.sky,
                 sun: scene.sun.as_ref(),
                 fog: None,

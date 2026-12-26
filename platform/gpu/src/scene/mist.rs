@@ -1,7 +1,7 @@
 //! Light that hangs in the air, see mist.wgsl. This keeps the cells that the view is cut into, for this
 //! frame and the one before.
 use super::light::View;
-use super::pipelines::{DISTANCE, HDR, layout, source};
+use super::pipelines::{DISTANCE, HDR, Sampling, layout, source};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Mist, Vec3, dot, sub};
@@ -228,7 +228,7 @@ fn make(
     let shader = |name| {
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
-            source: wgpu::ShaderSource::Wgsl(source(name).into()),
+            source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
         })
     };
     let pipeline = |entry, module, groups: &[Option<&wgpu::BindGroupLayout>]| {
@@ -256,8 +256,9 @@ fn make(
 }
 
 impl Cells {
-    pub(super) const fn columns(&self) -> u32 {
-        self.size[0]
+    /// What is known is of no use.
+    pub(super) fn forget(&mut self) {
+        self.then = None;
     }
 
     /// Goes on to the next frame.
@@ -287,7 +288,12 @@ impl Cells {
                 mist.forward.clamp(-0.95, 0.95),
             ],
             color: [r, g, b, if before.is_some() { NEW } else { 1.0 }],
-            shift: [spread(at, 2), spread(at, 3), spread(at, 5), (self.turn & 1) as f32],
+            shift: [
+                spread(at, 2),
+                spread(at, 3),
+                spread(at, 5),
+                (self.turn & 1) as f32,
+            ],
         };
         ctx.queue.write_buffer(&self.numbers, 0, bytes_of(&numbers));
     }

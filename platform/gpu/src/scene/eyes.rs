@@ -1,5 +1,5 @@
 //! Exposure that follows how bright the picture is, as a whole and around each place, see eyes_tiles.wgsl.
-use super::pipelines::{HDR, layout, source};
+use super::pipelines::{HDR, Sampling, layout, source};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Adapt, Post};
@@ -19,7 +19,9 @@ struct Rule {
     stops: [f32; 2],
     step: f32,
     speeds: [f32; 2],
-    pad: [f32; 2],
+    /// One when alpha says how much of a pixel there is.
+    covers: f32,
+    pad: f32,
 }
 
 struct Works {
@@ -70,12 +72,20 @@ impl Eyes {
         }
     }
 
-    /// Looks at a finished picture of the scene, `time` in seconds.
+    /// The next picture starts anew.
+    pub(super) fn forget(&mut self) {
+        if let Some(works) = &mut self.works {
+            works.then = None;
+        }
+    }
+
+    /// Looks at a finished picture of the scene, `time` in seconds. `covers` says that its alpha is how
+    /// much of each pixel there is.
     pub(super) fn look(
         &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &wgpu::TextureView,
+        (scene, covers): (&wgpu::TextureView, bool),
         (post, time): (&Post, f32),
         stamps: Stamps,
     ) {
@@ -94,7 +104,8 @@ impl Eyes {
                 .filter(|step| (0.0..PAUSE_S).contains(step))
                 .unwrap_or(-1.0),
             speeds: adapt.speeds,
-            pad: [0.0; 2],
+            covers: f32::from(u8::from(covers)),
+            pad: 0.0,
         };
         ctx.queue.write_buffer(&works.rule, 0, bytes_of(&rule));
         let [first, second, third] = &works.layouts;
@@ -102,6 +113,7 @@ impl Eyes {
             TextureView(scene),
             works.counts.as_entire_binding(),
             TextureView(&works.tiles),
+            works.rule.as_entire_binding(),
         ];
         let soften = [TextureView(&self.around), TextureView(&works.tiles)];
         let adapt = [
@@ -157,7 +169,7 @@ impl Works {
                 device,
                 "tiles",
                 compute,
-                &[read(wgpu::TextureViewDimension::D2), write, into],
+                &[read(wgpu::TextureViewDimension::D2), write, into, uniform],
             ),
             layout(
                 device,
@@ -181,7 +193,7 @@ impl Works {
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(source(name).into()),
+                source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),

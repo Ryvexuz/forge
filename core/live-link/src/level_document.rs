@@ -212,6 +212,8 @@ pub struct Sky {
     pub ambient: f32,
     /// Panorama from the asset table, drawn instead of the two colours.
     pub texture: Option<String>,
+    /// Works the colours out from where the sun stands, unless there is a panorama.
+    pub air: Option<Air>,
     /// How much of the light that falls on them surfaces pass on to others: one as they are. With
     /// zero light does not bounce, and the sky lights rooms like open land.
     pub bounce: f32,
@@ -227,8 +229,36 @@ impl Default for Sky {
             horizon: [0.62, 0.74, 0.88],
             ambient: 0.3,
             texture: None,
+            air: None,
             bounce: 0.0,
             mirrors: 0.0,
+        }
+    }
+}
+
+/// The air around the planet. The colour of the sun is then what it sends to the top of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Air {
+    /// How much dust and moisture it has: one on a clear day, and ten make it hazy.
+    pub dust: f32,
+    /// How much air there is, one as on Earth.
+    pub density: f32,
+    /// How much of the sky is behind clouds, from 0 to 1.
+    pub clouds: f32,
+    /// Metres from the sea to the height zero of the level.
+    pub above: f32,
+    /// How much of each colour the land around sends back.
+    pub land: [f32; 3],
+}
+
+impl Default for Air {
+    fn default() -> Self {
+        Self {
+            dust: 1.0,
+            density: 1.0,
+            clouds: 0.25,
+            above: 100.0,
+            land: [0.2, 0.19, 0.17],
         }
     }
 }

@@ -4,7 +4,7 @@ use super::describe::is_finite;
 use super::light::View;
 use super::loading::ModelLoader;
 use super::model::Picture;
-use super::pipelines::{GroundPipelines, Layouts, Stage};
+use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage};
 use super::renderer::{bind, extent, texture};
 use super::texture::half;
 use super::wide::{
@@ -775,8 +775,8 @@ pub(super) struct Grounds {
     /// Made with the first ground.
     tools: Option<Tools>,
     /// Made with the first of their kind.
-    grid: Option<GroundPipelines>,
-    wide: Option<GroundPipelines>,
+    grid: Each<GroundPipelines>,
+    wide: Each<GroundPipelines>,
 }
 
 struct Tools {
@@ -800,6 +800,22 @@ fn piece_indices() -> Vec<u16> {
 const PIECE_INDICES: u32 = PIECE * PIECE * 6;
 
 impl Grounds {
+    /// Has what draws grounds made for pictures with so many samples.
+    pub(super) fn set_sampling(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        sampling: Sampling,
+    ) {
+        for (each, wide) in [(&mut self.grid, false), (&mut self.wide, true)] {
+            each.set(sampling);
+            if each.is_used() {
+                each.need(|s| GroundPipelines::new(device, layouts, pictures.light(), (wide, s)));
+            }
+        }
+    }
+
     fn get(&self, id: GroundId) -> Option<&Shelved> {
         let slot = self.slots.get(id.slot as usize)?;
         slot.ground.as_ref().filter(|_| slot.turn == id.turn)
@@ -875,9 +891,8 @@ impl Grounds {
         ground: &WideGround,
     ) -> GroundId {
         let device = &ctx.device;
-        self.wide.get_or_insert_with(|| {
-            GroundPipelines::new(device, layouts, loader.pipelines().light(), true)
-        });
+        self.wide
+            .need(|s| GroundPipelines::new(device, layouts, loader.pipelines().light(), (true, s)));
         let cells = ground.tiles * WIDE_TILE;
         let mut shape = Shape::new(ground.center, ground.size, [cells + 1; 2]);
         shape.measure_tiles(ground.tiles, ground.spans);
@@ -1041,8 +1056,8 @@ impl Grounds {
         ground: &Ground,
     ) -> Shelved {
         let device = &ctx.device;
-        self.grid.get_or_insert_with(|| {
-            GroundPipelines::new(device, layouts, loader.pipelines().light(), false)
+        self.grid.need(|s| {
+            GroundPipelines::new(device, layouts, loader.pipelines().light(), (false, s))
         });
         let cover = self.cover(ctx, loader, ground.layers);
         self.changes += 1;
@@ -1374,9 +1389,7 @@ impl Grounds {
         pass.set_index_buffer(tools.indices.slice(..), wgpu::IndexFormat::Uint16);
         for batch in batches {
             let tools = if batch.wide { &self.wide } else { &self.grid };
-            let pipeline = tools
-                .as_ref()
-                .and_then(|t| t.get(stage, batch.holed, decals));
+            let pipeline = (tools.get()).and_then(|t| t.get(stage, batch.holed, decals));
             let (Some(ground), Some(pipeline)) = (self.get(batch.id), pipeline) else {
                 continue;
             };
@@ -1561,9 +1574,11 @@ mod tests {
     #[test]
     fn the_shader_has_the_same_layout() {
         let span = |module: &str, name: &str| {
-            let module =
-                wgpu::naga::front::wgsl::parse_str(super::super::pipelines::source(module))
-                    .expect("a module that has been checked");
+            let module = wgpu::naga::front::wgsl::parse_str(&super::super::pipelines::source(
+                Sampling::Four,
+                module,
+            ))
+            .expect("a module that has been checked");
             let mut types = module.types.iter();
             types.find_map(|(_, t)| match &t.inner {
                 wgpu::naga::TypeInner::Struct { span, .. } if t.name.as_deref() == Some(name) => {

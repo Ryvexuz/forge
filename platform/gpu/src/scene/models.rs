@@ -14,6 +14,7 @@ use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbMaterial};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -169,8 +170,8 @@ impl Shelved {
         &self,
         of: u32,
         p: &Placed,
-        posed: Option<u32>,
-        version: u64,
+        (posed, version): (Option<u32>, u64),
+        was: Option<Moved>,
         range: Range<usize>,
         worn: Option<&Worn>,
     ) -> Option<Drawn> {
@@ -234,6 +235,11 @@ impl Shelved {
             key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
             dress: worn.map(|worn| worn.place),
             stamp: worn.map_or(0, |worn| worn.stamp),
+            moved: was.map(|was| Moved {
+                transform: after(&was.transform, &part.transform),
+                // The others are not in the buffers of poses.
+                posed: (was.posed).filter(|_| part.skinned || part.geometry.targets > 0),
+            }),
         })
     }
 
@@ -304,6 +310,11 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    /// Whether wind moves it.
+    pub(super) const fn bends(&self) -> bool {
+        self.glow[3] != 0
+    }
+
     pub(super) const fn new(transform: Rows, tint: [u16; 4], glow: [u16; 4]) -> Self {
         Self {
             transform,
@@ -358,6 +369,33 @@ pub(super) struct Drawn {
     dress: Option<(u32, u32)>,
     /// What else its shadow depends on, or zero.
     pub stamp: u64,
+    /// When it is not where it was in the last picture, or in another pose.
+    moved: Option<Moved>,
+}
+
+/// How something was in the last picture.
+#[derive(Clone, Copy)]
+struct Moved {
+    transform: Rows,
+    posed: Option<u32>,
+}
+
+/// What the next picture has to know of a placed model.
+struct Known {
+    model: ModelId,
+    transform: Rows,
+    /// Of its pose, or zero.
+    version: u64,
+}
+
+/// Copies of one part that have moved.
+pub(super) struct MovedBatch {
+    drawn: u32,
+    /// As in [`ModelBatch`].
+    list: Option<u32>,
+    instances: Range<u32>,
+    /// Where the places start that they had before.
+    before: u32,
 }
 
 /// Which draws come first. What lies behind the ones before it costs the card little.
@@ -405,6 +443,8 @@ pub(super) struct Models {
     bend_layout: wgpu::BindGroupLayout,
     tailor: Tailor,
     pub graphs: Graphs,
+    /// What the last picture showed, by [`Placed::key`], when pictures add up.
+    known: Option<BTreeMap<u64, Known>>,
     pieces: Pieces,
 }
 
@@ -511,6 +551,10 @@ impl Drawn {
         self.placement.transform
     }
 
+    pub(super) const fn has_moved(&self) -> bool {
+        self.moved.is_some()
+    }
+
     /// Has it drawn with the triangles of a simpler version. `count` is how many parts are in it.
     fn simplify(&mut self, level: Option<&Level>, count: usize) {
         if let Some(level) = level {
@@ -598,6 +642,7 @@ impl Models {
             bend_layout,
             tailor: Tailor::default(),
             graphs: Graphs::new(),
+            known: None,
         }
     }
 
@@ -789,23 +834,71 @@ impl Models {
             posed.idle < 8
         });
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
+        let mut known = BTreeMap::new();
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
-            self.shape(ctx, (of, p), Some(sight), &mut parts, &mut solids);
+            let posed = self.pose(ctx, p);
+            let version = posed.map_or(0, |i| self.posed[i as usize].version);
+            let moved = self.moved(p, version);
+            if self.known.is_some() && p.key != 0 {
+                let now = Known {
+                    model: p.model,
+                    transform: p.transform,
+                    version,
+                };
+                known.insert(p.key, now);
+            }
+            let into = (Some(sight), &mut parts, &mut solids);
+            self.shape(ctx, (of, p), (posed, moved), into);
+        }
+        if let Some(last) = &mut self.known {
+            *last = known;
         }
         self.graphs.end(ctx, &self.loader);
         (parts, solids)
     }
 
-    /// Adds what one of them is made of. It is as fine as it can be without `sight`.
-    pub(super) fn shape(
+    /// Remembers from now on what moves, or forgets it.
+    pub(super) fn set_follows(&mut self, follows: bool) {
+        if follows {
+            self.known.get_or_insert_default();
+        } else {
+            self.known = None;
+        }
+    }
+
+    /// How something was in the last picture, if that was different.
+    fn moved(&self, p: &Placed, version: u64) -> Option<Moved> {
+        let was = self.known.as_ref()?.get(&p.key)?;
+        if was.model != p.model || (was.transform == p.transform && was.version == version) {
+            return None;
+        }
+        let posed = (self.posed.iter()).position(|posed| posed.version == was.version);
+        Some(Moved {
+            transform: was.transform,
+            posed: posed.map(|at| at as u32),
+        })
+    }
+
+    /// Adds what a model is made of that never moves.
+    pub(super) fn plain_shape(
         &mut self,
         ctx: &GpuContext,
-        (of, p): (u32, &Placed),
-        sight: Option<&Sight>,
+        p: &Placed,
         parts: &mut Vec<Drawn>,
         solids: &mut Vec<Drawn>,
     ) {
         let posed = self.pose(ctx, p);
+        self.shape(ctx, (0, p), (posed, None), (None, parts, solids));
+    }
+
+    /// Adds what one of them is made of. It is as fine as it can be without `sight`.
+    fn shape(
+        &mut self,
+        ctx: &GpuContext,
+        (of, p): (u32, &Placed),
+        (posed, moved): (Option<u32>, Option<Moved>),
+        (sight, parts, solids): (Option<&Sight>, &mut Vec<Drawn>, &mut Vec<Drawn>),
+    ) {
         let version = posed.map_or(0, |i| self.posed[i as usize].version);
         let slot = self.slots.get(p.model.slot as usize);
         let slot = slot.filter(|slot| slot.turn == p.model.turn);
@@ -817,9 +910,17 @@ impl Models {
             _ => self.graphs.wear(ctx, &self.loader, model, p),
         };
         let first = parts.len();
+        let adds_up = self.known.is_some();
         let all = (0..model.parts.len()).map(|i| {
             let worn = worn.get(i).and_then(Option::as_ref);
-            model.drawn(of, p, posed, version, i..i + 1, worn)
+            // Nodes move points while the model stands still.
+            let here = || Moved {
+                transform: p.transform,
+                posed,
+            };
+            let alive = adds_up && worn.is_some_and(|worn| worn.moves);
+            let moved = moved.or_else(|| alive.then(here));
+            model.drawn(of, p, (posed, version), moved, i..i + 1, worn)
         });
         parts.extend(all.flatten());
         // Nodes that move points count on having all of them.
@@ -856,7 +957,7 @@ impl Models {
                 .find(|d: &&Drawn| d.part == range.start as u32);
             let known = known.filter(|_| range.len() == 1).copied();
             let solid = known.or_else(|| {
-                let mut solid = model.drawn(of, p, posed, version, range.clone(), None)?;
+                let mut solid = model.drawn(of, p, (posed, version), moved, range.clone(), None)?;
                 solid.simplify(level, range.len());
                 Some(solid)
             });
@@ -912,7 +1013,9 @@ impl Models {
             self.posed[i].idle = 0;
             return Some(i as u32);
         }
-        let free = |p: &Posed| p.model == placed.model && p.idle > 0;
+        // Where things were in the last picture still counts when pictures add up.
+        let rests = u32::from(self.known.is_some());
+        let free = |p: &Posed| p.model == placed.model && p.idle > rests;
         if let Some(i) = self.posed.iter().position(free) {
             let slot = &mut self.posed[i];
             ctx.queue.write_buffer(&slot.data, 0, cast_slice(&pose));
@@ -1153,6 +1256,118 @@ impl Models {
                 last = None;
                 continue;
             }
+            let indices = d.first_index..d.first_index + d.indices;
+            pass.draw_indexed(indices, 0, b.instances.clone());
+        }
+    }
+
+    /// Groups those of the parts that have moved and are in view, and appends where they are and where
+    /// they were to `stream`.
+    pub(super) fn movers(
+        &self,
+        (device, layouts): (&wgpu::Device, &Layouts),
+        all: &[Drawn],
+        chosen: impl Iterator<Item = u32>,
+        stream: &mut Vec<Placement>,
+    ) -> Vec<MovedBatch> {
+        let same = |at: u32| {
+            let d = &all[at as usize];
+            let before = d.moved.and_then(|was| was.posed);
+            // What the picture has from a list has the same triangles here.
+            let list = self.pieces.list(0, d);
+            (
+                (d.key.faces, d.key.graph, d.dress),
+                d.slot,
+                d.part,
+                list,
+                d.first_index,
+                d.posed,
+                before,
+            )
+        };
+        let mut chosen: Vec<u32> = chosen.collect();
+        chosen.sort_by_key(|at| same(*at));
+        let mut out = Vec::new();
+        for run in chosen.chunk_by(|a, b| same(*a) == same(*b)) {
+            let key = all[run[0] as usize].key;
+            (self.loader.pipelines()).need(device, layouts, Stage::Moved, key);
+            let first = stream.len() as u32;
+            let run_of = || run.iter().map(|at| &all[*at as usize]);
+            stream.extend(run_of().map(|d| d.placement));
+            let before = stream.len() as u32;
+            stream.extend(run_of().map(|d| {
+                let was = d.moved.map_or(d.placement.transform, |was| was.transform);
+                Placement::new(was, [0; 4], [0; 4])
+            }));
+            out.push(MovedBatch {
+                drawn: run[0],
+                list: self.pieces.list(0, &all[run[0] as usize]),
+                instances: first..before,
+                before,
+            });
+        }
+        out
+    }
+
+    /// The same for copies that only wind moves.
+    pub(super) fn swayers(
+        &self,
+        gpu: (&wgpu::Device, &Layouts),
+        all: &[Drawn],
+        batches: &[ModelBatch],
+    ) -> Vec<MovedBatch> {
+        self.need(gpu, Stage::Moved, all, batches);
+        let still = |b: &ModelBatch| MovedBatch {
+            drawn: b.drawn,
+            list: None,
+            instances: b.instances.clone(),
+            before: b.instances.start,
+        };
+        batches.iter().map(still).collect()
+    }
+
+    /// Draws how far things have come. All they share is bound already.
+    pub(super) fn draw_moved(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        all: &[Drawn],
+        batches: &[MovedBatch],
+        placements: &wgpu::Buffer,
+    ) {
+        let pipelines = self.loader.pipelines();
+        let from =
+            |place: u32| placements.slice(u64::from(place) * size_of::<Placement>() as u64..);
+        for b in batches {
+            let d = &all[b.drawn as usize];
+            let model = &self.slots[d.slot as usize].model;
+            let (Some(model), Some(pipeline)) = (model, pipelines.get(Stage::Moved, d.key)) else {
+                continue;
+            };
+            let positions = |posed: Option<u32>| match posed {
+                Some(i) => self.posed[i as usize].positions.slice(..),
+                None => model.positions.slice(..),
+            };
+            pass.set_pipeline(&pipeline);
+            pass.set_vertex_buffer(0, positions(d.posed));
+            pass.set_vertex_buffer(1, positions(d.moved.map_or(d.posed, |was| was.posed)));
+            // Not every card can begin with another instance than the first in a list.
+            let first = b.list.map_or(0, |_| b.instances.start);
+            pass.set_vertex_buffer(2, from(first));
+            // So that each is next to where it was.
+            pass.set_vertex_buffer(3, from(first + b.before - b.instances.start));
+            if let Some(dress) = d.dress.filter(|_| d.key.graph.shapes) {
+                let frames = d
+                    .posed
+                    .map_or(&model.frames, |i| &self.posed[i as usize].frames);
+                pass.set_vertex_buffer(4, frames.slice(..));
+                pass.set_vertex_buffer(5, model.looks.slice(..));
+                self.graphs.set(pass, Stage::Moved, dress);
+            }
+            if let Some(list) = b.list {
+                self.pieces.draw(pass, list);
+                continue;
+            }
+            pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
             let indices = d.first_index..d.first_index + d.indices;
             pass.draw_indexed(indices, 0, b.instances.clone());
         }
