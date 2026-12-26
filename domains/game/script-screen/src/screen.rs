@@ -18,14 +18,15 @@ use studio_ui::{
     accesskit, theme, vec2,
 };
 
-use crate::colors::Colors;
+use crate::colors::{Colors, Part};
 use crate::document::{Caret, Document, Kind};
 use crate::editing::{self, Move};
 use crate::find::{Asks, Find};
 use crate::popups::{self, List};
 use crate::project::Scripts;
+use crate::stops::{Breakpoint, carry};
 use crate::text::{Edit, follow};
-use crate::view::{Look, Mark, View};
+use crate::view::{Look, Mark, Stop, View};
 
 /// Seconds that the pointer rests on something before it is explained.
 const REST: f64 = 0.35;
@@ -55,6 +56,8 @@ enum PromptKind {
     /// The name at this place is to be another one.
     Rename(usize),
     Line,
+    /// Of the breakpoint in the line of this place.
+    Condition(usize),
 }
 
 /// What the pointer or the caret rests on.
@@ -65,6 +68,8 @@ struct About {
     asked: bool,
     ticket: Option<u64>,
     hover: Option<Hover>,
+    /// What it is worth in a game that stands still can be asked with this.
+    expression: Option<String>,
     /// The person asked with the keyboard. It stays until a key is pressed.
     by_key: bool,
     /// Where it shows, so that the pointer can go there.
@@ -86,6 +91,12 @@ pub struct ScriptScreen {
     marks: Vec<Mark>,
     /// The number that [`Scripts`] had when `marks` came from there.
     marked: Option<u64>,
+    /// Lines at which the game stops.
+    stops: Vec<Stop>,
+    /// What [`Scripts`] got of them, and the texts that this is for.
+    noted: Option<(Vec<Breakpoint>, (u64, u64))>,
+    /// The line at which it stands still, by the number of the stop.
+    standing: Option<(u64, Option<usize>)>,
     /// The text that [`Scripts`] has.
     told: Option<u64>,
     list: Option<List>,
@@ -119,9 +130,23 @@ pub struct ScriptScreen {
 }
 
 /// The menu on the text.
-const MENU: [&str; 13] = [
-    "cut", "copy", "paste", "", "define", "uses", "rename", "explain", "", "comment", "find",
-    "replace", "line",
+const MENU: [&str; 16] = [
+    "cut",
+    "copy",
+    "paste",
+    "",
+    "define",
+    "uses",
+    "rename",
+    "explain",
+    "",
+    "comment",
+    "find",
+    "replace",
+    "line",
+    "",
+    "stop",
+    "condition",
 ];
 /// Commands of the level that mean something else here, or nothing.
 const OTHERS: [&str; 9] = [
@@ -151,6 +176,9 @@ fn commands() -> CommandSet {
         new("find", "Find…").shortcut(ctrl(Key::F)),
         new("replace", "Replace…").shortcut(ctrl(Key::H)),
         new("line", "Go to Line…").shortcut(ctrl(Key::G)),
+        new("stop", "Breakpoint").shortcut(plain(Key::F9)),
+        new("condition", "Condition of Breakpoint…")
+            .shortcut(Shortcut::new(Modifiers::SHIFT, Key::F9)),
     ])
 }
 
@@ -163,6 +191,9 @@ impl ScriptScreen {
             view: View::default(),
             find: Find::default(),
             marks: Vec::new(),
+            stops: Vec::new(),
+            noted: None,
+            standing: None,
             marked: None,
             told: None,
             list: None,
@@ -235,6 +266,13 @@ impl ScriptScreen {
         self.wants_focus = true;
     }
 
+    /// A place of the file, where it is in the text here.
+    pub fn place_of(&self, line: u32) -> Place {
+        let (file, _) = self.document.in_file();
+        let line = carry(&file, self.text(), line as usize).unwrap_or(line as usize);
+        Place::new(line as u32, 0)
+    }
+
     /// Puts the caret at a place and shows it.
     pub fn go_to(&mut self, at: Place) {
         let at = self.document.text().offset(at);
@@ -296,12 +334,19 @@ impl ScriptScreen {
             for at in &mut self.trail {
                 *at = follow(&edits, *at);
             }
+            for stop in &mut self.stops {
+                stop.at = follow(&edits, stop.at);
+            }
+            if let Some((_, Some(at))) = &mut self.standing {
+                *at = follow(&edits, *at);
+            }
         }
         let state = self.document.state();
         if self.told != Some(state) {
             self.told = Some(state);
             scripts.write(ctx, self.document.path(), self.document.text().as_str());
         }
+        self.keep_stops(scripts);
         if self.marked != Some(scripts.revision()) {
             self.marked = Some(scripts.revision());
             let problems = scripts.problems().get(self.document.path());
@@ -315,6 +360,130 @@ impl ScriptScreen {
                 })
                 .collect();
         }
+    }
+
+    /// Tells [`Scripts`] at which lines of the file the game stops, and takes over what others say
+    /// about that. A line that is not in the file is kept until it is.
+    pub fn keep_stops(&mut self, scripts: &mut Scripts) {
+        let path = self.document.path();
+        let text = self.document.text();
+        let first = |line: usize| {
+            let content = text.line(line);
+            text.line_range(line).start + content.len() - content.trim_start().len()
+        };
+        if let Some(standing) = scripts.standing.as_ref().filter(|now| now.path == path) {
+            if self.standing.is_none_or(|(stop, _)| stop != standing.stop) {
+                let (file, _) = self.document.in_file();
+                let line = (standing.line as usize).saturating_sub(1);
+                let line = carry(&file, text.as_str(), line).filter(|line| *line < text.lines());
+                self.standing = Some((standing.stop, line.map(first)));
+            }
+        } else {
+            self.standing = None;
+        }
+
+        let theirs = scripts.stops.of(path);
+        let versions = self.document.versions();
+        let news = !matches!(&self.noted, Some((known, _)) if known == theirs);
+        if news {
+            // Somebody else changed them, or this script was just opened.
+            let (file, _) = self.document.in_file();
+            self.stops.retain(|stop| !stop.known);
+            for one in theirs {
+                let line = carry(&file, text.as_str(), (one.line as usize).saturating_sub(1));
+                if let Some(line) = line.filter(|line| *line < text.lines()) {
+                    self.stops.push(Stop {
+                        at: first(line),
+                        condition: one.condition.clone(),
+                        known: true,
+                    });
+                }
+            }
+            self.noted = Some((theirs.to_vec(), versions));
+        } else if self
+            .noted
+            .as_ref()
+            .is_none_or(|(_, then)| *then != versions)
+        {
+            self.note_stops(scripts);
+        }
+    }
+
+    fn note_stops(&mut self, scripts: &mut Scripts) {
+        let text = self.document.text();
+        // Lines that became one have one breakpoint.
+        let mut lines = Vec::new();
+        self.stops.sort_by_key(|stop| stop.at);
+        self.stops.retain(|stop| {
+            let line = text.line_of(stop.at.min(text.len()));
+            let new = !lines.contains(&line);
+            lines.push(line);
+            new
+        });
+        let mut list = Vec::new();
+        if !self.stops.is_empty() {
+            let (file, _) = self.document.in_file();
+            for stop in &mut self.stops {
+                let line = carry(text.as_str(), &file, text.line_of(stop.at.min(text.len())));
+                stop.known = line.is_some();
+                list.extend(line.map(|line| Breakpoint {
+                    line: line as u32 + 1,
+                    condition: stop.condition.clone(),
+                }));
+            }
+        }
+        scripts.stops.set(self.document.path(), list);
+        let theirs = scripts.stops.of(self.document.path()).to_vec();
+        self.noted = Some((theirs, self.document.versions()));
+    }
+
+    /// The breakpoint in the line of a place.
+    fn stop_at(&self, at: usize) -> Option<usize> {
+        let text = self.document.text();
+        let line = text.line_of(at);
+        let mut stops = self.stops.iter();
+        stops.position(|stop| text.line_of(stop.at.min(text.len())) == line)
+    }
+
+    /// Sets a breakpoint in the line of a place, or takes away the one that is there.
+    fn switch_stop(&mut self, scripts: &mut Scripts, at: usize) {
+        match self.stop_at(at) {
+            Some(there) => _ = self.stops.remove(there),
+            None => self.set_stop(at, None),
+        }
+        self.note_stops(scripts);
+    }
+
+    fn set_stop(&mut self, at: usize, condition: Option<String>) {
+        if let Some(there) = self.stop_at(at) {
+            self.stops[there].condition = condition;
+            return;
+        }
+        let text = self.document.text();
+        let line = text.line_of(at);
+        let content = text.line(line);
+        self.stops.push(Stop {
+            at: text.line_range(line).start + content.len() - content.trim_start().len(),
+            condition,
+            known: false,
+        });
+    }
+
+    /// The names from the first one of a chain to the end of this word, such as `a.b.c`.
+    fn chain(&self, word: &Range<usize>) -> Option<String> {
+        let text = self.document.text();
+        let part = self.colors.part_at(text, word.start);
+        if matches!(part, Part::Keyword | Part::Comment | Part::String) {
+            return None;
+        }
+        let line = text.line_range(text.line_of(word.start));
+        let before = &text.as_str()[line.start..word.start];
+        let more =
+            before.trim_end_matches(|c: char| c == '.' || c == '_' || c.is_ascii_alphanumeric());
+        let chain = &text.as_str()[line.start + more.len()..word.end];
+        // Behind a bracket or a colon, more belongs to it than names.
+        let whole = !chain.starts_with('.') && !(more.ends_with(':') && !more.ends_with("::"));
+        (whole && !chain.starts_with(|c: char| c.is_ascii_digit())).then(|| chain.to_owned())
     }
 
     fn ask(&mut self, ctx: &Context, scripts: &mut Scripts, at: usize, ask: Ask) -> u64 {
@@ -438,7 +607,15 @@ impl ScriptScreen {
     /// Asks what the caret or the pointer is on.
     fn explain(&mut self, ctx: &Context, scripts: &mut Scripts, over: Range<usize>, by_key: bool) {
         let ticket = self.ask(ctx, scripts, over.start, Ask::Hover);
+        let expression = match &mut scripts.standing {
+            Some(standing) => self.chain(&over).inspect(|text| {
+                standing.point_at(text);
+                ctx.request_repaint();
+            }),
+            None => None,
+        };
         self.about = About {
+            expression,
             over: Some((over, self.now)),
             asked: true,
             ticket: Some(ticket),
@@ -505,6 +682,13 @@ impl ScriptScreen {
                 self.ask_for(PromptKind::Rename(word.start), text);
             }
             "line" => self.ask_for(PromptKind::Line, String::new()),
+            "stop" => self.switch_stop(scripts, at),
+            "condition" => {
+                let there = self.stop_at(at).map(|there| &self.stops[there]);
+                let text = there.and_then(|stop| stop.condition.clone());
+                self.close_popups();
+                self.ask_for(PromptKind::Condition(at), text.unwrap_or_default());
+            }
             "comment" => {
                 editing::comment(&mut self.document, self.now);
                 self.show_caret();
@@ -806,7 +990,12 @@ impl ScriptScreen {
         if own && pressed {
             self.close_popups();
             self.notice = None;
-            if self.view.is_beside(pos) {
+            if let Some(line) = self.view.stop_line(pos) {
+                self.dragged = None;
+                if line < self.document.text().lines() {
+                    self.switch_stop(scripts, whole.start);
+                }
+            } else if self.view.is_beside(pos) {
                 self.document.set_caret(Caret::new(whole.start, whole.end));
                 self.dragged = Some(whole.clone());
             } else if held.shift {
@@ -935,6 +1124,8 @@ impl ScriptScreen {
             document: &self.document,
             colors: &self.colors,
             marks: &self.marks,
+            stops: &self.stops,
+            standing: self.standing.and_then(|(_, at)| at),
             hits: self.find.hits(),
             preedit: &self.preedit,
             focused: self.listens,
@@ -1006,7 +1197,8 @@ impl ScriptScreen {
             .and_then(|pos| self.view.word_at(ui, &self.look(None), pos));
         if response.contains_pointer() {
             let beside = over.is_some_and(|pos| self.view.is_beside(pos));
-            ctx.set_cursor_icon(match (link.is_some(), beside) {
+            let stop = over.and_then(|pos| self.view.stop_line(pos));
+            ctx.set_cursor_icon(match (link.is_some() || stop.is_some(), beside) {
                 (true, _) => CursorIcon::PointingHand,
                 (_, true) => CursorIcon::Default,
                 _ => CursorIcon::Text,
@@ -1016,6 +1208,8 @@ impl ScriptScreen {
             document: &self.document,
             colors: &self.colors,
             marks: &self.marks,
+            stops: &self.stops,
+            standing: self.standing.and_then(|(_, at)| at),
             hits: self.find.hits(),
             preedit: &self.preedit,
             focused: self.listens,
@@ -1069,6 +1263,15 @@ impl ScriptScreen {
         match self.document.carets().len() {
             1 => {}
             many => status += &format!("   ·   {many} carets"),
+        }
+        if let Some(stop) = self.stop_at(at).map(|there| &self.stops[there]) {
+            status += "   ·   Breakpoint";
+            if let Some(condition) = &stop.condition {
+                status += &format!(" if {condition}");
+            }
+            if !stop.known {
+                status += ", once this is saved";
+            }
         }
         let range = text.line_range(line);
         let here = |mark: &&Mark| mark.range.start <= range.end && mark.range.end >= range.start;
@@ -1201,11 +1404,18 @@ impl ScriptScreen {
             .is_some_and(|(_, since)| self.now - since > REST);
         let touches = |mark: &&Mark| mark.range.start <= over.end && mark.range.end >= over.start;
         let marks: Vec<&Mark> = self.marks.iter().filter(touches).collect();
-        if (marks.is_empty() && self.about.hover.is_none()) || !(waited || self.about.by_key) {
+        let expression = self.about.expression.as_deref();
+        let worth = scripts.standing.as_ref().zip(expression);
+        let worth = worth.and_then(|(standing, text)| {
+            let worth = standing.worth(text)?;
+            Some(format!("{text} = {worth}"))
+        });
+        let nothing = marks.is_empty() && self.about.hover.is_none() && worth.is_none();
+        if nothing || !(waited || self.about.by_key) {
             return;
         }
         if let Some(place) = self.view.rect_of(ui, &self.look(None), over) {
-            let hover = self.about.hover.as_ref();
+            let hover = (self.about.hover.as_ref(), worth.as_deref());
             self.about.area = Some(popups::hover(ctx, id.with("about"), place, hover, &marks));
         }
     }
@@ -1215,6 +1425,10 @@ impl ScriptScreen {
         let (name, place) = match prompt.kind {
             PromptKind::Rename(at) => ("New name", self.view.rect_of(ui, &self.look(None), at..at)),
             PromptKind::Line => ("Line", None),
+            PromptKind::Condition(at) => (
+                "Stop only if this is true",
+                self.view.rect_of(ui, &self.look(None), at..at),
+            ),
         };
         let place = place.map_or(rect.center_top() - vec2(100.0, -20.0), |place| {
             place.left_bottom()
@@ -1265,6 +1479,12 @@ impl ScriptScreen {
             return;
         }
         match prompt.kind {
+            PromptKind::Condition(at) => {
+                let text = prompt.text.trim();
+                self.set_stop(at, (!text.is_empty()).then(|| text.to_owned()));
+                self.note_stops(scripts);
+                self.wants_focus = true;
+            }
             PromptKind::Line => {
                 if let Ok(line) = prompt.text.trim().parse::<u32>() {
                     self.trail.push(self.document.caret().head);

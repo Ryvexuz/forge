@@ -7,6 +7,8 @@ use std::time::SystemTime;
 use script_check::{Ask, Asked, Place, Problem, Service, Severity};
 use studio_ui::Context;
 
+use crate::stops::{Standing, Stops};
+
 /// Seconds between looks at whether another program changed a script.
 const LOOK: f64 = 1.0;
 /// What Luau calls its settings for a folder.
@@ -44,6 +46,10 @@ pub struct Scripts {
     looked: f64,
     /// Why nothing is checked.
     failed: Option<String>,
+    /// Where the scripts of a game stop.
+    pub stops: Stops,
+    /// Where one of them stands still now.
+    pub standing: Option<Standing>,
 }
 
 impl Scripts {
@@ -62,6 +68,8 @@ impl Scripts {
             revision: 0,
             looked: f64::NEG_INFINITY,
             failed: None,
+            stops: Stops::default(),
+            standing: None,
         }
     }
 

@@ -140,6 +140,16 @@ impl Debugger {
         self.changes.set(self.changes.get() + 1);
     }
 
+    /// Takes away those in all other files.
+    pub fn clear_breakpoints_but(&self, keep: impl Fn(&str) -> bool) {
+        let mut all = self.breakpoints.borrow_mut();
+        let before = all.len();
+        all.retain(|file, _| keep(file));
+        if all.len() != before {
+            self.changes.set(self.changes.get() + 1);
+        }
+    }
+
     /// Whether a script stops where it makes a mistake that ends it.
     pub fn stop_at_errors(&self, stop: bool) {
         self.at_errors.set(stop);

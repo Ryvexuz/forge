@@ -161,6 +161,16 @@ impl Document {
         self.state != self.saved
     }
 
+    /// What the file says, as far as it is known here. The number is another one for every such text
+    /// and every text here.
+    pub fn in_file(&self) -> (String, (u64, u64)) {
+        (plain(&self.there), self.versions())
+    }
+
+    pub fn versions(&self) -> (u64, u64) {
+        (self.state, self.saved)
+    }
+
     pub fn take_touched(&mut self) -> Vec<(Option<Touched>, Vec<Edit>)> {
         std::mem::take(&mut self.touched)
     }
