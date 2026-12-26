@@ -158,7 +158,8 @@ which has several times the speed of the graphics card above.
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
 each pixel in four looks in two directions how high things rise to both sides of it, up to 1.5 metres away, and
-works out how much of its surroundings is left ([Jimenez et al. 2016](https://www.activision.com/cdn/research/Practical_Real_Time_Strategies_for_Accurate_Indirect_Occlusion_NEW%20VERSION_COLOR.pdf)).
+works out how much of its surroundings is left (Jimenez et al. 2016, "Practical realtime strategies for accurate indirect occlusion", as in
+[XeGTAO](https://github.com/GameTechDev/XeGTAO)).
 On the ground in front of a step this is 0.03 off from what geometry says at most, with 1 for an open place. The
 method before it was up to 0.18 off, always too bright.
 
