@@ -2475,7 +2475,12 @@ impl SceneRenderer {
                 device,
                 "occlusion",
                 &l.occlusion,
-                &[globals.clone(), TextureView(&distance)],
+                &[
+                    globals.clone(),
+                    TextureView(&distance),
+                    self.lights[0].as_entire_binding(),
+                    self.lights[1].as_entire_binding(),
+                ],
             ),
             distance_from: bind(
                 device,

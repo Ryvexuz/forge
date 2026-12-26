@@ -53,7 +53,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
         let light = lights[i];
         let ray = local_light(light, pos, mirror_dir, s.alpha);
         if (ray.power > 0.0 && faces(s.normal, ray)) {
-            let reach = ray.power * lamplight(light, pos, b.face, turn);
+            let reach = ray.power * lamplight(light, pos, b.face, turn, near.lamps);
             color = color + light.color.rgb * reach * reflect_light(s, ray, boost);
         }
     }

@@ -243,11 +243,19 @@ method before it was up to 0.18 off, always too bright.
 The same pass follows a short way towards the sun, 0.25 metres and more with the distance. It finds what shadow
 maps are too coarse for: feet on the ground, and the shadow of a slab five centimetres high.
 
+It also follows the way to the lamp that is brightest at that place, 0.6 metres and more, among those that have no
+shadow maps. So feet stand on the ground in the light of a hundred lamps as well. If another one is as bright, half of
+the shadow is left. Unreal has this for each lamp that asks for it
+([Contact Shadows](https://dev.epicgames.com/documentation/en-us/unreal-engine/contact-shadows-in-unreal-engine)), and
+Unity for up to 24 lights that do
+([Contact Shadows](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Override-Contact-Shadows.html)).
+
 - Only what is in the picture counts, and things are taken to be about as thick as they look.
-- Lamps have no such short shadows, only those of their maps.
+- Lamps with shadow maps have no such short shadows, and of the others only the brightest at each place.
 
 On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
-method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well.
+method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well. Following
+the light of lamps takes another 0.8 ms in the Foundry, which has dozens of them, and 0.2 ms in the wood, which has none.
 
 ## Mirrors
 

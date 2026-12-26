@@ -441,7 +441,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = lights[i].color.rgb
-                * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn));
+                * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn, near.lamps));
         }
         if (has(GRAIN)) {
             let h = normalize(ray.shine + s.view);
@@ -486,9 +486,11 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
     if (simple) {
+        var lamps = vec3<f32>(0.0);
         for (var k = next_lamp(&walk); k >= 0; k = next_lamp(&walk)) {
-            color = color + plain_lamp(k, s, in.world, mirror_dir, boost);
+            lamps = lamps + plain_lamp(k, s, in.world, mirror_dir, boost);
         }
+        color = color + lamps * near.lamps;
     }
 
     // ---- Surroundings ----

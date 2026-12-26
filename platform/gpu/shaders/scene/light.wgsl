@@ -38,70 +38,12 @@ fn lacks(what: u32) -> bool {
     return (without & what) != 0u;
 }
 
-// These two are in lamps.rs as well.
-struct Light {
-    position: vec4<f32>,    // w: range
-    color: vec4<f32>,       // w: cosine of the outer cone angle
-    axis: vec4<f32>,        // from the light; w: 1 / (cos inner - cos outer)
-    size: vec4<f32>,        // radius, first tile of its shadow or -1, 1 for six tiles, texel at 1 m
-    across: vec4<f32>,      // from the middle of a panel to its edges; w: 1 for a panel
-    along: vec4<f32>,
-};
-
+// This is in lamps.rs as well.
 // One shadow map of a lamp.
 struct LampTile {
     matrix: mat4x4<f32>,    // from the world
     place: vec4<f32>,       // corner and side in the texture, layer
 };
-
-// ---- Lamps in reach -----------------------------------------------------------------------------
-
-// Goes through the lamps that may reach a part of the view.
-struct Walk {
-    first: u32,
-    word: u32,
-    last: u32,
-    bits: u32,
-};
-
-// The part of the view that holds a place, of so many across and up and 16 into the distance. `rule`
-// leads from its distance to a slice.
-fn cell_at(pos: vec3<f32>, rule: vec2<f32>, grid: vec2<f32>) -> u32 {
-    let clip = g.view_proj * vec4<f32>(pos, 1.0);
-    let deep = max(clip.w, 1e-4);
-    let at = clamp((clip.xy / deep * 0.5 + 0.5) * grid, vec2<f32>(0.0), grid - 1.0);
-    let slice = clamp(log2(deep) * rule.x + rule.y, 0.0, 15.0);
-    return (u32(slice) * u32(grid.y) + u32(at.y)) * u32(grid.x) + u32(at.x);
-}
-
-fn lamps_at(pos: vec3<f32>) -> Walk {
-    let words = u32(g.cells.z);
-    if (words == 0u) {
-        return Walk(0u, 0u, 0u, 0u);
-    }
-    let first = cell_at(pos, g.cells.xy, vec2<f32>(16.0, 9.0)) * words;
-    return Walk(first, first, first + words, cells[first]);
-}
-
-// Its place in `lights`, or -1 after the last. What glows is not among them, see nearby.wgsl.
-fn next_lamp(walk: ptr<function, Walk>) -> i32 {
-    let i = next_light(walk);
-    return select(i, -1, i >= i32(g.cells.w));
-}
-
-// The same for all of them.
-fn next_light(walk: ptr<function, Walk>) -> i32 {
-    while ((*walk).bits == 0u) {
-        (*walk).word = (*walk).word + 1u;
-        if ((*walk).word >= (*walk).last) {
-            return -1;
-        }
-        (*walk).bits = cells[(*walk).word];
-    }
-    let bit = firstTrailingBit((*walk).bits);
-    (*walk).bits = (*walk).bits & ((*walk).bits - 1u);
-    return i32(((*walk).word - (*walk).first) * 32u + bit);
-}
 
 // ---- Air ----------------------------------------------------------------------------------------
 
@@ -252,9 +194,19 @@ fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
     return vec2<f32>(sum.x / max(sum.y, 1.0), sum.y / 12.0);
 }
 
-// Whether the samples lie so close together that a place they call open or shut as one is so.
-fn agreed(share: f32, reach: f32) -> bool {
-    return reach < 6.0 && (share <= 0.0 || share >= 1.0);
+// Whether the samples lie so close together that a place they call open or shut as one is so. A spot
+// of light between leaves can be smaller than the gaps between them, so what `shadow_tent` reads has to agree.
+fn agreed(f: Field, share: f32, reach: f32) -> bool {
+    if (reach >= 6.0 || (share > 0.0 && share < 1.0)) {
+        return false;
+    }
+    let side = 1.25 * g.texels.w;
+    var lit = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let off = vec2<f32>(f32(i & 1), f32(i >> 1u)) * 2.0 - 1.0;
+        lit = lit + textureSampleCompareLevel(shadows, shadow_cmp, f.at.xy + off * side, f.layer, f.at.z);
+    }
+    return lit == 4.0 - 4.0 * share;
 }
 
 // A tent `width` texels wide in five by five bilinear fetches.
@@ -317,7 +269,7 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     var f = cascade_field(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
     let reach = clamp(search / g.texels[f.layer], 3.0, 24.0);
     let found = casters_near(f, reach, turn);
-    if (agreed(found.y, reach)) {
+    if (agreed(f, found.y, reach)) {
         return 1.0 - found.y;
     }
     let m = g.shadow[f.layer];
@@ -361,10 +313,10 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
     return lit + open;
 }
 
-// Share of a local light that reaches a point.
-fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
+// Share of a local light that reaches a point. `small` is what a lamp without shadow maps has left.
+fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: f32) -> f32 {
     if (lacks(SPECIAL_LAMPS) || light.size.y < 0.0) {
-        return 1.0;
+        return small;
     }
     var tile = i32(light.size.y);
     let ray = pos - light.position.xyz;
@@ -413,7 +365,7 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 
         vec2<f32>(flat_texel / g.texels.w), b / (depth * depth));
     let reach = clamp(light.size.x / flat_texel, 3.0, 24.0);
     let found = casters_near(f, reach, turn);
-    if (agreed(found.y, reach)) {
+    if (agreed(f, found.y, reach)) {
         return 1.0 - found.y;
     }
     let caster = b / max(a - found.x, 1e-5);
@@ -576,7 +528,7 @@ fn surrounding_seen(pos: vec3<f32>, dir: vec3<f32>, known: Indirect) -> vec3<f32
             let lean = textureLoad(near_lean, texel, 0);
             if (abs(lean.w - clip.w) < 0.1 * clip.w) {
                 let way = lean.xyz / max(length(lean.xyz), 1.0);
-                let near = Nearby(1.0, 1.0, true, textureLoad(near_light, texel, 0), way, 1.0);
+                let near = Nearby(1.0, 1.0, 1.0, true, textureLoad(near_light, texel, 0), way, 1.0);
                 return surrounding_near(near, pos, dir, dir, dir, known);
             }
         }
@@ -592,6 +544,7 @@ fn brightness(color: vec3<f32>) -> f32 {
 struct Nearby {
     open: f32,          // share of the surroundings that corners and gaps leave open
     sun: f32,           // share of the sun that small things leave
+    lamps: f32,         // the same for all lamps together that have no shadow maps
     known: bool,        // whether the light belongs to this place
     light: vec4<f32>,   // see nearby.wgsl
     lean: vec3<f32>,
@@ -601,7 +554,7 @@ struct Nearby {
 // Blends the four texels around where all of them are as far away as this, and takes the one that
 // fits best at edges, so that nothing bleeds across them (Jansen and Bavoil 2011).
 fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
-    var out = Nearby(1.0, 1.0, false, vec4<f32>(0.0), vec3<f32>(0.0), 1.0);
+    var out = Nearby(1.0, 1.0, 1.0, false, vec4<f32>(0.0), vec3<f32>(0.0), 1.0);
     let shut = g.finish.y > 0.0;
     if (!shut && !is_bounced()) {
         return out;
@@ -633,6 +586,7 @@ fn nearby(clip: vec4<f32>, pos: vec3<f32>) -> Nearby {
         let found = textureSampleLevel(occlusion, clamped, at, 0.0);
         out.open = mix(1.0, found.r, g.finish.y);
         out.sun = found.b;
+        out.lamps = found.a;
     }
     if (is_bounced()) {
         out.light = textureSampleLevel(near_light, clamped, at, 0.0);

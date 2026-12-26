@@ -1056,8 +1056,9 @@ fn occlusion_is_as_strong_as_the_corner_makes_it() {
 
 /// A slab five centimetres high, too thin for shadow maps that reach far, and a ball beside it that must
 /// not shade itself.
-#[test]
-fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
+/// `most` is what is left right behind the slab of the light on open ground, and `around` how many in a
+/// hundred pixels around the ball may be darker than they should.
+fn small_things_stand_in(mut env: Environment, lights: &[PointLight], (most, around): (f32, i32)) {
     let _gpu = serial();
     let mut scene = capture(&World {
         meshes: vec![
@@ -1073,12 +1074,22 @@ fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
         ],
         ..World::default()
     });
-    let mut env = sunny(unit([0.0, 1.0, -1.0]), 2.0);
-    env.sun.shadow_distance = 400.0;
     let camera = Camera::look_at([0.0, 2.0, 2.0], [0.0, 0.0, 0.4], 0.7);
-    let plain = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    let mut shot = |env, lights: &[PointLight]| {
+        let frame = Frame {
+            lights,
+            ..Frame::new(camera, env)
+        };
+        scene.capture(&frame, 640, 480).expect("render")
+    };
+    // With shadow maps one knows what a lamp should reach.
+    let mapped = lights.iter().map(|light| PointLight {
+        shadow: true,
+        ..*light
+    });
+    let plain = shot(env, &mapped.collect::<Vec<_>>());
     env.post.occlusion = 1.0;
-    let shaded = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    let shaded = shot(env, lights);
     let (f, up) = (unit([0.0, -2.0, -1.6]), unit([0.0, 1.6, -2.0]));
     let row = |y: f32, z: f32| {
         let rel = [0.0, y - 2.0, z - 2.0];
@@ -1091,25 +1102,49 @@ fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
         "lit {lit:.0}, behind the slab {:.0} before, {:.0} now",
         near.0, near.1
     );
-    assert!(near.1 < 0.2 * lit, "no shadow behind the slab");
+    assert!(near.1 < most * lit, "no shadow behind the slab");
     for (y, z) in [(0.0, 0.12), (0.0, 0.5), (0.05, -0.1), (0.05, -0.3)] {
         let (a, b) = (at(&plain, y, z), at(&shaded, y, z));
         assert!((a - b).abs() < 0.03 * lit, "{y} {z}: {a} became {b}");
     }
-    // The ball: where the sun shines on it, it stays as it was.
-    let (mut lost, mut seen) = (0, 0);
-    for (x, y) in (100..400).flat_map(|y| (400..560).map(move |x| (x, y))) {
-        let (a, b) = (
-            f32::from(plain.pixel(x, y)[0]),
-            f32::from(shaded.pixel(x, y)[0]),
-        );
-        if a > 0.5 * lit {
-            seen += 1;
-            lost += i32::from(b < 0.9 * a);
+    // Where the light shines on the ball it stays as it was, and so does the ground around it, as far as the
+    // picture tells how thick the ball is.
+    for (rows, most) in [(30..150, 1), (100..400, around)] {
+        let (mut lost, mut seen) = (0, 0);
+        for (x, y) in rows.flat_map(|y| (400..560).map(move |x| (x, y))) {
+            let (a, b) = (
+                f32::from(plain.pixel(x, y)[0]),
+                f32::from(shaded.pixel(x, y)[0]),
+            );
+            if a > 0.5 * lit {
+                seen += 1;
+                lost += i32::from(b < 0.9 * a);
+            }
         }
+        println!("{lost} of {seen} lit pixels got darker on the ball or around it");
+        assert!(seen > 7_000 && lost * 100 < seen * most, "{lost} of {seen}");
     }
-    println!("{lost} of {seen} lit pixels got darker around the ball");
-    assert!(seen > 10_000 && lost * 100 < seen, "{lost} of {seen}");
+}
+
+#[test]
+fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
+    let mut env = sunny(unit([0.0, 1.0, -1.0]), 2.0);
+    env.sun.shadow_distance = 400.0;
+    small_things_stand_in(env, &[], (0.2, 1));
+}
+
+#[test]
+fn small_things_stand_in_the_light_of_lamps_without_shadow_maps() {
+    let lamp = |z: f32, light: f32| PointLight {
+        position: [0.0, 4.0, z],
+        color: [light; 3],
+        range: 30.0,
+        radius: 0.02,
+        ..PointLight::default()
+    };
+    small_things_stand_in(dark(), &[lamp(-4.0, 60.0)], (0.2, 4));
+    // Another one of a fifth of its strength from the other side still lights what is behind the slab.
+    small_things_stand_in(dark(), &[lamp(-4.0, 60.0), lamp(4.5, 12.0)], (0.6, 4));
 }
 
 #[test]

@@ -59,7 +59,7 @@ fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
         if (max(light.r, max(light.g, light.b)) * slant < 1e-4) {
             continue;
         }
-        let open = lamplight(lights[i], pos, face, -1.0);
+        let open = lamplight(lights[i], pos, face, -1.0, 1.0);
         out.light = out.light + light * (slant * open);
         let bright = brightness(light) * open;
         out.way = out.way + ray.matte * bright;

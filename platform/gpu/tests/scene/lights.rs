@@ -87,6 +87,42 @@ fn light_through_a_narrow_gap_has_no_dark_specks() {
     assert!(image.pixel(10, 128)[1] < 20);
 }
 
+/// Holes of a few centimetres in a roof, as between leaves. Each lets a round spot of light through, with an
+/// edge that gets darker step by step.
+#[test]
+fn small_spots_of_light_have_no_dark_specks() {
+    let _gpu = serial();
+    const STEP: f32 = 0.16;
+    let mut world = sheet_over_ground(0.01, 0.0);
+    world.meshes.push(Mesh::cuboid([0.06, 0.01, 0.08]));
+    world.meshes.push(Mesh::cuboid([0.08, 0.01, 0.05]));
+    world.instances.truncate(1);
+    for (x, z) in (-14..=14).flat_map(|z| (-14..=14).map(move |x| (x, z))) {
+        let at = [x as f32 * STEP, 2.0, z as f32 * STEP];
+        let next = [at[0] + 0.5 * STEP, 2.0, at[2] + 0.02];
+        world.instances.push(Instance::at(2, 0, at));
+        world.instances.push(Instance::at(3, 0, next));
+    }
+    let mut scene = capture(&world);
+    let mut env = sunny(unit([0.2, 1.0, 0.1]), 4.0);
+    // In finer maps the samples that look for shade lie close enough together, and in coarser ones they
+    // are not needed.
+    for reach in [60.0, 120.0, 180.0, 240.0] {
+        env.sun.shadow_distance = reach;
+        let frame = Frame::new(overhead(0.0, 0.0, 0.8), env);
+        let image = scene.capture(&frame, 256, 256).unwrap();
+        let at = |x: u32, y: u32| i32::from(image.pixel(x, y)[1]);
+        let (mut specks, mut lit) = (0, 0);
+        for (x, y) in (1..255).flat_map(|y| (1..255).map(move |x| (x, y))) {
+            let around = [at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)];
+            lit += i32::from(at(x, y) > 60);
+            specks += i32::from(at(x, y) + 12 < *around.iter().min().unwrap());
+        }
+        println!("{reach} m: {specks} dark specks, {lit} pixels in the light");
+        assert!(lit > 1_000 && specks == 0, "{reach}: {specks} {lit}");
+    }
+}
+
 #[test]
 fn lamps_cast_shadows_all_around() {
     let _gpu = serial();

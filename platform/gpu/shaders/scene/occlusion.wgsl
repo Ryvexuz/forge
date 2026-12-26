@@ -1,5 +1,7 @@
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var distances: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> lights: array<Light>;
+@group(0) @binding(3) var<storage, read> cells: array<u32>;
 
 // How far around corners and gaps count, in metres. Bounced light knows of what is further away.
 const RADIUS: f32 = 1.5;
@@ -7,7 +9,7 @@ const RADIUS: f32 = 1.5;
 const FULL: f32 = 0.6;
 const SLICES: i32 = 2;
 const STEPS: i32 = 6;       // to each side
-const SUN_STEPS: i32 = 14;
+const WAY_STEPS: i32 = 14;
 const PI: f32 = 3.14159265;
 
 fn limit() -> vec2<i32> {
@@ -77,22 +79,18 @@ fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: 
     return clamp(open / f32(SLICES), 0.0, 1.0);
 }
 
-// Whether something small stands between a surface and the sun, which the shadow maps are too coarse for or
-// hold off to keep surfaces from shading themselves.
-fn sun_open(p: vec3<f32>, n: vec3<f32>, turn: f32) -> f32 {
-    let sun = vec3<f32>(dot(g.sun_dir.xyz, normalize(g.right.xyz)), dot(g.sun_dir.xyz, normalize(g.up.xyz)),
-        dot(g.sun_dir.xyz, g.forward.xyz));
-    if (max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) <= 0.0 || dot(n, sun) <= 0.0) {
-        return 1.0;
-    }
+// How much of the light from a direction gets past what the picture shows within `long` metres.
+fn way_open(p: vec3<f32>, n: vec3<f32>, dir: vec3<f32>, long: f32, turn: f32) -> f32 {
     let far = looks_away(p.z);
-    let long = min(0.25 + 0.02 * far, 1.5);
     let start = p + n * (0.002 + 0.001 * far);
     // Thicker things could be anything behind what is seen of them.
     let thick = 0.05 + 0.3 * long;
-    for (var i = 0; i < SUN_STEPS; i = i + 1) {
-        let t = (f32(i) + turn) / f32(SUN_STEPS);
-        let at = start + sun * (t * t * long);
+    for (var i = 0; i < WAY_STEPS; i = i + 1) {
+        let t = (f32(i) + turn) / f32(WAY_STEPS);
+        let at = start + dir * (t * t * long);
+        if (at.z <= 0.0) {
+            break;
+        }
         let there = vec2<i32>(floor(pixel_of(at)));
         if (any(there < vec2<i32>(0)) || any(there > limit())) {
             break;
@@ -106,8 +104,80 @@ fn sun_open(p: vec3<f32>, n: vec3<f32>, turn: f32) -> f32 {
     return 1.0;
 }
 
-// For one pixel in four. Red is the open share of the hemisphere, green the distance it belongs to, and blue
-// how much of the sun small things leave.
+fn to_view(dir: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(dir, normalize(g.right.xyz)), dot(dir, normalize(g.up.xyz)),
+        dot(dir, g.forward.xyz));
+}
+
+// Whether something small stands between a surface and the sun, which the shadow maps are too coarse for or
+// hold off to keep surfaces from shading themselves.
+fn sun_open(p: vec3<f32>, n: vec3<f32>, turn: f32) -> f32 {
+    let sun = to_view(g.sun_dir.xyz);
+    if (max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) <= 0.0 || dot(n, sun) <= 0.0) {
+        return 1.0;
+    }
+    return way_open(p, n, sun, min(0.25 + 0.02 * looks_away(p.z), 1.5), turn);
+}
+
+// How much of the light of lamps without shadow maps gets past what is close to a surface. Only the way to the
+// brightest there is looked at, so the more of them are alike the less one sees of it.
+fn lamps_open(p: vec3<f32>, n: vec3<f32>, turn: vec2<f32>) -> f32 {
+    let far = looks_away(p.z);
+    if (g.cells.z == 0.0 || far > 60.0) {
+        return 1.0;
+    }
+    let pos = g.eye.xyz + normalize(g.right.xyz) * p.x + normalize(g.up.xyz) * p.y + g.forward.xyz * p.z;
+    let face = normalize(g.right.xyz) * n.x + normalize(g.up.xyz) * n.y + g.forward.xyz * n.z;
+    var sum = 0.0;
+    var most = 0.0;
+    var way = vec4<f32>(0.0);
+    var walk = lamps_at(pos);
+    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
+        let place = lights[i].position;
+        let size = lights[i].size;
+        let d = place.xyz - pos;
+        let dist2 = max(dot(d, d), 1e-6);
+        let x = dist2 / (place.w * place.w);
+        let above = dot(d, face);
+        if (x >= 1.0 || above <= 0.0) {
+            continue;
+        }
+        let l = d * inverseSqrt(dist2);
+        let axis = lights[i].axis;
+        var cone = clamp((dot(-l, axis.xyz) - lights[i].color.w) * axis.w, 0.0, 1.0);
+        if (lights[i].across.w > 0.5) {
+            cone = sqrt(max(dot(-l, axis.xyz), 0.0));
+        }
+        let color = lights[i].color.rgb;
+        let light = max(color.r, max(color.g, color.b)) * cone * cone * (1.0 - x * x) * (1.0 - x * x)
+            * dot(l, face) / max(dist2, size.x * size.x);
+        if (size.y < 0.0) {
+            sum = sum + light;
+            if (light > most) {
+                most = light;
+                way = vec4<f32>(d, size.x);
+            }
+        }
+    }
+    if (most <= 0.0) {
+        return 1.0;
+    }
+    // Another part of the lamp for each pixel in a tile, whose mean has soft edges.
+    let dist = length(way.xyz);
+    let dir = way.xyz / dist;
+    let side = normalize(cross(dir, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9)));
+    let angle = turn.y * 2.0 * PI;
+    let aim = way.xyz + (side * cos(angle) + cross(dir, side) * sin(angle)) * (way.w * sqrt(turn.x));
+    let long = min(0.6 + 0.04 * far, dist - way.w);
+    if (long <= 0.0) {
+        return 1.0;
+    }
+    let open = way_open(p, n, to_view(normalize(aim)), long, turn.x);
+    return 1.0 - most / sum * (1.0 - open);
+}
+
+// For one pixel in four. Red is the open share of the hemisphere, green the distance it belongs to, and the
+// others how much small things leave of the sun and of lamps.
 @fragment
 fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(in.clip.xy);
@@ -125,5 +195,6 @@ fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     let cell = pixel & vec2<i32>(3);
     let turn = f32((cell.x * 5 + cell.y * 3 + (cell.x ^ cell.y) * 6) & 15) / 16.0;
     let other = fract(turn * 7.0 + 0.5 / 16.0);
-    return vec4<f32>(openness(pixel, p, n, eye, vec2<f32>(turn, other)), p.z, sun_open(p, n, other), 1.0);
+    return vec4<f32>(openness(pixel, p, n, eye, vec2<f32>(turn, other)), p.z, sun_open(p, n, other),
+        lamps_open(p, n, vec2<f32>(other, turn)));
 }
