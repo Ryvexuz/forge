@@ -1,7 +1,8 @@
 //! Large models that are only as fine as each piece of them has to be.
 use super::models::{File, HERE, at, factors};
 use super::*;
-use gpu::scene::{ModelId, Placed, Quality};
+use gpu::scene::{Dress, ModelId, Placed, Quality};
+use materials::{MaterialFile, compile};
 
 const SIZE: (u32, u32) = (640, 360);
 
@@ -147,6 +148,49 @@ fn copies_of_a_large_model_each_have_their_own_pieces() {
     println!("{few} of {most} triangles, {mean} apart, {many} by a lot");
     // The low sun shows every bump of the one on the right.
     assert!(few * 5 < most && mean < 2.8 && many < 0.06);
+}
+
+#[test]
+fn a_large_model_has_its_pieces_in_a_material_of_nodes() {
+    let _gpu = serial();
+    let mut shown = Shown::new();
+    // The same as its own, and one that lifts every point.
+    let [same, lifted] = ["", r#", "offset": [0, 0.05, 0]"#].map(|more| {
+        let set = format!(r#""color": [0.6, 0.6, 0.6], "roughness": 0.8{more}"#);
+        let text = format!(
+            r#"{{ "format": "material", "version": 1, "output": {{ "set": {{ {set} }} }} }}"#
+        );
+        let Ok(MaterialFile::Nodes(def)) = MaterialFile::from_json(&text) else {
+            panic!("{text}");
+        };
+        let compiled = compile(&def, false).unwrap();
+        shown.scene.renderer_mut().add_graph(compiled.into(), &[])
+    });
+    let place = |dresses| Placed {
+        dresses,
+        ..Placed::new(shown.id, HERE)
+    };
+    let dress = |graph| {
+        [Dress {
+            material: None,
+            graph,
+            values: &[],
+        }]
+    };
+    let (same, lifted) = (dress(same), dress(lifted));
+    let (own, same, lifted) = ([place(&[])], [place(&same)], [place(&lifted)]);
+    let eye = [0.55, 0.45, 0.7].map(|v| v * 1.5);
+    let (all, most) = shown.draw(eye, 0, &own);
+    let (file, few) = shown.draw(eye, 100, &own);
+    let (nodes, as_few) = shown.draw(eye, 100, &same);
+    assert_eq!(few, as_few);
+    assert!(few * 3 < most, "{few} of {most}");
+    let (mean, many) = apart(&file, &nodes);
+    assert!(mean < 0.1 && many < 1e-3, "{mean} {many}");
+    // Nodes that move points count on having all of them.
+    let (moved, count) = shown.draw(eye, 100, &lifted);
+    assert_eq!(count, most);
+    assert!(apart(&all, &moved).0 > 1.0);
 }
 
 #[test]

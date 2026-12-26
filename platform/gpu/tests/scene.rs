@@ -14,6 +14,8 @@ mod bounce;
 mod decals;
 #[path = "scene/glows.rs"]
 mod glows;
+#[path = "scene/graphs.rs"]
+mod graphs;
 #[path = "scene/ground.rs"]
 mod ground;
 #[path = "scene/levels.rs"]

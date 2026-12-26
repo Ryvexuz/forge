@@ -1,0 +1,30 @@
+{
+  "format": "material",
+  "version": 1,
+  "parameters": [
+    {"name": "speed", "type": "number", "value": 0.5, "range": [0, 4], "about": "How often they swell in a second"},
+    {"name": "width", "type": "number", "value": 0.06, "range": [0.01, 0.4], "about": "How wide the lines are"},
+    {"name": "count", "type": "number", "value": 4, "range": [1, 32], "about": "How many squares go over the model's pictures"},
+    {"name": "strength", "type": "number", "value": 6, "range": [0, 40], "about": "How bright they are"},
+    {"name": "light", "type": "color", "value": [0.05, 0.6, 1.0, 1], "about": "The color of the light"},
+    {"name": "panel", "type": "color", "value": [0.02, 0.022, 0.03, 1], "about": "What is between the lines"}
+  ],
+  "nodes": [
+    {"id": 1, "kind": "parameter", "at": [-1500, 132], "set": {"name": "speed"}},
+    {"id": 2, "kind": "parameter", "at": [-1250, 132], "set": {"name": "width"}},
+    {"id": 3, "kind": "parameter", "at": [-1500, 0], "set": {"name": "count"}},
+    {"id": 4, "kind": "parameter", "at": [-1000, 420], "set": {"name": "strength"}},
+    {"id": 5, "kind": "parameter", "at": [-500, 0], "set": {"name": "light"}},
+    {"id": 6, "kind": "parameter", "at": [-250, 0], "set": {"name": "panel"}},
+    {"id": 7, "kind": "coordinates", "at": [-1250, 0], "in": {"scale": "3"}},
+    {"id": 8, "kind": "lines", "at": [-1000, 0], "in": {"x": "7.u", "width": "2"}},
+    {"id": 9, "kind": "lines", "at": [-1000, 132], "in": {"x": "7.v", "width": "2"}},
+    {"id": 10, "kind": "greatest", "name": "All Lines", "at": [-750, 0], "in": {"a": "8", "b": "9"}},
+    {"id": 11, "kind": "time", "at": [-1250, 264], "in": {"speed": "1"}},
+    {"id": 12, "kind": "remap", "at": [-1000, 264], "set": {"new_low": 0.15, "new_high": 1}, "in": {"x": "11.wave"}},
+    {"id": 13, "kind": "multiply", "at": [-750, 132], "in": {"a": "12", "b": "4"}},
+    {"id": 14, "kind": "multiply", "at": [-500, 132], "in": {"a": "10", "b": "13"}},
+    {"id": 15, "kind": "multiply", "at": [-250, 132], "in": {"a": "5", "b": "14"}}
+  ],
+  "output": {"at": [0, 0], "set": {"metallic": 0.6, "roughness": 0.35}, "in": {"color": "6", "glow": "15"}}
+}

@@ -1,0 +1,35 @@
+{
+  "format": "material",
+  "version": 1,
+  "parameters": [
+    {"name": "wet", "type": "number", "value": 0.5, "range": [0, 1], "about": "How much water there is"},
+    {"name": "scale", "type": "number", "value": 3, "range": [0.1, 20], "about": "How many stones a metre has"},
+    {"name": "stone", "type": "color", "value": [0.32, 0.3, 0.27, 1], "about": "The dry stone"}
+  ],
+  "nodes": [
+    {"id": 1, "kind": "parameter", "at": [-1250, 288], "set": {"name": "wet"}},
+    {"id": 2, "kind": "parameter", "at": [-2250, 0], "set": {"name": "scale"}},
+    {"id": 3, "kind": "parameter", "at": [-1250, 0], "set": {"name": "stone"}},
+    {"id": 4, "kind": "noise", "name": "Stones", "at": [-2000, 0], "set": {"detail": 1, "style": "cells"}, "in": {"scale": "2"}},
+    {"id": 5, "kind": "noise", "name": "Grain", "at": [-1750, 0], "set": {"scale": 25, "detail": 3, "style": "gradient"}},
+    {"id": 6, "kind": "smoothstep", "name": "Gaps between Them", "at": [-1750, 156], "set": {"low": 0.02, "high": 0.2}, "in": {"x": "4.edge"}},
+    {"id": 7, "kind": "remap", "at": [-1250, 132], "set": {"new_low": 0.6, "new_high": 1.25}, "in": {"x": "4.cell"}},
+    {"id": 8, "kind": "multiply", "at": [-1000, 0], "in": {"a": "3", "b": "7"}},
+    {"id": 9, "kind": "remap", "at": [-1000, 132], "set": {"new_low": 0.6, "new_high": 1.3}, "in": {"x": "5"}},
+    {"id": 10, "kind": "multiply", "at": [-750, 0], "in": {"a": "8", "b": "9"}},
+    {"id": 11, "kind": "mix", "at": [-750, 132], "set": {"a": 0.3, "b": 1}, "in": {"share": "6"}},
+    {"id": 12, "kind": "multiply", "name": "Dry Color", "at": [-500, 0], "in": {"a": "10", "b": "11"}},
+    {"id": 13, "kind": "multiply", "at": [-1500, 156], "set": {"b": 0.35}, "in": {"a": "5"}},
+    {"id": 14, "kind": "mix", "at": [-1500, 0], "set": {"a": 0, "b": 0.65}, "in": {"share": "6"}},
+    {"id": 15, "kind": "add", "name": "Height", "at": [-1250, 420], "in": {"a": "14", "b": "13"}},
+    {"id": 16, "kind": "subtract", "at": [-1000, 288], "in": {"a": "1", "b": "15"}},
+    {"id": 17, "kind": "smoothstep", "name": "Under Water", "at": [-750, 288], "set": {"low": -0.15, "high": 0.05}, "in": {"x": "16"}},
+    {"id": 18, "kind": "mix", "at": [-500, 132], "set": {"a": 1, "b": 0.4}, "in": {"share": "17"}},
+    {"id": 19, "kind": "multiply", "at": [-250, 0], "in": {"a": "12", "b": "18"}},
+    {"id": 20, "kind": "mix", "at": [-250, 132], "set": {"a": 0.85, "b": 0.04}, "in": {"share": "17"}},
+    {"id": 21, "kind": "mix", "name": "Water Is Flat", "at": [-500, 288], "set": {"a": 0.02, "b": 0}, "in": {"share": "17"}},
+    {"id": 22, "kind": "bump", "at": [-250, 288], "in": {"height": "15", "strength": "21"}},
+    {"id": 23, "kind": "mix", "at": [-250, 420], "set": {"a": 0.45, "b": 1}, "in": {"share": "6"}}
+  ],
+  "output": {"at": [0, 0], "in": {"color": "19", "roughness": "20", "normal": "22", "occlusion": "23"}}
+}

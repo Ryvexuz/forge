@@ -1,0 +1,27 @@
+{
+  "format": "material",
+  "version": 1,
+  "blend": "own",
+  "parameters": [
+    {"name": "snow", "type": "number", "value": 0.5, "range": [0, 1], "about": "How much snow there is"},
+    {"name": "uneven", "type": "number", "value": 0.35, "range": [0, 1], "about": "How uneven its edge is"},
+    {"name": "white", "type": "color", "value": [0.86, 0.9, 0.95, 1], "about": "The snow"}
+  ],
+  "nodes": [
+    {"id": 1, "kind": "parameter", "at": [-750, 132], "set": {"name": "snow"}},
+    {"id": 2, "kind": "parameter", "at": [-1000, 132], "set": {"name": "uneven"}},
+    {"id": 3, "kind": "parameter", "at": [-500, 0], "set": {"name": "white"}},
+    {"id": 4, "kind": "own", "at": [-750, 0]},
+    {"id": 5, "kind": "noise", "at": [-1250, 0], "set": {"scale": 5, "detail": 4, "style": "gradient"}},
+    {"id": 6, "kind": "subtract", "at": [-1000, 0], "set": {"b": 0.5}, "in": {"a": "5"}},
+    {"id": 7, "kind": "multiply", "at": [-750, 264], "in": {"a": "6", "b": "2"}},
+    {"id": 8, "kind": "on_top", "name": "Where Snow Lies", "at": [-500, 132], "set": {"soft": 0.12}, "in": {"normal": "4.normal", "amount": "1", "uneven": "7"}},
+    {"id": 9, "kind": "mix", "at": [-250, 0], "in": {"a": "4.color", "b": "3", "share": "8"}},
+    {"id": 10, "kind": "mix", "at": [-250, 156], "set": {"b": 0}, "in": {"a": "4.metallic", "share": "8"}},
+    {"id": 11, "kind": "mix", "at": [-250, 312], "set": {"b": 0.75}, "in": {"a": "4.roughness", "share": "8"}},
+    {"id": 12, "kind": "bump", "at": [-500, 312], "set": {"strength": 0.03}, "in": {"height": "5"}},
+    {"id": 13, "kind": "mix", "at": [-250, 468], "in": {"a": "4.normal", "b": "12", "share": "8"}},
+    {"id": 14, "kind": "mix", "at": [-250, 624], "set": {"b": 0}, "in": {"a": "4.glow", "share": "8"}}
+  ],
+  "output": {"at": [0, 0], "in": {"color": "9", "metallic": "10", "roughness": "11", "normal": "13", "glow": "14", "occlusion": "4.occlusion"}}
+}

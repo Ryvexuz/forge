@@ -775,6 +775,16 @@ impl World {
 impl LookHost for World {
     fn set_look(&mut self, entity: EntityId, look: Look, everyone: bool) -> Result<(), String> {
         self.thing(entity)?;
+        if let Look::Material {
+            asset: Some(name), ..
+        } = &look
+            && !name.is_empty()
+        {
+            let asset = self.level.assets.get(name);
+            if asset.is_none_or(|asset| asset.kind != AssetKind::Material) {
+                return Err(format!("the level has no material `{name}`"));
+            }
+        }
         self.looks.push((entity, look, everyone));
         Ok(())
     }

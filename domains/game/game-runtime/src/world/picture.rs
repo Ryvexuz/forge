@@ -15,6 +15,7 @@ use super::decals::{ShownDecal, ShownTrack, hung};
 use super::effects::LoadedEffect;
 use super::game::Game;
 use super::look::lit;
+use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
 use gpu::scene::Paint;
@@ -48,6 +49,8 @@ pub struct ShownModel<'a> {
     pub takes: u8,
     /// Those of its materials that differ from that.
     pub paints: Vec<Paint>,
+    /// What it wears in place of its own materials.
+    pub dresses: Vec<ShownDress<'a>>,
 }
 
 impl<'a> ShownModel<'a> {
@@ -62,6 +65,7 @@ impl<'a> ShownModel<'a> {
             glow: [0.0; 3],
             takes: On::WORLD,
             paints: Vec::new(),
+            dresses: Vec::new(),
         }
     }
 }
@@ -301,6 +305,9 @@ impl Game {
             let paints = parts.model.as_ref().map_or_else(Vec::new, |model| {
                 world.paints(entity, &model.asset, (tint, glow))
             });
+            let dresses = (parts.model.as_ref()).map_or_else(Vec::new, |model| {
+                world.dresses(entity, model, pieces.is_some())
+            });
             if let Some((model, joints)) = pieces {
                 models.push(ShownModel {
                     entity,
@@ -314,6 +321,7 @@ impl Game {
                     glow,
                     takes,
                     paints,
+                    dresses,
                 });
             } else if let Some(model) = &parts.model {
                 models.push(ShownModel {
@@ -325,6 +333,7 @@ impl Game {
                     glow,
                     takes,
                     paints,
+                    dresses,
                 });
             }
             if let Some(own) = &parts.decal

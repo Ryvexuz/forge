@@ -1,15 +1,18 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
+use super::bounce::Shape;
+use super::graphs::{Graphs, Tone, Worn, dress_of};
 use super::levels::{Level, Sight, choose};
 use super::loading::{ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces};
-use super::pipelines::{Faces, Layouts, ModelKey, ModelPipelines, Stage};
+use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage};
 use super::renderer::bind;
 use super::texture::half;
 use super::timing::Stamps;
 use super::{Placed, Rows, Vec3};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
+use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbMaterial};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -27,7 +30,7 @@ pub struct ModelId {
 }
 
 /// The same bits as in model.wgsl.
-mod feature {
+pub(super) mod feature {
     pub const RELIEF: u32 = 1;
     pub const TANGENTS: u32 = 2;
     pub const BLENDED: u32 = 4;
@@ -39,6 +42,7 @@ mod feature {
     pub const THROUGH: u32 = 256;
     pub const LEAF: u32 = 512;
     pub const FLAT: u32 = 1024;
+    pub const GRAPH: u32 = 2048;
 }
 
 /// Models further away than so many times their radius are as fine everywhere, and so are those with
@@ -71,6 +75,9 @@ pub(super) struct Look {
     pub group: wgpu::BindGroup,
     /// For passes that only draw depth.
     pub holes: Option<wgpu::BindGroup>,
+    /// The first of its maps and its numbers, for nodes that ask for them.
+    pub maps: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    pub finish: wgpu::Buffer,
 }
 
 /// What it takes to bend a model.
@@ -95,7 +102,7 @@ pub(super) struct Shelved {
     /// The pieces of a large one.
     pub fine: Option<Fine>,
     /// What bounced light meets. Without it light goes through.
-    pub traced: Option<Arc<super::bounce::Shape>>,
+    pub traced: Option<Arc<Shape>>,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -144,6 +151,7 @@ impl Shelved {
         posed: Option<u32>,
         version: u64,
         range: Range<usize>,
+        worn: Option<&Worn>,
     ) -> Option<Drawn> {
         let parts = &self.parts[range.clone()];
         let part = parts.first()?;
@@ -178,6 +186,9 @@ impl Shelved {
             }
             half
         };
+        // Nodes may move points some way out of where the model is.
+        let reach = worn.map_or(0.0, |worn| worn.reach);
+        let through = look.features & feature::THROUGH != 0;
         Some(Drawn {
             of,
             slot: p.model.slot,
@@ -192,13 +203,15 @@ impl Shelved {
                 glow: halves(glow, 0.0),
             },
             center,
-            radius,
-            half,
-            still: p.still && posed.is_none(),
-            blended: look.blended && look.features & feature::THROUGH == 0,
-            through: look.features & feature::THROUGH != 0,
+            radius: radius + reach,
+            half: half.map(|half| half + reach),
+            still: p.still && posed.is_none() && !worn.is_some_and(|worn| worn.moves),
+            blended: worn.map_or(look.blended && !through, |worn| worn.blended),
+            through: through && worn.is_none(),
             fine: false,
-            key: key_of(look, part, mirrors(&transform)),
+            key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
+            dress: worn.map(|worn| worn.place),
+            stamp: worn.map_or(0, |worn| worn.stamp),
         })
     }
 
@@ -318,6 +331,10 @@ pub(super) struct Drawn {
     /// As fine as each of its pieces has to be, where [`Pieces`] have a list of them.
     pub fine: bool,
     key: ModelKey,
+    /// What [`Graphs::set`] needs, if it is made of nodes.
+    dress: Option<(u32, u32)>,
+    /// What else its shadow depends on, or zero.
+    pub stamp: u64,
 }
 
 /// Which draws come first. What lies behind the ones before it costs the card little.
@@ -356,24 +373,77 @@ pub(super) struct ModelBatch {
 pub(super) struct Models {
     slots: Vec<Slot>,
     posed: Vec<Posed>,
+    subsets: Vec<Subset>,
     poses: u64,
-    loader: ModelLoader,
+    pub loader: ModelLoader,
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
     tailor: Tailor,
+    pub graphs: Graphs,
     pieces: Pieces,
+}
+
+/// The triangles of a model that have some of its materials, for bounced light.
+struct Subset {
+    model: ModelId,
+    materials: Vec<u32>,
+    /// Without it they have their own colours, and otherwise one that a dress gives them.
+    sides: Option<Sides>,
+    shape: Option<Arc<Shape>>,
+    /// Frames since it was last used.
+    idle: u32,
+}
+
+/// Something that bounced light meets, and what it looks like there.
+pub(super) struct Traced {
+    pub shape: Arc<Shape>,
+    pub transform: Rows,
+    pub tint: Vec3,
+    pub glow: Vec3,
+}
+
+/// Finds the triangles with these materials, or makes a list of them.
+fn subset(
+    subsets: &mut Vec<Subset>,
+    model: ModelId,
+    whole: &Shape,
+    materials: Vec<u32>,
+    sides: Option<Sides>,
+) -> Option<Arc<Shape>> {
+    let same = |p: &&mut Subset| p.model == model && p.sides == sides && p.materials == materials;
+    if let Some(known) = subsets.iter_mut().find(same) {
+        known.idle = 0;
+        return known.shape.clone();
+    }
+    let shape = whole.only(|material| materials.contains(&material), sides);
+    let shape = shape.map(Arc::new);
+    subsets.push(Subset {
+        model,
+        materials,
+        sides,
+        shape: shape.clone(),
+        idle: 0,
+    });
+    shape
 }
 
 /// Compiles pipelines while pictures go on without them.
 #[derive(Default)]
-struct Tailor(Option<JoinHandle<()>>);
+pub(super) struct Tailor(Option<JoinHandle<()>>);
 
 impl Tailor {
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.0.as_ref().is_some_and(|work| !work.is_finished())
     }
 
-    fn wait(&mut self) {
+    pub(super) fn start(&mut self, work: impl FnOnce() + Send + 'static) {
+        self.wait();
+        let thread = std::thread::Builder::new().name("pipelines".into());
+        // Without a thread what is there goes on, and somebody asks again.
+        self.0 = thread.spawn(work).ok();
+    }
+
+    pub(super) fn wait(&mut self) {
         // One that failed leaves pipelines missing, and those are asked for again.
         if let Some(work) = self.0.take() {
             let _ = work.join();
@@ -425,10 +495,24 @@ impl Drawn {
         }
     }
 
+    /// The same for passes without colours, to which most of it makes no difference.
+    fn bare(&self) -> Self {
+        let mut out = *self;
+        if self.key.graph.shapes {
+            out.key.features &= feature::RELIEF | feature::TANGENTS;
+        } else {
+            out.key.features = 0;
+            out.key.graph = GraphKey::default();
+            (out.dress, out.stamp) = (None, 0);
+        }
+        out
+    }
+
     /// Names what its shadow looks like. `placed` is the list it came from.
     pub(super) fn sign(&self, placed: &[Placed], hash: &mut impl Hasher) {
         placed[self.of as usize].model.hash(hash);
         (self.part, self.first_index, self.indices, self.version).hash(hash);
+        self.stamp.hash(hash);
         hash.write(cast_slice(self.placement.transform.as_flattened()));
     }
 }
@@ -475,11 +559,13 @@ impl Models {
             pieces,
             slots: Vec::new(),
             posed: Vec::new(),
+            subsets: Vec::new(),
             poses: 0,
             loader,
             bend,
             bend_layout,
             tailor: Tailor::default(),
+            graphs: Graphs::new(),
         }
     }
 
@@ -511,6 +597,15 @@ impl Models {
         if given != 0 && given != targets {
             return Err(format!("{given} weights for {targets} morph targets"));
         }
+        for dress in placed.dresses {
+            if !self.graphs.holds(dress.graph) {
+                return Err(format!("{:?} has been removed", dress.graph));
+            }
+            let mut numbers = dress.values.iter().flat_map(|value| value.numbers);
+            if !numbers.all(f32::is_finite) {
+                return Err("a parameter of a material is not finite".into());
+            }
+        }
         let pose = placed.joints.as_flattened().as_flattened().iter();
         if !pose.chain(placed.weights).all(|v| v.is_finite()) {
             return Err("a model is given a pose that is not finite".into());
@@ -537,6 +632,7 @@ impl Models {
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
+        self.subsets.retain(|p| p.model != id);
     }
 
     pub(super) fn remove(&mut self, id: ModelId) {
@@ -545,7 +641,75 @@ impl Models {
             slot.model = None;
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
+            self.subsets.retain(|p| p.model != id);
         }
+    }
+
+    /// What bounced light meets of the placed models, each with its tint and glow. What wears a
+    /// material of nodes is by itself, all in one colour that can change at any time.
+    pub(super) fn met(&mut self, placed: &[Placed]) -> Vec<Traced> {
+        self.subsets.retain_mut(|piece| {
+            piece.idle += 1;
+            piece.idle < 8
+        });
+        let mut out = Vec::new();
+        for p in placed.iter().filter(|p| p.visible) {
+            let model = self.slots.get(p.model.slot as usize);
+            let model = model.filter(|slot| slot.turn == p.model.turn);
+            let Some(model) = model.and_then(|slot| slot.model.as_ref()) else {
+                continue;
+            };
+            let Some(shape) = &model.traced else {
+                continue;
+            };
+            let mut put = |shape: Arc<Shape>, tint: Vec3, glow: Vec3| {
+                out.push(Traced {
+                    shape,
+                    transform: p.transform,
+                    tint: std::array::from_fn(|k| tint[k] * p.tint[k]),
+                    glow: std::array::from_fn(|k| glow[k] + p.glow[k]),
+                });
+            };
+            // Materials that look alike are one piece.
+            let mut groups: Vec<(Tone, Vec<u32>)> = Vec::new();
+            for material in 0..model.materials.len() as u32 {
+                let Some(dress) = dress_of(p.dresses, material) else {
+                    continue;
+                };
+                let own = match self.graphs.shows_own(dress) {
+                    true => shape.tone(material),
+                    false => Average::default(),
+                };
+                let Some(tone) = self.graphs.tone(dress, own) else {
+                    continue;
+                };
+                let same = |(known, _): &&mut (Tone, Vec<u32>)| {
+                    (known.of, known.sides, known.clear) == (tone.of, tone.sides, tone.clear)
+                };
+                match groups.iter_mut().find(same) {
+                    Some((_, materials)) => materials.push(material),
+                    None => groups.push((tone, vec![material])),
+                }
+            }
+            if groups.is_empty() {
+                put(shape.clone(), [1.0; 3], [0.0; 3]);
+                continue;
+            }
+            let dressed = |m: &u32| groups.iter().any(|(_, all)| all.contains(m));
+            let rest: Vec<u32> = (0..model.materials.len() as u32)
+                .filter(|material| !dressed(material))
+                .collect();
+            if let Some(shape) = subset(&mut self.subsets, p.model, shape, rest, None) {
+                put(shape, [1.0; 3], [0.0; 3]);
+            }
+            for (tone, materials) in groups.into_iter().filter(|(tone, _)| !tone.clear) {
+                let sides = Some(tone.sides);
+                if let Some(shape) = subset(&mut self.subsets, p.model, shape, materials, sides) {
+                    put(shape, tone.of.color, tone.of.glow);
+                }
+            }
+        }
+        out
     }
 
     /// What bounced light meets of a model.
@@ -562,10 +726,12 @@ impl Models {
     /// as many parts as possible in one.
     pub(super) fn gather(
         &mut self,
-        ctx: &GpuContext,
+        ctx: &Arc<GpuContext>,
         placed: &[Placed],
         sight: &Sight,
+        waits: bool,
     ) -> (Vec<Drawn>, Vec<Drawn>) {
+        self.graphs.begin(ctx, &self.loader, waits);
         // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
         // handed out, because the parts below find theirs by its place in the list.
         self.posed.retain_mut(|posed| {
@@ -576,6 +742,7 @@ impl Models {
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
             self.shape(ctx, (of, p), Some(sight), &mut parts, &mut solids);
         }
+        self.graphs.end(ctx, &self.loader);
         (parts, solids)
     }
 
@@ -590,28 +757,47 @@ impl Models {
     ) {
         let posed = self.pose(ctx, p);
         let version = posed.map_or(0, |i| self.posed[i as usize].version);
-        let Some(model) = self.get(p.model) else {
+        let slot = self.slots.get(p.model.slot as usize);
+        let slot = slot.filter(|slot| slot.turn == p.model.turn);
+        let Some(model) = slot.and_then(|slot| slot.model.as_ref()) else {
             return;
         };
+        let worn = match p.dresses {
+            [] => Vec::new(),
+            _ => self.graphs.wear(ctx, &self.loader, model, p),
+        };
         let first = parts.len();
-        let all = (0..model.parts.len()).map(|i| i..i + 1);
-        parts.extend(all.filter_map(|i| model.drawn(of, p, posed, version, i)));
+        let all = (0..model.parts.len()).map(|i| {
+            let worn = worn.get(i).and_then(Option::as_ref);
+            model.drawn(of, p, posed, version, i..i + 1, worn)
+        });
+        parts.extend(all.flatten());
+        // Nodes that move points count on having all of them.
+        let sight = sight.filter(|_| worn.iter().flatten().all(|worn| worn.reach == 0.0));
         let level = model.level(p, &parts[first..], sight);
         let fine = sight.is_some_and(|sight| model.varies(p, &parts[first..], level, sight));
         for part in &mut parts[first..] {
             part.simplify(level, 1);
             part.fine = fine && posed.is_none() && !part.blended && !part.through;
         }
-        let single;
-        let ranges = if fine {
+        let dressed = worn.iter().any(Option::is_some);
+        if dressed {
+            // Which of its parts hide things is another matter now.
+            let hiding = parts[first..].iter().filter(|d| !d.blended && !d.through);
+            solids.extend(hiding.filter(|d| d.indices > 0).map(Drawn::bare));
+        }
+        let single: Vec<Range<usize>>;
+        let ranges = if dressed {
+            &[][..]
+        } else if fine {
             // Every part has a list of its own.
-            single = model
-                .solids
-                .iter()
-                .flat_map(|range| range.clone().map(|i| i..i + 1));
-            &single.collect::<Vec<_>>()
+            let all = model.solids.iter();
+            single = all
+                .flat_map(|range| range.clone().map(|i| i..i + 1))
+                .collect();
+            &single
         } else {
-            &model.solids
+            &model.solids[..]
         };
         for range in ranges {
             // Most have one part, which is there already.
@@ -620,15 +806,11 @@ impl Models {
                 .find(|d: &&Drawn| d.part == range.start as u32);
             let known = known.filter(|_| range.len() == 1).copied();
             let solid = known.or_else(|| {
-                let mut solid = model.drawn(of, p, posed, version, range.clone())?;
+                let mut solid = model.drawn(of, p, posed, version, range.clone(), None)?;
                 solid.simplify(level, range.len());
                 Some(solid)
             });
-            solids.extend(solid.filter(|solid| solid.indices > 0).map(|mut solid| {
-                // Colours make no difference to these.
-                solid.key.features = 0;
-                solid
-            }));
+            solids.extend(solid.filter(|solid| solid.indices > 0).map(|s| s.bare()));
         }
         // Small parts may be left out altogether.
         if parts[first..].iter().any(|part| part.indices == 0) {
@@ -779,7 +961,10 @@ impl Models {
         order: Order,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
-        let same = |d: &Drawn| (d.key, d.slot, d.part, d.first_index, d.indices, d.posed);
+        let same = |d: &Drawn| {
+            let what = (d.slot, d.part, d.first_index, d.indices);
+            (d.key, what, d.posed, d.dress)
+        };
         let mut chosen: Vec<u32> = chosen.collect();
         let grouped = !matches!(order, Order::AsGiven);
         if grouped {
@@ -852,9 +1037,7 @@ impl Models {
             work();
             return false;
         }
-        let thread = std::thread::Builder::new().name("pipelines".into());
-        // Without a thread the general ones go on.
-        self.tailor = Tailor(thread.spawn(work).ok());
+        self.tailor.start(work);
         true
     }
 
@@ -884,7 +1067,7 @@ impl Models {
             let Some(pipeline) = fitted.or_else(|| pipelines.get(stage, d.key)) else {
                 continue;
             };
-            if last != Some((d.key, d.slot, part.material, d.posed)) {
+            if last != Some((d.key, d.slot, part.material, d.posed, d.dress)) {
                 pass.set_pipeline(&pipeline);
                 let (positions, frames) = match d.posed {
                     Some(i) => {
@@ -897,12 +1080,17 @@ impl Models {
                 pass.set_vertex_buffer(1, frames.slice(..));
                 pass.set_vertex_buffer(2, model.looks.slice(..));
                 pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-                match (stage, &look.holes) {
-                    (Stage::Scene | Stage::Wire, _) => pass.set_bind_group(2, &look.group, &[]),
-                    (_, Some(holes)) => pass.set_bind_group(1, holes, &[]),
-                    (_, None) => {}
+                // The passes for depth leave out what does not shape it.
+                let dress = d
+                    .dress
+                    .filter(|_| matches!(stage, Stage::Scene | Stage::Wire) || d.key.graph.shapes);
+                match (stage, &look.holes, dress) {
+                    (_, _, Some(dress)) => self.graphs.set(pass, stage, dress),
+                    (Stage::Scene | Stage::Wire, ..) => pass.set_bind_group(2, &look.group, &[]),
+                    (_, Some(holes), _) => pass.set_bind_group(1, holes, &[]),
+                    (_, None, _) => {}
                 }
-                last = Some((d.key, d.slot, part.material, d.posed));
+                last = Some((d.key, d.slot, part.material, d.posed, d.dress));
             }
             if let Some(list) = b.list {
                 // Not every card can begin with another instance than the first here.
@@ -987,6 +1175,7 @@ pub(super) fn key_of(look: &Look, part: &Part, mirrored: bool) -> ModelKey {
             both: look.both_sides,
             mirrored,
         },
+        graph: GraphKey::default(),
     }
 }
 

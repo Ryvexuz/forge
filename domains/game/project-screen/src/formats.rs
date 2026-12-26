@@ -6,8 +6,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use asset_db::catalog::{Details, Format, JsonReferences, NewFile};
+use asset_db::catalog::{Details, Format, JsonReferences, NewFile, relative_uri, resolve_uri};
 use live_link::level_document::LevelFormat;
+use materials::MaterialFile;
 
 /// Everything a game project is made of, for [`asset_db::catalog::Catalog::open`].
 pub fn formats(root: &Path) -> Vec<Arc<dyn Format>> {
@@ -30,8 +31,67 @@ pub fn formats(root: &Path) -> Vec<Arc<dyn Format>> {
             &["sound", "path", "stinger"],
             Some(root.to_path_buf()),
         ),
+        Arc::new(Materials),
         Arc::new(Scripts),
     ]
+}
+
+/// Materials of nodes, where any name can stand before the path of a picture.
+struct Materials;
+
+impl Materials {
+    fn file(data: &[u8]) -> Result<MaterialFile, String> {
+        let text = std::str::from_utf8(data).map_err(|_| "the material is not UTF-8")?;
+        MaterialFile::from_json(text)
+    }
+}
+
+impl Format for Materials {
+    fn extensions(&self) -> &[&str] {
+        &["bsmat"]
+    }
+
+    fn read(&self, path: &str, file: &mut File) -> Result<Details, String> {
+        let mut data = Vec::new();
+        file.take(materials::MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        let material = Self::file(&data)?;
+        let mut details = Details::default();
+        if let MaterialFile::Nodes(def) = &material {
+            details.number("nodes", def.nodes.len() as f64);
+        }
+        let used = material.files().into_iter();
+        let used = used.filter_map(|(_, file)| resolve_uri(folder_of(path), &file));
+        details.uses.extend(used);
+        Ok(details)
+    }
+
+    fn relink(
+        &self,
+        from: &str,
+        to: &str,
+        data: &[u8],
+        files: &dyn Fn(&str) -> Option<NewFile>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut material = Self::file(data)?;
+        let mut changed = false;
+        material.files_mut(&mut |_, file| {
+            let Some(old) = resolve_uri(folder_of(from), file) else {
+                return Ok(());
+            };
+            let new = files(&old).map_or_else(|| old.clone(), |new| new.path);
+            if new != old || folder_of(from) != folder_of(to) {
+                *file = relative_uri(folder_of(to), &new);
+                changed = true;
+            }
+            Ok(())
+        })?;
+        match changed {
+            true => material.to_json().map(|text| Some(text.into_bytes())),
+            false => Ok(None),
+        }
+    }
 }
 
 const MAX_SCRIPT: u64 = 16 * 1024 * 1024;
@@ -241,6 +301,33 @@ mod tests {
         "#;
         assert_eq!(names(text), ["lib/a", "./b.luau", "../c", "d"]);
         assert_eq!(names("require(\"unfinished"), [""; 0]);
+    }
+
+    #[test]
+    fn a_material_follows_its_pictures_and_what_it_is_made_from() {
+        let instance = br#"{ "format": "material", "version": 1, "of": "wall.bsmat",
+            "values": { "amount": 1, "dirt": "../art/dirt.png" } }"#;
+        let moved = |old: &str| {
+            (old == "art/dirt.png").then(|| NewFile {
+                path: "walls/mud.png".to_owned(),
+                content: None,
+            })
+        };
+        let relink = |to: &str, files: &dyn Fn(&str) -> Option<NewFile>| {
+            let new = Materials.relink("walls/red.bsmat", to, instance, files);
+            let new = Materials::file(&new.unwrap()?).unwrap();
+            Some(
+                new.files()
+                    .into_iter()
+                    .map(|(_, file)| file)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(relink("walls/blue.bsmat", &|_| None), None);
+        let new = relink("walls/red.bsmat", &moved).unwrap();
+        assert_eq!(new, ["mud.png", "wall.bsmat"]);
+        let new = relink("other/red.bsmat", &|_| None).unwrap();
+        assert_eq!(new, ["../art/dirt.png", "../walls/wall.bsmat"]);
     }
 
     #[test]

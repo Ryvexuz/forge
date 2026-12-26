@@ -7,6 +7,7 @@ use super::describe::{
 };
 use super::glows;
 use super::governor::Governor;
+use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
 use super::lamps::{self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile};
@@ -34,6 +35,7 @@ use super::{
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
+use materials::Compiled;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -178,8 +180,11 @@ fn pack_material(m: &Material) -> PackedMaterial {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Caster {
     matrix: [f32; 16],
-    /// Seconds, and the wind along x and z.
+    /// Seconds, and the wind along x and z, both still where the map outlives the frame. Then the
+    /// seconds in every map.
     air: Vec4,
+    /// Of the picture, or the direction to it and how far away it looks for a parallel view.
+    eye: Vec4,
 }
 
 /// What casts a shadow in one shadow map.
@@ -541,6 +546,8 @@ pub struct SceneRenderer {
     far_shadow: Option<Cascade>,
     far_models: Vec<(ModelId, Rows)>,
     far_grounds: Vec<(GroundId, u64)>,
+    /// Of what is made of nodes among them.
+    far_stamps: Vec<u64>,
     far_plants: Vec<(u64, Option<ModelId>)>,
     timer: Option<Timer>,
     governor: Governor,
@@ -709,6 +716,7 @@ impl SceneRenderer {
             far_shadow: None,
             far_models: Vec::new(),
             far_grounds: Vec::new(),
+            far_stamps: Vec::new(),
             far_plants: Vec::new(),
             timer: Timer::new(&ctx),
             governor: Governor::default(),
@@ -860,6 +868,41 @@ impl SceneRenderer {
     #[must_use]
     pub fn model_textures(&self) -> usize {
         self.models.textures()
+    }
+
+    /// Takes a material made of nodes, for things to wear as their [`super::Dress`]. Its shaders are
+    /// compiled on another thread, and whatever wears it looks as before until they are there.
+    /// `pictures` are for those that it lists, in that order. Missing ones are white, or flat.
+    pub fn add_graph(
+        &mut self,
+        compiled: Arc<Compiled>,
+        pictures: &[Option<GraphPicture>],
+    ) -> GraphId {
+        let models = &mut self.models;
+        models.graphs.add(&models.loader, compiled, pictures)
+    }
+
+    /// Puts another one in its place, such as after somebody has moved a node. What was there before
+    /// stays until this one can be drawn.
+    pub fn replace_graph(
+        &mut self,
+        id: GraphId,
+        compiled: Arc<Compiled>,
+        pictures: &[Option<GraphPicture>],
+    ) {
+        let models = &mut self.models;
+        (models.graphs).replace(&models.loader, id, compiled, pictures);
+    }
+
+    /// Frees a material. Its id is never used again.
+    pub fn remove_graph(&mut self, id: GraphId) {
+        let models = &mut self.models;
+        models.graphs.remove(&models.loader, id);
+    }
+
+    /// How far a material has come, or nothing if there is none.
+    pub fn graph_state(&self, id: GraphId) -> Option<GraphState> {
+        self.models.graphs.state(id)
     }
 
     /// Uploads a picture for particles. Its colour is sRGB, and should go on under parts that are
@@ -1149,7 +1192,7 @@ impl SceneRenderer {
         let queue = &ctx.queue;
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let sight = Sight::new(&view, size.1 as f32, self.quality.models);
-        let (placed, solids) = self.models.gather(&ctx, frame.models, &sight);
+        let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
         if placed.iter().any(|d| d.through)
             && let Some(targets) = &self.targets
@@ -1256,14 +1299,12 @@ impl SceneRenderer {
                     glow,
                 })
             });
-            let shown = frame.models.iter().filter(|p| p.visible);
-            let models = shown.filter_map(|p| {
-                Some(bounce::Placed {
-                    shape: self.models.traced(p.model)?,
-                    transform: p.transform,
-                    tint: p.tint,
-                    glow: p.glow,
-                })
+            let models = self.models.met(frame.models);
+            let models = models.iter().map(|p| bounce::Placed {
+                shape: &p.shape,
+                transform: p.transform,
+                tint: p.tint,
+                glow: p.glow,
             });
             let (plants, crowns): (Vec<_>, Vec<_>) =
                 plants::traced(frame.stands, &self.models, view.eye).unzip();
@@ -1296,8 +1337,16 @@ impl SceneRenderer {
             .map(|p| (p.model, p.transform))
             .collect();
         let still_grounds = self.grounds.revisions(frame.grounds);
-        if self.far_models != still_models || self.far_grounds != still_grounds {
+        let still_stamps: Vec<u64> = (solids.iter())
+            .filter(|d| d.still && d.stamp != 0)
+            .map(|d| d.stamp)
+            .collect();
+        if self.far_models != still_models
+            || self.far_grounds != still_grounds
+            || self.far_stamps != still_stamps
+        {
             self.far_shadow = None;
+            self.far_stamps = still_stamps;
             self.far_models = still_models;
             self.far_grounds = still_grounds.clone();
         }
@@ -1378,7 +1427,7 @@ impl SceneRenderer {
         }
         let gpu = (&ctx.device, &self.layouts);
         let all = placed.iter().chain(&shapes.list);
-        let compiling = self.models.fit(gpu, lacks, all, self.waits);
+        let compiling = self.models.fit(gpu, lacks, all, self.waits) || self.models.graphs.busy();
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches, first_glowing);
         let [all, bits, maps_of] = &self.lights;
@@ -1705,17 +1754,26 @@ impl SceneRenderer {
             let group = bind(&ctx.device, "cascade", &self.layouts.caster, &matrix);
             self.casters.push((buffer, group));
         }
+        // As `graph_eye` in graph.wgsl.
+        let eye = if view.parallel {
+            let [x, y, z] = view.forward.map(|v| -v);
+            [x, y, z, view.looks_away(view.eye).max(1e-3)]
+        } else {
+            let [x, y, z] = view.eye;
+            [x, y, z, 0.0]
+        };
         for (i, ((buffer, _), matrix)) in self.casters.iter().zip(matrices).enumerate() {
             // The other maps outlive the frame, so nothing moves in them.
             let [x, z] = frame.environment.wind;
             let air = if i < CASCADES - 1 {
-                [frame.time, x, z, 0.0]
+                [frame.time, x, z, frame.time]
             } else {
-                [0.0; 4]
+                [0.0, 0.0, 0.0, frame.time]
             };
             let caster = Caster {
                 matrix: *matrix,
                 air,
+                eye,
             };
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&caster));
         }

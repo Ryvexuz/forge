@@ -186,6 +186,11 @@ How things look can change while the game goes on:
   top of what the whole has. With `{ seconds = 2 }` it gets there bit by bit from the colour of now. Saying the
   same again does not start it anew, so that may be in `fixed_update`. How strong a glow should be depends on
   the time of day; `docs/WORLD.md` of `game-runtime` has a table.
+- `entity:set_material("rust")` puts a [material of nodes](../materials/docs/MATERIALS.md) on a model, and
+  `entity:set_material("rust", { on = "barrel" })` in place of one of its materials. `""` is the model's own.
+  `entity:set_material_value("amount", 1, { seconds = 3 })` changes a parameter of what it wears, for this
+  thing alone: a number, a vector, or a list with the fourth number of a colour. Different things can wear the
+  same material with different values.
 - `entity:set_effect({ on = false })` changes the effect that the level gave to the entity.
 
 What is left out of a table stays as it is, and a call without a value goes back to what the level has. What

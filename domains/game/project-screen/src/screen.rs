@@ -772,6 +772,7 @@ impl ProjectScreen {
                     | AssetKind::SoundBank
                     | AssetKind::Effect
                     | AssetKind::Decal
+                    | AssetKind::Material
                     | AssetKind::Mind
                     | AssetKind::Screen
                     | AssetKind::Script

@@ -184,6 +184,17 @@ declare extern type Entity with
 	function set_tint(self, tint: vector?, options: ColorOptions?): ()
 	-- Linear light that the surface of its model gives off, besides that of its materials.
 	function set_glow(self, glow: vector?, options: ColorOptions?): ()
+	-- Puts a material of nodes on its model, `on` one of the materials that the model has or on all
+	-- that wear nothing else. "" is for the model's own, and without one it is as the level has it.
+	function set_material(self, material: string?, options: { on: string? }?): ()
+	-- Gives a parameter of what its model wears another value, and without one that of the material.
+	-- One number is also a gray. It gets there in some `seconds`, usually at once.
+	function set_material_value(
+		self,
+		name: string,
+		value: (number | vector | { number })?,
+		options: { on: string?, seconds: number? }?
+	): ()
 	-- Changes the effect that the level gave it. What is left out stays, and without a table it is
 	-- as the level has it. While `on` is false, no new particles appear.
 	function set_effect(self, change: OwnEffectChange?): ()

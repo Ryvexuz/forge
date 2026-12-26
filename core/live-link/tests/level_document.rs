@@ -718,6 +718,18 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
             "entity 1 \"a\"\nmodel s",
             "needs a model, but asset `s` is a script",
         ),
+        (
+            "entity 1 \"a\"\nmodel m material s",
+            "needs a material, but asset `s` is a script",
+        ),
+        (
+            "entity 1 \"a\"\nmodel m material a material b",
+            "two materials for the same part",
+        ),
+        (
+            "entity 1 \"a\"\nmodel m material a on b",
+            "must be in quotes",
+        ),
         ("entity 1 \"a\"\ncollider mesh m dynamic 1", "dynamic mesh"),
         (
             "entity 1 \"a\"\ncollider box 1 1 1 character 70",
@@ -1066,6 +1078,34 @@ fn random_levels_round_trip_exactly() {
 }
 
 #[test]
+fn a_model_wears_materials_on_all_of_it_or_by_their_names() {
+    let zero = "0".repeat(64);
+    let asset = |name: &str, kind: &str, path: &str| {
+        format!("asset {name} {kind} \"{path}\"\n  sha256 {zero}\n  bytes 1\n\n")
+    };
+    let text = format!(
+        "BSLEVEL 2\n\nlevel \"Gate\"\n\n{}{}{}entity 1 \"Gate\"\n  model gate animation \"Turn\" \
+         material rust material wet on \"Old \\\"Iron\\\"\"\n",
+        asset("gate", "model", "gate.glb"),
+        asset("rust", "material", "rust.bsmat"),
+        asset("wet", "material", "wet.bsmat"),
+    );
+    let level = LevelDocument::from_text(&text).unwrap();
+    let Content::Own(own) = &level.entities[&1].content else {
+        panic!("it has components of its own");
+    };
+    let model = own.model.clone().unwrap();
+    let of = |part: &str| model.materials.get(part).map(String::as_str);
+    assert_eq!(
+        [of(""), of("Old \"Iron\""), of("Wood")],
+        [Some("rust"), Some("wet"), None]
+    );
+    let written = level.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&written).unwrap(), level);
+    assert!(written.contains("material rust material wet on \"Old"));
+}
+
+#[test]
 fn sound_bank_events_and_reverb_zones_round_trip_and_validate() {
     let text = format!(
         r#"BSLEVEL 2
@@ -1119,8 +1159,8 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         // What breaks falls as its material says, see `drives`.
         falling: None,
         model: Some(Model {
-            asset: "door.glb".into(),
-            animation: None,
+            materials: [("".into(), "rust.bsmat".into())].into(),
+            ..Model::new("door.glb")
         }),
         // A walker needs a collider that it or its own speed moves, and that fits its size.
         collider: Some(Collider::new(
@@ -1234,6 +1274,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),
             (AssetKind::Decal, "stain.bsdecal"),
+            (AssetKind::Material, "rust.bsmat"),
             (AssetKind::Mind, "guard.bsmind"),
             (AssetKind::Sequence, "intro.bsseq"),
             (AssetKind::Sound, "wind.wav"),

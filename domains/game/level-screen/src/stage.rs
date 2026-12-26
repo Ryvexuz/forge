@@ -1,7 +1,7 @@
 //! Draws the picture for the 3D view with the renderer of the game, so that a
 //! level looks the same here as it does when it is played.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use game_runtime::world::{Cover, CoverScreen, Overlay, Show, View as GameView, lamps_of};
@@ -37,6 +37,7 @@ struct Drawn {
     /// Particles that moved.
     burning: u64,
     hanging: u64,
+    wearing: u64,
 }
 
 pub struct Stage {
@@ -52,7 +53,10 @@ pub struct Stage {
     drawn: Option<Drawn>,
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
-    /// Large ground is still on its way.
+    /// The state of the materials that the running game was given, and the names of those that are
+    /// not as it read them.
+    tried: Option<(u64, BTreeSet<String>)>,
+    /// Large ground or shaders are still on their way.
     coming: bool,
     problems: Vec<String>,
     /// For files beside the level that have a 3D view, by path.
@@ -72,6 +76,8 @@ struct Level {
     pictured: u64,
     /// The state of the decals and their pictures.
     hanging: u64,
+    /// The state of the materials and their pictures.
+    wearing: u64,
     changes: u64,
     revision: u64,
 }
@@ -88,6 +94,7 @@ impl Stage {
             current: false,
             drawn: None,
             level: None,
+            tried: None,
             coming: false,
             problems: Vec::new(),
             small: BTreeMap::new(),
@@ -154,6 +161,7 @@ impl Stage {
     ) -> Result<bool, String> {
         let lost = output.context().lost().is_some() || self.generation != output.generation();
         let mut pictures = BTreeMap::new();
+        let mut waits = false;
         if !lost {
             let shown: Vec<String> = (screen.beside.scenes())
                 .map(|(path, _)| path.to_owned())
@@ -173,7 +181,7 @@ impl Stage {
                     self.small.insert(path.to_owned(), stage);
                 }
                 if let Some(stage) = self.small.get_mut(path) {
-                    stage.draw(output, &scene)?;
+                    waits |= stage.draw(output, &scene)?;
                     pictures.extend(stage.picture().map(|picture| (path.to_owned(), picture)));
                 }
             }
@@ -195,7 +203,7 @@ impl Stage {
         }
         let changed = pictures != screen.beside.pictures;
         screen.beside.pictures = pictures;
-        Ok(changed)
+        Ok(changed || waits)
     }
 
     fn draw_level(
@@ -221,6 +229,7 @@ impl Stage {
         let drew = if let Some((game, seconds)) = screen.game() {
             self.level = None;
             self.drawn = None;
+            self.try_on(screen);
             self.show.sync(game, &mut self.renderer)?;
             let view = self.target.view(output, size, "3D view");
             let renderer = &mut self.renderer;
@@ -232,6 +241,7 @@ impl Stage {
             done.and_then(|_| self.overlay.draw(game, ctx, format, view, size.into()))
                 .map(|()| true)
         } else if let Some(view) = screen.viewport().view().filter(|_| !screen.stands_still()) {
+            self.tried = None;
             self.update(screen);
             let editor = &screen.session().editor;
             let Some(mut picture) = editor.picture(&view) else {
@@ -239,12 +249,14 @@ impl Stage {
             };
             let seen = screen.staging().seen();
             picture.view = seen.unwrap_or(picture.view);
-            self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer);
+            self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer)
+                | self.show.wardrobe().waits(&self.renderer);
             if self.coming {
                 self.drawn = None;
             }
             picture.effects = screen.burning().shown();
             picture.decals = screen.hanging().shown();
+            screen.wearing().dress(screen.session(), &mut picture);
             picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
@@ -256,6 +268,7 @@ impl Stage {
                 revision: editor.revision(),
                 burning: screen.burning().changes(),
                 hanging: screen.hanging().changes(),
+                wearing: screen.wearing().changes(),
             };
             if self.drawn.as_ref() == Some(&now) {
                 Ok(true)
@@ -270,7 +283,12 @@ impl Stage {
                     Some(cover) => (self.cover).draw(cover, ctx, format, view, size.into()),
                     None => Ok(()),
                 });
-                self.drawn = Some(now);
+                let (wardrobe, renderer) = (self.show.wardrobe(), &self.renderer);
+                self.coming |= wardrobe.waits(renderer);
+                let faults = wardrobe.faults(renderer).into_iter();
+                self.problems
+                    .extend(faults.map(|(name, fault)| format!("Material “{name}”: {fault}")));
+                self.drawn = (!self.coming).then_some(now);
                 done.map(|()| true)
             }
         } else {
@@ -284,15 +302,38 @@ impl Stage {
         Ok(self.picture() != before || self.coming)
     }
 
+    /// Give the running game the materials as they are in their panels.
+    fn try_on(&mut self, screen: &LevelScreen) {
+        let changes = screen.wearing().changes();
+        let (known, before) = match self.tried.take() {
+            Some((known, before)) => (Some(known), before),
+            None => (None, self.show.tried().map(str::to_owned).collect()),
+        };
+        if known == Some(changes) {
+            self.tried = Some((changes, before));
+            return;
+        }
+        let now = screen.wearing().changed(screen.session());
+        let names: BTreeSet<String> = now.keys().cloned().collect();
+        for gone in before.difference(&names) {
+            self.show.try_on(gone, None, &mut self.renderer);
+        }
+        for (name, material) in now {
+            self.show.try_on(&name, Some(material), &mut self.renderer);
+        }
+        self.tried = Some((changes, names));
+    }
+
     /// Give the renderer what changed in the level since the last picture.
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
         let (changes, revision) = (screen.changes(), session.editor.revision());
         let (pictured, _) = screen.burning().pictures();
         let (hanging, decals) = screen.hanging().loaded();
+        let wearing = screen.wearing().changes();
         if let Some(level) = &self.level
             && (level.changes, level.revision) == (changes, revision)
-            && (level.pictured, level.hanging) == (pictured, hanging)
+            && (level.pictured, level.hanging, level.wearing) == (pictured, hanging, wearing)
         {
             return;
         }
@@ -301,6 +342,9 @@ impl Stage {
         let decals = decals.map(|(_, decal)| &**decal);
         let picture = |path: &str| screen.hanging().picture(path);
         failed.extend(self.show.set_decals(decals, picture, &mut self.renderer));
+        let picture = |path: &str| screen.wearing().picture(path);
+        let materials = screen.wearing().loaded();
+        failed.extend((self.show).set_materials(materials, picture, &mut self.renderer));
         let failed = failed.into_iter();
         self.problems
             .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
@@ -354,6 +398,7 @@ impl Stage {
             sky: sky.cloned(),
             pictured,
             hanging,
+            wearing,
             changes,
             revision,
         });

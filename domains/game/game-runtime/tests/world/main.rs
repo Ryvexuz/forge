@@ -18,6 +18,7 @@ mod levels;
 mod limp;
 mod looks;
 mod loose;
+mod materials;
 mod minds;
 mod moving;
 mod net;

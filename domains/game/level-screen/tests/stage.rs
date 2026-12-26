@@ -592,10 +592,7 @@ fn a_door_shows_how_far_it_opens_and_a_car_its_wheels() {
     let Content::Own(parts) = &mut body.content else {
         unreachable!()
     };
-    parts.model = Some(Model {
-        asset: "door_model".to_owned(),
-        animation: None,
-    });
+    parts.model = Some(Model::new("door_model"));
     let car = editor.add(body).unwrap();
     editor.select([car]);
     let plain = window.settled();
@@ -626,6 +623,94 @@ fn a_door_shows_how_far_it_opens_and_a_car_its_wheels() {
     let shown = window.settled();
     keep(&shown, "hinge");
     assert!(changed(&inside(&plain), &inside(&shown)) > 500);
+}
+
+/// Green comes from its node, and without that it is red. No light falls on it.
+const PAINT: &str = r#"{ "format": "material", "version": 1, "unlit": true,
+    "nodes": [{ "id": 1, "kind": "color", "at": [-240, 0], "set": { "value": [0, 0.8, 0.02] } }],
+    "output": { "at": [0, 0], "set": { "color": [0.8, 0, 0.02] }, "in": { "color": "1" } } }"#;
+
+/// Things wear a material in the level and in the running game, and what its panel says counts in
+/// both before it is saved.
+#[test]
+fn a_material_shows_in_the_level_and_changes_while_the_game_runs() {
+    let _gpu = serial();
+    let folder = Folder::new("material");
+    std::fs::write(folder.0.join("paint.bsmat"), PAINT).unwrap();
+    let mut window = Window::open(&folder);
+    let count = |image: &Image| {
+        let clear = |a: u8, b: u8, c: u8| a > 100 && b < a / 2 && c < a / 2;
+        let all = inside(image).pixels;
+        let green = all.iter().filter(|c| clear(c.g(), c.r(), c.b())).count();
+        let red = all.iter().filter(|c| clear(c.r(), c.g(), c.b())).count();
+        [green, red]
+    };
+    let [green, red] = count(&window.settled());
+    let session = window.screen.session_mut();
+    let asset = session.use_file("paint.bsmat", "Material", 1).unwrap();
+    let ids: Vec<u64> = (session.editor.objects())
+        .filter(|&id| session.editor.model(id).is_some())
+        .collect();
+    (session.editor)
+        .change_components("Material", None, &ids, |_, parts| {
+            if let Some(model) = &mut parts.model {
+                model.materials.insert(String::new(), asset.clone());
+            }
+        })
+        .unwrap();
+    // Shaders are made on other threads. Until then things look as they did.
+    let until = |window: &mut Window, what: &str, done: &dyn Fn([usize; 2]) -> bool| {
+        let begin = std::time::Instant::now();
+        loop {
+            let image = window.frame();
+            if done(count(&image)) {
+                keep(&image, what);
+                return;
+            }
+            let late = begin.elapsed() > Duration::from_secs(60);
+            if late {
+                keep(&image, "late");
+            }
+            assert!(!late, "{what}: {:?} pixels", count(&image));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let is_green = move |[g, r]: [usize; 2]| g > green + 20_000 && r < red + 2_000;
+    let is_red = move |[g, r]: [usize; 2]| r > red + 20_000 && g < green + 2_000;
+    until(&mut window, "material in the level", &is_green);
+    let still = window.settled();
+    assert_eq!(changed(&still, &window.settled()), 0, "nothing moves");
+
+    // Changed in its panel and not saved. The game begins with the file and gets this at once.
+    window.screen.open_file("paint.bsmat");
+    let command = |window: &mut Window, id: &str| {
+        let Some(Editor::Material(panel)) = window.screen.editor_of("paint.bsmat") else {
+            panic!("the material is open");
+        };
+        if id == "delete" {
+            panel.choose(material_screen::Chosen::Nodes([1].into()));
+        }
+        panel.command(id);
+        assert_eq!(panel.problem(), None);
+    };
+    window.settled();
+    command(&mut window, "delete");
+    keep(&window.settled(), "material panel");
+    window.keys = vec![Key::F5];
+    window.frame();
+    until(&mut window, "material in the game", &is_red);
+    let (game, _) = window.screen.game().expect("it runs");
+    assert!(game.picture().models.iter().all(|m| m.dresses.len() == 1));
+    command(&mut window, "undo");
+    until(&mut window, "changed in the game", &is_green);
+    command(&mut window, "redo");
+    until(&mut window, "changed again in the game", &is_red);
+    window.keys = vec![Key::F5];
+    window.frame();
+    assert!(window.screen.game().is_none());
+    until(&mut window, "changed in the level", &is_red);
+    command(&mut window, "undo");
+    until(&mut window, "changed back in the level", &is_green);
 }
 
 /// The player walks aside, all red, and the door is gone.
@@ -662,7 +747,18 @@ fn a_cutscene_shows_in_the_view() {
     let folder = Folder::new("stage-cutscene");
     let mut level = LevelDocument::load_from_path(&folder.level()).unwrap();
     let nothing = r#"{ "format": "sequence", "version": 1, "length": 4 }"#;
-    for (id, name, text) in [(90, "nothing", nothing), (91, "scene", SCENE)] {
+    let painted = |look: &str, color: &str| {
+        let values = format!(r#""values": [{{ "of": "{look}", "parts": {color} }}]"#);
+        let roles = format!(r#""roles": [{{ "name": "Door", {values} }}]"#);
+        format!(r#"{{ "format": "sequence", "version": 1, "length": 4, {roles} }}"#)
+    };
+    let (tint, glow) = (painted("tint", "[1, 0, 0]"), painted("glow", "[0, 4, 0]"));
+    for (id, name, text) in [
+        (90, "nothing", nothing),
+        (91, "scene", SCENE),
+        (92, "tint", &tint),
+        (93, "glow", &glow),
+    ] {
         let file = format!("{name}.bsseq");
         std::fs::write(folder.0.join(&file), text).unwrap();
         let asset = Asset::from_file(&folder.0, AssetKind::Sequence, &file).unwrap();
@@ -693,6 +789,22 @@ fn a_cutscene_shows_in_the_view() {
     let back = window.settled();
     let other = changed(&view(&before), &view(&back));
     assert!(other < 20, "nothing is left of the other one: {other}");
+
+    // Pixels in which one of red, green and blue is far above the others.
+    let full_of = |image: &Image, one: usize| {
+        let above = |pixel: &&Color32| {
+            let parts = pixel.to_array();
+            (0..3).all(|c| c == one || parts[one] > parts[c].saturating_add(60))
+        };
+        view(image).pixels.iter().filter(above).count()
+    };
+    for (look, color) in [("tint", 0), ("glow", 1)] {
+        window.screen.open_file(&format!("{look}.bsseq"));
+        let after = window.settled();
+        keep(&after, &format!("cutscene with {look}"));
+        let (was, is) = (full_of(&before, color), full_of(&after, color));
+        assert!(is > was + 100, "{look} shows on the door: {was}, {is}");
+    }
 }
 
 /// Halfway from one camera to another, with everything that covers the picture.

@@ -129,7 +129,7 @@ impl File {
     }
 
     /// An image of four texels, clamped and not filtered, as texture 0.
-    fn picture(&mut self, texels: [[u8; 4]; 4]) {
+    pub(super) fn picture(&mut self, texels: [[u8; 4]; 4]) {
         self.image(2, &texels, 9728);
     }
 
