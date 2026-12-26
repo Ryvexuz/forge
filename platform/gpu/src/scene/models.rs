@@ -85,6 +85,8 @@ pub(super) struct Shelved {
     pub parts: Vec<Part>,
     /// Simpler versions, from the finest on.
     pub levels: Vec<Level>,
+    /// What bounced light meets. Without it light goes through.
+    pub traced: Option<Arc<super::bounce::Shape>>,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -484,6 +486,12 @@ impl Models {
             slot.turn += 1;
             self.posed.retain(|p| p.model != id);
         }
+    }
+
+    /// What bounced light meets of a placed model.
+    pub(super) fn traced(&self, placed: &Placed) -> Option<&Arc<super::bounce::Shape>> {
+        let model = self.get(placed.model)?;
+        model.traced.as_ref().filter(|_| placed.visible)
     }
 
     /// How many textures the models have between them.

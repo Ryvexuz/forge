@@ -412,6 +412,18 @@ fn hemisphere(dir: vec3<f32>, open: f32) -> vec3<f32> {
     return (light.rgb * (g.surround.z * open) + g.ground.rgb * light.a) * g.ground.w;
 }
 
+// What a white surface sends back of the light from all around `dir`, without the sun and the lamps.
+// What probes know takes the place of what the sky alone would give.
+fn surrounding(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, known: Indirect)
+    -> vec3<f32> {
+    let far = hemisphere(dir, known.open) + known.bounce;
+    if (!is_bounced()) {
+        return far;
+    }
+    let near = probed(pos, face, dir, view);
+    return mix(far, near.rgb, near.w);
+}
+
 // Where most of what a rough surface reflects comes from. The rougher, the closer to the normal,
 // as light at a low angle is weaker and hidden by more facets. The Fresnel effect favours that
 // light, so its share in the reflection takes from the lean. Fitted to integrals over the GGX lobe
@@ -435,6 +447,29 @@ fn above(dir: vec3<f32>, face: vec3<f32>) -> vec3<f32> {
 fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
     let light = mirrored(dir, roughness);
     return (light.rgb * open + g.ground.rgb * light.a) * g.ground.w;
+}
+
+// The same where probes know what is around. A rough surface shows their light, and a smooth one the
+// sky as far as it is open. `around` is what `surrounding` found for the normal, which stands for
+// other directions when that makes no difference to see.
+fn reflected_near(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, roughness: f32,
+    known: Indirect, around: vec3<f32>, clear: bool) -> vec3<f32> {
+    let sky = reflected(dir, roughness, known.open);
+    if (!is_bounced()) {
+        return sky;
+    }
+    var near = around;
+    if (clear) {
+        near = surrounding(pos, face, dir, view, known);
+    }
+    let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
+    let open = clamp(brightness(near) / brightness(even), 0.0, 1.0);
+    let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
+    return near * mix(vec3<f32>(1.0), sky / even, detail);
+}
+
+fn brightness(color: vec3<f32>) -> f32 {
+    return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 // Screen-space occlusion was found at half size. Taking only the texels at this depth keeps it

@@ -481,6 +481,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         top,
         horizon,
         ambient,
+        bounce,
         ..
     } = *picture.sky;
     let mut out = Environment::default();
@@ -506,6 +507,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.sky.horizon = horizon;
     out.sky.haze = horizon;
     out.sky.ambient = ambient / SKY;
+    out.bounce = bounce;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
         cover: 0.25,
         ..clouds

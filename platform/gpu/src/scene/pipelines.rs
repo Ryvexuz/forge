@@ -125,8 +125,11 @@ impl Layouts {
         ];
         Self {
             caster: layout("light", &[uniform]),
-            frame: layout(
+            // Rays that look for bounced light read the same as what they light.
+            frame: self::layout(
+                device,
                 "frame",
+                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 &[
                     uniform,
                     filtering,
@@ -144,6 +147,8 @@ impl Layouts {
                     storage,
                     storage,
                     storage,
+                    image(D2Array),
+                    image(D2Array),
                     image(D2Array),
                     image(D2Array),
                 ],
@@ -321,7 +326,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 21] = [
+pub(super) const SHADERS: [(&str, &str); 23] = [
     (
         "scene",
         wgsl!(
@@ -329,6 +334,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
@@ -342,6 +348,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
@@ -357,6 +364,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "shaded.wgsl",
@@ -372,6 +380,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "puffs.wgsl"
         ),
@@ -466,6 +475,7 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
             "stored.wgsl",
             "air.wgsl",
             "lens.wgsl",
+            "probes.wgsl",
             "light.wgsl",
             "decals.wgsl",
             "packed.wgsl",
@@ -483,6 +493,19 @@ pub(super) const SHADERS: [(&str, &str); 21] = [
         "surroundings",
         wgsl!("globals.wgsl", "air.wgsl", "surroundings.wgsl"),
     ),
+    (
+        "trace",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "rays.wgsl",
+            "trace.wgsl"
+        ),
+    ),
+    ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
 ];
 
 fn module(device: &wgpu::Device, name: &str) -> wgpu::ShaderModule {

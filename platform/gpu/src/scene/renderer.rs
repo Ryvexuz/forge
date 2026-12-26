@@ -1,4 +1,5 @@
 //! Device resources and the frame graph.
+use super::bounce::{self, Bounce};
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::describe::Projection;
 use super::describe::{
@@ -73,6 +74,8 @@ struct Globals {
     surround: Vec4,
     cells: Vec4,
     decals: Vec4,
+    probes: [Vec4; 3],
+    bounced: Vec4,
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -285,6 +288,11 @@ struct Loaded {
     meshes: Vec<Vec<(Shape, Vec3, f32, Vec3)>>,
     glass: Vec<bool>,
     items: Vec<Item>,
+    /// What bounced light meets of each mesh, and in which colour and glow for each material. Nothing
+    /// for one that light passes through.
+    traced: Vec<Option<Arc<bounce::Shape>>>,
+    tones: Vec<Option<[Vec3; 2]>>,
+    placed: Vec<Instance>,
     grass: Vec<Meadow>,
     volume: [Vec4; 2],
     bindings: wgpu::BindGroup,
@@ -491,6 +499,7 @@ pub struct SceneRenderer {
     models: Models,
     grass: Grass,
     grounds: Grounds,
+    bounce: Bounce,
     marks: Marks,
     particles: Particles,
     quality: Quality,
@@ -661,6 +670,7 @@ impl SceneRenderer {
             models: Models::new(device, loader, source("pose")),
             grass: Grass::default(),
             grounds: Grounds::default(),
+            bounce: Bounce::new(device),
             marks: Marks::new(format),
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx),
@@ -1090,6 +1100,19 @@ impl SceneRenderer {
         let inner = [size.0, size.1].map(|v| ((f64::from(v) * share).round() as u32).max(1));
         let inner = (inner[0], inner[1]);
         let surrounded = frame.environment.sky.panorama.is_some();
+        let bounces = frame.environment.bounce > 0.0
+            && self.quality.bounce > 0
+            && frame.display == Display::Lit
+            && frame.camera.parallel.is_none();
+        let changed = if bounces {
+            self.bounce.begin(&self.ctx, &self.layouts.frame)
+        } else {
+            self.bounce.end(&self.ctx.device)
+        };
+        if changed {
+            // They hold on to the old one.
+            self.targets = None;
+        }
         if self
             .targets
             .as_ref()
@@ -1179,6 +1202,54 @@ impl SceneRenderer {
             one_cascade(&view, sun, &all, map_size)
         } else {
             cascades(&view, sun, shadow_distance, still, all, map_size)
+        };
+
+        let rule = if bounces {
+            self.grounds.trace(frame.grounds);
+            let ground = self.grounds.traced(frame.grounds);
+            let ground = ground.map(|shape| bounce::Placed {
+                shape,
+                transform: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                tint: [1.0; 3],
+                glow: [0.0; 3],
+            });
+            let world = loaded.placed.iter().chain(frame.instances).filter_map(|i| {
+                let [tint, glow] = (*loaded.tones.get(i.material as usize)?)?;
+                Some(bounce::Placed {
+                    shape: loaded.traced[i.mesh as usize].as_ref()?,
+                    transform: i.transform,
+                    tint,
+                    glow,
+                })
+            });
+            let models = frame.models.iter().filter_map(|p| {
+                Some(bounce::Placed {
+                    shape: self.models.traced(p)?,
+                    transform: p.transform,
+                    tint: p.tint,
+                    glow: p.glow,
+                })
+            });
+            let boxes = loaded.items.iter().chain(&moving);
+            let boxes = boxes.map(|i| (i.center, i.half));
+            let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
+            let pieces = spreads.iter().flat_map(|s| &s.pieces);
+            let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
+            let setting = bounce::Setting {
+                eye: view.eye,
+                environment: &frame.environment,
+                lights: frame.lights,
+                things: ground.chain(world).chain(models).collect(),
+                boxes: boxes.collect(),
+                turns: self.quality.bounce as usize,
+            };
+            self.bounce.prepare(&ctx, setting, self.waits)
+        } else {
+            bounce::Rule::default()
         };
 
         let still_models: Vec<_> = frame
@@ -1529,6 +1600,8 @@ impl SceneRenderer {
         let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
         globals.decals = listed;
         globals.decals[3] = f32::from(frame.ground_takes);
+        globals.probes = rule.grids;
+        globals.bounced = rule.bounced;
         globals.finish[2] = f32::from(u8::from(self.encodes_srgb));
         globals.finish[3] = f32::from(u8::from(inner != size));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -1605,6 +1678,7 @@ impl SceneRenderer {
         self.grounds
             .refresh(&ctx, &self.layouts, pictures, &spreads, &mut encoder);
         let stamps = Timer::stamps(self.timer.as_ref());
+        self.bounce.run(&mut encoder, &targets.frame, stamps);
         let p = &self.pipelines;
         let models = &self.models;
         let draws = std::cell::Cell::new(0);
@@ -2168,6 +2242,8 @@ impl SceneRenderer {
                 self.decal_rows.as_entire_binding(),
                 TextureView(colors),
                 TextureView(details),
+                TextureView(&self.bounce.views[0]),
+                TextureView(&self.bounce.views[1]),
             ],
         )
     }
@@ -2436,6 +2512,17 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World, grass: Vec<M
         meshes,
         glass: world.materials.iter().map(|m| m.opacity < 1.0).collect(),
         items: Vec::new(),
+        traced: world
+            .meshes
+            .iter()
+            .map(|mesh| bounce::Shape::of_mesh(mesh).map(Arc::new))
+            .collect(),
+        tones: world
+            .materials
+            .iter()
+            .map(|m| tone_of(m, &world.textures))
+            .collect(),
+        placed: world.instances.clone(),
         grass,
         volume: [
             [ox, oy, oz, 1.0 / grid.spacing],
@@ -2459,6 +2546,25 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World, grass: Vec<M
         .flat_map(|i| loaded.items(i))
         .collect();
     loaded
+}
+
+/// Colour and glow of a material on the whole, or nothing for one that is seen through.
+fn tone_of(material: &Material, textures: &[Texture]) -> Option<[Vec3; 2]> {
+    let surface = &material.surface;
+    let picture = surface.texture.and_then(|t| textures.get(t.index as usize));
+    let picture = picture.map_or([1.0; 3], Texture::mean);
+    let color = std::array::from_fn(|k| {
+        let own = surface.base_color[k];
+        let accent = surface.accent.map_or(own, |accent| accent[k]);
+        0.5 * (own + accent) * picture[k]
+    });
+    // Only parts of it glow.
+    let glows = if surface.emissive_below.is_some() {
+        0.0
+    } else {
+        1.0
+    };
+    (material.opacity >= 1.0).then(|| [color, surface.emissive.map(|v| v * glows)])
 }
 
 /// Colour and detail arrays, one layer per texture.
@@ -2705,6 +2811,8 @@ fn pack_globals(
         }),
         cells,
         decals: [0.0; 4],
+        probes: [[0.0; 4]; 3],
+        bounced: [0.0; 4],
     }
 }
 
