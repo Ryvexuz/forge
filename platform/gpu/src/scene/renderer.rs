@@ -15,7 +15,9 @@ use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
 use super::keep::{Fresh, Kept, PackedShift, Rect, Shift, Still, around, gathered, named};
-use super::lamps::{self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile};
+use super::lamps::{
+    self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile, Shading,
+};
 use super::levels::Sight;
 use super::light::{
     CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
@@ -1637,10 +1639,10 @@ impl SceneRenderer {
         queue.write_buffer(maps_of, 0, cast_slice(&tiles));
 
         // What is in each of those maps, to see which have to be drawn again.
-        let mut names: Vec<((usize, usize), u64)> = Vec::new();
+        let mut wanted: Vec<((usize, usize), Vec<Shading>)> = Vec::new();
         for ((light, _), own) in casting.iter().zip(&shadowed) {
             let Some(own) = *own else { continue };
-            if names.iter().any(|((other, _), _)| *other == own) {
+            if wanted.iter().any(|((other, _), _)| *other == own) {
                 continue;
             }
             let near = |center: Vec3, radius: f32| {
@@ -1654,33 +1656,44 @@ impl SceneRenderer {
             let dark = |d: &&Drawn| near(d.center, d.radius) && !d.covers(light.position);
             let models: Vec<&Drawn> = solids.iter().filter(dark).collect();
             for (m, map) in self.lamp_shadows.maps(own).iter().enumerate() {
-                let mut hash = DefaultHasher::new();
+                let mut shading = Vec::new();
+                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut DefaultHasher)| {
+                    let mut hash = DefaultHasher::new();
+                    say(&mut hash);
+                    let name = hash.finish();
+                    shading.push(Shading { name, ball });
+                };
+                let everywhere = ([0.0; 3], f32::INFINITY);
                 for item in world.iter().filter(|i| map.view.holds(i.center, i.radius)) {
-                    if let Shape::Soup { .. } = item.shape {
-                        // Different in every frame.
-                        self.frames.hash(&mut hash);
-                    }
-                    item.shape.hash(&mut hash);
-                    hash.write(cast_slice(item.packed.transform.as_flattened()));
+                    add((item.center, item.radius), &|hash| {
+                        if let Shape::Soup { .. } = item.shape {
+                            // Different in every frame.
+                            self.frames.hash(hash);
+                        }
+                        item.shape.hash(hash);
+                        hash.write(cast_slice(item.packed.transform.as_flattened()));
+                    });
                 }
                 for model in models.iter().filter(|d| map.view.holds(d.center, d.radius)) {
-                    model.sign(frame.models, &mut hash);
+                    add((model.center, model.radius), &|mut hash| {
+                        model.sign(frame.models, &mut hash);
+                    });
                 }
                 for name in plants::lamp_names(frame.stands, &map.view) {
-                    name.hash(&mut hash);
+                    add(everywhere, &|hash| name.hash(hash));
                 }
                 for spread in &spreads {
                     let mut pieces = spread.pieces.iter();
                     if pieces.any(|p| map.view.holds(p.center, p.radius)) {
-                        still_grounds.hash(&mut hash);
+                        add(everywhere, &|hash| still_grounds.hash(hash));
                     }
                 }
-                names.push(((own, m), hash.finish()));
+                wanted.push(((own, m), shading));
             }
         }
         let renewed = self
             .lamp_shadows
-            .refresh(&names, self.quality.lamp_updates as usize);
+            .refresh(wanted, self.quality.lamp_updates as usize);
 
         let mut stream = Vec::new();
         let mut rows = Vec::new();
@@ -1786,15 +1799,22 @@ impl SceneRenderer {
         }
         let tile_draws: Vec<Casters> = renewed
             .iter()
-            .map(|&(own, m)| {
-                let tile = &self.lamp_shadows.maps(own)[m].view;
+            .map(|&(own, m, part)| {
+                let map = &self.lamp_shadows.maps(own)[m];
+                let (tile, size) = (&map.view, map.place.size);
+                let inside = |center: Vec3, radius: f32| {
+                    let texels = || tile.texels(center, radius, size);
+                    tile.holds(center, radius)
+                        && (part == Rect::all(size)
+                            || texels().is_some_and(|t| t.within(part).is_some()))
+                };
                 let items = loaded.items.iter().chain(&moving).filter(casts);
-                let inside = items.filter(|i| tile.holds(i.center, i.radius));
+                let items = items.filter(|i| inside(i.center, i.radius));
                 let models = (0..).zip(&solids);
                 let models =
-                    models.filter(|(_, d)| tile.holds(d.center, d.radius) && !d.covers(tile.eye));
+                    models.filter(|(_, d)| inside(d.center, d.radius) && !d.covers(tile.eye));
                 Casters {
-                    world: batch(inside, &mut stream),
+                    world: batch(items, &mut stream),
                     models: self.models.batch(
                         gpu,
                         (Stage::Shadow, None),
@@ -2053,10 +2073,10 @@ impl SceneRenderer {
         let renewed_maps = || {
             let maps = renewed
                 .iter()
-                .map(|&(own, m)| &self.lamp_shadows.maps(own)[m]);
+                .map(|&(own, m, part)| (&self.lamp_shadows.maps(own)[m], part));
             maps.zip(&tile_draws).enumerate()
         };
-        let matrices = matrices.chain(renewed_maps().map(|(_, (map, _))| &map.view.matrix));
+        let matrices = matrices.chain(renewed_maps().map(|(_, ((map, _), _))| &map.view.matrix));
         while self.casters.len() < CASCADES + renewed.len() {
             let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cascade"),
@@ -2184,7 +2204,7 @@ impl SceneRenderer {
         };
 
         for layer in 0..LAMP_LAYERS as u32 {
-            let mut here = renewed_maps().filter(|(_, (map, _))| map.place.layer == layer);
+            let mut here = renewed_maps().filter(|(_, ((map, _), _))| map.place.layer == layer);
             let Some(first) = here.next() else {
                 continue;
             };
@@ -2201,10 +2221,11 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for (i, (map, casters)) in std::iter::once(first).chain(here) {
+            for (i, ((map, part), casters)) in std::iter::once(first).chain(here) {
                 let lamps::Place { x, y, size, .. } = map.place;
                 pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
-                pass.set_scissor_rect(x, y, size, size);
+                let Rect([left, top, right, bottom]) = part;
+                pass.set_scissor_rect(x + left, y + top, right - left, bottom - top);
                 pass.set_bind_group(0, &self.casters[CASCADES + i].1, &[]);
                 if !empty {
                     pass.set_pipeline(&p.wipe);

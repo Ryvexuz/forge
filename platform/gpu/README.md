@@ -359,6 +359,11 @@ differed by up to 7 %:
 `tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
 renderer that has just started: at most 0.05 % of their pixels may differ.
 
+The maps of lamps stay as well, and one is drawn again when something in it has changed. Then only the texels
+around where that was and where it is now are, with all that throws a shadow there, and the map is the same as a
+new one. In Foundry, where workers walk under 26 of those maps, their shadows took 1.2 to 1.7 ms before at
+1920 × 1080 and 0.5 to 0.7 ms since then, and at half of the size 1.2 to 1.6 and 0.7 to 1.0.
+
 ## Corners, and small things in the sun
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
