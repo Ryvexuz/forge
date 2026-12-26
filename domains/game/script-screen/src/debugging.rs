@@ -6,13 +6,15 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use game_script::EntityId;
-use game_script::debug::{Frame, Go, Inside, Shown, Why};
-use studio_ui::controls::button::{Button, checkbox};
+use game_script::debug::{Frame, Go, Inside, Shown, Slot, Why};
+use studio_ui::controls::button::{Button, checkbox, checkbox_with};
 use studio_ui::controls::parts;
 use studio_ui::controls::text::TextField;
 use studio_ui::controls::tree::{Tree, TreeChange, TreeSource, TreeState};
 use studio_ui::egui::{Key, Label, ScrollArea};
 use studio_ui::{Icon, Palette, RichText, Ui, theme};
+
+use crate::stops::{Stops, about};
 
 /// Functions that show at once. The others can be scrolled to.
 const CALLS: usize = 6;
@@ -36,10 +38,15 @@ pub enum Question {
     Globals(Frame),
     Inside(Inside),
     Value(Frame, String),
+    /// Put what an expression is worth there. The answer is empty.
+    Set(Frame, Slot, String),
 }
 
 /// Who answers.
 pub type Tell<'a> = &'a mut dyn FnMut(Question) -> Result<Vec<Shown>, String>;
+
+/// How often scripts came by the breakpoint in a line of a file.
+pub type Passes<'a> = &'a dyn Fn(&str, u32) -> u32;
 
 /// What the person wants.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +54,10 @@ pub enum Wanted {
     Go(Go),
     /// See the line of the chosen function.
     See,
+    /// Stop at whatever runs next.
+    Pause,
+    /// See this line of a file, counted from 1.
+    Line(String, u32),
 }
 
 struct Node {
@@ -57,6 +68,10 @@ struct Node {
     inside: Option<Inside>,
     /// It is one of the watched expressions.
     watched: Option<usize>,
+    /// It can have another value.
+    slot: Option<Slot>,
+    /// What somebody begins with who wants to change it.
+    code: String,
     /// Known once somebody wants to see them.
     children: Option<Vec<u64>>,
 }
@@ -110,6 +125,8 @@ impl Values {
             icon: Some(Icon::Folder),
             inside: None,
             watched: None,
+            slot: None,
+            code: String::new(),
             children: None,
         };
         let key = self.add(None, title, node);
@@ -125,6 +142,8 @@ impl Values {
                 icon: None,
                 inside: shown.inside,
                 watched: None,
+                slot: shown.slot,
+                code: shown.code().unwrap_or_default(),
                 children: None,
             };
             self.add(Some(parent), &shown.name, node)
@@ -198,8 +217,14 @@ impl TreeSource for Values {
         self.nodes.get(&key)?.icon
     }
 
-    fn can_rename(&self, _: u64) -> bool {
-        false
+    /// What is typed is not a name but a value, or an expression to watch.
+    fn can_rename(&self, key: u64) -> bool {
+        let node = self.nodes.get(&key);
+        node.is_some_and(|node| node.slot.is_some() || node.watched.is_some())
+    }
+
+    fn name(&self, key: u64) -> Cow<'_, str> {
+        self.nodes.get(&key).map_or("", |node| &node.code).into()
     }
 
     fn can_move(&self, _: u64) -> bool {
@@ -222,6 +247,12 @@ pub struct DebugPanel {
     watched: Vec<String>,
     /// An expression that is being written.
     new: String,
+    /// Why a value could not be changed.
+    problem: Option<String>,
+    /// The breakpoints show although a script stands still.
+    lists: bool,
+    /// The game was asked to stop, and no script ran since.
+    pausing: bool,
     /// The values have to be asked for.
     stale: bool,
     /// Whether the sections were opened once.
@@ -235,6 +266,8 @@ impl DebugPanel {
     pub fn halted(&mut self) {
         self.frame = 0;
         self.stale = true;
+        self.pausing = false;
+        self.problem = None;
     }
 
     /// The function whose values show.
@@ -247,12 +280,14 @@ impl DebugPanel {
         self.values.clear();
         if !self.watched.is_empty() {
             let mut keys = Vec::new();
-            let node = |label, inside, watched, parent| Node {
+            let node = |label, inside, watched: Option<usize>, parent| Node {
                 parent,
                 label,
                 icon: None,
                 inside,
                 watched,
+                slot: None,
+                code: watched.map_or(String::new(), |at| self.watched[at].clone()),
                 children: None,
             };
             let mut section = node("Watched".to_owned(), None, None, None);
@@ -292,10 +327,31 @@ impl DebugPanel {
         }
     }
 
-    /// Without a script that stands still there is not much to see.
-    pub fn show(&mut self, ui: &mut Ui, halt: Option<&Halt>, tell: Tell<'_>) -> Option<Wanted> {
+    /// The game was asked to stop at whatever runs next, or is over.
+    pub fn set_pausing(&mut self, pausing: bool) {
+        self.pausing = pausing;
+    }
+
+    /// `game` tells how often the scripts of a game that runs came by a breakpoint. Without a script
+    /// that stands still the breakpoints show.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        halt: Option<&Halt>,
+        game: Option<Passes<'_>>,
+        stops: &mut Stops,
+        tell: Tell<'_>,
+    ) -> Option<Wanted> {
         let mut wanted = None;
         ui.horizontal(|ui| {
+            let pause = Button::new("Pause in Script").icon(Icon::Pause);
+            let pause = pause.hint("Stops at the next line that any script runs");
+            if ui
+                .add_enabled(game.is_some() && halt.is_none() && !self.pausing, pause)
+                .clicked()
+            {
+                wanted = Some(Wanted::Pause);
+            }
             for (icon, name, go) in [
                 (Icon::Play, "Continue", Go::On),
                 (Icon::StepForward, "Step Over", Go::Over),
@@ -311,20 +367,27 @@ impl DebugPanel {
             if checkbox(ui, "Stop at errors", &mut on).edit.committed {
                 self.at_errors = on[0];
             }
+            if halt.is_some() {
+                let lists = Button::new("Breakpoints").selected(self.lists);
+                if ui.add(lists).clicked() {
+                    self.lists ^= true;
+                }
+            }
         });
-        let Some(halt) = halt else {
-            let text = "No script stands still. Click beside the number of a line in a script to let \
-                        the game stop there.";
-            let color = Palette::of(ui).text_weak;
-            ui.add(Label::new(RichText::new(text).color(color)).wrap());
-            return wanted;
+        let Some(halt) = halt.filter(|_| !self.lists) else {
+            if self.pausing {
+                let text = "Waits for a script to run";
+                ui.label(RichText::new(text).color(Palette::of(ui).text_weak));
+            }
+            return list(ui, stops, game).or(wanted);
         };
         let p = Palette::of(ui);
         let (why, color) = match &halt.why {
             Why::Breakpoint => ("Stopped at a breakpoint".to_owned(), p.text),
             Why::Step => ("Stopped after a step".to_owned(), p.text),
+            Why::Pause => ("Paused".to_owned(), p.text),
             Why::Error(text) => (text.clone(), p.error),
-            Why::Condition(text) => (format!("The condition fails: {text}"), p.warning),
+            Why::Condition(text) => (format!("The breakpoint fails: {text}"), p.warning),
         };
         let why = format!("{why}   ·   {}", halt.name);
         ui.add(Label::new(RichText::new(why).color(color)).wrap());
@@ -366,6 +429,9 @@ impl DebugPanel {
                 shown.response.request_focus();
             }
         });
+        if let Some(problem) = &self.problem {
+            ui.label(RichText::new(problem).color(p.error));
+        }
         if self.stale
             && let Some(frame) = halt.frames.get(self.frame)
         {
@@ -376,17 +442,103 @@ impl DebugPanel {
             .empty_text("Nothing has a value here")
             .double_click_opens()
             .show(ui, &mut self.tree, &self.values);
-        if let Some(TreeChange::Delete { keys }) = shown.change {
-            let mut gone: Vec<usize> = (keys.iter())
-                .filter_map(|key| self.values.nodes.get(key)?.watched)
-                .collect();
-            gone.sort_unstable();
-            for index in gone.into_iter().rev() {
-                self.watched.remove(index);
+        if let Some(key) = shown.activated {
+            if self.values.has_children(key) {
+                self.tree.set_expanded(key, !self.tree.is_expanded(key));
+                ui.ctx().request_repaint();
+            } else if self.values.can_rename(key) {
+                self.tree.rename(&self.values, key);
             }
-            self.stale = true;
-            ui.ctx().request_repaint();
+        }
+        match shown.change {
+            Some(TreeChange::Delete { keys }) => {
+                let mut gone: Vec<usize> = (keys.iter())
+                    .filter_map(|key| self.values.nodes.get(key)?.watched)
+                    .collect();
+                gone.sort_unstable();
+                for index in gone.into_iter().rev() {
+                    self.watched.remove(index);
+                }
+                self.ask_again(ui);
+            }
+            Some(TreeChange::Rename { key, name }) => {
+                let node = self.values.nodes.get(&key);
+                let (watched, slot) = node.map_or((None, None), |node| (node.watched, node.slot));
+                if let Some(watched) = watched {
+                    self.watched[watched] = name;
+                } else if let Some((slot, frame)) = slot.zip(self.frame(halt)) {
+                    let done = tell(Question::Set(frame.clone(), slot, name));
+                    self.problem = done.err().map(|why| format!("It stays as it is: {why}"));
+                }
+                self.ask_again(ui);
+            }
+            _ => {}
         }
         wanted
     }
+
+    fn ask_again(&mut self, ui: &Ui) {
+        self.stale = true;
+        ui.ctx().request_repaint();
+    }
+}
+
+/// All breakpoints of the project.
+fn list(ui: &mut Ui, stops: &mut Stops, game: Option<Passes<'_>>) -> Option<Wanted> {
+    if stops.is_empty() {
+        let text = "Click beside the number of a line in a script to let the game stop there.";
+        let color = Palette::of(ui).text_weak;
+        ui.add(Label::new(RichText::new(text).color(color)).wrap());
+        return None;
+    }
+    let mut wanted = None;
+    let mut change = None;
+    let all = stops.iter();
+    let rows: Vec<_> = all
+        .flat_map(|(path, list)| list.iter().map(move |one| (path, one)))
+        .collect();
+    ScrollArea::vertical()
+        .id_salt("breakpoints")
+        .auto_shrink(false)
+        .show_rows(ui, theme::size::CONTROL, rows.len(), |ui, shown| {
+            for (path, one) in &rows[shown] {
+                let place = format!("{path}:{}", one.line);
+                ui.push_id(&place, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = [!one.off];
+                        let name = format!("Use {place}");
+                        if checkbox_with(ui, &name, &mut on, false).edit.committed {
+                            change = Some(((*path).to_owned(), one.line, Some(!on[0])));
+                        }
+                        let name = format!("Remove {place}");
+                        if ui.add(Button::icon_only(Icon::Close, &name)).clicked() {
+                            change = Some(((*path).to_owned(), one.line, None));
+                        }
+                        let what = about(one);
+                        let what = match what.as_str() {
+                            "" => place.clone(),
+                            what => format!("{place}   {what}"),
+                        };
+                        let passes = game.map(|game| match game(path, one.line) {
+                            1 => "1 pass".to_owned(),
+                            many => format!("{many} passes"),
+                        });
+                        let passes = passes.unwrap_or_default();
+                        let line =
+                            parts::line(ui, Icon::Script, "Breakpoint", &what, &passes, false);
+                        if line.clicked() {
+                            wanted = Some(Wanted::Line((*path).to_owned(), one.line));
+                        }
+                    });
+                });
+            }
+        });
+    if let Some((path, line, off)) = change {
+        stops.change(&path, line, |one| {
+            one.off = off.unwrap_or_default();
+            off.is_some()
+        });
+        ui.ctx().request_repaint();
+    }
+    wanted
 }

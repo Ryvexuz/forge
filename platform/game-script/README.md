@@ -69,9 +69,10 @@ luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-lua
 ```
 
 Ctrl+Shift+F searches all scripts of the project, open or not, and replaces what it found in one
-go. Files that are open and not saved are changed in the editor only. The last replacement can be
-taken back as a whole, unless a file changed since. More than 5000 places are not replaced at once.
-There is no preview of each change, and files cannot be left out by name.
+go. Below each place shows what its line becomes, and a tick decides whether it does. Files that are
+open and not saved are changed in the editor only. The last replacement can be taken back as a whole,
+unless a file changed since. More than 5000 places are not replaced at once, and with nothing to put
+there, which takes the text away, no preview shows.
 
 Shift+Alt+F puts a script in order: how far lines stand in, the spaces between words and signs, and
 empty lines. Only white space changes, which is checked before anything is written, and a script
@@ -81,13 +82,22 @@ quotes, has no settings, and does the whole script, not a part of it and not by 
 ## Looking into a running script
 
 A click beside the number of a line, or F9, sets a breakpoint. Shift+F9 gives it a condition, such as
-`other.name == "Guard"`. A game that is played in the level editor stops in that line, in the middle
-of its step, and the editor goes on: it shows the line, and under Debugger who called whom, the
-locals, what is declared around the function, and the global names of the script. Tables and entities
-unfold. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes
-on, F10 goes to the next line, F11 into a function that is called there and Shift+F11 out of the one
-it is in. Shift+F5 ends the game. **Stop at Errors** stops where a script is about to fail. Tasks and
-modules stop like everything else.
+`other.name == "Guard"`. The menu of the text has two more: *Passes Before Breakpoint* lets the first
+ones go by, and *Write Instead of Stopping* puts a line into the messages, in which `{…}` is worked
+out: `speed is {entity.velocity}`. Shift+F6 or **Pause in Script** stops at whatever runs next.
+
+A game that is played in the level editor stops in that line, in the middle of its step, and the
+editor goes on: it shows the line, and under Debugger who called whom, the locals, what is declared
+around the function, and the global names of the script. Tables and entities unfold. A double click
+or F2 on a value changes it: what is typed is an expression, such as `health / 2`. Settings
+can be changed that way too, though scripts only read them. The pointer over a name tells what it is worth now, and expressions can be watched. F5 goes on, F10 goes to the next
+line, F11 into a function that is called there and Shift+F11 out of the one it is in. Shift+F5 ends
+the game. **Stop at Errors** stops where a script is about to fail. Tasks and modules stop like
+everything else.
+
+While the game runs, or with **Breakpoints** pressed, the panel lists all breakpoints, with how often
+scripts came by. A tick switches one off without losing it. Studio keeps them for the next time, also
+after a crash, and finds their lines again if somebody changed the files meanwhile.
 
 Breakpoints move with their lines while somebody writes, and are there again in the next game. A line
 that is not saved yet has an empty circle, because the game cannot know it. A script that is saved
@@ -99,6 +109,8 @@ Worth knowing:
 
 - Luau turns locals that never change into their values. A file that has a breakpoint when the game
   loads it keeps them, and runs slower. Others lack them until the game is started again.
+- Luau gives each function its own copy of a local that no code ever assigns to. Changing it by hand
+  changes that copy, and other functions keep the old value.
 - A breakpoint on the `function` line of a function stops while the file is loaded, and not when the
   function is called.
 - A condition costs about 8 µs each time the line is reached, so one in a loop with thousands of
@@ -109,11 +121,10 @@ Worth knowing:
 - What a script prints in a step shows when the step is over.
 - Others in the same game wait for a host that stands still, and lose it after a while.
 
-Not there, though other editors have it: breakpoints that write to the log or count, a button that
-stops the game wherever it is, changing a value by hand, choosing which line comes next, going back
-in time, a list of all breakpoints, breakpoints that are still there after the editor was closed, that
-follow a renamed file or a change another program makes, and debugging a game that runs outside of
-the editor.
+Not there, though other editors have it: choosing which line comes next, going back in time,
+breakpoints that follow a file to a new name, breakpoints on a value that changes, and debugging a
+game that runs outside of the editor. While the editor is open, breakpoints in a closed script stay
+at their number if another program changes the file.
 
 This is behind the feature `debugger` of `game-script` and `game-runtime`. Build a game for players
 without it: `cargo build --release -p game-runtime`. Together with the editor in one build it would

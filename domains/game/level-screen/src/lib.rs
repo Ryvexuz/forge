@@ -379,14 +379,17 @@ impl DockContent for Panels<'_> {
                     self.found = self.search.show(ui, files, &open);
                 }
                 DEBUGGER => {
+                    let stops = &mut self.scripts.stops;
                     self.wanted = match self.playing {
                         Some(playing) => {
+                            let debugger = playing.debugger().clone();
+                            let passes = |path: &str, line| debugger.passes(path, line);
                             let (halt, mut tell) = playing.standing();
-                            self.debug.show(ui, halt, &mut tell)
+                            (self.debug).show(ui, halt, Some(&passes), stops, &mut tell)
                         }
                         None => {
                             let mut nobody = |_| Err("no game runs".to_owned());
-                            self.debug.show(ui, None, &mut nobody)
+                            self.debug.show(ui, None, None, stops, &mut nobody)
                         }
                     };
                 }
@@ -623,6 +626,21 @@ impl LevelScreen {
         self.toasts.push(ToastKind::Warning, problem.into());
     }
 
+    /// The breakpoints of the project, to keep for the next time, if there are any.
+    pub fn breakpoints(&self) -> Option<String> {
+        let stops = &self.scripts.stops;
+        (!stops.is_empty()).then(|| stops.save(self.session.root()))
+    }
+
+    /// Another number whenever they change.
+    pub fn breakpoints_revision(&self) -> u64 {
+        self.scripts.stops.revision()
+    }
+
+    pub fn set_breakpoints(&mut self, saved: &str) -> Result<(), String> {
+        self.scripts.stops.restore(self.session.root(), saved)
+    }
+
     /// The arrangement of the panels, to keep for the next time.
     pub fn arrangement(&self) -> String {
         self.dock.save()
@@ -774,6 +792,8 @@ impl LevelScreen {
         match steps {
             Some(Wanted::Go(go)) => self.go_on(go),
             Some(Wanted::See) => self.show_halt(),
+            Some(Wanted::Pause) => self.pause_scripts(),
+            Some(Wanted::Line(path, line)) => self.go_to_line(&path, line),
             None => {}
         }
         self.watch_halt(&ctx);
@@ -993,6 +1013,7 @@ impl LevelScreen {
                 "step",
                 !halted && playing.as_ref().is_some_and(|game| game.paused),
             ),
+            ("pause_script", playing.is_some() && !halted),
             ("go_on", halted),
             ("step_over", halted),
             ("step_into", halted),
@@ -1384,6 +1405,7 @@ impl LevelScreen {
                 }
                 self.dock.open(SEARCH);
             }
+            "pause_script" => self.pause_scripts(),
             "go_on" => self.go_on(Go::On),
             "step_over" => self.go_on(Go::Over),
             "step_into" => self.go_on(Go::Into),
@@ -1446,6 +1468,22 @@ impl LevelScreen {
         self.stop();
     }
 
+    /// Stops at the next line that any script runs.
+    fn pause_scripts(&mut self) {
+        if let Some(playing) = &self.playing {
+            playing.pause_scripts();
+            self.debug.set_pausing(true);
+        }
+    }
+
+    /// Shows a line of a script, counted from 1 in its file.
+    fn go_to_line(&mut self, path: &str, line: u32) {
+        self.open_file(path);
+        if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+            script.go_to(script.place_of(line.saturating_sub(1)));
+        }
+    }
+
     /// Lets the script go on that stands still.
     fn go_on(&mut self, go: Go) {
         let Some(playing) = &mut self.playing else {
@@ -1506,14 +1544,12 @@ impl LevelScreen {
         // The same stop can show at another function.
         self.halts += 1;
         self.scripts.standing = Some(Standing::new(frame.file.clone(), frame.line, self.halts));
-        self.open_file(&frame.file);
-        if let Some(Editor::Script(script)) = self.beside.get_mut(&frame.file) {
-            script.go_to(script.place_of(frame.line.saturating_sub(1)));
-        }
+        self.go_to_line(&frame.file, frame.line);
     }
 
     fn stop(&mut self) {
         self.playing = None;
+        self.debug.set_pausing(false);
         self.scripts.standing = None;
         // The renderer has the game's level now.
         self.changes += 1;
