@@ -13,10 +13,10 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed, PointLight,
-    Post, SceneRenderer, Surrounded,
+    Adapt, Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed,
+    PointLight, Post, SceneRenderer, Surrounded, Tone,
 };
-use live_link::level_document::{LightKind, Sky, Terrain};
+use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 use picture_blocks::Store;
 
 use super::crew::{Crew, Task};
@@ -148,7 +148,7 @@ impl Show {
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
         }
-        let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
+        let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
         self.set_ground(terrain.as_ref(), file, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
@@ -639,6 +639,13 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
+    out.mist = picture.mist.map(|mist| gpu::scene::Mist {
+        density: mist.density,
+        height: (mist.height > 0.0).then_some(mist.height),
+        floor: mist.floor,
+        color: mist.color,
+        forward: mist.forward,
+    });
     let finishing = picture.finishing;
     out.post = Post {
         exposure: finishing.exposure,
@@ -646,6 +653,17 @@ fn environment(picture: &Picture<'_>) -> Environment {
         contrast: finishing.contrast,
         bloom: finishing.bloom,
         vignette: finishing.vignette,
+        tone: match picture.look.curve {
+            Curve::Neutral => Tone::Neutral,
+            Curve::Film => Tone::Film,
+            Curve::Natural => Tone::Natural,
+        },
+        adapt: (picture.look.adapt > 0.0).then_some(Adapt {
+            share: picture.look.adapt,
+            stops: picture.look.stops,
+            ..Adapt::default()
+        }),
+        even: picture.look.even,
         ..out.post
     };
     out

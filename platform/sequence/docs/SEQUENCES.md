@@ -66,7 +66,7 @@ A curve can go on past its keys. It is written with them as `keys`, and with `be
 | `cuts` | `at`, `camera` is the role whose camera shows from then on, or none for that of the game. In `blend` seconds the view goes over |
 | `sounds` | `at`, `sound` is a file. `event` for one of a sound bank, `from` is a role, `start` is where in the sound it begins, `volume`, `length` with `fade` ends it early |
 | `marks` | `at`, `name` is an event for scripts, `to` a role that hears it too. `always` also when it is skipped |
-| `lines` | `at`, `length`, `text` on the screen, and `who` says it |
+| `lines` | `at`, `length`, `text` on the screen, and `who` says it. Both can be `{ "key": "guard.halt" }`, a text of the game's languages, see [WORDS.md](../../words/docs/WORDS.md) |
 | `shots` | `at`, `length`, `sequence` is another file that plays then, from its time `start` and with `speed` |
 | `fade`, `fade_color` | How much of the picture is covered, from 0 to 1, and by which colour: red, green and blue from 0 to 1 as in colour codes |
 | `bars` | How much of the picture's height the black bars take together |

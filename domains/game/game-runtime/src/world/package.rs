@@ -9,6 +9,7 @@ use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_
 use foundation::sha256::{sha256_hex, sha256_reader};
 
 use super::input::INPUT_FILE;
+use super::languages::{WORDS_ENDING, WORDS_FOLDER};
 use super::net::{NETWORK_FILE, NetSettings};
 use super::project::Project;
 use super::saves::file_name;
@@ -142,6 +143,19 @@ fn write(project: &Project, folder: &Path, game: &str, player: &Player) -> Resul
     if project.network != NetSettings::default() {
         let text = project.network.to_text();
         stage.add(&in_levels(NETWORK_FILE), text.as_bytes())?;
+    }
+    let languages = &project.languages;
+    for table in languages.book.tables() {
+        let text = table.to_json();
+        let text = text.map_err(|e| format!("the texts of {}: {e}", table.language))?;
+        let path = format!("{WORDS_FOLDER}/{}.{WORDS_ENDING}", table.language);
+        stage.add(&path, text.as_bytes())?;
+    }
+    for file in languages.files() {
+        // A font can be an asset of a level too.
+        if !assets.contains(&file) {
+            stage.copy(&file, &project.root.join(&file))?;
+        }
     }
     stage.add(
         NOTICES,
@@ -359,10 +373,13 @@ impl Package {
     }
 
     /// The project inside. Assets are checked against the levels when a level starts, so only the
-    /// levels themselves and the files with settings are compared with the list here.
+    /// levels themselves and the files with settings and texts are compared with the list here.
     pub fn project(&self) -> Result<Project, String> {
         let plain = |path: &&String| {
-            path.ends_with(".bslevel") || path.ends_with(INPUT_FILE) || path.ends_with(NETWORK_FILE)
+            [".bslevel", INPUT_FILE, NETWORK_FILE]
+                .iter()
+                .any(|ending| path.ends_with(ending))
+                || path.ends_with(&format!(".{WORDS_ENDING}"))
         };
         for path in self.files.keys().filter(plain) {
             if measure(&self.folder.join(path))? != self.files[path] {

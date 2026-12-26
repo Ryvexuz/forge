@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use asset_db::catalog::resolve_uri;
-use game_runtime::world::draw_paint;
+use game_runtime::world::{WORDS_FOLDER, draw_paint};
 use game_ui::{Affine, FileUse, Options, Quad, ScreenDef, Source, Ui};
 use gpu::flat::FlatRenderer;
 use gpu::scene::{Camera, Environment, Frame, Picture};
+use words::{Book, Reader};
 
 use crate::folder_of;
 use crate::models::{Failed, Painter, small};
@@ -27,6 +29,15 @@ impl Painter {
         let text = fs::read_to_string(root.join(path)).map_err(|e| Failed::File(e.to_string()))?;
         let mut screen = ScreenDef::from_json(&text).map_err(Failed::File)?;
         let mut ui = Ui::default();
+        // In the language that the texts are written in. A mistake in them shows in their editor.
+        let words = Book::open(&root.join(WORDS_FOLDER)).unwrap_or_default();
+        for font in words.fonts(words.source()) {
+            if let Ok(bytes) = fs::read(root.join(font)) {
+                // Without it, the letters come from the other fonts.
+                let _ = ui.add_font(font, bytes);
+            }
+        }
+        ui.set_words(Reader::new(Arc::new(words), None));
         let mut pictures = Vec::new();
         let mut known = BTreeSet::new();
         // What is not there is left out, as the editor does.

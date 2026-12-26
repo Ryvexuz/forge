@@ -6,7 +6,9 @@ use std::sync::Arc;
 use game_ui::{Align, Atlas, Fill, Kind, Node, Paint, Prop, Size, TextAlign, Ui};
 use gpu::flat::FlatRenderer;
 use gpu::{GpuContext, GpuError, wgpu};
+use words::{Book, Language, Reader};
 
+use super::languages::with_engine;
 use super::overlay::draw_paint;
 use super::screen::{ABOVE, BELOW, SHADOW, UNITS, layer};
 use super::sequences::Cover;
@@ -50,7 +52,12 @@ pub(super) fn put_cover(ui: &mut Ui, old: &Cover, now: &Cover) {
         }
         let rows = lines.iter().map(|(who, text)| {
             let text = match who {
-                Some(who) => format!("{who}: {text}"),
+                // Languages put different marks between the two.
+                Some(who) => {
+                    let values = [("who", who), ("text", text)];
+                    let values = values.map(|(name, v)| (name.to_owned(), v.as_str().into()));
+                    words::live("engine.line", &values.into())
+                }
                 None => text.clone(),
             };
             Node::text(&text).with([
@@ -74,15 +81,42 @@ pub(super) fn put_cover(ui: &mut Ui, old: &Cover, now: &Cover) {
 }
 
 /// Draws a [`Cover`] over a picture without a game, for whoever edits a cutscene.
-#[derive(Default)]
 pub struct CoverScreen {
     ui: Ui,
+    /// The texts of the game that `ui` has, and in which language.
+    words: (Arc<Book>, Option<Language>),
     cover: Cover,
     paint: Paint,
     flat: Option<FlatRenderer>,
 }
 
+impl Default for CoverScreen {
+    fn default() -> Self {
+        let mut ui = Ui::default();
+        ui.set_words(Reader::new(with_engine(Book::default()), None));
+        Self {
+            ui,
+            words: Default::default(),
+            cover: Cover::default(),
+            paint: Paint::default(),
+            flat: None,
+        }
+    }
+}
+
 impl CoverScreen {
+    /// Lines that are texts of `book` show in `language` from now on. None is that of the source.
+    /// Returns whether anything is another one than before.
+    pub fn speak(&mut self, book: &Arc<Book>, language: Option<&Language>) -> bool {
+        if Arc::ptr_eq(book, &self.words.0) && language == self.words.1.as_ref() {
+            return false;
+        }
+        self.words = (book.clone(), language.cloned());
+        let book = with_engine((**book).clone());
+        self.ui.set_words(Reader::new(book, language.cloned()));
+        true
+    }
+
     /// Takes what to show over a picture of `size` pixels.
     pub fn show(&mut self, cover: &Cover, size: [f32; 2]) {
         put_cover(&mut self.ui, &self.cover, cover);

@@ -1,0 +1,31 @@
+{
+  "format": "game-words",
+  "language": "de",
+  "texts": {
+    "door.locked": {
+      "from": "The door is locked. Find the key.",
+      "text": "Die Tür ist verschlossen. Such den Schlüssel."
+    },
+    "lost.again": {
+      "from": "Try again",
+      "text": "Noch einmal"
+    },
+    "lost.caught": {
+      "from": "A guard caught you.",
+      "text": "Eine Wache hat dich erwischt."
+    },
+    "lost.time": {
+      "from": "Time is up.",
+      "text": "Die Zeit ist um."
+    },
+    "won.again": {
+      "from": "Play again",
+      "text": "Von vorn spielen"
+    },
+    "won.escaped": {
+      "from": "You escaped with {seconds, plural, one {# second} other {# seconds}} left.",
+      "text": "Du bist entkommen, {seconds, plural, one {# Sekunde} other {# Sekunden}} vor dem Ende."
+    }
+  },
+  "version": 1
+}

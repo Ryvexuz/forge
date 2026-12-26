@@ -25,6 +25,7 @@ preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
+words = { path = "../../../platform/words" }
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 //! One screen as it is now: its nodes with what the player did to them and how far changes are.
 
 use crate::node::{Kind, Node, State, When};
-use crate::style::{Look, Style, TextStyle};
+use crate::style::{Look, Style};
 use crate::value::Color;
 
 /// What the player changed on a control. A game sees it in events, and a new description of the
@@ -221,9 +221,9 @@ impl Item {
     }
 
     /// Brings styles and looks up to date after `seconds`. Returns whether something is moving.
-    pub fn restyle(&mut self, text: &TextStyle, busy: &Busy, seconds: f32, off: bool) -> bool {
+    pub fn restyle(&mut self, outer: &Style, busy: &Busy, seconds: f32, off: bool) -> bool {
         let off = off || self.node.disabled;
-        let mut style = Style::below(text);
+        let mut style = Style::below(outer);
         style.apply(&self.node.props);
         for (state, props) in &self.node.states {
             let here = |id: Option<u64>| id == Some(self.id) && !off;
@@ -277,7 +277,7 @@ impl Item {
         }
         self.style = style;
         for child in &mut self.children {
-            moving |= child.restyle(&self.style.text, busy, seconds, off);
+            moving |= child.restyle(&self.style, busy, seconds, off);
         }
         self.children.retain(|c| c.leaving.is_none_or(|t| t > 0.0));
         moving

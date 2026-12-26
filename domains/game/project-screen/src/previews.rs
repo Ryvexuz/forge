@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use asset_db::catalog::{Catalog, Entry};
 use foundation::sha256::Sha256Hasher;
+use game_runtime::world::WORDS_FOLDER;
 use gpu::GpuContext;
 use studio_ui::controls::grid::Picture;
 use studio_ui::egui::{ColorImage, TextureOptions};
@@ -111,7 +112,11 @@ impl Depends {
                 let unseen = [Animation, Level, Menu, Script, Sound, SoundBank];
                 !unseen.contains(&FileKind::of(path))
             };
-            for used in catalog.everything_used_by(&[&entry.path]) {
+            // A menu can show texts of the game.
+            let texts = (catalog.inside(WORDS_FOLDER).iter())
+                .filter(|_| FileKind::of(&entry.path) == FileKind::Menu)
+                .filter(|file| FileKind::of(&file.path) == FileKind::Texts);
+            for used in (catalog.everything_used_by(&[&entry.path]).into_iter()).chain(texts) {
                 if used.path != entry.path && shows(&used.path) {
                     add(used.path.as_bytes());
                     add(&used.bytes.to_le_bytes());

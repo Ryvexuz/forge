@@ -25,9 +25,10 @@ use studio_ui::controls::palette::CommandPalette;
 use studio_ui::controls::text::TextField;
 use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::toolbar;
+use studio_ui::egui;
 use studio_ui::{
     CentralPanel, CommandSet, Context, Frame, Icon, Key, Margin, Modifiers, Palette, Panel,
-    RichText, Shortcut, TextureId, Ui,
+    RichText, Shortcut, TextureId, Ui, theme, vec2,
 };
 use viewport_tools::{Mode, Side, Space};
 
@@ -48,6 +49,7 @@ mod outline;
 mod playing;
 mod stage;
 mod stepping;
+mod texts;
 mod thinking;
 mod view;
 mod wearing;
@@ -67,6 +69,7 @@ use playing::Playing;
 use project_screen::{Pick, ProjectScreen};
 pub use script_screen::Halt;
 use script_screen::{DebugPanel, Found, Place, Scripts, Search, Standing, Wanted, Wish};
+use texts::Texts;
 use view::{Seen, ViewPanel};
 pub use wearing::Wearing;
 
@@ -197,6 +200,7 @@ pub struct LevelScreen {
     /// Scripts and places in them that the person came from.
     trail: Vec<(String, Place)>,
     beside: Beside,
+    texts: Texts,
     staging: Staging,
     burning: Burning,
     hanging: Hanging,
@@ -232,6 +236,7 @@ struct Panels<'a> {
     /// Where in a file the person wants to be.
     place: Option<(String, Place)>,
     beside: &'a mut Beside,
+    texts: &'a Texts,
     scripts: &'a mut Scripts,
     debug: &'a mut DebugPanel,
     search: &'a mut Search,
@@ -251,6 +256,9 @@ struct Panels<'a> {
 impl DockContent for Panels<'_> {
     fn title(&self, panel: &str) -> String {
         if let Some(path) = beside::path_of(panel) {
+            if path == words_screen::FOLDER {
+                return "Texts".into();
+            }
             return file_name(Path::new(path));
         }
         match panel {
@@ -327,6 +335,7 @@ impl DockContent for Panels<'_> {
                 staging: self.staging,
                 wearing: self.wearing,
                 scripts: self.scripts,
+                words: self.texts.book(),
                 game: (self.playing.as_ref()).and_then(|playing| Some(playing.game()?.0)),
             };
             let active = self.active.as_deref() == Some(path);
@@ -370,14 +379,17 @@ impl DockContent for Panels<'_> {
                     self.found = self.search.show(ui, files, &open);
                 }
                 DEBUGGER => {
+                    let stops = &mut self.scripts.stops;
                     self.wanted = match self.playing {
                         Some(playing) => {
+                            let debugger = playing.debugger().clone();
+                            let passes = |path: &str, line| debugger.passes(path, line);
                             let (halt, mut tell) = playing.standing();
-                            self.debug.show(ui, halt, &mut tell)
+                            (self.debug).show(ui, halt, Some(&passes), stops, &mut tell)
                         }
                         None => {
                             let mut nobody = |_| Err("no game runs".to_owned());
-                            self.debug.show(ui, None, &mut nobody)
+                            self.debug.show(ui, None, None, stops, &mut nobody)
                         }
                     };
                 }
@@ -391,6 +403,7 @@ impl LevelScreen {
     pub fn new(session: Session) -> Self {
         Self {
             burning: Burning::new(session.root()),
+            texts: Texts::new(session.root()),
             scripts: Scripts::new(session.root()),
             debug: DebugPanel::default(),
             search: Search::new(session.root()),
@@ -537,9 +550,10 @@ impl LevelScreen {
         self.beside.get_mut(path)
     }
 
-    /// Open an animation graph, a sound bank, a mind, a cutscene or another file of the project that has
-    /// an editor in a panel.
+    /// Open an animation graph, a sound bank, a cutscene, the texts or another file of the project that
+    /// has an editor in a panel.
     pub fn open_file(&mut self, path: &str) {
+        let path = texts::opened_as(path);
         match self.beside.open(&self.session, path) {
             Ok(()) => {
                 // New panels go beside the active one, and this one is large.
@@ -612,6 +626,21 @@ impl LevelScreen {
         self.toasts.push(ToastKind::Warning, problem.into());
     }
 
+    /// The breakpoints of the project, to keep for the next time, if there are any.
+    pub fn breakpoints(&self) -> Option<String> {
+        let stops = &self.scripts.stops;
+        (!stops.is_empty()).then(|| stops.save(self.session.root()))
+    }
+
+    /// Another number whenever they change.
+    pub fn breakpoints_revision(&self) -> u64 {
+        self.scripts.stops.revision()
+    }
+
+    pub fn set_breakpoints(&mut self, saved: &str) -> Result<(), String> {
+        self.scripts.stops.restore(self.session.root(), saved)
+    }
+
     /// The arrangement of the panels, to keep for the next time.
     pub fn arrangement(&self) -> String {
         self.dock.save()
@@ -638,6 +667,7 @@ impl LevelScreen {
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.watch(&ctx);
+        self.texts.update(&ctx, self.beside.words());
         self.choose_cutscene();
         self.refresh();
         let led = (self.session.editor.act_changes(), self.viewport.through);
@@ -654,7 +684,20 @@ impl LevelScreen {
         });
         Panel::top("level tools").frame(bar(1)).show(ui, |ui| {
             let items = &commands::TOOLBAR;
-            picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
+            ui.horizontal(|ui| {
+                let room = (ui.available_width() - self.texts.room()).max(0.0);
+                let size = vec2(room, theme::size::BAR - 2.0);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_width((room - theme::space::S).max(0.0));
+                    picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
+                });
+                if self.texts.show(ui)
+                    && let (Some(game), Some(language)) = (&mut self.playing, self.texts.language())
+                {
+                    game.set_language(language);
+                }
+            });
         });
         Panel::bottom("level status").frame(bar(3)).show(ui, |ui| {
             let text = self.status();
@@ -682,6 +725,7 @@ impl LevelScreen {
             messages: &mut self.messages,
             place: None,
             beside: &mut self.beside,
+            texts: &self.texts,
             scripts: &mut self.scripts,
             debug: &mut self.debug,
             search: &mut self.search,
@@ -721,6 +765,7 @@ impl LevelScreen {
             staging: &mut self.staging,
             wearing: &self.wearing,
             scripts: &mut self.scripts,
+            words: self.texts.book(),
             game: None,
         });
         for path in wanted {
@@ -747,6 +792,8 @@ impl LevelScreen {
         match steps {
             Some(Wanted::Go(go)) => self.go_on(go),
             Some(Wanted::See) => self.show_halt(),
+            Some(Wanted::Pause) => self.pause_scripts(),
+            Some(Wanted::Line(path, line)) => self.go_to_line(&path, line),
             None => {}
         }
         self.watch_halt(&ctx);
@@ -870,6 +917,7 @@ impl LevelScreen {
         });
         if came_back {
             self.beside.refresh();
+            self.texts.refresh();
             self.staging.refresh();
             self.files.rescan(ctx, self.session.root());
         }
@@ -965,6 +1013,7 @@ impl LevelScreen {
                 "step",
                 !halted && playing.as_ref().is_some_and(|game| game.paused),
             ),
+            ("pause_script", playing.is_some() && !halted),
             ("go_on", halted),
             ("step_over", halted),
             ("step_into", halted),
@@ -1343,6 +1392,7 @@ impl LevelScreen {
             "rescan" => self.files.rescan(ctx, self.session.root()),
             "palette" => self.palette.open(),
             "panel_messages" => self.dock.open(MESSAGES),
+            "texts" => self.open_file(words_screen::FOLDER),
             "panel_debugger" => self.dock.open(DEBUGGER),
             "find_scripts" => {
                 let chosen = match self.active_file().and_then(|path| self.beside.get(path)) {
@@ -1355,6 +1405,7 @@ impl LevelScreen {
                 }
                 self.dock.open(SEARCH);
             }
+            "pause_script" => self.pause_scripts(),
             "go_on" => self.go_on(Go::On),
             "step_over" => self.go_on(Go::Over),
             "step_into" => self.go_on(Go::Into),
@@ -1389,11 +1440,13 @@ impl LevelScreen {
             staging: &mut self.staging,
             wearing: &self.wearing,
             scripts: &mut self.scripts,
+            words: self.texts.book(),
             game: None,
         });
         let session = &mut self.session;
         let stops = (&self.scripts.stops, self.debug.at_errors);
-        match Playing::start(session, self.sound, stops, &mut self.messages) {
+        let language = self.texts.language();
+        match Playing::start(session, self.sound, language, stops, &mut self.messages) {
             Ok(game) => {
                 let unsaved: Vec<_> = (self.beside.unsaved())
                     .map(|path| file_name(Path::new(path)))
@@ -1413,6 +1466,22 @@ impl LevelScreen {
     fn give_up(&mut self, error: String) {
         self.messages.add(LogLevel::Error, error);
         self.stop();
+    }
+
+    /// Stops at the next line that any script runs.
+    fn pause_scripts(&mut self) {
+        if let Some(playing) = &self.playing {
+            playing.pause_scripts();
+            self.debug.set_pausing(true);
+        }
+    }
+
+    /// Shows a line of a script, counted from 1 in its file.
+    fn go_to_line(&mut self, path: &str, line: u32) {
+        self.open_file(path);
+        if let Some(Editor::Script(script)) = self.beside.get_mut(path) {
+            script.go_to(script.place_of(line.saturating_sub(1)));
+        }
     }
 
     /// Lets the script go on that stands still.
@@ -1475,14 +1544,12 @@ impl LevelScreen {
         // The same stop can show at another function.
         self.halts += 1;
         self.scripts.standing = Some(Standing::new(frame.file.clone(), frame.line, self.halts));
-        self.open_file(&frame.file);
-        if let Some(Editor::Script(script)) = self.beside.get_mut(&frame.file) {
-            script.go_to(script.place_of(frame.line.saturating_sub(1)));
-        }
+        self.go_to_line(&frame.file, frame.line);
     }
 
     fn stop(&mut self) {
         self.playing = None;
+        self.debug.set_pausing(false);
         self.scripts.standing = None;
         // The renderer has the game's level now.
         self.changes += 1;
@@ -1498,6 +1565,9 @@ impl LevelScreen {
         if let Err(error) = file.save() {
             self.toasts.push(ToastKind::Error, error);
             return;
+        }
+        if path == words_screen::FOLDER {
+            self.texts.refresh();
         }
         if let Editor::Script(script) = file {
             // Before the game has the new lines.

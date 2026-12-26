@@ -22,13 +22,15 @@ pub(super) const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm
 /// Particles add up here before they go over the scene, so that rounding does not add up as well.
 pub(super) const VEIL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// Open share and view distance of screen-space occlusion.
-pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// Open share, view distance and what small things leave of the sun.
+pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const SAMPLES: u32 = 4;
 
 #[derive(Clone)]
 pub(super) struct Layouts {
     pub caster: wgpu::BindGroupLayout,
+    /// How a shadow map moves on, and what it held.
+    pub kept: wgpu::BindGroupLayout,
     pub frame: wgpu::BindGroupLayout,
     /// Just the globals. The depth pass cannot read the occlusion that is made from it.
     pub globals: wgpu::BindGroupLayout,
@@ -129,6 +131,7 @@ impl Layouts {
         ];
         Self {
             caster: layout("light", &[uniform]),
+            kept: layout("kept shadows", &[uniform, depth(D2, false)]),
             // Rays that look for bounced light read the same as what they light.
             frame: self::layout(
                 device,
@@ -160,6 +163,8 @@ impl Layouts {
                     image(D2),
                     texture(float(false), D2, false),
                     image(D2),
+                    image(D3),
+                    image(D2Array),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -185,7 +190,15 @@ impl Layouts {
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
-                &[uniform, image(D2), image(D2), image(D2), filtering],
+                &[
+                    uniform,
+                    image(D2),
+                    image(D2),
+                    image(D2),
+                    filtering,
+                    storage,
+                    image(D3),
+                ],
             ),
             finish: layout("finish", &finish),
             holes: layout("holes", &[uniform, image(D2), filtering]),
@@ -277,8 +290,9 @@ impl Recipe<'_> {
             constants: self.switches,
             ..Default::default()
         };
-        // A pass without colour can still have a fragment stage, to cut holes.
-        let targets = if self.fragment.is_some_and(|f| f.starts_with("fs_cut")) {
+        // A pass without colour can still have a fragment stage, to cut holes or write depth.
+        let colourless = |f: &str| f.starts_with("fs_cut") || f == "fs_keep";
+        let targets = if self.fragment.is_some_and(colourless) {
             &[]
         } else {
             &targets[..]
@@ -327,6 +341,8 @@ impl Recipe<'_> {
 pub(super) struct Pipelines {
     /// Empties one of several shadow maps in a texture.
     pub wipe: wgpu::RenderPipeline,
+    /// Fills a shadow map from another one.
+    pub keep: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub depth: wgpu::RenderPipeline,
     pub distance: wgpu::RenderPipeline,
@@ -356,7 +372,24 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 26] = [
+pub(super) const SHADERS: [(&str, &str); 32] = [
+    ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
+    ("eyes tiles", wgsl!("stops.wgsl", "eyes_tiles.wgsl")),
+    ("eyes soften", wgsl!("eyes_soften.wgsl")),
+    ("eyes adapt", wgsl!("stops.wgsl", "eyes_adapt.wgsl")),
+    ("mist deep", wgsl!("mist_deep.wgsl")),
+    (
+        "mist",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "mist.wgsl"
+        ),
+    ),
     (
         "scene",
         wgsl!(
@@ -501,7 +534,12 @@ pub(super) const SHADERS: [(&str, &str); 26] = [
     ("bloom", wgsl!("fullscreen.wgsl", "bloom.wgsl")),
     (
         "present",
-        wgsl!("globals.wgsl", "fullscreen.wgsl", "present.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "fullscreen.wgsl",
+            "stops.wgsl",
+            "present.wgsl"
+        ),
     ),
     (
         "model",
@@ -680,6 +718,7 @@ impl Pipelines {
             resolve,
             bloom,
             present,
+            kept,
         ] = [
             "scene",
             "shadow",
@@ -690,6 +729,7 @@ impl Pipelines {
             "resolve",
             "bloom",
             "present",
+            "sun kept",
         ]
         .map(|name| module(device, name));
 
@@ -759,7 +799,24 @@ impl Pipelines {
             }
             .build(device)
         };
+        let filled =
+            depth_state(true, wgpu::CompareFunction::Always).map(|state| wgpu::DepthStencilState {
+                format: SHADOW,
+                ..state
+            });
         Self {
+            keep: Recipe {
+                label: "kept shadows",
+                layouts: &[&layouts.kept],
+                module: &kept,
+                vertex: "vs_full",
+                fragment: Some("fs_keep"),
+                buffers: &[],
+                depth: filled.clone(),
+                samples: 1,
+                ..mesh.clone()
+            }
+            .build(device),
             wipe: Recipe {
                 label: "shadow wipe",
                 layouts: &[&layouts.caster],
@@ -767,12 +824,7 @@ impl Pipelines {
                 vertex: "vs_wipe",
                 fragment: None,
                 buffers: &[],
-                depth: depth_state(true, wgpu::CompareFunction::Always).map(|state| {
-                    wgpu::DepthStencilState {
-                        format: SHADOW,
-                        ..state
-                    }
-                }),
+                depth: filled,
                 samples: 1,
                 ..mesh.clone()
             }

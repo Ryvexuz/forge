@@ -18,7 +18,7 @@ use game_script::{
     GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
     LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlantHost, PlayerId,
     PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
-    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo,
+    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo, WordHost,
 };
 use gpu::scene::Quality;
 use live_link::level_document::{
@@ -37,6 +37,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::languages::Spoken;
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
 use super::looks;
@@ -95,6 +96,7 @@ pub struct World {
     pub(super) sequences: Sequences,
     pub(super) input: Input,
     pub(super) screen: Screen,
+    pub(super) spoken: Spoken,
     pub(super) saves: Saves,
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
@@ -157,6 +159,7 @@ pub(super) struct Setup {
     /// Threads that work on navigation. The game is the same with any number.
     pub walk_threads: usize,
     pub meet: Meet,
+    pub spoken: Spoken,
 }
 
 impl World {
@@ -173,6 +176,7 @@ impl World {
             seed,
             walk_threads,
             meet,
+            spoken,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -193,6 +197,7 @@ impl World {
             sequences: Sequences::default(),
             input,
             screen: Screen::default(),
+            spoken,
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
@@ -219,6 +224,7 @@ impl World {
             next_id: FIRST_RUNTIME_ENTITY_ID,
             next_local: FIRST_LOCAL_ID,
         };
+        world.speak(world.spoken.first())?;
         world.screen.enter(&world.level)?;
         world.recall();
         let scripts = world.fill()?;
@@ -245,6 +251,10 @@ impl World {
             level.map.crowd,
         )?;
         self.level = level;
+        if self.level.instead() != self.files.instead() {
+            // It was read before the player chose another language.
+            self.level = Rc::new(self.level.with_files(&self.files)?);
+        }
         self.entities = Entities::default();
         self.animations.clear();
         self.sequences.clear();
@@ -1149,6 +1159,10 @@ impl GameHost for World {
     }
 
     fn looks(&mut self) -> Option<&mut dyn LookHost> {
+        Some(self)
+    }
+
+    fn words(&mut self) -> Option<&mut dyn WordHost> {
         Some(self)
     }
 

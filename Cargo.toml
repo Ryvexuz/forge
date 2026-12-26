@@ -34,6 +34,8 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 ttf-parser = "=0.25.1"
 unicode-bidi = "=0.3.18"
+unicode-script = "=0.5.9"
+unicode-segmentation = "=1.14.0"
 wgpu = "30"
 
 [workspace.lints.rust]

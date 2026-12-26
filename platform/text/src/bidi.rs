@@ -1,4 +1,5 @@
 use unicode_bidi::{BidiInfo, Level};
+use unicode_script::{Script, UnicodeScript};
 
 use crate::shape::{ScriptTag, TextDirection};
 
@@ -49,7 +50,16 @@ pub fn resolve_bidi(text: &str, base_level: Option<u8>) -> BidiResolved {
     }
 }
 
-/// Classifies a Unicode scalar value into one of the crate's supported scripts.
+/// The embedding level of a paragraph: 1 when its first letter with a direction runs to the left.
+pub fn paragraph_level(text: &str) -> u8 {
+    if text.is_ascii() {
+        return 0;
+    }
+    let bidi = BidiInfo::new(text, None);
+    bidi.paragraphs.first().map_or(0, |p| p.level.number())
+}
+
+/// The script a character belongs to.
 pub fn classify_char_script(ch: char) -> ScriptTag {
     let cp = ch as u32;
     match cp {
@@ -65,16 +75,24 @@ pub fn classify_char_script(ch: char) -> ScriptTag {
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => ScriptTag::Hebrew,
 
         // Arabic + Arabic Supplement + Presentation Forms
-        0x0600..=0x06FF
-        | 0x0750..=0x077F
-        | 0x08A0..=0x08FF
-        | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF => ScriptTag::Arabic,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            ScriptTag::Arabic
+        }
+
+        // The ends of verses, which the scripts of India share.
+        0x0964 | 0x0965 => ScriptTag::Common,
 
         // Devanagari + Devanagari Extended
         0x0900..=0x097F | 0xA8E0..=0xA8FF => ScriptTag::Devanagari,
 
-        _ => ScriptTag::Common,
+        _ => match ch.script() {
+            Script::Common | Script::Inherited | Script::Unknown => ScriptTag::Common,
+            Script::Latin => ScriptTag::Latin,
+            Script::Arabic => ScriptTag::Arabic,
+            Script::Hebrew => ScriptTag::Hebrew,
+            Script::Devanagari => ScriptTag::Devanagari,
+            other => ScriptTag::Other(other),
+        },
     }
 }
 

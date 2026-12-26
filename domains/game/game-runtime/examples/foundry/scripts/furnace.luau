@@ -37,7 +37,7 @@ local function fire(heat)
 		})
 	end
 	for _, light in world.find_all("fire_light") do
-		light:set_light({ on = heat > 0, intensity = 3 + 14 * heat, range = 5 + 5 * heat })
+		light:set_light({ on = heat > 0, intensity = 8 + 36 * heat, range = 8 + 8 * heat })
 	end
 end
 

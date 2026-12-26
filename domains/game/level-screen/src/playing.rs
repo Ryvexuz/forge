@@ -10,7 +10,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use game_editor::session::Session;
-use game_runtime::world::{Game, GameOptions, STEP, Speaker};
+use game_runtime::world::{Game, GameOptions, LanguageChoice, STEP, Speaker};
 use game_script::debug::{Debugger, Go};
 use game_script::{Fault, LogLevel, ReloadReport};
 use script_screen::{Halt, Question, Stops};
@@ -20,6 +20,7 @@ use studio_ui::{Align2, Id, Palette, Pos2, Rect, Sense, Stroke, TextureId, Ui};
 use studio_ui::{accesskit, theme};
 use window_input::desktop::DesktopEvent;
 use window_input::events::EventKind;
+use words::Language;
 
 use crate::messages::Messages;
 use crate::stepping::{Done, Engine, Outcome, Work};
@@ -50,6 +51,8 @@ pub struct Playing {
     newer: VecDeque<Newer>,
     /// The one that the game takes over at the moment.
     taking: Option<(String, bool)>,
+    /// The language that the game takes over with its next frame.
+    language: Option<Language>,
     /// The number of the breakpoints that the game has.
     stops: Option<u64>,
     /// The game has to be told that no key is held any more.
@@ -111,15 +114,18 @@ impl Playing {
     pub fn start(
         session: &mut Session,
         sound: bool,
+        language: Option<&Language>,
         (stops, at_errors): (&Stops, bool),
         messages: &mut Messages,
     ) -> Result<Self, String> {
+        let language = language.map(|language| LanguageChoice::just(language.as_str()));
         let debugger = Rc::new(Debugger::default());
         debugger.stop_at_errors(at_errors);
         // As a player's computer runs it: files are read and surfaces built
         // beside the game's steps, which wait for neither.
         let options = Box::new(GameOptions {
             smooth: true,
+            language: language.transpose()?.unwrap_or_default(),
             debugger: Some(debugger.clone()),
             ..GameOptions::default()
         });
@@ -133,6 +139,7 @@ impl Playing {
             halted: false,
             newer: VecDeque::new(),
             taking: None,
+            language: None,
             stops: None,
             release: false,
             skip: false,
@@ -177,6 +184,15 @@ impl Playing {
     /// Whether a script stands still since the last call.
     pub fn take_halted(&mut self) -> bool {
         std::mem::take(&mut self.halted) && self.halt.is_some()
+    }
+
+    /// Stops at the next line that any script runs.
+    pub fn pause_scripts(&self) {
+        self.debugger.pause();
+    }
+
+    pub fn debugger(&self) -> &Rc<Debugger> {
+        &self.debugger
     }
 
     /// Where a script stands still, and who answers questions about it.
@@ -235,6 +251,12 @@ impl Playing {
             // They are in the log already.
             game.take_faults();
         }
+    }
+
+    /// Shows another language from the next frame on, as if the player had chosen it. That waits
+    /// for a script that stands still.
+    pub fn set_language(&mut self, language: &Language) {
+        self.language = Some(language.clone());
     }
 
     /// The game, and for how many seconds it has run.
@@ -379,6 +401,11 @@ impl Playing {
             return Ok(true);
         };
         game.set_window(size.x as usize, size.y as usize);
+        if let Some(language) = self.language.take()
+            && let Err(error) = game.set_language(Some(language.as_str()))
+        {
+            messages.add(LogLevel::Error, error);
+        }
         if std::mem::take(&mut self.release) {
             game.event(&DesktopEvent::KillFocus);
         }

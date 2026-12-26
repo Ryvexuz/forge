@@ -773,6 +773,9 @@ impl ModelLoader {
             cut,
             blended: material.alpha_mode == GlbAlphaMode::Blend,
             both_sides: material.double_sided,
+            glows: material.emissive_texture.is_none()
+                && material.emissive_strength > 0.0
+                && material.emissive_factor.iter().any(|c| *c > 0.0),
             bound: self.bound(&finish, &wears, &ways, cut),
             finish,
             wears,

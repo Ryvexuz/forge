@@ -122,15 +122,20 @@ in four.
   frame of a window, light is less exact.
 - Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
   and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
-- A smooth surface mirrors the sky as far as it is open. [Mirrors](#mirrors) add what stands around it.
-- Something small that glows brightly gives less light than it should when hardly any ray meets it. Put a lamp
-  there.
+- Metal and other smooth surfaces show the room around them, also what is not in the picture. Probes keep the
+  colour of what they see in 14 × 14 directions, from the same rays, and how far away it is, so that it stands
+  in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
+  around them, and from 0.65 on they take only that. [Mirrors](#mirrors) add what is sharp.
+- Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
 
 `tests/scene/bounce.rs` compares a room of ten metres by eight, with two windows and coloured walls, with a
 path tracer that it brings along. On the whole a picture is 3.9 of 255 off, and 121 without bounced light.
 In a closed room whose walls glow the light adds up to within 0.4 % of what it has to be.
+A floor of metal between walls of different colours, none of them in the picture, is 25 % off what the sum over
+all directions says at a roughness of 0.25, 23 % at 0.4 and 16 % at 0.6, mostly as it is too even. Without
+what the probes see it was 100 %, 85 % and 44 %.
 
 What it costs at 1920 × 1080 on a Radeon 740M (best of rounds taken in turns):
 
@@ -154,6 +159,96 @@ and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
 
+## Things that glow
+
+Probes are too far from each other for the light of a lit window, a hot bar or a screen: few of their rays meet
+it, and a bar on the ground lights them from below, which the ground gets nothing of. So where light bounces,
+small things that glow become lamps by themselves. When a model is loaded its glowing triangles are put together
+to at most twelve flat rectangles, by the way they face and where they are, each with the light that its picture
+has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
+does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
+together with the bounced light, for one pixel in four, and so is where it comes from and how wide it is. From
+that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the thing itself.
+
+- A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
+  stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
+  beside it.
+- What is larger than 2.5 metres both ways, and solid things thicker than 0.9 metres that glow as a whole, stay
+  with the probes.
+- Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
+- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
+  goes it fades.
+- Things with joints do not light anything yet.
+
+The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
+1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
+11 ms.
+
+## Light in the air
+
+With `Environment::mist` the air scatters some of the light in it to the eye: beams under spots and through
+windows, with the shadows that things cast in them, a glow around lamps, and a room that gets paler with
+distance. The view is cut into 128 × 72 columns and 64 slices, thin near the eye and thick at 128 metres. A
+compute pass finds for each cell what it scatters, of the sun, of all lamps and what glows, and of the light
+around that probes know. A second one adds that up along the view, and everything that is drawn looks up
+one place in the result (Wronski 2014, "Volumetric fog and lighting"). Half of the cells get a look in each frame, at
+another place within them each time, and go on with what the frames before have found.
+
+- Even light, a lamp and the sun are within 1.5 % of adding the light up along the ray.
+- What an eye that walks by at 1.8 m/s sees is within 4 % of what it sees when it stands.
+- Cells behind walls are left out.
+- On a Radeon 740M eight lamps with shadows that all reach the whole view take 1.8 ms at `high`, 1.2 ms at
+  `medium` and 0.6 ms at `low`, whatever the size of the picture.
+- Light is scattered once. Mist does not take light from what lamps shine on, only from what the eye sees, and
+  probes do not know about it.
+- Shadows of things thinner than a cell, about a hundredth of the picture, are soft.
+
+## Shadows of the sun that stay
+
+Three maps of 2,048 texels hold the shadows of the sun: up to a tenth, a third and all of
+`Sun::shadow_distance`. What stands still does not have to be drawn into them again and again
+(`src/scene/keep.rs`), as in the cached shadow maps of Unreal and of Unity's HDRP. The world, ground, plants and
+models with `Placed::still` count as still.
+
+- The middle map without what moves is kept in a texture of its own. Each frame puts it together again only
+  where something moved in this frame or the last one, and draws what moves on top.
+- When the eye moves on, what a map holds moves along by whole texels, and only the strips that come in are
+  drawn. When something comes, goes or moves that stood still, only the places around it are.
+- Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
+  by less than a texel in eight frames. The far map shows them at rest.
+- The nearest map is drawn anew in every frame.
+- A shadow that is kept has the level of detail that its model had when it was drawn. It can be a pixel off at
+  its edge when somebody comes nearer.
+
+On a Radeon 740M with 1920 × 1080 pixels, `high`, walking, the median of 120 pictures, two rounds each that
+differed by up to 7 %:
+
+| Middle map | Drawn anew | Kept |
+|---|---|---|
+| Foundry at night | 0.95 to 1.0 ms | 0.17 ms |
+| Wood | 1.8 to 1.9 ms | 0.29 ms |
+
+`tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
+renderer that has just started: at most 0.05 % of their pixels may differ.
+
+## Corners, and small things in the sun
+
+Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
+each pixel in four looks in two directions how high things rise to both sides of it, up to 1.5 metres away, and
+works out how much of its surroundings is left (Jimenez et al. 2016, "Practical realtime strategies for accurate indirect occlusion", as in
+[XeGTAO](https://github.com/GameTechDev/XeGTAO)).
+On the ground in front of a step this is 0.03 off from what geometry says at most, with 1 for an open place. The
+method before it was up to 0.18 off, always too bright.
+
+The same pass follows a short way towards the sun, 0.25 metres and more with the distance. It finds what shadow
+maps are too coarse for: feet on the ground, and the shadow of a slab five centimetres high.
+
+- Only what is in the picture counts, and things are taken to be about as thick as they look.
+- Lamps have no such short shadows, only those of their maps.
+
+On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
+method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well.
+
 ## Mirrors
 
 With `Environment::mirrors` smooth surfaces show what stands around them: a wet yard the lamps and walls, and
@@ -163,8 +258,8 @@ parts in large steps and stops at the exact pixel where it meets something, as i
 this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
 
 - What is outside of the picture, or hidden behind something in it, is not in the mirror. There the surface
-  shows bounced light or the sky, as it does without mirrors, and towards the edges of the picture one blends
-  into the other.
+  shows what [probes](#light-that-bounces) see from there, softly, or the sky, as it does without mirrors, and
+  towards the edges of the picture one blends into the other.
 - Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
@@ -189,7 +284,28 @@ rays. Surfaces that are too rough send none.
 
 [Unreal's screen space reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine)
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
-world where the picture ends, which this renderer does not.
+world where the picture ends. Here the soft view of the probes takes over.
+
+## Exposure
+
+Light has no upper end, and a screen has. Three steps bring one to the other:
+
+- `Post::adapt` changes exposure by how bright the picture is. The brightness of every part of it, the middle
+  counting for more, goes into 32 steps of 0.6 stops each, and what is between the darkest tenth and the
+  brightest twelfth of them sets the goal. `share` is how far exposure goes towards it: with 0.6 a night is
+  still darker than a day. It takes about a second to get used to the light and three to get used to the dark.
+- `Post::even` brings dark and bright parts of one picture nearer to each other. The picture is cut into
+  32 × 18 tiles, each of which knows how bright it is at each of the 32 steps (a bilateral grid, Chen et al.
+  2007). A pixel is moved by what is around it at a similar brightness, not by its own, so that bricks keep
+  their joints and edges have no shine.
+- `Tone::Natural` leaves middle grey as it is, makes the dark darker, as film does (light of 0.025 to about
+  half), and bends what is brighter than half of what a screen can show towards white. Half of that is done for
+  each colour by itself, which turns bright fire yellow and then white, and half for the brightness alone,
+  which keeps the colour of a lamp. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 %
+  away from everything, which leaves nights black, and turns fire pink.
+
+`tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
+steps between surfaces stay when dark parts come up by two stops.
 
 ## Decals and tracks
 

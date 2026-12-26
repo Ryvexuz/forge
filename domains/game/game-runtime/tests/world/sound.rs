@@ -18,7 +18,7 @@ use crate::support::{Folder, start, step, tap};
 const SR: u32 = 48_000;
 
 /// Encodes a mono 16-bit PCM WAV sine wave into bytes (zero external files needed).
-fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
+pub fn wav_sine(freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
     wav_sine_at(SR, freq_hz, frames, amp)
 }
 
@@ -50,7 +50,7 @@ fn wav_of(rate: u32, samples: impl ExactSizeIterator<Item = f32>) -> Vec<u8> {
     out
 }
 
-fn offline_speaker(reverb_wet: f32) -> Speaker {
+pub fn offline_speaker(reverb_wet: f32) -> Speaker {
     Speaker::new(offline(reverb_wet))
 }
 
@@ -75,7 +75,7 @@ fn offline(reverb_wet: f32) -> AudioEngine {
     AudioEngine::new_offline(cfg)
 }
 
-fn render_steps(game: &mut Game, speaker: &mut Speaker, count: usize) -> Vec<f32> {
+pub fn render_steps(game: &mut Game, speaker: &mut Speaker, count: usize) -> Vec<f32> {
     let mut pcm = Vec::new();
     let per_step = SR as usize / 60;
     for _ in 0..count {
@@ -94,7 +94,7 @@ fn render_steps(game: &mut Game, speaker: &mut Speaker, count: usize) -> Vec<f32
     pcm
 }
 
-fn goertzel_left(stereo: &[f32], freq_hz: f32) -> f64 {
+pub fn goertzel_left(stereo: &[f32], freq_hz: f32) -> f64 {
     let mono: Vec<f32> = stereo.iter().step_by(2).copied().collect();
     let n = mono.len();
     if n == 0 {

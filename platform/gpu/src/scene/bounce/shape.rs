@@ -1,4 +1,5 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
+use super::super::glows::{self, Panels, Patch, Spot};
 use super::super::levels::Level;
 use super::super::model::{Model, Picture, maps_of, moved, stretch};
 use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
@@ -38,6 +39,12 @@ pub(super) struct Triangle {
 pub(in super::super) struct Shape {
     pub(super) nodes: Vec<Node>,
     pub(super) triangles: Vec<Triangle>,
+    /// Lamps for what glows of itself and is small. The triangles themselves are dark then.
+    pub(in super::super) glows: Vec<Patch>,
+    /// The same if all of it glowed.
+    evenly: OnceLock<Vec<Patch>>,
+    /// What each triangle gives, with those that have a lamp. Empty when none glows.
+    glow: Vec<u32>,
     /// Which material of the model each triangle has. Empty for what is not a model.
     materials: Vec<u32>,
     /// What each material looks like on the whole, once somebody asked.
@@ -61,9 +68,10 @@ pub(super) fn pack_light(light: Vec3) -> u32 {
     r | g << 9 | b << 18 | ((exponent + 15) as u32) << 27
 }
 
+/// What [`pack_light`] has packed.
 fn unpack_light(bits: u32) -> Vec3 {
-    let size = ((bits >> 27) as f32 - 15.0 - 9.0).exp2();
-    [bits, bits >> 9, bits >> 18].map(|v| (v & 511) as f32 * size)
+    let scale = ((bits >> 27) as f32 - 24.0).exp2();
+    [0, 9, 18].map(|shift| (bits >> shift & 511) as f32 * scale)
 }
 
 fn unpack_color(bits: u32) -> Vec3 {
@@ -268,6 +276,19 @@ impl Shape {
         Self::with(&triangles, &materials)
     }
 
+    /// What a triangle gives, even if it has a lamp for that.
+    fn glow_of(&self, triangle: usize) -> u32 {
+        self.glow.get(triangle).copied().unwrap_or(0)
+    }
+
+    /// Lamps for all of it, each as bright as one, whatever its size.
+    pub(in super::super) fn evenly(&self) -> &[Patch] {
+        self.evenly.get_or_init(|| {
+            let spots: Vec<Spot> = self.triangles.iter().map(|t| t.spot([1.0; 3])).collect();
+            glows::patches(&spots, false).all
+        })
+    }
+
     /// The triangles with some of the materials. With `sides` they are white and do not glow, so
     /// that whoever places them says what they look like, and whether they have two outsides.
     pub(in super::super) fn only(
@@ -275,10 +296,14 @@ impl Shape {
         which: impl Fn(u32) -> bool,
         sides: Option<Sides>,
     ) -> Option<Self> {
-        let all = self.triangles.iter().zip(&self.materials);
+        let all = (0..self.triangles.len()).zip(&self.materials);
         let (triangles, materials): (Vec<Triangle>, Vec<u32>) = all
             .filter(|(_, material)| which(**material))
-            .map(|(triangle, material)| {
+            .map(|(at, material)| {
+                let triangle = Triangle {
+                    glow: self.glow_of(at),
+                    ..self.triangles[at]
+                };
                 let white = |sides| Triangle {
                     color: pack_color([1.0; 3], 1.0),
                     glow: 0,
@@ -287,9 +312,9 @@ impl Shape {
                         Sides::Front => 0,
                         Sides::Both => 1,
                     },
-                    ..*triangle
+                    ..triangle
                 };
-                (sides.map_or(*triangle, white), *material)
+                (sides.map_or(triangle, white), *material)
             })
             .unzip();
         Self::with(&triangles, &materials)
@@ -300,10 +325,10 @@ impl Shape {
         let tones = self.tones.get_or_init(|| {
             let count = self.materials.iter().max().map_or(0, |most| most + 1);
             let mut sums = vec![([0.0; 3], [0.0; 3], 0.0); count as usize];
-            for (t, material) in self.triangles.iter().zip(&self.materials) {
+            for (at, (t, material)) in self.triangles.iter().zip(&self.materials).enumerate() {
                 let across = cross(sub(t.b, t.a), sub(t.c, t.a));
                 let area = dot(across, across).sqrt();
-                let (own, light) = (unpack_color(t.color), unpack_light(t.glow));
+                let (own, light) = (unpack_color(t.color), unpack_light(self.glow_of(at)));
                 let (color, glow, sum) = &mut sums[*material as usize];
                 *color = std::array::from_fn(|k| color[k] + own[k] * area);
                 *glow = std::array::from_fn(|k| glow[k] + light[k] * area);
@@ -379,9 +404,29 @@ impl Shape {
     fn with(triangles: &[Triangle], materials: &[u32]) -> Option<Self> {
         let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
         let (nodes, order) = grow(&spans, HELD);
-        (!nodes.is_empty()).then(|| Self {
+        if nodes.is_empty() {
+            return None;
+        }
+        let shining: Vec<usize> = (0..triangles.len())
+            .filter(|i| triangles[*i].glow != 0)
+            .collect();
+        let spots: Vec<Spot> = (shining.iter())
+            .map(|i| triangles[*i].spot(unpack_light(triangles[*i].glow)))
+            .collect();
+        let Panels { all, covered, .. } = glows::patches(&spots, true);
+        let mut own = triangles.to_vec();
+        for (i, _) in shining.iter().zip(covered).filter(|(_, covered)| *covered) {
+            own[*i].glow = 0;
+        }
+        Some(Self {
             nodes,
-            triangles: order.iter().map(|i| triangles[*i as usize]).collect(),
+            triangles: order.iter().map(|i| own[*i as usize]).collect(),
+            glow: match shining.is_empty() {
+                true => Vec::new(),
+                false => order.iter().map(|i| triangles[*i as usize].glow).collect(),
+            },
+            glows: all,
+            evenly: OnceLock::new(),
             materials: (order.iter())
                 .filter_map(|i| materials.get(*i as usize).copied())
                 .collect(),
@@ -390,7 +435,7 @@ impl Shape {
     }
 
     /// The box around it where `rows` put it.
-    pub(super) fn span(&self, rows: &Rows) -> Span {
+    pub(in super::super) fn span(&self, rows: &Rows) -> Span {
         let Node { low, high, .. } = self.nodes[0];
         let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
         let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
@@ -405,6 +450,14 @@ impl Shape {
 }
 
 impl Triangle {
+    fn spot(&self, light: Vec3) -> Spot {
+        Spot {
+            corners: [self.a, self.b, self.c],
+            light,
+            both: self.both > 0,
+        }
+    }
+
     fn span(&self) -> Span {
         let all = [self.a, self.b, self.c];
         let pick = |pick: fn(f32, f32) -> f32| -> Vec3 {

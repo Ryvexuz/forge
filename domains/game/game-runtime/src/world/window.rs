@@ -11,6 +11,7 @@ use window_input::desktop::{
 use super::costs::Meter;
 use super::game::{Game, GameOptions};
 use super::input::INPUT_FILE;
+use super::languages::LanguageChoice;
 use super::looks::{Looks, keep_to};
 use super::online::{Online, announce};
 use super::overlay::Overlay;
@@ -28,8 +29,15 @@ const RELAPSE: Duration = Duration::from_secs(30);
 
 /// Plays until the player quits. The saved game is the file `slot` in the user's folder for this
 /// game, where the player's own `input.toml` can be, too. In the game of somebody else it gets what
-/// scripts keep for this player, such as settings.
-pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> Result<(), String> {
+/// scripts keep for this player, such as settings. With `language` it is played in that one, and the
+/// player's own choice stays as it is.
+pub fn play(
+    source: Source<'_>,
+    slot: &str,
+    online: &Online,
+    looks: &Looks,
+    language: Option<&str>,
+) -> Result<(), String> {
     let (mut project, name) = source.open(false)?;
     let folder = user_folder(|key| std::env::var_os(key), &name)?;
     let own = folder.join(INPUT_FILE);
@@ -48,6 +56,10 @@ pub fn play(source: Source<'_>, slot: &str, online: &Online, looks: &Looks) -> R
         role: online.role(&mut ways)?,
         doors: Some(Box::new(ways)),
         smooth: true,
+        language: match language {
+            Some(code) => LanguageChoice::just(project.languages.book.language(code)?.as_str())?,
+            None => LanguageChoice::of_player(&folder),
+        },
         ..GameOptions::default()
     };
     let title = project.document(&project.first)?.name.clone();

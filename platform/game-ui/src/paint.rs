@@ -4,10 +4,11 @@ use crate::fonts::{Atlas, Fonts};
 use crate::layout::{Images, Texts, text_of};
 use crate::node::{Fit, Kind};
 use crate::screen::{Affine, Busy, Held, Item};
-use crate::style::{Fill, Shadow, TextAlign, TextStyle};
+use crate::style::{Fill, Shadow, TextAlign as Align, TextStyle};
 use crate::value::Color;
 use text::layout::{LayoutLine, TextLayout};
 use text::shape::TextDirection;
+use words::Reader;
 
 /// What fills a box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub(crate) struct Brush<'a> {
     pub atlas: &'a mut Atlas,
     pub texts: &'a mut Texts,
     pub images: &'a Images,
+    pub words: &'a Reader,
     pub busy: &'a Busy,
     /// Pixels per unit.
     pub scale: f32,
@@ -99,7 +101,7 @@ impl Brush<'_> {
         let scale = self.scale;
         let rect = item.rect;
         let most = rect[2].min(rect[3]) / 2.0;
-        let mut radius = item.style.radius.map(|v| (v * scale).min(most));
+        let mut radius = item.style.radius_seen().map(|v| (v * scale).min(most));
         if let Kind::Slider { .. } = item.node.kind {
             radius = [most; 4];
         }
@@ -209,7 +211,7 @@ impl Brush<'_> {
     }
 
     fn text(&mut self, item: &Item, tray: Tray) {
-        let Some((text, spans)) = text_of(item) else {
+        let Some((text, spans)) = text_of(item, self.words) else {
             return;
         };
         let [left, top, width, _] = inner(item, self.scale);
@@ -225,7 +227,12 @@ impl Brush<'_> {
                 look.color = item.shown.color;
             }
         }
-        let align = item.style.text_align;
+        let align = match (item.style.turned(), item.style.text_align) {
+            (_, Align::Center) => Lines::Center,
+            (false, Align::Start) => Lines::Start,
+            (true, Align::End) => Lines::Left,
+            (true, Align::Start) | (false, Align::End) => Lines::Right,
+        };
         self.letters(&layout, &looks, [left, top], (width, align), tray);
     }
 
@@ -234,7 +241,7 @@ impl Brush<'_> {
         layout: &TextLayout,
         looks: &[TextStyle],
         [left, top]: [f32; 2],
-        (width, align): (f32, TextAlign),
+        (width, align): (f32, Lines),
         tray: Tray,
     ) {
         // Shadows and outlines of all letters lie behind the letters.
@@ -407,7 +414,7 @@ impl Brush<'_> {
                 |_| {},
             );
         }
-        let x = if on {
+        let x = if on != item.style.turned() {
             left + width - edge - side
         } else {
             left + edge
@@ -431,7 +438,9 @@ impl Brush<'_> {
         let part = if part.is_finite() { part } else { 0.0 };
         let thick = (height * 0.28).round().max(2.0);
         let y = top + ((height - thick) / 2.0).round();
-        let knob = left + (width - height).max(0.0) * part;
+        let turned = item.style.turned();
+        let at = if turned { 1.0 - part } else { part };
+        let knob = left + (width - height).max(0.0) * at;
         let round = [thick / 2.0; 4];
         self.quad(
             tray,
@@ -440,7 +449,11 @@ impl Brush<'_> {
             item.shown.background,
             |_| {},
         );
-        let full = [left, y, knob - left + height / 2.0, thick];
+        let middle = knob + height / 2.0;
+        let full = match turned {
+            true => [middle, y, left + width - middle, thick],
+            false => [left, y, middle - left, thick],
+        };
         self.quad(tray, full, round, Fill::plain(item.shown.accent), |_| {});
         let edge = (height * 0.1).round();
         let side = height - 2.0 * edge;
@@ -452,28 +465,23 @@ impl Brush<'_> {
         let Held::Text(typed) = &item.held else {
             return;
         };
-        let Some((text, spans)) = text_of(item) else {
+        let Some((text, spans)) = text_of(item, self.words) else {
             return;
         };
         let [left, top, width, height] = inner(item, self.scale);
         let layout = (self.texts).lay_out(self.fonts, &text, &spans, self.scale, f32::INFINITY);
         let used = self.busy.focus == Some(item.id);
-        let places = caret_places(self.fonts, self.texts, item, self.scale);
-        let caret = (places.iter().find(|p| p.0 >= item.caret)).map_or(0.0, |p| p.1);
-        let thick = (2.0 * self.scale).round().max(1.0);
-        // Long texts move so that the mark can be seen.
-        let shift = if used {
-            (width - thick - caret).min(0.0)
-        } else {
-            0.0
-        };
+        let places = caret_places((self.fonts, self.words), self.texts, item, self.scale);
+        let caret = caret_at(&places, item.caret);
+        let thick = caret_width(self.scale);
+        let shift = field_shift(item, used.then_some(caret), (width, layout.width), thick);
         let mut look = item.style.text.clone();
         look.color = item.shown.color;
         if typed.is_empty() {
             look.color[3] *= 0.5;
         }
         let y = top + ((height - layout.height) / 2.0).max(0.0);
-        let align = (width, TextAlign::Start);
+        let align = (width, Lines::Left);
         self.letters(&layout, &[look], [left + shift, y], align, tray);
         if used && self.blink {
             let rect = [(left + shift + caret).round(), y, thick, layout.height];
@@ -490,11 +498,19 @@ impl Brush<'_> {
         let thick = (6.0 * self.scale).round().max(2.0);
         let part = length / (length + item.scroll_most);
         let long = (length * part).max(4.0 * thick).min(length);
-        let at = (length - long) * (item.scroll / item.scroll_most).clamp(0.0, 1.0);
+        let part = (item.scroll / item.scroll_most).clamp(0.0, 1.0);
+        let part = match side == 0 && item.style.turned() {
+            true => 1.0 - part,
+            false => part,
+        };
+        let at = (length - long) * part;
         let mut rect = item.rect;
         rect[side] += at;
         rect[side + 2] = long;
-        rect[1 - side] += rect[3 - side] - 1.5 * thick;
+        rect[1 - side] += match side == 1 && item.style.turned() {
+            true => 0.5 * thick,
+            false => rect[3 - side] - 1.5 * thick,
+        };
         rect[3 - side] = thick;
         let color = Fill::plain([1.0, 1.0, 1.0, 0.35]);
         self.quad(tray, rect, [thick / 2.0; 4], color, |_| {});
@@ -542,31 +558,69 @@ fn cuts(first: f32, last: f32, size: f32, length: f32, scale: f32) -> [(f32, f32
 /// The box without its edge and padding.
 fn inner(item: &Item, scale: f32) -> [f32; 4] {
     let [left, top, width, height] = item.rect;
-    let [a, b, c, d] = item.style.padding.map(|v| (v + item.style.border) * scale);
+    let [a, b, c, d] = item
+        .style
+        .padding_seen()
+        .map(|v| (v + item.style.border) * scale);
     let size = [(width - a - c).max(0.0), (height - b - d).max(0.0)];
     [left + a, top + b, size[0], size[1]]
 }
 
-fn shift(line: &LayoutLine, width: f32, align: TextAlign) -> f32 {
+/// Where the lines of a text are in their room.
+#[derive(Clone, Copy)]
+enum Lines {
+    /// On the left, but on the right for a line that runs to the left.
+    Start,
+    Left,
+    Center,
+    Right,
+}
+
+fn shift(line: &LayoutLine, width: f32, align: Lines) -> f32 {
     let room = (width - line.width).max(0.0);
     let back =
         !line.runs.is_empty() && (line.runs.iter()).all(|run| run.direction == TextDirection::Rtl);
     match align {
-        TextAlign::Center => (room / 2.0).round(),
-        TextAlign::End => room,
-        TextAlign::Start if back => room,
-        TextAlign::Start => 0.0,
+        Lines::Center => (room / 2.0).round(),
+        Lines::Right => room,
+        Lines::Start if back => room,
+        Lines::Start | Lines::Left => 0.0,
     }
+}
+
+/// Pixels of the mark in a field.
+pub(crate) fn caret_width(scale: f32) -> f32 {
+    (2.0 * scale).round().max(1.0)
+}
+
+pub(crate) fn caret_at(places: &[(usize, f32)], caret: usize) -> f32 {
+    (places.iter().find(|p| p.0 >= caret)).map_or(0.0, |p| p.1)
+}
+
+/// How far the text of a field is moved to the right. `caret` is where the mark is while it is
+/// used: long texts move so that it can be seen.
+pub(crate) fn field_shift(
+    item: &Item,
+    caret: Option<f32>,
+    (width, long): (f32, f32),
+    thick: f32,
+) -> f32 {
+    let start = if item.style.turned() {
+        width - thick - long
+    } else {
+        0.0
+    };
+    caret.map_or(start, |caret| start.max(-caret).min(width - thick - caret))
 }
 
 /// Every byte of a field's text where the mark can stand, with its pixels from the start.
 pub(crate) fn caret_places(
-    fonts: &Fonts,
+    (fonts, words): (&Fonts, &Reader),
     texts: &mut Texts,
     item: &Item,
     scale: f32,
 ) -> Vec<(usize, f32)> {
-    let (Held::Text(typed), Some((shown, spans))) = (&item.held, text_of(item)) else {
+    let (Held::Text(typed), Some((shown, spans))) = (&item.held, text_of(item, words)) else {
         return Vec::new();
     };
     if typed.is_empty() {
