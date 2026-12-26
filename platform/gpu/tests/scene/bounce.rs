@@ -359,3 +359,81 @@ fn a_room_with_windows_looks_as_paths_of_light_say() {
         "{with} against {without}"
     );
 }
+
+#[test]
+fn metal_shows_the_walls_that_are_not_in_the_picture() {
+    let _gpu = serial();
+    // Walls of different colours that glow and send nothing back, so what the floor shows is known.
+    let light = [
+        [0.0; 3],
+        [0.05; 3],
+        [0.6, 0.06, 0.03],
+        [0.05, 0.4, 0.1],
+        [0.08, 0.15, 0.6],
+        [0.3, 0.28, 0.25],
+    ];
+    let along = |p: Vec3, dir: Vec3| -> Vec3 {
+        let ends = [[-2.0, 2.0], [0.0, 3.0], [-2.0, 2.0]];
+        let way = |k: usize| (ends[k][usize::from(dir[k] > 0.0)] - p[k]) / dir[k];
+        let k = (0..3)
+            .min_by(|a, b| way(*a).total_cmp(&way(*b)))
+            .unwrap_or(0);
+        let side = usize::from(dir[k] > 0.0);
+        light[[2, 0, 4][k] + side]
+    };
+    let base = [0.9; 3];
+    for (roughness, most) in [(0.25, 0.28), (0.4, 0.26), (0.6, 0.19)] {
+        let mut materials: Vec<Material> = (light.iter())
+            .map(|emissive| {
+                let surface = Surface {
+                    base_color: [0.0; 3],
+                    roughness: 1.0,
+                    emissive: *emissive,
+                    ..Surface::default()
+                };
+                surface.into()
+            })
+            .collect();
+        materials[0] = Surface {
+            base_color: base,
+            metallic: 1.0,
+            roughness,
+            ..Surface::default()
+        }
+        .into();
+        let mut scene = capture(&World {
+            meshes: vec![Mesh::cuboid([1.0; 3])],
+            materials,
+            instances: room([0, 1, 2, 3, 4, 5]),
+            ..World::default()
+        });
+        let eye = [0.3, 2.6, 0.4];
+        // Down at the floor, with no wall in the picture.
+        let camera = Camera {
+            up: [0.0, 0.0, -1.0],
+            ..Camera::look_at(eye, [0.3, 0.0, 0.3], 0.9)
+        };
+        let image = after(&mut scene, &Frame::new(camera, bouncing(dark())), 200);
+        let up = [0.0, 1.0, 0.0];
+        let (mut off, mut all) = (0.0, 0.0);
+        for (x, y) in (0..5).flat_map(|y| (0..5).map(move |x| (x * 13 + 6, y * 13 + 6))) {
+            let wide = |at: u32| ((at as f32 + 0.5) / 32.0 - 1.0) * 0.45_f32.tan();
+            let slant = -0.1 / 2.6;
+            let dir = unit([wide(x), -1.0, slant + wide(y)]);
+            let p: Vec3 = std::array::from_fn(|k| eye[k] - dir[k] * eye[1] / dir[1]);
+            let view = dir.map(|v| -v);
+            let got = mean(&image, x..x + 1, y..y + 1).map(light_of);
+            for (k, got) in got.into_iter().enumerate() {
+                let sent = |l| reflect(up, view, l, base, 1.0, roughness)[k] * along(p, l)[k];
+                let want = over_all(up, view, sent) / first_bounce(up, view, roughness).max(0.5);
+                off += (got - want).abs();
+                all += want;
+            }
+        }
+        println!(
+            "roughness {roughness}: {:.3} of the light is off",
+            off / all
+        );
+        assert!(off / all < most, "{} at {roughness}", off / all);
+    }
+}
