@@ -1,0 +1,24 @@
+[package]
+name = "material-screen"
+version = "0.1.0"
+edition.workspace = true
+# studio-ui needs it.
+rust-version = "1.95"
+publish = false
+description = "The editor for materials as a panel of Studio: nodes with wires, parameters, instances and a preview"
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+effect-screen = { path = "../effect-screen" }
+foundation = { path = "../../../core/foundation" }
+game-runtime = { path = "../game-runtime" }
+gpu = { path = "../../../platform/gpu" }
+graph-screen = { path = "../graph-screen" }
+live-link = { path = "../../../core/live-link" }
+materials = { path = "../../../platform/materials" }
+nodegraph = { path = "../../../platform/nodegraph" }
+preview-stage = { path = "../preview-stage" }
+studio-ui = { path = "../../../platform/ui" }
+
+[lints]
+workspace = true

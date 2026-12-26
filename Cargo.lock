@@ -1530,6 +1530,7 @@ dependencies = [
  "game-script",
  "game-ui",
  "live-link",
+ "materials",
  "minds",
  "sequence",
  "vfx",
@@ -1574,6 +1575,7 @@ dependencies = [
  "game-ui",
  "gpu",
  "live-link",
+ "materials",
  "mediaio",
  "minds",
  "navigation",
@@ -1896,6 +1898,7 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "log",
+ "materials",
  "mediaio",
  "numerics",
  "pollster 0.4.0",
@@ -2211,6 +2214,8 @@ dependencies = [
  "gpu",
  "graph-screen",
  "live-link",
+ "material-screen",
+ "materials",
  "menu-screen",
  "mind-screen",
  "minds",
@@ -2343,6 +2348,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 dependencies = [
  "twox-hash",
+]
+
+[[package]]
+name = "material-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "graph-screen",
+ "live-link",
+ "materials",
+ "nodegraph",
+ "preview-stage",
+ "studio-ui",
 ]
 
 [[package]]
@@ -3365,6 +3387,7 @@ dependencies = [
  "gpu",
  "image",
  "live-link",
+ "materials",
  "mediaio",
  "preview-stage",
  "studio-ui",
