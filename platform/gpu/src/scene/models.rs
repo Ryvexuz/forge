@@ -709,6 +709,11 @@ impl Models {
         }
     }
 
+    /// Whether another image would change some pictures to their compressed ones.
+    pub(super) fn has_better_pictures(&self) -> bool {
+        self.coming.is_some() || self.loader.has_better()
+    }
+
     /// Lets a picture that was compressed in the background take the place of what is shown so far.
     fn improve(&mut self) {
         if !self.loader.improve(&mut self.coming) {

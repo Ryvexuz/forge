@@ -116,6 +116,11 @@ impl Window {
             std::thread::sleep(Duration::from_millis(5));
             self.frame();
         }
+        // So are the compressed pictures of models, which look a little different.
+        while self.stage.is_sharpening() {
+            std::thread::sleep(Duration::from_millis(5));
+            self.frame();
+        }
         self.frame()
     }
 }
@@ -470,6 +475,8 @@ fn effects_burn_in_the_level_while_it_is_edited() {
     session.editor.delete_selected().unwrap();
     let after = window.settled();
     assert_eq!(window.screen.burning().count(), 0);
+    keep(&cold, "level before it burns");
+    keep(&after, "level after it burned");
     // The file stays in the level, and its properties list it now.
     let moved = changed(&inside(&cold), &inside(&after));
     assert!(moved < 200, "as cold as before, but {moved} pixels differ");

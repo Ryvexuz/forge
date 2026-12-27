@@ -57,6 +57,9 @@ use wgpu::util::{DeviceExt, TextureDataOrder};
 
 const BLOOM_LEVELS: u32 = 5;
 const NOISE_SIZE: usize = 256;
+/// How often in a row a picture stays the same before it is drawn at full size. A hand that turns
+/// the view pauses for less.
+const STAYS: u32 = 8;
 
 type Vec4 = [f32; 4];
 
@@ -354,6 +357,17 @@ struct Shown {
     columns: u32,
 }
 
+/// Leads to a last picture at full size where a budget lowered the scale.
+#[derive(Clone, Copy, Default)]
+struct Rest {
+    /// The last picture is smaller than it could be.
+    rough: bool,
+    /// How often in a row it would have been drawn again.
+    stayed: u32,
+    /// The next picture is the last one again.
+    full: bool,
+}
+
 /// Everything sized to the target.
 struct Targets {
     shown: Shown,
@@ -613,6 +627,7 @@ pub struct SceneRenderer {
     shifts: [wgpu::Buffer; 3],
     timer: Option<Timer>,
     governor: Governor,
+    rest: Rest,
     /// How many there were.
     frames: u64,
     stats: SceneStats,
@@ -810,6 +825,7 @@ impl SceneRenderer {
             shifts,
             timer: Timer::new(&ctx),
             governor: Governor::default(),
+            rest: Rest::default(),
             frames: 0,
             stats: SceneStats::default(),
             format,
@@ -871,6 +887,23 @@ impl SceneRenderer {
     /// timestamp queries the scale stays where it is.
     pub fn set_budget(&mut self, gpu_ms: f64) {
         self.governor = Governor::budget(gpu_ms);
+    }
+
+    /// Call this in place of [`Self::render`] while the picture would stay the same. After a few
+    /// times it is `true`: draw it once more. A budget may have lowered the scale, but a picture
+    /// that stays has all the time it needs, so that one is drawn at full size.
+    pub const fn stays(&mut self) -> bool {
+        if self.rest.rough {
+            self.rest.stayed += 1;
+            self.rest.full = self.rest.stayed == STAYS;
+        }
+        self.rest.full
+    }
+
+    /// Whether a budget made the last picture smaller than it is shown. [`Self::stays`] ends that.
+    #[must_use]
+    pub const fn is_rough(&self) -> bool {
+        self.rest.rough
     }
 
     /// The share of the target's width and height that the next frame is drawn at.
@@ -948,6 +981,19 @@ impl SceneRenderer {
     /// are to be seen pixel by pixel, and on cards that cannot read compressed ones.
     pub fn compress_pictures(&mut self, store: Option<Arc<Store>>) {
         self.models.loader.keep_in(store);
+    }
+
+    /// Whether pictures were compressed that models do not show yet. They do after a few more
+    /// images, so somebody who only draws when something has changed draws again.
+    #[must_use]
+    pub fn has_better_pictures(&self) -> bool {
+        self.models.has_better_pictures()
+    }
+
+    /// Whether some pictures are still being compressed in the background.
+    #[must_use]
+    pub fn is_compressing(&self) -> bool {
+        self.models.loader.is_compressing()
     }
 
     /// Makes models ready on other threads, for [`Self::take_model`].
@@ -1315,7 +1361,13 @@ impl SceneRenderer {
         }
         self.set_sampling(sampling);
         self.frames += 1;
-        let share = f64::from(self.governor.scale());
+        let full = std::mem::take(&mut self.rest).full;
+        if full {
+            self.governor.restart();
+        }
+        let scale = if full { 1.0 } else { self.governor.scale() };
+        self.rest.rough = scale < 1.0 && self.governor.has_budget();
+        let share = f64::from(scale);
         let inner = [size.0, size.1].map(|v| ((f64::from(v) * share).round() as u32).max(1));
         let inner = (inner[0], inner[1]);
         let surrounded = frame.environment.sky.panorama.is_some();
@@ -1442,7 +1494,7 @@ impl SceneRenderer {
         let moved = depth_range(moved.chain(solids.iter().map(ball)), sun);
         let all = [still[0].min(moved[0]), still[1].max(moved[1])];
         // Shadows finer than the picture would cost time and not be seen.
-        let wanted = self.quality.sun_shadows as f32 * self.governor.scale();
+        let wanted = self.quality.sun_shadows as f32 * scale;
         let map_size = (wanted / 64.0).ceil() as u32 * 64;
         let map_size = map_size.clamp(256, MAP_SIZE);
         let maps = if view.parallel {

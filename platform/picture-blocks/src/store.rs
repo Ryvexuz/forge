@@ -303,6 +303,12 @@ impl Store {
         }
     }
 
+    /// Whether something is still being done in the background.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        lock(&self.later).runs
+    }
+
     /// Has everything in the background done at once, and waits for it.
     pub fn finish(&self) {
         let mut later = lock(&self.later);

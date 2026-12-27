@@ -256,7 +256,7 @@ impl Stage {
             picture.view = seen.unwrap_or(picture.view);
             self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer)
                 | self.show.wardrobe().waits(&self.renderer);
-            if self.coming {
+            if self.coming || self.renderer.has_better_pictures() {
                 self.drawn = None;
             }
             picture.effects = screen.burning().shown();
@@ -275,7 +275,7 @@ impl Stage {
                 hanging: screen.hanging().changes(),
                 wearing: screen.wearing().changes(),
             };
-            if self.drawn.as_ref() == Some(&now) {
+            if self.drawn.as_ref() == Some(&now) && !self.renderer.stays() {
                 Ok(true)
             } else {
                 let view = self.target.view(output, size, "3D view");
@@ -304,7 +304,16 @@ impl Stage {
             Err(_) if output.context().lost().is_some() => false,
             Err(error) => return Err(error.to_string()),
         };
-        Ok(self.picture() != before || self.coming)
+        Ok(self.picture() != before || self.coming || self.is_sharpening())
+    }
+
+    /// Whether the same view will soon look better: at full size, once nothing moves, or with the
+    /// compressed pictures of models.
+    pub fn is_sharpening(&self) -> bool {
+        // While the level is not drawn, nothing changes to them.
+        let still = self.drawn.is_some();
+        let better = still && self.renderer.is_rough() || self.renderer.has_better_pictures();
+        self.renderer.is_compressing() || self.current && better
     }
 
     /// Give the running game the materials as they are in their panels.

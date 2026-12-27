@@ -409,6 +409,16 @@ impl ModelLoader {
         });
     }
 
+    /// Whether pictures that were compressed wait for [`Self::improve`].
+    pub(super) fn has_better(&self) -> bool {
+        !lock(&self.ready).is_empty()
+    }
+
+    /// Whether pictures are still being compressed.
+    pub(super) fn is_compressing(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| store.is_busy())
+    }
+
     /// Sends some of the pictures that were compressed in the background. Returns whether one of
     /// them is complete, so that what shows it has to be bound anew, see [`Self::renew`].
     pub(super) fn improve(&self, coming: &mut Option<Coming>) -> bool {

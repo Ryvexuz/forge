@@ -64,6 +64,15 @@ impl Governor {
         self.scale
     }
 
+    /// Forgets what was measured since the last decision, for a frame of another size comes.
+    pub(super) const fn restart(&mut self) {
+        (self.seen, self.fixed_ms, self.sized_ms) = (0, 0.0, 0.0);
+    }
+
+    pub(super) const fn has_budget(&self) -> bool {
+        self.budget_ms.is_some()
+    }
+
     /// `steady_ms` is what of the work on the finished picture takes as long at any size.
     pub(super) fn observe(&mut self, times: GpuTimes, steady_ms: f64) {
         let Some(budget) = self.budget_ms else {
@@ -87,7 +96,7 @@ impl Governor {
             return;
         }
         let [fixed, sized] = [self.fixed_ms, self.sized_ms].map(|sum| sum / f64::from(window));
-        (self.seen, self.fixed_ms, self.sized_ms) = (0, 0.0, 0.0);
+        self.restart();
         let trial = self.trial_from.take();
         let expected = |scale: f32| fixed + sized * f64::from(scale / self.scale).powi(2);
         let smallest = SCALES[SCALES.len() - 1];
