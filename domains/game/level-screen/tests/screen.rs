@@ -1558,7 +1558,7 @@ fn a_model_is_made_to_break() {
             let left = (2.4 * block as f32 - shift).max(0.0) - 12.0;
             let right = (2.4 * (block + 1) as f32 - shift).min(24.0) - 12.0;
             let first = (corners.len() / 3) as u16;
-            for corner in 0..8 {
+            for corner in 0..8_u8 {
                 let pick =
                     |bit: u8, low: f32, high: f32| [low, high][usize::from(corner >> bit & 1)];
                 let low = row as f32 - 1.5;

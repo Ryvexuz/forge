@@ -181,10 +181,19 @@ fn compressed_pictures_look_the_same_and_the_next_start_has_them() {
         let got = look(&mut first, id);
         assert_ne!(got.rgba, want.rgba, "{name}: nothing has changed");
         let (mean, most) = gap(&got, &want);
-        assert!(
-            mean < 0.8 && mean < without / 10.0 && most < 40,
-            "{name}: {mean} {most}"
-        );
+        assert!(mean < 0.8 && mean < without / 10.0, "{name}: {mean} {most}");
+        // The edge of a hole covers one more or one less of the four samples of a pixel where the
+        // two are close, and which one that is differs between cards. That is a quarter of all
+        // there is between dark and bright, and few pixels are that close.
+        let pixels = got.rgba.chunks(4).zip(want.rgba.chunks(4));
+        let far = pixels.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) >= 40));
+        let (far, all) = (far.count(), got.rgba.len() / 4);
+        let (limit, few) = if name == "holes" {
+            (64, all / 2000)
+        } else {
+            (40, 0)
+        };
+        assert!(most < limit && far <= few, "{name}: {most}, {far} of {all}");
         let renderer = first.renderer_mut();
         assert_eq!(renderer.model_textures(), 1);
         let taken = renderer.take_model(&mut on_its_way, &mut u64::MAX.clone());
