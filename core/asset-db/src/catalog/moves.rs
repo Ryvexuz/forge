@@ -12,8 +12,10 @@ use foundation::file_id::FileId;
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 use foundation::native::resolve_under_root;
 
+use super::origins::{NewVersion, ORIGINS, Origin, Origins, origins_text};
 use super::{
-    Catalog, FOLDER, LABELS, Labels, check_path, extension_of, folder_of, labels_text, own_folder,
+    Catalog, FOLDER, LABELS, Labels, check_path, extension_of, folder_of, follow, labels_text,
+    own_folder,
 };
 use crate::lock::{AdvisoryFileLock, LockPolicy};
 use crate::store::{atomic_write_file, io_err};
@@ -62,6 +64,8 @@ pub struct Moves {
     emptied: Vec<String>,
     /// Folders that are there afterwards, even without a file.
     made: Vec<String>,
+    /// Where files with new content came from, by their new path.
+    pub(super) origins: Vec<(String, Option<Origin>)>,
 }
 
 /// Puts everything back when given to [`Catalog::carry_out`].
@@ -73,7 +77,7 @@ impl Moves {
         &self.renames
     }
 
-    /// Files whose references are updated, by their old path.
+    /// Files whose references or content are updated, by their old path.
     pub fn updated(&self) -> impl Iterator<Item = &str> {
         self.rewrites.iter().map(|r| r.from.as_str())
     }
@@ -85,7 +89,8 @@ impl Moves {
 
     pub fn is_empty(&self) -> bool {
         let no_folders = self.emptied.is_empty() && self.made.is_empty();
-        self.renames.is_empty() && self.rewrites.is_empty() && no_folders
+        let same = self.rewrites.is_empty() && self.origins.is_empty();
+        self.renames.is_empty() && same && no_folders
     }
 }
 
@@ -145,7 +150,7 @@ impl Catalog {
                 return refused(format!("there is already a file `{to}`"));
             }
         }
-        let mut plan = self.plan(renames.into_iter().collect(), &[])?;
+        let mut plan = self.plan(renames.into_iter().collect(), &[], &[])?;
         plan.emptied = emptied.into_iter().rev().collect();
         plan.made = made.into_iter().collect();
         Ok(plan)
@@ -202,20 +207,22 @@ impl Catalog {
                 return Err(AssetDbError::NotFound(found.to_owned()));
             }
         }
-        self.plan(Vec::new(), repairs)
+        self.plan(Vec::new(), repairs, &[])
     }
 
-    fn plan(
+    pub(super) fn plan(
         &self,
         renames: Vec<(String, String)>,
         repairs: &[(&str, &str)],
+        versions: &[NewVersion],
     ) -> Result<Moves, AssetDbError> {
         let new_paths: HashMap<&str, &str> = renames
             .iter()
             .map(|(from, to)| (from.as_str(), to.as_str()))
             .chain(repairs.iter().copied())
             .collect();
-        let mut touched: Vec<&str> = new_paths.keys().copied().collect();
+        let replaced = versions.iter().map(|version| version.path.as_str());
+        let mut touched: Vec<&str> = new_paths.keys().copied().chain(replaced).collect();
         touched.sort_unstable();
         let mut order = Vec::new();
         let mut seen = HashSet::new();
@@ -231,8 +238,29 @@ impl Catalog {
         let mut contents: HashMap<&str, NewContent> = HashMap::new();
         let mut rewrites = Vec::new();
         let mut cannot = Vec::new();
+        for version in versions {
+            let full = self.root.join(&version.path);
+            let before = fs::read(&full).map_err(|e| io_err(&full, e))?;
+            if before == version.data {
+                continue;
+            }
+            let content = NewContent {
+                before: sha256_hex(&before),
+                after: sha256_hex(&version.data),
+                bytes: version.data.len() as u64,
+            };
+            rewrites.push(Rewrite {
+                from: version.path.clone(),
+                to: version.path.clone(),
+                before: content.before.clone(),
+                data: version.data.clone(),
+            });
+            contents.insert(&version.path, content);
+        }
         for path in order {
-            let Some(entry) = self.get(path) else {
+            // New versions come as they are.
+            let entry = self.get(path).filter(|_| !contents.contains_key(path));
+            let Some(entry) = entry else {
                 continue;
             };
             let to = new_paths.get(path).copied().unwrap_or(path);
@@ -259,6 +287,7 @@ impl Catalog {
                 None => Err("references in this kind of file cannot be changed".to_owned()),
             };
             match result {
+                Ok(Some(new)) if new == data => {}
                 Ok(None) => {}
                 Ok(Some(new)) => {
                     let before = sha256_hex(&data);
@@ -392,6 +421,22 @@ impl Catalog {
             );
         }
 
+        let mut origins = Origins::clone(&self.origins);
+        follow(&mut origins, &plan.renames);
+        for (path, origin) in plan.origins {
+            let old = match origin {
+                Some(origin) => origins.insert(path.clone(), origin),
+                None => origins.remove(&path),
+            };
+            undo.origins.push((path, old));
+        }
+        let origins_path = format!("{FOLDER}/{ORIGINS}");
+        let new_origins = origins_text(&self.root, &origins)?;
+        if origins != *self.origins {
+            let content = self.own_file(&origins_path, &new_origins);
+            files.insert(&origins_path, (&origins_path, content));
+        }
+
         let new_folders = self.new_folders(
             (plan.made.iter().map(String::as_str))
                 .chain(files.values().map(|(to, _)| folder_of(to))),
@@ -407,6 +452,7 @@ impl Catalog {
             return Err(error);
         }
         self.labels = Arc::new(labels);
+        self.origins = Arc::new(origins);
         self.remove_empty(&plan.emptied);
         // On Windows a new spelling of an empty folder went with the old one.
         make()?;
@@ -417,6 +463,14 @@ impl Catalog {
         undo.emptied = new_folders;
         self.refresh()?;
         Ok(undo)
+    }
+
+    /// The new content of a file of the catalogue, which may not be there yet.
+    pub(super) fn own_file<'a>(&self, path: &str, text: &'a str) -> Content<'a> {
+        match self.root.join(path).exists() {
+            true => Content::Changed(text.as_bytes()),
+            false => Content::Added(text.as_bytes()),
+        }
     }
 
     /// Those of `folders`, and of the ones above them, that are not there yet, the deepest first.

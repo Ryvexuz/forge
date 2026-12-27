@@ -5,7 +5,7 @@
 //! [`News`] with finished lists, which it only has to show.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -17,6 +17,7 @@ use live_link::level_document::AssetKind;
 use studio_ui::Context;
 
 use crate::folders::{Folders, key};
+use crate::foreign::{Translated, again};
 use crate::kinds::{FileKind, asset_kind};
 use crate::saved::{Saved, Searches};
 use crate::sources::counted;
@@ -143,6 +144,8 @@ pub enum Task {
     Copy(Vec<String>, String),
     /// Files and folders from anywhere on the disk, into a folder.
     Import(Vec<PathBuf>, String),
+    /// Files from elsewhere once more, because they have changed there.
+    Again(Vec<String>),
     Delete(Vec<String>),
     /// What was deleted, by its id.
     Restore(String),
@@ -216,21 +219,25 @@ pub struct Report {
     pub added: bool,
     /// Its lists. The files are not in it.
     pub about: Additions,
+    /// What is different from the files that came, by the name of the new one.
+    pub notes: Vec<(String, String)>,
 }
 
 impl Report {
-    fn new(title: &str, about: &Additions) -> Option<Box<Self>> {
+    fn new(title: &str, about: &Additions, notes: Vec<(String, String)>) -> Option<Box<Self>> {
         let worth_it = !about.renamed.is_empty()
             || !about.same.is_empty()
             || !about.brought.is_empty()
             || !about.skipped.is_empty()
             || !about.missing.is_empty()
-            || !about.damaged.is_empty();
+            || !about.damaged.is_empty()
+            || !notes.is_empty();
         worth_it.then(|| {
             Box::new(Self {
                 title: title.to_owned(),
                 added: !about.is_empty(),
                 about: about.clone().without_files(),
+                notes,
             })
         })
     }
@@ -338,6 +345,8 @@ impl Librarian {
             list: false,
             undo: Vec::new(),
             redo: Vec::new(),
+            told: HashSet::new(),
+            notes: Vec::new(),
         };
         std::thread::spawn(move || work.run(&inbox));
         Self { orders, news }
@@ -406,6 +415,10 @@ struct Work {
     list: bool,
     undo: Vec<Undoable>,
     redo: Vec<Undoable>,
+    /// What was said about models of other programs, to say it once only.
+    told: HashSet<(String, String)>,
+    /// What to say once the plan is carried out.
+    notes: Vec<(String, String)>,
 }
 
 impl Work {
@@ -627,6 +640,35 @@ impl Work {
                 plan.files = files.len();
                 plan.bytes = files.iter().map(|file| file.bytes).sum();
             }
+            Task::Again(paths) => {
+                let (mut new, mut notes) = (Vec::new(), Vec::new());
+                for path in paths {
+                    // A selection may have others in it.
+                    let Some(origin) = catalog.origin_of(path) else {
+                        continue;
+                    };
+                    match again(path, origin) {
+                        Ok((version, said)) => {
+                            new.push(version);
+                            notes.extend(said.into_iter().map(|it| (path.clone(), it)));
+                        }
+                        Err(reason) => {
+                            let from = origin.path.display();
+                            plan.broken
+                                .push((path.clone(), format!("{from}: {reason}")));
+                        }
+                    }
+                }
+                if let (true, Some((_, reason))) = (new.is_empty(), plan.broken.first()) {
+                    return Err(AssetDbError::Refused(reason.clone()));
+                }
+                plan.files = new.len();
+                plan.moves = catalog.plan_versions(new)?;
+                let updated = plan.moves.updated().filter(|path| !is_in(path, paths));
+                plan.updated = updated.map(str::to_owned).collect();
+                notes.retain(|note| !self.told.contains(note));
+                self.notes = notes;
+            }
             Task::Restore(_)
             | Task::Label { .. }
             | Task::Copy(..)
@@ -640,6 +682,10 @@ impl Work {
         if matches!(task, Task::Copy(..) | Task::Import(..)) {
             return self.add(&task);
         }
+        let notes = match task {
+            Task::Again(_) => std::mem::take(&mut self.notes),
+            _ => Vec::new(),
+        };
         let done = opened(&mut self.catalog).and_then(|catalog| {
             let said = said(catalog, &task);
             let step = match task {
@@ -659,11 +705,16 @@ impl Work {
             };
             let (back, done) = take(catalog, &mut self.searches, step)?;
             let fresh = true;
+            let mut report = Report::new(&said, &Additions::default(), notes.clone());
+            if let Some(report) = &mut report {
+                report.added = true;
+            }
             Ok((
                 back,
                 Done {
                     said,
                     fresh,
+                    report,
                     ..done
                 },
             ))
@@ -674,6 +725,7 @@ impl Work {
                 let title = done.said.clone();
                 self.undo.push(Undoable { title, step });
                 self.redo.clear();
+                self.told.extend(notes);
                 self.finished(done);
             }
             Err(error) => {
@@ -686,9 +738,14 @@ impl Work {
     fn add(&mut self, task: &Task) {
         let done = opened(&mut self.catalog).and_then(|catalog| {
             catalog.refresh()?;
+            // Its files are needed until they are in the project.
+            let mut translated = None;
             let (plan, word, folder) = match task {
                 Task::Import(paths, folder) => {
-                    (catalog.plan_import(paths, folder)?, "Brought in", folder)
+                    let new = translated.insert(Translated::new(paths));
+                    let mut plan = catalog.plan_import(&new.paths, folder)?;
+                    new.tell(&mut plan);
+                    (plan, "Brought in", folder)
                 }
                 Task::Copy(paths, folder) => {
                     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -711,7 +768,10 @@ impl Work {
                 report: match task {
                     // People see the new names of copies anyway.
                     Task::Copy(..) if plan.missing.is_empty() && plan.damaged.is_empty() => None,
-                    _ => Report::new(&said, &plan),
+                    _ => {
+                        let notes = translated.as_mut().map(|it| std::mem::take(&mut it.notes));
+                        Report::new(&said, &plan, notes.unwrap_or_default())
+                    }
                 },
                 said,
                 ..Done::default()
@@ -838,6 +898,9 @@ fn take(
             done.changed = moves.updated().map(new_path).collect();
             done.moved = moves.renames().to_vec();
             done.show = shown_after(&moves);
+            if done.show.is_empty() {
+                done.show.clone_from(&done.changed);
+            }
             let back = catalog.carry_out(moves)?;
             // The files are where they belong, so this is no reason to call it a failure. The
             // search shows that its folder is gone.
@@ -950,6 +1013,7 @@ fn said(catalog: &Catalog, task: &Task) -> String {
         Task::NewFolder(path) => format!("Made the folder {}", name_of(path)),
         // These say how many files it were, and that shows only later.
         Task::Copy(..) | Task::Import(..) => String::new(),
+        Task::Again(paths) => format!("Brought in {} again", what(&mut paths.iter())),
         Task::Delete(paths) => format!("Deleted {}", what(&mut paths.iter())),
         Task::Restore(id) => {
             let removed = catalog.removed().unwrap_or_default();

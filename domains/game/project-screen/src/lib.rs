@@ -21,6 +21,7 @@ mod commands;
 mod details;
 mod dialogs;
 mod folders;
+mod foreign;
 mod formats;
 mod kinds;
 mod librarian;

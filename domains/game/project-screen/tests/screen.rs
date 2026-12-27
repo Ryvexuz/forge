@@ -785,6 +785,56 @@ fn files_from_a_file_manager_arrive_with_what_they_need() {
 }
 
 #[test]
+fn models_of_other_programs_become_ones_for_levels() {
+    let folder = Folder::game("foreign");
+    let other = Folder::empty("downloads");
+    let square = "mtllib sign.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nusemtl red\nf 1 2 3\n";
+    other.write("sign.obj", square);
+    other.write("sign.mtl", "newmtl red\nKd 1 0 0\nmap_Kd lost.png\n");
+    other.write("pack/deep/post.OBJ", square);
+    other.write("pack/read me.txt", "A sign and a post.");
+    other.write("letter.fbx", "Dear all");
+    let mut h = open(&folder);
+    go(&mut h, "models");
+    let at = h.find(Role::ListBox, "Project files").rect.center();
+    let paths = ["sign.obj", "pack", "letter.fbx"].map(|it| other.0.join(it));
+    drop_files(&mut h, &paths, at);
+    for path in ["sign.glb", "pack/deep/post.glb", "pack/read me.txt"] {
+        assert!(
+            folder.has(&format!("models/{path}")),
+            "{path}: {:?}",
+            said(&h)
+        );
+    }
+    assert!(!folder.has("models/sign.obj") && !folder.has("models/pack/deep/post.OBJ"));
+    assert!(other.has("sign.obj") && other.has("pack/deep/post.OBJ"));
+    let bytes = std::fs::read(folder.0.join("models/sign.glb")).unwrap();
+    assert!(bytes.starts_with(b"glTF"));
+    let tree = h.tree_text();
+    let letter = other.0.join("letter.fbx").display().to_string();
+    for text in ["lost.png", "These cannot be added:", letter.as_str()] {
+        assert!(tree.contains(text), "no {text}\n{tree}");
+    }
+    h.click(Role::Button, "Take It Back");
+    ready(&mut h);
+    assert!(!folder.has("models/sign.glb") && !folder.has("models/pack"));
+
+    // Without anything special there is only a short note, and the second time the same file.
+    other.write("sign.mtl", "newmtl red\nKd 1 0 0\n");
+    drop_files(&mut h, &paths[..1], at);
+    assert!(!h.state.files.is_asking(), "{}", h.tree_text());
+    drop_files(&mut h, &paths[..1], at);
+    let same = other.0.join("sign.glb").display().to_string();
+    let tree = h.tree_text();
+    assert!(
+        tree.contains("These were in the project already:"),
+        "{tree}"
+    );
+    assert!(!tree.contains("broadsword-models"), "{same}: {tree}");
+    assert!(!folder.has("models/sign 2.glb"));
+}
+
+#[test]
 fn collections_hold_files_from_everywhere() {
     let folder = Folder::game("collections");
     let mut h = open_with([1100.0, 760.0], &folder);
@@ -936,4 +986,114 @@ fn searches_are_saved_and_found_at_the_next_start() {
         "{:?}",
         said(&h)
     );
+}
+
+#[test]
+fn a_model_that_changed_elsewhere_comes_in_again() {
+    let folder = Folder::game("again");
+    let other = Folder::empty("workshop");
+    // The door is made elsewhere, and the level holds its hash.
+    let door = std::fs::read(folder.0.join("models/door.glb")).unwrap();
+    let key = std::fs::read(folder.0.join("models/key.glb")).unwrap();
+    other.write("door.glb", &door);
+    std::fs::remove_file(folder.0.join("models/door.glb")).unwrap();
+    let square = "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n";
+    other.write("sign.obj", square);
+    let mut h = open(&folder);
+    go(&mut h, "models");
+    let at = h.find(Role::ListBox, "Project files").rect.center();
+    let paths = ["door.glb", "sign.obj"].map(|it| other.0.join(it));
+    drop_files(&mut h, &paths, at);
+    assert!(folder.has("models/sign.glb"), "{}", h.tree_text());
+    h.click_at(picture(&h, "door.glb"));
+    ready(&mut h);
+    let tree = h.tree_text();
+    assert!(tree.contains("Came from:"), "{tree}");
+    assert!(!tree.contains("Bring In Again"), "{tree}");
+    let level = folder.0.join("levels/gate.bslevel");
+    let stale = || game_runtime::world::refresh(&level, false).unwrap();
+    assert!(stale().is_empty());
+    let small = folder.0.join("models/sign.glb").metadata().unwrap().len();
+
+    // Both change there.
+    other.write("door.glb", &key);
+    other.write("sign.obj", format!("{square}v 0 1 0\nf 1 3 4\n"));
+    ready(&mut h);
+    let before = folder.text("levels/gate.bslevel");
+    h.click(Role::Button, "Bring In Again");
+    until(&mut h, "a question", |h| h.state.files.is_asking());
+    let tree = h.tree_text();
+    let asks = "2 files refer to it and will be changed:";
+    assert!(
+        tree.contains(asks) && tree.contains("levels/gate.bslevel"),
+        "{tree}"
+    );
+    // A level with changes that are not saved is not touched.
+    let open_level = |unsaved| {
+        vec![OpenFile {
+            path: "levels/gate.bslevel".to_owned(),
+            unsaved,
+            uses: vec!["models/door.glb".to_owned()],
+        }]
+    };
+    h.state.files.open = open_level(true);
+    h.frame();
+    assert!(!h.find(Role::Button, "Bring In").enabled);
+    h.state.files.open = open_level(false);
+    h.frame();
+    h.click(Role::Button, "Bring In");
+    ready(&mut h);
+    let read = |path: &str| std::fs::read(folder.0.join(path)).unwrap();
+    assert!(read("models/door.glb") == key, "{:?}", said(&h));
+    assert!(stale().is_empty(), "the level knows the new door");
+    assert_ne!(folder.text("levels/gate.bslevel"), before);
+    let changed = h.state.moved.last().unwrap().changed.clone();
+    assert!(
+        changed.contains(&"levels/gate.bslevel".to_owned()),
+        "{changed:?}"
+    );
+    assert_eq!(said(&h).last(), Some(&"Brought in door.glb again"));
+    assert_eq!(selected(&h), ["door.glb"]);
+
+    // The sign is made anew, from the list of everything that changed.
+    let empty = h.find(Role::ListBox, "Project files").rect;
+    h.click_at(empty.right_bottom() - vec2(20.0, 20.0));
+    ready(&mut h);
+    let tree = h.tree_text();
+    assert!(
+        tree.contains("Changed outside of the project (1)"),
+        "{tree}"
+    );
+    h.click(Role::Button, "Bring Them In Again");
+    ready(&mut h);
+    let bytes = read("models/sign.glb");
+    assert!(bytes.starts_with(b"glTF") && bytes.len() as u64 > small);
+    assert!(
+        !h.tree_text().contains("Changed outside"),
+        "{}",
+        h.tree_text()
+    );
+
+    // Back, one after the other.
+    h.state.files.undo();
+    ready(&mut h);
+    h.state.files.undo();
+    ready(&mut h);
+    assert!(read("models/door.glb") == door);
+    assert_eq!(read("models/sign.glb").len() as u64, small);
+    assert_eq!(folder.text("levels/gate.bslevel"), before);
+    h.click_at(empty.right_bottom() - vec2(20.0, 20.0));
+    ready(&mut h);
+    let tree = h.tree_text();
+    assert!(tree.contains("Changed outside of the project (2)"), "{tree}");
+
+    // What cannot be read stays as it is, and says why.
+    other.write("sign.obj", "");
+    h.click_at(picture(&h, "sign.glb"));
+    ready(&mut h);
+    h.click(Role::Button, "Bring In Again");
+    ready(&mut h);
+    let last = said(&h).last().map(|it| (*it).to_owned()).unwrap();
+    assert!(last.contains("sign.obj: "), "{last}");
+    assert_eq!(read("models/sign.glb").len() as u64, small);
 }

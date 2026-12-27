@@ -52,6 +52,7 @@ the script that makes it, then `make_levels.py`, because levels hold the size an
 |---|---|
 | `make_textures.py`, `make_pictures.py` | surfaces, sky; logo, icons, screen edges |
 | `make_models.py` (with `shapes.py`) | glTF models with joints and animations |
+| `make_workers.py` (with `figures.py`) | the workers, from files of the Rocketbox library that it names |
 | `make_effects.py` | particle effects |
 | `make_sounds.py` | sounds, five layers of music, the sound bank |
 | `make_levels.py` (with `levelfile.py`) | the three levels |

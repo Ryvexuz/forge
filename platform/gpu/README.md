@@ -512,6 +512,9 @@ eight rings around the eye.
   picture of 64 metres around the eye in cells of 0.125 metres remembers who was where. A game passes on its
   walkers, loose bodies and wheels by itself, within 32 metres. Plants lower than a metre tip over with
   the grass; bushes and trees do not.
+- Leaves of plants painted on flat cards fade when a card is seen within 9 to 16 degrees of its side, where it would
+  be a streak. This is for materials that are cut out and let light through, on plants that sway. It costs about
+  0.5 ms in the wood.
 
 `tests/scene/plants.rs` checks how much light it sends back from near and far, and that the ground below keeps the
 share of the light that theory says, within 0.05, `tests/scene/temporal.rs` that it

@@ -542,8 +542,8 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   bytes 36940
 
 asset rivet_gun model "models/rivet_gun.glb"
-  sha256 89563450203e558d49f76600c6a90c474400fe280978f2979c6aca76e978a30d
-  bytes 32180
+  sha256 fadd3d9642a9ae318394c6af9abb05d2259709be29b81b3552d83958c58528cc
+  bytes 35004
 
 asset rivet_gun_script script "scripts/rivet_gun.luau"
   sha256 fd5c89f3c6795d0d25901ff5069fa73ad008de75a739195b60dda1a8aa8be2ab
@@ -842,24 +842,24 @@ asset wood_rough_texture texture "textures/wood_rough.jpg"
   bytes 44038
 
 asset worker animation "models/worker.bsanim"
-  sha256 e343d87757f09b790ed9dfe3eea714ff96cfdbf9422498717d6b607fa9412969
-  bytes 3815
+  sha256 fa9437689d835b4605d1fc6106d0bb2c8020909718982ca1baaead24ad98544a
+  bytes 4488
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 828c199bfdf594571efdb3561bfd5736871d0b4bd0f7d29280d876df8d65f829
-  bytes 348996
+  sha256 cb62408c96d8073e83c3c2a7f130dda35772ac7f77fdf4b75dc62c71e88c5f82
+  bytes 2203892
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 b8b679eb5e5dcc6601859381de1d2d58d4141b8e1108cc708cb82a8cc40fe6c1
-  bytes 349000
+  sha256 6ad7a42718ec374896b3a409af37d4188c9723cfdc9e7fe267392b1bb69353e1
+  bytes 1529088
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 15b03f86b6f0080cb9bc1fac8c91f74f87422afa447e4ca2311dd34bd2296a2a
-  bytes 349000
+  sha256 924e94d73ffb49d574654032f3420542f47016510c66696316c33d7362cdd893
+  bytes 2304048
 
 asset worker_4 model "models/worker_4.glb"
-  sha256 162f0d4613d55584f8b133f2c7f49c0fb9eadd2ef623f2d8f4197809e2d02e47
-  bytes 348996
+  sha256 6d8426b67b97f91ac1adb91e77e56fbf882d97ab7ed52a2b15dca1a994de63e4
+  bytes 1597612
 
 asset worker_script script "scripts/worker.luau"
   sha256 a6762152d78008078e4f23f7c235c6039c7dad91638e644f062b54b34e834db5
@@ -1001,16 +1001,16 @@ prefab rivet_gun
   node 1 "Rivet gun"
     model rivet_gun
     collider box 0.1 0.22 0.6 dynamic 5 friction 0.7 offset 0 -0.02 -0.2
-    grip "hand.r" at 0 -0.1 0.02
-    grip "hand.l" at 0 -0.08 -0.3
+    grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
+    grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
     script rivet_gun_script
 
 prefab hod
   node 1 "Hod"
     model hod
     collider box 0.4 0.24 0.34 dynamic 12 friction 0.8
-    grip "hand.r" at 0.21 0.02 0.04
-    grip "hand.l" at -0.21 0.02 0.04
+    grip "hand.r" at 0.24 0 0.1 degrees 133 71 -135
+    grip "hand.l" at -0.24 0 0.1 degrees 47 71 -45
 
 prefab scrapper
   node 1 "Scrapper"

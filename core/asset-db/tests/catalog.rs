@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use asset_db::catalog::{
-    Additions, Catalog, Changes, Details, FOLDER, Fact, Format, JsonReferences, NewFile, Query,
-    Sort, natural_order,
+    Additions, Catalog, Changes, Details, FOLDER, Fact, Format, JsonReferences, NewFile,
+    NewVersion, Origin, Query, Sort, natural_order,
 };
 use asset_db::{AssetDbError, AssetKind, sha256_hex};
 
@@ -1332,4 +1332,125 @@ fn additions_come_completely_or_not_at_all() {
     assert!(catalog.add(plan).is_err());
     assert_eq!(project.read("c.txt"), "mine");
     assert!(!project.0.join("a.txt").exists());
+}
+
+#[test]
+fn a_new_version_takes_the_place_of_a_file_from_elsewhere() {
+    let (project, other) = (Project::new(), Project::new());
+    fs::create_dir_all(project.0.join("things")).unwrap();
+    other.write("work/cup.txt", "a cup");
+    other.set_time("work/cup.txt", 1000);
+    let from = other.0.canonicalize().unwrap().join("work/cup.txt");
+    let mut catalog = project.open();
+    let plan = catalog
+        .plan_import(std::slice::from_ref(&from), "things")
+        .unwrap();
+    assert_eq!(catalog.add(plan).unwrap(), ["things/cup.txt"]);
+    let first = Origin::of(&from).unwrap();
+    assert_eq!(catalog.origin_of("things/cup.txt"), Some(&first));
+    assert!(catalog.outdated().is_empty());
+    // The way to it does not say where the project is.
+    let kept = project.read(&format!("{FOLDER}/origins.json"));
+    assert!(kept.contains("\"../"), "{kept}");
+    assert!(
+        !kept.contains(std::env::temp_dir().to_str().unwrap()),
+        "{kept}"
+    );
+
+    // A level holds its hash.
+    let hash = sha256_hex(b"a cup");
+    project.write("yard.bslevel", format!("things/cup.txt {hash}\n"));
+    catalog.refresh().unwrap();
+
+    // It moves here, by hand and with the list, and is found again after a new start.
+    fs::rename(project.0.join("things/cup.txt"), project.0.join("mug.txt")).unwrap();
+    catalog.refresh().unwrap();
+    let plan = catalog.plan_move(&[("mug.txt", "things/mug.txt")]).unwrap();
+    catalog.carry_out(plan).unwrap();
+    project.write("yard.bslevel", format!("things/mug.txt {hash}\n"));
+    let mut catalog = project.open();
+    assert_eq!(catalog.origin_of("things/mug.txt"), Some(&first));
+    assert_eq!(catalog.origin_of("things/cup.txt"), None);
+    assert!(catalog.outdated().is_empty());
+
+    // It changes there.
+    other.write("work/cup.txt", "a mug");
+    other.set_time("work/cup.txt", 2000);
+    let changed = catalog.scan().run().unwrap();
+    assert!(changed.changed);
+    catalog.apply(changed).unwrap();
+    assert_eq!(catalog.outdated(), ["things/mug.txt"]);
+    assert!(!catalog.scan().run().unwrap().changed, "told once");
+    let before = project.files();
+    let second = Origin::of(&from).unwrap();
+    let new = |data: &str, origin: &Origin| {
+        vec![NewVersion {
+            path: "things/mug.txt".to_owned(),
+            data: data.into(),
+            origin: origin.clone(),
+        }]
+    };
+    let plan = catalog.plan_versions(new("a mug", &second)).unwrap();
+    let touched: Vec<&str> = plan.updated().collect();
+    assert_eq!(touched, ["things/mug.txt", "yard.bslevel"]);
+    let undo = catalog.carry_out(plan).unwrap();
+    assert_eq!(project.read("things/mug.txt"), "a mug");
+    let level = format!("things/mug.txt {}\n", sha256_hex(b"a mug"));
+    assert_eq!(project.read("yard.bslevel"), level);
+    assert!(catalog.outdated().is_empty());
+    let after = project.files();
+
+    // Back, and there again.
+    let redo = catalog.carry_out(undo).unwrap();
+    assert!(project.files() == before);
+    assert_eq!(catalog.origin_of("things/mug.txt"), Some(&first));
+    assert_eq!(catalog.outdated(), ["things/mug.txt"]);
+    catalog.carry_out(redo).unwrap();
+    assert!(project.files() == after);
+
+    // Saved again without a change: only the time is taken over.
+    other.set_time("work/cup.txt", 3000);
+    catalog.refresh().unwrap();
+    assert_eq!(catalog.outdated(), ["things/mug.txt"]);
+    let third = Origin::of(&from).unwrap();
+    let plan = catalog.plan_versions(new("a mug", &third)).unwrap();
+    assert_eq!(plan.updated().count(), 0);
+    assert!(!plan.is_empty());
+    catalog.carry_out(plan).unwrap();
+    assert!(project.files() == after);
+    assert!(catalog.outdated().is_empty());
+
+    // What somebody changed in the meantime is not lost.
+    let plan = catalog.plan_versions(new("a glass", &third)).unwrap();
+    project.write("things/mug.txt", "painted over");
+    assert!(catalog.carry_out(plan).is_err());
+    assert_eq!(project.read("things/mug.txt"), "painted over");
+
+    // One that is gone there has nothing new, and a file of one's own has no origin.
+    fs::remove_file(&from).unwrap();
+    catalog.refresh().unwrap();
+    assert!(catalog.outdated().is_empty());
+    catalog.remove(&["things/mug.txt"]).unwrap();
+    other.write("mug.txt", "another");
+    let plan = catalog
+        .plan_import(&[other.0.join("mug.txt")], "things")
+        .unwrap();
+    catalog.add(plan).unwrap();
+    let origin = catalog.origin_of("things/mug.txt").unwrap();
+    assert!(origin.path.ends_with("mug.txt") && !origin.path.ends_with("work/mug.txt"));
+}
+
+#[test]
+fn a_file_that_needs_others_does_not_come_again_alone() {
+    let (project, other) = (forest(), Project::new());
+    other.write("lamp.gltf", MODEL.replace("tree.bin", "lamp.bin"));
+    other.write("lamp.bin", "1234");
+    let mut catalog = project.open();
+    let plan = catalog
+        .plan_import(&[other.0.join("lamp.gltf")], "models")
+        .unwrap();
+    catalog.add(plan).unwrap();
+    assert!(catalog.get("models/lamp.gltf").is_some());
+    assert!(catalog.origin_of("models/lamp.gltf").is_none());
+    assert!(catalog.origin_of("models/lamp.bin").is_some());
 }

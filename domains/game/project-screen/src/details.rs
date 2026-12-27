@@ -31,6 +31,8 @@ pub enum Act {
     Users(String),
     Repair(String, String),
     Label(String, bool),
+    /// Files from elsewhere once more.
+    Again(Vec<String>),
 }
 
 /// Worked out once, whenever something else is selected.
@@ -131,6 +133,7 @@ pub fn show(
             Some(entry) => {
                 let wrong = wrong.get(&entry.path).map(String::as_str);
                 facts(ui, entry, wrong, now);
+                origin(ui, project, entry, now, &mut act);
             }
             None => {
                 let files = about.files.len() + about.inside;
@@ -197,6 +200,37 @@ fn facts(ui: &mut Ui, entry: &Entry, wrong: Option<&str>, now: u64) {
             Fact::Number(n) => format!("{}", (n * 100.0).round() / 100.0),
         };
         fact(name, value);
+    }
+}
+
+/// Where it came from, and whether it is different there now.
+fn origin(ui: &mut Ui, project: &Project, entry: &Entry, now: u64, act: &mut Option<Act>) {
+    let Some(origin) = project.catalog.origin_of(&entry.path) else {
+        return;
+    };
+    let from = origin.path.display().to_string();
+    let name = origin.path.file_name().unwrap_or_default();
+    ui.horizontal(|ui| {
+        weak(ui, "Came from:");
+        let name = studio_ui::egui::Label::new(name.to_string_lossy()).truncate();
+        ui.add(name).on_hover_text(&from);
+    });
+    if project
+        .catalog
+        .outdated()
+        .binary_search(&entry.path)
+        .is_ok()
+    {
+        let color = Palette::of(ui).warning;
+        let text = "The original has changed since then";
+        ui.label(RichText::new(text).color(color));
+        let hint = format!("Put what is in {from} now in the place of this file");
+        let button = Button::new("Bring In Again").icon(Icon::Reset);
+        if ui.add(button.hint(&hint)).clicked() {
+            *act = Some(Act::Again(vec![entry.path.clone()]));
+        }
+    } else {
+        weak(ui, format!("Saved there {}", ago(now, origin.modified)));
     }
 }
 
@@ -293,6 +327,24 @@ fn overview(ui: &mut Ui, project: &Project, act: &mut Option<Act>) {
         );
         if ui.add(Button::new(&text).icon(Icon::Search)).clicked() {
             *act = Some(Act::Find(Show::Unused));
+        }
+    }
+
+    let outdated = catalog.outdated();
+    if !outdated.is_empty() {
+        let count_of = count(outdated.len());
+        heading(ui, &format!("Changed outside of the project ({count_of})"));
+        for path in outdated.iter().take(MOST) {
+            if link(ui, FileKind::of(path).icon(), path) {
+                *act = Some(Act::Go(path.clone()));
+            }
+        }
+        if outdated.len() > MOST {
+            weak(ui, format!("and {} more", count(outdated.len() - MOST)));
+        }
+        let button = Button::new("Bring Them In Again").icon(Icon::Reset);
+        if ui.add(button).clicked() {
+            *act = Some(Act::Again(outdated.to_vec()));
         }
     }
 

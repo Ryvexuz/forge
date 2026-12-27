@@ -24,6 +24,7 @@ pub fn all() -> CommandSet {
         new("paste", "Move Here").shortcut(ctrl(Key::V)),
         new("duplicate", "Duplicate").shortcut(ctrl(Key::D)),
         new("bring_in", "Bring In Files…").icon(Icon::Folder),
+        new("again", "Bring In Again").icon(Icon::Reset),
         new("users", "Find What Uses It").icon(Icon::Search),
         new("copy_path", "Copy Path")
             .icon(Icon::Copy)
@@ -62,7 +63,7 @@ pub const ON_SEARCH: [MenuEntry; 3] = [
 ];
 
 /// On files and folders.
-pub const ON_FILES: [MenuEntry; 15] = [
+pub const ON_FILES: [MenuEntry; 16] = [
     MenuEntry::Command("open"),
     MenuEntry::Separator,
     MenuEntry::Command("cut"),
@@ -74,6 +75,7 @@ pub const ON_FILES: [MenuEntry; 15] = [
     MenuEntry::Command("delete"),
     MenuEntry::Command("new_folder"),
     MenuEntry::Separator,
+    MenuEntry::Command("again"),
     MenuEntry::Command("users"),
     MenuEntry::Command("collect"),
     MenuEntry::Command("copy_path"),

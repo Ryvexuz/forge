@@ -735,7 +735,13 @@ pub(super) const SHADERS: [(&str, &str); 38] = [
     ),
     (
         "cutout",
-        wgsl!("globals.wgsl", "material.wgsl", "sway.wgsl", "cutout.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "lens.wgsl",
+            "material.wgsl",
+            "sway.wgsl",
+            "cutout.wgsl"
+        ),
     ),
     ("pieces", wgsl!("pieces.wgsl")),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),

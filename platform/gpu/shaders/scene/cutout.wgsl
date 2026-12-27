@@ -24,6 +24,7 @@ struct CutOut {
     @invariant @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
+    @location(2) card: vec4<f32>,   // where in the world; w: whether this is a plant that sways
 };
 
 fn place(pos: vec3<f32>, x: vec4<f32>, y: vec4<f32>, z: vec4<f32>, plant: vec4<f32>,
@@ -69,13 +70,21 @@ fn vs_shadow(
 fn vs_cut_depth(in: CutIn) -> CutOut {
     let world = place(in.pos, in.row_x, in.row_y, in.row_z, in.plant, weather());
     let clip = g.view_proj * vec4<f32>(world, 1.0);
-    return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
+    return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a, vec4<f32>(world, in.plant.w));
 }
 
 @vertex
 fn vs_cut_shadow(in: CutIn) -> CutOut {
-    let clip = cast_to(place(in.pos, in.row_x, in.row_y, in.row_z, in.plant, caster.air.xyz));
-    return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
+    let world = place(in.pos, in.row_x, in.row_y, in.row_z, in.plant, caster.air.xyz);
+    return CutOut(cast_to(world), map_at(finish.maps[0], in.uv), in.color.a, vec4<f32>(world, in.plant.w));
+}
+
+// Leaves are painted on flat cards. Seen from the side a card is a streak, so it fades before that. The others
+// around it fill the place.
+fn card_shows(card: vec4<f32>) -> f32 {
+    let face = cross(dpdx(card.xyz), dpdy(card.xyz));
+    let along = abs(dot(face, toward_eye(card.xyz))) / max(length(face), 1e-12);
+    return select(1.0, smoothstep(0.15, 0.28, along), finish.leaf.w > 0.0 && card.w > 0.0);
 }
 
 // Covers as many of the samples as the edge of the hole leaves of the pixel. The scene pass
@@ -83,7 +92,8 @@ fn vs_cut_shadow(in: CutIn) -> CutOut {
 @fragment
 fn fs_cut_depth(in: CutOut) -> @builtin(sample_mask) u32 {
     let alpha = textureSampleBias(base, base_way, in.uv, g.shift.w).a * finish.base.a * in.alpha;
-    let share = (alpha - finish.emissive.w) / max(fwidth(alpha), 1e-4) + 0.5;
+    let whole = (alpha - finish.emissive.w) / max(fwidth(alpha), 1e-4) + 0.5;
+    let share = clamp(whole, 0.0, 1.0) * card_shows(in.card);
     if (SAMPLES == 1) {
         if (share < 0.5) {
             discard;

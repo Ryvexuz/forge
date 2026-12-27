@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `95` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `99` workspace crates, `478` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,7 +15,7 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **477**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **478**.
 
 Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `navigation` use follows the stages of Recast, Zlib, by Mikko Mononen), `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). Pictures are compressed with the BC7 encoder of [Basis Universal](https://github.com/BinomialLLC/basis_universal) by Binomial LLC (`Apache-2.0`, unchanged), which `ctt-bc7f` (`0.7.1`) brings along as source. The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0). Games decode FLAC, Vorbis and MP3 with Symphonia (`MPL-2.0`, unchanged; its source is at the address below) and Opus with `rusty-opus` (`BSD-3-Clause`).
 
@@ -404,6 +404,7 @@ Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `nav
 | `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/chipsenkbeil/typed-path | Chip Senkbeil <chip@senkbeil.org> |
 | `typenum` | `1.20.1` | `MIT OR Apache-2.0` | https://github.com/paholg/typenum | *(not specified in Cargo metadata)* |
 | `uds_windows` | `1.2.1` | `MIT` | https://github.com/haraldh/rust_uds_windows | Azure IoT Edge Devs, Harald Hoyer <harald@redhat.com> |
+| `ufbx` | `0.11.8` | `MIT OR Unlicense` | https://github.com/ufbx/ufbx-rust | bqqbarbhg <bqqbarbhg@gmail.com> |
 | `unicode-bidi` | `0.3.18` | `MIT OR Apache-2.0` | https://github.com/servo/unicode-bidi | The Servo Project Developers |
 | `unicode-bidi-mirroring` | `0.4.0` | `MIT/Apache-2.0` | https://github.com/RazrFalcon/unicode-bidi-mirroring | Yevhenii Reizner <razrfalcon@gmail.com> |
 | `unicode-ccc` | `0.4.0` | `MIT/Apache-2.0` | https://github.com/RazrFalcon/unicode-ccc | Yevhenii Reizner <razrfalcon@gmail.com> |
@@ -725,6 +726,7 @@ integrity on load in pure Rust (`std`).
 | Synthetic Test Fonts (`ForgeLatin`, `ForgeLatinBold`, `ForgeArabic`, `ForgeHebrew`, `ForgeDevanagari`) | `projects/forge/platform/text/tests/fonts/*.ttf` | `CC0-1.0 / MIT / Apache-2.0` | Project-authored OpenType/TrueType fixtures generated deterministically by `tests/common/sfnt_builder.rs` |
 | Sounds of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/sounds/` | Same as the project | Project-authored sine tones |
 | Models of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/models/` | Same as the project | Project-authored, written by `make_models.py` in the same example |
+| Workers of the Foundry example game, `worker_1.glb` to `worker_4.glb` | `projects/forge/domains/game/game-runtime/examples/foundry/models/` | `MIT` | Derived from the Microsoft Rocketbox avatar library, Copyright (c) 2020 Microsoft (https://github.com/microsoft/Microsoft-Rocketbox); licence in `Rocketbox-MIT.txt` beside them, changes in `ASSETS.md` |
 | Headphone measurements `sadie2_d2_kemar_48k.hrtf` | `projects/forge/platform/game-audio/data/hrtf/` | `Apache-2.0` | Derived from the SADIE II Database v2-2, subject D2, Copyright 2018 University of York (https://zenodo.org/records/12092466); source hashes and steps in `PROVENANCE.md` beside the file |
 | Plural rules and language data `plurals.txt`, `languages.txt`, `plural_samples.txt` | `projects/forge/platform/words/data/`, `projects/forge/platform/words/tests/` | `Unicode-3.0` | Derived from the Unicode CLDR 48.0.0 by `make.py` beside them, Copyright 2004-2025 Unicode, Inc. (https://cldr.unicode.org); licence below |
 | Test font `scripts.ttf` | `projects/forge/platform/text/tests/fonts/` | Same as the project | Project-authored boxes, written by `make_scripts.py` beside it |

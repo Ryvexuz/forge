@@ -131,8 +131,10 @@ def people(level):
 
 
 # Where hands hold what people carry, next to the joint it hangs on.
-GRIPS = {"rivet_gun": ['grip "hand.r" at 0 -0.1 0.02', 'grip "hand.l" at 0 -0.08 -0.3'],
-         "hod": ['grip "hand.r" at 0.21 0.02 0.04', 'grip "hand.l" at -0.21 0.02 0.04']}
+# `make_workers.py grips` says it for the gun. The joint is the wrist.
+HANDS = {"hand.r": "degrees 133 71 -135", "hand.l": "degrees 47 71 -45"}
+GRIPS = {"rivet_gun": [f'grip "hand.r" at 0.05 -0.085 0.1 {HANDS["hand.r"]}', f'grip "hand.l" at -0.045 -0.07 -0.11 {HANDS["hand.l"]}'],
+         "hod": [f'grip "hand.r" at 0.24 0 0.1 {HANDS["hand.r"]}', f'grip "hand.l" at -0.24 0 0.1 {HANDS["hand.l"]}']}
 
 
 def in_hands(level):
