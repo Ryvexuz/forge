@@ -1007,6 +1007,23 @@ fn lamp_files(name: &str) -> Result<Vec<u8>, String> {
 }
 
 #[test]
+fn textures_prefer_their_ktx2_picture() {
+    let ktx2 = r#""extensions": { "KHR_texture_basisu": { "source": 1 } }"#;
+    for (texture, source) in [
+        (format!(r#"{{ "source": 0, {ktx2} }}"#), Some(1)),
+        (format!("{{ {ktx2} }}"), Some(1)),
+        (r#"{ "source": 0, "extensions": { "KHR_texture_basisu": {} } }"#.to_owned(), Some(0)),
+        (r#"{ "extensions": {} }"#.to_owned(), None),
+    ] {
+        let text = LAMP.replacen(r#"{ "source": 0, "sampler": 0 }"#, &texture, 1);
+        let doc = scene::gltf::import_gltf_file(text.as_bytes(), lamp_files).expect("text glTF");
+        assert_eq!(doc.textures, [source, Some(1), Some(1)]);
+    }
+    let text = LAMP.replacen(r#"{ "source": 0, "sampler": 0 }"#, &format!("{{ {} }}", ktx2.replace('1', "2")), 1);
+    assert!(scene::gltf::import_gltf_file(text.as_bytes(), lamp_files).is_err(), "there is no such picture");
+}
+
+#[test]
 fn text_gltf_reads_its_other_files_and_extensions() {
     let doc = scene::gltf::import_gltf_file(LAMP.as_bytes(), lamp_files).expect("text glTF");
     assert_eq!(*doc.images[0].data, [1, 2, 3]);

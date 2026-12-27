@@ -1075,6 +1075,10 @@ pub struct Quality {
     /// Cells across the picture in which light in the air is worked out, see [`Environment::mist`]. With
     /// zero none is seen.
     pub mist: u32,
+    /// The longest side of a picture in pixels. Those of models, materials, ground and particles that
+    /// are larger lose their largest sizes when they are loaded, so this counts for what is loaded
+    /// from then on. Half as much takes a quarter of the memory.
+    pub pictures: u32,
     /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
     /// of it is worked out in each frame. With zero they are painted on the sky.
     pub clouds: u32,
@@ -1095,6 +1099,7 @@ impl Quality {
         mirrors: 0,
         glows: 0,
         mist: 64,
+        pictures: 1024,
         clouds: 0,
     };
     pub const MEDIUM: Self = Self {
@@ -1111,6 +1116,7 @@ impl Quality {
         mirrors: 0,
         glows: 12,
         mist: 96,
+        pictures: 2048,
         clouds: 512,
     };
     pub const HIGH: Self = Self {
@@ -1124,6 +1130,7 @@ impl Quality {
         mirrors: 64,
         glows: 32,
         mist: 128,
+        pictures: u32::MAX,
         clouds: 1024,
         ..Self::MEDIUM
     };

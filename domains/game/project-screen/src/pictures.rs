@@ -16,6 +16,7 @@ use mediaio::png::decode_png;
 use mediaio::tiled::{StreamingPngSource, TiledSource};
 
 use crate::shrink::{Light, Shrink, Small, light};
+use picture_blocks::Kind;
 use picture_blocks::read::{self as blocks, Stored};
 
 pub type Sum = [u8; 32];
@@ -32,7 +33,6 @@ const LIMITS: DecodeLimits = DecodeLimits {
     ..DecodeLimits::standard_4k()
 };
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-const KTX2: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
 /// The check sum of a file.
 pub fn sum(path: &Path) -> Result<Sum, String> {
@@ -108,7 +108,13 @@ pub fn small(path: &Path, edge: usize) -> Result<Small, String> {
             Some(stored) => blocky(&stored?, d, edge),
             None => dds(d, edge).unwrap_or_else(|| Err("the file is damaged".to_owned())),
         },
-        d if d.starts_with(KTX2) => blocky(&blocks::ktx2(d)?, d, edge),
+        d if picture_blocks::File::is_one(d) => {
+            let file = picture_blocks::File::open(data)?;
+            // Twice as large as needed is quicker to read than all of it, and no worse.
+            let most = u32::try_from(edge * 2).unwrap_or(u32::MAX);
+            let (width, _, rgba) = file.pixels(most, Kind::Color)?;
+            Ok(even(&rgba, width as usize, edge))
+        }
         d if ending == "tga" => other(d, ImageFormat::Tga, edge),
         _ => Err("there is no preview for this kind of picture".to_owned()),
     }
@@ -243,15 +249,19 @@ fn other(data: &[u8], format: ImageFormat, edge: usize) -> Result<Small, String>
     limits.max_alloc = Some(LIMITS.max_bytes as u64);
     reader.limits(limits);
     let image = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    let mut shrink = Shrink::new(size, edge);
-    for row in image.as_raw().chunks_exact(size[0] * 4) {
+    Ok(even(image.as_raw(), image.width() as usize, edge))
+}
+
+/// A picture of four bytes for each pixel.
+fn even(rgba: &[u8], width: usize, edge: usize) -> Small {
+    let mut shrink = Shrink::new([width, rgba.len() / 4 / width], edge);
+    for row in rgba.chunks_exact(width * 4) {
         shrink.row(|x| {
             let pixel = [row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]];
             light(pixel.map(|c| f32::from(c) / 255.0))
         });
     }
-    Ok(shrink.finish(false))
+    shrink.finish(false)
 }
 
 fn exr(image: &ExrImage, edge: usize) -> Result<Small, String> {

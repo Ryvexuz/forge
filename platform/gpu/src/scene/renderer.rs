@@ -848,6 +848,7 @@ impl SceneRenderer {
         // Models that are loaded from now on get ready for that.
         let sampling = sampling_of(quality, self.stills);
         self.models.pipelines().set_sampling(sampling);
+        self.models.loader.limit_pictures(quality.pictures);
     }
 
     /// Whether every picture stands alone, as those of a [`super::SceneCapture`] do. Then

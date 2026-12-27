@@ -7,17 +7,19 @@
 use super::decoded::sum_of;
 use super::graphs::OWN_MAPS;
 use super::levels;
-use super::model::{KINDS, Model, Part, Picture, maps_of};
+use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
 use super::models::{Bending, Bound, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pieces::{self, Fine};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
 use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
-use picture_blocks::{Care, Kind, Packed, Store, Sum};
+use picture_blocks::read::Blocks;
+use picture_blocks::{Care, Kind, Packed, Ready as Whole, Store, Sum};
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -33,6 +35,8 @@ enum Content {
     /// Pixels as they are, and whether their colours are sRGB.
     Plain(bool, Sum),
     Packed(Kind, Sum),
+    /// From a file, whose bytes the sum is of, and whether it is kept as pixels.
+    File(Kind, Sum, bool),
 }
 
 type Pictures = Arc<Mutex<BTreeMap<Content, Weak<Shared>>>>;
@@ -55,6 +59,8 @@ pub(super) struct Shared {
     made: OnceLock<Made>,
     /// Whether a compressed one has taken the place of the first.
     changed: AtomicBool,
+    /// The colours of a KTX2 file, see [`Ktx2::small`], for the next model that has it.
+    colors: OnceLock<Arc<Picture>>,
 }
 
 struct Made {
@@ -93,6 +99,8 @@ pub struct ModelLoader {
     pictures: Pictures,
     /// Pictures are compressed if there is one.
     store: Option<Arc<Store>>,
+    /// The longest side of a picture. Larger ones lose their largest sizes.
+    most: Arc<AtomicU32>,
     ready: Ready,
     white: wgpu::TextureView,
     /// For [`Fine`].
@@ -276,6 +284,7 @@ impl ModelLoader {
             samplers: Samplers::default(),
             pictures: Pictures::default(),
             store: None,
+            most: Arc::new(AtomicU32::new(u32::MAX)),
             ready: Ready::default(),
             white,
             fine_layout: pieces::model_layout(&ctx.device),
@@ -302,12 +311,27 @@ impl ModelLoader {
     /// Compresses pictures from now on, unless the card cannot read such ones, and keeps them in
     /// this store.
     pub(super) fn keep_in(&mut self, store: Option<Arc<Store>>) {
+        self.store = store.filter(|_| self.reads_blocks());
+    }
+
+    /// Has larger pictures lose their largest sizes from now on, see [`super::Quality::pictures`].
+    pub(super) fn limit_pictures(&self, most: u32) {
+        self.most.store(most.max(1), Ordering::Relaxed);
+    }
+
+    fn most(&self) -> u32 {
+        self.most.load(Ordering::Relaxed)
+    }
+
+    /// Whether the card can read compressed pictures.
+    fn reads_blocks(&self) -> bool {
         let able = wgpu::Features::TEXTURE_COMPRESSION_BC;
-        self.store = store.filter(|_| self.ctx.features.contains(able));
+        self.ctx.features.contains(able)
     }
 
     /// A texture with this picture, whose bytes are all on their way when this returns.
     pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> wgpu::TextureView {
+        let picture = &*picture.within(self.most(), kind);
         let content = self.content(picture, |kind| sum_of(picture, kind), kind, false);
         let shared = self.share(content);
         let made = self.fill(&shared, content, picture);
@@ -329,7 +353,7 @@ impl ModelLoader {
         let sum = Sum::of(width, height, Kind::Light, cast_slice(pixels));
         let Some(packed) = store.get(sum) else {
             let pixels = pixels.to_vec();
-            let work = move || picture_blocks::pack_light(width, height, &pixels);
+            let work = move || Some(picture_blocks::pack_light(width, height, &pixels));
             store.later(sum, bytes_of(width, height, 12), work, drop);
             return None;
         };
@@ -358,10 +382,25 @@ impl ModelLoader {
     ) {
         let (kind, sum) = content;
         let (width, height, rgba) = (picture.width, picture.height, picture.rgba.clone());
-        let work = move || picture_blocks::pack(width, height, &rgba, kind, Care::Good);
+        let work = move || {
+            let packed = picture_blocks::pack(width, height, &rgba, kind, Care::Good);
+            Some(packed)
+        };
+        self.better_later(store, shared, sum, bytes_of(width, height, 4), work);
+    }
+
+    /// Has `work` make a compressed picture in the background, which holds on to so many bytes.
+    fn better_later(
+        &self,
+        store: &Arc<Store>,
+        shared: &Arc<Shared>,
+        sum: Sum,
+        bytes: usize,
+        work: impl FnOnce() -> Option<Packed> + Send + 'static,
+    ) {
         // Neither the card nor a model stays because of this.
         let (shared, ready) = (Arc::downgrade(shared), Arc::downgrade(&self.ready));
-        store.later(sum, bytes_of(width, height, 4), work, move |packed| {
+        store.later(sum, bytes, work, move |packed| {
             if let Some(ready) = ready.upgrade()
                 && shared.strong_count() > 0
             {
@@ -384,13 +423,17 @@ impl ModelLoader {
                 .find(|(shared, _)| shared.strong_count() > 0);
             *coming = next.map(|(shared, packed)| Coming {
                 shared,
-                texture: self.room_for(&packed),
+                texture: self.room_for(
+                    format_for(packed.kind),
+                    (packed.width, packed.height),
+                    packed.levels.len(),
+                ),
                 packed,
                 sent: 0,
             });
         }
         let Some(it) = coming else { return false };
-        let cargo = blocks_of(&it.texture, &it.packed);
+        let cargo = blocks_of(&it.texture, &it.packed.levels);
         // About as much as a frame can take without being late.
         let mut bytes = 0;
         let some = cargo[it.sent..].iter().take_while(|cargo| {
@@ -487,12 +530,14 @@ impl ModelLoader {
             return Err(GpuError::DeviceLost(reason));
         }
         self.check(model)?;
-        guarded(&self.ctx, || self.shelve(model))
+        let used = model.parts.iter().map(|part| part.material).collect();
+        let pictures = self.pictures_of(model, &uses(model, &used))?;
+        guarded(&self.ctx, || self.shelve(model, &used, pictures))
     }
 
     fn check(&self, model: &Model) -> Result<(), GpuError> {
         let limits = &self.ctx.limits;
-        let largest = model.largest_picture();
+        let largest = model.largest_picture().min(self.most());
         if largest > limits.max_texture_dimension_2d {
             return Err(GpuError::InvalidInput(format!(
                 "a picture {largest} pixels wide or high is too large for this graphics card"
@@ -511,7 +556,7 @@ impl ModelLoader {
         Ok(())
     }
 
-    fn shelve(&self, model: &Model) -> LoadedModel {
+    fn shelve(&self, model: &Model, used: &BTreeSet<usize>, pictures: Pictured) -> LoadedModel {
         let bends = |p: &Part| p.skinned || p.geometry.targets > 0;
         let bending = model.parts.iter().any(bends);
         use wgpu::BufferUsages as Usage;
@@ -531,14 +576,8 @@ impl ModelLoader {
             Usage::empty()
         };
 
-        let used: BTreeSet<usize> = model.parts.iter().map(|part| part.material).collect();
-        let uses = uses(model, &used);
-        let mut pictures = BTreeMap::new();
         let materials: Vec<_> = (0..model.materials.len())
-            .map(|i| {
-                used.contains(&i)
-                    .then(|| self.look(model, i, &uses, &mut pictures))
-            })
+            .map(|i| used.contains(&i).then(|| self.look(model, i, &pictures)))
             .collect();
         for part in &model.parts {
             if let Some(look) = &materials[part.material] {
@@ -634,7 +673,7 @@ impl ModelLoader {
                 levels,
                 traced,
                 materials,
-                pictures: pictures.into_values().map(|(_, shared)| shared).collect(),
+                pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),
                 weights: model.weights,
                 bending: bending.map(|[skin, deltas, places]| Bending {
@@ -733,13 +772,142 @@ impl ModelLoader {
         out
     }
 
-    fn look(
+    /// Brings the pictures of a model into textures, on several threads.
+    fn pictures_of(&self, model: &Model, uses: &Uses) -> Result<Pictured, GpuError> {
+        profiler::zone!("pictures to the card");
+        let jobs: Vec<_> = uses.iter().collect();
+        let most = self.most();
+        let brought = threads::each(jobs.len(), |at| {
+            let (key, how) = jobs[at];
+            let Some(image) = &model.images[key.0] else {
+                return Ok(None);
+            };
+            // Each thread hears only of its own errors.
+            guarded(&self.ctx, || self.bring(image, *how, most))?
+                .map(|shared| Some((*key, shared)))
+                .map_err(|e| GpuError::InvalidInput(format!("image {}: {e}", key.0)))
+        });
+        let mut out = Pictured::new();
+        for picture in brought {
+            out.extend(picture?);
+        }
+        Ok(out)
+    }
+
+    /// A picture of a model in its texture. If it is `exact`, its pixels are to be seen one by one.
+    fn bring(
         &self,
-        model: &Model,
-        index: usize,
-        uses: &Uses,
-        pictures: &mut BTreeMap<(usize, bool), (Content, Arc<Shared>)>,
-    ) -> Look {
+        image: &Image,
+        (kind, exact): (Kind, bool),
+        most: u32,
+    ) -> Result<Arc<Shared>, String> {
+        let image = match image {
+            Image::Pixels(picture) => {
+                let less = picture.within(most, kind);
+                let sum = |kind| match &less {
+                    Cow::Borrowed(_) => picture.sum(kind),
+                    Cow::Owned(less) => sum_of(less, kind),
+                };
+                let content = self.content(&less, sum, kind, exact);
+                let shared = self.share(content);
+                self.fill(&shared, content, &less);
+                return Ok(shared);
+            }
+            Image::File(image) => image,
+        };
+        let (width, height) = image.file.size();
+        let most = most.min(width.max(height));
+        // No picture has a height of zero, so this is never the sum of one.
+        let sum = Sum::of(most, 0, kind, image.file.bytes());
+        let pixels = exact || !self.reads_blocks();
+        let shared = self.share(Content::File(kind, sum, pixels));
+        if shared.made.get().is_none() {
+            let made = if pixels {
+                self.upload_pixels(image, kind, most)?
+            } else {
+                self.upload_file(image, &shared, (kind, sum), most)?
+            };
+            // Another thread may have been faster.
+            let _ = shared.made.set(made);
+        }
+        if kind == Kind::Color {
+            // While there are other threads to share the work with. Another model may have done it.
+            let colors = shared.colors.get_or_init(|| image.colors().clone());
+            let _ = image.small.set(colors.clone());
+        }
+        Ok(shared)
+    }
+
+    fn upload_pixels(&self, image: &Ktx2, kind: Kind, most: u32) -> Result<Made, String> {
+        let picture = Picture::new(image.file.pixels(most, kind)?);
+        Ok(self.upload(&picture, kind == Kind::Color))
+    }
+
+    /// The blocks of a file if a card can take them as they are, and otherwise those that are made
+    /// from its pixels.
+    fn upload_file(
+        &self,
+        image: &Arc<Ktx2>,
+        shared: &Arc<Shared>,
+        (kind, sum): (Kind, Sum),
+        most: u32,
+    ) -> Result<Made, String> {
+        let colored = kind == Kind::Color;
+        let ready = if self.store.is_some()
+            && kind == Kind::Numbers
+            && !image.file.keeps_channels_apart()
+        {
+            None
+        } else {
+            image.file.ready(most)?
+        };
+        if let Some(ready) = ready
+            && let Some(format) = format_of(ready.blocks, colored)
+        {
+            return Ok(self.upload_blocks(image, &ready, format));
+        }
+        let Some(store) = &self.store else {
+            return self.upload_pixels(image, kind, most);
+        };
+        let packed = match store.get(sum) {
+            Some(packed) => packed,
+            None => {
+                let (width, height, rgba) = image.file.pixels(most, kind)?;
+                if !picture_blocks::fits(width, height) {
+                    let picture = Picture::new((width, height, rgba));
+                    return Ok(self.upload(&picture, colored));
+                }
+                let size = (width, height);
+                let packed = picture_blocks::pack_alone(size, &rgba, kind, Care::Quick);
+                store.keep(sum, &packed);
+                packed
+            }
+        };
+        if !packed.good {
+            let from = image.clone();
+            let work = move || {
+                let (width, height, rgba) = from.file.pixels(most, kind).ok()?;
+                let packed = picture_blocks::pack(width, height, &rgba, kind, Care::Good);
+                Some(packed)
+            };
+            self.better_later(store, shared, sum, image.file.bytes().len(), work);
+        }
+        let format = format_for(packed.kind);
+        let ready = packed.ready().ok_or("is of another kind in the store")?;
+        Ok(self.upload_blocks(image, &ready, format))
+    }
+
+    fn upload_blocks(&self, image: &Ktx2, ready: &Whole, format: wgpu::TextureFormat) -> Made {
+        if format.is_srgb()
+            && let Some(small) = ready.small(FEW)
+        {
+            // Much quicker than from the file.
+            let _ = image.small.set(Arc::new(Picture::new(small)));
+        }
+        self.upload_levels(format, (ready.width, ready.height), &ready.levels)
+    }
+
+    fn look(&self, model: &Model, index: usize, pictures: &Pictured) -> Look {
         let device = &self.ctx.device;
         let material = &model.materials[index];
         let maps = maps_of(material);
@@ -747,17 +915,8 @@ impl ModelLoader {
         let mut ways = Vec::new();
         for (map, kind) in maps.iter().zip(KINDS) {
             let image = map.and_then(|m| model.textures[m.index]);
-            let picture = image.and_then(|i| Some((i, model.images[i].as_ref()?)));
-            wears.push(picture.map(|(i, picture)| {
-                let key = (i, kind == Kind::Color);
-                let (content, shared) = pictures.entry(key).or_insert_with(|| {
-                    let (kind, exact) = uses[&key];
-                    let content = self.content(picture, |kind| picture.sum(kind), kind, exact);
-                    (content, self.share(content))
-                });
-                self.fill(shared, *content, picture);
-                shared.clone()
-            }));
+            let key = image.map(|i| (i, kind == Kind::Color));
+            wears.push(key.and_then(|key| pictures.get(&key).cloned()));
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
             ways.push(self.sampler(way));
         }
@@ -816,7 +975,7 @@ impl ModelLoader {
         shared.made.get_or_init(|| {
             let (kind, sum) = match content {
                 Content::Plain(colored, _) => return self.upload(picture, colored),
-                Content::Packed(kind, sum) => (kind, sum),
+                Content::Packed(kind, sum) | Content::File(kind, sum, _) => (kind, sum),
             };
             if let Some(store) = &self.store {
                 if let Some(packed) = store.get(sum) {
@@ -850,28 +1009,34 @@ impl ModelLoader {
     }
 
     fn upload_packed(&self, packed: &Packed) -> Made {
-        let made = self.room_for(packed);
+        let size = (packed.width, packed.height);
+        self.upload_levels(format_for(packed.kind), size, &packed.levels)
+    }
+
+    fn upload_levels(
+        &self,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        levels: &[Vec<u8>],
+    ) -> Made {
+        let made = self.room_for(format, size, levels.len());
         Made {
             view: Mutex::new(made.create_view(&Default::default())),
-            pieces: Mutex::new(self.pack(&blocks_of(&made, packed))),
+            pieces: Mutex::new(self.pack(&blocks_of(&made, levels))),
         }
     }
 
     /// An empty texture for a compressed picture.
-    fn room_for(&self, packed: &Packed) -> wgpu::Texture {
-        use wgpu::TextureFormat as Format;
-        let format = match packed.kind {
-            Kind::Color => Format::Bc7RgbaUnormSrgb,
-            Kind::Numbers => Format::Bc7RgbaUnorm,
-            Kind::Single => Format::Bc4RUnorm,
-            Kind::Relief => Format::Bc5RgUnorm,
-            Kind::Light => Format::Bc6hRgbUfloat,
-        };
-        let size = extent(packed.width, packed.height, 1);
-        let levels = packed.levels.len() as u32;
+    fn room_for(
+        &self,
+        format: wgpu::TextureFormat,
+        (width, height): (u32, u32),
+        levels: usize,
+    ) -> wgpu::Texture {
+        let size = extent(width, height, 1);
         self.ctx.device.create_texture(&wgpu::TextureDescriptor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            ..texture("compressed picture", size, format, levels)
+            ..texture("compressed picture", size, format, levels as u32)
         })
     }
 
@@ -919,10 +1084,40 @@ impl ModelLoader {
     }
 }
 
+/// How the card reads a picture that was compressed for this.
+const fn format_for(kind: Kind) -> wgpu::TextureFormat {
+    use wgpu::TextureFormat as Format;
+    match kind {
+        Kind::Color => Format::Bc7RgbaUnormSrgb,
+        Kind::Numbers => Format::Bc7RgbaUnorm,
+        Kind::Single => Format::Bc4RUnorm,
+        Kind::Relief => Format::Bc5RgUnorm,
+        Kind::Light => Format::Bc6hRgbUfloat,
+    }
+}
+
+/// How the card reads blocks of a file. `None` for those that cannot hold colours.
+const fn format_of(blocks: Blocks, colored: bool) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat as Format;
+    Some(match (blocks, colored) {
+        (Blocks::Bc1 { .. }, true) => Format::Bc1RgbaUnormSrgb,
+        (Blocks::Bc1 { .. }, false) => Format::Bc1RgbaUnorm,
+        (Blocks::Bc2, true) => Format::Bc2RgbaUnormSrgb,
+        (Blocks::Bc2, false) => Format::Bc2RgbaUnorm,
+        (Blocks::Bc3, true) => Format::Bc3RgbaUnormSrgb,
+        (Blocks::Bc3, false) => Format::Bc3RgbaUnorm,
+        (Blocks::Bc7, true) => Format::Bc7RgbaUnormSrgb,
+        (Blocks::Bc7, false) => Format::Bc7RgbaUnorm,
+        (Blocks::Bc4 { signed: false }, false) => Format::Bc4RUnorm,
+        (Blocks::Bc5 { signed: false }, false) => Format::Bc5RgUnorm,
+        (Blocks::Bc4 { .. } | Blocks::Bc5 { .. }, _) => return None,
+    })
+}
+
 /// Everything the card has to copy of a compressed picture.
-fn blocks_of<'a>(to: &'a wgpu::Texture, packed: &'a Packed) -> Vec<Cargo<'a>> {
+fn blocks_of<'a>(to: &'a wgpu::Texture, levels: &'a [Vec<u8>]) -> Vec<Cargo<'a>> {
     let mut cargo = Vec::new();
-    for (level, bytes) in (0..).zip(&packed.levels) {
+    for (level, bytes) in (0..).zip(levels) {
         let row = Cargo::Blocks(to, level, 0, bytes).row();
         let rows = (PIECE / pitch(row)).max(1);
         for (i, bytes) in bytes.chunks(rows * row).enumerate() {
@@ -945,6 +1140,9 @@ fn has_changed(shared: &Option<Arc<Shared>>) -> bool {
 /// For each image of a model, once for colours and once for everything else, what to keep it as,
 /// and whether its pixels are to be seen one by one.
 type Uses = BTreeMap<(usize, bool), (Kind, bool)>;
+
+/// Those images in their textures.
+type Pictured = BTreeMap<(usize, bool), Arc<Shared>>;
 
 fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
     let mut out = Uses::new();

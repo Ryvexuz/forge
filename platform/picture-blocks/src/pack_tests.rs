@@ -109,6 +109,29 @@ fn reliefs_point_where_they_did() {
 }
 
 #[test]
+fn reliefs_of_two_numbers_are_the_same_without_the_third() {
+    let mut whole = Vec::new();
+    for at in 0..64 * 64_usize {
+        let [x, y] = [at % 64, at / 64].map(|v| v as f32);
+        let n = [(x * 0.2).sin() * 0.7, (y * 0.13).cos() * 0.6, 0.9];
+        let size = n.iter().map(|v| v * v).sum::<f32>().sqrt();
+        whole.extend(n.map(|v| (v / size * 127.0 + 128.5) as u8));
+        whole.push(255);
+    }
+    let want = straightened(&whole);
+    // Empty, or as good as that after some other compression.
+    for blue in [0, 3, 128] {
+        let mut two = whole.clone();
+        for pixel in two.as_chunks_mut::<4>().0 {
+            pixel[2] = blue;
+        }
+        for (at, (got, want)) in straightened(&two).iter().zip(&want).enumerate() {
+            assert!(got.abs_diff(*want) <= 2, "{blue}, byte {at}: {got} {want}");
+        }
+    }
+}
+
+#[test]
 fn smaller_sizes_are_mixed_as_light() {
     // Black and white in turn are a grey of half the light, which is 188 in sRGB.
     let checks: Vec<u8> = (0..64 * 64_usize)

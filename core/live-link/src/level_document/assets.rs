@@ -90,7 +90,7 @@ impl AssetKind {
         match self {
             Self::Model => &["glb", "gltf"],
             // The last one only for the sky, which can be brighter than white.
-            Self::Texture => &["png", "jpg", "jpeg", "hdr"],
+            Self::Texture => &["png", "jpg", "jpeg", "ktx2", "hdr"],
             Self::Sound => &["wav", "ogg", "flac", "mp3"],
             Self::SoundBank => &["bsbank"],
             Self::Script => &["luau"],

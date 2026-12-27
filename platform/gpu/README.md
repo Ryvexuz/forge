@@ -717,6 +717,26 @@ and without compressed pictures, so these differences say little:
 
 The images differ by 0.7 of 255 on average in the Foundry (44.7 dB) and by 0.5 in the wood (43.4 dB).
 
+### KTX2 files
+
+Models may bring `.ktx2` pictures, named by `KHR_texture_basisu` in their glTF, and so may everything else that reads a
+picture. Basis Universal compresses those once for all cards, as UASTC or ETC1S.
+
+| In the file | On its way to the card |
+|---|---|
+| UASTC or ETC1S with all smaller sizes | Turned into BC7 block by block, without unpacking. UASTC loses at most 4 of 255 that way |
+| BC1 to BC5 or BC7 with all smaller sizes, with zstd or without | As it is |
+| ETC1S with several numbers, such as roughness beside metalness | Unpacked and compressed again if there is a store. BC7 straight from ETC1S was off by up to 135 of 255 there |
+| No smaller sizes, sides that are not multiples of 4, or a card without BC | Unpacked. The store above then compresses it, at first in the quick way |
+
+A file stays packed in memory until the loader needs it. Pictures of a model are prepared on up to six threads.
+[Khronos asks](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_basisu) for sides that
+are multiples of 4. Everything that a file says about its size is checked before memory is taken for it, and one that is
+damaged is refused with its number in the model. BC6H, arrays, cubes and videos are refused too.
+
+`Quality::pictures` is the longest side that a picture may have. Larger ones lose their largest sizes when they are
+loaded: 1024 pixels for `low`, 2048 for `medium`, and no limit above.
+
 | | Colours | When | Large pictures |
 |---|---|---|---|
 | Here | BC7 | In the background while the picture shows | Whole |

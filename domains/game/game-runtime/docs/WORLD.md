@@ -548,7 +548,7 @@ step is 1/60 s.
 | `listen` | Forgets all sounds until now, for `heard` |
 | `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
-| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors` |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors`, `mist`, and `large-pictures` for those of what is loaded from then on with more than 1024 pixels on a side |
 | `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
@@ -665,6 +665,7 @@ have all of them.
 | How many of those are drawn again in a picture | 2 | 6 | 24 | all |
 | Blades of grass that are drawn; models of plants get simpler that much nearer | 40 % | 70 % | all | all |
 | How far [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models) of models may stray, in pixels | 2.5 | 1.5 | 1 | 0.5 |
+| Longest side of a [picture](../../../../platform/gpu/README.md#ktx2-files) that is loaded from then on | 1024 | 2048 | any | any |
 | A wave of Foundry on a Radeon 740M | 10.5 ms | 12.7 ms | 14.0 ms | 14.1 ms |
 
 That is the busiest moment of [Foundry](../examples/foundry) with 1920 × 1080 pixels and no limit. At `high`,

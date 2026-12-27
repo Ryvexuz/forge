@@ -2,13 +2,14 @@
 //! renderer, so a model can be prepared on another thread.
 use super::decoded::{Decoded, decoded};
 use super::{Rows, Vec3, cross, dot, sub, unit};
-use mediaio::image::{Image, SampleFormat};
+use mediaio::image::{Image as Read, SampleFormat};
 use mediaio::limits::DecodeLimits;
 use mediaio::{jpeg::decode_jpeg, png::decode_png};
-use picture_blocks::Kind;
+use picture_blocks::{File, Kind};
 use scene::gltf::{GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Largest pictures a model may bring.
 const LIMITS: DecodeLimits = DecodeLimits {
@@ -40,7 +41,7 @@ pub struct Model {
     pub(super) samplers: Vec<GlbSampler>,
     /// For each texture, its picture in `images`.
     pub(super) textures: Vec<Option<usize>>,
-    pub(super) images: Vec<Option<Arc<Decoded>>>,
+    pub(super) images: Vec<Option<Image>>,
     /// Where the file itself puts each joint.
     pub(super) rest: Vec<Rows>,
     pub(super) weights: usize,
@@ -65,8 +66,77 @@ pub struct Picture {
     pub rgba: Vec<u8>,
 }
 
+/// A picture of a model.
+#[derive(Clone, Debug)]
+pub(super) enum Image {
+    Pixels(Arc<Decoded>),
+    /// Stays as it is in its file until the loader brings it to the graphics card, for its pixels
+    /// can take ten times as much memory.
+    File(Arc<Ktx2>),
+}
+
+#[derive(Debug)]
+pub(super) struct Ktx2 {
+    pub file: File,
+    /// The same with [`FEW`] pixels on its longest side at most.
+    pub small: OnceLock<Arc<Picture>>,
+}
+
+/// Enough to know the colours in a picture by.
+pub(super) const FEW: u32 = 256;
+
+impl Image {
+    /// Its width and height.
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Pixels(picture) => (picture.width, picture.height),
+            Self::File(image) => image.file.size(),
+        }
+    }
+
+    /// Its colours. Those of a KTX2 file are smaller than it. What cannot be read is grey here, and
+    /// the loader says what is wrong with it.
+    pub fn colors(&self) -> &Picture {
+        match self {
+            Self::Pixels(picture) => picture,
+            Self::File(image) => image.colors(),
+        }
+    }
+}
+
+impl From<Picture> for Image {
+    fn from(picture: Picture) -> Self {
+        Self::Pixels(Arc::new(Decoded::new(picture)))
+    }
+}
+
+impl Ktx2 {
+    pub fn colors(&self) -> &Arc<Picture> {
+        self.small.get_or_init(|| {
+            let read = self.file.pixels(FEW, Kind::Color);
+            let grey = |_| (1, 1, vec![128, 128, 128, 255]);
+            Arc::new(Picture::new(read.unwrap_or_else(grey)))
+        })
+    }
+}
+
 impl Picture {
-    /// Reads a PNG or JPEG file.
+    pub(super) fn new((width, height, rgba): (u32, u32, Vec<u8>)) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    /// The same, or a smaller one if a side is longer than this.
+    pub(super) fn within(&self, most: u32, kind: Kind) -> Cow<'_, Self> {
+        let size = (self.width, self.height);
+        let less = picture_blocks::smaller(size, &self.rgba, most, kind);
+        less.map_or(Cow::Borrowed(self), |less| Cow::Owned(Self::new(less)))
+    }
+
+    /// Reads a PNG, JPEG or KTX2 file.
     pub fn from_file(bytes: &[u8]) -> Result<Self, String> {
         decode_picture(bytes).map_err(|e| format!("the picture {e}"))
     }
@@ -344,8 +414,8 @@ impl Model {
     }
 
     pub(super) fn largest_picture(&self) -> u32 {
-        let sides = self.images.iter().flatten().map(|p| p.width.max(p.height));
-        sides.max().unwrap_or(0)
+        let sizes = self.images.iter().flatten().map(Image::size);
+        sizes.map(|(w, h)| w.max(h)).max().unwrap_or(0)
     }
 
     pub(super) fn largest_buffer(&self) -> u64 {
@@ -477,8 +547,8 @@ impl Model {
         })
     }
 
-    /// Decodes the pictures that a material uses.
-    fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Arc<Decoded>>>, String> {
+    /// Decodes the pictures that a material uses, except for KTX2 files.
+    fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Image>>, String> {
         profiler::zone!("unpack pictures");
         let mut wanted = vec![false; document.images.len()];
         for part in &self.parts {
@@ -490,12 +560,19 @@ impl Model {
         let jobs: Vec<usize> = (0..wanted.len()).filter(|&i| wanted[i]).collect();
         let pictures = threads::each(jobs.len(), |at| {
             let image = &document.images[jobs[at]];
-            decoded(&image.data).map_err(|e| {
+            let picture = if File::is_one(&image.data) {
+                let small = OnceLock::new();
+                let file = File::open(image.data.clone());
+                file.map(|file| Image::File(Arc::new(Ktx2 { file, small })))
+            } else {
+                decoded(&image.data).map(Image::Pixels)
+            };
+            picture.map_err(|e| {
                 let name = image.name.as_deref().or(image.uri.as_deref()).unwrap_or("");
                 format!("image {} {name}: {e}", jobs[at])
             })
         });
-        let mut out: Vec<Option<Arc<Decoded>>> = vec![None; wanted.len()];
+        let mut out: Vec<Option<Image>> = vec![None; wanted.len()];
         for (i, picture) in jobs.into_iter().zip(pictures) {
             out[i] = Some(picture?);
         }
@@ -611,12 +688,15 @@ pub(super) fn decode_picture(bytes: &[u8]) -> Result<Picture, String> {
         decode_png(bytes, &LIMITS).map_err(|e| e.to_string())?
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         decode_jpeg(bytes, &LIMITS).map_err(|e| e.to_string())?
+    } else if File::is_one(bytes) {
+        let file = File::open(bytes.to_vec())?;
+        return file.pixels(u32::MAX, Kind::Color).map(Picture::new);
     } else if bytes.is_empty() {
         return Err("has no data".into());
     } else {
-        return Err("is neither PNG nor JPEG".into());
+        return Err("is neither PNG, JPEG nor KTX2".into());
     };
-    let Image {
+    let Read {
         width,
         height,
         channels,

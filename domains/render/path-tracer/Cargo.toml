@@ -22,6 +22,7 @@ color = { path = "../../../platform/color" }
 foundation = { path = "../../../core/foundation" }
 gpu = { path = "../../../platform/gpu" }
 mediaio = { path = "../../../platform/mediaio" }
+picture-blocks = { path = "../../../platform/picture-blocks" }
 scene = { path = "../../../core/scene" }
 threads = { path = "../../../core/threads" }
 

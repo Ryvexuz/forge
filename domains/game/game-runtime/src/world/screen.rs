@@ -645,6 +645,10 @@ pub(super) fn picture_size(file: &[u8]) -> Option<[u32; 2]> {
     if file.starts_with(b"\x89PNG") {
         return Some([wide(16)?, wide(20)?]);
     }
+    if picture_blocks::File::is_one(file) {
+        let side = |at: usize| Some(u32::from_le_bytes(file.get(at..at + 4)?.try_into().ok()?));
+        return Some([side(20)?, side(24)?]);
+    }
     if !file.starts_with(&[0xff, 0xd8]) {
         return None;
     }
@@ -755,6 +759,9 @@ mod tests {
             0xff, 0xd8, 0xff, 0xe0, 0, 4, 9, 9, 0xff, 0xff, 0xc2, 0, 11, 8, 0, 5, 1, 0,
         ];
         assert_eq!(picture_size(&jpeg), Some([256, 5]));
+        let mut ktx2 = b"\xabKTX 20\xbb\r\n\x1a\n\0\0\0\0\x01\0\0\0".to_vec();
+        ktx2.extend([0, 2, 0, 0, 7, 0, 0, 0]);
+        assert_eq!(picture_size(&ktx2), Some([512, 7]));
         for file in [&png[..20], &jpeg[..14], b"", b"GIF89a"] {
             assert_eq!(picture_size(file), None);
         }

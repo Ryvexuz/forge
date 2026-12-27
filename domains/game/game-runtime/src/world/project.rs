@@ -201,7 +201,7 @@ impl Files {
                 return Ok(size);
             }
         }
-        Err(format!("texture `{name}` is neither PNG nor JPEG"))
+        Err(format!("texture `{name}` is neither PNG, JPEG nor KTX2"))
     }
 
     /// Reads a file that a model names, which has to be an asset of the level too.

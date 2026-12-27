@@ -3,13 +3,11 @@
 //! The model is drawn from many sides into one picture, with its colours and the directions of its
 //! surfaces, so that light falls on the flat picture as on the model. All of it happens on the
 //! processor, away from the renderer.
-use super::decoded::Decoded;
 use super::model::{
-    Geometry, IDENTITY, Model, PackedLook, Part, moved, pack_direction, pack_tangent,
+    Geometry, IDENTITY, Image, Model, PackedLook, Part, moved, pack_direction, pack_tangent,
 };
 use super::{Picture, Rows, Vec3, cross, dot, sub, unit};
 use scene::gltf::{GlbAlphaMode, GlbDiffuseTransmission, GlbMaterial, GlbSampler, GlbTextureInfo};
-use std::sync::Arc;
 
 /// Sides that a model is drawn from: around it, and from how far up, in degrees.
 pub(super) const AROUND: usize = 16;
@@ -179,7 +177,7 @@ impl Model {
             width,
         };
         let pictures: Vec<Option<Shrunk>> = (self.images.iter())
-            .map(|image| image.as_ref().map(|image| Shrunk::new(image)))
+            .map(|image| Some(Shrunk::new(image.as_ref()?.colors())))
             .collect();
         for side in 0..SIDES {
             self.draw_side(side, (center, radius), &pictures, &mut canvas);
@@ -449,7 +447,7 @@ impl Canvas {
         }
     }
 
-    fn pictures(&self, height: usize) -> Vec<Option<Arc<Decoded>>> {
+    fn pictures(&self, height: usize) -> Vec<Option<Image>> {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let srgb = |v: f32| byte(v.max(0.0).sqrt());
         let color = self.color.iter();
@@ -461,11 +459,11 @@ impl Canvas {
         });
         [color.collect(), normal.collect()]
             .map(|rgba| {
-                Some(Arc::new(Decoded::new(Picture {
+                Some(Image::from(Picture {
                     width: self.width as u32,
                     height: height as u32,
                     rgba,
-                })))
+                }))
             })
             .into()
     }

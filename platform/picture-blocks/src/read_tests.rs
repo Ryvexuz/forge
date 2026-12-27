@@ -1,4 +1,5 @@
 use super::*;
+use crate::{File, Kind};
 
 /// Random blocks, each followed by the pixels that Pillow 12.1 reads from them. The 512 of BC7
 /// have every mode with every way to divide a block.
@@ -93,12 +94,15 @@ fn dds_file(size: [u32; 2], name: &[u8; 4], format: Option<u32>) -> Vec<u8> {
     out
 }
 
-fn ktx2_file(size: [u32; 2], format: u32, start: u64) -> Vec<u8> {
+fn ktx2_file(size: [u32; 2], format: u32, start: u64, length: u64) -> Vec<u8> {
     let mut out = vec![0; 104];
+    out[..12].copy_from_slice(b"\xabKTX 20\xbb\r\n\x1a\n");
     out[12..16].copy_from_slice(&format.to_le_bytes());
     out[20..24].copy_from_slice(&size[0].to_le_bytes());
     out[24..28].copy_from_slice(&size[1].to_le_bytes());
+    (out[36], out[40]) = (1, 1);
     out[80..88].copy_from_slice(&start.to_le_bytes());
+    out[88..96].copy_from_slice(&length.to_le_bytes());
     out
 }
 
@@ -107,7 +111,7 @@ fn files_of_both_kinds_are_put_together_from_their_blocks() {
     // 6 by 5 pixels are 2 by 2 blocks, of which some pixels are not in the picture.
     let blocks = &KNOWN[..64];
     let mut one = dds_file([6, 5], b"DX10", Some(98));
-    let mut two = ktx2_file([6, 5], 145, 104);
+    let mut two = ktx2_file([6, 5], 145, 104, 64);
     one.extend(blocks);
     two.extend(blocks);
     let read: Vec<_> = blocks
@@ -116,32 +120,28 @@ fn files_of_both_kinds_are_put_together_from_their_blocks() {
         .iter()
         .map(|it| Blocks::Bc7.read(it))
         .collect();
-    for (file, stored) in [(&one, dds(&one).unwrap()), (&two, ktx2(&two))] {
-        let stored = stored.unwrap();
-        assert_eq!(stored.size, [6, 5]);
-        let mut rows = Vec::new();
-        stored.rows(file, |row| rows.push(row.to_vec())).unwrap();
-        assert_eq!(rows.len(), 5);
-        for (y, row) in rows.iter().enumerate() {
-            assert_eq!(row.len(), 6);
-            for (x, pixel) in row.iter().enumerate() {
-                assert_eq!(
-                    *pixel,
-                    read[y / 4 * 2 + x / 4][y % 4 * 4 + x % 4],
-                    "{x}, {y}"
-                );
-            }
+    let stored = dds(&one).unwrap().unwrap();
+    assert_eq!(stored.size, [6, 5]);
+    let mut rows = Vec::new();
+    stored.rows(&one, |row| rows.push(row.to_vec())).unwrap();
+    assert_eq!(rows.len(), 5);
+    let mut bytes = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), 6);
+        for (x, pixel) in row.iter().enumerate() {
+            let wanted = read[y / 4 * 2 + x / 4][y % 4 * 4 + x % 4];
+            assert_eq!(*pixel, wanted, "{x}, {y}");
+            bytes.extend(wanted.map(|v| (v * 255.0).round() as u8));
         }
     }
+    let two = File::open(two).unwrap();
+    assert_eq!(two.pixels(6, Kind::Numbers).unwrap(), (6, 5, bytes));
     // Without compression.
-    let mut plain = ktx2_file([1, 2], 44, 104);
+    let mut plain = ktx2_file([1, 2], 44, 104, 8);
     plain.extend([255, 0, 0, 255, 0, 0, 255, 0]);
-    let mut rows = Vec::new();
-    let stored = ktx2(&plain).unwrap();
-    stored
-        .rows(&plain, |row| rows.extend(row.to_vec()))
-        .unwrap();
-    assert_eq!(rows, [[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]);
+    let plain = File::open(plain).unwrap();
+    let pixels = plain.pixels(2, Kind::Numbers).unwrap();
+    assert_eq!(pixels, (1, 2, vec![0, 0, 255, 255, 255, 0, 0, 0]));
 }
 
 #[test]
@@ -153,24 +153,22 @@ fn damaged_files_are_refused() {
         let read = dds(file).map(|stored| stored.and_then(|it| it.rows(file, |_| {})));
         assert!(!matches!(read, Some(Ok(()))), "{length} bytes");
     }
-    let mut whole = ktx2_file([8, 8], 133, 104);
+    let mut whole = ktx2_file([8, 8], 133, 104, 32);
     whole.extend([0; 32]);
     for length in 0..whole.len() {
         let file = &whole[..length];
-        assert!(
-            ktx2(file).and_then(|it| it.rows(file, |_| {})).is_err(),
-            "{length} bytes"
-        );
+        assert!(File::open(file.to_vec()).is_err(), "{length} bytes");
     }
     // Sizes and places that cannot be.
     for size in [[0, 8], [u32::MAX, u32::MAX], [40_000, 1]] {
         assert!(dds(&dds_file(size, b"DXT1", None)).unwrap().is_err());
     }
-    let far = ktx2_file([8, 8], 133, u64::MAX);
-    assert!(ktx2(&far).is_err());
-    // Zstandard on top, and BC6H.
-    let mut packed = ktx2_file([8, 8], 133, 104);
-    packed[44] = 2;
-    assert!(ktx2(&packed).is_err());
+    let far = ktx2_file([8, 8], 133, u64::MAX, 32);
+    assert!(File::open(far).is_err());
+    // Zstandard where there is none, and BC6H.
+    whole[44] = 2;
+    whole[96] = 32;
+    let packed = File::open(whole).unwrap();
+    assert!(packed.pixels(8, Kind::Color).is_err());
     assert!(dds(&dds_file([4, 4], b"DX10", Some(95))).unwrap().is_err());
 }

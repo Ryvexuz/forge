@@ -141,25 +141,34 @@ impl File {
     pub(super) fn image(&mut self, width: usize, texels: &[[u8; 4]], filter: u32) {
         let (wide, rows) = (width as u32, (texels.len() / width) as u32);
         let png = mediaio::png::export_rgba_png_bytes(wide, rows, texels.as_flattened()).unwrap();
-        let (from, len, view) = (self.bin.len(), png.len(), self.count);
+        self.image_file(&png, r#""source":0"#, filter);
+    }
+
+    /// The same for a whole file, and how the texture names it.
+    pub(super) fn image_file(&mut self, bytes: &[u8], source: &str, filter: u32) {
+        let (from, len, view) = (self.bin.len(), bytes.len(), self.count);
         write!(
             self.views,
             r#",{{"buffer":0,"byteOffset":{from},"byteLength":{len}}}"#
         )
         .unwrap();
-        self.bin.extend(png);
+        self.bin.extend(bytes);
         // Between levels too, unless it is not filtered at all.
         let small = if filter == 9728 { 9728 } else { 9987 };
         write!(
             self.more,
-            r#","images":[{{"bufferView":{view},"mimeType":"image/png"}}],
+            r#","images":[{{"bufferView":{view}}}],
             "samplers":[{{"magFilter":{filter},"minFilter":{small},"wrapS":33071,"wrapT":33071}}],
-            "textures":[{{"source":0,"sampler":0}}]"#
+            "textures":[{{{source},"sampler":0}}]"#
         )
         .unwrap();
     }
 
     pub(super) fn read(&self) -> Model {
+        self.try_read().expect("a valid file")
+    }
+
+    pub(super) fn try_read(&self) -> Result<Model, String> {
         let (skin, more) = if self.skinned {
             (
                 r#","skin":0},{"name":"a"},{"name":"b""#,
@@ -189,7 +198,6 @@ impl File {
             assert_eq!(uri, "b.bin");
             Ok(self.bin.clone())
         })
-        .expect("a valid file")
     }
 }
 

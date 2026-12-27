@@ -517,6 +517,11 @@ fn color_of(document: &GlbDocument, material: Option<usize>) -> [f32; 4] {
 
 /// The average of a picture in linear light.
 fn average(file: &[u8]) -> Option<[f32; 3]> {
+    if picture_blocks::File::is_one(file) {
+        let file = picture_blocks::File::open(file.to_vec()).ok()?;
+        let (.., rgba) = file.pixels(64, picture_blocks::Kind::Color).ok()?;
+        return average_of(&rgba, 4);
+    }
     let limits = DecodeLimits::standard_4k();
     let image = if file.starts_with(b"\x89PNG") {
         decode_png(file, &limits).ok()?
@@ -530,6 +535,10 @@ fn average(file: &[u8]) -> Option<[f32; 3]> {
         SampleFormat::U16 => image.data.as_chunks::<2>().0.iter().map(|v| v[1]).collect(),
         _ => return None,
     };
+    average_of(&values, channels)
+}
+
+fn average_of(values: &[u8], channels: usize) -> Option<[f32; 3]> {
     let pixels = values.chunks_exact(channels.max(1));
     // A few thousand are enough. The step fits no usual width, so that they are spread.
     let step = (pixels.len() / 4_096).max(1) | 1;
