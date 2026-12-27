@@ -832,6 +832,19 @@ fn dx12_compiler_discovery_honors_choice_and_finds_paired_dlls() {
 }
 
 #[test]
+fn a_dx12_software_adapter_gets_fxc_unless_a_compiler_was_asked_for() {
+    use wgpu::{Backend, DeviceType};
+    let warp = "Microsoft Basic Render Driver";
+    let needs = gpu::dx12_needs_fxc;
+    assert!(needs(Backend::Dx12, DeviceType::Cpu, warp, None));
+    assert!(needs(Backend::Dx12, DeviceType::Cpu, warp, Some("")));
+    assert!(!needs(Backend::Dx12, DeviceType::Cpu, warp, Some("dxc")));
+    let card = "NVIDIA GeForce RTX 4050 Laptop GPU";
+    assert!(!needs(Backend::Dx12, DeviceType::DiscreteGpu, card, None));
+    assert!(!needs(Backend::Vulkan, DeviceType::Cpu, "llvmpipe (LLVM 19.1.1)", None));
+}
+
+#[test]
 fn shared_context_is_reused_across_render_and_compute_subsystems() {
     use gpu::compute_rt::GpuPathTracer;
     use gpu::nedo_compute::{NedoComputeTier, NedoGpuContext};
