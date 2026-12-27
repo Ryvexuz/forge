@@ -330,3 +330,47 @@ fn pictures_that_came_with_a_game_are_only_read() {
     let nothing = Store::new([]).with_given(own.0.clone());
     assert!(!nothing.has_given());
 }
+
+#[test]
+fn the_small_sizes_of_a_picture_can_be_read_alone() {
+    let folder = Folder::new("part");
+    let rgba: Vec<u8> = (0..256 * 128 * 4_u32).map(|at| (at / 7) as u8).collect();
+    let sum = Sum::of(256, 128, Kind::Color, &rgba);
+    let packed = pack(256, 128, &rgba, Kind::Color, Care::Quick);
+    let there = store(&folder);
+    assert_eq!(there.part(sum, |_, _| 0), None);
+    there.put(sum, &packed).unwrap();
+    for less in 0..2 {
+        let (part, size) = there.part(sum, |_, _| less).unwrap();
+        assert_eq!(size, (256, 128));
+        assert_eq!(Some(part), packed.clone().within(256 >> less));
+    }
+    // Too small to be compressed, and more than there are.
+    assert_eq!(there.part(sum, |_, _| 2), None);
+    assert_eq!(there.part(sum, |_, _| 9), None);
+    // Half a file is none.
+    let path = folder.0.join(name(sum));
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+    assert_eq!(store(&folder).part(sum, |_, _| 1), None);
+}
+
+#[test]
+fn what_was_asked_for_goes_last() {
+    let folder = Folder::new("asked");
+    let packed = pack(64, 64, &picture(1), Kind::Color, Care::Quick);
+    let size = (HEAD + packed.bytes()) as u64;
+    let small = Arc::new(Store {
+        room: size * 4,
+        ..Store::new([folder.0.clone()])
+    });
+    let sums: Vec<_> = (0..5).map(|n| Sum::of(64, n, Kind::Color, &[])).collect();
+    for sum in &sums[..4] {
+        small.put(*sum, &packed).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(small.get(sums[0]).is_some());
+    small.put(sums[4], &packed).unwrap();
+    assert!(small.get(sums[0]).is_some(), "the oldest, but in use");
+    assert!(small.get(sums[1]).is_none());
+}

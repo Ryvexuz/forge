@@ -6,7 +6,9 @@ use super::loading::{Coming, ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
 use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task};
+use super::plants::Stand;
 use super::renderer::bind;
+use super::sizes::{self, Gaze, Laid, Lie, Rates};
 use super::texture::half;
 use super::timing::Stamps;
 use super::{Placed, Rows, Vec3};
@@ -86,13 +88,15 @@ pub(super) struct Look {
     /// Its pictures, and how to read them.
     pub wears: Vec<Option<Arc<Shared>>>,
     pub ways: Vec<wgpu::Sampler>,
+    /// How each of them lies on the model.
+    pub lies: Vec<Option<Lie>>,
     pub bound: Bound,
 }
 
 /// The pictures of a material as shaders see them.
 pub(super) struct Bound {
-    /// Which of them were compressed since the model came.
-    pub changed: Vec<bool>,
+    /// How often each of them had changed by then.
+    pub changed: Vec<u32>,
     pub group: wgpu::BindGroup,
     /// For passes that only draw depth.
     pub holes: Option<wgpu::BindGroup>,
@@ -121,6 +125,8 @@ pub(super) struct Shelved {
     pub levels: Vec<Level>,
     /// The pieces of a large one.
     pub fine: Option<Fine>,
+    /// For how large its pictures have to be.
+    pub laid: Laid,
     /// What bounced light meets. Without it light goes through.
     pub traced: Option<Arc<Shape>>,
     pub solids: Vec<Range<usize>>,
@@ -446,6 +452,10 @@ pub(super) struct Models {
     /// What the last picture showed, by [`Placed::key`], when pictures add up.
     known: Option<BTreeMap<u64, Known>>,
     pieces: Pieces,
+    /// Frames since somebody last looked at which sizes of pictures are needed.
+    turns: u32,
+    /// Whether pictures had only the sizes that are needed in the last frame.
+    fits: bool,
 }
 
 /// The triangles of a model that have some of its materials, for bounced light.
@@ -642,6 +652,8 @@ impl Models {
             tailor: Tailor::default(),
             graphs: Graphs::new(),
             known: None,
+            turns: 0,
+            fits: false,
         }
     }
 
@@ -690,6 +702,9 @@ impl Models {
     }
 
     pub(super) fn add(&mut self, mut shelved: Shelved) -> ModelId {
+        if self.loader.pictures_within().is_none() && self.loader.complete() {
+            self.renew();
+        }
         // Pictures may have changed while it was on its way.
         for look in shelved.materials.iter_mut().flatten() {
             self.loader.renew(look);
@@ -711,14 +726,62 @@ impl Models {
 
     /// Whether another image would change some pictures to their compressed ones.
     pub(super) fn has_better_pictures(&self) -> bool {
-        self.coming.is_some() || self.loader.has_better()
+        self.coming.is_some() || self.loader.has_better() || self.turns > 0
+    }
+
+    /// Every few frames, asks for the sizes of pictures that can be seen from here, if the loader
+    /// keeps only those on the card.
+    pub(super) fn look_at(&mut self, placed: &[Placed], stands: &[Stand], gaze: &Gaze) {
+        let Some(budget) = self.loader.pictures_within() else {
+            if std::mem::take(&mut self.fits) && self.loader.complete() {
+                self.renew();
+            }
+            self.turns = 0;
+            return;
+        };
+        self.fits = true;
+        self.turns += 1;
+        if self.turns < sizes::TURNS {
+            return;
+        }
+        self.turns = 0;
+        let note = |model: &Shelved, seen: &[Rates]| {
+            for (look, rates) in model.materials.iter().zip(seen) {
+                let Some(look) = look else { continue };
+                for (worn, lie) in look.wears.iter().zip(&look.lies) {
+                    if let (Some(sizes), Some(lie)) = (worn.as_ref().and_then(|w| w.sizes()), lie) {
+                        sizes.see(rates, *lie);
+                    }
+                }
+            }
+        };
+        for p in placed.iter().filter(|p| p.visible) {
+            if let Some(model) = self.get(p.model) {
+                note(model, &gaze.placed(&model.laid, model, p));
+            }
+        }
+        for stand in stands {
+            for level in stand.levels {
+                if let Some(model) = self.get(level.model) {
+                    note(
+                        model,
+                        &gaze.stands(&model.laid, model.materials.len(), stand),
+                    );
+                }
+            }
+        }
+        self.loader.ask(budget);
     }
 
     /// Lets a picture that was compressed in the background take the place of what is shown so far.
     fn improve(&mut self) {
-        if !self.loader.improve(&mut self.coming) {
-            return;
+        if self.loader.improve(&mut self.coming) {
+            self.renew();
         }
+    }
+
+    /// Shows pictures as they are now.
+    fn renew(&mut self) {
         for model in self.slots.iter_mut().filter_map(|slot| slot.model.as_mut()) {
             for look in model.materials.iter_mut().flatten() {
                 self.loader.renew(look);
@@ -1428,7 +1491,7 @@ impl Models {
     }
 }
 
-fn weights_of<'a>(part: &'a Part, given: &'a [f32]) -> &'a [f32] {
+pub(super) fn weights_of<'a>(part: &'a Part, given: &'a [f32]) -> &'a [f32] {
     if given.is_empty() {
         &part.weights
     } else {

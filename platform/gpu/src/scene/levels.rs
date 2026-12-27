@@ -56,13 +56,18 @@ impl<'a> Sight<'a> {
     /// `height` is that of the picture in pixels, and `hundredths` of one of them is how far
     /// something may stray.
     pub(super) fn new(view: &'a View, height: f32, hundredths: u32) -> Self {
+        Self {
+            view,
+            allowed: hundredths as f32 / 100.0 / Self::pixels(view, height),
+        }
+    }
+
+    /// How many pixels a metre has one metre away.
+    pub(super) fn pixels(view: &View, height: f32) -> f32 {
         let pixels = 0.5 * height / view.tan[1];
         // What `looks_away` says for a parallel view is its height.
         let pixels = if view.parallel { height } else { pixels };
-        Self {
-            view,
-            allowed: hundredths as f32 / 100.0 / pixels.max(1e-6),
-        }
+        pixels.max(1e-6)
     }
 
     pub(super) const fn eye(&self) -> [f32; 3] {

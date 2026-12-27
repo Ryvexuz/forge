@@ -671,3 +671,102 @@ fn pictures_that_came_with_a_game_serve_every_limit() {
     }
     assert_eq!(given.files(), files);
 }
+
+/// Draws from here until every size of a picture that this asks for is there, and once more.
+fn settled(scene: &mut SceneCapture, id: ModelId, away: f32) -> CapturedImage {
+    let from = |scene: &mut SceneCapture| {
+        let env = lit();
+        shot(scene, front(away), &env, &[Placed::new(id, HERE)])
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    from(scene);
+    while scene.renderer().has_better_pictures() {
+        assert!(std::time::Instant::now() < until, "pictures never settle");
+        from(scene);
+    }
+    from(scene)
+}
+
+/// The bytes of a square picture of 16 bytes for each 4 by 4 pixels.
+fn bytes_from(side: u64) -> u64 {
+    let sides = std::iter::successors(Some(side), |side| (*side > 1).then_some(side / 2));
+    sides.map(|side| side.div_ceil(4).pow(2) * 16).sum()
+}
+
+#[test]
+fn pictures_have_the_sizes_that_can_be_seen_and_look_the_same() {
+    let _gpu = serial();
+    let paint = r#"{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0},
+        "normalTexture":{"index":0}}"#;
+    let folder = Folder::new("fit");
+    let models = [
+        wearing(paint, 2048, &painted(2048, stone), 9729),
+        wearing_ktx2(PAINT, &plain_ktx2(1024, &painted(1024, stone))).unwrap(),
+    ];
+    for model in &models {
+        let mut scene = capture(&World::default());
+        let store = folder.hold(&mut scene);
+        scene.renderer_mut().add_model(model).unwrap();
+        store.finish();
+    }
+    for (model, side) in std::iter::zip(&models, [2048, 1024]) {
+        let start = |budget: Option<u64>| {
+            let mut scene = capture(&World::default());
+            folder.hold(&mut scene);
+            let renderer = scene.renderer_mut();
+            renderer.set_stills(false);
+            renderer.fit_pictures(budget.is_some());
+            renderer.set_quality(Quality {
+                picture_room: budget.unwrap_or_default(),
+                ..Quality::HIGH
+            });
+            let id = scene.renderer_mut().add_model(model).unwrap();
+            (scene, id)
+        };
+        let (mut whole, all) = start(None);
+        assert_eq!(whole.renderer().fitted_bytes(), 0);
+        let (mut fitted, id) = start(Some(1 << 30));
+        let kinds = if side == 2048 { 2 } else { 1 };
+        let least = bytes_from(256) * kinds;
+        assert_eq!(fitted.renderer().fitted_bytes(), least);
+        let mut last = 0;
+        for away in [80.0, 12.0, 5.0, 3.0, 2.0, 1.1] {
+            let got = settled(&mut fitted, id, away);
+            let want = shot(&mut whole, front(away), &lit(), &[Placed::new(all, HERE)]);
+            assert_eq!(got.rgba, want.rgba, "{side} from {away} m");
+            let bytes = fitted.renderer().fitted_bytes();
+            assert!(bytes >= last, "{bytes} from {away} m, and {last} before");
+            last = bytes;
+            if away > 50.0 {
+                assert_eq!(bytes, least, "{side} from {away} m");
+            }
+        }
+        assert_eq!(last, bytes_from(side) * kinds, "from close by");
+
+        // What is not needed any more stays for a while, and then goes.
+        settled(&mut fitted, id, 80.0);
+        assert_eq!(fitted.renderer().fitted_bytes(), last);
+        for _ in 0..800 {
+            shot(&mut fitted, front(80.0), &lit(), &[Placed::new(id, HERE)]);
+            if fitted.renderer().fitted_bytes() < last {
+                break;
+            }
+        }
+        settled(&mut fitted, id, 80.0);
+        assert_eq!(fitted.renderer().fitted_bytes(), least);
+
+        // One that stands alone has all of them.
+        assert!(fitted.renderer().fitted_bytes() < last);
+        fitted.renderer_mut().set_stills(true);
+        let got = shot(&mut fitted, front(1.1), &lit(), &[Placed::new(id, HERE)]);
+        let want = shot(&mut whole, front(1.1), &lit(), &[Placed::new(all, HERE)]);
+        assert_eq!(got.rgba, want.rgba, "{side} alone");
+        assert_eq!(fitted.renderer().fitted_bytes(), bytes_from(side) * kinds);
+
+        // They never take more than they may.
+        let budget = bytes_from(512) * kinds;
+        let (mut scene, id) = start(Some(budget));
+        settled(&mut scene, id, 1.1);
+        assert_eq!(scene.renderer().fitted_bytes(), budget);
+    }
+}

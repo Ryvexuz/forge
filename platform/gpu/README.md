@@ -726,6 +726,34 @@ and without compressed pictures, so these differences say little:
 
 The images differ by 0.7 of 255 on average in the Foundry (44.7 dB) and by 0.5 in the wood (43.4 dB).
 
+### Only the sizes that can be seen
+
+`SceneRenderer::fit_pictures`, which games use, keeps only those sizes of model pictures on the card that the view has a
+use for. A model comes with sizes up to 256 pixels. Every eight frames the renderer works out what is needed, and a
+thread reads the rest from the store or the KTX2 file. The card takes 2 MB of it in each frame.
+
+When a model is loaded, its triangles are sorted into patches, up to 24 along its longest side. Each patch knows how
+densely pictures lie on nine tenths of its area, for both sets of coordinates. With the distance to the nearest corner of
+the patch this says how many texels a pixel covers, and with two or more the largest size cannot be seen. So the picture
+is the same to the last bit as with all sizes, at six distances from 1.1 to 80 m, once the sizes are there
+(`pictures_have_the_sizes_that_can_be_seen_and_look_the_same`). What is behind the eye counts too, so turning around
+shows nothing coarse.
+
+`Quality::picture_room` is what they may take: 256 MB for `low`, 512 for `medium`, 1 GB for `high` and 2 for `best`. If
+that is not enough, everything gets coarser by the same step. A size that is no longer needed goes after ten seconds, or
+at once if there is no room.
+
+The Bistro street at 1920 × 1080 with `high`, on a Radeon 740M:
+
+| | All sizes | Those that can be seen |
+|---|---|---|
+| Pictures of models, at three places | 245 MB | 85, 142 and 147 MB |
+| Everything on the card | 842 MB | 682, 739 and 744 MB |
+| GPU | 38.6 to 41.9 ms | 38.2 to 41.8 ms |
+
+Pictures that stand alone, as in tests and in Studio, have all sizes. So have those of ground, decals, particles and
+materials of nodes, and those that are not compressed yet.
+
 ### KTX2 files
 
 Models may bring `.ktx2` pictures, named by `KHR_texture_basisu` in their glTF, and so may everything else that reads a
@@ -748,11 +776,10 @@ loaded: 1024 pixels for `low`, 2048 for `medium`, and no limit above.
 
 | | Colours | When | Large pictures |
 |---|---|---|---|
-| Here | BC7 | In the background while the picture shows | Whole |
+| Here | BC7 | In the background while the picture shows | Only the sizes that can be seen |
 | [Unreal](https://docs.unrealengine.com/4.27/RenderingAndGraphics/Textures/TextureCompressionSettings) | BC1 or BC3, BC7 if asked for | At import | [Only the sizes in view](https://dev.epicgames.com/documentation/en-us/unreal-engine/streaming-virtual-texturing-in-unreal-engine) |
 | [Unity](https://docs.unity3d.com/2023.2/Documentation/Manual/texture-compression-formats.html) | BC1 or BC3, BC7 if asked for | At import | |
 | [Godot](https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/importing_images.html) | BC1 or BC3, BC7 if asked for | At import | |
 
-BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: loading only the sizes
-that are in view, packages that bring their compressed pictures along, and skipping the reading of a PNG or JPEG whose
-compressed picture is there.
+BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: tiles of
+very large pictures, as Unreal has them, and skipping the reading of a PNG or JPEG whose compressed picture is there.

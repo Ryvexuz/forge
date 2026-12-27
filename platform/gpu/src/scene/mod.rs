@@ -75,6 +75,7 @@ mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;
+mod sizes;
 mod sky;
 mod surroundings;
 mod temporal;

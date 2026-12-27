@@ -6,7 +6,7 @@
 use crate::pack::{Care, Kind, Packed, pack};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -381,6 +381,25 @@ impl Store {
         given.or_else(|| self.get_own(sum))
     }
 
+    /// The same without its largest sizes, which are not read either: of a whole picture with this
+    /// width and height, `less` says how many to leave out. Also returns that width and height.
+    #[must_use]
+    pub fn part(
+        self: &Arc<Self>,
+        sum: Sum,
+        less: impl Fn(u32, u32) -> u32,
+    ) -> Option<(Packed, (u32, u32))> {
+        lock(&self.later).asked = Some(Instant::now());
+        lock(&self.wanted).insert(sum);
+        let mut folders = self.given.iter().chain(&self.places);
+        let found = folders.find_map(|folder| read_part(&folder.join(name(sum)), &less));
+        found.or_else(|| {
+            let packed = self.get(sum)?;
+            let size = (packed.width, packed.height);
+            Some((without(packed, less(size.0, size.1))?, size))
+        })
+    }
+
     fn get_own(self: &Arc<Self>, sum: Sum) -> Option<Packed> {
         self.places.iter().find_map(|place| {
             let path = place.join(name(sum));
@@ -420,7 +439,13 @@ impl Store {
     /// bytes that are left.
     fn make_room(&self, folder: &Path) -> u64 {
         let mut all = files(folder);
-        all.sort_by_key(|(_, _, used)| *used);
+        // What somebody asked for may be asked for again, in another size.
+        let wanted: BTreeSet<_> = lock(&self.wanted).iter().map(|sum| name(*sum)).collect();
+        let kept = |path: &Path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.is_some_and(|name| wanted.contains(name))
+        };
+        all.sort_by_key(|(path, _, used)| (kept(path), *used));
         let mut bytes: u64 = all.iter().map(|(_, size, _)| size).sum();
         for (path, size, _) in all {
             if bytes <= self.room / 4 * 3 {
@@ -466,19 +491,83 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn read(file: &[u8]) -> Option<Packed> {
-    let (head, body) = file.split_at_checked(HEAD)?;
-    let number =
-        |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
-    if head[..4] != MARK || number(4) != VERSION {
+/// What a file says of its picture first.
+struct Head {
+    kind: Kind,
+    width: u32,
+    height: u32,
+    good: bool,
+    sum: u64,
+}
+
+impl Head {
+    fn read(head: &[u8]) -> Option<Self> {
+        let number =
+            |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        if head[..4] != MARK || number(4) != VERSION {
+            return None;
+        }
+        let head = Self {
+            kind: *Kind::ALL.get(number(8) as usize)?,
+            width: number(12),
+            height: number(16),
+            good: number(20) == 1,
+            sum: u64::from(number(24)) | u64::from(number(28)) << 32,
+        };
+        // No card takes larger ones.
+        (head.width.max(head.height) <= 1 << 15).then_some(head)
+    }
+}
+
+fn without(packed: Packed, less: u32) -> Option<Packed> {
+    let most = packed.width.max(packed.height) >> less;
+    if less == 0 {
+        Some(packed)
+    } else {
+        packed.within(most.max(1))
+    }
+}
+
+/// The smaller sizes of a picture. Only the length of the file tells whether it is whole, for the sum
+/// is one of all sizes. `None` if it is not there, or if all of it is asked for.
+fn read_part(path: &Path, less: impl Fn(u32, u32) -> u32) -> Option<(Packed, (u32, u32))> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0; HEAD];
+    file.read_exact(&mut head).ok()?;
+    let head = Head::read(&head)?;
+    let sizes: Vec<_> = Packed::sizes(head.kind, head.width, head.height).collect();
+    let size = (head.width, head.height);
+    let less = less(size.0, size.1) as usize;
+    let whole: usize = sizes.iter().map(|(.., bytes)| bytes).sum();
+    let long = file.metadata().ok()?.len();
+    if less == 0 || less >= sizes.len() || long != (HEAD + whole) as u64 {
         return None;
     }
-    let kind = *Kind::ALL.get(number(8) as usize)?;
-    let (width, height) = (number(12), number(16));
-    let good = number(20) == 1;
-    let sum = u64::from(number(24)) | u64::from(number(28)) << 32;
-    // No card takes larger ones.
-    if width.max(height) > 1 << 15 || sum != sum_of(body) {
+    let (skipped, rest) = sizes.split_at(less);
+    let skipped: usize = skipped.iter().map(|(.., bytes)| bytes).sum();
+    file.seek(SeekFrom::Current(skipped as i64)).ok()?;
+    let mut levels = Vec::new();
+    for (.., bytes) in rest {
+        let mut level = vec![0; *bytes];
+        file.read_exact(&mut level).ok()?;
+        levels.push(level);
+    }
+    let (width, height, _) = rest[0];
+    let packed = Packed {
+        kind: head.kind,
+        width,
+        height,
+        good: head.good,
+        levels,
+    };
+    crate::pack::fits(width, height).then_some((packed, size))
+}
+
+fn read(file: &[u8]) -> Option<Packed> {
+    let (head, body) = file.split_at_checked(HEAD)?;
+    let head = Head::read(head)?;
+    let (kind, width, height, good) = (head.kind, head.width, head.height, head.good);
+    if head.sum != sum_of(body) {
         return None;
     }
     let mut rest = body;

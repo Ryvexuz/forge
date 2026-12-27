@@ -124,6 +124,7 @@ impl Show {
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
         profiler::zone!("models and pictures");
         renderer.set_quality(game.quality());
+        renderer.fit_pictures(true);
         self.compress_pictures(&game.project.root, renderer);
         for (name, fault) in self.wardrobe.faults(renderer) {
             self.notes.push(format!("material `{name}`: {fault}"));

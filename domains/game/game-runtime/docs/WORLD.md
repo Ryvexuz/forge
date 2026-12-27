@@ -550,6 +550,7 @@ step is 1/60 s.
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors`, `mist`, and `large-pictures` for those of what is loaded from then on with more than 1024 pixels on a side |
 | `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
+| `pictures fitted` | Pictures of models only have the sizes that can be seen, as in a window, and take as little memory. `pictures whole`, as at first, keeps all sizes. Comes before the first picture |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
 | `picture gate.png after 30` | Plays 30 steps with a picture of each, as in a window, and saves the last. With `temporal` smoothing they add up, while a plain `picture` stands alone |

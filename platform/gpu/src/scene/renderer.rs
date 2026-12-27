@@ -35,6 +35,7 @@ use super::pipelines::{
     Sampling, Stage, source, without,
 };
 use super::plants;
+use super::sizes::Gaze;
 use super::sky::Atmosphere;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::temporal::{Temporal, Turns};
@@ -576,6 +577,8 @@ pub struct SceneRenderer {
     /// Where pictures add up, while they do.
     temporal: Option<Temporal>,
     stills: bool,
+    /// See [`Self::fit_pictures`].
+    fits: bool,
     /// The matrix of each shadow map that is drawn. There are more when more had to be drawn.
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// All lights, which of them each cell of the view needs, and their shadow maps.
@@ -772,6 +775,7 @@ impl SceneRenderer {
             steady: uniform("steady globals", size_of::<Globals>() as u64),
             temporal: None,
             stills: false,
+            fits: false,
             globals_only: bind(
                 device,
                 "globals",
@@ -865,6 +869,8 @@ impl SceneRenderer {
         let sampling = sampling_of(quality, self.stills);
         self.models.pipelines().set_sampling(sampling);
         self.models.loader.limit_pictures(quality.pictures);
+        let fits = self.fits && !self.stills;
+        self.models.loader.fit(fits.then_some(quality.picture_room));
     }
 
     /// Whether every picture stands alone, as those of a [`super::SceneCapture`] do. Then
@@ -983,11 +989,32 @@ impl SceneRenderer {
         self.models.loader.keep_in(store);
     }
 
-    /// Whether pictures were compressed that models do not show yet. They do after a few more
+    /// Has models that come from now on keep only those sizes of their pictures on the graphics card
+    /// that can be seen from where the eye is. The others follow from the disk within some frames
+    /// when it comes closer, and go again when they take room that is needed elsewhere. All of them
+    /// together take no more than [`Quality::picture_room`]: if that is not enough, all pictures get
+    /// coarser. Otherwise, as at first, all sizes are there from the start.
+    ///
+    /// This is for compressed pictures, see [`Self::compress_pictures`]. Others stay whole, as do
+    /// those of ground, decals, particles and materials made of nodes. Pictures that stand alone
+    /// have all sizes too, see [`Self::set_stills`].
+    pub fn fit_pictures(&mut self, fits: bool) {
+        self.fits = fits;
+        self.set_quality(self.quality);
+    }
+
+    /// Whether pictures were compressed or have come in other sizes that models do not show yet, or
+    /// whether such ones may be asked for. They are there after a few more
     /// images, so somebody who only draws when something has changed draws again.
     #[must_use]
     pub fn has_better_pictures(&self) -> bool {
         self.models.has_better_pictures()
+    }
+
+    /// The bytes on the graphics card that [`Self::fit_pictures`] has a say in.
+    #[must_use]
+    pub fn fitted_bytes(&self) -> u64 {
+        self.models.loader.fitted_bytes()
     }
 
     /// Whether some pictures are still being compressed in the background.
@@ -1420,6 +1447,8 @@ impl SceneRenderer {
         let queue = &ctx.queue;
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let sight = Sight::new(&view, size.1 as f32, self.quality.models);
+        let gaze = Gaze::new(&view, size.1 as f32);
+        self.models.look_at(frame.models, frame.stands, &gaze);
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
         if placed.iter().any(|d| d.through)
