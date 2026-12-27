@@ -290,3 +290,43 @@ fn work_waits_for_a_quiet_moment_and_shows_what_it_made() {
     assert_eq!(store.get(other), None);
     assert_eq!(lock(&store.later).bytes, 0);
 }
+
+#[test]
+fn pictures_that_came_with_a_game_are_only_read() {
+    let (given, own) = (Folder::new("given"), Folder::new("own"));
+    let rgba: Vec<u8> = (0..256 * 256_usize)
+        .flat_map(|at| [(at % 256) as u8, (at / 256) as u8, (at / 7) as u8, 255])
+        .collect();
+    let whole = Sum::of(256, 256, Kind::Color, &rgba);
+    let packed = pack(256, 256, &rgba, Kind::Color, Care::Quick);
+    store(&given).put(whole, &packed).unwrap();
+    let broken = Sum::of(4, 4, Kind::Color, &rgba);
+    fs::write(given.0.join(name(broken)), b"half of it").unwrap();
+    let before = files(&given.0);
+
+    let store = Store::new([own.0.clone()]).with_given(given.0.clone());
+    let store = Arc::new(store);
+    assert!(store.has_given());
+    assert_eq!(store.get(whole), Some(packed.clone()));
+    assert_eq!(store.get(broken), None);
+    // The smaller sizes are those that the smaller picture would have.
+    let (width, height, less) = crate::smaller((256, 256), &rgba, 100, Kind::Color).unwrap();
+    let small = store.given_within(whole, 100).unwrap();
+    assert_eq!((small.width, small.height), (width, height));
+    assert_eq!(small, pack(width, height, &less, Kind::Color, Care::Quick));
+    assert_eq!(store.given_within(whole, 256), Some(packed));
+    assert_eq!(store.given_within(whole, 63), None, "too small to compress");
+
+    let (there, missing) = store.wanted();
+    assert_eq!((there.len(), missing), (2, 0));
+    assert!(there.iter().all(|path| path.starts_with(&given.0)));
+    let other = Sum::of(8, 8, Kind::Color, &rgba);
+    assert_eq!(store.get(other), None);
+    assert_eq!(store.wanted().1, 1);
+    store.finish();
+    assert_eq!(files(&given.0), before);
+    assert!(!own.0.exists());
+
+    let nothing = Store::new([]).with_given(own.0.clone());
+    assert!(!nothing.has_given());
+}

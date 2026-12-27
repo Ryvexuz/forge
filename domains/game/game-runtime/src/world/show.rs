@@ -13,8 +13,8 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Adapt, Camera, CloudLayer, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama,
-    Placed, PointLight, Post, SceneRenderer, Surrounded, Tone,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, LoadedModel, ModelId,
+    Panorama, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 use picture_blocks::Store;
@@ -27,8 +27,9 @@ use super::greenery::Greenery;
 use super::marks::Marks;
 use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
+use super::package::PACKED_PICTURES;
 use super::picture::{Lens, Picture};
-use super::project::LoadedLevel;
+use super::project::{LoadedLevel, Project};
 use super::puffs::Puffs;
 
 /// The renderer's daylight in terms of the format's default sun, which has intensity 3.
@@ -149,6 +150,30 @@ impl Show {
             self.level = Some(level.clone());
             return Ok(());
         }
+        self.lay_ground(level, renderer)?;
+        if let Some(cleared) = world.planted.cleared() {
+            self.greenery.clear(cleared, &mut self.notes);
+        }
+        self.follow_ground(game.picture().view.eye, renderer);
+        self.lay_sky(level, renderer)?;
+        self.sync_pictures(level, renderer);
+        self.level = Some(level.clone());
+        Ok(())
+    }
+
+    /// Gives the renderer all pictures of a level but those of its models.
+    fn lay_out(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) -> Result<(), String> {
+        self.lay_ground(level, renderer)?;
+        self.lay_sky(level, renderer)?;
+        self.sync_pictures(level, renderer);
+        Ok(())
+    }
+
+    fn lay_ground(
+        &mut self,
+        level: &LoadedLevel,
+        renderer: &mut SceneRenderer,
+    ) -> Result<(), String> {
         let mut terrain = level.document.terrain.clone();
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
@@ -158,11 +183,10 @@ impl Show {
             let material = level.materials.get(name)?;
             material.laid(|name| file(name).map(GroundPicture::File))
         };
-        self.set_ground(terrain.as_ref(), file, material, renderer)?;
-        if let Some(cleared) = world.planted.cleared() {
-            self.greenery.clear(cleared, &mut self.notes);
-        }
-        self.follow_ground(game.picture().view.eye, renderer);
+        self.set_ground(terrain.as_ref(), file, material, renderer)
+    }
+
+    fn lay_sky(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) -> Result<(), String> {
         let sky = match &level.document.world.sky.texture {
             Some(name) => {
                 let bytes = level.textures.get(name);
@@ -171,10 +195,7 @@ impl Show {
             None => None,
         };
         self.set_sky(sky.map(|bytes| &**bytes), renderer)
-            .map_err(|e| format!("the sky: {e}"))?;
-        self.sync_pictures(level, renderer);
-        self.level = Some(level.clone());
-        Ok(())
+            .map_err(|e| format!("the sky: {e}"))
     }
 
     /// Has the renderer compress the pictures that come from now on, and keeps them for the next
@@ -182,7 +203,7 @@ impl Show {
     /// this user. [`Self::sync`] does this for a game.
     pub fn compress_pictures(&mut self, root: &Path, renderer: &mut SceneRenderer) {
         if self.root.as_deref() != Some(root) {
-            let store = Store::new(picture_folders(root, |key| std::env::var_os(key)));
+            let store = pictures_of(root).with_given(root.join(PACKED_PICTURES));
             renderer.compress_pictures(Some(Arc::new(store)));
             self.root = Some(root.to_path_buf());
         }
@@ -589,6 +610,63 @@ impl Show {
 /// one, such as the pieces it broke into, is one model.
 const fn key_of(entity: EntityId) -> u64 {
     entity.wrapping_add(1)
+}
+
+/// The compressed pictures of the project at `root`, which are made when somebody asks for them.
+fn pictures_of(root: &Path) -> Store {
+    Store::new(picture_folders(root, |key| std::env::var_os(key)))
+}
+
+/// Has every picture of a project compressed that a game may show, and returns the files. This
+/// takes long for those that nobody has seen yet. Fails without a graphics card that reads them.
+pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
+    let ctx = gpu::shared_context().map_err(|e| e.to_string())?;
+    let able = gpu::wgpu::Features::TEXTURE_COMPRESSION_BC;
+    if !ctx.features.contains(able) {
+        return Err("this graphics card does not read compressed pictures".to_owned());
+    }
+    let store = Arc::new(pictures_of(&project.root));
+    let fresh = || -> Result<SceneRenderer, String> {
+        let format = gpu::wgpu::TextureFormat::Rgba8UnormSrgb;
+        let made = SceneRenderer::new(ctx.clone(), format, Detail::Full);
+        let mut renderer = made.map_err(|e| e.to_string())?;
+        renderer.set_quality(Quality {
+            pictures: u32::MAX,
+            ..Quality::HIGH
+        });
+        renderer.compress_pictures(Some(store.clone()));
+        Ok(renderer)
+    };
+    // So much can wait at once, so a second round may find what was left out.
+    let until_all_are_there = |mut ask: Box<dyn FnMut() -> Result<(), String> + '_>| {
+        let mut before = usize::MAX;
+        loop {
+            ask()?;
+            store.finish();
+            let (_, missing) = store.wanted();
+            if missing == 0 || missing >= before {
+                return Ok::<(), String>(());
+            }
+            before = missing;
+        }
+    };
+    let mut models = fresh()?;
+    for name in project.levels.keys() {
+        for level in project.in_all_languages(name)? {
+            for model in level.models.values() {
+                until_all_are_there(Box::new(|| {
+                    let look = gpu::scene::Model::from_document(&model.document);
+                    // The game says what is wrong with it when somebody plays.
+                    if let Ok(Look::Ready(id)) = add_model(look, &mut models) {
+                        models.remove_model(id);
+                    }
+                    Ok(())
+                }))?;
+            }
+            until_all_are_there(Box::new(|| Show::default().lay_out(&level, &mut fresh()?)))?;
+        }
+    }
+    Ok(store.wanted().0)
 }
 
 /// Where the compressed pictures of a project may be, from the environment that `var` reads.

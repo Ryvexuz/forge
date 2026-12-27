@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use game_runtime::world::{
-    PACKAGE_MANIFEST, Package, Player, Project, Source, export, is_package, smoke,
+    Game, GameOptions, PACKAGE_MANIFEST, Package, Player, Project, Show, Source, export,
+    is_package, smoke,
 };
+use gpu::scene::{Quality, SceneCapture};
 
 use crate::support::{Folder, copy_folder, key_and_door};
 
@@ -34,6 +36,7 @@ fn player() -> Player {
     Player {
         program: PathBuf::from(PROGRAM),
         sdl3: None,
+        pictures: false,
     }
 }
 
@@ -113,6 +116,55 @@ fn a_package_has_exactly_the_listed_files_and_runs_elsewhere() {
     );
 }
 
+/// Brings every level to the graphics card and says whether pictures are left to be compressed.
+fn compresses(project: &Project, pictures: u32) -> bool {
+    let mut some = false;
+    for name in project.levels.keys() {
+        let mut capture = SceneCapture::new().unwrap();
+        let level = project.folder.join(format!("{name}.bslevel"));
+        let project = Project::open(&level).unwrap();
+        let mut game = Game::new(project, GameOptions::default()).unwrap();
+        game.set_quality(Quality {
+            pictures,
+            ..Quality::HIGH
+        });
+        let mut show = Show::default();
+        show.sync(&game, capture.renderer_mut()).unwrap();
+        assert_eq!(show.take_notes(), [""; 0], "{name}");
+        some |= capture.renderer().is_compressing();
+    }
+    some
+}
+
+#[test]
+fn a_package_brings_its_pictures_as_graphics_cards_keep_them() {
+    let folder = Folder::new("pictures");
+    let source = folder.0.join("source");
+    copy_folder(&key_and_door(), &source);
+    let project = Project::open(&source.join("levels/gate.bslevel")).unwrap();
+    let player = Player {
+        pictures: true,
+        ..player()
+    };
+    let target = folder.0.join("game");
+    let package = export(&project, &target, "key_and_door", &player).unwrap();
+    let packed = package.paths().filter(|path| path.starts_with("packed/"));
+    if let Some(why) = &package.lacks_pictures {
+        eprintln!("without pictures: {why}");
+        assert_eq!(packed.count(), 0);
+        return;
+    }
+    assert!(packed.count() > 10);
+    package.verify().unwrap();
+    let inside = package.project().unwrap();
+    for most in [u32::MAX, 1024, 256] {
+        assert!(!compresses(&inside, most), "{most}");
+    }
+    assert!(!target.join(".broadsword").exists());
+    fs::remove_dir_all(target.join("packed")).unwrap();
+    assert!(compresses(&inside, u32::MAX), "nothing would be missed");
+}
+
 #[test]
 fn a_failed_export_leaves_nothing_behind() {
     let folder = Folder::new("failed");
@@ -123,6 +175,7 @@ fn a_failed_export_leaves_nothing_behind() {
     let nobody = Player {
         program: source.join("no such program"),
         sdl3: None,
+        pictures: false,
     };
     let error = export(&project, &out.join("game"), "game", &nobody).unwrap_err();
     assert!(error.contains("no such program"), "{error}");

@@ -619,3 +619,55 @@ fn broken_ktx2_files_are_named() {
     let error = scene.renderer_mut().add_model(&model).unwrap_err();
     assert!(error.to_string().contains("image 0"), "{error}");
 }
+
+#[test]
+fn pictures_that_came_with_a_game_serve_every_limit() {
+    let _gpu = serial();
+    let texels = painted(256, stone);
+    let models = [
+        wearing(PAINT, 256, &texels, 9729),
+        wearing_ktx2(PAINT, &plain_ktx2(256, &texels)).unwrap(),
+    ];
+    let given = Folder::new("came-with");
+    let mut scene = capture(&World::default());
+    let store = given.hold(&mut scene);
+    for model in &models {
+        scene.renderer_mut().add_model(model).unwrap();
+    }
+    store.finish();
+    let files = given.files();
+    assert_eq!(files.len(), 2);
+
+    for most in [u32::MAX, 128, 64] {
+        let limited = |scene: &mut SceneCapture| {
+            scene.renderer_mut().set_quality(Quality {
+                pictures: most,
+                ..Quality::HIGH
+            });
+        };
+        for (at, model) in models.iter().enumerate() {
+            let own = Folder::new(&format!("own-{most}-{at}"));
+            let made = Folder::new(&format!("made-{most}-{at}"));
+            // As if it was compressed at that size.
+            let mut scene = capture(&World::default());
+            limited(&mut scene);
+            let store = made.hold(&mut scene);
+            scene.renderer_mut().add_model(model).unwrap();
+            store.finish();
+            let mut scene = capture(&World::default());
+            limited(&mut scene);
+            let _store = made.hold(&mut scene);
+            let want = shown(&mut scene, model);
+
+            let mut scene = capture(&World::default());
+            limited(&mut scene);
+            let store = Arc::new(Store::new([own.0.clone()]).with_given(given.0.clone()));
+            let renderer = scene.renderer_mut();
+            renderer.compress_pictures(Some(store.clone()));
+            assert_eq!(shown(&mut scene, model).rgba, want.rgba, "{most} {at}");
+            assert!(!store.is_busy());
+            assert!(!own.0.exists(), "{most} {at}");
+        }
+    }
+    assert_eq!(given.files(), files);
+}

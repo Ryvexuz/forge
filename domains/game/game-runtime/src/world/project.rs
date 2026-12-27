@@ -1099,18 +1099,26 @@ impl Project {
 
     /// Reads and checks everything that a level can ever need.
     pub fn check(&self, name: &str) -> Result<(), String> {
+        self.in_all_languages(name).map(|_| ())
+    }
+
+    /// A level with everything that it can ever need, and once more for each language that has files
+    /// of its own.
+    pub(super) fn in_all_languages(&self, name: &str) -> Result<Vec<LoadedLevel>, String> {
         let loader = self.loader(name, Arc::new(self.files()), false)?;
         let whole = Loader {
             whole: true,
             ..loader
         };
         let level = whole.run()?;
-        for language in self.languages.with_files() {
+        let others = self.languages.with_files().map(|language| {
             let files = Arc::new(self.files_in(language));
             let read = level.with_files(&files);
-            read.map_err(|e| format!("in {language}: {e}"))?;
-        }
-        Ok(())
+            read.map_err(|e| format!("in {language}: {e}"))
+        });
+        let mut all = others.collect::<Result<Vec<_>, _>>()?;
+        all.insert(0, level);
+        Ok(all)
     }
 
     /// Reads what a level needs to begin and checks each file against the size and hash in the

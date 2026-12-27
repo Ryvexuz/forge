@@ -351,6 +351,7 @@ fn a_package_takes_the_languages_along() {
     let player = Player {
         program: PathBuf::from(env!("CARGO_BIN_EXE_broadsword-game")),
         sdl3: None,
+        pictures: false,
     };
     let target = folder.0.join("out/game");
     let project = Project::open(&level).unwrap();
