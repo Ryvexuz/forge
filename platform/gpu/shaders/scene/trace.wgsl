@@ -1,9 +1,13 @@
 // Rays from the probes through triangles that stand for the scene, and the light where they end.
-struct Node {
-    low: vec3<f32>,
-    first: u32,
-    high: vec3<f32>,
-    count: u32,
+
+// Up to four boxes, the sides of which are counted in steps from one corner, see bounce/tree.rs.
+struct Quad {
+    corner: vec3<f32>,
+    kinds: u32,         // six bits for the step along each axis, three for each box
+    low: vec3<u32>,     // a byte for each box
+    boxes: u32,         // the first of the boxes in them
+    high: vec3<u32>,
+    held: u32,          // the first of what last ones hold
 };
 
 struct Triangle {
@@ -31,9 +35,9 @@ struct Hunt {
 };
 
 @group(1) @binding(0) var<uniform> hunt: Hunt;
-@group(1) @binding(1) var<storage, read> nodes: array<Node>;
+@group(1) @binding(1) var<storage, read> quads: array<Quad>;
 @group(1) @binding(2) var<storage, read> triangles: array<Triangle>;
-@group(1) @binding(3) var<storage, read> top: array<Node>;
+@group(1) @binding(3) var<storage, read> top: array<Quad>;
 @group(1) @binding(4) var<storage, read> things: array<Thing>;
 @group(1) @binding(5) var<storage, read> lamps: array<Light>;
 @group(1) @binding(6) var<storage, read> turns: array<Turn>;
@@ -59,26 +63,45 @@ fn turned_over(dir: vec3<f32>) -> vec3<f32> {
     return 1.0 / select(dir, vec3<f32>(1e-12), abs(dir) < vec3<f32>(1e-12));
 }
 
-// How far a box is along a ray.
-fn box_at(node: Node, start: vec3<f32>, over: vec3<f32>, limit: f32) -> f32 {
-    let a = (node.low - start) * over;
-    let b = (node.high - start) * over;
-    let near = min(a, b);
-    let far = max(a, b);
-    let first = max(max(near.x, near.y), max(near.z, 0.0));
-    let last = min(min(far.x, far.y), min(far.z, limit));
-    return select(NEVER, first, first <= last);
+fn bytes_of(four: u32) -> vec4<f32> {
+    return vec4<f32>((vec4<u32>(four) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u));
 }
 
-// Boxes that rays still have to look into: where the two in one begin, or what a last one holds, and in the upper
-// eight bits how much that is. In registers these would take the room of half of the groups. They are not empty at
-// first, see bounce/mod.rs.
+// How far each of four boxes is along a ray.
+fn boxes_at(quad: Quad, start: vec3<f32>, over: vec3<f32>, limit: f32) -> vec4<f32> {
+    let corner = (quad.corner - start) * over;
+    let size = ((vec3<u32>(quad.kinds) >> vec3<u32>(0u, 6u, 12u)) & vec3<u32>(63u)) + 95u;
+    let step = bitcast<vec3<f32>>(size << vec3<u32>(23u)) * over;
+    let turned = over < vec3<f32>(0.0);
+    let near = select(quad.low, quad.high, turned);
+    let far = select(quad.high, quad.low, turned);
+    let first = max(
+        max(corner.x + bytes_of(near.x) * step.x, corner.y + bytes_of(near.y) * step.y),
+        max(corner.z + bytes_of(near.z) * step.z, vec4<f32>(0.0)),
+    );
+    let last = min(
+        min(corner.x + bytes_of(far.x) * step.x, corner.y + bytes_of(far.y) * step.y),
+        min(corner.z + bytes_of(far.z) * step.z, vec4<f32>(limit)),
+    );
+    // Rounding must not let a ray through between two boxes.
+    return select(vec4<f32>(NEVER), first, first <= last * 1.000001);
+}
+
+// What rays still have to look into: a quad, or what a last box holds, and in the upper eight bits how much that is.
+// In registers these would take the room of half of the groups. They are not empty at first, see bounce/mod.rs.
 var<workgroup> waiting: array<u32, 3904>;  // 61 for each ray of the group
 const BACK: u32 = 0xffffffffu;             // from the boxes of a thing to those around things
+const MORE: u32 = 5u;                      // the kind of a box with boxes in it
 var<private> lane: u32;
 
-fn inside_of(node: Node) -> u32 {
-    return node.first | (node.count << 24u);
+// What is in each of four boxes, in the same way.
+fn insides_of(quad: Quad, kinds: vec4<u32>) -> vec4<u32> {
+    let more = kinds == vec4<u32>(MORE);
+    let boxes = select(vec4<u32>(0u), vec4<u32>(1u), more);
+    let held = select(kinds, vec4<u32>(0u), more);
+    let boxes_before = vec4<u32>(0u, boxes.x, boxes.x + boxes.y, boxes.x + boxes.y + boxes.z);
+    let held_before = vec4<u32>(0u, held.x, held.x + held.y, held.x + held.y + held.z);
+    return select((quad.held + held_before) | (kinds << vec4<u32>(24u)), quad.boxes + boxes_before, more);
 }
 
 // The first triangle along a ray, or with `any` one of them. Boxes around things and those around their
@@ -89,45 +112,42 @@ fn nearest(start: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool) -> Hit {
         return best;
     }
     let over_all = turned_over(dir);
-    if (box_at(top[0], start, over_all, limit) >= NEVER) {
-        return best;
-    }
     var o = start;
     var d = dir;
     var over = over_all;
     // The thing that the ray is in.
     var which = BACK;
-    var at = inside_of(top[0]);
+    var at = 0u;
     var height = 0u;
     loop {
         let first = at & 0xffffffu;
         let count = at >> 24u;
         var next = BACK;
         if (count == 0u) {
-            var a: Node;
-            var b: Node;
+            var quad: Quad;
             if (which == BACK) {
-                a = top[first];
-                b = top[first + 1u];
+                quad = top[first];
             } else {
-                a = nodes[first];
-                b = nodes[first + 1u];
+                quad = quads[first];
             }
-            let to_a = box_at(a, o, over, best.away);
-            let to_b = box_at(b, o, over, best.away);
-            if (min(to_a, to_b) < NEVER) {
-                let second = to_b < to_a;
-                next = select(inside_of(a), inside_of(b), second);
-                if (max(to_a, to_b) < NEVER) {
-                    waiting[height * 64u + lane] = select(inside_of(b), inside_of(a), second);
+            let kinds = (vec4<u32>(quad.kinds) >> vec4<u32>(18u, 21u, 24u, 27u)) & vec4<u32>(7u);
+            let away = select(vec4<f32>(NEVER), boxes_at(quad, o, over, best.away), kinds > vec4<u32>(0u));
+            // Which box it is takes the place of the last two bits. The nearest comes first.
+            var order = (bitcast<vec4<u32>>(away) & vec4<u32>(0xfffffffcu)) | vec4<u32>(0u, 1u, 2u, 3u);
+            order = vec4<u32>(min(order.xy, order.zw), max(order.xy, order.zw));
+            order = vec4<u32>(min(order.x, order.y), max(order.x, order.y), min(order.z, order.w), max(order.z, order.w));
+            order = vec4<u32>(order.x, min(order.y, order.z), max(order.y, order.z), order.w);
+            let hits = dot(select(vec4<u32>(0u), vec4<u32>(1u), away < vec4<f32>(NEVER)), vec4<u32>(1u));
+            if (hits > 0u) {
+                let insides = insides_of(quad, kinds);
+                for (var i = hits - 1u; i > 0u; i = i - 1u) {
+                    waiting[height * 64u + lane] = insides[order[i] & 3u];
                     height = height + 1u;
                 }
+                next = insides[order.x & 3u];
             }
         } else if (which == BACK) {
-            if (count > 1u) {
-                waiting[height * 64u + lane] = (first + 1u) | ((count - 1u) << 24u);
-                height = height + 1u;
-            }
+            // A last box around things holds a single one.
             waiting[height * 64u + lane] = BACK;
             height = height + 1u;
             which = first;

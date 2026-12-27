@@ -3,7 +3,7 @@ use super::super::glows::{self, Panels, Patch, Spot};
 use super::super::levels::Level;
 use super::super::model::{Model, Picture, maps_of, moved, stretch};
 use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
-use super::tree::{Node, Span, grow};
+use super::tree::{DEEPEST, HELD, Quad, Span, around, grow};
 use bytemuck::{Pod, Zeroable};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbTextureInfo, GlbWrap};
@@ -14,8 +14,6 @@ use std::sync::OnceLock;
 const STRAYS: (f32, f32) = (0.02, 0.08);
 /// It has no more triangles than this if any version of the model has fewer.
 const MOST: usize = 40_000;
-/// Triangles in the last boxes of its tree.
-const HELD: usize = 4;
 /// Sides of the pictures that colours are taken from.
 const SMALL: usize = 32;
 
@@ -37,7 +35,9 @@ pub(super) struct Triangle {
 /// Triangles in a tree, in the space of what they are of.
 #[derive(Debug)]
 pub(in super::super) struct Shape {
-    pub(super) nodes: Vec<Node>,
+    pub(super) quads: Vec<Quad>,
+    /// The box around all of it.
+    around: Span,
     pub(super) triangles: Vec<Triangle>,
     /// Lamps for what glows of itself and is small. The triangles themselves are dark then.
     pub(in super::super) glows: Vec<Patch>,
@@ -403,8 +403,8 @@ impl Shape {
     /// `materials` has one for each triangle, or none.
     fn with(triangles: &[Triangle], materials: &[u32]) -> Option<Self> {
         let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
-        let (nodes, order) = grow(&spans, HELD);
-        if nodes.is_empty() {
+        let (quads, order) = grow(&spans, HELD, DEEPEST[0]);
+        if quads.is_empty() {
             return None;
         }
         let shining: Vec<usize> = (0..triangles.len())
@@ -419,7 +419,8 @@ impl Shape {
             own[*i].glow = 0;
         }
         Some(Self {
-            nodes,
+            quads,
+            around: around(&spans),
             triangles: order.iter().map(|i| own[*i as usize]).collect(),
             glow: match shining.is_empty() {
                 true => Vec::new(),
@@ -436,22 +437,21 @@ impl Shape {
 
     /// The box around it where `rows` put it.
     pub(in super::super) fn span(&self, rows: &Rows) -> Span {
-        self.span_of(0, rows)
+        placed(self.around, rows)
     }
+}
 
-    /// The same for what is in one of its boxes.
-    pub(super) fn span_of(&self, node: u32, rows: &Rows) -> Span {
-        let Node { low, high, .. } = self.nodes[node as usize];
-        let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
-        let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
-        let half = super::super::model::turned_box(rows, half);
-        // Flat things have a box all the same.
-        let half = half.map(|v| v + 1e-4 + 1e-6 * stretch(rows));
-        [
-            std::array::from_fn(|k| center[k] - half[k]),
-            std::array::from_fn(|k| center[k] + half[k]),
-        ]
-    }
+/// The box around a box where `rows` put it.
+pub(super) fn placed([low, high]: Span, rows: &Rows) -> Span {
+    let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
+    let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
+    let half = super::super::model::turned_box(rows, half);
+    // Flat things have a box all the same.
+    let half = half.map(|v| v + 1e-4 + 1e-6 * stretch(rows));
+    [
+        std::array::from_fn(|k| center[k] - half[k]),
+        std::array::from_fn(|k| center[k] + half[k]),
+    ]
 }
 
 impl Triangle {

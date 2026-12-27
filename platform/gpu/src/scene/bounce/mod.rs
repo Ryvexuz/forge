@@ -20,7 +20,7 @@ use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use tree::{NAMES, Node, Span, grow, surface};
+use tree::{DEEPEST, NAMES, Quad, Span, grow, inside_after, surface};
 
 /// Probes along each side of a grid, powers of two, as in probes.wgsl.
 const CELLS: [i32; 3] = [16, 8, 16];
@@ -555,7 +555,7 @@ impl Before {
 
 /// Things in the tree of things, each with where it is placed and its box. A long one is there as several
 /// branches of its own tree: a street has fronts and gutters from one end to the other, and a ray would have to go
-/// into all of them. The largest boxes are divided first. Each branch is one of these things and a node of it.
+/// into all of them. The largest boxes are divided first. Each branch is one of these things and what is in it, as in [`Quad::parts`].
 fn branches(things: &[(&Shape, &Rows, Span)], more: usize) -> Vec<(usize, u32, Span)> {
     let mut all: Vec<_> = (things.iter().enumerate())
         .map(|(thing, (.., span))| (thing, 0, *span))
@@ -565,20 +565,25 @@ fn branches(things: &[(&Shape, &Rows, Span)], more: usize) -> Vec<(usize, u32, S
     let mut largest: BinaryHeap<(u32, usize)> = (all.iter().enumerate())
         .map(|(at, (.., span))| (size(*span), at))
         .collect();
-    while all.len() < things.len() + more
+    // Each turn takes one away and adds up to four.
+    while all.len() + 3 <= things.len() + more
         && let Some((_, at)) = largest.pop()
     {
-        let (thing, node, _) = all[at];
-        let (shape, rows, _) = things[thing];
-        let Node { first, count, .. } = shape.nodes[node as usize];
-        if count > 0 {
+        let (thing, inside, _) = all[at];
+        if inside >> 24 > 0 {
             continue;
         }
-        let [one, other] = [first, first + 1].map(|n| (thing, n, shape.span_of(n, rows)));
-        all[at] = one;
-        all.push(other);
-        largest.push((size(one.2), at));
-        largest.push((size(other.2), all.len() - 1));
+        let (shape, rows, _) = things[thing];
+        for (i, (inside, span)) in shape.quads[inside as usize].parts().enumerate() {
+            let part = (thing, inside, shape::placed(span, rows));
+            let at = if i == 0 { at } else { all.len() };
+            if i == 0 {
+                all[at] = part;
+            } else {
+                all.push(part);
+            }
+            largest.push((size(part.2), at));
+        }
     }
     all
 }
@@ -591,7 +596,7 @@ struct Kept {
 
 /// The shapes that rays run through, each once however often it is placed.
 struct Pool {
-    nodes: wgpu::Buffer,
+    quads: wgpu::Buffer,
     triangles: wgpu::Buffer,
     /// Taken and all there is of each.
     used: [u64; 2],
@@ -616,7 +621,7 @@ impl Pool {
     fn new(ctx: &GpuContext) -> Self {
         let device = &ctx.device;
         Self {
-            nodes: storage(device, "nodes of shapes", 0),
+            quads: storage(device, "boxes of shapes", 0),
             triangles: storage(device, "triangles of shapes", 0),
             used: [0; 2],
             kept: BTreeMap::new(),
@@ -624,13 +629,13 @@ impl Pool {
                 .limits
                 .max_storage_buffer_binding_size
                 .min(ctx.limits.max_buffer_size)
-                .min(NAMES * size_of::<Node>() as u64),
+                .min(NAMES * size_of::<Quad>() as u64),
         }
     }
 
     fn bytes(shape: &Shape) -> [u64; 2] {
         [
-            size_of_val(&shape.nodes[..]) as u64,
+            size_of_val(&shape.quads[..]) as u64,
             size_of_val(&shape.triangles[..]) as u64,
         ]
     }
@@ -638,16 +643,12 @@ impl Pool {
     fn put(&mut self, queue: &wgpu::Queue, shape: &Arc<Shape>) {
         let size = Self::bytes(shape);
         let from = [
-            (self.used[0] / size_of::<Node>() as u64) as u32,
+            (self.used[0] / size_of::<Quad>() as u64) as u32,
             (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
         ];
         // Among all others they begin elsewhere.
-        let nodes = shape.nodes.iter().map(|node| Node {
-            first: node.first + from[usize::from(node.count > 0)],
-            ..*node
-        });
-        let nodes: Vec<Node> = nodes.collect();
-        queue.write_buffer(&self.nodes, self.used[0], cast_slice(&nodes));
+        let quads: Vec<Quad> = shape.quads.iter().map(|quad| quad.after(from)).collect();
+        queue.write_buffer(&self.quads, self.used[0], cast_slice(&quads));
         queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
         let shape = shape.clone();
         self.kept.insert(name_of(&shape), Kept { shape, from });
@@ -672,7 +673,7 @@ impl Pool {
             let size = Self::bytes(shape);
             need = std::array::from_fn(|k| need[k] + size[k]);
         }
-        let room = [self.nodes.size(), self.triangles.size()];
+        let room = [self.quads.size(), self.triangles.size()];
         if (0..2).all(|k| need[k] <= room[k]) {
             for shape in missing.into_values() {
                 self.put(&ctx.queue, shape);
@@ -694,7 +695,7 @@ impl Pool {
             }
         }
         let with_more = |size: u64| (size + size / 2).max(1 << 16).min(self.limit) / 256 * 256;
-        self.nodes = storage(&ctx.device, "nodes of shapes", with_more(size[0]));
+        self.quads = storage(&ctx.device, "boxes of shapes", with_more(size[0]));
         self.triangles = storage(&ctx.device, "triangles of shapes", with_more(size[1]));
         for shape in list {
             self.put(&ctx.queue, shape);
@@ -1129,17 +1130,16 @@ impl Works {
         if !same || renewed {
             let all = branches(&solid, BRANCHES);
             let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
-            let (nodes, order) = grow(&spans, 1);
+            let (quads, order) = grow(&spans, 1, DEEPEST[1]);
             let sorted = order.iter().map(|i| {
-                let (thing, node, _) = all[*i as usize];
-                let root = solid[thing].0.nodes[node as usize].inside(from[thing]);
+                let (thing, inside, _) = all[*i as usize];
                 Thing {
-                    root,
+                    root: inside_after(inside, from[thing]),
                     ..rows[thing]
                 }
             });
             let sorted: Vec<Thing> = sorted.collect();
-            renewed |= write(&mut self.top, "tree of things", cast_slice(&nodes));
+            renewed |= write(&mut self.top, "tree of things", cast_slice(&quads));
             renewed |= write(&mut self.things, "things", cast_slice(&sorted));
         }
         ctx.queue.write_buffer(&self.hunt, 0, bytes_of(&hunt));
@@ -1157,7 +1157,7 @@ impl Works {
                 &self.trace_layout,
                 &[
                     self.hunt.as_entire_binding(),
-                    self.pool.nodes.as_entire_binding(),
+                    self.pool.quads.as_entire_binding(),
                     self.pool.triangles.as_entire_binding(),
                     self.top.as_entire_binding(),
                     self.things.as_entire_binding(),
@@ -1540,13 +1540,13 @@ mod tests {
         assert_eq!(all.len(), 39);
         // Each triangle is in one of the branches of its thing, which hold no more than they have to.
         let mut held = vec![0; 9];
-        for (thing, node, span) in &all {
-            let mut open = vec![*node];
-            while let Some(at) = open.pop() {
-                let node = &placed[*thing].0.nodes[at as usize];
-                held[*thing] += node.count;
-                if node.count == 0 {
-                    open.extend([node.first, node.first + 1]);
+        for (thing, inside, span) in &all {
+            let mut open = vec![*inside];
+            while let Some(inside) = open.pop() {
+                held[*thing] += inside >> 24;
+                if inside >> 24 == 0 {
+                    let quad = &placed[*thing].0.quads[inside as usize];
+                    open.extend(quad.parts().map(|(inside, _)| inside));
                 }
             }
             let long = span[1][2] - span[0][2];
@@ -1555,11 +1555,7 @@ mod tests {
         assert_eq!(held, [400, 1, 1, 1, 1, 1, 1, 1, 1]);
         // Nothing is left to divide in the end.
         let whole = branches(&placed, 10_000);
-        assert!(
-            whole
-                .iter()
-                .all(|(thing, node, _)| { placed[*thing].0.nodes[*node as usize].count > 0 })
-        );
+        assert!(whole.iter().all(|(_, inside, _)| inside >> 24 > 0));
     }
 
     #[test]
