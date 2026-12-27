@@ -1,19 +1,23 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
 use super::super::glows::{self, Panels, Patch, Spot};
 use super::super::levels::Level;
-use super::super::model::{Model, Picture, maps_of, moved, stretch};
+use super::super::model::{Model, Picture, after, maps_of, moved, stretch};
 use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
-use super::tree::{Node, Span, grow};
+use super::back;
+use super::tree::{Node, Span, grow, parted};
 use bytemuck::{Pod, Zeroable};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbTextureInfo, GlbWrap};
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// How far it may stray from the model: as a part of its radius, and in metres.
 const STRAYS: (f32, f32) = (0.02, 0.08);
-/// It has no more triangles than this if any version of the model has fewer.
+/// With more triangles than this it is in several pieces, each of what is close together, so that the card can do
+/// without those far away.
 const MOST: usize = 40_000;
+/// All pieces of a model have no more triangles than this if any version of the model has fewer.
+const MOST_IN_ALL: usize = 800_000;
 /// Triangles in the last boxes of its tree.
 const HELD: usize = 4;
 /// Sides of the pictures that colours are taken from.
@@ -47,6 +51,28 @@ pub(in super::super) struct Shape {
     glow: Vec<u32>,
     /// Which material of the model each triangle has. Empty for what is not a model.
     materials: Vec<u32>,
+}
+
+/// A part of a [`Body`].
+#[derive(Debug)]
+pub(in super::super) struct Limb {
+    pub shape: Arc<Shape>,
+    pub hangs: Option<Hangs>,
+}
+
+/// What moves a part of a model, such as a lantern in the wind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in super::super) struct Hangs {
+    joint: u32,
+    /// Undoes what the joint does at rest, which is where the part has its triangles.
+    back: Rows,
+}
+
+/// All of a model, as rays see it.
+#[derive(Debug)]
+pub(in super::super) struct Body {
+    /// The first of all that hang on the same has the lamps for them.
+    pub limbs: Vec<Limb>,
     /// What each material looks like on the whole, once somebody asked.
     tones: OnceLock<Vec<Average>>,
 }
@@ -175,14 +201,16 @@ impl Small {
     }
 }
 
-impl Shape {
-    /// `None` when there is nothing that light could fall on, or when it bends.
+impl Body {
+    /// Without what hangs on several joints at once, which bends. `None` when there is nothing else that light
+    /// could fall on.
     pub(in super::super) fn of_model(
         model: &Model,
         indices: &[u32],
         levels: &[Level],
     ) -> Option<Self> {
-        if !model.skin.is_empty() || model.flat {
+        // What a figure carries is not worth it without the figure.
+        if model.flat || model.parts.iter().all(|part| part.skinned) {
             return None;
         }
         let most = (STRAYS.0 * model.bounds().1).min(STRAYS.1);
@@ -191,16 +219,30 @@ impl Shape {
             parts.sum::<usize>() / 3
         };
         let level = (levels.iter().rev().find(|level| level.error <= most))
-            .filter(|level| count(level) <= MOST)
+            .filter(|level| count(level) <= MOST_IN_ALL)
             .or_else(|| {
-                let many = model.indices.len() / 3 > MOST;
-                let fewer = levels.iter().find(|level| count(level) <= MOST);
+                let many = model.indices.len() / 3 > MOST_IN_ALL;
+                let fewer = levels.iter().find(|level| count(level) <= MOST_IN_ALL);
                 fewer.filter(|_| many).or(levels.last().filter(|_| many))
             });
 
         let mut small: Vec<Option<Small>> = model.images.iter().map(|_| None).collect();
-        let (mut triangles, mut materials) = (Vec::new(), Vec::new());
+        let mut limbs = Sorted::new();
         for (at, part) in model.parts.iter().enumerate() {
+            let hangs = match &part.geometry.joints[..] {
+                _ if !part.skinned => None,
+                [(joint, ..)] => {
+                    let Some(back) = back(&model.rest[*joint as usize]) else {
+                        continue;
+                    };
+                    Some(Hangs {
+                        joint: *joint,
+                        back,
+                    })
+                }
+                _ => continue,
+            };
+            let place = hangs.map_or(&part.transform, |h| &model.rest[h.joint as usize]);
             let material = &model.materials[part.material];
             let through = material.transmission.is_some_and(|t| t.factor > 0.5);
             if material.alpha_mode == GlbAlphaMode::Blend || through {
@@ -242,9 +284,9 @@ impl Shape {
                 .emissive_factor
                 .map(|v| v * material.emissive_strength);
             let cut = material.alpha_mode == GlbAlphaMode::Mask;
+            let (triangles, materials) = heap(&mut limbs, hangs);
             for corners in own.as_chunks::<3>().0 {
-                let [a, b, c] =
-                    corners.map(|i| moved(&part.transform, model.positions[i as usize]));
+                let [a, b, c] = corners.map(|i| moved(place, model.positions[i as usize]));
                 let across = cross(sub(b, a), sub(c, a));
                 let area = dot(across, across);
                 if area.is_nan() || area <= 0.0 {
@@ -273,20 +315,7 @@ impl Shape {
                 materials.push(part.material as u32);
             }
         }
-        Self::with(&triangles, &materials)
-    }
-
-    /// What a triangle gives, even if it has a lamp for that.
-    fn glow_of(&self, triangle: usize) -> u32 {
-        self.glow.get(triangle).copied().unwrap_or(0)
-    }
-
-    /// Lamps for all of it, each as bright as one, whatever its size.
-    pub(in super::super) fn evenly(&self) -> &[Patch] {
-        self.evenly.get_or_init(|| {
-            let spots: Vec<Spot> = self.triangles.iter().map(|t| t.spot([1.0; 3])).collect();
-            glows::patches(&spots, false).all
-        })
+        Self::with(&limbs)
     }
 
     /// The triangles with some of the materials. With `sides` they are white and do not glow, so
@@ -296,13 +325,20 @@ impl Shape {
         which: impl Fn(u32) -> bool,
         sides: Option<Sides>,
     ) -> Option<Self> {
-        let all = (0..self.triangles.len()).zip(&self.materials);
-        let (triangles, materials): (Vec<Triangle>, Vec<u32>) = all
-            .filter(|(_, material)| which(**material))
-            .map(|(at, material)| {
+        let mut limbs = Sorted::new();
+        for Limb {
+            shape: piece,
+            hangs,
+        } in &self.limbs
+        {
+            let (triangles, materials) = heap(&mut limbs, *hangs);
+            for (at, material) in piece.materials.iter().enumerate() {
+                if !which(*material) {
+                    continue;
+                }
                 let triangle = Triangle {
-                    glow: self.glow_of(at),
-                    ..self.triangles[at]
+                    glow: piece.glow_of(at),
+                    ..piece.triangles[at]
                 };
                 let white = |sides| Triangle {
                     color: pack_color([1.0; 3], 1.0),
@@ -314,21 +350,26 @@ impl Shape {
                     },
                     ..triangle
                 };
-                (sides.map_or(triangle, white), *material)
-            })
-            .unzip();
-        Self::with(&triangles, &materials)
+                triangles.push(sides.map_or(triangle, white));
+                materials.push(*material);
+            }
+        }
+        Self::with(&limbs)
     }
 
     /// What one of its materials looks like on the whole.
     pub(in super::super) fn tone(&self, material: u32) -> Average {
         let tones = self.tones.get_or_init(|| {
-            let count = self.materials.iter().max().map_or(0, |most| most + 1);
+            let all = self.limbs.iter().flat_map(|Limb { shape: piece, .. }| {
+                let own = piece.triangles.iter().zip(&piece.materials);
+                own.enumerate().map(move |(at, own)| (piece, at, own))
+            });
+            let count = all.clone().map(|(.., (_, m))| m + 1).max().unwrap_or(0);
             let mut sums = vec![([0.0; 3], [0.0; 3], 0.0); count as usize];
-            for (at, (t, material)) in self.triangles.iter().zip(&self.materials).enumerate() {
+            for (piece, at, (t, material)) in all {
                 let across = cross(sub(t.b, t.a), sub(t.c, t.a));
                 let area = dot(across, across).sqrt();
-                let (own, light) = (unpack_color(t.color), unpack_light(self.glow_of(at)));
+                let (own, light) = (unpack_color(t.color), unpack_light(piece.glow_of(at)));
                 let (color, glow, sum) = &mut sums[*material as usize];
                 *color = std::array::from_fn(|k| color[k] + own[k] * area);
                 *glow = std::array::from_fn(|k| glow[k] + light[k] * area);
@@ -345,6 +386,100 @@ impl Shape {
             sums.into_iter().map(of).collect()
         });
         tones.get(material as usize).copied().unwrap_or_default()
+    }
+
+    fn with(sorted: &Sorted) -> Option<Self> {
+        let mut limbs = Vec::new();
+        for (hangs, (triangles, materials)) in sorted {
+            let (own, glow, mut lamps) = with_lamps(triangles);
+            let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
+            for list in parted(&spans, MOST) {
+                let Some(part) = Shape::of_list(&own, &glow, materials, &list) else {
+                    continue;
+                };
+                limbs.push(Limb {
+                    shape: Arc::new(Shape {
+                        glows: std::mem::take(&mut lamps),
+                        ..part
+                    }),
+                    hangs: *hangs,
+                });
+            }
+        }
+        (!limbs.is_empty()).then(|| Self {
+            limbs,
+            tones: OnceLock::new(),
+        })
+    }
+}
+
+impl Limb {
+    /// Where it is on a model with these joints. The second is the same in steps of a few centimetres, so that light
+    /// does not have to be found anew all the time while something sways.
+    pub(in super::super) fn places(&self, model: &Rows, joints: &[Rows]) -> [Rows; 2] {
+        let now = |h: Hangs| Some(after(joints.get(h.joint as usize)?, &h.back));
+        let Some(joint) = &self.hangs.and_then(now) else {
+            return [*model; 2];
+        };
+        let Node { low, high, .. } = self.shape.nodes[0];
+        let middle: Vec3 = std::array::from_fn(|k| 0.5 * (low[k] + high[k]));
+        let round = |v: f32, steps: f32| (v * steps).round() / steps;
+        let mut steady = joint.map(|row| row.map(|v| round(v, 64.0)));
+        let there = moved(joint, middle);
+        for (row, there) in steady.iter_mut().zip(there) {
+            row[3] = round(there, 16.0) - dot([row[0], row[1], row[2]], middle);
+        }
+        [after(model, joint), after(model, &steady)]
+    }
+}
+
+/// Triangles with the material of each.
+type Heap = (Vec<Triangle>, Vec<u32>);
+
+/// Heaps of triangles by what moves them.
+type Sorted = Vec<(Option<Hangs>, Heap)>;
+
+fn heap(sorted: &mut Sorted, hangs: Option<Hangs>) -> &mut Heap {
+    let known = sorted.iter().position(|(other, _)| *other == hangs);
+    let at = known.unwrap_or_else(|| {
+        sorted.push((hangs, Heap::default()));
+        sorted.len() - 1
+    });
+    &mut sorted[at].1
+}
+
+/// The triangles without the glow of those that have lamps, what each of them gives with that if any does, and
+/// the lamps.
+fn with_lamps(triangles: &[Triangle]) -> (Vec<Triangle>, Vec<u32>, Vec<Patch>) {
+    let mut own = triangles.to_vec();
+    let shining: Vec<usize> = (0..triangles.len())
+        .filter(|i| triangles[*i].glow != 0)
+        .collect();
+    if shining.is_empty() {
+        return (own, Vec::new(), Vec::new());
+    }
+    let spots: Vec<Spot> = (shining.iter())
+        .map(|i| triangles[*i].spot(unpack_light(triangles[*i].glow)))
+        .collect();
+    let Panels { all, covered, .. } = glows::patches(&spots, true);
+    for (i, _) in shining.iter().zip(covered).filter(|(_, covered)| *covered) {
+        own[*i].glow = 0;
+    }
+    (own, triangles.iter().map(|t| t.glow).collect(), all)
+}
+
+impl Shape {
+    /// What a triangle gives, even if it has a lamp for that.
+    fn glow_of(&self, triangle: usize) -> u32 {
+        self.glow.get(triangle).copied().unwrap_or(0)
+    }
+
+    /// Lamps for all of it, each as bright as one, whatever its size.
+    pub(in super::super) fn evenly(&self) -> &[Patch] {
+        self.evenly.get_or_init(|| {
+            let spots: Vec<Spot> = self.triangles.iter().map(|t| t.spot([1.0; 3])).collect();
+            glows::patches(&spots, false).all
+        })
     }
 
     /// White, for its materials to colour. The back of a triangle counts as the inside of something.
@@ -397,40 +532,35 @@ impl Shape {
     }
 
     pub(super) fn new(triangles: &[Triangle]) -> Option<Self> {
-        Self::with(triangles, &[])
+        let (own, glow, glows) = with_lamps(triangles);
+        let all: Vec<u32> = (0..own.len() as u32).collect();
+        let shape = Self::of_list(&own, &glow, &[], &all)?;
+        Some(Self { glows, ..shape })
     }
 
-    /// `materials` has one for each triangle, or none.
-    fn with(triangles: &[Triangle], materials: &[u32]) -> Option<Self> {
-        let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
+    /// Those of the triangles that are in the list. `glow` and `materials` have one for each triangle, or none.
+    fn of_list(
+        triangles: &[Triangle],
+        glow: &[u32],
+        materials: &[u32],
+        list: &[u32],
+    ) -> Option<Self> {
+        let spans: Vec<Span> = (list.iter())
+            .map(|i| triangles[*i as usize].span())
+            .collect();
         let (nodes, order) = grow(&spans, HELD);
-        if nodes.is_empty() {
-            return None;
-        }
-        let shining: Vec<usize> = (0..triangles.len())
-            .filter(|i| triangles[*i].glow != 0)
-            .collect();
-        let spots: Vec<Spot> = (shining.iter())
-            .map(|i| triangles[*i].spot(unpack_light(triangles[*i].glow)))
-            .collect();
-        let Panels { all, covered, .. } = glows::patches(&spots, true);
-        let mut own = triangles.to_vec();
-        for (i, _) in shining.iter().zip(covered).filter(|(_, covered)| *covered) {
-            own[*i].glow = 0;
-        }
-        Some(Self {
+        let of = |i: &u32| list[*i as usize] as usize;
+        let pick = |from: &[u32]| -> Vec<u32> {
+            let all = order.iter().map(of);
+            all.filter_map(|i| from.get(i).copied()).collect()
+        };
+        (!nodes.is_empty()).then(|| Self {
             nodes,
-            triangles: order.iter().map(|i| own[*i as usize]).collect(),
-            glow: match shining.is_empty() {
-                true => Vec::new(),
-                false => order.iter().map(|i| triangles[*i as usize].glow).collect(),
-            },
-            glows: all,
+            triangles: order.iter().map(|i| triangles[of(i)]).collect(),
+            glows: Vec::new(),
             evenly: OnceLock::new(),
-            materials: (order.iter())
-                .filter_map(|i| materials.get(*i as usize).copied())
-                .collect(),
-            tones: OnceLock::new(),
+            glow: pick(glow),
+            materials: pick(materials),
         })
     }
 
@@ -496,6 +626,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_large_model_is_in_pieces_that_know_what_they_were() {
+        // A street of tiles, some of which glow, in two materials.
+        let count = 2 * MOST + 6;
+        let tile = |i: usize| {
+            let x = (i / 40) as f32;
+            let z = (i % 40) as f32 * 0.2;
+            Triangle {
+                a: [x, 0.0, z],
+                color: pack_color([0.5, 0.25, 0.125], 1.0),
+                b: [x, 0.0, z + 0.2],
+                glow: if i % 4000 == 0 {
+                    pack_light([8.0; 3])
+                } else {
+                    0
+                },
+                c: [x + 0.2, 0.0, z],
+                both: 0,
+            }
+        };
+        let triangles: Vec<Triangle> = (0..count).map(tile).collect();
+        let materials: Vec<u32> = (0..count).map(|i| (i % 2) as u32).collect();
+        let body = Body::with(&vec![(None, (triangles, materials))]).unwrap();
+        let shapes = |body: &Body| -> Vec<Arc<Shape>> {
+            body.limbs.iter().map(|limb| limb.shape.clone()).collect()
+        };
+        let pieces = shapes(&body);
+        assert_eq!(pieces.len(), 4);
+        let held: usize = pieces.iter().map(|p| p.triangles.len()).sum();
+        assert_eq!(held, count);
+        for piece in &pieces {
+            let Node { low, high, .. } = piece.nodes[0];
+            assert!(high[0] - low[0] < 0.3 * (count / 40) as f32);
+        }
+        let lamps: usize = pieces.iter().map(|p| p.glows.len()).sum();
+        assert_eq!(lamps, count.div_ceil(4000));
+        // What glows has a lamp and is dark for rays, and is still known to glow.
+        let dark = |p: &Arc<Shape>| p.triangles.iter().all(|t| t.glow == 0);
+        assert!(pieces.iter().all(dark));
+        assert!(body.tone(0).glow[0] > 0.0 && body.tone(1).glow == [0.0; 3]);
+        assert!((body.tone(1).color[0] - 0.5).abs() < 0.01);
+        let one = body.only(|material| material == 1, None).unwrap();
+        let held: usize = shapes(&one).iter().map(|p| p.triangles.len()).sum();
+        assert_eq!(held, count / 2);
+        assert!(body.only(|material| material == 7, None).is_none());
+    }
+
+    #[test]
+    fn what_sways_is_where_its_joint_puts_it() {
+        let corner = |x: f32, z: f32| [100.0 + x, 3.0, z];
+        let triangle = Triangle {
+            a: corner(0.0, 0.0),
+            color: 0,
+            b: corner(0.0, 1.0),
+            glow: 0,
+            c: corner(1.0, 0.0),
+            both: 0,
+        };
+        // The file has it a hundred times as large, around where it hangs.
+        let hangs = [100.0, 4.0, 0.0];
+        let rest: Rows = std::array::from_fn(|r| {
+            let mut row = [0.0, 0.0, 0.0, hangs[r]];
+            row[r] = 0.01;
+            row
+        });
+        let joint = Hangs {
+            joint: 1,
+            back: back(&rest).unwrap(),
+        };
+        let body = Body::with(&vec![(Some(joint), (vec![triangle], vec![0]))]).unwrap();
+        // Turned by three degrees, a hundred metres from the middle of the model.
+        let (s, c) = 0.05_f32.sin_cos();
+        let turn = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+        let turned: Rows = std::array::from_fn(|r| {
+            let [x, y, z] = turn[r].map(|v| v * 0.01);
+            [x, y, z, hangs[r]]
+        });
+        let still = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 7.0],
+        ];
+        let off = |rows: &Rows, corner: Vec3, right: Vec3| {
+            let gap = sub(moved(rows, corner), moved(&still, right));
+            dot(gap, gap).sqrt()
+        };
+        let [exact, steady] = body.limbs[0].places(&still, &[still, turned]);
+        for corner in [triangle.a, triangle.b, triangle.c] {
+            let arm = sub(corner, hangs);
+            let right = std::array::from_fn(|k| dot(turn[k], arm) + hangs[k]);
+            let [exact, steady] = [exact, steady].map(|rows| off(&rows, corner, right));
+            assert!(exact < 1e-3 && steady < 0.08, "{exact} and {steady}");
+        }
+        // At rest it is where the file has it.
+        for rows in body.limbs[0].places(&still, &[still, rest]) {
+            let gap = off(&rows, triangle.a, triangle.a);
+            assert!(gap < 0.04, "{gap}");
+        }
+        // What does not hang on anything is where the model is.
+        let fixed = Limb {
+            hangs: None,
+            shape: body.limbs[0].shape.clone(),
+        };
+        assert_eq!(fixed.places(&still, &[still, turned]), [still; 2]);
     }
 
     #[test]

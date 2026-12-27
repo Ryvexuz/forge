@@ -115,6 +115,8 @@ pub struct Show {
     /// The project whose compressed pictures the renderer uses.
     root: Option<PathBuf>,
     notes: Vec<String>,
+    /// It has been said that light does not bounce off all of this level.
+    told: bool,
 }
 
 impl Show {
@@ -149,6 +151,7 @@ impl Show {
             self.level = Some(level.clone());
             return Ok(());
         }
+        self.told = false;
         let mut terrain = level.document.terrain.clone();
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
@@ -405,6 +408,14 @@ impl Show {
     /// [`Self::set_models`]. Returns whether that goes on, so that the next picture will be another one.
     /// [`Self::sync`] does this for a game.
     pub fn follow_ground(&mut self, eye: Vec3, renderer: &mut SceneRenderer) -> bool {
+        let left_out = renderer.stats().left_out;
+        if left_out > 0 && !self.told {
+            self.told = true;
+            self.notes.push(format!(
+                "the graphics card has no room for {left_out} of the things around here in bounced light, so light \
+                 goes through them: use simpler models or fewer triangles"
+            ));
+        }
         let models = &self.models;
         let model = |name: &str| models.get(name).map(|(model, look)| (model, look.id()));
         let mut budget = UPLOADS;
@@ -447,6 +458,7 @@ impl Show {
         self.puffs.forget();
         self.marks.forget();
         self.wardrobe.forget();
+        self.told = false;
     }
 
     /// What is in the level but not in the picture.

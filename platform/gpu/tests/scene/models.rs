@@ -28,7 +28,7 @@ pub(super) struct File {
     /// More primitives after the first, each after a comma.
     pieces: String,
     /// Properties of the root, each after a comma.
-    more: String,
+    pub(super) more: String,
     skinned: bool,
 }
 
@@ -73,7 +73,10 @@ impl File {
         self.count += 1;
     }
 
-    fn floats<const N: usize>(&mut self, values: impl Iterator<Item = [f32; N]>) -> usize {
+    pub(super) fn floats<const N: usize>(
+        &mut self,
+        values: impl Iterator<Item = [f32; N]>,
+    ) -> usize {
         let values: Vec<[f32; N]> = values.collect();
         let bytes = values.iter().flatten().flat_map(|v| v.to_le_bytes());
         let bound = |pick: fn(f32, f32) -> f32| {
@@ -194,10 +197,14 @@ impl File {
             self.views,
             self.accessors,
         );
-        Model::from_gltf(text.as_bytes(), |uri| {
+        let mut document = ::scene::gltf::import_gltf_file(text.as_bytes(), |uri| {
             assert_eq!(uri, "b.bin");
             Ok(self.bin.clone())
         })
+        .map_err(|e| e.to_string())?;
+        // As whoever plays does it.
+        document.skin_moving_parts();
+        Model::from_document(&document)
     }
 }
 

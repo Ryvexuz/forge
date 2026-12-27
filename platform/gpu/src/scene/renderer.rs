@@ -557,6 +557,8 @@ pub struct SceneStats {
     pub lamp_maps: u32,
     /// Shadow maps of the sun that something was drawn to.
     pub sun_maps: u32,
+    /// Things nearby that light goes through and does not bounce off, because the card has no room for them.
+    pub left_out: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
     pub loads: u64,
     /// Shaders that would draw the same faster are still being compiled.
@@ -1479,13 +1481,13 @@ impl SceneRenderer {
         }
 
         let lit = frame.display == Display::Lit;
+        // Without light of the sun there is nothing that maps could take away. What they still show stays
+        // true, and is there when it comes back.
+        let sunlit = lit && frame.environment.sun.color.iter().any(|c| *c > 0.0);
         let wire = frame.display == Display::Wire && p.wire.is_some();
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
         let spreads = self.grounds.gather(queue, frame.grounds, &view);
         let shadow_distance = frame.environment.sun.shadow_distance;
-        // Without light of the sun there is nothing that maps could take away. What they still show stays
-        // true, and is there when it comes back.
-        let sunlit = lit && frame.environment.sun.color.iter().any(|c| *c > 0.0);
         let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);
         let casts = |item: &&Item| !item.glass;
         let sphere = |item: &Item| (item.center, item.radius);
@@ -1569,6 +1571,7 @@ impl SceneRenderer {
                     [0.0, 1.0, 0.0, 0.0],
                     [0.0, 0.0, 1.0, 0.0],
                 ],
+                lamps: None,
                 tint: [1.0; 3],
                 glow: [0.0; 3],
             });
@@ -1577,6 +1580,7 @@ impl SceneRenderer {
                 Some(bounce::Placed {
                     shape: loaded.traced[i.mesh as usize].as_ref()?,
                     transform: i.transform,
+                    lamps: None,
                     tint,
                     glow,
                 })
@@ -1585,6 +1589,7 @@ impl SceneRenderer {
             let models = models.iter().map(|p| bounce::Placed {
                 shape: &p.shape,
                 transform: p.transform,
+                lamps: p.lamps,
                 tint: p.tint,
                 glow: p.glow,
             });
@@ -1976,12 +1981,12 @@ impl SceneRenderer {
                 size: inner,
                 depth: &targets.depth,
                 globals: &self.globals,
+                eyes: &self.eyes.state,
                 color: &targets.color,
                 nothing: &self.nothing,
             };
             let (all, trails) = (frame.particles, frame.ribbons);
             self.particles
-                eyes: &self.eyes.state,
                 .gather(&ctx, &self.layouts, &seen, &mut targets.layers, all, trails)
         };
         let glass = {
@@ -2382,7 +2387,7 @@ impl SceneRenderer {
                 draw_casters(&mut pass, &movers);
             }
         }
-        {
+        if sunlit {
             let to = &self.shadow_layers[0];
             let mut pass = shadow_pass(&mut encoder, to, Some(1.0), parts[0]);
             pass.set_bind_group(0, &self.casters[0].1, &[]);
@@ -2390,7 +2395,7 @@ impl SceneRenderer {
         }
 
         let shades = lit && globals.finish[1] > 0.0;
-        if sunlit {
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth"),
                 color_attachments: &[],
@@ -2818,6 +2823,10 @@ impl SceneRenderer {
             .chain(veiled_models)
             .map(|b| Models::triangles(&placed, b));
         let model_triangles = model_triangles.sum::<u64>() + self.models.chosen();
+        let drawn_to = moved.iter().zip([!mixed.is_empty(), false]);
+        let drawn_to =
+            drawn_to.filter(|(m, mixed)| *mixed || m.shift.is_some() || !m.fresh.is_empty());
+        let drawn_to = drawn_to.count();
         let plants = planted.lit.iter();
         let plant_triangles = plants.map(|b| Models::triangles(&shapes.list, b));
         self.stats = SceneStats {
@@ -2826,13 +2835,11 @@ impl SceneRenderer {
                 + plant_triangles.sum::<u64>()
                 + ground.iter().map(GroundBatch::triangles).sum::<u64>(),
             draws: draws.get(),
-        let drawn_to = moved.iter().zip([!mixed.is_empty(), false]);
-        let drawn_to =
-            drawn_to.filter(|(m, mixed)| *mixed || m.shift.is_some() || !m.fresh.is_empty());
-        let drawn_to = drawn_to.count();
             blades,
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
+            left_out: rule.left_out,
+            sun_maps: u32::from(sunlit) + drawn_to as u32,
             loads: self.stats.loads,
             compiling,
             decals: listed[2] as u32,
@@ -2841,7 +2848,6 @@ impl SceneRenderer {
     }
 
     fn create_targets(&self, shown: Shown) -> Targets {
-            sun_maps: u32::from(sunlit) + drawn_to as u32,
         let Shown {
             size,
             inner,
