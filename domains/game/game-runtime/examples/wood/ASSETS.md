@@ -2,7 +2,7 @@
 
 Leaves, bark, stone and ground are scans from [ambientCG](https://ambientcg.com), under
 [CC0 1.0](https://docs.ambientcg.com/license/), which asks for nothing. Each is at `https://ambientcg.com/view?id=` and
-its name; the scripts were given the 1K JPG packs.
+its name; the leaves were taken from the 2K JPG packs and all else from the 1K ones.
 
 | Files | Scan |
 |---|---|
