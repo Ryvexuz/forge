@@ -16,7 +16,7 @@ use game_runtime::world::{
     place_of, tuning_of,
 };
 use game_script::space::place;
-use gpu::scene::Picture;
+use gpu::scene::PictureFile;
 use live_link::LevelError;
 use live_link::land::Land;
 use live_link::level_document::{LevelDocument, ResolvedEntity, Sky, Sun, Terrain};
@@ -39,7 +39,7 @@ const BURNING: u32 = 60;
 /// How long shaders may take on a busy computer.
 const SHADERS: Duration = Duration::from_secs(30);
 
-type Pictures = BTreeMap<String, Arc<Picture>>;
+type Pictures = BTreeMap<String, Arc<PictureFile>>;
 type Files = BTreeMap<String, Vec<u8>>;
 
 /// The effect at `path` in the project.
@@ -59,7 +59,7 @@ fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<Loade
 fn read_picture(root: &Path, path: &str, pictures: &mut Pictures) -> Result<(), String> {
     if !pictures.contains_key(path) {
         let bytes = fs::read(root.join(path)).map_err(|e| format!("`{path}`: {e}"))?;
-        let picture = Picture::from_file(&bytes).map_err(|e| format!("`{path}`: {e}"))?;
+        let picture = PictureFile::unpacked(&bytes.into()).map_err(|e| format!("`{path}`: {e}"))?;
         pictures.insert(path.to_owned(), Arc::new(picture));
     }
     Ok(())

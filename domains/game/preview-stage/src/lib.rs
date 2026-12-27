@@ -120,7 +120,7 @@ pub struct Scene<'a> {
     pub tracks: Vec<ShownTrack<'a>>,
     pub materials: Vec<(&'a str, &'a Arc<LoadedMaterial>)>,
     /// For the effects, decals and materials, by the names that they give them.
-    pub pictures: Vec<(&'a str, &'a Arc<gpu::scene::Picture>)>,
+    pub pictures: Vec<(&'a str, &'a Arc<gpu::scene::PictureFile>)>,
     /// What materials take for the time.
     pub seconds: f64,
 }

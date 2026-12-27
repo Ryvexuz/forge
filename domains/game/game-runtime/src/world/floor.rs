@@ -25,11 +25,10 @@ type Seen = (GroundLayer, [Option<(usize, usize)>; 3], Option<Laying>);
 impl GroundPicture<'_> {
     /// Where it is, which is another place for another one.
     fn place(&self) -> (usize, usize) {
-        let bytes = match self {
-            Self::File(bytes) => bytes,
-            Self::Read(picture) => &picture.rgba[..],
-        };
-        (bytes.as_ptr().addr(), bytes.len())
+        match self {
+            Self::File(bytes) => (bytes.as_ptr().addr(), bytes.len()),
+            Self::Read(file) => (std::ptr::from_ref(*file).addr(), 0),
+        }
     }
 }
 
@@ -102,11 +101,10 @@ impl<'a> Looks<'a> {
     /// Pictures that cannot be read are left out and named in `notes`.
     fn new(layers: &[GroundLayer], found: Vec<Found<'a>>, notes: &mut Vec<String>) -> Self {
         let mut decode = |layer: &GroundLayer, picture: Option<GroundPicture<'a>>| {
-            let bytes = match picture? {
-                GroundPicture::Read(picture) => return Some(Cow::Borrowed(picture)),
-                GroundPicture::File(bytes) => bytes,
+            let picture = match picture? {
+                GroundPicture::Read(file) => file.pixels().map(Cow::Borrowed),
+                GroundPicture::File(bytes) => Picture::from_file(bytes).map(Cow::Owned),
             };
-            let picture = Picture::from_file(bytes).map(Cow::Owned);
             picture
                 .map_err(|e| notes.push(format!("a picture of the ground `{}`: {e}", layer.name)))
                 .ok()

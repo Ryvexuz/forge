@@ -4,39 +4,117 @@
 use picture_blocks::{Kind, Sum};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use super::model::{Picture, decode_picture};
+use super::model::{Picture, decode_picture, picture_size};
 
 /// Bytes of pictures that are kept for the next model that has them. A long wall or road is many
 /// models with a dozen pictures at most.
 const KEPT: usize = 128 << 20;
 
-/// A picture that knows what it is told apart by.
+/// A picture that knows what it is told apart by. One from a file is only unpacked for somebody who
+/// asks for its pixels, because its compressed form may be all that is needed, see
+/// [`SceneRenderer::compress_pictures`](super::SceneRenderer::compress_pictures).
 #[derive(Debug)]
-pub(super) struct Decoded {
-    picture: Picture,
+pub struct PictureFile {
+    file: Option<Arc<[u8]>>,
+    size: (u32, u32),
+    picture: OnceLock<Result<Picture, String>>,
+    /// The same with a few pixels, for each [`Kind`].
+    small: [OnceLock<Arc<Picture>>; 5],
     /// For each [`Kind`].
     sums: [OnceLock<Sum>; 5],
 }
 
-impl std::ops::Deref for Decoded {
-    type Target = Picture;
-
-    fn deref(&self) -> &Picture {
-        &self.picture
-    }
-}
-
-impl Decoded {
-    pub fn new(picture: Picture) -> Self {
+impl From<Picture> for PictureFile {
+    fn from(picture: Picture) -> Self {
         Self {
-            picture,
+            file: None,
+            size: (picture.width, picture.height),
+            picture: OnceLock::from(Ok(picture)),
+            small: Default::default(),
             sums: Default::default(),
         }
     }
+}
 
-    /// See [`sum_of`].
-    pub fn sum(&self, kind: Kind) -> Sum {
-        *self.sums[kind as usize].get_or_init(|| sum_of(&self.picture, kind))
+impl PictureFile {
+    /// Takes a PNG, JPEG or KTX2 file, and only looks at how large it is.
+    pub fn open(file: &Arc<[u8]>) -> Result<Self, String> {
+        Ok(Self {
+            file: Some(file.clone()),
+            size: picture_size(file)?,
+            picture: OnceLock::new(),
+            small: Default::default(),
+            sums: Default::default(),
+        })
+    }
+
+    /// The same with its pixels, for somebody who has the time now and not later.
+    pub fn unpacked(file: &Arc<[u8]>) -> Result<Self, String> {
+        let new = Self::open(file)?;
+        new.pixels()?;
+        Ok(new)
+    }
+
+    /// Its width and height.
+    pub const fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Its pixels, which can take long the first time.
+    pub fn pixels(&self) -> Result<&Picture, String> {
+        let read = || decode_picture(self.file.as_deref().unwrap_or_default());
+        let picture = self.picture.get_or_init(read);
+        picture.as_ref().map_err(String::clone)
+    }
+
+    /// Says what is wrong with it, as far as that shows without its pixels, for a graphics card with
+    /// this limit.
+    pub(super) fn check(&self, limit: u32) -> Result<(), String> {
+        if let Some(Ok(picture)) = self.picture.get() {
+            return picture.check(limit);
+        }
+        let (width, height) = self.size;
+        if width.min(height) == 0 || width.max(height) > limit {
+            return Err(format!("a picture of {width} by {height} pixels"));
+        }
+        Ok(())
+    }
+
+    /// Bytes of its pixels, if they are there.
+    fn bytes(&self) -> usize {
+        let there = self.picture.get().and_then(|picture| picture.as_ref().ok());
+        there.map_or(0, |picture| picture.rgba.len())
+    }
+
+    /// Its pixels, or the fewer ones that somebody has noted.
+    pub(super) fn few(&self, kind: Kind) -> Result<&Picture, String> {
+        match self.small[kind as usize].get() {
+            Some(small) => Ok(small),
+            None => self.pixels(),
+        }
+    }
+
+    /// Notes what it looks like, so that nobody has to unpack it for that.
+    pub(super) fn know(&self, kind: Kind, small: &Arc<Picture>) {
+        let _ = self.small[kind as usize].set(small.clone());
+    }
+
+    /// What tells it apart from others that are used for this, with no side longer than `most`.
+    pub(super) fn sum(&self, kind: Kind, most: u32) -> Result<Sum, String> {
+        let whole = self.size.0.max(self.size.1) <= most;
+        if let Some(known) = self.sums[kind as usize].get().filter(|_| whole) {
+            return Ok(*known);
+        }
+        let sum = match &self.file {
+            // No picture is so high, so this is never the sum of one.
+            Some(file) if !whole => Sum::of(most, u32::MAX, kind, file),
+            Some(file) => Sum::of(self.size.0, self.size.1, kind, file),
+            None => sum_of(&self.pixels()?.within(most, kind), kind),
+        };
+        if whole {
+            let _ = self.sums[kind as usize].set(sum);
+        }
+        Ok(sum)
     }
 }
 
@@ -45,15 +123,15 @@ pub(super) fn sum_of(picture: &Picture, kind: Kind) -> Sum {
     Sum::of(picture.width, picture.height, kind, &picture.rgba)
 }
 
-type Slot = Arc<OnceLock<Result<Arc<Decoded>, String>>>;
+type Slot = Arc<OnceLock<Result<Arc<PictureFile>, String>>>;
 
-/// The file that a picture is from, and what became of it. The last one that was asked for is at the
+/// The file that a picture is from, and what is known of it. The last one that was asked for is at the
 /// end.
 static SHARED: Mutex<Vec<(Weak<[u8]>, Slot)>> = Mutex::new(Vec::new());
 
-/// Decodes the file of a picture, unless another model with the same one was just made ready.
-pub(super) fn decoded(file: &Arc<[u8]>) -> Result<Arc<Decoded>, String> {
-    let fresh = || Ok(Arc::new(Decoded::new(decode_picture(file)?)));
+/// Opens the file of a picture, unless another model with the same one was just made ready.
+pub(super) fn decoded(file: &Arc<[u8]>) -> Result<Arc<PictureFile>, String> {
+    let fresh = || Ok(Arc::new(PictureFile::open(file)?));
     if Arc::strong_count(file) < 2 {
         return fresh();
     }
@@ -78,7 +156,7 @@ pub(super) fn decoded(file: &Arc<[u8]>) -> Result<Arc<Decoded>, String> {
 /// Forgets those that nobody asked for the longest, until the others take no more than `most` bytes.
 fn forget(shared: &mut Vec<(Weak<[u8]>, Slot)>, most: usize) {
     let bytes = |slot: &Slot| match slot.get() {
-        Some(Ok(picture)) => picture.rgba.len(),
+        Some(Ok(picture)) => picture.bytes(),
         _ => 0,
     };
     let mut all: usize = shared.iter().map(|(_, slot)| bytes(slot)).sum();
@@ -103,22 +181,26 @@ mod tests {
         let (red, dark) = (picture(255), picture(9));
         let other = red.clone();
         let first = decoded(&red).unwrap();
-        assert_eq!(first.rgba, [255, 0, 0, 255]);
+        assert_eq!((first.size(), first.bytes()), ((1, 1), 0));
+        assert_eq!(first.pixels().unwrap().rgba, [255, 0, 0, 255]);
+        assert_eq!(first.bytes(), 4);
         assert!(Arc::ptr_eq(&first, &decoded(&other).unwrap()));
         let alone = decoded(&dark).unwrap();
         assert!(!Arc::ptr_eq(&alone, &decoded(&dark).unwrap()));
-        assert_ne!(first.sum(Kind::Color), alone.sum(Kind::Color));
+        assert_ne!(first.sum(Kind::Color, 9), alone.sum(Kind::Color, 9));
         let slot = |shade| {
             let file = picture(shade);
             let slot = Slot::default();
-            let made = Decoded::new(decode_picture(&file).unwrap());
+            let made = PictureFile::from(decode_picture(&file).unwrap());
             slot.set(Ok(Arc::new(made))).unwrap();
             (Arc::downgrade(&file), slot)
         };
         let mut many: Vec<_> = (0..5).map(slot).collect();
         forget(&mut many, 12);
         let left = many.iter().map(|(_, slot)| slot.get().unwrap());
-        let left: Vec<u8> = left.map(|one| one.as_ref().unwrap().rgba[0]).collect();
+        let left: Vec<u8> = left
+            .map(|one| one.as_ref().unwrap().pixels().unwrap().rgba[0])
+            .collect();
         assert_eq!(left, [2, 3, 4], "the last ones, with four bytes each");
         forget(&mut many, 0);
         assert_eq!(many.len(), 1);

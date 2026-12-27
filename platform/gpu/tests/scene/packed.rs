@@ -5,7 +5,7 @@ use super::models::{File, HERE, ball, front, shot, surrounded};
 use super::*;
 use gpu::scene::{Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Picture, Placed};
 use gpu::{GpuContext, GpuContextOptions};
-use picture_blocks::{File as Ktx2, Kind, Store};
+use picture_blocks::{Care, File as Ktx2, Kind, Store, Sum, pack};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -618,6 +618,37 @@ fn broken_ktx2_files_are_named() {
     let mut scene = capture(&World::default());
     let error = scene.renderer_mut().add_model(&model).unwrap_err();
     assert!(error.to_string().contains("image 0"), "{error}");
+}
+
+#[test]
+fn a_file_is_not_unpacked_if_its_compressed_picture_is_there() {
+    let _gpu = serial();
+    let texels = painted(256, stone);
+    let good = wearing(PAINT, 256, &texels, 9729);
+    // It says how large it is, and the rest of it cannot be read.
+    let whole = mediaio::png::export_rgba_png_bytes(256, 256, texels.as_flattened()).unwrap();
+    let mut bytes = whole[..200].to_vec();
+    bytes[40..].fill(7);
+    let mut file = bare(PAINT);
+    file.image_file(&bytes, r#""source":0"#, 9729);
+    let model = file.try_read().unwrap();
+    let mut scene = capture(&World::default());
+    let error = scene.renderer_mut().add_model(&model).unwrap_err();
+    assert!(error.to_string().contains("image 0"), "{error}");
+
+    let want = {
+        let mut scene = capture(&World::default());
+        shown(&mut scene, &good)
+    };
+    let folder = Folder::new("not-unpacked");
+    let mut scene = capture(&World::default());
+    let store = folder.hold(&mut scene);
+    let packed = pack(256, 256, texels.as_flattened(), Kind::Color, Care::Quick);
+    store.keep(Sum::of(256, 256, Kind::Color, &bytes), &packed);
+    store.finish();
+    let got = shown(&mut scene, &model);
+    let (near, _) = gap(&want, &got);
+    assert!(near < 1.0, "{near}");
 }
 
 #[test]

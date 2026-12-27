@@ -5,8 +5,9 @@
 //! poses and copies. Shaders take long to compile, so another thread does that, and a thing keeps the
 //! look that it had until all of its shaders are there.
 use super::bounce::whole;
+use super::decoded::PictureFile;
 use super::loading::ModelLoader;
-use super::model::{Part, Picture, after, mirrors};
+use super::model::{Part, after, mirrors};
 use super::models::{Look, ModelId, Shelved, Tailor, feature, pack_finish};
 use super::pipelines::{Faces, GraphKey, GraphModules, ModelKey, Stage};
 use super::renderer::{bind, guarded, texture};
@@ -1007,24 +1008,23 @@ impl ModelLoader {
     /// large. Models with the same picture share it.
     pub fn graph_picture(
         &self,
-        picture: &Picture,
+        picture: &PictureFile,
         shows: As,
     ) -> Result<GraphPicture, crate::GpuError> {
         let limit = self.context().limits.max_texture_dimension_2d;
-        picture
-            .check(limit)
-            .map_err(crate::GpuError::InvalidInput)?;
-        guarded(self.context(), || GraphPicture {
-            view: self.picture_now(
-                picture,
-                match shows {
-                    As::Color => Kind::Color,
-                    As::Data => Kind::Numbers,
-                    As::Relief => Kind::Relief,
-                },
-            ),
-            mean: whole(picture, shows == As::Color),
-        })
+        let kind = match shows {
+            As::Color => Kind::Color,
+            As::Data => Kind::Numbers,
+            As::Relief => Kind::Relief,
+        };
+        let bring = || -> Result<GraphPicture, String> {
+            picture.check(limit)?;
+            Ok(GraphPicture {
+                view: self.file_now(picture, kind)?,
+                mean: whole(picture.few(kind)?, shows == As::Color),
+            })
+        };
+        guarded(self.context(), bring)?.map_err(crate::GpuError::InvalidInput)
     }
 }
 

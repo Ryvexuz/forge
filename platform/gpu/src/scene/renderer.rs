@@ -3,6 +3,7 @@ use super::bounce::{self, Bounce};
 use super::clouds::{Clouds, Given, Weather};
 use super::cover::Cover;
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
+use super::decoded::PictureFile;
 use super::describe::Projection;
 use super::describe::{
     Air, Environment, Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World,
@@ -26,7 +27,7 @@ use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::mirrors::{Mirrors, ROUGHEST};
 use super::mist;
-use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
+use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
 use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Placement, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pieces::Sought;
@@ -1097,12 +1098,12 @@ impl SceneRenderer {
 
     /// Uploads a picture for particles. Its colour is sRGB, and should go on under parts that are
     /// see-through, or these show as an edge.
-    pub fn add_picture(&mut self, picture: &Picture) -> Result<PictureId, GpuError> {
+    pub fn add_picture(&mut self, picture: &PictureFile) -> Result<PictureId, GpuError> {
         self.check()?;
         let limit = self.ctx.limits.max_texture_dimension_2d;
         picture.check(limit).map_err(GpuError::InvalidInput)?;
         let loader = self.models.loader();
-        guarded(&self.ctx, || self.particles.add(loader, picture))
+        guarded(&self.ctx, || self.particles.add(loader, picture))?.map_err(GpuError::InvalidInput)
     }
 
     /// Frees a picture. Its id is never used again, and removing it twice does nothing.

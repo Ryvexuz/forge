@@ -89,7 +89,7 @@ impl Look {
 /// A material that is not as the level has it, with its pictures.
 type Tried = (
     Arc<LoadedMaterial>,
-    BTreeMap<String, Arc<gpu::scene::Picture>>,
+    BTreeMap<String, Arc<gpu::scene::PictureFile>>,
 );
 
 /// What the renderer has of a level, and room for what changes in every frame.
@@ -260,8 +260,10 @@ impl Show {
                 continue;
             }
             let bytes = level.textures.get(name);
-            let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
-                .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
+            let read = (bytes.ok_or_else(|| "it is not loaded".to_owned())).and_then(|bytes| {
+                let file = gpu::scene::PictureFile::open(bytes);
+                file.map_err(|error| format!("the picture {error}"))
+            });
             match read {
                 Ok(picture) => {
                     pictures.insert(name.as_str(), Arc::new(picture));
@@ -284,7 +286,7 @@ impl Show {
     /// used any more. Returns the ones that it refused. For editors, like [`Self::set_models`].
     pub fn set_pictures<'a>(
         &mut self,
-        pictures: impl Iterator<Item = (&'a str, &'a Arc<gpu::scene::Picture>)>,
+        pictures: impl Iterator<Item = (&'a str, &'a Arc<gpu::scene::PictureFile>)>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
@@ -296,7 +298,7 @@ impl Show {
     pub fn set_decals<'a>(
         &mut self,
         decals: impl Iterator<Item = &'a LoadedDecal>,
-        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
@@ -308,7 +310,7 @@ impl Show {
     pub fn set_materials<'a>(
         &mut self,
         materials: impl Iterator<Item = (&'a str, &'a Arc<LoadedMaterial>)>,
-        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;

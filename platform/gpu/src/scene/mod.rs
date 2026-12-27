@@ -90,6 +90,7 @@ pub use decals::{
     Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
     TrackPoint,
 };
+pub use decoded::PictureFile;
 pub use describe::{
     Adapt, Air, Backdrop, Blade, Blend, Camera, CloudLayer, Clouds, Cone, Cover, Display,
     Environment, Facing, Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist,

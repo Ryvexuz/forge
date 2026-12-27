@@ -1,8 +1,8 @@
 //! Particles and trails: which are drawn, and in what order.
+use super::decoded::PictureFile;
 use super::light::View;
 use super::loading::ModelLoader;
 use super::marks::covered;
-use super::model::Picture;
 use super::pipelines::{DEPTH, Each, Layouts, PuffPipelines, Sampling, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Blend, Facing, Particle, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
@@ -201,9 +201,13 @@ impl Particles {
         slot.picture.as_ref().filter(|_| slot.turn == id.turn)
     }
 
-    pub(super) fn add(&mut self, loader: &ModelLoader, picture: &Picture) -> PictureId {
-        let size = [picture.width, picture.height];
-        let view = loader.picture_now(picture, Kind::Color);
+    pub(super) fn add(
+        &mut self,
+        loader: &ModelLoader,
+        picture: &PictureFile,
+    ) -> Result<PictureId, String> {
+        let size = picture.size().into();
+        let view = loader.file_now(picture, Kind::Color)?;
         let free = self.slots.iter().position(|s| s.picture.is_none());
         let slot = free.unwrap_or_else(|| {
             self.slots.push(Slot {
@@ -213,10 +217,10 @@ impl Particles {
             self.slots.len() - 1
         });
         self.slots[slot].picture = Some((view, size));
-        PictureId {
+        Ok(PictureId {
             slot: slot as u32,
             turn: self.slots[slot].turn,
-        }
+        })
     }
 
     pub(super) fn remove(&mut self, id: PictureId) {

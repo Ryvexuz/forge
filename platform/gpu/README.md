@@ -782,4 +782,17 @@ loaded: 1024 pixels for `low`, 2048 for `medium`, and no limit above.
 | [Godot](https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/importing_images.html) | BC1 or BC3, BC7 if asked for | At import | |
 
 BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: tiles of
-very large pictures, as Unreal has them, and skipping the reading of a PNG or JPEG whose compressed picture is there.
+very large pictures, as Unreal has them.
+
+A PNG or JPEG file of a model, a material or a particle is only unpacked if its compressed picture is not there
+yet (`PictureFile`). That is found by the bytes of the file. What bounced light and glowing parts need of its
+colours comes from the small sizes of the compressed picture. A damaged file is therefore named when it goes to the
+card, not when the model is read. Until the first picture of a level, on a Radeon 740M with all compressed pictures
+there (medians of six starts, in turns with the version before):
+
+| | First picture | Processor time | Most memory |
+|---|---|---|---|
+| Foundry, day | 1.95 s, was 2.7 s | 2.2 s, was 3.9 s | 355 MB, was 507 MB |
+| Wood, whose time goes into plants | 4.0 s, was 4.3 s | 6.0 s, was 6.6 s | 394 MB, was 382 MB |
+
+Pictures of grounds and decals, which are put together from several, and skies are still unpacked every time.
