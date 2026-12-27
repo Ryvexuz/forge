@@ -332,6 +332,70 @@ fn a_person_has_the_limbs_that_one_would_draw() {
     assert!((middle - Vec3::new(0.1, 0.72, 0.0)).length() < 0.01);
 }
 
+/// As in the bipeds of 3ds Max and Mixamo: collar bones have a good part of the surface, more on one
+/// side than on the other, and may hang on the neck.
+#[test]
+fn both_arms_hang_on_the_chest_whatever_the_shoulders_hang_on() {
+    for on in ["chest", "neck"] {
+        let mut bones = bones();
+        let on = bones.iter().position(|bone| bone.name == on);
+        for (end, half) in [("clavicle_l", 0.09), ("clavicle_r", 0.07)] {
+            let bone = bones.iter_mut().find(|bone| bone.name == end).unwrap();
+            (bone.parent, bone.half[0]) = (on, half);
+        }
+        for bone in bones.iter_mut().filter(|bone| bone.name == "neck") {
+            bone.half[1] = 0.09;
+        }
+        let (figure, limbs) = limbs(&bones, 1.0);
+        for arm in ["upperarm_l", "upperarm_r"] {
+            let limb = &limbs.all[find(&figure, &limbs, arm)];
+            assert_eq!(name(&figure, &limbs, limb.parent.unwrap()), "chest");
+            assert!(matches!(limb.bend, Bend::Cone { .. }), "{:?}", limb.bend);
+        }
+        let head = &limbs.all[find(&figure, &limbs, "head")];
+        // A neck without arms can be a limb.
+        let above = name(&figure, &limbs, head.parent.unwrap());
+        assert_eq!(above, ["chest", "neck"][usize::from(on == Some(3))]);
+        let chest = find(&figure, &limbs, "chest");
+        assert_eq!(limbs.guard.trunk(&limbs), Some(chest));
+    }
+}
+
+/// `Bip01` above `Bip01 Pelvis`, which has all of the surface.
+#[test]
+fn a_joint_above_the_hips_lies_where_they_lie() {
+    let mut bones = bones();
+    for bone in &mut bones {
+        bone.parent = bone.parent.map_or(Some(0), |parent| Some(parent + 1));
+    }
+    let empty = Bone {
+        name: "root".to_owned(),
+        parent: None,
+        at: bones[0].at,
+        middle: bones[0].at,
+        half: [0.0; 3],
+    };
+    bones.insert(0, empty);
+    let (figure, limbs) = limbs(&bones, 1.0);
+    assert_eq!(name(&figure, &limbs, 0), "hips");
+    let fall = (
+        Quat::from_axis_angle(Vec3::X, 1.4),
+        Vec3::new(0.5, -0.8, 0.3),
+    );
+    let fallen: Vec<Placed> = (limbs.rest.iter())
+        .map(|(turn, at)| (fall.0 * *turn, fall.0.rotate_vec3(*at) + fall.1))
+        .collect();
+    let mut pose = figure.skeleton.rest_pose();
+    limbs.pose(&figure, &fallen, &mut pose).unwrap();
+    let worlds = figure.skeleton.compute_world_transforms(&pose).unwrap();
+    for (joint, world) in figure.skeleton.joints.iter().zip(&worlds) {
+        let bone = bones.iter().find(|bone| bone.name == joint.name).unwrap();
+        let to = fall.0.rotate_vec3(Vec3::from_array(bone.at)) + fall.1;
+        let off = (world.translation() - to).length();
+        assert!(off < 1e-6, "{} is off by {off}", bone.name);
+    }
+}
+
 #[test]
 fn knees_and_elbows_bend_the_right_way() {
     for front in [1.0, -1.0] {

@@ -34,6 +34,10 @@ const SWAYS: f64 = 0.09;
 const NO_GROUND: f64 = 0.1;
 /// Seconds until somebody whom the server moves is seen to move after a push.
 const ARRIVES: f64 = 0.1;
+/// People stand in balance with their middle up to this far from between their feet, in metres.
+const BESIDE: f32 = 0.12;
+/// How fast that changes with how they stand, in metres per second.
+const SHIFTS: f32 = 0.04;
 /// How much higher and lower than where somebody stands a foot finds ground, in metres.
 const STAIR: f32 = 0.45;
 
@@ -49,6 +53,9 @@ pub struct Stagger {
     /// Where the middles of the feet are in the space of the figure when nothing pushes it.
     homes: [Vec3; 2],
     at: Vec3,
+    /// From there to what is over the middle of the feet as they stand in balance, in the space of
+    /// the figure. Hardly anybody has their weight right between their feet.
+    middle: Vec3,
     /// How it leans over the ground, for back and arms.
     lean: Vec3,
     /// Seconds since the first push.
@@ -73,6 +80,17 @@ fn level(v: Vec3) -> Vec3 {
 /// A place in the world, in the space of a figure.
 fn into_figure(figure: Transform, at: Vec3) -> Vec3 {
     single(out_of_world(figure, Transform::new(at, Quat::IDENTITY, Vec3::ONE)).1)
+}
+
+/// From somebody at a place to the middle of their feet, in the space of their figure.
+fn beside(figure: Transform, own: Vec3, homes: [Vec3; 2]) -> Vec3 {
+    let off = level((homes[0] + homes[1]) * 0.5 - into_figure(figure, own));
+    super::at_most(off, BESIDE / figure.scale.x.max(1e-3))
+}
+
+/// Where a body is that stands in balance over its feet.
+fn over_feet(figure: Transform, own: Vec3, middle: Vec3) -> Vec3 {
+    own + figure.rotation.rotate_vec(middle * figure.scale)
 }
 
 fn from_figure(figure: Transform, at: Vec3) -> Vec3 {
@@ -111,13 +129,16 @@ impl World {
         let speed = super::at_most(level(runs), RUNS) + level(gained);
         let build = legs.build(size_of(place.scale).into());
         let feet = homes.map(|home| wide(from_figure(place, home)));
-        let balance = Balance::new(build, wide(at), wide(speed), feet);
+        let middle = beside(place, at, homes);
+        let over = over_feet(place, at, middle);
+        let balance = Balance::new(build, wide(over), wide(speed), feet);
         let one = Stagger {
             balance,
             figure,
             doll,
             homes,
             at,
+            middle,
             lean: Vec3::ZERO,
             since: 0.0,
             floats: 0.0,
@@ -173,6 +194,8 @@ impl World {
             for (home, sole) in one.homes.iter_mut().zip(soles) {
                 *home += (single(sole) - *home) * part;
             }
+            let shifts = beside(figure, own.translation, one.homes) - one.middle;
+            one.middle += super::at_most(shifts, SHIFTS * STEP as f32);
         }
         let here = self.moves_here(id);
         let went = level(own.translation - one.at);
@@ -202,7 +225,8 @@ impl World {
             };
             self.raycast(ray).is_some()
         };
-        let went = one.balance.step(STEP, wide(own.translation), homes, holds);
+        let over = over_feet(figure, own.translation, one.middle);
+        let went = one.balance.step(STEP, wide(over), homes, holds);
         let falls = went == Footed::Falls || one.floats > NO_GROUND;
         if falls && here && self.party.side.server {
             let fall = Fall {

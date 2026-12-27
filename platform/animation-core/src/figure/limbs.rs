@@ -26,6 +26,8 @@ const SPIKES: f64 = 0.02;
 const FLAT: f64 = 2.2;
 /// Radians that a knee has to be bent at rest to say which way it bends.
 const BENT: f64 = 0.14;
+/// Joints this near to each other are at one place, as a part of the longest side of the figure.
+const ONE_PLACE: f64 = 0.02;
 /// How far a knee or an elbow bends, in radians.
 const KNEE: f64 = 2.4;
 
@@ -108,6 +110,8 @@ pub struct Limbs {
     pub guard: Guard,
     /// `None` for whoever does not go on two legs with knees and feet.
     pub legs: Option<Legs>,
+    /// Joints above the first limb that are where its joint is, and how they are next to that.
+    with_first: Vec<(usize, Placed)>,
 }
 
 /// Part of the surface: points in the model at rest, and how much surface each stands for.
@@ -117,7 +121,10 @@ pub(super) type Skin = Vec<(Vec3, f64)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
     Trunk,
+    Neck,
     Head,
+    /// Between the trunk and an arm.
+    Collar,
     UpperArm,
     LowerArm,
     Hand,
@@ -143,11 +150,13 @@ fn role(name: &str) -> Role {
     } else if has(&["head"]) {
         Role::Head
     } else if has(&[
-        "pelvis", "hips", "spine", "chest", "torso", "abdomen", "neck",
+        "pelvis", "hips", "spine", "chest", "torso", "abdomen", "waist",
     ]) {
         Role::Trunk
+    } else if has(&["neck"]) {
+        Role::Neck
     } else if has(&["clavicle", "shoulder", "collar"]) {
-        Role::Other
+        Role::Collar
     } else if has(&["arm"]) {
         Role::UpperArm
     } else if has(&["leg"]) {
@@ -413,6 +422,16 @@ impl Figure {
             .collect();
         let (front, shins) = self.bends(&mut all, &middles, low.y);
         let legs = Legs::new(&self.skeleton, &rest, (&all, &skins), &shins, low.y, front);
+        // The skeletons of 3ds Max have a joint of their own above the pelvis, at the same place.
+        let with_first = all.first().map_or_else(Vec::new, |first| {
+            let (turn, at) = rest[first.joint];
+            let back = turn.conjugate();
+            std::iter::successors(joints[first.joint].parent, |above| joints[*above].parent)
+                .map(|above| (above, rest[above]))
+                .take_while(|(_, own)| (own.1 - at).length() < size * ONE_PLACE)
+                .map(|(above, own)| (above, (back * own.0, back.rotate_vec3(own.1 - at))))
+                .collect()
+        });
         let rest: Vec<Placed> = all
             .iter()
             .map(|limb| limb.shape_at(rest[limb.joint]))
@@ -426,7 +445,26 @@ impl Figure {
             front,
             guard,
             legs,
+            with_first,
         }))
+    }
+
+    /// Joints that are no limbs of their own, however long they are: collar bones, and a neck that
+    /// the arms hang on. All of that is part of the chest, or one arm would hang on something else
+    /// than the other.
+    fn shoulders(&self) -> Vec<bool> {
+        let joints = &self.skeleton.joints;
+        let roles: Vec<Role> = joints.iter().map(|joint| role(&joint.name)).collect();
+        let mut carries = vec![false; joints.len()];
+        // Children come after what they hang on.
+        for joint in (0..joints.len()).rev() {
+            if let Some(parent) = joints[joint].parent {
+                carries[parent] |= carries[joint] || roles[joint] == Role::UpperArm;
+            }
+        }
+        (roles.iter().zip(carries))
+            .map(|(role, carries)| carries && matches!(role, Role::Collar | Role::Neck))
+            .collect()
     }
 
     /// The joint whose limb each joint belongs to, and the surface of every limb. What is short
@@ -440,6 +478,7 @@ impl Figure {
         let joints = &self.skeleton.joints;
         let mut skins = skins.to_vec();
         let mut stays = vec![false; joints.len()];
+        let shoulders = self.shoulders();
         // Children come after what they hang on.
         for joint in (0..joints.len()).rev() {
             if skins[joint].is_empty() {
@@ -449,7 +488,7 @@ impl Figure {
             let along = unit(away).unwrap_or(Vec3::Y);
             let [low, high] = reach(&skins[joint], along);
             match joints[joint].parent {
-                Some(parent) if high - low < smallest => {
+                Some(parent) if high - low < smallest || shoulders[joint] => {
                     let small = std::mem::take(&mut skins[joint]);
                     skins[parent].extend(small);
                 }
@@ -577,13 +616,13 @@ impl Figure {
                 }
                 let (swing, twist) = match roles[limb] {
                     _ if knees[parent] => (0.7, 0.3),
-                    Role::Trunk => (0.35, 0.3),
+                    Role::Trunk | Role::Neck => (0.35, 0.3),
                     Role::Head => (0.7, 0.7),
                     Role::UpperArm => (1.6, 0.8),
                     Role::UpperLeg => (1.1, 0.4),
                     Role::Hand | Role::Foot => (0.7, 0.3),
                     // Legs and arms that have only one limb, and everything unknown.
-                    Role::LowerArm | Role::LowerLeg | Role::Other => (0.9, 0.5),
+                    Role::LowerArm | Role::LowerLeg | Role::Collar | Role::Other => (0.9, 0.5),
                 };
                 Bend::Cone { axis, swing, twist }
             })
@@ -663,7 +702,8 @@ impl Limbs {
     }
 
     /// Turns a pose so that the limbs are at `shapes`. Bones keep their length, so what hangs on
-    /// another limb is only turned. Joints without a limb keep their place in what they hang on.
+    /// another limb is only turned. Joints without a limb keep their place in what they hang on,
+    /// except for those that are where the first limb begins: they stay with it.
     pub fn pose(
         &self,
         figure: &Figure,
@@ -686,7 +726,12 @@ impl Limbs {
                 .parent
                 .map_or((Quat::IDENTITY, Mat4::IDENTITY), |parent| worlds[parent]);
             let local = &mut pose.locals[i];
-            if let Some(limb) = limb_of[i] {
+            if let Some((_, own)) = self.with_first.iter().find(|(joint, _)| *joint == i) {
+                let first = self.all[0].joint_at(shapes[0]);
+                local.rotation = (turn.conjugate() * first.0 * own.0).normalized();
+                let at = first.1 + first.0.rotate_vec3(own.1);
+                local.translation = above.inverse()?.transform_point(at);
+            } else if let Some(limb) = limb_of[i] {
                 let limb: (&Limb, Placed) = (&self.all[limb], shapes[limb]);
                 let wanted = limb.0.joint_at(limb.1);
                 local.rotation = (turn.conjugate() * wanted.0).normalized();
