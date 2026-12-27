@@ -7,7 +7,7 @@ use live_link::land::Land;
 
 use crate::joints::CAR;
 use crate::paint::squares;
-use crate::support::{Folder, position, start, wait};
+use crate::support::{Folder, cube, position, start, wait};
 
 /// Grass on the left, ice on the right. The sounds are events, which nobody has to have recorded.
 const LAYERS: &str = "  layer Grass step rustle hit thud\n  \
@@ -270,8 +270,10 @@ fn walls_and_roads_are_like_their_material() {
 /// Asks about a laid road, and about a model that stands along another path.
 const UNDER: &str = r#"
 function start()
-    for _, x in { 0, 30 } do
-        local found = world.raycast(vector.create(x, 9, -10), vector.create(0, -1, 0), 20)
+    -- Down to the road, and along the fence.
+    local down, along = vector.create(0, -1, 0), vector.create(0, 0, -1)
+    for _, ray in { { vector.create(0, 9, -10), down }, { vector.create(30, 1, 0), along } } do
+        local found = world.raycast(ray[1], ray[2], 20)
         local ground = found.material
         print(if ground then `{ground.name} {ground.step} {ground.grip < 0.2}` else "nothing")
     end
@@ -281,13 +283,13 @@ end
 #[test]
 fn laid_roads_and_fences_wear_materials() {
     let folder = Folder::new("touch-laid");
-    folder.write("squares.glb", &squares());
+    folder.write("cube.glb", &cube(6));
     folder.write("looks/slick.bsmat", SLICK.as_bytes());
     folder.write("under.luau", UNDER.as_bytes());
     let tick = mediaio::wav::encode_pcm16_wav_bytes(48_000, &[0; 480]);
     folder.write("tick.wav", &tick);
     let files = [
-        ("squares", "squares.glb"),
+        ("cube", "cube.glb"),
         ("slick", "looks/slick.bsmat"),
         ("under", "under.luau"),
         ("tick", "tick.wav"),
@@ -300,7 +302,7 @@ fn laid_roads_and_fences_wear_materials() {
         let body = format!(
             "entity 1 \"Road\"\n  path width 6\n  point 0 0 0\n  point 0 0 -40\n  road free{worn}\n\
              entity 2 \"Fence\"\n  path\n  point 30 0 0\n  point 30 0 -40\n  \
-             along model squares{worn} every 10 gaps 5 0 size 4{bend}\n\
+             along model cube{worn} every 10 gaps 5 0 size 4{bend}\n\
              entity 3 \"Says\"\n  script under\n"
         );
         let mut game = start(&folder.level("laid", &files, &body));
@@ -317,7 +319,9 @@ fn laid_roads_and_fences_wear_materials() {
         } else {
             picture.models.len()
         };
-        assert!(picture.models.len() > 3);
+        // Two pieces of road, and four cubes or one piece in which three are bent.
+        let fence = if bend.is_empty() { 4 } else { 1 };
+        assert_eq!(picture.models.len(), 2 + fence);
         assert_eq!(dressed.count(), all);
     }
 }
