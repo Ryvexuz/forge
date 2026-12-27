@@ -19,6 +19,7 @@ materials = { path = "../../../platform/materials" }
 nodegraph = { path = "../../../platform/nodegraph" }
 preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
+threads = { path = "../../../core/threads" }
 
 [lints]
 workspace = true

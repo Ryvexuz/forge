@@ -22,7 +22,8 @@ pub(crate) enum Work {
 
 fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (send, receive) = channel();
-    std::thread::spawn(move || {
+    // Without a thread nobody holds the sender, and `done` says that it could not be done.
+    let _ = threads::spawn_beside("heights", move || {
         // Nobody may be waiting any more.
         let _ = send.send(work());
     });

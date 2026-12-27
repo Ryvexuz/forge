@@ -339,7 +339,7 @@ impl Librarian {
             undo: Vec::new(),
             redo: Vec::new(),
         };
-        std::thread::spawn(move || work.run(&inbox));
+        threads::spawn_beside("librarian", move || work.run(&inbox)).expect("a thread for files");
         Self { orders, news }
     }
 

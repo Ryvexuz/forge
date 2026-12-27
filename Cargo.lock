@@ -2276,6 +2276,7 @@ dependencies = [
  "sequence-screen",
  "sound-screen",
  "studio-ui",
+ "threads",
  "vfx",
  "viewport-tools",
  "window-input",
@@ -2419,6 +2420,7 @@ dependencies = [
  "nodegraph",
  "preview-stage",
  "studio-ui",
+ "threads",
 ]
 
 [[package]]
@@ -3259,6 +3261,7 @@ version = "0.1.0"
 dependencies = [
  "ctt-bc7f",
  "mediaio",
+ "threads",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ description = "Pictures as graphics cards keep them: compressed in blocks, with 
 
 [dependencies]
 ctt-bc7f = { workspace = true }
+threads = { path = "../../core/threads" }
 
 [dev-dependencies]
 mediaio = { path = "../mediaio" }

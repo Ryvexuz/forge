@@ -229,8 +229,7 @@ impl Store {
         later.waiting.push_back(Waiting { job, bytes });
         if !later.runs {
             let store = self.clone();
-            let thread = std::thread::Builder::new().name("pictures".into());
-            later.runs = thread.spawn(move || store.go_through()).is_ok();
+            later.runs = threads::spawn_beside("pictures", move || store.go_through()).is_ok();
         }
     }
 

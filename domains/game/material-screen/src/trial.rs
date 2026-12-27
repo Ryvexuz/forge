@@ -288,12 +288,13 @@ impl Trial {
             return;
         }
         let (send, ctx, compiled) = (self.send.clone(), ctx.clone(), loaded.compiled.clone());
-        std::thread::spawn(move || {
+        let check = move || {
             let checked = gpu::scene::check_graph(&compiled);
             // Nobody listens any more if the editor was closed.
             let _ = send.send((compiled, checked));
             ctx.request_repaint();
-        });
+        };
+        threads::spawn_beside("material check", check).expect("a thread to check a material");
     }
 
     /// What the material is on.

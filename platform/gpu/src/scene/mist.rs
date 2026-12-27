@@ -128,7 +128,8 @@ impl Air {
         }
         let making = self.making.take().unwrap_or_else(|| {
             let (ctx, frame, layouts) = (ctx.clone(), frame.clone(), self.layouts.clone());
-            std::thread::spawn(move || make(&ctx.device, &frame, &layouts))
+            let work = move || make(&ctx.device, &frame, &layouts);
+            threads::spawn_beside("mist", work).expect("a thread for shaders")
         });
         if wait || making.is_finished() {
             let made = making.join();
