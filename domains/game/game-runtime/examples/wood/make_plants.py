@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Grows the trees, bushes, ferns and stones of this example, with their pictures, from numbers alone. Every plant has
-its foot at the origin and +Y up. Needs numpy and Pillow.
+"""Grows the trees, bushes, ferns and stones of this example from numbers, and lays the leaves, bark and stone in
+`scans/` on them. Every plant has its foot at the origin and +Y up. Needs numpy and Pillow.
 """
 
 import io
@@ -24,6 +24,12 @@ def across(v):
     """Two directions square to one, and to each other."""
     side = unit(np.cross(v, [1, 0, 0] if abs(v[0]) < 0.8 else [0, 0, 1]))
     return side, np.cross(v, side)
+
+
+def faced(way, normal):
+    """The side of a card along `way` that turns its face to `normal` as far as it can."""
+    side = np.cross(way, normal)
+    return unit(side) if np.linalg.norm(side) > 0.05 else across(way)[0]
 
 
 def turned(v, axis, angle):
@@ -58,21 +64,9 @@ def painted(height, dark, light):
     return Image.fromarray((np.array(dark) * (1 - t) + np.array(light) * t).round().astype(np.uint8))
 
 
-def bark(seed, dark, light):
-    rng = np.random.default_rng(seed)
-    size = (512, 256)
-    bend = smooth_noise(rng, size, (6, 4)) * 0.6 + smooth_noise(rng, size, (17, 9)) * 0.25
-    x = np.arange(size[1])[None, :] / size[1]
-    ridges = 0.5 + 0.5 * np.cos((x * 9 + bend) * 2 * np.pi)
-    height = ridges**0.6 * 0.75 + 0.15 * smooth_noise(rng, size, (40, 60)) + 0.12 * smooth_noise(rng, size, (90, 24))
-    return painted(height, dark, light), relief(height, 3.0)
-
-
-def stone():
-    rng = np.random.default_rng(5)
-    size = (256, 256)
-    height = sum(smooth_noise(rng, size, (c, c)) * 0.5**i for i, c in enumerate((5, 11, 23, 47, 95))) * 0.35 + 0.5
-    return painted(height, (74, 72, 66), (158, 153, 140)), relief(height, 2.5)
+def scan(name):
+    """The colours and the relief of a surface."""
+    return tuple(Image.open(HERE / "scans" / f"{name}{end}.jpg").convert("RGB") for end in ("", "_normal"))
 
 
 def spread(image, turns=24):
@@ -98,63 +92,105 @@ def leaf_shape(at, turn, length, width):
     return [(at[0] + x * c - y * s, at[1] + x * s + y * c) for x, y in points]
 
 
-def leaves(seed, light, count=70, size=512):
-    """A twig that comes in from the bottom middle, with leaves all over the rest."""
+class Twigs:
+    """A picture of leaves over each other, with their relief."""
+
+    def __init__(self, name, width, height):
+        sheet = Image.open(HERE / "scans" / f"{name}.png")
+        bumps = Image.open(HERE / "scans" / f"{name}_normal.jpg").convert("RGB")
+        side = sheet.height
+        boxes = [(x, 0, x + side, side) for x in range(0, sheet.width, side)]
+        self.kinds = [(sheet.crop(box), bumps.crop(box)) for box in boxes]
+        self.feet = [self.foot(np.asarray(sheet.crop(box))[..., 3] > 127) for box in boxes]
+        self.color = Image.new("RGBA", (width, height))
+        self.bumps = Image.new("RGB", (width, height), (128, 128, 255))
+
+    @staticmethod
+    def foot(there):
+        """Where the stalk ends: at the bottom of a leaf, and at the right of a branch, which is wider than high."""
+        rows, columns = np.nonzero(there)
+        if np.ptp(columns) > np.ptp(rows) * 1.5:
+            end = columns > columns.max() - 5
+        else:
+            end = rows > rows.max() - 5
+        return columns[end].mean() / there.shape[1], rows[end].mean() / there.shape[0]
+
+    def limb(self, points, width, color):
+        ImageDraw.Draw(self.color).line(points, fill=(*color, 255), width=width, joint="curve")
+
+    def lay(self, kind, foot, turn, length, shade, lean):
+        """One leaf with its foot here, turned against the clock. `lean` tilts it out of the picture."""
+        kind %= len(self.kinds)
+        color, bumps = self.kinds[kind]
+        size = max(4, round(length))
+        color, bumps = (im.resize((size, size), Image.LANCZOS) for im in (color, bumps))
+        # The foot in the middle of a square that has room for every turn.
+        room = Image.new("RGBA", (2 * size, 2 * size))
+        rough = Image.new("RGB", room.size, (128, 128, 255))
+        corner = tuple(round(size - s * size) for s in self.feet[kind])
+        room.paste(color, corner)
+        rough.paste(bumps, corner)
+        degrees = np.degrees(turn)
+        room, rough = (im.rotate(degrees, Image.BICUBIC) for im in (room, rough))
+        n = np.asarray(rough, float) / 127.5 - 1
+        s, c = np.sin(turn), np.cos(turn)
+        n = np.stack([n[..., 0] * c - n[..., 1] * s + lean[0], n[..., 0] * s + n[..., 1] * c + lean[1], n[..., 2]], -1)
+        n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-6)
+        rough = Image.fromarray(((n * 0.5 + 0.5) * 255).round().astype(np.uint8))
+        pixels = np.asarray(room, float) * [*np.broadcast_to(shade, 3), 1]
+        room = Image.fromarray(np.clip(pixels, 0, 255).round().astype(np.uint8), "RGBA")
+        at = (round(foot[0] - size), round(foot[1] - size))
+        mask = room.getchannel("A")
+        self.color.alpha_composite(room, tuple(max(a, 0) for a in at), tuple(max(-a, 0) for a in at))
+        self.bumps.paste(rough, at, mask)
+
+    def done(self):
+        return spread(self.color), self.bumps
+
+
+def leaves(name, seed, count, length, size=1024):
+    """A twig that comes in from the bottom middle, with leaves all over the rest. `length` is that of a leaf."""
     rng = np.random.default_rng(seed)
-    big = size * 2
-    image = Image.new("RGBA", (big, big))
-    draw = ImageDraw.Draw(image)
+    twigs = Twigs(name, size, size)
+    fork = np.array([size / 2, size * 0.84])
     tips = []
     for i in range(6):
         angle = -np.pi / 2 + (i - 2.5) * 0.45 + rng.normal(0, 0.08)
-        tips.append((big / 2 + np.cos(angle) * big * 0.36, big * 0.6 + np.sin(angle) * big * 0.42))
+        tips.append(np.array([size / 2 + np.cos(angle) * size * 0.4, size * 0.62 + np.sin(angle) * size * 0.5]))
     for tip in tips:
-        draw.line([(big / 2, big * 0.98), (big / 2, big * 0.72), tip], fill=(74, 60, 38, 255), width=big // 130)
-    for i in range(count * 3):
+        twigs.limb([(size / 2, size), tuple(fork), tuple(tip)], size // 150, (78, 64, 44))
+    for i in range(count):
         tip = tips[i % len(tips)]
-        t = rng.uniform(0.15, 1.0)
-        at = (big / 2 + (tip[0] - big / 2) * t, big * 0.72 + (tip[1] - big * 0.72) * t)
-        turn = np.arctan2(tip[1] - big * 0.72, tip[0] - big / 2) + rng.choice([-1, 1]) * rng.uniform(0.3, 1.3)
-        length = big * rng.uniform(0.075, 0.115)
-        shade = rng.uniform(0.6, 1.0) * (0.7 + 0.3 * i / (count * 3))
-        # Young ones are more yellow, old ones more blue.
-        age = rng.normal(0, 0.09)
-        color = tuple(int(np.clip(c * shade * f, 0, 255)) for c, f in zip(light, (1 + age, 1, 1 - 1.5 * age)))
-        shape = leaf_shape(at, turn, length, length * rng.uniform(0.42, 0.55))
-        draw.polygon(shape, fill=(*color, 255))
-        vein = tuple(int(min(c * 1.25, 255)) for c in color)
-        end = (at[0] + np.cos(turn) * length * 0.9, at[1] + np.sin(turn) * length * 0.9)
-        draw.line([at, end], fill=(*vein, 255), width=2)
-    return spread(image.resize((size, size), Image.LANCZOS))
+        t = rng.uniform(0.1, 1.0) ** 0.8
+        at = fork + (tip - fork) * t
+        ahead = np.arctan2(tip[1] - fork[1], tip[0] - fork[0])
+        side = 0.0 if t > 0.96 else rng.choice([-1, 1]) * rng.uniform(0.35, 1.25)
+        # Of a leaf that points up, against the clock.
+        turn = -(ahead + side) - np.pi / 2
+        # Those below lie in the shade of the others.
+        shade = (0.4 + 0.6 * i / count) * rng.uniform(0.8, 1.1)
+        age = rng.normal(0, 0.06)
+        twigs.lay(rng.integers(99), at, turn, size * length * rng.uniform(0.75, 1.1),
+                  shade * np.array([1 + age, 1, 1 - age]), rng.normal(0, 0.32, 2))
+    return twigs.done()
 
 
-def needles(seed, size=512):
-    """A branch of a pine from the left to the right edge."""
+def needles(seed, width=1024):
+    """A branch of a fir from the left to the right edge."""
     rng = np.random.default_rng(seed)
-    big = size * 2
-    image = Image.new("RGBA", (big, big // 2))
-    draw = ImageDraw.Draw(image)
-    middle = big / 4
-
-    def twig(x, y, angle, length, wide):
-        draw.line([(x, y), (x + np.cos(angle) * length, y + np.sin(angle) * length)], fill=(82, 62, 40, 255), width=wide)
-        for i in range(int(length / 5)):
-            t = i * 5 / length
-            px, py = x + np.cos(angle) * length * t, y + np.sin(angle) * length * t
-            for side in (-1, 1):
-                turn = angle + side * rng.uniform(0.5, 1.0)
-                far = big * rng.uniform(0.028, 0.045)
-                shade = rng.uniform(0.6, 1.0)
-                color = tuple(int(c * shade) for c in (74, 112, 58))
-                draw.line([(px, py), (px + np.cos(turn) * far, py + np.sin(turn) * far)], fill=(*color, 255), width=5)
-
-    for i in range(13):
-        t = (i + 0.5) / 13
-        for side in (-1, 1):
-            length = big * 0.24 * (1 - t) ** 0.7 + big * 0.02
-            twig(big * (0.04 + 0.86 * t), middle, side * rng.uniform(0.7, 0.95), min(length, middle * 1.05), 5)
-    twig(0, middle, 0, big * 0.93, 11)
-    return spread(image.resize((size, size // 2), Image.LANCZOS))
+    height = width // 2
+    twigs = Twigs("fir", width, height)
+    middle = height / 2
+    twigs.limb([(0, middle), (width * 0.9, middle)], width // 110, (84, 64, 44))
+    parts = [(t, side) for t in np.linspace(0.05, 0.8, 11) for side in (-1, 1)]
+    for i, (t, side) in enumerate(parts):
+        length = min(width * (0.36 * (1 - t) ** 0.6 + 0.08), middle * 1.25)
+        # The scans point left, with their feet at the right.
+        turn = np.pi - side * rng.uniform(0.55, 0.8)
+        shade = rng.uniform(0.75, 1.1) * (0.8 + 0.25 * i / len(parts))
+        twigs.lay(rng.integers(99), (width * t, middle), turn, length, shade, rng.normal(0, 0.2, 2))
+    twigs.lay(2, (width * 0.68, middle), np.pi, width * 0.31, 1.05, (0, 0))
+    return twigs.done()
 
 
 def frond(seed, size=256):
@@ -214,10 +250,14 @@ class Plant:
         part["index"].append(np.asarray(index, np.uint32) + first)
 
     def tube(self, look, points, radii, sides, meters=1.0):
-        """A limb through these points. The picture goes around once and repeats along it."""
+        """A limb through these points. The picture is about so many metres wide and repeats."""
         points = [np.asarray(p, float) for p in points]
         at, normal, uv, index = [], [], [], []
         along = 0.0
+        # As often around it as fits, and then as long as it is wide.
+        around = 2 * np.pi * max(radii)
+        times = max(1, round(around / meters))
+        tile = around / times
         side = None
         for i, (p, r) in enumerate(zip(points, radii)):
             ahead = unit(points[min(i + 1, len(points) - 1)] - points[max(i - 1, 0)])
@@ -229,7 +269,7 @@ class Plant:
                 n = side * np.cos(angle) + other * np.sin(angle)
                 at.append(p + n * r)
                 normal.append(n)
-                uv.append((k / sides * max(1, round(radii[0] * 2 * np.pi / 0.7)), -along / meters / 1.4))
+                uv.append((k / sides * times, -along / tile))
             if i:
                 a, b = (i - 1) * (sides + 1), i * (sides + 1)
                 for k in range(sides):
@@ -274,12 +314,15 @@ class Plant:
         images, textures, materials, primitives = [], [], [], []
 
         def texture(picture):
-            for i, (known, _) in enumerate(images):
+            for i, (known, *_) in enumerate(images):
                 if known is picture:
                     return i
             out = io.BytesIO()
-            picture.save(out, "PNG", optimize=True)
-            images.append((picture, view(out.getvalue())))
+            if picture.mode == "RGBA":
+                picture.save(out, "PNG", optimize=True)
+            else:
+                picture.save(out, "JPEG", quality=88)
+            images.append((picture, view(out.getvalue()), "image/png" if picture.mode == "RGBA" else "image/jpeg"))
             textures.append(dict(source=len(images) - 1, sampler=0))
             return len(images) - 1
 
@@ -308,7 +351,7 @@ class Plant:
         file = dict(asset=dict(version="2.0", generator="make_plants.py"), scene=0, scenes=[dict(nodes=[0])],
                     nodes=[dict(name=path.stem, mesh=0)], meshes=[dict(primitives=primitives)], materials=materials,
                     textures=textures, samplers=[dict(magFilter=9729, minFilter=9987)],
-                    images=[dict(bufferView=v, mimeType="image/png") for _, v in images],
+                    images=[dict(bufferView=v, mimeType=kind) for _, v, kind in images],
                     bufferViews=views, accessors=accessors, buffers=[dict(byteLength=len(blob))])
         if any("extensions" in m for m in materials):
             file["extensionsUsed"] = ["KHR_materials_diffuse_transmission"]
@@ -321,12 +364,12 @@ class Plant:
         return triangles
 
 
-def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
+def broadleaf(seed, tall, name, leaf, count, spread_out=1.0, cards=2):
     """A tree that forks again and again, with leaves at the ends."""
     rng = np.random.default_rng(seed)
     plant = Plant()
-    wood = plant.look("bark", *bark(seed, *bark_colors))
-    green = plant.look("leaves", leaves(seed, color), cut=True, rough=0.9, through=0.4)
+    wood = plant.look("bark", *scan(f"{name}_bark"))
+    green = plant.look("leaves", *leaves(name, seed, count, leaf), cut=True, rough=0.65, through=0.4)
     middle = np.array([0, tall * 0.66, 0])
     size = np.array([tall * 0.4 * spread_out, tall * 0.36, tall * 0.4 * spread_out])
     ends = []
@@ -371,9 +414,10 @@ def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
     outward = lambda p: unit((np.asarray(p) - middle) / size + UP * 0.25)
     shade = lambda p: np.clip(0.6 + 0.45 * np.linalg.norm((np.asarray(p) - middle) / size), 0.6, 1.0)
     for at, ahead in ends:
-        for _ in range(cards):
+        for i in range(cards):
             way = unit(ahead + rng.normal(0, 0.7, 3))
-            side = turned(across(way)[0], way, rng.uniform(0, 7))
+            # The first shows its face to who looks at the tree, the second fills the outline where that is thin.
+            side = faced(way, outward(at) * (1 - i % 2) + rng.normal(0, 0.45, 3))
             length = rng.uniform(0.085, 0.115) * tall
             plant.card(green, at - way * length * 0.2, way, side, length, length, outward, shade)
     return plant
@@ -382,8 +426,8 @@ def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
 def pine(seed, tall):
     rng = np.random.default_rng(seed)
     plant = Plant()
-    wood = plant.look("bark", *bark(seed, (52, 38, 30), (126, 94, 72)))
-    green = plant.look("needles", needles(seed), cut=True, rough=0.8, through=0.25)
+    wood = plant.look("bark", *scan("pine_bark"))
+    green = plant.look("needles", *needles(seed), cut=True, rough=0.8, through=0.25)
     lean = rng.normal(0, 0.015, 3) * [1, 0, 1]
     stem = lambda t: np.array([0, tall * t, 0]) + lean * tall * t * t
     plant.tube(wood, [stem(t) - UP * 0.3 * (t == 0) for t in np.linspace(0, 1, 9)],
@@ -411,8 +455,8 @@ def pine(seed, tall):
 def bush(seed, tall):
     rng = np.random.default_rng(seed)
     plant = Plant()
-    wood = plant.look("bark", *bark(seed, (58, 46, 34), (120, 98, 74)))
-    green = plant.look("leaves", leaves(seed, (104, 140, 58)), cut=True, rough=0.7, through=0.4)
+    wood = plant.look("bark", *scan("pine_bark"))
+    green = plant.look("leaves", *leaves("hazel", seed, 95, 0.12), cut=True, rough=0.6, through=0.4)
     middle = np.array([0, tall * 0.35, 0])
     outward = lambda p: unit(np.asarray(p) - middle + UP * tall * 0.2)
     shade = lambda p: np.clip(0.35 + 0.75 * np.linalg.norm(np.asarray(p) - middle) / tall / 0.7, 0.35, 1)
@@ -422,9 +466,9 @@ def bush(seed, tall):
         tip = ahead * tall * rng.uniform(0.6, 0.85)
         plant.tube(wood, [-UP * 0.1, tip * 0.5 + rng.normal(0, 0.03, 3), tip], [0.022, 0.014, 0.005], 4)
         for t in (0.35, 0.55, 0.75, 0.95):
-            for _ in range(3):
+            for i in range(3):
                 way = unit(ahead + rng.normal(0, 0.7, 3))
-                side = turned(across(way)[0], way, rng.uniform(0, 7))
+                side = faced(way, outward(tip * t) * (i > 0) + rng.normal(0, 0.45, 3))
                 size = tall * rng.uniform(0.34, 0.46)
                 plant.card(green, tip * t - way * size * 0.2, way, side, size, size, outward, shade)
     return plant
@@ -467,7 +511,7 @@ def flower(seed):
 def boulder(seed, detail=16):
     rng = np.random.default_rng(seed)
     plant = Plant()
-    look = plant.look("stone", *stone(), rough=0.92)
+    look = plant.look("stone", *scan("stone"), rough=0.92)
     cuts = [(unit(rng.normal(0, 1, 3)), rng.uniform(0.62, 0.95)) for _ in range(14)]
     for axis in range(3):
         for sign in (-1, 1):
@@ -505,8 +549,8 @@ def main():
     folder = HERE / "models"
     folder.mkdir(exist_ok=True)
     grown = dict(
-        oak=broadleaf(3, 9.0, (112, 148, 56), ((62, 50, 38), (136, 116, 90)), 1.15),
-        birch=broadleaf(8, 11.0, (142, 164, 66), ((110, 106, 98), (222, 218, 208)), 0.62),
+        oak=broadleaf(3, 9.0, "oak", 0.1, 130, 1.15),
+        birch=broadleaf(8, 11.0, "birch", 0.08, 160, 0.62),
         pine=pine(4, 15.0),
         bush=bush(6, 1.3),
         fern=fern(2),
