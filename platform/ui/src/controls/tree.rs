@@ -61,6 +61,10 @@ pub trait TreeSource {
     fn can_rename(&self, _key: Self::Key) -> bool {
         true
     }
+    /// What is there to type over, if the label says more than that.
+    fn name(&self, key: Self::Key) -> Cow<'_, str> {
+        self.label(key)
+    }
     fn can_move(&self, _key: Self::Key) -> bool {
         true
     }
@@ -278,7 +282,7 @@ impl<K: Copy + Eq + Hash> TreeState<K> {
     pub fn rename<S: TreeSource<Key = K>>(&mut self, source: &S, key: K) {
         self.renaming = Some(Renaming {
             key,
-            text: source.label(key).into_owned(),
+            text: source.name(key).into_owned(),
             started: false,
         });
         self.go_to(key);
@@ -917,7 +921,7 @@ fn finish_rename<S: TreeSource>(
     if keep
         && !name.is_empty()
         && source.contains(renaming.key)
-        && name != source.label(renaming.key)
+        && name != source.name(renaming.key)
     {
         act.change = Some(TreeChange::Rename {
             key: renaming.key,

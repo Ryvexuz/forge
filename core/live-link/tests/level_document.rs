@@ -27,10 +27,13 @@ world
   sky-horizon 0.4 0.5 0.6
   sky-ambient 0.25
   sky-texture dusk
+  sky-air 2 density 0.5 clouds 0.75 clouds-from 900 clouds-high 2000 above 250 stars 0.5 land 0.25 0.5 0.125
   bounce 0.75
   mirrors 0.5
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  mist 0.02 height 4 floor -1.5 forward 0.25 color 0.9 0.8 0.7
+  look natural adapt 0.5 stops -2 3 even 0.25 0.125
   parts 64 reach 200 far 900 memory 512
   layer day
   layer night off
@@ -251,6 +254,52 @@ fn ground_layers_and_their_mix_are_kept_exactly() {
     let saved = doc.to_text().unwrap();
     assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
     assert!(saved.contains("mix-row 0 ff0000ff807f\n"), "{saved}");
+}
+
+#[test]
+fn layers_say_what_the_ground_is_like_to_touch() {
+    let asset = |name: &str, kind: &str| {
+        let hash = "0".repeat(64);
+        let end = if kind == "effect" { "bsfx" } else { "wav" };
+        format!("\nasset {name} {kind} \"{name}.{end}\"\n  sha256 {hash}\n  bytes 1\n")
+    };
+    let ground = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n";
+    let wet = "  layer mud friction 0.3 bounce 0.1 grip 0.4 step squelch hit splat dust drops\n";
+    let files = [
+        ("squelch", "sound"),
+        ("splat", "sound"),
+        ("drops", "effect"),
+    ];
+    let files: String = files.iter().map(|(name, kind)| asset(name, kind)).collect();
+    let doc = LevelDocument::from_text(&format!("{ground}{wet}{files}")).unwrap();
+    let [grass, mud] = &doc.terrain.as_ref().unwrap().layers[..] else {
+        panic!("two layers");
+    };
+    assert_eq!(
+        (grass.friction, grass.bounce, grass.tyre_grip()),
+        (0.5, 0.0, 1.0)
+    );
+    assert_eq!((mud.friction, mud.bounce, mud.tyre_grip()), (0.3, 0.1, 0.4));
+    let names = [&mud.step, &mud.hit, &mud.dust].map(Option::as_deref);
+    assert_eq!(names, ["squelch", "splat", "drops"].map(Some));
+    assert_eq!(doc.used_assets().len(), 3);
+    let saved = doc.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
+    // What is as usual is not written, so that older levels stay as they are.
+    let plain = saved.lines().find(|line| line.contains("layer grass"));
+    assert!(plain.unwrap().ends_with("roughness 0.9"), "{saved}");
+    for (change, problem) in [
+        ("friction -1", "friction"),
+        ("bounce 1.5", "bounce must be 0 to 1"),
+        ("grip -0.1", "grip"),
+        ("step drops", "drops"),
+        ("dust splat", "splat"),
+        ("dust nothing", "nothing"),
+    ] {
+        let text = format!("{ground}  layer mud {change}\n{files}");
+        let error = LevelDocument::from_text(&text).unwrap_err().to_string();
+        assert!(error.contains(problem), "{change}: {error}");
+    }
 }
 
 #[test]
@@ -718,6 +767,18 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
             "entity 1 \"a\"\nmodel s",
             "needs a model, but asset `s` is a script",
         ),
+        (
+            "entity 1 \"a\"\nmodel m material s",
+            "needs a material, but asset `s` is a script",
+        ),
+        (
+            "entity 1 \"a\"\nmodel m material a material b",
+            "two materials for the same part",
+        ),
+        (
+            "entity 1 \"a\"\nmodel m material a on b",
+            "must be in quotes",
+        ),
         ("entity 1 \"a\"\ncollider mesh m dynamic 1", "dynamic mesh"),
         (
             "entity 1 \"a\"\ncollider box 1 1 1 character 70",
@@ -1066,6 +1127,34 @@ fn random_levels_round_trip_exactly() {
 }
 
 #[test]
+fn a_model_wears_materials_on_all_of_it_or_by_their_names() {
+    let zero = "0".repeat(64);
+    let asset = |name: &str, kind: &str, path: &str| {
+        format!("asset {name} {kind} \"{path}\"\n  sha256 {zero}\n  bytes 1\n\n")
+    };
+    let text = format!(
+        "BSLEVEL 2\n\nlevel \"Gate\"\n\n{}{}{}entity 1 \"Gate\"\n  model gate animation \"Turn\" \
+         material rust material wet on \"Old \\\"Iron\\\"\"\n",
+        asset("gate", "model", "gate.glb"),
+        asset("rust", "material", "rust.bsmat"),
+        asset("wet", "material", "wet.bsmat"),
+    );
+    let level = LevelDocument::from_text(&text).unwrap();
+    let Content::Own(own) = &level.entities[&1].content else {
+        panic!("it has components of its own");
+    };
+    let model = own.model.clone().unwrap();
+    let of = |part: &str| model.materials.get(part).map(String::as_str);
+    assert_eq!(
+        [of(""), of("Old \"Iron\""), of("Wood")],
+        [Some("rust"), Some("wet"), None]
+    );
+    let written = level.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&written).unwrap(), level);
+    assert!(written.contains("material rust material wet on \"Old"));
+}
+
+#[test]
 fn sound_bank_events_and_reverb_zones_round_trip_and_validate() {
     let text = format!(
         r#"BSLEVEL 2
@@ -1119,8 +1208,8 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         // What breaks falls as its material says, see `drives`.
         falling: None,
         model: Some(Model {
-            asset: "door.glb".into(),
-            animation: None,
+            materials: [("".into(), "rust.bsmat".into())].into(),
+            ..Model::new("door.glb")
         }),
         // A walker needs a collider that it or its own speed moves, and that fits its size.
         collider: Some(Collider::new(
@@ -1179,6 +1268,16 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             roles: [("Guard".to_owned(), 1)].into(),
             ..Sequence::new("intro.bsseq")
         }),
+        path: Some(Path {
+            closed: true,
+            points: [[0.0; 3], [5.0, 0.0, 0.0], [5.0, 0.0, 5.0]]
+                .map(PathPoint::new)
+                .into(),
+            road: Some(Road::new(Lies::Follow)),
+            rows: vec![PathRow::new(InRow::Model("door.glb".into()), 2.0)],
+            ..Path::default()
+        }),
+        rides: Some(Rides::new(1, 3.0)),
         spawn: Some("player".into()),
         mind: Some("guard.bsmind".into()),
         senses: Some(Senses::default()),
@@ -1234,6 +1333,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             (AssetKind::Model, "door.glb"),
             (AssetKind::Effect, "fire.bsfx"),
             (AssetKind::Decal, "stain.bsdecal"),
+            (AssetKind::Material, "rust.bsmat"),
             (AssetKind::Mind, "guard.bsmind"),
             (AssetKind::Sequence, "intro.bsseq"),
             (AssetKind::Sound, "wind.wav"),

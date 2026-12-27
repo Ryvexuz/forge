@@ -41,6 +41,8 @@ pub struct Studio {
     toasts: Toasts,
     level: Option<LevelScreen>,
     view: View3d,
+    /// The number of the breakpoints that are in the settings.
+    stops: u64,
     /// The window goes away once the level is saved or given up.
     quitting: bool,
     title: String,
@@ -61,6 +63,7 @@ impl Studio {
             toasts,
             level: None,
             view: View3d::default(),
+            stops: 0,
             quitting: false,
             title: String::new(),
         }
@@ -106,6 +109,15 @@ impl Studio {
         {
             self.settings.arrangement = None;
         }
+        let project = screen.session().root().to_str();
+        let stops = project.and_then(|project| self.settings.breakpoints.get(project));
+        if let Some(stops) = stops.cloned()
+            && let Err(problem) = screen.set_breakpoints(&stops)
+        {
+            let problem = format!("The breakpoints cannot be read: {problem}");
+            self.toasts.push(ToastKind::Warning, problem);
+        }
+        self.stops = screen.breakpoints_revision();
         self.level = Some(screen);
         self.save_settings();
     }
@@ -167,6 +179,7 @@ impl Studio {
             }
         }
         self.follow_level();
+        self.follow_breakpoints();
         self.toasts.show(&ctx);
         self.name_window(&ctx);
         if self.files.waiting() {
@@ -192,6 +205,19 @@ impl Studio {
         }
     }
 
+    /// They are kept at once, for a game that is looked into may take Studio with it.
+    fn follow_breakpoints(&mut self) {
+        let Some(screen) = &self.level else {
+            return;
+        };
+        if self.stops != screen.breakpoints_revision() {
+            self.stops = screen.breakpoints_revision();
+            let project = screen.session().root();
+            self.settings.set_breakpoints(project, screen.breakpoints());
+            self.save_settings();
+        }
+    }
+
     /// Someone wants to close the window.
     fn closing(&mut self, ctx: &Context) {
         if !ctx.input(|input| input.viewport().close_requested()) {
@@ -213,6 +239,8 @@ impl Studio {
                 // Not in the project, where they are already.
                 self.files.ask(ctx, Question::BringIn, None);
             }
+            Request::HeightsFrom => self.files.ask(ctx, Question::HeightsFrom, self.folder()),
+            Request::HeightsTo => self.files.ask(ctx, Question::HeightsTo, self.folder()),
             Request::Close => self.leave(),
             Request::Quit => {
                 self.leave();
@@ -256,6 +284,16 @@ impl Studio {
         };
         match question {
             Question::BringIn => {}
+            Question::HeightsFrom => {
+                if let Some(screen) = &mut self.level {
+                    screen.heights_from(&path);
+                }
+            }
+            Question::HeightsTo => {
+                if let Some(screen) = &mut self.level {
+                    screen.heights_to(path);
+                }
+            }
             Question::OpenLevel => match &mut self.level {
                 // It may have changes to save first.
                 Some(screen) => screen.leave(Request::Open(path)),

@@ -7,11 +7,13 @@
 //! memory. Where there are none the shaders are built without the code.
 use super::lamps::{CELL_BYTES, spread};
 use super::light::View;
+use super::loading::ModelLoader;
 use super::renderer::{extent, texture};
 use super::texture::{linear_from_srgb, srgb_from_linear};
 use super::{Picture, Rows, Vec3, cross, dot, sub, unit};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
+use picture_blocks::Kind;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Decals in view beyond this many are left out, those that look smallest first.
@@ -217,7 +219,8 @@ impl Pile {
         Self {
             label,
             format,
-            texture: Self::make(device, label, format, 1, 1),
+            // As small as a compressed one can be.
+            texture: Self::make(device, label, format, 4, 1),
             free: Vec::new(),
             used: 0,
         }
@@ -248,6 +251,22 @@ impl Pile {
     /// Whether it can hold so many more.
     fn has_room(&self, ctx: &GpuContext, more: u32) -> bool {
         self.used + more <= ctx.limits.max_texture_array_layers + self.free.len() as u32
+    }
+
+    /// Decides anew whether pictures are compressed, if there are none yet.
+    fn compress(&mut self, ctx: &GpuContext, wanted: bool) -> bool {
+        use wgpu::TextureFormat::{Bc7RgbaUnormSrgb, Rgba8UnormSrgb};
+        if self.used == self.free.len() as u32 {
+            let format = if wanted {
+                Bc7RgbaUnormSrgb
+            } else {
+                Rgba8UnormSrgb
+            };
+            if self.format != format {
+                *self = Self::new(&ctx.device, self.label, format);
+            }
+        }
+        self.format == Bc7RgbaUnormSrgb
     }
 
     /// Finds a layer for a picture, in a larger texture if this one is full.
@@ -285,7 +304,11 @@ impl Pile {
                 bytes,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(side * 4),
+                    bytes_per_row: Some(if self.format.is_compressed() {
+                        side.div_ceil(4) * 16
+                    } else {
+                        side * 4
+                    }),
                     rows_per_image: None,
                 },
                 extent(side, side, 1),
@@ -377,9 +400,10 @@ impl Decals {
     /// Uploads a picture. The views may be others after that.
     pub(super) fn add(
         &mut self,
-        ctx: &GpuContext,
+        loader: &ModelLoader,
         picture: &DecalPicture,
     ) -> Result<DecalPictureId, String> {
+        let ctx = loader.context();
         let limit = ctx.limits.max_texture_dimension_2d;
         let parts = [
             picture.color,
@@ -398,8 +422,20 @@ impl Decals {
         if !self.colors.has_room(ctx, colors) || !self.details.has_room(ctx, u32::from(detailed)) {
             return Err("too many pictures for decals".into());
         }
+        let compressed = colors > 0 && self.colors.compress(ctx, loader.compresses());
         let mut color = |picture: Option<&Picture>| {
-            picture.map(|picture| self.colors.put(ctx, &color_levels(picture)))
+            picture.map(|picture| {
+                let mut levels = color_levels(picture);
+                if compressed {
+                    let largest = Picture {
+                        width: SIDE,
+                        height: SIDE,
+                        rgba: levels.swap_remove(0),
+                    };
+                    levels = loader.packed(&largest, Kind::Color).levels;
+                }
+                self.colors.put(ctx, &levels[..LEVELS as usize])
+            })
         };
         let layers = Layers {
             color: color(picture.color),

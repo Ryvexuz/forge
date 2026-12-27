@@ -41,6 +41,8 @@ pub enum SoundCommand {
     Start(u64, Voice),
     /// The new place, and where the front of the entity points.
     Move(u64, Vec3, Vec3),
+    /// How fast and high it is from now on, next to how it was recorded.
+    Pitch(u64, f32),
     Stop(u64),
     StopFade(u64, f32),
     SetParam {
@@ -186,6 +188,11 @@ impl Sounds {
         });
         let spot = at.map(|at| (at, facing));
         self.attached.insert(handle, (entity, spot));
+    }
+
+    /// Plays a sound faster and higher, or slower and lower.
+    pub fn pace(&mut self, handle: u64, pitch: f32) {
+        self.commands.push(SoundCommand::Pitch(handle, pitch));
     }
 
     pub fn stop(&mut self, handle: u64, fade: Option<f32>) {

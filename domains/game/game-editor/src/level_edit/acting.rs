@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use foundation::transform::Transform;
-use game_runtime::world::ShownPose;
+use game_runtime::world::{MaterialValue, ShownPose};
 use game_script::space::unplace;
 use live_link::level_document::{Camera, Entity, Light};
 use vfx::Tuning;
@@ -32,6 +32,8 @@ pub struct Acted {
     pub light: Option<Light>,
     /// Everything else about how it looks.
     pub look: Option<Look>,
+    /// Parameters of the materials of nodes that it wears.
+    pub given: Vec<MaterialValue>,
     pub camera: Option<Camera>,
     /// Of its own model.
     pub pose: Option<Arc<Posed>>,
@@ -179,6 +181,11 @@ impl LevelEditor {
     /// What a cutscene changes about how an object looks.
     pub fn look(&self, id: u64) -> Option<&Look> {
         self.acted(id)?.look.as_ref()
+    }
+
+    /// What a cutscene says about the parameters of the materials that an object wears.
+    pub fn given(&self, id: u64) -> &[MaterialValue] {
+        self.acted(id).map_or(&[], |acted| &acted.given)
     }
 
     /// Whether a cutscene hides an object, or something that it is below or hangs on.

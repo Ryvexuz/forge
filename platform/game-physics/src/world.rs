@@ -4,6 +4,7 @@
 //! order, so that results repeat.
 
 use crate::character::Character;
+use crate::cover::{Covers, Touches};
 use crate::joint::Joint;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
@@ -128,6 +129,7 @@ pub struct World {
     pub(crate) owners: HashMap<ColliderHandle, Id>,
     /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
     pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
+    pub(crate) covers: Covers,
     pub(crate) characters: BTreeMap<Id, Character>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
@@ -192,6 +194,7 @@ impl World {
             entities: BTreeMap::new(),
             owners: HashMap::new(),
             grounds: BTreeMap::new(),
+            covers: Covers::new(),
             characters: BTreeMap::new(),
             vehicles: BTreeMap::new(),
             joints: BTreeMap::new(),
@@ -622,6 +625,7 @@ impl World {
         self.rapier.remove_body(entity.body);
         for collider in colliders {
             self.owners.remove(&collider);
+            self.covers.remove(&collider);
         }
         self.characters.remove(&id);
         for character in self.characters.values_mut() {
@@ -1011,8 +1015,8 @@ impl World {
         let collector = ChannelEventCollector::new(collisions, forces, tears);
         let solve = profiler::open!("bodies");
         // Rapier works on the threads of whichever pool it is called from.
-        let rapier = &mut self.rapier;
-        (self.config.pool).run(|| rapier.step_with_events(&(), &collector));
+        let (rapier, touches) = (&mut self.rapier, Touches(&self.covers));
+        (self.config.pool).run(|| rapier.step_with_events(&touches, &collector));
         solve.end();
         drop(collector);
         self.end_forces();

@@ -130,14 +130,7 @@ impl Playing {
             ..GameOptions::default()
         });
         let project = Box::new(session.to_play()?);
-        let speaker = match sound.then(Speaker::live) {
-            Some(Ok(speaker)) => Some(speaker),
-            Some(Err(error)) => {
-                messages.add(LogLevel::Warning, format!("There is no sound: {error}"));
-                None
-            }
-            None => None,
-        };
+        let speaker = sound.then(Speaker::live);
         let mut playing = Self {
             engine: Engine::new(&debugger)?,
             debugger,
@@ -191,6 +184,15 @@ impl Playing {
     /// Whether a script stands still since the last call.
     pub fn take_halted(&mut self) -> bool {
         std::mem::take(&mut self.halted) && self.halt.is_some()
+    }
+
+    /// Stops at the next line that any script runs.
+    pub fn pause_scripts(&self) {
+        self.debugger.pause();
+    }
+
+    pub fn debugger(&self) -> &Rc<Debugger> {
+        &self.debugger
     }
 
     /// Where a script stands still, and who answers questions about it.

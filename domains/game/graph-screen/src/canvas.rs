@@ -6,6 +6,7 @@ use animation_core::graph_def::{MachineDef, MotionDef, StateDef, TransitionDef};
 use animation_core::graph_edit::Part;
 use game_runtime::world::Animation;
 use nodegraph::autolayout::{LayoutInput, LayoutOptions, NodeBox, layout};
+use studio_ui::controls::board::Board;
 use studio_ui::controls::menu::{MenuEntry, context_menu};
 use studio_ui::egui::{Painter, StrokeKind, WidgetInfo};
 use studio_ui::{
@@ -20,9 +21,6 @@ use crate::{Chosen, words};
 pub const STATE: Vec2 = vec2(168.0, 48.0);
 /// States keep to multiples of this.
 const GRID: f32 = 8.0;
-const ZOOMS: [f32; 2] = [0.2, 2.5];
-/// Points of smooth scrolling that make the canvas e times as large.
-const WHEEL: f32 = 260.0;
 /// How far arrows between the same two states are apart.
 const BESIDE: f32 = 16.0;
 /// How close to an arrow a click has to be, in points.
@@ -31,7 +29,6 @@ const NEAR: f32 = 6.0;
 const READABLE: f32 = 6.0;
 
 enum Drag {
-    Pan,
     /// A rectangle around states, from its first corner on the canvas.
     Around {
         from: Pos2,
@@ -43,15 +40,11 @@ enum Drag {
         token: u64,
     },
     /// A new transition, from this state to the pointer.
-    Arrow {
-        from: String,
-    },
+    Arrow { from: String },
 }
 
 pub struct Canvas {
-    /// What is in the middle.
-    centre: Pos2,
-    zoom: f32,
+    board: Board,
     drag: Option<Drag>,
     /// The machine that was brought into view when it was opened.
     framed: Option<String>,
@@ -63,8 +56,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Self {
-            centre: Pos2::ZERO,
-            zoom: 1.0,
+            board: Board::default(),
             drag: None,
             framed: None,
             place: Pos2::ZERO,
@@ -219,16 +211,12 @@ pub struct Shown<'a> {
 }
 
 impl Canvas {
-    fn to_screen(&self, area: Rect, at: Pos2) -> Pos2 {
-        area.center() + (at - self.centre) * self.zoom
-    }
-
     pub fn zoom(&self) -> f32 {
-        self.zoom
+        self.board.zoom()
     }
 
     pub fn to_canvas(&self, area: Rect, at: Pos2) -> Pos2 {
-        self.centre + (at - area.center()) / self.zoom
+        self.board.to_board(area, at)
     }
 
     /// Bring everything into view, with the next frame.
@@ -240,11 +228,7 @@ impl Canvas {
         let all = places.iter().fold(Rect::NOTHING, |all, &at| {
             all.union(Rect::from_min_size(at, STATE))
         });
-        if all.is_positive() {
-            let room = area.size() / (all.size() + vec2(80.0, 80.0));
-            self.zoom = room.min_elem().clamp(ZOOMS[0], 1.0);
-            self.centre = all.center();
-        }
+        self.board.frame(area, all);
     }
 
     pub fn show(&mut self, ui: &mut Ui, shown: Shown<'_>) -> Option<&'static str> {
@@ -268,7 +252,8 @@ impl Canvas {
             self.drag = None;
             self.frame(area, &places);
         }
-        self.look_around(ui, area, &back);
+        let busy = self.drag.is_some();
+        self.board.look_around(ui, area, &back, busy);
 
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let mut picked = None;
@@ -276,7 +261,7 @@ impl Canvas {
         // canvas does.
         let mut handles = Vec::new();
         for arrow in self.arrows(area, &machine, &places) {
-            let size = Vec2::splat((16.0 * self.zoom).clamp(8.0, 20.0));
+            let size = Vec2::splat((16.0 * self.zoom()).clamp(8.0, 20.0));
             let handle = Rect::from_center_size(arrow.middle, size);
             let id = id.with(("transition", arrow.index));
             let response = ui.interact(handle, id, Sense::click());
@@ -293,7 +278,7 @@ impl Canvas {
         }
         let mut boxes = Vec::new();
         for (state, at) in machine.states.iter().zip(&places) {
-            let rect = Rect::from_min_size(self.to_screen(area, *at), STATE * self.zoom);
+            let rect = Rect::from_min_size(self.board.to_screen(area, *at), STATE * self.zoom());
             let response = ui.interact(rect, id.with(&state.name), Sense::click_and_drag());
             let on = chosen.has_state(&state.name);
             say(&response, &format!("State {}", state.name), on);
@@ -332,7 +317,7 @@ impl Canvas {
             }
             // New transitions start at the right edge.
             let port = pos2(rect.right(), rect.center().y);
-            let port = Rect::from_center_size(port, Vec2::splat((14.0 * self.zoom).max(10.0)));
+            let port = Rect::from_center_size(port, Vec2::splat((14.0 * self.zoom()).max(10.0)));
             let start = ui
                 .interact(port, response.id.with("port"), Sense::drag())
                 .on_hover_cursor(CursorIcon::Crosshair);
@@ -384,7 +369,7 @@ impl Canvas {
             let p = Palette::of(ui);
             let painter = ui.painter().with_clip_rect(area);
             painter.rect_filled(area, 0.0, p.field);
-            self.dots(&painter, area, p);
+            self.board.dots(&painter, area, p, GRID * 4.0);
             // Moved states take their arrows along at once.
             let arrows = self.arrows(area, &machine, &places);
             for (arrow, (_, response)) in arrows.iter().zip(&handles) {
@@ -399,7 +384,8 @@ impl Canvas {
             let blending = moves.map_or_else(Vec::new, |moves| moves.blending(name));
             for ((state, at), (_, response, port)) in machine.states.iter().zip(&places).zip(&boxes)
             {
-                let rect = Rect::from_min_size(self.to_screen(area, *at), STATE * self.zoom);
+                let rect =
+                    Rect::from_min_size(self.board.to_screen(area, *at), STATE * self.zoom());
                 let runs = blending
                     .iter()
                     .filter(|(running, ..)| *running == state.name);
@@ -423,7 +409,7 @@ impl Canvas {
             }
             match &self.drag {
                 Some(Drag::Around { from, .. }) => {
-                    let around = Rect::from_two_pos(self.to_screen(area, *from), at);
+                    let around = Rect::from_two_pos(self.board.to_screen(area, *from), at);
                     painter.rect_filled(around, 0.0, p.accent.gamma_multiply(0.15));
                     let line = Stroke::new(1.0, p.accent);
                     painter.rect_stroke(around, 0.0, line, StrokeKind::Inside);
@@ -451,43 +437,6 @@ impl Canvas {
         picked
     }
 
-    /// The wheel zooms, the other buttons move the canvas.
-    fn look_around(&mut self, ui: &Ui, area: Rect, back: &Response) {
-        let (scroll, zoom, at, held, by, released) = ui.input(|input| {
-            let pointer = &input.pointer;
-            (
-                input.smooth_scroll_delta.y,
-                input.zoom_delta(),
-                pointer.latest_pos(),
-                pointer.middle_down() || pointer.secondary_down(),
-                pointer.delta(),
-                pointer.any_released(),
-            )
-        });
-        let inside = ui.rect_contains_pointer(area);
-        if let Some(at) = at.filter(|_| inside) {
-            let factor = zoom * (scroll / WHEEL).exp();
-            if (factor - 1.0).abs() > 1e-4 {
-                let under = self.to_canvas(area, at);
-                self.zoom = (self.zoom * factor).clamp(ZOOMS[0], ZOOMS[1]);
-                self.centre += under - self.to_canvas(area, at);
-            }
-        }
-        let starts = back.drag_started_by(PointerButton::Middle)
-            || back.drag_started_by(PointerButton::Secondary);
-        if starts || (inside && self.drag.is_none() && ui.input(|i| i.pointer.middle_down())) {
-            self.drag = Some(Drag::Pan);
-        }
-        if matches!(self.drag, Some(Drag::Pan)) {
-            if held {
-                self.centre -= by / self.zoom;
-            }
-            if released || !held {
-                self.drag = None;
-            }
-        }
-    }
-
     #[expect(clippy::too_many_arguments, reason = "the parts of one gesture")]
     fn dragged(
         &mut self,
@@ -507,7 +456,7 @@ impl Canvas {
         let here = self.to_canvas(area, at);
         let mut over_now = !down;
         match &self.drag {
-            None | Some(Drag::Pan) => return,
+            None => return,
             Some(Drag::Around { from, before }) => {
                 let around = Rect::from_two_pos(*from, here);
                 let caught = (machine.states.iter().zip(places(machine)))
@@ -558,8 +507,8 @@ impl Canvas {
     fn arrows(&self, area: Rect, machine: &MachineDef, places: &[Pos2]) -> Vec<Arrow> {
         let place = |name: &str| {
             let at = machine.states.iter().position(|state| state.name == name)?;
-            let corner = self.to_screen(area, *places.get(at)?);
-            Some(Rect::from_min_size(corner, STATE * self.zoom))
+            let corner = self.board.to_screen(area, *places.get(at)?);
+            Some(Rect::from_min_size(corner, STATE * self.zoom()))
         };
         // How many arrows there are already between two states.
         let mut beside: BTreeMap<(&str, &str), u8> = BTreeMap::new();
@@ -579,13 +528,13 @@ impl Canvas {
                 // A short arrow into the top. One that starts where it ends
                 // comes in at the right.
                 let side = if own { to.right() } else { to.left() };
-                let step = if own { -number - 1.0 } else { number + 1.0 } * 28.0 * self.zoom;
+                let step = if own { -number - 1.0 } else { number + 1.0 } * 28.0 * self.zoom();
                 let end = pos2(side + step, to.top());
-                let start = end - vec2(0.0, 34.0 * self.zoom);
+                let start = end - vec2(0.0, 34.0 * self.zoom());
                 out.push(Arrow {
                     index,
                     line: [start, end],
-                    middle: end - vec2(0.0, 9.0 * self.zoom),
+                    middle: end - vec2(0.0, 9.0 * self.zoom()),
                     way: Vec2::DOWN,
                     any: transition.from.is_none(),
                 });
@@ -593,7 +542,7 @@ impl Canvas {
             };
             let way = (to.center() - from.center()).normalized();
             // To the right of its way, so that there and back lie side by side.
-            let aside = way.rot90() * -(number + 0.5) * BESIDE * self.zoom;
+            let aside = way.rot90() * -(number + 0.5) * BESIDE * self.zoom();
             let (a, b) = (from.center() + aside, to.center() + aside);
             let line = [edge(from, a, b), edge(to, b, a)];
             out.push(Arrow {
@@ -605,24 +554,6 @@ impl Canvas {
             });
         }
         out
-    }
-
-    fn dots(&self, painter: &Painter, area: Rect, p: &Palette) {
-        let mut step = GRID * 4.0;
-        while step * self.zoom < 18.0 {
-            step *= 2.0;
-        }
-        let first = self.to_canvas(area, area.min) / step;
-        let first = pos2(first.x.floor(), first.y.floor()) * step;
-        let spacing = step * self.zoom;
-        let start = self.to_screen(area, first);
-        let color = p.border.gamma_multiply(0.8);
-        let columns = (area.width() / spacing) as usize + 2;
-        let rows = (area.height() / spacing) as usize + 2;
-        for (x, y) in (0..columns).flat_map(|x| (0..rows).map(move |y| (x, y))) {
-            let at = start + vec2(x as f32, y as f32) * spacing;
-            painter.rect_filled(Rect::from_center_size(at, Vec2::splat(1.5)), 0.0, color);
-        }
     }
 
     fn paint_arrow(
@@ -640,7 +571,7 @@ impl Canvas {
         };
         let width = if look.on { 2.5 } else { 1.5 };
         painter.line_segment(arrow.line, Stroke::new(width, color));
-        let size = (7.0 * self.zoom).clamp(3.5, 9.0);
+        let size = (7.0 * self.zoom()).clamp(3.5, 9.0);
         let (way, side) = (arrow.way * size, arrow.way.rot90() * size * 0.8);
         let tip = [
             arrow.middle + way,
@@ -651,7 +582,7 @@ impl Canvas {
         if look.focused {
             painter.circle_stroke(arrow.middle, size * 1.8, Stroke::new(1.5, p.focus));
         }
-        let text = 11.0 * self.zoom.min(1.2);
+        let text = 11.0 * self.zoom().min(1.2);
         if text < READABLE {
             return;
         }
@@ -686,7 +617,7 @@ impl Canvas {
         look: Look,
         runs: Option<(f64, f64)>,
     ) {
-        let round = 5.0 * self.zoom;
+        let round = 5.0 * self.zoom();
         let fill = if look.hovered {
             p.button_hover
         } else {
@@ -697,7 +628,7 @@ impl Canvas {
             // How far it is, and how much of the figure's movement it makes up.
             let shade = p.success.gamma_multiply(0.12 + 0.3 * share as f32);
             painter.rect_filled(rect, round, shade);
-            let height = (4.0 * self.zoom).max(2.0);
+            let height = (4.0 * self.zoom()).max(2.0);
             let mut bar = rect.shrink2(vec2(round, 0.0));
             bar.set_top(bar.bottom() - height);
             bar.set_right(bar.left() + bar.width() * phase.clamp(0.0, 1.0) as f32);
@@ -713,27 +644,27 @@ impl Canvas {
             let ring = Stroke::new(theme::size::FOCUS_RING, p.focus);
             painter.rect_stroke(rect.expand(2.0), round + 2.0, ring, StrokeKind::Outside);
         }
-        let text = 13.0 * self.zoom;
+        let text = 13.0 * self.zoom();
         if text < READABLE {
             return;
         }
-        let inner = painter.with_clip_rect(rect.shrink(4.0 * self.zoom));
-        let left = rect.left() + 10.0 * self.zoom;
-        let line = |y: f32| pos2(left, rect.top() + y * self.zoom);
+        let inner = painter.with_clip_rect(rect.shrink(4.0 * self.zoom()));
+        let left = rect.left() + 10.0 * self.zoom();
+        let line = |y: f32| pos2(left, rect.top() + y * self.zoom());
         let font = FontId::new(text, theme::medium());
         inner.text(line(17.0), Align2::LEFT_CENTER, &state.name, font, p.text);
         let (kind, name) = about(&state.motion);
-        let small = FontId::new(11.0 * self.zoom, theme::body().family);
+        let small = FontId::new(11.0 * self.zoom(), theme::body().family);
         let text = format!("{kind}: {name}");
         inner.text(line(34.0), Align2::LEFT_CENTER, text, small, p.text_weak);
     }
 
     /// A flag in the corner of the state in which the machine begins.
     fn paint_entry(&self, painter: &Painter, p: &Palette, rect: Rect) {
-        let size = Vec2::splat(14.0 * self.zoom);
+        let size = Vec2::splat(14.0 * self.zoom());
         let at = pos2(
-            rect.right() - 14.0 * self.zoom,
-            rect.top() + 14.0 * self.zoom,
+            rect.right() - 14.0 * self.zoom(),
+            rect.top() + 14.0 * self.zoom(),
         );
         Icon::Flag.paint(painter, Rect::from_center_size(at, size), p.success);
     }

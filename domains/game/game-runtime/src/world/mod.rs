@@ -30,6 +30,7 @@ mod ground;
 mod input;
 mod joints;
 mod kept;
+mod laid;
 mod languages;
 mod limp;
 mod lives;
@@ -38,6 +39,7 @@ mod looks;
 mod loose;
 mod map;
 mod marks;
+mod materials;
 mod meet;
 mod memory;
 mod minds;
@@ -55,6 +57,7 @@ mod project;
 mod puffs;
 mod refresh;
 mod rehearse;
+mod rides;
 mod run;
 mod saves;
 mod screen;
@@ -66,6 +69,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod touch;
 mod translating;
 mod vehicles;
 mod walk;
@@ -84,11 +88,15 @@ pub use entities::{Entities, Entity};
 pub use game::{Game, GameOptions, Outcome};
 pub use game_net::{Conditions, Link, PublicKey, ServerKey, Shaped, SimLink, SimNet, UdpLink};
 pub use game_physics::Mesh;
+/// What a parameter of a material is on one thing.
+pub use gpu::scene::GraphValue as MaterialValue;
 pub use ground::Ground;
 pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use laid::{LaidThing, PathInLevel, PathPreview, PathScene, ShownPaths};
 pub use languages::{LanguageChoice, Languages, WORDS_ENDING, WORDS_FOLDER};
-pub use look::{SceneDress, scene_looks};
-pub use looks::{GpuTime, Looks};
+pub use look::{SCENE_MATERIAL, SceneDress, materials_named, scene_looks};
+pub use looks::{GpuTime, Looks, smoothing};
+pub use materials::{LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
 pub use models::{
@@ -100,7 +108,7 @@ pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
 pub use overlay::{Overlay, draw_paint};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
 pub use picture::{
-    Finishing, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
+    Finishing, Lens, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
 };
 pub use project::{LoadedLevel, Project, is_level};
 pub use refresh::refresh;

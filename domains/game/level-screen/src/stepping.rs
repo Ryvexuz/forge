@@ -67,6 +67,10 @@ fn answer(stop: &mut Stop<'_>, question: Question) -> Result<Vec<Shown>, String>
         Question::Globals(frame) => stop.globals(&frame),
         Question::Inside(what) => stop.inside(what),
         Question::Value(frame, text) => vec![stop.evaluate(&frame, &text)?],
+        Question::Set(frame, slot, text) => {
+            stop.set(&frame, slot, &text)?;
+            Vec::new()
+        }
     })
 }
 

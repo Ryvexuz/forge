@@ -16,10 +16,7 @@ use viewport_tools::Side;
 
 fn model(asset: &str) -> Components {
     Components {
-        model: Some(Model {
-            asset: asset.to_owned(),
-            animation: None,
-        }),
+        model: Some(Model::new(asset)),
         ..Components::default()
     }
 }

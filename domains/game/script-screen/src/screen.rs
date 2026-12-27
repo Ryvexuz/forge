@@ -24,7 +24,7 @@ use crate::editing::{self, Move};
 use crate::find::{Asks, Find};
 use crate::popups::{self, List};
 use crate::project::Scripts;
-use crate::stops::{Breakpoint, carry};
+use crate::stops::{Breakpoint, about, carry};
 use crate::text::{Edit, follow};
 use crate::view::{Look, Mark, Stop, View};
 
@@ -58,8 +58,10 @@ enum PromptKind {
     /// The name at this place is to be another one.
     Rename(usize),
     Line,
-    /// Of the breakpoint in the line of this place.
+    /// The breakpoint in the line of this place.
     Condition(usize),
+    Skip(usize),
+    Log(usize),
 }
 
 /// What the pointer or the caret rests on.
@@ -132,7 +134,7 @@ pub struct ScriptScreen {
 }
 
 /// The menu on the text.
-const MENU: [&str; 17] = [
+const MENU: [&str; 19] = [
     "cut",
     "copy",
     "paste",
@@ -150,6 +152,8 @@ const MENU: [&str; 17] = [
     "",
     "stop",
     "condition",
+    "skip",
+    "log",
 ];
 /// Commands of the level that mean something else here, or nothing.
 const OTHERS: [&str; 9] = [
@@ -184,6 +188,8 @@ fn commands() -> CommandSet {
         new("stop", "Breakpoint").shortcut(plain(Key::F9)),
         new("condition", "Condition of Breakpoint…")
             .shortcut(Shortcut::new(Modifiers::SHIFT, Key::F9)),
+        new("skip", "Passes Before Breakpoint…"),
+        new("log", "Write Instead of Stopping…"),
     ])
 }
 
@@ -435,7 +441,7 @@ impl ScriptScreen {
                 if let Some(line) = line.filter(|line| *line < text.lines()) {
                     self.stops.push(Stop {
                         at: first(line),
-                        condition: one.condition.clone(),
+                        what: one.clone(),
                         known: true,
                     });
                 }
@@ -469,7 +475,7 @@ impl ScriptScreen {
                 stop.known = line.is_some();
                 list.extend(line.map(|line| Breakpoint {
                     line: line as u32 + 1,
-                    condition: stop.condition.clone(),
+                    ..stop.what.clone()
                 }));
             }
         }
@@ -490,24 +496,25 @@ impl ScriptScreen {
     fn switch_stop(&mut self, scripts: &mut Scripts, at: usize) {
         match self.stop_at(at) {
             Some(there) => _ = self.stops.remove(there),
-            None => self.set_stop(at, None),
+            None => _ = self.set_stop(at),
         }
         self.note_stops(scripts);
     }
 
-    fn set_stop(&mut self, at: usize, condition: Option<String>) {
-        if let Some(there) = self.stop_at(at) {
-            self.stops[there].condition = condition;
-            return;
-        }
-        let text = self.document.text();
-        let line = text.line_of(at);
-        let content = text.line(line);
-        self.stops.push(Stop {
-            at: text.line_range(line).start + content.len() - content.trim_start().len(),
-            condition,
-            known: false,
+    /// The breakpoint in the line of a place, which gets one if it has none.
+    fn set_stop(&mut self, at: usize) -> &mut Breakpoint {
+        let there = self.stop_at(at).unwrap_or_else(|| {
+            let text = self.document.text();
+            let line = text.line_of(at);
+            let content = text.line(line);
+            self.stops.push(Stop {
+                at: text.line_range(line).start + content.len() - content.trim_start().len(),
+                what: Breakpoint::default(),
+                known: false,
+            });
+            self.stops.len() - 1
         });
+        &mut self.stops[there].what
     }
 
     /// The names from the first one of a chain to the end of this word, such as `a.b.c`.
@@ -724,11 +731,19 @@ impl ScriptScreen {
             }
             "line" => self.ask_for(PromptKind::Line, String::new()),
             "stop" => self.switch_stop(scripts, at),
-            "condition" => {
-                let there = self.stop_at(at).map(|there| &self.stops[there]);
-                let text = there.and_then(|stop| stop.condition.clone());
+            "condition" | "skip" | "log" => {
+                let there = self.stop_at(at).map(|there| &self.stops[there].what);
+                let known = there.cloned().unwrap_or_default();
+                let (kind, text) = match id {
+                    "condition" => (PromptKind::Condition(at), known.condition),
+                    "skip" => {
+                        let skip = (known.skip > 0).then(|| known.skip.to_string());
+                        (PromptKind::Skip(at), skip)
+                    }
+                    _ => (PromptKind::Log(at), known.log),
+                };
                 self.close_popups();
-                self.ask_for(PromptKind::Condition(at), text.unwrap_or_default());
+                self.ask_for(kind, text.unwrap_or_default());
             }
             "comment" => {
                 editing::comment(&mut self.document, self.now);
@@ -1320,8 +1335,9 @@ impl ScriptScreen {
         }
         if let Some(stop) = self.stop_at(at).map(|there| &self.stops[there]) {
             status += "   ·   Breakpoint";
-            if let Some(condition) = &stop.condition {
-                status += &format!(" if {condition}");
+            let what = about(&stop.what);
+            if !what.is_empty() {
+                status += &format!(" {what}");
             }
             if !stop.known {
                 status += ", once this is saved";
@@ -1479,8 +1495,12 @@ impl ScriptScreen {
         let (name, place) = match prompt.kind {
             PromptKind::Rename(at) => ("New name", self.view.rect_of(ui, &self.look(None), at..at)),
             PromptKind::Line => ("Line", None),
-            PromptKind::Condition(at) => (
-                "Stop only if this is true",
+            PromptKind::Condition(at) | PromptKind::Skip(at) | PromptKind::Log(at) => (
+                match prompt.kind {
+                    PromptKind::Condition(_) => "Only if this is true",
+                    PromptKind::Skip(_) => "Passes to let go by",
+                    _ => "Write this, such as: speed is {speed}",
+                },
                 self.view.rect_of(ui, &self.look(None), at..at),
             ),
         };
@@ -1533,9 +1553,28 @@ impl ScriptScreen {
             return;
         }
         match prompt.kind {
-            PromptKind::Condition(at) => {
+            PromptKind::Condition(at) | PromptKind::Skip(at) | PromptKind::Log(at) => {
                 let text = prompt.text.trim();
-                self.set_stop(at, (!text.is_empty()).then(|| text.to_owned()));
+                let some = (!text.is_empty()).then(|| text.to_owned());
+                let skip = match prompt.kind {
+                    PromptKind::Skip(_) if some.is_some() => match text.parse() {
+                        Ok(skip) => skip,
+                        Err(_) => {
+                            self.notice = Some("This is no number of passes".to_owned());
+                            prompt.fresh = true;
+                            self.prompt = Some(prompt);
+                            return;
+                        }
+                    },
+                    _ => 0,
+                };
+                let stop = self.set_stop(at);
+                match prompt.kind {
+                    PromptKind::Condition(_) => stop.condition = some,
+                    PromptKind::Skip(_) => stop.skip = skip,
+                    _ => stop.log = some,
+                }
+                self.notice = None;
                 self.note_stops(scripts);
                 self.wants_focus = true;
             }

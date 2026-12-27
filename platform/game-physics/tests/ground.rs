@@ -221,3 +221,90 @@ fn posts_on_a_tile_stop_what_rolls_and_go_with_it() {
     let tile = tile(|_, _| 0.0, [0, 0], None);
     assert!(tile.with_posts(&[bad]).is_err());
 }
+
+fn slippery(friction: f32) -> Surface {
+    Surface {
+        friction,
+        bounce: 0.0,
+        grip: friction * 2.0,
+    }
+}
+
+/// One tile of 200 m, flat, with these points from left to right.
+fn striped(w: &mut World, points: &[Surface]) {
+    let flat = GroundTile::new(&[0.0; 9], 3, [200.0; 2], |_, _| false).unwrap();
+    let both = points.repeat(2);
+    let tile = flat.with_surfaces(points.len(), both).unwrap();
+    w.add_ground(GROUND).unwrap();
+    w.put_ground_tile(GROUND, [0; 2], &tile, Vec3::ZERO)
+        .unwrap();
+}
+
+/// How far a box slides along z from 6 m/s, and how far it should by what both have.
+fn slide(w: &mut World, id: Id, x: f32, friction: f32) -> (f32, f32) {
+    let mut box_ = dynamic(cube(v(0.6, 0.4, 0.6)), 5.0, v(x, 0.2, 0.0));
+    box_.velocity = v(0.0, 0.0, 6.0);
+    box_.friction = 0.5;
+    w.add(id, &box_).unwrap();
+    run(w, 4.0);
+    let way = w.body(id).unwrap().transform.translation.z;
+    (way, 36.0 / (2.0 * G * (friction + 0.5) * 0.5))
+}
+
+#[test]
+fn things_slide_as_far_as_the_ground_under_them_lets_them() {
+    // Ice on the left, sand on the right, and in the middle something between them.
+    let (ice, sand) = (slippery(0.05), slippery(1.0));
+    let mut mixed = world();
+    striped(&mut mixed, &[ice, sand]);
+    for (id, x, friction) in [(1, -99.0, 0.055), (2, 0.0, 0.525), (3, 99.0, 0.995)] {
+        let (way, wanted) = slide(&mut mixed, id, x, friction);
+        close(way, wanted, wanted * 0.05);
+    }
+    // The same everywhere needs nobody to ask, and comes out the same.
+    for surface in [ice, sand] {
+        let mut even = world();
+        striped(&mut even, &[surface; 2]);
+        let (way, wanted) = slide(&mut even, 1, 10.0, surface.friction);
+        close(way, wanted, wanted * 0.05);
+    }
+}
+
+#[test]
+fn a_ball_bounces_where_the_ground_does() {
+    let bouncy = Surface {
+        bounce: 1.0,
+        ..Surface::default()
+    };
+    let mut w = world();
+    striped(&mut w, &[Surface::default(), bouncy]);
+    let mut tops = [0.0_f32; 2];
+    for (id, x) in [(1, -90.0), (2, 90.0)] {
+        w.add(id, &dynamic(ball(0.2), 1.0, v(x, 2.2, 0.0))).unwrap();
+    }
+    // It takes 0.64 s to fall.
+    run(&mut w, 0.75);
+    for _ in 0..60 {
+        w.step(1.0 / 60.0).unwrap();
+        for (top, id) in tops.iter_mut().zip([1, 2]) {
+            *top = top.max(w.body(id).unwrap().transform.translation.y - 0.2);
+        }
+    }
+    assert!(tops[0] < 0.1, "{tops:?}");
+    // The ball itself does not bounce, so half of the speed is left, which is a quarter of the way.
+    close(tops[1], 2.0 * 0.475_f32.powi(2), 0.1);
+}
+
+#[test]
+fn tiles_that_go_take_what_they_were_like_along() {
+    let mut w = world();
+    striped(&mut w, &[slippery(0.05), slippery(1.0)]);
+    let plain = GroundTile::new(&[0.0; 9], 3, [200.0; 2], |_, _| false).unwrap();
+    w.put_ground_tile(GROUND, [0; 2], &plain, Vec3::ZERO)
+        .unwrap();
+    let (way, wanted) = slide(&mut w, 1, -99.0, 0.5);
+    close(way, wanted, wanted * 0.05);
+    let odd = |points: Vec<Surface>| plain.clone().with_surfaces(2, points).is_err();
+    assert!(odd(vec![Surface::default(); 3]) && odd(vec![slippery(-1.0); 4]));
+    assert!(odd(vec![slippery(f32::NAN); 4]) && odd(Vec::new()));
+}

@@ -18,6 +18,7 @@ mod moving;
 mod paint;
 mod parts;
 mod party;
+mod paths;
 mod plants;
 mod processes;
 mod pushing;

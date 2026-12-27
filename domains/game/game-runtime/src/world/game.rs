@@ -11,7 +11,7 @@ use game_script::{
     EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ReloadReport, ScriptLimits,
     ScriptRuntime, ScriptValue, WordHost as _,
 };
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 use threads::Pool;
 use window_input::desktop::DesktopEvent;
 
@@ -588,6 +588,10 @@ impl Game {
         self.world.step_sequences(&mut self.scripts, STEP);
         self.send_scenes();
         self.lap(&mut lap, "cutscenes");
+        for (id, event) in self.world.step_rides()? {
+            self.scripts.send_event(Some(id), event);
+        }
+        self.lap(&mut lap, "rides");
         let contacts = self.world.simulate()?;
         self.lap(&mut lap, "physics");
         self.step_graphs()?;
@@ -616,6 +620,8 @@ impl Game {
         self.lap(&mut lap, "scripts");
         self.world.step_loose();
         self.lap(&mut lap, "animation");
+        self.world.follow_paths();
+        self.lap(&mut lap, "rides");
         self.world.party.give_up_entities();
         if let Line::Server(server) = &mut self.line {
             server.end_step(&mut self.world, &self.scripts);
@@ -912,13 +918,22 @@ impl Game {
         self.world.set_language(code)
     }
 
-    /// How much work a picture is, as `game.set_quality` in a script says.
+    /// How much work a picture is, as `game.set_quality` and `game.set_smoothing` in a script say.
     pub fn quality(&self) -> Quality {
-        self.world.quality
+        let quality = self.world.quality;
+        Quality {
+            smoothing: self.world.smoothing.unwrap_or(quality.smoothing),
+            ..quality
+        }
     }
 
     pub fn set_quality(&mut self, quality: Quality) {
         self.world.quality = quality;
+    }
+
+    /// Without one the quality says how edges get smooth.
+    pub fn set_smoothing(&mut self, way: Option<Smoothing>) {
+        self.world.smoothing = way;
     }
 
     /// How long the GPU may take for one picture in a window, as `game.set_gpu_time` in a script

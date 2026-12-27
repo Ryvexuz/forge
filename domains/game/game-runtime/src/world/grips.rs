@@ -4,7 +4,7 @@
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use game_script::{CarryHost as _, EntityId, GameHost as _, Goal, How, Mark};
+use game_script::{CarryHost as _, EntityId, GameHost as _, Goal, How, LogLevel, Mark};
 use live_link::level_document::{Grip, Grips};
 
 use super::state::World;
@@ -27,15 +27,19 @@ impl World {
             return Grips::default();
         };
         let mut grips = known.components.grips.clone().unwrap_or_default();
-        let hangs = match known.tie() {
-            Some(tie) => tie.joint.as_ref(),
-            None => known.components.parent_joint.as_ref(),
-        };
         // A joint cannot go after what hangs on it.
-        if let Some(joint) = hangs {
-            grips.remove(joint);
+        if let Some(joint) = self.hangs_on(thing) {
+            grips.remove(&joint);
         }
         grips
+    }
+
+    fn hangs_on(&self, thing: EntityId) -> Option<String> {
+        let known = self.entities.get(thing)?;
+        match known.tie() {
+            Some(tie) => tie.joint.clone(),
+            None => known.components.parent_joint.clone(),
+        }
     }
 
     /// The hands of whoever carries a thing go to its grips within some seconds.
@@ -43,6 +47,10 @@ impl World {
         let Some(holder) = self.holder(thing) else {
             return;
         };
+        // The hand that has it now may have held it by a grip until here.
+        if let Some(joint) = self.hangs_on(thing) {
+            self.lose_grip(holder, thing, joint);
+        }
         for (joint, grip) in self.grips(thing) {
             self.hold(holder, joint, (thing, grip), seconds);
         }
@@ -84,6 +92,35 @@ impl World {
         self.party.steering = steering;
     }
 
+    /// Says once which grips the arms of a figure do not get at.
+    pub(super) fn tell_far_grips(&mut self, figure: EntityId) {
+        let Some(animation) = self.animations.get(&figure) else {
+            return;
+        };
+        let mut far = Vec::new();
+        for (key, mark) in animation.followers().out_of_reach() {
+            let Mark::Thing { entity, .. } = mark else {
+                continue;
+            };
+            let Some(thing) = self.entities.get(entity) else {
+                continue;
+            };
+            let joint = key.split_once(' ').map_or("", |(_, joint)| joint);
+            let grips = thing.components.grips.as_ref();
+            if grips.is_some_and(|grips| grips.contains_key(joint)) {
+                far.push(format!(
+                    "the grip of `{}` for `{joint}` is out of reach of the arm",
+                    thing.name
+                ));
+            }
+        }
+        for text in far {
+            if self.stream.told.insert(text.clone()) {
+                self.log(LogLevel::Warning, &text);
+            }
+        }
+    }
+
     /// Hands let go of a thing, before it is gone or somebody else has it. They take what they have
     /// besides.
     pub(super) fn release(&mut self, thing: EntityId) {
@@ -91,28 +128,33 @@ impl World {
             return;
         };
         for joint in self.grips(thing).into_keys() {
-            let Ok((figure, ..)) = self.find_joint(holder, &joint) else {
-                continue;
-            };
-            let turn = None;
-            let key = How::Reach {
-                joint: joint.clone(),
-                turn,
-            }
-            .key();
-            let marks = self.animations.get(&figure);
-            let marks = marks.map(|animation| animation.followers().marks(false));
-            let holds = marks.into_iter().flatten().any(|(known, mark)| {
-                known == key && matches!(mark, Mark::Thing { entity, .. } if entity == thing)
-            });
-            if !holds {
-                // A script gave the hand something else to do.
-                continue;
-            }
-            match self.other_grip(holder, thing, &joint) {
-                Some(other) => self.hold(holder, joint, other, LET_GO),
-                None => self.end_goal_as_told(figure, &key),
-            }
+            self.lose_grip(holder, thing, joint);
+        }
+    }
+
+    /// One hand lets go of a thing, if it holds it.
+    fn lose_grip(&mut self, holder: EntityId, thing: EntityId, joint: String) {
+        let Ok((figure, ..)) = self.find_joint(holder, &joint) else {
+            return;
+        };
+        let turn = None;
+        let key = How::Reach {
+            joint: joint.clone(),
+            turn,
+        }
+        .key();
+        let marks = self.animations.get(&figure);
+        let marks = marks.map(|animation| animation.followers().marks(false));
+        let holds = marks.into_iter().flatten().any(|(known, mark)| {
+            known == key && matches!(mark, Mark::Thing { entity, .. } if entity == thing)
+        });
+        if !holds {
+            // A script gave the hand something else to do.
+            return;
+        }
+        match self.other_grip(holder, thing, &joint) {
+            Some(other) => self.hold(holder, joint, other, LET_GO),
+            None => self.end_goal_as_told(figure, &key),
         }
     }
 

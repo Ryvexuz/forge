@@ -10,15 +10,16 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::grips::{grip, grip_lines};
+use super::paths::part;
 use super::scene::role;
 use super::{
-    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
-    ComponentKind, Components, Content, Decal, Effect, Entity, Falling, Fog, GroundLayer, Held,
-    Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, MAX_CLEARINGS,
-    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Model, NavLink,
-    NavSize, NavVolume, Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode, Ragdoll,
-    ReverbShape, ReverbZone, Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value, Vehicle,
-    Walker, Wheel, WorldSettings,
+    Air, Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
+    ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Fog, GroundLayer,
+    Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, Look,
+    MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Mist,
+    Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab, PrefabInstance,
+    PrefabNode, Ragdoll, ReverbShape, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
+    Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -102,6 +103,12 @@ impl Writer {
                     let _ = write!(line, " graph {asset}");
                 }
                 None => {}
+            }
+            for (part, asset) in &model.materials {
+                let _ = write!(line, " material {asset}");
+                if !part.is_empty() {
+                    let _ = write!(line, " on {}", quoted(part));
+                }
             }
             self.line(&line);
         }
@@ -260,6 +267,12 @@ impl Writer {
         for grip in c.grips.iter().flat_map(grip_lines) {
             self.line(&grip);
         }
+        for line in c.path.iter().flat_map(Path::lines) {
+            self.line(&line);
+        }
+        if let Some(rides) = &c.rides {
+            self.line(&rides.write());
+        }
         if let Some(sequence) = &c.sequence {
             self.line(&sequence.write());
             for role in sequence.role_lines() {
@@ -343,6 +356,43 @@ impl Writer {
         }
     }
 
+    fn air(&mut self, air: &Air) {
+        let usual = Air::default();
+        let mut line = format!("sky-air {}", number(air.dust));
+        for (word, value, usual) in [
+            ("density", air.density, usual.density),
+            ("clouds", air.clouds, usual.clouds),
+            ("clouds-from", air.clouds_from, usual.clouds_from),
+            ("clouds-high", air.clouds_high, usual.clouds_high),
+            ("above", air.above, usual.above),
+            ("stars", air.stars, usual.stars),
+        ] {
+            if value != usual {
+                line += &format!(" {word} {}", number(value));
+            }
+        }
+        if air.land != usual.land {
+            line += &format!(" land {}", numbers(&air.land));
+        }
+        self.line(&line);
+    }
+
+    fn look(&mut self, look: &Look) {
+        let usual = Look::default();
+        let curve = Curve::ALL.iter().find(|(curve, _)| *curve == look.curve);
+        let mut line = format!("look {}", curve.map_or("neutral", |(_, name)| name));
+        if look.adapt != usual.adapt {
+            line += &format!(" adapt {}", number(look.adapt));
+        }
+        if look.stops != usual.stops {
+            line += &format!(" stops {}", numbers(&look.stops));
+        }
+        if look.even != usual.even {
+            line += &format!(" even {}", numbers(&look.even));
+        }
+        self.line(&line);
+    }
+
     fn world(&mut self, world: &WorldSettings) {
         self.start("world");
         self.line(&format!("size {}", numbers(&world.size)));
@@ -355,6 +405,9 @@ impl Writer {
         self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
         if let Some(texture) = &world.sky.texture {
             self.line(&format!("sky-texture {texture}"));
+        }
+        if let Some(air) = &world.sky.air {
+            self.air(air);
         }
         if world.sky.bounce != 0.0 {
             self.line(&format!("bounce {}", number(world.sky.bounce)));
@@ -378,6 +431,26 @@ impl Writer {
                 number(fog.density),
                 number(fog.start)
             ));
+        }
+        if let Some(mist) = &world.mist {
+            let plain = Mist::default();
+            let mut line = format!("mist {}", number(mist.density));
+            for (name, value, usual) in [
+                ("height", mist.height, plain.height),
+                ("floor", mist.floor, plain.floor),
+                ("forward", mist.forward, plain.forward),
+            ] {
+                if value != usual {
+                    line += &format!(" {name} {}", number(value));
+                }
+            }
+            if mist.color != plain.color {
+                line += &format!(" color {}", numbers(&mist.color));
+            }
+            self.line(&line);
+        }
+        if world.look != Look::default() {
+            self.look(&world.look);
         }
         if let Some(parts) = &world.parts {
             let far = match parts.far > 0.0 {
@@ -452,6 +525,22 @@ impl Writer {
                 number(layer.roughness)
             );
             for (word, asset) in [("texture", &layer.texture), ("normal", &layer.normal)] {
+                if let Some(asset) = asset {
+                    let _ = write!(line, " {word} {asset}");
+                }
+            }
+            // Only what is not as usual.
+            if layer.friction != GroundLayer::FRICTION {
+                let _ = write!(line, " friction {}", number(layer.friction));
+            }
+            if layer.bounce != 0.0 {
+                let _ = write!(line, " bounce {}", number(layer.bounce));
+            }
+            if let Some(grip) = layer.grip {
+                let _ = write!(line, " grip {}", number(grip));
+            }
+            let names = [&layer.step, &layer.hit, &layer.dust];
+            for (word, asset) in ["step", "hit", "dust"].into_iter().zip(names) {
                 if let Some(asset) = asset {
                     let _ = write!(line, " {word} {asset}");
                 }
@@ -833,6 +922,22 @@ fn breakable(line: &mut Line<'_>) -> Read<Breakable> {
     Ok(out)
 }
 
+/// The materials that a model wears in place of its own.
+fn materials(line: &mut Line<'_>) -> Read<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    while line.take("material") {
+        let asset = line.name("a material asset")?;
+        let part = match line.take("on") {
+            true => line.text("the name of a material of the model")?,
+            false => String::new(),
+        };
+        if out.insert(part, asset).is_some() {
+            return Err(line.error("the model has two materials for the same part".to_owned()));
+        }
+    }
+    Ok(out)
+}
+
 /// Reads one component line. Returns `false` if `key` is no component.
 fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
     match key {
@@ -844,6 +949,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                     Some(_) => Some(Animation::Graph(line.name("an animation asset")?)),
                     None => None,
                 },
+                materials: materials(line)?,
             });
         }
         "collider" => c.collider = Some(collider(line)?),
@@ -1042,6 +1148,8 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
         "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
         "grip" => grip(line, &mut c.grips)?,
+        "path" => c.path = Some(Path::read(line)?),
+        "rides" => c.rides = Some(Rides::read(line)?),
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "mind" => c.mind = Some(line.name("a mind asset")?),
@@ -1064,7 +1172,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
         }
         "property" => line.insert_value(&mut c.properties)?,
-        _ => return Ok(false),
+        _ => return part(key, line, &mut c.path),
     }
     Ok(true)
 }
@@ -1185,6 +1293,8 @@ fn repeats(key: &str) -> bool {
             | "param"
             | "role"
             | "grip"
+            | "point"
+            | "along"
             | "override"
             | "stamp"
             | "row"
@@ -1412,6 +1522,34 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
         "bounce" => world.sky.bounce = line.parse("a strength")?,
         "mirrors" => world.sky.mirrors = line.parse("a strength")?,
+        "sky-air" => {
+            let mut air = Air {
+                dust: line.parse("an amount of dust")?,
+                ..Air::default()
+            };
+            if line.take("density") {
+                air.density = line.parse("an amount of air")?;
+            }
+            if line.take("clouds") {
+                air.clouds = line.parse("a share")?;
+            }
+            if line.take("clouds-from") {
+                air.clouds_from = line.parse("a number of metres")?;
+            }
+            if line.take("clouds-high") {
+                air.clouds_high = line.parse("a number of metres")?;
+            }
+            if line.take("above") {
+                air.above = line.parse("a number of metres")?;
+            }
+            if line.take("stars") {
+                air.stars = line.parse("a strength")?;
+            }
+            if line.take("land") {
+                air.land = line.floats("a colour")?;
+            }
+            world.sky.air = Some(air);
+        }
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),
         "sun" => {
             let mut sun = Sun {
@@ -1441,6 +1579,45 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
                 fog.start = line.parse("a distance")?;
             }
             world.fog = Some(fog);
+        }
+        "look" => {
+            let mut look = Look::default();
+            let name = line.word("a curve")?;
+            let known = Curve::ALL.iter().find(|(_, known)| *known == name);
+            let Some((curve, _)) = known else {
+                let names = Curve::ALL.map(|(_, name)| name).join(", ");
+                return Err(line.error(format!("a curve is one of {names}")));
+            };
+            look.curve = *curve;
+            if line.take("adapt") {
+                look.adapt = line.parse("a share")?;
+            }
+            if line.take("stops") {
+                look.stops = line.floats("a number of stops")?;
+            }
+            if line.take("even") {
+                look.even = line.floats("a share")?;
+            }
+            world.look = look;
+        }
+        "mist" => {
+            let mut mist = Mist {
+                density: line.parse("a density")?,
+                ..Mist::default()
+            };
+            if line.take("height") {
+                mist.height = line.parse("a height")?;
+            }
+            if line.take("floor") {
+                mist.floor = line.parse("a height")?;
+            }
+            if line.take("forward") {
+                mist.forward = line.parse("a share")?;
+            }
+            if line.take("color") {
+                mist.color = line.floats("a colour")?;
+            }
+            world.mist = Some(mist);
         }
         "parts" => {
             let mut parts = Parts::new(line.parse("a cell size")?);
@@ -1600,6 +1777,24 @@ fn ground_line(
             }
             if line.take("normal") {
                 layer.normal = Some(line.name("a texture asset")?);
+            }
+            if line.take("friction") {
+                layer.friction = line.parse("a friction")?;
+            }
+            if line.take("bounce") {
+                layer.bounce = line.parse("a bounce")?;
+            }
+            if line.take("grip") {
+                layer.grip = Some(line.parse("a grip")?);
+            }
+            if line.take("step") {
+                layer.step = Some(line.name("a sound")?);
+            }
+            if line.take("hit") {
+                layer.hit = Some(line.name("a sound")?);
+            }
+            if line.take("dust") {
+                layer.dust = Some(line.name("an effect asset")?);
             }
             terrain.layers.push(layer);
         }

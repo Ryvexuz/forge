@@ -163,8 +163,8 @@ fn mark(m: ptr<function, Marked>, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, 
             continue;
         }
         uv = part.xy + uv * part.zw;
-        let gx = spot.dx * part.zw;
-        let gy = spot.dy * part.zw;
+        let gx = spot.dx * part.zw * g.past.y;
+        let gy = spot.dy * part.zw * g.past.y;
         var cover = weight;
         if (maps.x >= 0.0) {
             let texel = textureSampleGrad(decal_colors, tiled, uv, i32(maps.x), gx, gy);

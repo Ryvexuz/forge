@@ -35,7 +35,7 @@ fn add(scene: &mut SceneCapture, picture: &DecalPicture) -> DecalPictureId {
 }
 
 /// A box on the ground around a place, this wide along X, up and along Z.
-fn on_ground([x, y, z]: Vec3, [wide, high, deep]: Vec3) -> Rows {
+pub(super) fn on_ground([x, y, z]: Vec3, [wide, high, deep]: Vec3) -> Rows {
     [
         [wide, 0.0, 0.0, x],
         [0.0, high, 0.0, y],
@@ -74,7 +74,7 @@ fn cube() -> Mesh {
 }
 
 /// Sun from the side, light from the sky, and a lamp.
-fn lit() -> (Environment, [PointLight; 1]) {
+pub(super) fn lit() -> (Environment, [PointLight; 1]) {
     let mut env = uniform(0.4);
     env.sun = sunny([0.5, 0.8, 0.3], 2.0).sun;
     let lamp = PointLight {
@@ -100,11 +100,11 @@ fn above() -> Camera {
     Camera::look_at([0.0, 3.0, 2.0], [0.0, 0.0, 0.0], 0.9)
 }
 
-fn view() -> Frame<'static> {
+pub(super) fn view() -> Frame<'static> {
     Frame::new(above(), dark())
 }
 
-fn floor() -> SceneCapture {
+pub(super) fn floor() -> SceneCapture {
     capture(&World {
         meshes: vec![plane(4.0)],
         materials: vec![grey(0.5, 1.0)],

@@ -1,0 +1,273 @@
+//! Materials of nodes, as a level has them and as the renderer gets them.
+//!
+//! What a thing wears is in `look.rs`, because scripts and cutscenes change that.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
+
+use gpu::scene::{
+    self as scene, Dress, GraphId, GraphPicture, GraphState, GraphValue, SceneRenderer,
+};
+use materials::{As, Compiled, Fault, MaterialDef, ParameterKind};
+
+/// A material of the level with what it needs.
+#[derive(Debug)]
+pub struct LoadedMaterial {
+    /// With the nodes and values of what it is an instance of.
+    pub def: MaterialDef,
+    pub compiled: Arc<Compiled>,
+    /// Asset names, in the order of [`Compiled::pictures`].
+    pub pictures: Vec<Option<String>>,
+}
+
+impl LoadedMaterial {
+    /// `picture` finds the asset for a path as it is in `def`. With `live` no number in a node needs
+    /// another shader, for somebody who edits them.
+    pub fn new(
+        def: MaterialDef,
+        live: bool,
+        picture: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, Fault> {
+        let compiled = materials::compile(&def, live)?;
+        let pictures = compiled.pictures.iter();
+        let pictures = pictures.map(|of| of.file.as_deref().map(&picture).transpose());
+        let pictures = pictures.collect::<Result<_, _>>();
+        Ok(Self {
+            pictures: pictures.map_err(|text| Fault { node: None, text })?,
+            compiled: Arc::new(compiled),
+            def,
+        })
+    }
+
+    /// Whether a parameter takes so many numbers, or what it has to say about that.
+    pub(super) fn takes(&self, parameter: &str, numbers: &[f32]) -> Result<(), String> {
+        let found = self.def.parameter(parameter);
+        let found = found.filter(|p| !matches!(p.kind, ParameterKind::Picture(_)));
+        let Some(found) = found else {
+            let all = self.def.parameters.iter();
+            let all = all.filter(|p| !matches!(p.kind, ParameterKind::Picture(_)));
+            let all: Vec<_> = all.map(|p| format!("`{}`", p.name)).collect();
+            let all = match all.is_empty() {
+                true => "and none that a script can change".to_owned(),
+                false => format!("only {}", all.join(", ")),
+            };
+            return Err(format!("no parameter `{parameter}`, {all}"));
+        };
+        if found.kind.clone().give(&materials::Value::of(numbers)) {
+            return Ok(());
+        }
+        let needs = match found.kind {
+            ParameterKind::Color { .. } => "one, three or four numbers",
+            ParameterKind::Vector { .. } => "one or three numbers",
+            _ => "one number",
+        };
+        Err(format!(
+            "a parameter `{parameter}` that takes {needs}, not {}",
+            numbers.len()
+        ))
+    }
+
+    /// What a parameter is if nobody changes it, and how many numbers it has.
+    pub(super) fn usual(&self, parameter: &str) -> Option<([f32; 4], usize)> {
+        Some(match self.def.parameter(parameter)?.kind {
+            ParameterKind::Number { value, .. } => ([value, 0.0, 0.0, 0.0], 1),
+            ParameterKind::Color { value } => (value, 4),
+            ParameterKind::Vector { value: [x, y, z] } => ([x, y, z, 0.0], 3),
+            ParameterKind::Picture(_) => return None,
+        })
+    }
+}
+
+/// What a model wears at the moment of a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownDress<'a> {
+    /// The number of the material of the model that it is in place of, or all others.
+    pub part: Option<u32>,
+    /// Asset name, a key of [`super::LoadedLevel::materials`].
+    pub material: &'a str,
+    /// Parameters that are not as in the file.
+    pub values: Vec<GraphValue>,
+}
+
+struct Known {
+    from: Arc<LoadedMaterial>,
+    /// Those that it was made with. `None` for one that is not there.
+    pictures: Vec<Option<Weak<scene::Picture>>>,
+    id: GraphId,
+    /// The renderer has said what is wrong with it.
+    told: bool,
+}
+
+/// For each picture of a material what it was made of, and what the graphics card has.
+type Given = Vec<(Option<Weak<scene::Picture>>, Option<GraphPicture>)>;
+/// By the name of the asset, and whether they are colours.
+type Pictures = BTreeMap<(String, bool), (Weak<scene::Picture>, GraphPicture)>;
+
+/// The materials that the renderer has.
+#[derive(Default)]
+pub struct Wardrobe {
+    known: BTreeMap<String, Known>,
+    pictures: Pictures,
+}
+
+impl Wardrobe {
+    /// Gives the renderer the materials that it does not have yet or that are others now, and frees
+    /// those that are gone. Pictures that `picture` does not know are white or flat for now.
+    /// Returns the names of pictures that the renderer refused.
+    pub fn set<'a>(
+        &mut self,
+        materials: impl Iterator<Item = (&'a str, &'a Arc<LoadedMaterial>)>,
+        picture: impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        let mut old = std::mem::take(&mut self.known);
+        let mut kept = std::mem::take(&mut self.pictures);
+        let mut failed = Vec::new();
+        for (name, material) in materials {
+            let before = old.remove(name);
+            let given = self.given(material, &mut kept, &picture, renderer, &mut failed);
+            self.make(name, material, before, given, renderer);
+        }
+        for gone in old.into_values() {
+            renderer.remove_graph(gone.id);
+        }
+        failed
+    }
+
+    /// The same for one more or another one in the place of one that is there, which can be in every
+    /// frame. A picture that `picture` does not know is the one of its name that is there already.
+    pub(super) fn put<'a>(
+        &mut self,
+        name: &str,
+        material: &Arc<LoadedMaterial>,
+        picture: impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        let mut failed = Vec::new();
+        let before = self.known.remove(name);
+        let mut kept = self.pictures.clone();
+        let given = self.given(material, &mut kept, &picture, renderer, &mut failed);
+        self.make(name, material, before, given, renderer);
+        failed
+    }
+
+    /// The pictures of a material on the graphics card, and those that they were made of.
+    fn given<'a>(
+        &mut self,
+        material: &LoadedMaterial,
+        kept: &mut Pictures,
+        picture: &impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        renderer: &SceneRenderer,
+        failed: &mut Vec<(String, String)>,
+    ) -> Given {
+        let mut given = Given::default();
+        for (file, of) in material.pictures.iter().zip(&material.compiled.pictures) {
+            let Some(file) = file else {
+                given.push((None, None));
+                continue;
+            };
+            let key = (file.clone(), of.shows == As::Color);
+            let found = picture(file);
+            if let Some(found) = found {
+                let same =
+                    |known: &(Weak<scene::Picture>, _)| known.0.ptr_eq(&Arc::downgrade(found));
+                if let Some(known) = kept.remove(&key).filter(same) {
+                    self.pictures.insert(key.clone(), known);
+                } else if !self.pictures.get(&key).is_some_and(same) {
+                    match renderer.loader().graph_picture(found, of.shows) {
+                        Ok(made) => {
+                            let made = (Arc::downgrade(found), made);
+                            self.pictures.insert(key.clone(), made);
+                        }
+                        Err(error) => failed.push((file.clone(), error.to_string())),
+                    }
+                }
+            }
+            let made = self.pictures.get(&key).map(|(_, made)| made.clone());
+            given.push((found.map(Arc::downgrade), made));
+        }
+        given
+    }
+
+    fn make(
+        &mut self,
+        name: &str,
+        material: &Arc<LoadedMaterial>,
+        before: Option<Known>,
+        given: Given,
+        renderer: &mut SceneRenderer,
+    ) {
+        let (pictures, given): (Vec<_>, Vec<_>) = given.into_iter().unzip();
+        let compiled = &material.compiled;
+        let known = match before {
+            Some(known) => {
+                let same = known.pictures.len() == pictures.len()
+                    && (known.pictures.iter().zip(&pictures)).all(|pair| match pair {
+                        (Some(a), Some(b)) => a.ptr_eq(b),
+                        (None, None) => true,
+                        _ => false,
+                    });
+                let same = same && Arc::ptr_eq(&known.from, material);
+                if !same {
+                    renderer.replace_graph(known.id, compiled.clone(), &given);
+                }
+                Known {
+                    from: material.clone(),
+                    pictures,
+                    told: known.told && same,
+                    ..known
+                }
+            }
+            None => Known {
+                from: material.clone(),
+                pictures,
+                id: renderer.add_graph(compiled.clone(), &given),
+                told: false,
+            },
+        };
+        self.known.insert(name.to_owned(), known);
+    }
+
+    /// Whether shaders of materials are still being made, so that the same picture will be another
+    /// one later.
+    pub fn waits(&self, renderer: &SceneRenderer) -> bool {
+        let mut known = self.known.values();
+        known.any(|known| renderer.graph_state(known.id) == Some(GraphState::Compiling))
+    }
+
+    /// What is wrong with materials, each once.
+    pub fn faults(&mut self, renderer: &SceneRenderer) -> Vec<(String, Fault)> {
+        let mut out = Vec::new();
+        for (name, known) in self.known.iter_mut().filter(|(_, known)| !known.told) {
+            if let Some(GraphState::Wrong(fault)) = renderer.graph_state(known.id) {
+                known.told = true;
+                out.push((name.clone(), fault));
+            }
+        }
+        out
+    }
+
+    pub fn id(&self, name: &str) -> Option<GraphId> {
+        self.known.get(name).map(|known| known.id)
+    }
+
+    /// What the renderer is told about one model.
+    pub(super) fn dresses<'a>(
+        &self,
+        shown: &'a [ShownDress<'_>],
+    ) -> impl Iterator<Item = Dress<'a>> {
+        shown.iter().filter_map(|dress| {
+            Some(Dress {
+                material: dress.part,
+                graph: self.id(dress.material)?,
+                values: &dress.values,
+            })
+        })
+    }
+
+    /// Starts over, for a new renderer.
+    pub fn forget(&mut self) {
+        self.known.clear();
+        self.pictures.clear();
+    }
+}

@@ -37,6 +37,7 @@ pub enum Icon {
     Vehicle,
     Wheel,
     Joint,
+    Path,
     Trigger,
     Collider,
     /// Something without parts, such as the parent of a group.
@@ -72,6 +73,8 @@ pub enum Role {
     Navigation,
     /// A joint, or the wheels and the front of a vehicle.
     Moving,
+    /// A path, or the one that something goes along.
+    Path,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +183,10 @@ impl LevelEditor {
             }
             line(Role::Navigation, self.navigation_lines(id));
             line(Role::Moving, self.moving_lines(id, shapes));
+            line(Role::Path, self.path_lines(id));
+            if let Some(rides) = self.rides(id) {
+                line(Role::Path, self.path_lines(rides.path));
+            }
         }
         marks
     }
@@ -217,6 +224,8 @@ impl LevelEditor {
             Icon::Wheel
         } else if self.joint(id).is_some() {
             Icon::Joint
+        } else if self.path(id).is_some() {
+            Icon::Path
         } else {
             match self.collider(id).map(|collider| collider.body) {
                 Some(Body::Sensor) => Icon::Trigger,

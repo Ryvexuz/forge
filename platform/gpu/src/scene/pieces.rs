@@ -58,6 +58,12 @@ struct Packed {
     range: [u32; 2],
 }
 
+/// What a list is for: all that is within these planes, or only what stands still or does not.
+pub(super) struct Sought {
+    pub planes: [[f32; 4]; 6],
+    pub still: Option<bool>,
+}
+
 /// The pieces of a model on the card.
 pub(super) struct Fine {
     pub parts: Vec<CutPart>,
@@ -220,7 +226,7 @@ impl Pieces {
         ctx: &GpuContext,
         sight: &Sight,
         parts: &[Drawn],
-        views: &[[[f32; 4]; 6]],
+        views: &[Sought],
         find: impl Fn(u32) -> Option<&'a Fine>,
     ) {
         self.collect();
@@ -232,8 +238,9 @@ impl Pieces {
             return;
         };
         let (mut listed, mut most) = (0, 0_u64);
-        for (view, planes) in views.iter().enumerate() {
-            for d in parts.iter().filter(|d| d.fine) {
+        for (view, Sought { planes, still }) in views.iter().enumerate() {
+            let wanted = |d: &&Drawn| d.fine && still.is_none_or(|still| d.still == still);
+            for d in parts.iter().filter(wanted) {
                 let ([x, y, z], radius) = (d.center, d.radius);
                 let out = |p: &[f32; 4]| p[0] * x + p[1] * y + p[2] * z + p[3] < -radius;
                 let Some(part) = find(d.slot()).map(|fine| &fine.parts[d.part() as usize]) else {

@@ -104,10 +104,10 @@ fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f3
     if (met) {
         let cell = floor((start + pace * t).xy / f32(1u << u32(finest)));
         let far = near / textureLoad(nearest_stored, vec2<i32>(cell), finest).r;
-        let ndc = (place - 0.5) * vec2<f32>(2.0, -2.0);
-        let hit = g.eye.xyz + (g.forward.xyz + g.right.xyz * ndc.x + g.up.xyz * ndc.y) * far;
+        let ndc = (place - 0.5) * vec2<f32>(2.0, -2.0) - g.shift.xy;
+        let hit = (g.forward.xyz + g.right.xyz * ndc.x + g.up.xyz * ndc.y) * far;
         there = vec4<f32>(hit, 1.0);
-        wide = wide * distance(hit, pos);
+        wide = wide * distance(hit, pos - g.eye.xyz);
     }
     let then = g.before * there;
     if (then.w <= 0.0) {

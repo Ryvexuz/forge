@@ -1,4 +1,4 @@
-//! Text entry.
+//! Text entry, on one line or several.
 
 use egui::TextBuffer as _;
 use egui::text::{CCursor, CCursorRange, CharIndex};
@@ -86,9 +86,10 @@ impl<'a> TextField<'a> {
         self
     }
 
-    /// Room for several lines. Enter begins a new one, and leaving the field commits it.
+    /// Room for so many lines, and more as they are typed. Enter begins another one, so only
+    /// leaving the field ends the change.
     pub fn lines(mut self, lines: usize) -> Self {
-        self.lines = lines.max(1);
+        self.lines = lines.max(2);
         self
     }
 
@@ -146,9 +147,11 @@ fn field(
         p.text_disabled
     };
     let several = field.lines > 1;
-    let edit = match several {
-        true => TextEdit::multiline(text).desired_rows(field.lines),
-        false => TextEdit::singleline(text),
+    let (edit, align) = if several {
+        let edit = TextEdit::multiline(text).desired_rows(field.lines);
+        (edit, egui::Align2::LEFT_TOP)
+    } else {
+        (TextEdit::singleline(text), egui::Align2::LEFT_CENTER)
     };
     let mut shown = edit
         .id(id)
@@ -158,10 +161,7 @@ fn field(
         .desired_width(width)
         .lock_focus(field.keep_tab)
         .min_size(vec2(0.0, height))
-        .align(match several {
-            true => egui::Align2::LEFT_TOP,
-            false => egui::Align2::LEFT_CENTER,
-        })
+        .align(align)
         .frame(
             egui::Frame::new()
                 .fill(if ui.is_enabled() { p.field } else { p.panel })
@@ -181,9 +181,10 @@ fn field(
         && let Some(paste) = middle_click_paste(ui.ctx())
         && let Some(pos) = response.interact_pointer_pos().or(response.hover_pos())
     {
-        let paste = match several {
-            true => paste.replace("\r\n", "\n"),
-            false => paste.replace(['\n', '\r'], " "),
+        let paste = if several {
+            paste.replace("\r\n", "\n")
+        } else {
+            paste.replace(['\n', '\r'], " ")
         };
         let caret = shown.galley.cursor_from_pos(pos - shown.galley_pos);
         let after = caret + text.insert_text(&paste, caret.index);

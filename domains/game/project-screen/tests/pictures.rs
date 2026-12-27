@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use live_link::land::{Land, TILE};
-use live_link::level_document::{Asset, AssetKind};
+use live_link::level_document::{Asset, AssetKind, Content, LevelDocument};
 use studio_ui::Color32;
 use studio_ui::accesskit::Role;
 use studio_ui::software::Image;
@@ -318,6 +318,57 @@ fn effects_levels_menus_and_sounds_show_what_they_are() {
     for ending in ["bsui", "bslevel"] {
         assert!(share(&icon(&h, ending), warm) < 0.01, "{ending}");
     }
+}
+
+/// Without light on it, so that its colour is the one in the file.
+const GREEN: &str = r#"{ "format": "material", "version": 1, "unlit": true,
+    "parameters": [{ "name": "paint", "type": "color", "value": [0, 0.8, 0.02] }],
+    "nodes": [{ "id": 1, "kind": "parameter", "at": [-240, 0], "set": { "name": "paint" } }],
+    "output": { "at": [0, 0], "in": { "color": "1" } } }"#;
+
+#[test]
+fn a_material_shows_on_a_ball_and_in_the_level_that_wears_it() {
+    let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
+    let folder = Folder::game("materials");
+    folder.write("green.bsmat", GREEN);
+    let red = r#"{ "format": "material", "version": 1, "of": "green.bsmat",
+        "values": { "paint": [0.8, 0, 0.02] } }"#;
+    folder.write("red.bsmat", red);
+    folder.write("broken.bsmat", "nothing that belongs there");
+    let path = folder.0.join("levels/gate.bslevel");
+    let mut level = LevelDocument::load_from_path(&path).unwrap();
+    let asset = Asset::from_file(&folder.0, AssetKind::Material, "red.bsmat").unwrap();
+    level.assets.insert("red".to_owned(), asset);
+    let asset = Asset::from_file(&folder.0, AssetKind::Material, "green.bsmat").unwrap();
+    level.assets.insert("green".to_owned(), asset);
+    for entity in level.entities.values_mut() {
+        if let Content::Own(parts) = &mut entity.content
+            && let Some(model) = &mut parts.model
+        {
+            model.materials.insert(String::new(), "red".to_owned());
+        }
+    }
+    level
+        .save_to_path(&folder.0.join("levels/worn.bslevel"))
+        .unwrap();
+
+    let mut h = open(&folder);
+    h.state.files.set_card(&card);
+    drawn(&mut h);
+    keep(&h, "materials");
+    let green = |c: Color32| c.g() > 100 && c.r() < c.g() / 2 && c.b() < c.g() / 2;
+    let red = |c: Color32| c.r() > 100 && c.g() < c.r() / 2 && c.b() < c.r() / 2;
+    let ball = preview(&h, "green.bsmat");
+    assert!(share(&ball, green) > 0.4, "{}", share(&ball, green));
+    let ball = preview(&h, "red.bsmat");
+    assert!(share(&ball, red) > 0.4, "{}", share(&ball, red));
+    assert!(share(&preview(&h, "broken.bsmat"), red) < 0.01);
+    go(&mut h, "levels");
+    drawn(&mut h);
+    keep(&h, "a worn level");
+    let (plain, worn) = (preview(&h, "gate.bslevel"), preview(&h, "worn.bslevel"));
+    let (plain, worn) = (share(&plain, red), share(&worn, red));
+    assert!(worn > plain + 0.1, "{plain} and {worn}");
 }
 
 #[test]

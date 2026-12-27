@@ -119,6 +119,7 @@ impl Destruction {
             return Err(Error::Invalid("state of an object with other pieces"));
         }
         entry.guided = Some(told.guided.clone());
+        entry.gone = told.gone.clone();
         let mut broken = Vec::new();
         let mut touched = BTreeSet::new();
         for bond in told.joints.iter() {
@@ -139,15 +140,31 @@ impl Destruction {
             self.report(world, &broken);
         }
         let first_new = self.next;
+        let mut shaken = BTreeSet::new();
         for body in self.bodies_of(object) {
             self.unchecked.remove(&body);
             self.checks.remove(&body);
             let cluster = self.clusters.get(&body);
             if cluster.is_some_and(|c| c.chunks.iter().any(|chunk| touched.contains(chunk))) {
-                self.split(world, body)?;
+                shaken.insert(body);
             }
         }
+        self.queue(world, shaken)?;
+        if told.old {
+            // Found like this: it is all apart at once.
+            let (limit, released) = (self.limits.release, self.released);
+            self.limits.release = usize::MAX;
+            let apart = self.release(world);
+            (self.limits.release, self.released) = (limit, released);
+            apart?;
+        } else {
+            self.release(world)?;
+        }
         for body in self.bodies_of(object) {
+            // What waits gets its say when it comes apart.
+            if self.waiting.contains_key(&body) {
+                continue;
+            }
             let Some(cluster) = self.clusters.get_mut(&body) else {
                 continue;
             };
@@ -180,7 +197,7 @@ impl Destruction {
         let (age, fading) = (old.age, old.fading);
         world.remove(body)?;
         self.clusters.remove(&body);
-        let new = self.spawn(world, object, chunks, motion)?;
+        let new = self.spawn(world, object, chunks, motion, &[])?;
         if let Some(cluster) = self.clusters.get_mut(&new) {
             (cluster.age, cluster.fading) = (age, fading);
         }

@@ -10,19 +10,37 @@ struct Mark {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var depth: texture_depth_multisampled_2d;
+@group(0) @binding(1) var depth: Depths;
 @group(0) @binding(2) var<uniform> mark: Mark;
 @group(0) @binding(3) var mask: texture_2d<f32>;    // the shape to outline, and what is seen of it
 @group(0) @binding(4) var smoothed: sampler;
 
+// One when a depth is not behind another.
+fn above(own: f32, there: f32) -> f32 {
+    let limit = select(there * 0.997, there - 0.0015 * g.lens.y / g.lens.z, is_parallel());
+    return select(0.0, 1.0, own >= limit);
+}
+
 // Share of a pixel in which nothing is nearer than a point. What lies on a surface counts as seen.
 fn seen_at(clip: vec4<f32>) -> f32 {
-    let at = vec2<i32>(clip.xy * mark.screen.zw * vec2<f32>(textureDimensions(depth)));
+    let size = vec2<f32>(textureDimensions(depth));
+    let place = clip.xy * mark.screen.zw * size;
+    let at = vec2<i32>(place);
     var sum = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let there = textureLoad(depth, at, i);
-        let limit = select(there * 0.997, there - 0.0015 * g.lens.y / g.lens.z, is_parallel());
-        sum = sum + select(0.0, 0.25, clip.z >= limit);
+    if (SAMPLES == 1) {
+        // The four around it, which a picture that adds up over time has moved.
+        let moved = place + g.shift.xy * vec2<f32>(0.5, -0.5) * size - 0.5;
+        let f = fract(moved);
+        for (var i = 0; i < 4; i = i + 1) {
+            let step = vec2<i32>(i & 1, i >> 1u);
+            let near = clamp(vec2<i32>(floor(moved)) + step, vec2<i32>(0), vec2<i32>(size) - 1);
+            let share = mix(1.0 - f, f, vec2<f32>(step));
+            sum = sum + share.x * share.y * above(clip.z, textureLoad(depth, near, 0));
+        }
+        return sum;
+    }
+    for (var i = 0; i < SAMPLES; i = i + 1) {
+        sum = sum + above(clip.z, textureLoad(depth, at, i)) / f32(SAMPLES);
     }
     return sum;
 }

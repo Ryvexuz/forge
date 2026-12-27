@@ -131,6 +131,22 @@ declare extern type Entity with
 	sequence_speed: number?
 	-- Read only.
 	sequence_length: number?
+	-- How long the path of this entity is in metres. nil if it has none.
+	function path_length(self): number?
+	-- The place after so many metres of its path, the way the path goes there, what is up, and how wide
+	-- it is. An open path ends at both ends, a closed one goes round and round.
+	function path_at(self, distance: number): (vector?, vector?, vector?, number?)
+	-- How many metres along the path the place nearest to `point` is, and how far it is from there.
+	function path_nearest(self, point: vector): (number?, number?)
+	-- Moves this entity along the path of another one, at `speed` metres per second. It begins `start`
+	-- metres from the beginning of the path, or at the place nearest to it. `near` is a tag: it stays
+	-- next to the nearest thing with that. `turned` keeps -z along the path, `facing` towards what it is
+	-- near. At an end of the path its script gets the event `path_end`.
+	function ride(self, path: Entity, options: { speed: number, start: number?, at_end: ("stop" | "again" | "back")?, near: string?, turned: boolean?, facing: boolean? }): ()
+	function stop_riding(self): ()
+	-- Where it is on the path and how fast it goes, or nil if it does not ride. Both can be set.
+	ride_distance: number?
+	ride_speed: number?
 	function has_tag(self, tag: string): boolean
 	-- Gives it a tag or takes one away, for everybody. `world.find_all` knows at once.
 	function add_tag(self, tag: string): ()
@@ -184,6 +200,17 @@ declare extern type Entity with
 	function set_tint(self, tint: vector?, options: ColorOptions?): ()
 	-- Linear light that the surface of its model gives off, besides that of its materials.
 	function set_glow(self, glow: vector?, options: ColorOptions?): ()
+	-- Puts a material of nodes on its model, `on` one of the materials that the model has or on all
+	-- that wear nothing else. "" is for the model's own, and without one it is as the level has it.
+	function set_material(self, material: string?, options: { on: string? }?): ()
+	-- Gives a parameter of what its model wears another value, and without one that of the material.
+	-- One number is also a gray. It gets there in some `seconds`, usually at once.
+	function set_material_value(
+		self,
+		name: string,
+		value: (number | vector | { number })?,
+		options: { on: string?, seconds: number? }?
+	): ()
 	-- Changes the effect that the level gave it. What is left out stays, and without a table it is
 	-- as the level has it. While `on` is false, no new particles appear.
 	function set_effect(self, change: OwnEffectChange?): ()
@@ -245,13 +272,34 @@ export type Wheel = {
 	position: vector?,
 	normal: vector?,
 	ground: Entity?,
+	material: GroundMaterial?,
 	-- Newtons.
 	load: number,
 	-- Metres per second at which its tyre slides.
 	slides_along: number,
 	slides_across: number,
 }
-export type RayHit = { entity: Entity, point: vector, normal: vector, distance: number }
+export type RayHit = {
+	entity: Entity,
+	point: vector,
+	normal: vector,
+	distance: number,
+	-- Of the ground, if it hit that.
+	material: GroundMaterial?,
+}
+-- A layer of the ground, as the level describes it. Where layers mix, it is the one there is most of.
+export type GroundMaterial = {
+	name: string,
+	friction: number,
+	bounce: number,
+	-- How well tyres hold, 1 as on a dry road.
+	grip: number,
+	-- What a foot sounds like on it, and what hits it, for audio.play.
+	step: string?,
+	hit: string?,
+	-- The effect of what flies up, for effects.play.
+	dust: string?,
+}
 -- `limb` is the name of its joint.
 export type LimbHit = { limb: string, point: vector, normal: vector, distance: number }
 export type Break = {
@@ -265,7 +313,13 @@ export type Break = {
 	-- "impact", "blast", "script", or "load" if it could not carry itself.
 	cause: string,
 }
-export type Hit = { point: vector, normal: vector, impulse: number }
+export type Hit = {
+	point: vector,
+	normal: vector,
+	impulse: number,
+	-- Of the ground, if it hit that.
+	material: GroundMaterial?,
+}
 
 -- The entity this script belongs to.
 declare entity: Entity
@@ -313,6 +367,9 @@ declare world: {
 	broadcast: (name: string, data: any?) -> (),
 	-- The nearest solid thing. Skips `ignore` and its children.
 	raycast: (origin: vector, direction: vector, distance: number, ignore: Entity?) -> RayHit?,
+	-- The layer of the ground at a place, however far above or below it. Nil without layers, beside
+	-- the ground and in a hole.
+	ground_material: (at: vector) -> GroundMaterial?,
 	-- An explosion. Breaks what is breakable within `radius` metres with up to `impulse` newton
 	-- seconds, and throws what is loose outwards at up to `speed` metres per second, usually 10.
 	blast: (at: vector, radius: number, impulse: number, speed: number?) -> (),
@@ -603,6 +660,10 @@ declare game: {
 	quit: () -> (),
 	-- How much work a picture is on this computer, for a menu with settings. "high" at first.
 	set_quality: (level: "low" | "medium" | "high" | "best") -> (),
+	-- How edges get smooth on this computer. "temporal" adds up pictures over time, so it also finds
+	-- detail when a picture is drawn with fewer pixels. "samples" looks at each pixel four times and
+	-- leaves nothing behind what moves. nil is what the quality says.
+	set_smoothing: (way: ("temporal" | "samples")?) -> (),
 	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
 	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
 	set_gpu_time: (ms: number?) -> (),

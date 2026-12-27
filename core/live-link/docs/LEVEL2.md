@@ -32,6 +32,8 @@ world
   mirrors 1
   sun -0.4 -1 -0.3 color 1 0.96 0.9 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
+  mist 0.02 height 4
+  look natural adapt 0.4 even 0.1 0.15
 
 asset coin model "models/coin.glb"
   sha256 <64 hexadecimal digits>
@@ -63,9 +65,9 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `bounce`, `mirrors`, `sun`, `fog`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sky-air`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -81,7 +83,7 @@ is refused at `friction`, because `friction` comes before `offset`, and the mess
 holds for every line of the format.
 
 ```components
-model ASSET [animation "CLIP" | graph ASSET]
+model ASSET [animation "CLIP" | graph ASSET] [material MATERIAL [on "PART"]] ...
 collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
 falling [drag D] [spin-drag D] [gravity G] [center X Y Z] [hold AXES] [hold-turn AXES]
 breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
@@ -102,6 +104,8 @@ vehicle [force N] [top S] [brake N] [steer DEGREES] [grip G] [drag D] [down D] [
 wheel [radius R] [travel METRES] [hertz H] [damping D] [steered] [driven] [braked]
 ragdoll [mass KILOGRAMS] [limp]
 grip "JOINT" at X Y Z [degrees X Y Z]
+path [closed] [width METRES]
+rides ENTITY speed S [start METRES] [again | back] [near TAG] [turned | facing]
 sequence ASSET [speed S] [start]
 spawn GROUP
 mind ASSET
@@ -113,7 +117,7 @@ property NAME TYPE VALUE
 
 | Line | What to know |
 |---|---|
-| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph |
+| `model` | `animation` plays a clip of the model over and over, `graph` an animation graph. `material` puts a [material of nodes](../../../platform/materials/docs/MATERIALS.md) on all of the model, and with `on` in place of the material of that name in the model's file. There can be several, one for each name |
 | `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
 | `falling` | How something `dynamic` moves, where it differs. `drag` and `spin-drag` slow it down, in parts of its speed per second. `gravity` is 1 without the word, 0 floats and less rises. `center` is where its weight is, next to its middle: low makes it hard to tip over. `hold` and `hold-turn` with some of `x y z` keep it from moving along or turning about these axes of the world |
 | `breakable` | See [Breaking](#breaking) |
@@ -128,6 +132,7 @@ property NAME TYPE VALUE
 | `mind` | A tree of what a character does and when, from a [`.bsmind` file](../../../platform/minds/docs/MINDS.md) |
 | `senses` | Whom it sees and hears: those with one of the tags. Sees 20 metres far and 120 degrees wide, and within `near` 1.5 all around. Notices somebody at the end of its sight after 0.4 seconds. `hearing` is times how far noises carry, and `remember` how long it keeps somebody in mind, 8 seconds. With `sight 0` it is blind and with `hearing 0` deaf |
 | `grip` | Where a hand goes while something is carried, one line for each. See [On a joint](#on-a-joint) |
+| `path`, `rides` | See [Paths](#paths). `point`, `road` and `along` lines after `path` say where it goes and what is on it |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -135,8 +140,11 @@ property NAME TYPE VALUE
 The lines of `world` that have several words:
 
 ```world
+sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METRES] [above METRES] [stars STRENGTH] [land R G B]
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
+mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
+look CURVE [adapt SHARE] [stops DOWN UP] [even DARK BRIGHT]
 parts CELL [reach METRES] [far METRES] [memory MIB]
 layer NAME [off]
 navigation [NAME] radius R height H climb C slope DEGREES [cell S]
@@ -355,7 +363,84 @@ prefab rifle
 `grip "JOINT" at X Y Z` is a place on this thing. As long as somebody carries it, by `parent-joint` or because a
 script says `entity:attach_to`, that joint of their figure holds on there. With `degrees` the hand is also turned
 like that next to the thing. Two things can both have a grip for the same hand: it holds what was taken last,
-and goes back to the other one when that is gone. Joints that the figure does not have are left out.
+and goes back to the other one when that is gone. Joints that the figure does not have are left out. A grip that
+the arm does not get at for half a second is said once in the log.
+
+## Paths
+
+```text
+entity 20 "Country road"
+  position 0 0 40
+  path width 6
+  point 0 0 0
+  point 40 2 -10
+  point 90 2 -60 width 8 roll 4
+  road shape 6 wider 1 paint Gravel texture asphalt
+  along model lamp every 25 side 4.5 turn 90 upright
+
+entity 21 "Bus"
+  rides 20 speed 8 back turned
+```
+
+A path is a smooth line through the points of its entity, in the space of that. It needs two points, or
+three if it is `closed` and leads back to the first. `width` is 4 metres without the word. The lines
+after it:
+
+```path
+point X Y Z [width W] [roll DEGREES]
+point X Y Z corner [width W] [roll DEGREES]
+point X Y Z in X Y Z out X Y Z [width W] [roll DEGREES]
+road follow [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road shape FADE [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road free [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road shape FADE [wider M] [paint LAYER] bare
+along (model ASSET | copy-of PREFAB) every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] [bend] [not-solid]
+along model ASSET every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] bend solid-box
+```
+
+| Line | What to know |
+|---|---|
+| `point` | The path goes through it smoothly. At a `corner` it goes straight to the point and straight on. With `in` and `out` it is a cubic Bézier curve, and these are the handles before and after the point, counted from the point. `width` and `roll` go over evenly from point to point. A positive `roll` leans to the right |
+| `road` | One for each path. `follow` lies on the ground, wherever that is, and the heights of the points do not matter. `shape` brings the ground to the height of the path, and back to its own within FADE metres beside it. `free` leaves the ground alone, such as on a bridge, and has an underside |
+| `wider`, `paint` | So many metres on each side belong to the road for the ground. `paint` covers the ground below with one of its layers. A `bare` road is only that: a path trodden in the ground, or a flat strip to build on |
+| `tile` | Metres of the picture across and along, 0 4 without the word. 0 across is the whole width. The upper side of the picture points along the path |
+| `thick` | How far the sides go down, 0.2 metres without the word. `roughness` is 0.9, `friction` 0.5 |
+| `along` | The same thing over and over, up to 16 lines for each path. -Z points along the path, and `turn` turns that. `side` is to the right, `gaps` keep the beginning and the end free. `fit` changes the distance a little, so that the last one is at the end of the path |
+| `ground`, `upright` | Stands on the ground instead of the path, and does not lean on slopes |
+| `bend` | The model is bent like the path, for fences, rails and walls. All of its length along Z becomes one step of `every` metres |
+| `not-solid` | Nothing collides with a `model`. The colliders of a prefab are its own matter |
+| `solid-box` | What bends collides as its bent box. A long wall of many triangles takes much less memory with it |
+
+The file only has the path. A game makes the rest when it loads the level: the ground is another one then, and
+roads and the things along them are entities like any other, with the `layer` and `always` of the path's
+entity and a property `path` that names it. So walkers, colliders, `parts` and other players know them. A path
+in a prefab has its road and row in every copy that a script spawns, too. Nothing of such a copy lies on the
+ground or shapes it: all of it is where the path is, as with `free`.
+
+A `free` road and what stands along it, without `ground`, go with the entity of the path when that moves.
+What lies on the ground stays, and so does everything in a world that is loaded in `parts`. A script that
+moves such a path gets an error that says so, and there is a warning in the log if something else has moved it.
+
+`rides ENTITY` moves something along the path of another entity from the beginning of the game, at `speed`
+metres per second. Below zero it goes backwards. It starts `start` metres from the beginning of the path and stops at the
+end. With `again` it begins anew, with `back` it turns around. On a closed path it goes round and round. `turned`
+keeps -Z along the path. It carries who stands on it if it has a `kinematic` collider. A `character` walks
+along the path on its feet.
+
+With `near TAG` it goes to the place on the path next to the nearest thing with this tag, at `speed` at most.
+`facing` keeps -Z towards that. So a camera on a rail is
+
+```text
+entity 30 "Camera"
+  camera fov 50 active
+  rides 20 speed 12 near player facing
+```
+
+Scripts know `entity:path_at(metres)`, `entity:path_nearest(point)`, `entity:path_length()` and `entity:ride(path)`.
+
+In the level editor, Create > Path and Create > Road put a point with each click on the ground. A click on
+the first point closes the path, Escape ends it, and Draw Path (L) goes on with the selected one. Its points,
+the marks between them for new ones and the handles beside them can be pulled in the view. Everything else is in the inspector.
 
 ## Cutscenes
 
@@ -390,6 +475,18 @@ A Radiance `.hdr` file can be brighter than white, so its sun or lamps give as m
 where it was taken. In a `.png` or `.jpg` nothing is brighter than 1. Without a picture the sky is
 painted from `sky-top` and `sky-horizon`.
 
+`sky-air DUST` works the sky out from where the sun stands: blue by day, red in the evening, dark once it
+has set. The `color` and `intensity` of the sun are then what it sends to the top of the air. What gets through
+to the level is less and redder the lower it stands, and clouds, shade and what is far away follow as well. A
+clear day has a `DUST` of 1, and at 10 it is hazy, with a white glow around the sun. `density` is how much air
+there is, 1 as on Earth, `above` how high the level is over the sea `stars` how bright they are at
+night, 1 as they look to eyes that are used to the dark, and `land` the colour of the land around it.
+`clouds` is the share of the sky behind clouds, 0.25 if nothing is said. They begin at a height of `clouds-from`
+metres in the level, 1200 if nothing is said, and the highest are `clouds-high` metres high, 1400 if nothing is said.
+They go with the `wind`, and their shade goes over the land. At the quality `low` they are flat. With a sun that is no line in `world` but a
+`light directional` of an entity, a script that turns the entity makes days and nights.
+[How it works and what it costs](../../../platform/gpu/README.md#computed-sky).
+
 `bounce AMOUNT` from 0 to 1 lets surfaces pass light on to each other: 1 is as much as they do in the
 world, and without the line they pass on none. A room then gets light only through its windows and
 from its lamps, a red wall colours the floor next to it, and what glows lights what is around it.
@@ -402,6 +499,24 @@ mirror, and there they show the light around or the sky, as they do everywhere w
 Surfaces with a roughness above 0.4 are too dull for it. The qualities `low` and `medium` leave it out.
 [How it works and what it costs](../../../platform/gpu/README.md#mirrors).
 
+`mist DENSITY` fills the air with fine drops or dust, so that light can be seen on its way: beams of
+spots and of the sun through windows, with the shadows in them, and a glow around lamps. The density is
+the share of light that a metre takes, 0.01 for a damp night and 0.05 for a smoky room. With `height`
+a third of it is left that far above the `floor`, so it lies on the ground. `forward` says how much of the
+light goes on the way it came, from 0 for dust to 0.8 for drops: then lamps that shine towards the eye
+have a strong glow. `color` below 1 makes dark smoke. It is there up to 128 metres from the eye, and `fog`
+hides what is further. [How it works and what it costs](../../../platform/gpu/README.md#light-in-the-air).
+
+`look CURVE` says how light becomes colours on the screen. `natural` is for lamps, fire and sun: what is
+bright keeps most of its colour on the way to white, and shadows are deep, as on film. `neutral`, as
+without the line, shows things in plain light in exactly their colours, and `film` is soft and pale. With
+`adapt` the exposure follows the picture, as eyes get used to the dark: the share says how far, so at 0.6
+a night is still darker than a day, and `stops` how far down and up it may go, -3 and 2 if nothing is
+said. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
+that shadows show what is in them and bright windows what is behind them. What a script does with
+`screen.finish` comes on top.
+[How it works and what it costs](../../../platform/gpu/README.md#exposure).
+
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
@@ -411,12 +526,21 @@ than the heights. Its `mix-row` lines hold two hexadecimal digits for every laye
 the order of the `layer` lines. They add up to 255. Without `mix` the first layer covers everything,
 and without layers the game chooses a look by `surface`.
 
+A `layer` line can go on with what the ground is like to touch:
+`[friction F] [bounce B] [grip G] [step SOUND] [hit SOUND] [dust EFFECT]`. `friction` is 0.5 and
+`bounce` 0 unless given, as for a `collider`. `grip` is how well tyres hold, 1 as on a dry road, and
+goes by the friction without it, so 0.5 gives 1. Where layers mix, these three mix as they do.
+`step` and `hit` name sounds or events of a sound bank and `dust` an effect. The game itself plays none
+of them: a script finds them where something steps or hits
+([Ground](../../../platform/game-script/README.md#ground)).
+
 Ground with more than 1,025 points along a side is in a file of its own. `file ASSET` names it, an
 asset of the kind `ground` (`.land`), and takes the place of `stamp`, `heights` and `mix`. It holds
 heights, the mix and holes in tiles of 128 by 128 cells, at several levels of detail, so that a game
 only reads what is near. `size` stays the side in metres and `layer` lines stay here, as many as the
 file has. The format is described in [`land.rs`](../src/land.rs): up to 32,768 cells along a side,
-heights up to 16,000 m in steps of 1/512 m.
+heights up to 16,000 m in steps of 1/512 m. The level editor reads and writes the heights of both kinds of ground as
+pictures ([Heights as pictures](../../../domains/game/game-runtime/docs/STREAMING.md#heights-as-pictures)).
 
 ### Plants
 
@@ -481,5 +605,7 @@ them. `LevelDocument::read_asset` checks the bytes it returns.
 Cells at least 8 m wide, a `reach` of at most 32 cells, 64 layers of entities, four navigation sizes
 and 63 kinds of ground besides `ground`.
 
-100,000 entities in the file, 400,000 after prefabs are unfolded, 1,000 nodes per prefab, 64
+4,096 points and 16 `along` lines for each path, and 65,535 things and pieces of road along it.
+
+100,000 entities in the file, 400,000 after prefabs are unfolded and paths have put theirs in, 1,000 nodes per prefab, 64
 parents above an entity, 64 MiB per file. A prefab cannot contain another prefab.

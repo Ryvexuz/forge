@@ -25,6 +25,7 @@ function on_event(name, data)
     elseif name == "seek" then entity.sequence_time = 1.5
     elseif name == "pause" then entity.sequence_speed = 0
     elseif name == "on" then entity.sequence_speed = 1
+    elseif name == "slow" then entity.sequence_speed = 0.5
     elseif name == "wrong" then
         print(pcall(entity.play_sequence, entity, { sequence = "none" }))
         print(pcall(entity.play_sequence, entity, { roles = { Nobody = entity } }))
@@ -407,8 +408,9 @@ fn looks_change_over_those_of_scripts_and_what_stays_is_saved() {
     }
 }
 
-#[test]
-fn the_camera_cuts_at_once_and_goes_over_where_it_says() {
+/// Three cameras: one high above, one that is somewhere else at once in the middle of its time, and one
+/// that the picture goes over to.
+fn cameras(name: &str) -> (Folder, Game) {
     let cuts = r#""roles": [
         { "name": "A", "position": [0, 2, [[0, 10, "linear"], [1, 9, "hold"], [1.5, -20, "linear"], [2, -21]]] },
         { "name": "B", "position": [20, 2, 0] }],
@@ -418,7 +420,47 @@ fn the_camera_cuts_at_once_and_goes_over_where_it_says() {
          entity 3 \"B\"\nentity 4 \"Eye\"\n  position 0 50 0\n  camera fov 60 near 0.1 far 500 active\n",
         scene(&[("A", 2), ("B", 3)])
     );
-    let (_folder, mut game) = game("cuts", &[("scene", json(4.0, "back", cuts))], &body);
+    game(name, &[("scene", json(4.0, "back", cuts))], &body)
+}
+
+/// What has added up in a picture must not be seen after a cut, and has to stay for all else.
+#[test]
+fn the_renderer_hears_of_every_cut() {
+    let (_folder, mut game) = cameras("heard");
+    let mut show = Show::default();
+    let mut cut = |game: &Game| show.frame(&game.picture(), 0.0, |frame| frame.cut);
+    wait(&mut game, 2);
+    assert!(!cut(&game), "there is nothing before the first");
+    tell(&mut game, "Scene", "play");
+    step(&mut game);
+    let mut cuts = Vec::new();
+    let mut last = 0.0;
+    for _ in 0..600 {
+        game.frame(1.0 / 144.0).unwrap();
+        let now = time(&game).unwrap_or(4.0);
+        if cut(&game) {
+            cuts.push((last, now));
+        }
+        last = now;
+    }
+    // Going over to B at 2 is none.
+    assert_eq!(cuts.len(), 3, "{cuts:?}");
+    for ((before, after), at) in cuts.into_iter().zip([0.2, 1.5, 3.5]) {
+        assert!(
+            before < at + 1e-6 && after > at - 1e-6 && after < at + 0.05,
+            "{at}: {before} {after}"
+        );
+    }
+    let level = game.level_name().to_owned();
+    game.start_level(&level).unwrap();
+    assert!(cut(&game), "the level starts over");
+    step(&mut game);
+    assert!(!cut(&game));
+}
+
+#[test]
+fn the_camera_cuts_at_once_and_goes_over_where_it_says() {
+    let (_folder, mut game) = cameras("cuts");
     wait(&mut game, 2);
     assert_eq!(game.picture().view.eye, Vec3::new(0.0, 50.0, 0.0));
     tell(&mut game, "Scene", "play");
@@ -532,6 +574,58 @@ fn sounds_and_marks_come_in_time_and_once() {
         ["first", "look", "I", "gate", "last", "end"],
         "{lines:?}"
     );
+}
+
+#[test]
+fn sounds_pause_with_it_and_take_on_its_speed() {
+    let sounds = r#""roles": [], "sounds": [{ "at": 0.2, "sound": "../sounds/boots.wav" }]"#;
+    let (_folder, mut game) = game(
+        "pause",
+        &[("scene", json(4.0, "back", sounds))],
+        &format!("{FLOOR}{}", scene(&[])),
+    );
+    wait(&mut game, 2);
+    game.take_sounds();
+    tell(&mut game, "Scene", "play");
+    wait(&mut game, 30);
+    let begun = game.take_sounds();
+    let [SoundCommand::Start(first, voice)] = begun.as_slice() else {
+        panic!("{begun:?}");
+    };
+    assert_eq!((voice.pitch, voice.start), (1.0, 0.0));
+    let (first, seed) = (*first, voice.seed);
+
+    tell(&mut game, "Scene", "slow");
+    wait(&mut game, 3);
+    assert_eq!(game.take_sounds(), [SoundCommand::Pitch(first, 0.5)]);
+
+    tell(&mut game, "Scene", "pause");
+    wait(&mut game, 60);
+    let paused = game.take_sounds();
+    let stops = matches!(paused.as_slice(), [SoundCommand::StopFade(ended, _)] if *ended == first);
+    assert!(stops, "{paused:?}");
+    let there = time(&game).unwrap();
+
+    // It goes on where the cutscene is, with what chance had picked before.
+    tell(&mut game, "Scene", "slow");
+    wait(&mut game, 3);
+    let again = game.take_sounds();
+    let [SoundCommand::Start(second, voice)] = again.as_slice() else {
+        panic!("{again:?}");
+    };
+    assert!(
+        (voice.start - (there - 0.2)).abs() < 1e-3,
+        "{voice:?} at {there}"
+    );
+    assert_eq!((voice.pitch, voice.seed), (0.5, seed));
+
+    // Backwards nothing is heard.
+    let second = *second;
+    tell(&mut game, "Scene", "back");
+    wait(&mut game, 3);
+    let turned = game.take_sounds();
+    let stops = matches!(turned.as_slice(), [SoundCommand::StopFade(ended, _)] if *ended == second);
+    assert!(stops, "{turned:?}");
 }
 
 #[test]

@@ -5,8 +5,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use regex::Regex;
 use script_check::Place;
-use studio_ui::controls::button::{Button, checkbox};
+use studio_ui::controls::button::{Button, checkbox, checkbox_with};
 use studio_ui::controls::parts;
 use studio_ui::controls::text::{TextField, select_all};
 use studio_ui::{Icon, Id, Palette, RichText, ScrollArea, Ui, theme};
@@ -42,6 +43,12 @@ struct Hit {
     at: Place,
     /// The line it is in, without what is around it.
     line: String,
+    /// Where in that line.
+    within: Range<usize>,
+    /// Lines like this one that came before in the script.
+    nth: usize,
+    /// It is replaced with the others.
+    on: bool,
 }
 
 struct Script {
@@ -63,8 +70,9 @@ pub struct Search {
     wanted: Wanted,
     with: String,
     found: Vec<Script>,
-    /// Places that stay as they are.
-    left_out: BTreeSet<(String, usize)>,
+    /// Places that stay as they are, by the script, the line and how many like it come before. That
+    /// stays the same while somebody writes elsewhere.
+    left_out: BTreeSet<(String, String, usize)>,
     /// Texts of files that were read, with the ends of lines as they are.
     files: BTreeMap<String, (Stamp, Option<Arc<str>>)>,
     seen: Option<Wanted>,
@@ -104,9 +112,10 @@ impl Search {
         self.focus = true;
     }
 
-    /// How many places there are.
+    /// How many places are ticked.
     pub fn count(&self) -> usize {
-        self.found.iter().map(|script| script.hits.len()).sum()
+        let hits = self.found.iter().flat_map(|script| &script.hits);
+        hits.filter(|hit| hit.on).count()
     }
 
     fn read(&mut self, path: &str) -> Option<Arc<str>> {
@@ -150,9 +159,6 @@ impl Search {
             let mut lines = None;
             let mut hits = Vec::new();
             for hit in regex.find_iter(&text).filter(|hit| !hit.is_empty()) {
-                if self.left_out.contains(&(path.clone(), hit.start())) {
-                    continue;
-                }
                 if left == 0 {
                     self.more = true;
                     break;
@@ -160,10 +166,21 @@ impl Search {
                 left -= 1;
                 let lines = lines.get_or_insert_with(|| Text::new(text.to_string()));
                 let at = lines.place(hit.start());
+                let whole = lines.line(at.line as usize);
+                let line = whole.trim();
+                let start = lines.line_range(at.line as usize).start;
+                let start = start + whole.len() - whole.trim_start().len();
+                let from = hit.start().saturating_sub(start).min(line.len());
+                let within = from..(hit.end().saturating_sub(start)).clamp(from, line.len());
+                let nth = hits.iter().filter(|hit: &&Hit| hit.line == line).count();
+                let key = (path.clone(), line.to_owned(), nth);
                 hits.push(Hit {
                     range: hit.range(),
                     at,
-                    line: lines.line(at.line as usize).trim().to_owned(),
+                    on: !self.left_out.contains(&key),
+                    line: key.1,
+                    within,
+                    nth,
                 });
             }
             if !hits.is_empty() {
@@ -212,7 +229,7 @@ impl Search {
             self.looked = time;
             self.look(paths, open);
         }
-        let any = !self.found.is_empty();
+        let any = self.count() > 0;
         ui.horizontal_wrapped(|ui| {
             let field = TextField::new("Replace in scripts with").hint("Replace with");
             let field = field.width(WIDTH).id(id.with("replace")).code();
@@ -230,76 +247,128 @@ impl Search {
                 (None, 0) if self.wanted.text.is_empty() => String::new(),
                 (None, 0) => "Nothing found".to_owned(),
                 (None, _) if self.more => format!("Only the first {MOST} places are listed"),
-                (None, 1) => format!("{} in 1 script", places(self.count())),
-                (None, many) => format!("{} in {many} scripts", places(self.count())),
+                (None, scripts) => {
+                    let all = self.found.iter().map(|script| script.hits.len()).sum();
+                    let ticked = match self.count() {
+                        count if count == all => String::new(),
+                        count => format!("{count} of "),
+                    };
+                    let scripts = match scripts {
+                        1 => "1 script".to_owned(),
+                        many => format!("{many} scripts"),
+                    };
+                    format!("{ticked}{} in {scripts}", places(all))
+                }
             };
             ui.label(RichText::new(text).color(p.text_weak));
         });
         self.list(ui, id).or(wanted)
     }
 
+    /// What a place says after it was replaced.
+    fn replaced(&self, regex: &Regex, script: &Script, hit: &Hit) -> String {
+        let mut new = String::new();
+        let parts = regex.captures_at(&script.text, hit.range.start);
+        match parts.filter(|_| self.wanted.pattern) {
+            Some(parts) => parts.expand(&self.with, &mut new),
+            None => new.push_str(&self.with),
+        }
+        new
+    }
+
     fn list(&mut self, ui: &mut Ui, id: Id) -> Option<Found> {
+        enum Row {
+            Script,
+            Place(usize),
+            /// What the line of the place says afterwards.
+            After(usize),
+        }
         // Each script has a line of its own above its places.
+        let regex = self.wanted.regex().ok().flatten();
+        let regex = regex.filter(|_| !self.with.is_empty());
         let mut rows = Vec::new();
         for (at, script) in self.found.iter().enumerate() {
-            rows.push((at, None));
-            rows.extend((0..script.hits.len()).map(|hit| (at, Some(hit))));
+            rows.push((at, Row::Script));
+            for (hit, one) in script.hits.iter().enumerate() {
+                rows.push((at, Row::Place(hit)));
+                if regex.is_some() && one.on {
+                    rows.push((at, Row::After(hit)));
+                }
+            }
         }
+        let p = Palette::of(ui);
         let mut wanted = None;
-        let mut leave = None;
+        let mut ticks: Option<(usize, Range<usize>, bool)> = None;
         ScrollArea::vertical()
             .id_salt(id.with("places"))
             .auto_shrink(false)
             .show_rows(ui, theme::size::CONTROL, rows.len(), |ui, shown| {
-                for &(at, hit) in &rows[shown] {
-                    let script = &self.found[at];
-                    ui.push_id((&script.path, hit), |ui| {
-                        ui.horizontal(|ui| match hit {
-                            None => {
-                                let replace = Button::new("Replace Here");
-                                if ui.add_enabled(!self.more, replace).clicked() {
-                                    wanted = Some(Found::Replace(Some(script.path.clone())));
-                                }
-                                let count = places(script.hits.len());
-                                let icon = Icon::Script;
-                                let line =
-                                    parts::line(ui, icon, "Script", &script.path, &count, false);
-                                if line.clicked() {
-                                    wanted = Some(Found::Show {
-                                        path: script.path.clone(),
-                                        at: script.hits[0].at,
-                                    });
-                                }
+                for (at, row) in &rows[shown] {
+                    let script = &self.found[*at];
+                    let path = &script.path;
+                    ui.horizontal(|ui| match *row {
+                        Row::Script => {
+                            let mut on: Vec<bool> = script.hits.iter().map(|hit| hit.on).collect();
+                            let name = format!("Replace in {path}");
+                            if checkbox_with(ui, &name, &mut on, false).edit.committed {
+                                ticks = Some((*at, 0..on.len(), on[0]));
                             }
-                            Some(hit) => {
-                                let one = &script.hits[hit];
-                                let skip = Button::icon_only(Icon::Close, "Leave this place out");
-                                if ui.add(skip).clicked() {
-                                    leave = Some((script.path.clone(), one.range.start));
-                                }
-                                let line = (one.at.line + 1).to_string();
-                                let icon = Icon::ChevronRight;
-                                if parts::line(ui, icon, "Place", &one.line, &line, false).clicked()
-                                {
-                                    wanted = Some(Found::Show {
-                                        path: script.path.clone(),
-                                        at: one.at,
-                                    });
-                                }
+                            let any = on.contains(&true) && !self.more;
+                            let replace = Button::new("Replace Here");
+                            if ui.add_enabled(any, replace).clicked() {
+                                wanted = Some(Found::Replace(Some(path.clone())));
                             }
-                        });
+                            let count = places(script.hits.len());
+                            let line = parts::line(ui, Icon::Script, "Script", path, &count, false);
+                            if line.clicked() {
+                                let at = script.hits[0].at;
+                                let path = path.clone();
+                                wanted = Some(Found::Show { path, at });
+                            }
+                        }
+                        Row::Place(hit) => {
+                            let one = &script.hits[hit];
+                            let line = (one.at.line + 1).to_string();
+                            let mut on = [one.on];
+                            let name = format!("Replace in line {line} of {path}");
+                            if checkbox_with(ui, &name, &mut on, false).edit.committed {
+                                ticks = Some((*at, hit..hit + 1, on[0]));
+                            }
+                            let icon = Icon::ChevronRight;
+                            if parts::line(ui, icon, "Place", &one.line, &line, false).clicked() {
+                                let path = path.clone();
+                                wanted = Some(Found::Show { path, at: one.at });
+                            }
+                        }
+                        Row::After(hit) => {
+                            let one = &script.hits[hit];
+                            let new = regex
+                                .as_ref()
+                                .map(|regex| self.replaced(regex, script, one));
+                            let mut line = one.line.clone();
+                            line.replace_range(one.within.clone(), &new.unwrap_or_default());
+                            ui.add_space(theme::size::CONTROL * 2.0);
+                            ui.label(RichText::new(format!("becomes  {line}")).color(p.success));
+                        }
                     });
                 }
             });
-        if let Some(place) = leave {
-            self.left_out.insert(place);
-            self.looked = f64::NEG_INFINITY;
+        if let Some((at, hits, on)) = ticks {
+            let script = &mut self.found[at];
+            for hit in &mut script.hits[hits] {
+                hit.on = on;
+                let key = (script.path.clone(), hit.line.clone(), hit.nth);
+                match on {
+                    true => _ = self.left_out.remove(&key),
+                    false => _ = self.left_out.insert(key),
+                }
+            }
             ui.ctx().request_repaint();
         }
         wanted
     }
 
-    /// Replaces the places that are listed. Scripts that are open are changed in their editors,
+    /// Replaces the places that are ticked. Scripts that are open are changed in their editors,
     /// and saved if they had no other changes. Returns the paths of the files that were written.
     pub fn replace<'a>(
         &mut self,
@@ -317,16 +386,14 @@ impl Search {
             if only.is_some_and(|only| only != script.path) {
                 continue;
             }
-            let edits = script.hits.iter().map(|hit| {
-                let mut new = String::new();
-                let parts = regex.captures_at(&script.text, hit.range.start);
-                match parts.filter(|_| self.wanted.pattern) {
-                    Some(parts) => parts.expand(&self.with, &mut new),
-                    None => new.push_str(&self.with),
-                }
-                Edit::new(hit.range.clone(), new)
-            });
-            let edits: Vec<Edit> = edits.collect();
+            let ticked = script.hits.iter().filter(|hit| hit.on);
+            let edits: Vec<Edit> = ticked
+                .map(|hit| Edit::new(hit.range.clone(), self.replaced(&regex, script, hit)))
+                .collect();
+            if edits.is_empty() {
+                continue;
+            }
+            let places = edits.len();
             let before = script.text.to_string();
             let mut after = Text::new(before.clone());
             after.apply(&edits);
@@ -339,7 +406,7 @@ impl Search {
             };
             match result {
                 Ok(saved) => {
-                    count += script.hits.len();
+                    count += places;
                     if saved {
                         written.push(script.path.clone());
                     }

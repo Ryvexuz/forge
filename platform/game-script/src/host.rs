@@ -7,6 +7,8 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
+use live_link::level_document::GroundLayer;
+
 use crate::net::{Call, CallTarget, NetRules, PlayerId, PlayerInfo, Side};
 use crate::runtime::Event;
 use crate::value::ScriptValue;
@@ -322,6 +324,11 @@ pub trait GameHost {
 
     /// The nearest hit.
     fn raycast(&self, ray: Ray) -> Option<RayHit>;
+    /// The layer that is most of the ground at a place. With `of` only if the place is where
+    /// something touched that entity, and the entity is the ground.
+    fn ground_material(&self, _at: Vec3, _of: Option<EntityId>) -> Option<GroundLayer> {
+        None
+    }
 
     /// Returns a handle for [`GameHost::stop_sound`].
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String>;
@@ -373,6 +380,11 @@ pub trait GameHost {
     }
     /// Chooses how much work a picture is on this computer: `low`, `medium`, `high` or `best`.
     fn set_quality(&mut self, _level: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Chooses how edges get smooth on this computer: `temporal` or `samples`. With `None` the quality
+    /// says it.
+    fn set_smoothing(&mut self, _way: Option<&str>) -> Result<(), String> {
         Ok(())
     }
     /// How many milliseconds the graphics card may take for a picture before it gets fewer pixels.
@@ -586,6 +598,12 @@ pub trait GameHost {
 
     /// Cutscenes, for `entity:play_sequence`. A game without them answers `None`.
     fn sequences(&mut self) -> Option<&mut dyn crate::SequenceHost> {
+        None
+    }
+
+    /// Paths and what moves along them, for `entity:path_at` and `entity:ride`. A game without them
+    /// answers `None`.
+    fn paths(&mut self) -> Option<&mut dyn crate::PathHost> {
         None
     }
 

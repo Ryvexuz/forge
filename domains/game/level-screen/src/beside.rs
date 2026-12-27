@@ -1,6 +1,6 @@
 //! Files with an editor of their own that are open beside the level, each in a
-//! panel: animation graphs, sound banks, particle effects, decals, minds, menus, texts, scripts and
-//! cutscenes.
+//! panel: animation graphs, sound banks, particle effects, decals, materials, minds, menus, texts,
+//! scripts and cutscenes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -13,6 +13,7 @@ use game_editor::session::Session;
 use game_runtime::world::Game;
 use graph_screen::GraphScreen;
 use live_link::level_document::AssetKind;
+use material_screen::MaterialScreen;
 use menu_screen::{Available, MenuScreen};
 use mind_screen::MindScreen;
 use preview_stage::{Scene, Sheet};
@@ -27,6 +28,7 @@ use crate::cutscene::{LevelStage, Staging};
 use crate::graphs;
 use crate::inspector::Files;
 use crate::thinking::Thinking;
+use crate::wearing::Wearing;
 
 const PANEL: &str = "file:";
 
@@ -36,6 +38,7 @@ pub enum Editor {
     Bank(Box<SoundScreen>),
     Effect(Box<EffectScreen>),
     Decal(Box<DecalScreen>),
+    Material(Box<MaterialScreen>),
     Mind(Box<MindScreen>),
     Menu(Box<MenuScreen>),
     /// Of all languages at once.
@@ -49,6 +52,7 @@ pub struct Level<'a> {
     pub session: &'a mut Session,
     pub viewport: &'a mut Viewport,
     pub staging: &'a mut Staging,
+    pub wearing: &'a Wearing,
     pub scripts: &'a mut Scripts,
     /// The texts of the game.
     pub words: &'a Arc<Book>,
@@ -62,6 +66,7 @@ impl Level<'_> {
             session: self.session,
             viewport: self.viewport,
             staging: self.staging,
+            wearing: self.wearing,
             file,
         }
     }
@@ -75,6 +80,7 @@ macro_rules! each {
             Editor::Bank($screen) => $call,
             Editor::Effect($screen) => $call,
             Editor::Decal($screen) => $call,
+            Editor::Material($screen) => $call,
             Editor::Mind($screen) => $call,
             Editor::Menu($screen) => $call,
             Editor::Words($screen) => $call,
@@ -104,6 +110,9 @@ impl Editor {
             }
             Some(AssetKind::Decal) => {
                 Self::Decal(Box::new(DecalScreen::open(session.root(), path)?))
+            }
+            Some(AssetKind::Material) => {
+                Self::Material(Box::new(MaterialScreen::open(session.root(), path)?))
             }
             Some(AssetKind::Mind) => Self::Mind(Box::new(MindScreen::open(session.root(), path)?)),
             Some(AssetKind::Screen) => {
@@ -155,6 +164,7 @@ impl Editor {
             | Self::Sequence(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
             Self::Decal(decal) => decal.trial().scene(),
+            Self::Material(material) => material.trial().scene(),
         }
     }
 
@@ -326,12 +336,18 @@ impl Beside {
         }
     }
 
-    /// Cutscenes that nobody sees any more stop, and paths of shots that somebody wants to see.
+    /// Cutscenes that nobody sees any more stop, and paths of shots and materials that somebody
+    /// wants to see.
     pub fn after(&mut self, level: &mut Level<'_>) -> Vec<String> {
         let mut wanted = Vec::new();
         for (path, editor) in &mut self.open {
-            let Editor::Sequence(sequence) = editor else {
-                continue;
+            let sequence = match editor {
+                Editor::Sequence(sequence) => sequence,
+                Editor::Material(material) => {
+                    wanted.extend(material.take_wanted());
+                    continue;
+                }
+                _ => continue,
             };
             wanted.extend(sequence.take_wanted());
             if !self.showing.contains(path) {
@@ -370,6 +386,14 @@ impl Beside {
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
             Editor::Script(script) => script.show(ui, level.scripts),
             Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
+            Editor::Material(material) => {
+                let files = material_screen::Files {
+                    pictures: of(AssetKind::Texture),
+                    models: of(AssetKind::Model),
+                    materials: of(AssetKind::Material),
+                };
+                material.show(ui, &files, picture);
+            }
             Editor::Mind(mind) => {
                 self.thinking
                     .show(ui, mind, level.session, of(AssetKind::Mind), level.game);

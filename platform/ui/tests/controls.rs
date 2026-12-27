@@ -399,6 +399,32 @@ fn typing_text_is_one_step_and_escape_undoes_it() {
     assert_eq!((h.state.cancelled, h.state.steps.len()), (1, 1));
 }
 
+#[test]
+fn several_lines_are_one_step_that_ends_when_somebody_leaves() {
+    let state = Edited::new("one".to_owned());
+    let mut h = Harness::new([300.0, 300.0], state, |ui, state| {
+        state.edit(|value| TextField::new("Code").lines(4).show(ui, value).edit);
+        ui.add(Button::new("Other"));
+    });
+    let field = h.find(Role::MultilineTextInput, "Code").rect;
+    assert!(field.height() > 60.0, "{field}");
+    h.click(Role::MultilineTextInput, "Code");
+    h.key_with(Modifiers::CTRL, Key::A);
+    h.type_text("first");
+    h.key(Key::Enter);
+    h.type_text("second");
+    assert_eq!(h.state.value, "first\nsecond");
+    assert!(h.state.steps.is_empty(), "not finished yet");
+    h.key(Key::Tab);
+    assert_eq!(h.state.steps.len(), 1);
+    assert_eq!(h.state.steps[0].before, "one");
+    h.click(Role::MultilineTextInput, "Code");
+    h.type_text("xyz");
+    h.key(Key::Escape);
+    assert_eq!(h.state.value, "first\nsecond");
+    assert_eq!((h.state.cancelled, h.state.steps.len()), (1, 1));
+}
+
 fn choices() -> Harness<Edited<Vec<usize>>> {
     Harness::new([300.0, 300.0], Edited::new(vec![1]), |ui, state| {
         state.edit(|value| {

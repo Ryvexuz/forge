@@ -211,13 +211,32 @@ end
   never halfway of a cut or of a place that jumps. Parts of the level around that camera are loaded.
 - `fade` and `bars` are behind the menus and displays of scripts, and `lines` in front of them.
 - A sound begins at its `start`. When a cutscene begins or jumps into the middle of one, what is left of it is heard,
-  in the same round if it is an event that loops. While it stands still or goes backwards no sound begins.
+  in the same round if it is an event that loops. While it stands still or goes backwards nothing is heard, and then it
+  goes on where the cutscene is. At another speed sounds are faster and higher or slower and lower, as on a tape, so
+  that words stay with the lips. Unity's Timeline does the same with the speed of a clip. In Unreal's Sequencer the play
+  rate leaves sound waves as fast as they are, and they come out of step.
 - A clip takes over from the graph or the clip of a figure by its weight. It can be from another model whose joints have
   the same names.
 - What it can change of a role is listed with the [sequences](../../../../platform/sequence/docs/SEQUENCES.md#values).
   Everything that it changed goes back at its end, unless it `stay`s.
 - What does not fit, such as a clip that a figure does not have, is said once in the log, and the rest plays.
 - A role that nobody plays and that has no `spawn` is left out, with its sounds.
+
+## Paths
+
+What the lines of a [path](../../../../core/live-link/docs/LEVEL2.md#paths) say is made when a level is loaded.
+
+- The ground gets its shape and layers from the roads first. Everything after that, such as colliders,
+  navigation and pictures, only knows this ground. The one in the file stays as it is. A small ground gets
+  a finer grid if its points are too far apart for the roads. A large one is changed tile by tile when it is read.
+- A road is in pieces of up to 32 m. Each is an entity with a model that no file has, and a collider of the
+  same shape. What stands along a path is an entity for each, and bent models are put together up to 32 m.
+  In a world that is loaded in parts they come and go like everything else, and are part of what is drawn far away.
+- Their ids are from 2,147,483,648 on, and depend only on the path they belong to, the line and the number. So
+  saved games and other players find them again after somebody has changed another path.
+- A prefab with a path gets a second version with the road and the row as parts of its own, up to 1,000 in all.
+  `world.spawn` takes that one. In the level itself, a road moves after its path at the end of a step, if it may.
+- `rides` goes on by a step before physics, after cutscenes. The server decides where everybody is.
 
 ## Walking
 
@@ -475,6 +494,20 @@ Studio makes and edits them ([menu-screen](../../menu-screen/src/lib.rs)): *Crea
 the level editor, or a double click on a `.bsui` file. A script opens one with `ui.open`;
 [SCREENS.md](../../../../platform/game-ui/docs/SCREENS.md) has the rest.
 
+## Materials of nodes
+
+A `.bsmat` file ([format](../../../../platform/materials/docs/MATERIALS.md)) says what a surface looks like as nodes with
+wires between them. The level puts one on a model, or in place of the material of a name:
+`model crate material rusty on "Lid"`. What it is an instance of and its pictures are assets of the level as well.
+
+Scripts put another one on with `entity:set_material`, and `entity:set_material_value("rust", 0.8, { seconds = 2 })` changes
+a parameter for this thing alone. All players see that, and saved games keep it. A cutscene has the parameters as values
+such as `material.rust`. A thing that needs its own numbers is drawn by itself, and those with the same ones together.
+
+Its shaders are made on other threads. Until they are there the thing looks as it would without the material, and a
+mistake is said once with the name of its node. While the game runs in Studio, what is changed in the panel of a material
+shows at once, before it is saved.
+
 ## Files for scripts
 
 A script can use only files that the level lists. Those that an object names are listed by themselves.
@@ -516,8 +549,10 @@ step is 1/60 s.
 | `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
 | `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors` |
+| `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
 | `picture gate.png` | Saves what the player would see, relative to the folder that the program was started in. Needs a GPU |
+| `picture gate.png after 30` | Plays 30 steps with a picture of each, as in a window, and saves the last. With `temporal` smoothing they add up, while a plain `picture` stands alone |
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
@@ -613,6 +648,7 @@ of a game sets both, and so does the command line:
 | Script | Command line | |
 |---|---|---|
 | `game.set_quality("medium")` | `--quality medium` | `low`, `medium`, `high` or `best`. `high` at first |
+| `game.set_smoothing("samples")` | `--smoothing samples` | `temporal` or `samples`, see [below](#smooth-edges). At first, and after `nil`, the quality says it |
 | `game.set_gpu_time(12)` | `--gpu-time 12` | Milliseconds from 1 to 1000. 8 at first, which is half of the time at 60 Hz |
 | `game.set_gpu_time(nil)` | `--gpu-time unlimited` | Every picture has all its pixels |
 
@@ -656,6 +692,18 @@ Where the time goes at three places in that wave and in a level with almost noth
 | Shining edges | 0.5 | 0.5 | 0.6 | 0.5 |
 | Tone and what lies on top | 0.7 | 0.7 | 0.7 | 0.6 |
 | All of it | 13.4 | 11.7 | 14.4 | 2.8 |
+
+### Smooth edges
+
+- `temporal` takes one sample for each pixel, in another place for each picture, and lets pictures add up. When
+  the scene has fewer pixels than the window, it brings back detail that is otherwise lost, on leaves, grass and
+  far floors above all. It takes the card longer.
+- `samples` takes four samples of the edges, and every picture stands alone. It is the sharper one while the
+  camera moves and the scene has all its pixels, and thin wires flicker less. All levels of quality start
+  with it.
+
+[How it works, what it costs and how both compare](../../../../platform/gpu/README.md#smooth-edges-and-pictures-made-larger).
+A game has nothing to do for it. A plain `picture` of a rehearsal always has four samples.
 
 To measure a game of your own, use `measure` with `quality` and `gpu-time` in a [rehearsal](#rehearsals). A
 graphics card lowers its clock when it has little to do, and then the same work takes about twice as long, so

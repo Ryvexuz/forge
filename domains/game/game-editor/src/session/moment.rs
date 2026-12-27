@@ -8,8 +8,8 @@ use animation_core::clip::SampledClip;
 use animation_core::graph_def::GraphDef;
 use foundation::transform::Transform;
 use game_runtime::world::{
-    Animation, Model, ReadyGraph, Rest, Rig, STEP, SceneDress, ToldClip, View, has_place, looking,
-    next_to, scene_looks, seen_by,
+    Animation, Model, ReadyGraph, Rest, Rig, SCENE_MATERIAL, STEP, SceneDress, ToldClip, View,
+    has_place, looking, next_to, scene_looks, seen_by,
 };
 use game_script::GraphValue;
 use game_script::space::{place, unplace};
@@ -466,7 +466,9 @@ impl Work<'_> {
     /// Gives a role what the cutscene changes about it, as far as it shows in a picture.
     fn values(&mut self, act: &mut Act, id: u64, part: &PartNow<'_>) {
         let looks = || {
-            let known = |name: &str| scene_looks().any(|(look, _)| look == name);
+            let known = |name: &str| {
+                name.starts_with(SCENE_MATERIAL) || scene_looks().any(|(look, _)| look == name)
+            };
             part.values.iter().filter(move |(name, _)| known(name))
         };
         let fov = part.values.iter().find(|(name, _)| *name == "camera.fov");
@@ -495,6 +497,7 @@ impl Work<'_> {
             effect: dress.effect,
         });
         acted.light = dress.light.or(own_light);
+        acted.given = dress.values;
     }
 
     /// Moves the figure of a role. With `always` also if the cutscene has nothing to say of it.

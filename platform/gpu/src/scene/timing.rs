@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use profiler::{Gpu, GpuPass};
 
 /// Two for each pass. Passes beyond that many go without, which only many outlines can cause.
-const MARKS: u32 = 64;
+const MARKS: u32 = 128;
 const BYTES: u64 = MARKS as u64 * 8;
 
 /// What a pass of the frame is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
     Bounce,
+    Mist,
+    Clouds,
     Pieces,
     LampShadows,
     /// The far shadows of the sun, the middle ones and the near ones.
@@ -22,9 +24,12 @@ pub(super) enum Part {
     NearShadow,
     Depth,
     Occlusion,
+    Grass,
     Solid,
     /// Glass, particles and all else that is drawn over the solid scene.
     Clear,
+    /// Where everything was in the last picture.
+    Past,
     Resolve,
     Bloom,
     Present,
@@ -49,8 +54,10 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 14] = [
+    pub const PARTS: [&str; 18] = [
         "bounced light",
+        "light in the air",
+        "clouds",
         "pieces of large models",
         "shadows of lamps",
         "shadows of the sun, far",
@@ -58,8 +65,10 @@ impl GpuTimes {
         "shadows of the sun, near",
         "depth",
         "ambient occlusion",
+        "blades of grass",
         "solid surfaces",
         "particles and glass",
+        "ways since the last picture",
         "samples to pixels",
         "bloom",
         "tone and overlay",
@@ -79,8 +88,8 @@ impl GpuTimes {
         Self {
             shadow_ms: sum(Part::LampShadows, Part::NearShadow),
             depth_ms: sum(Part::Depth, Part::Occlusion),
-            scene_ms: sum(Part::Solid, Part::Clear),
-            post_ms: sum(Part::Resolve, Part::Marks),
+            scene_ms: sum(Part::Grass, Part::Clear),
+            post_ms: sum(Part::Past, Part::Marks),
             total_ms: done - start,
             part_ms,
         }

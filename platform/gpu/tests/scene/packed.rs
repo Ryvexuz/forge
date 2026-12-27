@@ -1,0 +1,418 @@
+//! Compressed pictures: they look like the ones they are made from, and are kept on the disk.
+use super::decals::{floor, on_ground, view};
+use super::ground::{gap, ground, hills};
+use super::models::{File, HERE, ball, front, shot, surrounded};
+use super::*;
+use gpu::scene::{Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Picture, Placed};
+use gpu::{GpuContext, GpuContextOptions};
+use picture_blocks::Store;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("packed-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    /// Has the scene keep its pictures here.
+    fn hold(&self, scene: &mut SceneCapture) -> Arc<Store> {
+        let store = Arc::new(Store::new([self.0.clone()]));
+        let renderer = scene.renderer_mut();
+        renderer.compress_pictures(Some(store.clone()));
+        store
+    }
+
+    /// The pictures with their sizes and when they were written, in the order of their names.
+    fn files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
+        let entries = std::fs::read_dir(&self.0).into_iter().flatten().flatten();
+        let mut all: Vec<_> = entries
+            .filter(|entry| entry.file_name() != ".gitignore")
+            .map(|entry| {
+                let about = entry.metadata().unwrap();
+                (entry.path(), about.len(), about.modified().unwrap())
+            })
+            .collect();
+        all.sort();
+        all
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Four numbers for every pixel from where it is, in parts of the whole.
+fn painted(side: usize, color: impl Fn(f32, f32) -> [f32; 4]) -> Vec<[u8; 4]> {
+    let part = |v: usize| (v as f32 + 0.5) / side as f32;
+    (0..side * side)
+        .map(|at| color(part(at % side), part(at / side)).map(|v| (v * 255.0 + 0.5) as u8))
+        .collect()
+}
+
+/// Soft shapes with some grain.
+fn stone(x: f32, y: f32) -> [f32; 4] {
+    let wave = |a: f32, b: f32| ((x * a + y * b) * PI).sin() * 0.5 + 0.5;
+    let grain = ((x * 7919.0).sin() * (y * 6151.0).cos() * 43.7).fract() * 0.03;
+    [wave(3.0, 1.0), wave(2.0, 5.0), wave(1.0, 2.0)]
+        .map(|v| 0.15 + v * 0.6 + grain)
+        .into_iter()
+        .chain([1.0])
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+/// Round bumps as a normal map.
+fn bumps(x: f32, y: f32) -> [f32; 4] {
+    let n = unit([(x * 40.0).sin() * 0.6, (y * 40.0).cos() * 0.6, 1.0]);
+    let [x, y, z] = n.map(|v| (v * 127.0 + 128.0) / 255.0);
+    [x, y, z, 1.0]
+}
+
+/// A ball with this material, whose texture 0 is `side` pixels wide.
+fn wearing(material: &str, side: usize, texels: &[[u8; 4]], filter: u32) -> Model {
+    let mut mesh = ball(48);
+    for (at, corner) in mesh.vertices.iter_mut().enumerate() {
+        let [ring, side] = [at / 97, at % 97].map(|v| v as f32);
+        corner.uv = [side / 48.0, ring / 48.0];
+    }
+    let mut file = File::new(&mesh, material);
+    file.image(side, texels, filter);
+    file.read()
+}
+
+fn lit() -> Environment {
+    let mut env = uniform(0.4);
+    env.sun = sunny(unit([0.5, 0.6, 0.7]), 2.0).sun;
+    env
+}
+
+fn look(scene: &mut SceneCapture, id: ModelId) -> CapturedImage {
+    shot(scene, front(3.0), &lit(), &[Placed::new(id, HERE)])
+}
+
+const PAINT: &str =
+    r#"{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0}}"#;
+const BENT: &str = r#"{"pbrMetallicRoughness":{"metallicFactor":0},"normalTexture":{"index":0}}"#;
+
+#[test]
+fn compressed_pictures_look_the_same_and_the_next_start_has_them() {
+    let _gpu = serial();
+    let linear = 9729;
+    let holes = |x: f32, y: f32| {
+        let [r, g, b, _] = stone(x, y);
+        let there = (x * 20.0).sin() * (y * 20.0).sin() > -0.2;
+        [r, g, b, f32::from(u8::from(there))]
+    };
+    // Its material, its picture, and the bytes for each pixel with a third for smaller sizes.
+    let cases = [
+        ("colours", PAINT.to_owned(), painted(256, stone), 1),
+        (
+            "holes",
+            PAINT.replacen('{', r#"{"alphaMode":"MASK","#, 1),
+            painted(256, holes),
+            1,
+        ),
+        ("a relief", BENT.to_owned(), painted(256, bumps), 1),
+        (
+            "roughness and metal",
+            r#"{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}}}"#.to_owned(),
+            painted(256, stone),
+            1,
+        ),
+        (
+            "occlusion, for which one channel is enough",
+            r#"{"pbrMetallicRoughness":{"metallicFactor":0},"occlusionTexture":{"index":0}}"#
+                .to_owned(),
+            painted(256, stone),
+            2,
+        ),
+    ];
+    let plain_ball = {
+        let mut scene = capture(&World::default());
+        let model = wearing(
+            r#"{"pbrMetallicRoughness":{"metallicFactor":0}}"#,
+            256,
+            &painted(256, stone),
+            linear,
+        );
+        let id = scene.renderer_mut().add_model(&model).unwrap();
+        look(&mut scene, id)
+    };
+    for (number, (name, material, texels, less)) in cases.into_iter().enumerate() {
+        let folder = Folder::new(&format!("same-{number}"));
+        let model = wearing(&material, 256, &texels, linear);
+        let mut plain = capture(&World::default());
+        let id = plain.renderer_mut().add_model(&model).unwrap();
+        let want = look(&mut plain, id);
+        let (without, _) = gap(&want, &plain_ball);
+        assert!(
+            without > 2.0,
+            "{name}: the picture does not show, {without}"
+        );
+
+        // At first it is shown as it is.
+        let mut first = capture(&World::default());
+        let store = folder.hold(&mut first);
+        let id = first.renderer_mut().add_model(&model).unwrap();
+        assert_eq!(look(&mut first, id).rgba, want.rgba, "{name}");
+        let mut on_its_way = first.renderer().loader().load(&model).unwrap();
+        // Once it is compressed, that takes its place.
+        store.finish();
+        let got = look(&mut first, id);
+        assert_ne!(got.rgba, want.rgba, "{name}: nothing has changed");
+        let (mean, most) = gap(&got, &want);
+        assert!(
+            mean < 0.8 && mean < without / 10.0 && most < 40,
+            "{name}: {mean} {most}"
+        );
+        let renderer = first.renderer_mut();
+        assert_eq!(renderer.model_textures(), 1);
+        let taken = renderer.take_model(&mut on_its_way, &mut u64::MAX.clone());
+        let taken = taken.unwrap().unwrap();
+        assert_eq!(look(&mut first, taken).rgba, got.rgba, "{name}");
+
+        let files = folder.files();
+        let [(_, bytes, _)] = &files[..] else {
+            panic!("{name}: {files:?}");
+        };
+        let pixels = 256 * 256 * 4 / 3 / less;
+        assert!((pixels..pixels + 200).contains(bytes), "{name}: {bytes}");
+
+        // The next start has it from the beginning.
+        let mut second = capture(&World::default());
+        let store = folder.hold(&mut second);
+        let id = second.renderer_mut().add_model(&model).unwrap();
+        assert_eq!(look(&mut second, id).rgba, got.rgba, "{name}");
+        store.finish();
+        assert_eq!(folder.files(), files, "{name}: nothing is written again");
+    }
+}
+
+#[test]
+fn large_pictures_change_over_several_frames() {
+    let _gpu = serial();
+    let folder = Folder::new("large");
+    let model = wearing(PAINT, 2048, &painted(2048, stone), 9729);
+    let mut scene = capture(&World::default());
+    let store = folder.hold(&mut scene);
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let plain = look(&mut scene, id);
+    let before = scene.renderer().context().memory();
+    store.finish();
+    // Two of the 5.6 megabytes at a time.
+    assert_eq!(look(&mut scene, id).rgba, plain.rgba);
+    assert_eq!(look(&mut scene, id).rgba, plain.rgba);
+    let changed = (0..3).map(|_| look(&mut scene, id)).last().unwrap();
+    assert_ne!(changed.rgba, plain.rgba);
+    let (mean, most) = gap(&plain, &changed);
+    assert!(mean < 0.8 && most < 40, "{mean} {most}");
+    // The old one is gone: 22.4 megabytes less, and 5.6 more.
+    if let Some((before, after)) = before.zip(scene.renderer().context().memory()) {
+        assert!(after + 15_000_000 < before, "{before} {after}");
+    }
+    // Nothing is left over from a model that went in the meantime.
+    scene.renderer_mut().remove_model(id);
+    let other = wearing(PAINT, 256, &painted(256, stone), 9729);
+    let id = scene.renderer_mut().add_model(&other).unwrap();
+    scene.renderer_mut().remove_model(id);
+    store.finish();
+    let id = scene.renderer_mut().add_model(&other).unwrap();
+    look(&mut scene, id);
+    assert_eq!(folder.files().len(), 2);
+}
+
+#[test]
+fn one_picture_for_several_things_serves_them_all() {
+    let _gpu = serial();
+    let folder = Folder::new("several");
+    // Occlusion is red, roughness green and metal blue, which is how most files have it.
+    let all = r#"{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},
+        "occlusionTexture":{"index":0}}"#;
+    let model = wearing(all, 128, &painted(128, stone), 9729);
+    let [plain, packed] = [false, true].map(|packed| {
+        let mut scene = capture(&World::default());
+        let store = packed.then(|| folder.hold(&mut scene));
+        let id = scene.renderer_mut().add_model(&model).unwrap();
+        assert_eq!(scene.renderer().model_textures(), 1);
+        if let Some(store) = store {
+            store.finish();
+        }
+        look(&mut scene, id)
+    });
+    let (mean, most) = gap(&plain, &packed);
+    assert!(mean < 0.8 && most < 40, "{mean} {most}");
+    assert_eq!(folder.files().len(), 1);
+}
+
+#[test]
+fn small_odd_and_pixelated_pictures_stay_as_they_are() {
+    let _gpu = serial();
+    let folder = Folder::new("exact");
+    for (side, filter) in [(16, 9729), (131, 9729), (128, 9728)] {
+        let model = wearing(PAINT, side, &painted(side, stone), filter);
+        let [plain, packed] = [false, true].map(|packed| {
+            let mut scene = capture(&World::default());
+            let store = packed.then(|| folder.hold(&mut scene));
+            let id = scene.renderer_mut().add_model(&model).unwrap();
+            if let Some(store) = store {
+                store.finish();
+            }
+            look(&mut scene, id).rgba
+        });
+        assert_eq!(plain, packed, "{side}");
+    }
+    assert!(folder.files().is_empty());
+}
+
+#[test]
+fn cards_without_compressed_pictures_get_them_as_they_are() {
+    let _gpu = serial();
+    let folder = Folder::new("unable");
+    let model = wearing(PAINT, 256, &painted(256, stone), 9729);
+    let mut plain = capture(&World::default());
+    let id = plain.renderer_mut().add_model(&model).unwrap();
+    let want = look(&mut plain, id);
+    // The same card, as if it had said that it cannot.
+    let mut card = GpuContext::new(GpuContextOptions::default()).unwrap();
+    card.features.remove(wgpu::Features::TEXTURE_COMPRESSION_BC);
+    let mut scene = SceneCapture::with_context(Arc::new(card), Detail::Full).unwrap();
+    let store = folder.hold(&mut scene);
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    store.finish();
+    assert_eq!(look(&mut scene, id).rgba, want.rgba);
+    assert!(folder.files().is_empty());
+}
+
+#[test]
+fn ground_and_skies_are_compressed_too() {
+    let _gpu = serial();
+    let folder = Folder::new("ground");
+    let picture = |color: fn(f32, f32) -> [f32; 4]| Picture {
+        width: 256,
+        height: 256,
+        rgba: painted(256, color).concat(),
+    };
+    let (color, normal) = (picture(stone), picture(bumps));
+    let layers = [GroundLayer {
+        color: Some(&color),
+        normal: Some(&normal),
+        tile: 4.0,
+        ..GroundLayer::default()
+    }];
+    let heights = hills(33, 33, 0.5);
+    // A sky with a sun that is far brighter than any screen.
+    let (width, height) = (256, 128);
+    let light = |at: usize| {
+        let [x, y] = [at % width, at / width].map(|v| v as f32);
+        let near = (x - 60.0).hypot(y - 40.0);
+        let sun = 800.0 * (-near * near / 8.0).exp();
+        let down = y / height as f32;
+        [
+            0.2 + down * 0.5 + sun,
+            0.3 + down * 0.4 + sun,
+            0.7 + sun * 0.8,
+        ]
+    };
+    let sky = Panorama {
+        width: width as u32,
+        height: height as u32,
+        pixels: (0..width * height).map(light).collect(),
+    };
+    let shot = |folder: Option<&Folder>| {
+        let mut scene = capture(&World::default());
+        let store = folder.map(|folder| folder.hold(&mut scene));
+        scene.renderer_mut().set_panorama(Some(&sky)).unwrap();
+        let ground = scene.renderer_mut().add_ground(&gpu::scene::Ground {
+            layers: &layers,
+            ..ground(33, 33, 0.5, &heights)
+        });
+        let ids = [ground.unwrap()];
+        let camera = Camera::look_at([0.0, 5.0, 12.0], [0.0, 2.5, 0.0], 1.0);
+        let mut env = surrounded(0.0);
+        env.sun = sunny(unit([0.5, 0.6, 0.7]), 2.0).sun;
+        let mut frame = Frame::new(camera, env);
+        frame.grounds = &ids;
+        let image = scene.capture(&frame, 256, 256).unwrap();
+        if let Some(store) = store {
+            store.finish();
+        }
+        image
+    };
+    let plain = shot(None);
+    let first = shot(Some(&folder));
+    let files = folder.files();
+    assert_eq!(files.len(), 3);
+    let next = shot(Some(&folder));
+    assert_eq!(folder.files(), files, "nothing is written again");
+    // Both the sky and the ground are in the picture.
+    let [above, below] = [10, 245].map(|y| mean(&plain, 100..156, y - 5..y + 5));
+    assert!(
+        above[2] > above[0] && below[0] > 10.0,
+        "{above:?} {below:?}"
+    );
+    // They are compressed in the background, for the next start.
+    assert_eq!(first.rgba, plain.rgba);
+    let (mean, most) = gap(&plain, &next);
+    assert!(mean > 0.0 && mean < 0.7 && most < 20, "{mean} {most}");
+}
+
+#[test]
+fn decals_are_compressed_too() {
+    let _gpu = serial();
+    let folder = Folder::new("decals");
+    // More than there is room for at first, so that all of them move once.
+    let pictures: Vec<Picture> = (0..6)
+        .map(|number| Picture {
+            width: 512,
+            height: 512,
+            rgba: painted(512, |x, y| {
+                let [r, g, b, _] = stone(x + number as f32 * 0.4, y);
+                let there = (x - 0.5).hypot(y - 0.5) < 0.45;
+                [r, g, b, f32::from(u8::from(there))]
+            })
+            .concat(),
+        })
+        .collect();
+    let [bare, plain, packed] = [(0, false), (6, false), (6, true)].map(|(count, packed)| {
+        let mut scene = floor();
+        let store = packed.then(|| folder.hold(&mut scene));
+        let decals: Vec<Decal> = (0..count)
+            .map(|at| {
+                let picture = DecalPicture {
+                    color: Some(&pictures[at]),
+                    ..DecalPicture::default()
+                };
+                let id = scene.renderer_mut().add_decal_picture(&picture).unwrap();
+                let place = [(at % 3) as f32 - 1.0, 0.0, (at / 3) as f32 - 0.5];
+                Decal::new(id, on_ground(place, [0.9, 0.5, 0.9]))
+            })
+            .collect();
+        let (env, lights) = super::decals::lit();
+        let frame = Frame {
+            environment: env,
+            lights: &lights,
+            decals: &decals,
+            ..view()
+        };
+        let image = scene.capture(&frame, 256, 256).unwrap();
+        if let Some(store) = store {
+            store.finish();
+        }
+        image
+    });
+    let (without, _) = gap(&plain, &bare);
+    let (mean, most) = gap(&plain, &packed);
+    assert!(
+        without > 2.0 && mean < without / 10.0 && most < 40,
+        "{without} {mean} {most}"
+    );
+    assert_eq!(folder.files().len(), 6);
+}

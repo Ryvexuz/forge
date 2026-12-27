@@ -813,6 +813,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "ctt-bc7f"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f759f31726cb70e089acd90c382f6dccc28b3bbe659aa56bc58df607e3e08a31"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "daw"
 version = "0.1.0"
 dependencies = [
@@ -1556,6 +1565,8 @@ dependencies = [
  "game-script",
  "game-ui",
  "live-link",
+ "materials",
+ "mediaio",
  "minds",
  "sequence",
  "threads",
@@ -1602,9 +1613,11 @@ dependencies = [
  "game-ui",
  "gpu",
  "live-link",
+ "materials",
  "mediaio",
  "minds",
  "navigation",
+ "picture-blocks",
  "profiler",
  "rapier3d",
  "scene",
@@ -1930,8 +1943,10 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "log",
+ "materials",
  "mediaio",
  "numerics",
+ "picture-blocks",
  "pollster 0.4.0",
  "profiler",
  "scene",
@@ -2248,6 +2263,9 @@ dependencies = [
  "gpu",
  "graph-screen",
  "live-link",
+ "material-screen",
+ "materials",
+ "mediaio",
  "menu-screen",
  "mind-screen",
  "minds",
@@ -2384,6 +2402,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 dependencies = [
  "twox-hash",
+]
+
+[[package]]
+name = "material-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "graph-screen",
+ "live-link",
+ "materials",
+ "nodegraph",
+ "preview-stage",
+ "studio-ui",
+]
+
+[[package]]
+name = "materials"
+version = "0.1.0"
+dependencies = [
+ "foundation",
 ]
 
 [[package]]
@@ -3212,6 +3254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "picture-blocks"
+version = "0.1.0"
+dependencies = [
+ "ctt-bc7f",
+ "mediaio",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3410,7 +3460,9 @@ dependencies = [
  "gpu",
  "image",
  "live-link",
+ "materials",
  "mediaio",
+ "picture-blocks",
  "preview-stage",
  "studio-ui",
  "threads",
@@ -4013,6 +4065,7 @@ dependencies = [
 name = "script-screen"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-script",
  "regex",
  "script-check",
