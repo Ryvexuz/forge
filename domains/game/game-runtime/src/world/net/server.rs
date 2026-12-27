@@ -1717,7 +1717,10 @@ impl Server {
                 // The clients know as much themselves.
                 let ruled = world.party.rules.contains_key(&id);
                 let told = id < FIRST_RUNTIME_ENTITY_ID && (fixed || id != root);
-                let usual = told && owner.is_none() && !ruled;
+                // Not of how a vehicle is held, which a player has to hear before one that
+                // stands where the level has it can be pushed there.
+                let held = world.bodies.vehicles.has(id);
+                let usual = told && owner.is_none() && !ruled && !held;
                 if state == start && usual {
                     return;
                 }
