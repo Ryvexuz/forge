@@ -555,6 +555,8 @@ pub struct SceneStats {
     pub plants: u32,
     /// Shadow maps of local lights that were drawn. The others stayed as they were.
     pub lamp_maps: u32,
+    /// Shadow maps of the sun that something was drawn to.
+    pub sun_maps: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
     pub loads: u64,
     /// Shaders that would draw the same faster are still being compiled.
@@ -1481,6 +1483,9 @@ impl SceneRenderer {
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
         let spreads = self.grounds.gather(queue, frame.grounds, &view);
         let shadow_distance = frame.environment.sun.shadow_distance;
+        // Without light of the sun there is nothing that maps could take away. What they still show stays
+        // true, and is there when it comes back.
+        let sunlit = lit && frame.environment.sun.color.iter().any(|c| *c > 0.0);
         let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);
         let casts = |item: &&Item| !item.glass;
         let sphere = |item: &Item| (item.center, item.radius);
@@ -1514,7 +1519,7 @@ impl SceneRenderer {
         let mut fresh = [Fresh::default(), Fresh::default()];
         // The first maps can show what moves, and the last one has nothing else.
         let [middle, far] = [1, CASCADES - 1];
-        if lit {
+        if sunlit {
             let mut still = Still {
                 models: named(frame.models, &solids),
                 grounds: still_grounds.clone(),
@@ -1541,7 +1546,7 @@ impl SceneRenderer {
             still: None,
         }];
         // The nearest map, what moves in the middle one, and the parts of that with still things.
-        if lit {
+        if sunlit {
             views.extend([(0, None), (middle, Some(false))].map(|(i, still)| Sought {
                 planes: maps[i].planes(),
                 still,
@@ -1758,7 +1763,7 @@ impl SceneRenderer {
                 .press(&ctx, frame.camera.eye, frame.time, frame.presses);
         }
         let planted = {
-            let shades = (sun, lit.then_some(&maps[0]));
+            let shades = (sun, sunlit.then_some(&maps[0]));
             let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
             let trodden = &self.grass.trodden;
             shapes.seen(
@@ -1807,7 +1812,7 @@ impl SceneRenderer {
         let mut moved = Vec::new();
         // Where the middle map is put together again from what stands still and what does not.
         let mut mixed = Vec::new();
-        if lit {
+        if sunlit {
             let models = &mut self.models;
             let plants = planted.near;
             near_draws = casters(models, &maps[0], None, Some(1), plants, &mut rows);
@@ -2384,7 +2389,7 @@ impl SceneRenderer {
         }
 
         let shades = lit && globals.finish[1] > 0.0;
-        {
+        if sunlit {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth"),
                 color_attachments: &[],
@@ -2820,6 +2825,10 @@ impl SceneRenderer {
                 + plant_triangles.sum::<u64>()
                 + ground.iter().map(GroundBatch::triangles).sum::<u64>(),
             draws: draws.get(),
+        let drawn_to = moved.iter().zip([!mixed.is_empty(), false]);
+        let drawn_to =
+            drawn_to.filter(|(m, mixed)| *mixed || m.shift.is_some() || !m.fresh.is_empty());
+        let drawn_to = drawn_to.count();
             blades,
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
@@ -2831,6 +2840,7 @@ impl SceneRenderer {
     }
 
     fn create_targets(&self, shown: Shown) -> Targets {
+            sun_maps: u32::from(sunlit) + drawn_to as u32,
         let Shown {
             size,
             inner,
