@@ -5,7 +5,7 @@ use super::models::{File, HERE, ball, front, shot, surrounded};
 use super::*;
 use gpu::scene::{Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Picture, Placed};
 use gpu::{GpuContext, GpuContextOptions};
-use picture_blocks::Store;
+use picture_blocks::{File as Ktx2, Kind, Store};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -78,14 +78,26 @@ fn bumps(x: f32, y: f32) -> [f32; 4] {
 
 /// A ball with this material, whose texture 0 is `side` pixels wide.
 fn wearing(material: &str, side: usize, texels: &[[u8; 4]], filter: u32) -> Model {
+    let mut file = bare(material);
+    file.image(side, texels, filter);
+    file.read()
+}
+
+/// The same with a KTX2 file.
+fn wearing_ktx2(material: &str, bytes: &[u8]) -> Result<Model, String> {
+    let mut file = bare(material);
+    let source = r#""extensions":{"KHR_texture_basisu":{"source":0}}"#;
+    file.image_file(bytes, source, 9729);
+    file.try_read()
+}
+
+fn bare(material: &str) -> File {
     let mut mesh = ball(48);
     for (at, corner) in mesh.vertices.iter_mut().enumerate() {
         let [ring, side] = [at / 97, at % 97].map(|v| v as f32);
         corner.uv = [side / 48.0, ring / 48.0];
     }
-    let mut file = File::new(&mesh, material);
-    file.image(side, texels, filter);
-    file.read()
+    File::new(&mesh, material)
 }
 
 fn lit() -> Environment {
@@ -193,6 +205,30 @@ fn compressed_pictures_look_the_same_and_the_next_start_has_them() {
         assert_eq!(look(&mut second, id).rgba, got.rgba, "{name}");
         store.finish();
         assert_eq!(folder.files(), files, "{name}: nothing is written again");
+    }
+}
+
+#[test]
+fn a_relief_of_two_numbers_looks_like_one_of_three() {
+    let _gpu = serial();
+    let whole = painted(256, bumps);
+    let mut scene = capture(&World::default());
+    let want = shown(&mut scene, &wearing(BENT, 256, &whole, 9729));
+    for blue in [0, 3] {
+        let two: Vec<[u8; 4]> = whole.iter().map(|&[x, y, _, a]| [x, y, blue, a]).collect();
+        let folder = Folder::new(&format!("two-{blue}"));
+        for hold in [false, true] {
+            let mut scene = capture(&World::default());
+            let store = hold.then(|| folder.hold(&mut scene));
+            let id = (scene.renderer_mut())
+                .add_model(&wearing(BENT, 256, &two, 9729))
+                .unwrap();
+            if let Some(store) = store {
+                store.finish();
+            }
+            let (mean, most) = gap(&look(&mut scene, id), &want);
+            assert!(mean < 0.8 && most < 40, "{blue} {hold}: {mean} {most}");
+        }
     }
 }
 
@@ -415,4 +451,162 @@ fn decals_are_compressed_too() {
         "{without} {mean} {most}"
     );
     assert_eq!(folder.files().len(), 6);
+}
+
+// Of the Khronos sample model CarConcept, CC BY 4.0: colours as ETC1S, and a relief as UASTC.
+const DOTS: &[u8] = include_bytes!("../../../picture-blocks/tests/media/Dot_C.ktx2");
+const RIBS: &[u8] = include_bytes!("../../../picture-blocks/tests/media/Rib_N.ktx2");
+
+/// A KTX2 file with these pixels as they are, and no smaller sizes.
+fn plain_ktx2(side: u32, texels: &[[u8; 4]]) -> Vec<u8> {
+    let mut out = b"\xabKTX 20\xbb\r\n\x1a\n".to_vec();
+    out.extend(
+        [43, 1, side, side, 0, 0, 1, 1, 0]
+            .map(u32::to_le_bytes)
+            .concat(),
+    );
+    out.resize(80, 0);
+    let bytes = u64::from(side) * u64::from(side) * 4;
+    out.extend([104, bytes, bytes].map(u64::to_le_bytes).concat());
+    out.extend(texels.as_flattened());
+    out
+}
+
+/// What a file says, as pixels.
+fn pixels_of(bytes: &[u8], most: u32, kind: Kind) -> (usize, Vec<[u8; 4]>) {
+    let file = Ktx2::open(bytes.to_vec()).unwrap();
+    let (width, _, rgba) = file.pixels(most, kind).unwrap();
+    (width as usize, rgba.as_chunks::<4>().0.to_vec())
+}
+
+fn shown(scene: &mut SceneCapture, model: &Model) -> CapturedImage {
+    let id = scene.renderer_mut().add_model(model).unwrap();
+    look(scene, id)
+}
+
+#[test]
+fn ktx2_files_go_to_the_card_as_they_are() {
+    let _gpu = serial();
+    for (name, material, bytes, kind) in [
+        ("ETC1S", PAINT, DOTS, Kind::Color),
+        ("UASTC", BENT, RIBS, Kind::Relief),
+    ] {
+        let model = wearing_ktx2(material, bytes).unwrap();
+        let (side, texels) = pixels_of(bytes, u32::MAX, kind);
+        let same = wearing(material, side, &texels, 9729);
+        let mut scene = capture(&World::default());
+        let want = shown(&mut scene, &same);
+        let folder = Folder::new(name);
+        // No store is needed for that, and one that is there stays empty.
+        for hold in [false, true] {
+            let mut scene = capture(&World::default());
+            let store = hold.then(|| folder.hold(&mut scene));
+            let got = shown(&mut scene, &model);
+            if let Some(store) = store {
+                store.finish();
+            }
+            let (mean, most) = gap(&got, &want);
+            assert!(
+                mean > 0.0 && mean < 1.0 && most < 60,
+                "{name}: {mean} {most}"
+            );
+            assert_eq!(scene.renderer().model_textures(), 1);
+        }
+        assert!(folder.files().is_empty(), "{name}");
+        // A card that cannot read blocks gets the same pixels as from any other file.
+        let mut card = GpuContext::new(GpuContextOptions::default()).unwrap();
+        card.features.remove(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let mut scene = SceneCapture::with_context(Arc::new(card), Detail::Full).unwrap();
+        assert_eq!(shown(&mut scene, &model).rgba, want.rgba, "{name}");
+    }
+}
+
+#[test]
+fn ktx2_files_without_smaller_sizes_are_compressed_and_kept() {
+    let _gpu = serial();
+    let folder = Folder::new("bare-ktx2");
+    let texels = painted(256, stone);
+    let model = wearing_ktx2(PAINT, &plain_ktx2(256, &texels)).unwrap();
+    let mut scene = capture(&World::default());
+    let want = shown(&mut scene, &wearing(PAINT, 256, &texels, 9729));
+    // Nowhere to keep it, so it is not compressed.
+    let mut scene = capture(&World::default());
+    assert_eq!(shown(&mut scene, &model).rgba, want.rgba);
+
+    // Compressed from the start, and better a little later.
+    let mut scene = capture(&World::default());
+    let store = folder.hold(&mut scene);
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let quick = look(&mut scene, id);
+    store.finish();
+    let good = look(&mut scene, id);
+    let [(first, _), (second, most)] = [&quick, &good].map(|it| gap(it, &want));
+    assert!(
+        first > second && first < 1.6 && second < 0.8 && most < 40,
+        "{first} {second} {most}"
+    );
+    let files = folder.files();
+    assert_eq!(files.len(), 1);
+    let mut scene = capture(&World::default());
+    let store = folder.hold(&mut scene);
+    assert_eq!(shown(&mut scene, &model).rgba, good.rgba);
+    store.finish();
+    assert_eq!(folder.files(), files, "nothing is written again");
+}
+
+#[test]
+fn a_limit_makes_pictures_smaller_when_they_are_loaded() {
+    let _gpu = serial();
+    let texels = painted(256, stone);
+    let limited = |scene: &mut SceneCapture| {
+        scene.renderer_mut().set_quality(Quality {
+            pictures: 64,
+            ..Quality::HIGH
+        });
+    };
+    let bytes = plain_ktx2(256, &texels);
+    let (side, small) = pixels_of(&bytes, 64, Kind::Color);
+    assert_eq!(side, 64);
+    let mut scene = capture(&World::default());
+    let whole = shown(&mut scene, &wearing(PAINT, 256, &texels, 9729));
+    let want = shown(&mut scene, &wearing(PAINT, 64, &small, 9729));
+    assert!(gap(&whole, &want).0 > 0.1);
+    for model in [
+        wearing(PAINT, 256, &texels, 9729),
+        wearing_ktx2(PAINT, &bytes).unwrap(),
+    ] {
+        let mut scene = capture(&World::default());
+        limited(&mut scene);
+        assert_eq!(shown(&mut scene, &model).rgba, want.rgba);
+        // It counts for what comes after it.
+        scene.renderer_mut().set_quality(Quality::HIGH);
+        assert_eq!(shown(&mut scene, &model).rgba, whole.rgba);
+        assert_eq!(scene.renderer().model_textures(), 2);
+    }
+    // Of a file with all sizes, the largest is left out.
+    let model = wearing_ktx2(PAINT, DOTS).unwrap();
+    let (side, small) = pixels_of(DOTS, 64, Kind::Color);
+    let mut scene = capture(&World::default());
+    let want = shown(&mut scene, &wearing(PAINT, side, &small, 9729));
+    let whole = shown(&mut scene, &model);
+    limited(&mut scene);
+    let got = shown(&mut scene, &model);
+    let [(near, _), (far, _)] = [&want, &whole].map(|it| gap(&got, it));
+    assert!(near < 1.0 && far > near, "{near} {far}");
+}
+
+#[test]
+fn broken_ktx2_files_are_named() {
+    let _gpu = serial();
+    // What the file says about itself is wrong.
+    let error = wearing_ktx2(PAINT, &DOTS[..200]).unwrap_err();
+    assert!(error.starts_with("image 0"), "{error}");
+    // Only its pixels are, which shows when they are needed.
+    let mut bytes = RIBS.to_vec();
+    let end = bytes.len();
+    bytes[end - 120..].fill(0xff);
+    let model = wearing_ktx2(BENT, &bytes).unwrap();
+    let mut scene = capture(&World::default());
+    let error = scene.renderer_mut().add_model(&model).unwrap_err();
+    assert!(error.to_string().contains("image 0"), "{error}");
 }

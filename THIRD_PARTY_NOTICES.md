@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `93` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `93` workspace crates, `479` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,9 +15,9 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **477**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **479**.
 
-Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `navigation` use follows the stages of Recast, Zlib, by Mikko Mononen), `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). Pictures are compressed with the BC7 encoder of [Basis Universal](https://github.com/BinomialLLC/basis_universal) by Binomial LLC (`Apache-2.0`, unchanged), which `ctt-bc7f` (`0.7.1`) brings along as source. The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0). Games decode FLAC, Vorbis and MP3 with Symphonia (`MPL-2.0`, unchanged; its source is at the address below) and Opus with `rusty-opus` (`BSD-3-Clause`).
+Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `navigation` use follows the stages of Recast, Zlib, by Mikko Mononen), `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). Pictures are compressed with the BC7 encoder of [Basis Universal](https://github.com/BinomialLLC/basis_universal) by Binomial LLC (`Apache-2.0`, unchanged), which `ctt-bc7f` (`0.7.1`) brings along as source. KTX2 files are read with `basisu` (`0.1.1`, `Apache-2.0`), a port of its transcoder to Rust, and `ruzstd` (`0.9.1`, `MIT`). The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0). Games decode FLAC, Vorbis and MP3 with Symphonia (`MPL-2.0`, unchanged; its source is at the address below) and Opus with `rusty-opus` (`BSD-3-Clause`).
 
 | Crate | Version | SPDX License | Repository / Source | Authors |
 |---|---|---|---|---|
@@ -50,6 +50,7 @@ Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `nav
 | `atspi-proxies` | `0.13.0` | `Apache-2.0 OR MIT` | https://github.com/odilia-app/atspi | atspi-proxies |
 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | https://github.com/cuviper/autocfg | Josh Stone <cuviper@gmail.com> |
 | `base64` | `0.13.1` | `MIT/Apache-2.0` | https://github.com/marshallpierce/rust-base64 | Alice Maz <alice@alicemaz.com>, Marshall Pierce <marshall@mpierce.org> |
+| `basisu` | `0.1.1` | `Apache-2.0` | https://github.com/marcogomez/basisu | *(not specified in Cargo metadata)* |
 | `bit-set` | `0.10.0` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-set | Alexis Beingessner <a.beingessner@gmail.com> |
 | `bit-vec` | `0.9.1` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-vec | Alexis Beingessner <a.beingessner@gmail.com> |
 | `bit_field` | `0.10.4` | `MIT OR Apache-2.0` | https://github.com/phil-opp/rust-bit-field | Philipp Oppermann <dev@phil-opp.com> |
@@ -329,6 +330,7 @@ Key adopted libraries include `rerecast` (`1.0.0`, `MIT OR Apache-2.0`; its `nav
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | https://github.com/dtolnay/rustversion | David Tolnay <dtolnay@gmail.com> |
 | `rusty-opus` | `1.2.2` | `BSD-3-Clause` | https://github.com/Remade-With-Rust/rusty-opus | Remade-With-Rust contributors |
 | `rustybuzz` | `0.20.1` | `MIT` | https://github.com/harfbuzz/rustybuzz | Caleb Maclennan <caleb@alerque.com>, Laurenz Stampfl <laurenz.stampfl@gmail.com>, Yevhenii Reizner <razrfalcon@gmail.com> (+1 more) |
+| `ruzstd` | `0.9.1` | `MIT` | https://github.com/KillingSpark/zstd-rs | Moritz Borcherding <moritz.borcherding@web.de> |
 | `safe_arch` | `1.2.0` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/safe_arch | Lokathor <zefria@gmail.com> |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | https://github.com/BurntSushi/same-file | Andrew Gallant <jamslam@gmail.com> |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/bluss/scopeguard | bluss |

@@ -3408,9 +3408,19 @@ fn upload_encoded_image_to_rt(
     is_srgb: bool,
     max_dim: u32,
 ) -> Option<u32> {
-    let img = decode_image_bytes(bytes, mime)?;
-    let rgba = expand_to_rgba8(img.width, img.height, img.channels, &img.data)?;
-    let (w, h, capped) = downsample_rgba8_to_max(img.width, img.height, &rgba, max_dim);
+    let (w, h, capped) = if picture_blocks::File::is_one(bytes) {
+        let kind = if is_srgb {
+            picture_blocks::Kind::Color
+        } else {
+            picture_blocks::Kind::Numbers
+        };
+        let file = picture_blocks::File::open(bytes.to_vec()).ok()?;
+        file.pixels(max_dim, kind).ok()?
+    } else {
+        let img = decode_image_bytes(bytes, mime)?;
+        let rgba = expand_to_rgba8(img.width, img.height, img.channels, &img.data)?;
+        downsample_rgba8_to_max(img.width, img.height, &rgba, max_dim)
+    };
     rt_scene
         .add_texture_rgba8(
             GpuTextureDesc {

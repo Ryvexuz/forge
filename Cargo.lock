@@ -408,6 +408,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1b586273c5702936fe7b7d6896644d8be71e6314cfe09d3167c95f712589e8"
 
 [[package]]
+name = "basisu"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa6599689dacf7411a7b8529925ab952ead3fa57a1566dc06fc17f85bbe7c65d"
+dependencies = [
+ "portable-atomic",
+ "ruzstd",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1552,8 +1562,8 @@ dependencies = [
  "game-script",
  "game-ui",
  "live-link",
- "mediaio",
  "materials",
+ "mediaio",
  "minds",
  "sequence",
  "vfx",
@@ -2243,9 +2253,9 @@ dependencies = [
  "gpu",
  "graph-screen",
  "live-link",
- "mediaio",
  "material-screen",
  "materials",
+ "mediaio",
  "menu-screen",
  "mind-screen",
  "minds",
@@ -3164,6 +3174,7 @@ dependencies = [
  "foundation",
  "gpu",
  "mediaio",
+ "picture-blocks",
  "scene",
 ]
 
@@ -3233,8 +3244,10 @@ dependencies = [
 name = "picture-blocks"
 version = "0.1.0"
 dependencies = [
+ "basisu",
  "ctt-bc7f",
  "mediaio",
+ "ruzstd",
 ]
 
 [[package]]
@@ -3985,6 +3998,12 @@ dependencies = [
  "unicode-properties",
  "unicode-script",
 ]
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "safe_arch"

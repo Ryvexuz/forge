@@ -1,6 +1,8 @@
 //! Compresses pictures with all their smaller sizes.
 
+use crate::file::Ready;
 use crate::one;
+use crate::read::Blocks;
 use std::borrow::Cow;
 use std::num::NonZero;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -88,6 +90,23 @@ impl Packed {
         self.levels.iter().map(Vec::len).sum()
     }
 
+    /// Its blocks for a graphics card. `None` for light, whose blocks only cards can read.
+    #[must_use]
+    pub fn ready(self) -> Option<Ready> {
+        let blocks = match self.kind {
+            Kind::Color | Kind::Numbers => Blocks::Bc7,
+            Kind::Single => Blocks::Bc4 { signed: false },
+            Kind::Relief => Blocks::Bc5 { signed: false },
+            Kind::Light => return None,
+        };
+        Some(Ready {
+            blocks,
+            width: self.width,
+            height: self.height,
+            levels: self.levels,
+        })
+    }
+
     /// How many levels a picture has, and how many bytes each takes.
     pub(crate) fn sizes(
         kind: Kind,
@@ -128,6 +147,26 @@ fn threads() -> usize {
 /// If `rgba` is not as long as the size says, or the size does not fit, see [`fits`].
 #[must_use]
 pub fn pack(width: u32, height: u32, rgba: &[u8], kind: Kind, care: Care) -> Packed {
+    pack_on(care.threads(), (width, height), rgba, kind, care)
+}
+
+/// The same on the calling thread alone, for somebody who has many pictures to compress and does so
+/// on several threads already.
+///
+/// # Panics
+/// Like [`pack`].
+#[must_use]
+pub fn pack_alone(size: (u32, u32), rgba: &[u8], kind: Kind, care: Care) -> Packed {
+    pack_on(1, size, rgba, kind, care)
+}
+
+fn pack_on(
+    threads: usize,
+    (width, height): (u32, u32),
+    rgba: &[u8],
+    kind: Kind,
+    care: Care,
+) -> Packed {
     assert!(fits(width, height), "{width} by {height} pixels");
     assert_eq!(rgba.len(), width as usize * height as usize * 4);
     assert_ne!(kind, Kind::Light, "see pack_light");
@@ -164,7 +203,7 @@ pub fn pack(width: u32, height: u32, rgba: &[u8], kind: Kind, care: Care) -> Pac
                 .map(move |(y, out)| (y, out, [w, h], &pixels[..]))
         });
     each(
-        care.threads(),
+        threads,
         rows,
         Vec::new,
         |cells: &mut Vec<u8>, (y, out, size, pixels)| {
@@ -274,6 +313,30 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     }
 });
 
+/// A picture of four bytes for each pixel, halved until no side is longer than `most`. `None` if it
+/// is small enough already.
+#[must_use]
+pub fn smaller(
+    (mut width, mut height): (u32, u32),
+    rgba: &[u8],
+    most: u32,
+    kind: Kind,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut out: Option<Vec<u8>> = None;
+    while width.max(height) > most.max(1) {
+        let to = [width, height].map(|side| (side / 2).max(1));
+        let sizes = [[width, height], to].map(|size| size.map(|side| side as usize));
+        out = Some(halved(
+            out.as_deref().unwrap_or(rgba),
+            sizes[0],
+            sizes[1],
+            kind,
+        ));
+        [width, height] = to;
+    }
+    out.map(|rgba| (width, height, rgba))
+}
+
 /// The two pixels that one of a smaller picture lies between, and how near it is to the second.
 fn between(from: usize, to: usize) -> Vec<(usize, usize, f32)> {
     let scale = from as f32 / to as f32;
@@ -323,13 +386,18 @@ fn halved(from: &[u8], [w, h]: [usize; 2], [to_w, to_h]: [usize; 2], kind: Kind)
 }
 
 /// A normal map whose normals all have the length 1, because only two of their three numbers are
-/// kept. 128 stands for zero.
+/// kept. 128 stands for zero. Many normal maps have only two numbers from the start, and then blue is
+/// empty.
 fn straightened(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
     for &[x, y, z, _] in rgba.as_chunks::<4>().0 {
         let [x, y, z] = [x, y, z].map(|v| (f32::from(v) - 128.0) / 127.0);
-        // Nothing looks away from where it is.
-        let z = z.max(1e-3);
+        // Nothing looks away from where it is, so a third number like that says nothing.
+        let z = if z > 0.0 {
+            z
+        } else {
+            (1.0 - x * x - y * y).max(1e-6).sqrt()
+        };
         let scale = 127.0 / (x * x + y * y + z * z).sqrt();
         let [x, y, z] = [x, y, z].map(|v| (v * scale + 128.5) as u8);
         out.extend([x, y, z, 255]);

@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Raised whenever the same picture would be compressed in another way.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Bytes of pictures that wait to be compressed. They are in memory until then.
 const WAITING: usize = 256 << 20;
 /// How long nobody must have asked for a picture before work in the background goes on.
@@ -111,7 +111,14 @@ enum Job {
     Used(PathBuf),
 }
 
-type Work = Box<dyn FnOnce() -> Packed + Send>;
+impl Job {
+    /// Whether all that is left is to write something down.
+    const fn is_done(&self) -> bool {
+        !matches!(self, Self::Make(..))
+    }
+}
+
+type Work = Box<dyn FnOnce() -> Option<Packed> + Send>;
 type Done = Box<dyn FnOnce(Packed) + Send>;
 
 struct Waiting {
@@ -140,6 +147,8 @@ pub struct Store {
     places: Vec<PathBuf>,
     folder: OnceLock<Option<PathBuf>>,
     room: u64,
+    /// [`WAITING`], except in tests.
+    most: usize,
     /// Bytes in the folder, once that is known.
     bytes: Mutex<Option<u64>>,
     later: Mutex<Queue>,
@@ -155,6 +164,7 @@ impl Store {
             places: places.into_iter().collect(),
             folder: OnceLock::new(),
             room: ROOM,
+            most: WAITING,
             bytes: Mutex::new(None),
             later: Mutex::default(),
             changed: Condvar::new(),
@@ -184,14 +194,15 @@ impl Store {
         });
         if !packed.good && !self.places.is_empty() {
             let (bytes, rgba) = (rgba.len(), rgba.to_vec());
-            let work = move || pack(width, height, &rgba, kind, Care::Good);
+            let work = move || Some(pack(width, height, &rgba, kind, Care::Good));
             self.later(sum, bytes, work, drop);
         }
         packed
     }
 
     /// Compresses a picture in the background, writes it down, and hands it to `done` there. `work`
-    /// does the compressing, and `bytes` is how much memory it holds on to.
+    /// does the compressing unless it finds that it cannot, and `bytes` is how much memory it holds
+    /// on to.
     ///
     /// This starts once nobody has asked for a picture for two seconds, for loading a level needs
     /// the processor and the disk itself. If too much waits already or the same picture does,
@@ -200,7 +211,7 @@ impl Store {
         self: &Arc<Self>,
         sum: Sum,
         bytes: usize,
-        work: impl FnOnce() -> Packed + Send + 'static,
+        work: impl FnOnce() -> Option<Packed> + Send + 'static,
         done: impl FnOnce(Packed) + Send + 'static,
     ) {
         self.add(Job::Make(sum, Box::new(work), Box::new(done)), bytes);
@@ -208,7 +219,7 @@ impl Store {
 
     /// Writes a picture down in the background. When that fails, for example because the disk is
     /// full or read-only, it has to be made again the next time, and nothing else is lost.
-    fn keep(self: &Arc<Self>, sum: Sum, packed: &Packed) {
+    pub fn keep(self: &Arc<Self>, sum: Sum, packed: &Packed) {
         if !self.places.is_empty() {
             self.add(Job::Keep(sum, packed.clone()), packed.bytes());
         }
@@ -216,7 +227,15 @@ impl Store {
 
     fn add(self: &Arc<Self>, job: Job, bytes: usize) {
         let mut later = lock(&self.later);
-        if later.bytes + bytes > WAITING {
+        if job.is_done() {
+            // It is worth more than what is still to be made, of which the last has to go.
+            while later.bytes + bytes > self.most
+                && let Some(at) = later.waiting.iter().rposition(|it| !it.job.is_done())
+            {
+                later.bytes -= later.waiting.remove(at).map_or(0, |it| it.bytes);
+            }
+        }
+        if later.bytes + bytes > self.most {
             return;
         }
         if let Job::Make(new, ..) = &job {
@@ -227,6 +246,7 @@ impl Store {
         }
         later.bytes += bytes;
         later.waiting.push_back(Waiting { job, bytes });
+        self.changed.notify_all();
         if !later.runs {
             let store = self.clone();
             let thread = std::thread::Builder::new().name("pictures".into());
@@ -239,6 +259,10 @@ impl Store {
         let mut later = lock(&self.later);
         let since = Instant::now();
         while !later.hurry && !later.waiting.is_empty() && since.elapsed() < PATIENCE {
+            // What is finished must not pile up until there is no room for more.
+            if later.bytes > self.most / 2 && later.waiting.iter().any(|it| it.job.is_done()) {
+                break;
+            }
             let quiet = later.asked.map_or(CALM, |at| at.elapsed());
             let rest = CALM.saturating_sub(quiet);
             if rest.is_zero() {
@@ -248,8 +272,8 @@ impl Store {
             later = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
         // The program may end soon, so what is finished comes first.
-        let short = |it: &Waiting| !matches!(it.job, Job::Make(..));
-        let next = later.waiting.iter().position(short).unwrap_or(0);
+        let next = later.waiting.iter().position(|it| it.job.is_done());
+        let next = next.unwrap_or(0);
         let next = later.waiting.remove(next);
         if next.is_none() {
             later.runs = false;
@@ -265,9 +289,10 @@ impl Store {
                     let _ = self.put(sum, &packed);
                 }
                 Job::Make(sum, work, done) => {
-                    let packed = work();
-                    let _ = self.put(sum, &packed);
-                    done(packed);
+                    if let Some(packed) = work() {
+                        let _ = self.put(sum, &packed);
+                        done(packed);
+                    }
                 }
                 Job::Used(path) => {
                     if let Ok(file) = OpenOptions::new().append(true).open(path) {

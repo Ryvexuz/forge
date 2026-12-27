@@ -215,7 +215,7 @@ impl Shape {
                 if let Some(image) = model.textures[info.index]
                     && let Some(picture) = &model.images[image]
                 {
-                    small[image].get_or_insert_with(|| Small::new(picture, linear));
+                    small[image].get_or_insert_with(|| Small::new(picture.colors(), linear));
                 }
             }
             let shown = |map: Option<GlbTextureInfo>, corners: [u32; 3]| {

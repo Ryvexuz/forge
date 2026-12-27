@@ -231,6 +231,31 @@ fn whoever_loads_does_not_wait_for_the_disk() {
 }
 
 #[test]
+fn a_large_level_keeps_all_that_was_finished() {
+    let folder = Folder::new("many");
+    let mut store = Store::new([folder.0.clone()]);
+    let packed = pack(64, 64, &picture(1), Kind::Color, Care::Quick);
+    // Room for ten, and forty come while the level goes on loading.
+    store.most = packed.bytes() * 10;
+    let store = Arc::new(store);
+    let sums: Vec<_> = (0..40_u8)
+        .map(|at| Sum::of(64, 64, Kind::Color, &[at; 9]))
+        .collect();
+    for sum in &sums {
+        assert_eq!(store.get(*sum), None);
+        store.keep(*sum, &packed);
+        // Work for later takes what room there is.
+        let work = || -> Option<Packed> { None };
+        store.later(*sum, packed.bytes() * 3, work, drop);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(lock(&store.later).bytes <= store.most);
+    }
+    store.finish();
+    let kept = sums.iter().filter(|sum| store.get(**sum).is_some());
+    assert_eq!(kept.count(), 40);
+}
+
+#[test]
 fn work_waits_for_a_quiet_moment_and_shows_what_it_made() {
     let folder = Folder::new("quiet");
     let store = store(&folder);
@@ -243,7 +268,7 @@ fn work_waits_for_a_quiet_moment_and_shows_what_it_made() {
     for _ in 0..2 {
         // The second time, it waits already.
         let (rgba, tell) = (rgba.clone(), tell.clone());
-        let work = move || pack(64, 64, &rgba, Kind::Relief, Care::Good);
+        let work = move || Some(pack(64, 64, &rgba, Kind::Relief, Care::Good));
         store.later(sum, 64 * 64 * 4, work, move |made| tell.send(made).unwrap());
     }
     drop(tell);
@@ -255,7 +280,13 @@ fn work_waits_for_a_quiet_moment_and_shows_what_it_made() {
     assert!(told.recv().is_err(), "it was made once");
     assert_eq!(store.get(sum), Some(want));
     // What finds no room is left to the next start.
-    let much = || -> Packed { unreachable!() };
+    let much = || -> Option<Packed> { unreachable!() };
     store.later(sum, WAITING + 1, much, drop);
     store.finish();
+    // What turns out not to be a picture leaves nothing behind, and does not stop the rest.
+    let other = Sum::of(64, 64, Kind::Color, &picture(8));
+    store.later(other, 1, || None, |_| unreachable!());
+    store.finish();
+    assert_eq!(store.get(other), None);
+    assert_eq!(lock(&store.later).bytes, 0);
 }

@@ -8,6 +8,8 @@ description = "Pictures as graphics cards keep them: compressed in blocks, with 
 
 [dependencies]
 ctt-bc7f = { workspace = true }
+basisu = { workspace = true }
+ruzstd = { workspace = true }
 
 [dev-dependencies]
 mediaio = { path = "../mediaio" }

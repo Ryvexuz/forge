@@ -418,6 +418,17 @@ pub enum Layout {
     Turned,
 }
 
+impl Layout {
+    /// What a picture of this size takes.
+    pub(crate) fn bytes(self, width: usize, height: usize) -> usize {
+        match self {
+            Self::Blocks(blocks) => width.div_ceil(4) * height.div_ceil(4) * blocks.bytes(),
+            Self::Bytes(channels) => width * height * channels,
+            Self::Turned => width * height * 4,
+        }
+    }
+}
+
 /// The largest version of the picture in a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -437,11 +448,7 @@ impl Stored {
         if size.contains(&0) || size[0].max(size[1]) > 32_768 {
             return Err("the picture has an unusual size".to_owned());
         }
-        let bytes = match layout {
-            Layout::Blocks(blocks) => size[0].div_ceil(4) * size[1].div_ceil(4) * blocks.bytes(),
-            Layout::Bytes(channels) => size[0] * size[1] * channels,
-            Layout::Turned => size[0] * size[1] * 4,
-        };
+        let bytes = layout.bytes(size[0], size[1]);
         Ok(Self {
             size,
             layout,
@@ -547,37 +554,24 @@ pub fn dds(data: &[u8]) -> Option<Result<Stored, String>> {
     })
 }
 
-/// A KTX2 file. Its formats are those of Vulkan.
-pub fn ktx2(data: &[u8]) -> Result<Stored, String> {
-    let number = |at: usize| u32_at(data, at).ok_or(DAMAGED);
-    let blocks = Layout::Blocks;
-    let layout = match (number(44)?, number(12)?) {
-        // Everything is compressed once more.
-        (1.., _) => return Err(UNKNOWN.to_owned()),
-        (_, 9 | 15) => Layout::Bytes(1),
-        (_, 23 | 29) => Layout::Bytes(3),
-        (_, 37 | 43) => Layout::Bytes(4),
-        (_, 44 | 50) => Layout::Turned,
-        (_, 131 | 132) => blocks(Blocks::Bc1 { holes: false }),
-        (_, 133 | 134) => blocks(Blocks::Bc1 { holes: true }),
-        (_, 135 | 136) => blocks(Blocks::Bc2),
-        (_, 137 | 138) => blocks(Blocks::Bc3),
-        (_, 139) => blocks(Blocks::Bc4 { signed: false }),
-        (_, 140) => blocks(Blocks::Bc4 { signed: true }),
-        (_, 141) => blocks(Blocks::Bc5 { signed: false }),
-        (_, 142) => blocks(Blocks::Bc5 { signed: true }),
-        (_, 145 | 146) => blocks(Blocks::Bc7),
-        _ => return Err(UNKNOWN.to_owned()),
-    };
-    // The largest one comes first in the list of levels.
-    let start = data.get(80..88).map(|_| u64_at(data, 80)).ok_or(DAMAGED)?;
-    let start = usize::try_from(start).ok().filter(|&at| at <= data.len());
-    let height = number(24)?.max(1);
-    Stored::new(
-        [Some(number(20)?), Some(height)],
-        layout,
-        start.ok_or(DAMAGED)?,
-    )
+/// How pixels are written down in a KTX2 file with this format, one of those of Vulkan.
+pub(crate) const fn ktx2_layout(format: u32) -> Option<Layout> {
+    Some(match format {
+        9 | 15 => Layout::Bytes(1),
+        23 | 29 => Layout::Bytes(3),
+        37 | 43 => Layout::Bytes(4),
+        44 | 50 => Layout::Turned,
+        131 | 132 => Layout::Blocks(Blocks::Bc1 { holes: false }),
+        133 | 134 => Layout::Blocks(Blocks::Bc1 { holes: true }),
+        135 | 136 => Layout::Blocks(Blocks::Bc2),
+        137 | 138 => Layout::Blocks(Blocks::Bc3),
+        139 => Layout::Blocks(Blocks::Bc4 { signed: false }),
+        140 => Layout::Blocks(Blocks::Bc4 { signed: true }),
+        141 => Layout::Blocks(Blocks::Bc5 { signed: false }),
+        142 => Layout::Blocks(Blocks::Bc5 { signed: true }),
+        145 | 146 => Layout::Blocks(Blocks::Bc7),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
