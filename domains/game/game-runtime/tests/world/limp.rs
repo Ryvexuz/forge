@@ -561,7 +561,7 @@ const WORKER: &str =
 pub fn worker_model(folder: &Folder) -> Vec<(String, String)> {
     let foundry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/foundry");
     let mut assets = vec![("worker".to_owned(), "models/worker_1.glb".to_owned())];
-    for cloth in ["cloth", "metal", "iron", "paint"] {
+    for cloth in ["metal", "iron"] {
         assets.extend(["color", "rough", "normal"].map(|kind| {
             let name = format!("{cloth}_{kind}");
             let file = format!("textures/{name}.jpg");
@@ -638,15 +638,12 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
     };
     let mut lowest = vec![9.0_f32; number as usize];
     let mut blow = vec![0.0_f32; number as usize];
-    // Where the hands end, seen from the elbows of the model at rest.
-    let tips = [
-        ("fore.l", Vec3::new(0.32, 0.0, -0.4)),
-        ("fore.r", Vec3::new(-0.22, -0.04, -0.27)),
-    ];
+    // The middle of a hand, seen from its wrist.
+    let palm = Vec3::new(0.08, 0.0, 0.0);
     let hand = |game: &Game, n: u64| {
-        let low = tips.map(|(name, tip)| {
-            let elbow = game.world().joint_place(n + 200, name).unwrap();
-            (elbow.translation + elbow.rotation.rotate_vec(tip)).y
+        let low = ["hand.l", "hand.r"].map(|name| {
+            let wrist = game.world().joint_place(n + 200, name).unwrap();
+            (wrist.translation + wrist.rotation.rotate_vec(palm)).y
         });
         low[0].min(low[1])
     };
@@ -687,7 +684,12 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
     let lie = heads(&game);
     wait(&mut game, 60);
     let now = heads(&game);
-    assert!(now.iter().all(|head| head.y < 0.5), "{now:?}");
+    // Whoever lies on the pack on their back has their head a bit higher.
+    assert!(now.iter().all(|head| head.y < 0.6), "{now:?}");
+    for n in 1..=number {
+        let hips = game.world().joint_place(n + 200, "hips").unwrap();
+        assert!(hips.translation.y < 0.3, "{hips:?}");
+    }
     let stirs: Vec<f32> = (lie.iter().zip(&now))
         .map(|(was, now)| (*was - *now).length())
         .collect();

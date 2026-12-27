@@ -1,13 +1,26 @@
 # Where everything comes from
 
-All models, textures, pictures, effects, sounds and music in this folder are our own. The Python scripts
-beside this file make them from nothing but numbers. Nothing was downloaded, recorded or taken from
-another game, so there are no foreign licences.
+The four workers have bodies, clothes, faces and movements from the
+[Microsoft Rocketbox avatar library](https://github.com/microsoft/Microsoft-Rocketbox), Copyright (c) 2020 Microsoft,
+under the MIT licence in `models/Rocketbox-MIT.txt`. `make_workers.py` changes their colours, puts packs and bands of
+light on them and makes the movements fit. The library asks to cite: Gonzalez-Franco et al., "The Rocketbox Library and
+the Utility of Freely Available Rigged Avatars", Frontiers in Virtual Reality, 2020.
+
+| Worker | Avatar |
+|---|---|
+| `worker_1` | `Construction_Male_03` |
+| `worker_2` | `Construction_Male_07` |
+| `worker_3` | `Construction_Male_04` |
+| `worker_4` | `Construction_Female_01` |
+
+All other models, and all textures, pictures, effects, sounds and music in this folder are our own. The Python scripts
+beside this file make them from nothing but numbers.
 
 | Files | Made by |
 |---|---|
 | `textures/` | `make_textures.py`, `make_pictures.py` |
-| `models/` | `make_models.py`, `shapes.py` |
+| `models/worker_*.glb` | `make_workers.py`, `figures.py`, with files of Rocketbox |
+| the other `models/` | `make_models.py`, `shapes.py` |
 | `effects/` | `make_effects.py` |
 | `sounds/`, `audio/foundry.bsbank` | `make_sounds.py` |
 | `levels/*.bslevel` | `make_levels.py`, `levelfile.py` |

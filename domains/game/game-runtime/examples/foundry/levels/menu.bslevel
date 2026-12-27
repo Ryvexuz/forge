@@ -446,8 +446,8 @@ asset rivet_4 sound "sounds/rivet_4.wav"
   bytes 36940
 
 asset rivet_gun model "models/rivet_gun.glb"
-  sha256 89563450203e558d49f76600c6a90c474400fe280978f2979c6aca76e978a30d
-  bytes 32180
+  sha256 fadd3d9642a9ae318394c6af9abb05d2259709be29b81b3552d83958c58528cc
+  bytes 35004
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -658,16 +658,16 @@ asset wood_rough_texture texture "textures/wood_rough.jpg"
   bytes 44038
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 828c199bfdf594571efdb3561bfd5736871d0b4bd0f7d29280d876df8d65f829
-  bytes 348996
+  sha256 cb62408c96d8073e83c3c2a7f130dda35772ac7f77fdf4b75dc62c71e88c5f82
+  bytes 2203892
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 b8b679eb5e5dcc6601859381de1d2d58d4141b8e1108cc708cb82a8cc40fe6c1
-  bytes 349000
+  sha256 6ad7a42718ec374896b3a409af37d4188c9723cfdc9e7fe267392b1bb69353e1
+  bytes 1529088
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 15b03f86b6f0080cb9bc1fac8c91f74f87422afa447e4ca2311dd34bd2296a2a
-  bytes 349000
+  sha256 924e94d73ffb49d574654032f3420542f47016510c66696316c33d7362cdd893
+  bytes 2304048
 
 asset yard_air_1 sound "sounds/yard_air_1.ogg"
   sha256 fb806559d722fd95c6abbab633aa7c55ff3e67f0e65da0ee59c35154e1aa5052
@@ -1314,8 +1314,8 @@ entity 125 "Rivet gun"
   parent 124
   parent-joint "gun"
   model rivet_gun
-  grip "hand.r" at 0 -0.1 0.02
-  grip "hand.l" at 0 -0.08 -0.3
+  grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
+  grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
 
 entity 126 "Worker"
   position 1.4 0 5
@@ -1327,8 +1327,8 @@ entity 127 "Rivet gun"
   parent 126
   parent-joint "gun"
   model rivet_gun
-  grip "hand.r" at 0 -0.1 0.02
-  grip "hand.l" at 0 -0.08 -0.3
+  grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
+  grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
 
 entity 128 "Worker"
   position -2.6 0 6.6
@@ -1340,16 +1340,16 @@ entity 129 "Rivet gun"
   parent 128
   parent-joint "gun"
   model rivet_gun
-  grip "hand.r" at 0 -0.1 0.02
-  grip "hand.l" at 0 -0.08 -0.3
+  grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
+  grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
 
 entity 130 "Hod"
   position 0 0 0
   parent 128
   parent-joint "load"
   model hod
-  grip "hand.r" at 0.21 0.02 0.04
-  grip "hand.l" at -0.21 0.02 0.04
+  grip "hand.r" at 0.24 0 0.1 degrees 133 71 -135
+  grip "hand.l" at -0.24 0 0.1 degrees 47 71 -45
 
 entity 131 "Fire light"
   position 0 1.3 -3.6

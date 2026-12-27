@@ -36,12 +36,9 @@ RED = Look("red paint", (0.52, 0.045, 0.03), 1, 1, "paint", 1.2)
 RUST = Look("rust paint", (0.40, 0.13, 0.055), 1, 1, "paint", 1.2)
 GREEN = Look("green paint", (0.06, 0.17, 0.13), 1, 1, "paint", 1.4)
 TEAL = Look("teal paint", (0.045, 0.30, 0.33), 1, 1, "paint", 1.2)
-CREAM = Look("cream paint", (0.80, 0.70, 0.52), 1, 1, "paint", 1.2)
 COAL = Look("coal", (0.028, 0.028, 0.033), 0.42)
 RUBBER = Look("rubber", (0.03, 0.03, 0.032), 0.85)
 LEATHER = Look("leather", (0.24, 0.115, 0.055), 0.8, 0, "cloth", 0.5)
-NAVY = Look("trousers", (0.075, 0.085, 0.13), 1, 0, "cloth", 0.5)
-SKIN = Look("skin", (0.60, 0.35, 0.24), 0.55)
 MELT = Look("melt", (1, 1, 1), 1, 0, "melt", 2.0, (1, 1, 1), 7, "melt_glow.jpg")
 FIRE = Look("fire", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.46, 0.10), strength=12)
 EMBER = Look("ember", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.33, 0.045), strength=8)
@@ -766,132 +763,19 @@ def turret_gun():
     return m
 
 
-# People
+# What a worker has in their hands: things of their own, whose origin is the joint they hang on. The workers themselves
+# are in make_workers.py.
 
-JOINTS = [
-    ("hips", None, (0, 0.98, 0)), ("chest", "hips", (0, 1.18, 0)), ("head", "chest", (0, 1.53, 0)),
-    ("arm.l", "chest", (-0.24, 1.42, 0)), ("fore.l", "arm.l", (-0.33, 1.16, -0.10)),
-    ("arm.r", "chest", (0.24, 1.42, 0)), ("fore.r", "arm.r", (0.35, 1.14, 0.02)),
-    ("leg.l", "hips", (-0.12, 0.92, 0)), ("shin.l", "leg.l", (-0.13, 0.50, -0.02)), ("foot.l", "shin.l", (-0.13, 0.10, 0.02)),
-    ("leg.r", "hips", (0.12, 0.92, 0)), ("shin.r", "leg.r", (0.13, 0.50, -0.02)), ("foot.r", "shin.r", (0.13, 0.10, 0.02)),
-    ("gun", "chest", (0.16, 1.17, -0.20)), ("load", "chest", (0, 1.05, -0.42)),
-    ("hand.l", "fore.l", (-0.04, 1.14, -0.47)), ("hand.r", "fore.r", (0.17, 1.09, -0.20)),
-]
-JOINTS_AT = {name: at for name, _, at in JOINTS}
-
-
-def between(m, one, two, axis, middle, soft):
-    """Weights that go over from one joint to another along an axis."""
-    names = [n[0] for n in m.nodes]
-    a, b = names.index(one), names.index(two)
-    axis, middle = unit(axis), vec(middle)
-
-    def weigh(points):
-        share = np.clip(((points - middle) @ axis) / soft * 0.5 + 0.5, 0, 1)
-        share = share * share * (3 - 2 * share)
-        joints = np.tile([a, b, 0, 0], (len(points), 1))
-        return joints, np.stack([1 - share, share, share * 0, share * 0], 1)
-    return weigh
-
-
-def worker(jacket, stripe):
-    """The founder, 1.85 metres high with the helmet."""
-    m = Model(skinned=True)
-    for joint in JOINTS:
-        m.node(*joint)
-    cloth = Look("jacket", jacket, 1, 0, "cloth", 0.5)
-    band = Look("band", stripe, 0.35, 0, glow=stripe, strength=2.2)
-    # Legs.
-    for s, end in ((-1, "l"), (1, "r")):
-        hip, knee, foot = m.place(f"leg.{end}"), m.place(f"shin.{end}"), m.place(f"foot.{end}")
-        line = [hip + vec(0, 0.06, 0), hip + (knee - hip) * 0.5, knee + vec(0, 0.07, 0), knee, knee - vec(0, 0.07, 0),
-                knee + (foot - knee) * 0.5, foot + vec(0, 0.10, 0)]
-        m.weigh = between(m, f"leg.{end}", f"shin.{end}", foot - hip, knee, 0.10)
-        m.tube(line, [0.125, 0.118, 0.095, 0.092, 0.092, 0.088, 0.075], NAVY, 12)
-        m.weigh = None
-        m.on(f"shin.{end}")
-        m.ball(knee + vec(0, 0, -0.06), (0.085, 0.10, 0.06), LEATHER, 10, 6)
-        m.cylinder(foot + vec(0, 0.02, 0), foot + vec(0, 0.20, 0), 0.092, LEATHER, 12, top=0.10, bevel=0.02)
-        m.on(f"foot.{end}")
-        m.box(foot + vec(0, -0.045, -0.05), (0.15, 0.10, 0.30), LEATHER, 0.04)
-        m.box(foot + vec(0, -0.085, -0.05), (0.165, 0.035, 0.32), RUBBER, 0.012)
-        m.box(foot + vec(0, -0.03, -0.16), (0.155, 0.085, 0.10), STEEL, 0.035)
-    # Hips and body.
-    m.weigh = between(m, "hips", "chest", (0, 1, 0), (0, 1.12, 0), 0.12)
-    body = [(0.0, 0.90), (0.15, 0.91), (0.185, 0.97), (0.172, 1.06), (0.19, 1.18), (0.215, 1.32), (0.20, 1.42),
-            (0.12, 1.485), (0.075, 1.50)]
-    squeeze(m, lambda: m.lathe(body, cloth, 20, smooth=60), (1.05, 1, 0.74))
-    m.weigh = None
-    m.on("hips")
-    squeeze(m, lambda: m.lathe([(0.19, 0.95), (0.205, 0.96), (0.205, 1.01), (0.19, 1.02)], LEATHER, 20), (1.05, 1, 0.80))
-    m.box((0, 0.985, -0.165), (0.075, 0.065, 0.02), BRASS, 0.01)
-    for x in (-0.17, 0.17):
-        m.box((x, 0.93, -0.07), (0.07, 0.13, 0.11), LEATHER, 0.02)
-    # The apron, in front.
-    apron = [(-0.17, 0.60), (0.17, 0.60), (0.185, 1.0), (-0.185, 1.0)]
-    m.prism(apron, (0, 0, -0.172), (1, 0, 0), (0, 1, -0.05), 0.02, LEATHER)
-    m.on("chest")
-    m.prism([(-0.17, 1.02), (0.17, 1.02), (0.12, 1.36), (-0.12, 1.36)], (0, 0, -0.166), (1, 0, 0), (0, 1, 0), 0.022, LEATHER)
-    for x in (-0.115, 0.115):
-        m.tube([(x, 1.35, -0.165), (x * 1.05, 1.47, -0.09), (x, 1.485, 0.02), (x * 0.9, 1.38, 0.15)], 0.02, LEATHER, 6)
-    m.ball((0, 1.44, 0), (0.115, 0.07, 0.10), cloth, 12, 6)
-    # Shoulders with light bands, so that friends see each other.
-    for s in (-1, 1):
-        m.ball((s * 0.235, 1.435, 0), (0.095, 0.085, 0.10), STEEL, 12, 6, (0, 110))
-    # Tanks on the back, with a gauge and a hose to the gun.
-    m.box((0, 1.24, 0.185), (0.30, 0.36, 0.06), DARK, 0.02)
-    for x in (-0.085, 0.085):
-        m.lathe([(0, 1.02), (0.05, 1.03), (0.078, 1.07), (0.078, 1.38), (0.05, 1.43), (0.02, 1.44), (0.02, 1.48), (0, 1.48)],
-                COPPER, 14, (x, 0, 0.27), smooth=50)
-        for y in (1.12, 1.33):
-            m.ring((x, y, 0.27), (0, 1, 0), 0.079, 0.011, BRASS, 14, 6)
-    m.box((0, 1.24, 0.335), (0.05, 0.24, 0.02), band, 0.006)
-    m.cylinder((0, 1.46, 0.27), (0, 1.46, 0.31), 0.045, BRASS, 12)
-    m.tube([(0.085, 1.07, 0.30), (0.20, 0.98, 0.26), (0.30, 1.0, 0.10), (0.24, 1.08, -0.06), (0.17, 1.12, -0.10)], 0.017, RUBBER, 6)
-    # Arms, bent to hold something in front.
-    for s, end in ((-1, "l"), (1, "r")):
-        top, elbow, hand = m.place(f"arm.{end}"), m.place(f"fore.{end}"), m.place(f"hand.{end}")
-        line = [top, top + (elbow - top) * 0.5, elbow + (top - elbow) * 0.22, elbow, elbow + (hand - elbow) * 0.22,
-                elbow + (hand - elbow) * 0.75]
-        m.weigh = between(m, f"arm.{end}", f"fore.{end}", hand - top, elbow, 0.08)
-        m.tube(line, [0.078, 0.070, 0.062, 0.060, 0.058, 0.050], cloth, 12)
-        m.weigh = None
-        m.on(f"arm.{end}")
-        m.cylinder(top + (elbow - top) * 0.42, top + (elbow - top) * 0.56, 0.074, band, 12, caps=(False, False))
-        m.on(f"fore.{end}")
-        way = unit(hand - elbow)
-        m.cylinder(elbow + (hand - elbow) * 0.45, elbow + (hand - elbow) * 0.86, 0.060, LEATHER, 12, top=0.066, bevel=0.012)
-        m.on(f"hand.{end}")
-        m.ball(hand - way * 0.01, (0.055, 0.05, 0.06), LEATHER, 10, 8)
-    # Head: a face under a helmet with goggles.
-    m.on("head")
-    m.cylinder((0, 1.46, 0), (0, 1.58, 0), 0.055, SKIN, 10)
-    m.ball((0, 1.655, -0.01), (0.098, 0.122, 0.112), SKIN, 16, 10)
-    m.ball((0, 1.60, -0.055), (0.072, 0.055, 0.066), Look("beard", (0.10, 0.05, 0.03), 0.9), 12, 6)
-    m.lathe([(0.118, 1.70), (0.150, 1.695), (0.152, 1.71), (0.126, 1.722), (0.124, 1.76), (0.105, 1.82), (0.06, 1.86), (0, 1.872)],
-            CREAM, 20, smooth=50)
-    m.box((0, 1.80, 0), (0.03, 0.135, 0.245), CREAM, 0.012)
-    m.box((0, 1.704, -0.135), (0.17, 0.014, 0.07), CREAM, 0.005)
-    m.ring((0, 1.665, 0), (0, 1, 0), 0.115, 0.016, LEATHER, 18, 6)
-    for x in (-0.043, 0.043):
-        m.cylinder((x, 1.665, -0.095), (x, 1.665, -0.130), 0.036, BRASS, 12)
-        m.cylinder((x, 1.665, -0.130), (x, 1.665, -0.133), 0.028, band, 12)
-    m.cylinder((0, 1.768, -0.122), (0, 1.768, -0.155), 0.028, BRASS, 10)
-    m.cylinder((0, 1.768, -0.155), (0, 1.768, -0.158), 0.022, LAMP, 10)
-    worker_clips(m)
-    return m
-
-
-# What a worker has in their hands: things of their own, whose origin is the joint they hang on.
+GUN_AT, LOAD_AT = vec(0.16, 1.17, -0.20), vec(0, 1.05, -0.42)
 
 
 def rivet_gun():
     m = Model()
     m.node("gun")
-    with m.at(-vec(JOINTS_AT["gun"])):
+    with m.at(-GUN_AT):
         m.box((0.16, 1.165, -0.26), (0.085, 0.13, 0.34), DARK, 0.02)
         m.box((0.16, 1.06, -0.18), (0.05, 0.14, 0.07), LEATHER, 0.015)
-        m.cylinder((0.16, 1.05, -0.50), (0.16, 1.13, -0.50), 0.03, LEATHER, 8)
+        m.cylinder((0.16, 1.03, -0.39), (0.16, 1.11, -0.39), 0.024, LEATHER, 12, bevel=0.006)
         m.cylinder((0.16, 1.25, -0.16), (0.16, 1.25, -0.36), 0.038, COPPER, 12, bevel=0.01)
         m.box((0.16, 1.22, -0.44), (0.02, 0.012, 0.10), SIGNAL, 0.004)
         m.cylinder((0.16, 1.18, -0.40), (0.16, 1.18, -0.70), 0.036, BARREL, 12)
@@ -905,72 +789,12 @@ def hod():
     """A tray of coal."""
     m = Model()
     m.node("hod")
-    with m.at(-vec(JOINTS_AT["load"])):
+    with m.at(-LOAD_AT):
         m.prism([(-0.17, -0.10), (0.17, -0.10), (0.24, 0.10), (-0.24, 0.10)], (0, 1.05, -0.42), (1, 0, 0), (0, 1, 0), 0.32, DARK)
         for k in range(9):
             x, z = (k % 3 - 1) * 0.13, (k // 3 - 1) * 0.09
             lump(m, (x, 1.18 + 0.03 * (k % 2), -0.42 + z), 0.085, COAL, 700 + k)
     return m
-
-
-def squeeze(m, build, scale):
-    """Builds something round and makes it flat."""
-    before = m.turned
-    m.turned = np.diag(scale) @ before
-    build()
-    m.turned = before
-
-
-def worker_clips(m):
-    def wave(s, shift=0.0):
-        return math.sin(math.tau * (s + shift))
-
-    def stand(s):
-        return {"hips": {"move": (0, -0.012 - 0.008 * wave(s), 0)}, "chest": {"turn": (1.5 * wave(s, 0.1), 0, 0)},
-                "head": {"turn": (-1.5 * wave(s, 0.1), 2 * wave(s, 0.4), 0)}, "arm.l": {"turn": (1.2 * wave(s), 0, 0)},
-                "arm.r": {"turn": (1.2 * wave(s), 0, 0)}, "leg.l": {"turn": (0, 0, -3)}, "leg.r": {"turn": (0, 0, 3)},
-                "shin.l": {"turn": (0, 0, 0)}, "shin.r": {"turn": (0, 0, 0)}, "foot.l": {"turn": (0, 0, 3)},
-                "foot.r": {"turn": (0, 0, -3)}}
-
-    def stride(way, lean):
-        """`way` is 1 forwards, -1 backwards; sideways strides turn the legs around z."""
-        def pose(s):
-            out = {}
-            for end, shift in (("l", 0.0), ("r", 0.5)):
-                p = (s + shift) % 1
-                swing = math.sin(math.tau * p)
-                lift = max(0.0, math.cos(math.tau * p))
-                fore, side = way
-                hip = (38 * swing * fore + 14 * lift, 0, 0)
-                if side:
-                    hip = (10 + 18 * lift, 0, 26 * swing * side)
-                out[f"leg.{end}"] = {"turn": hip}
-                out[f"shin.{end}"] = {"turn": (-(16 + 62 * lift), 0, 0)}
-                out[f"foot.{end}"] = {"turn": (8 + 14 * lift - 12 * swing * fore, 0, 0)}
-            bob = abs(math.sin(math.tau * s))
-            out["hips"] = {"move": (0, -0.055 + 0.05 * bob, 0), "turn": (-lean * way[0], 5 * wave(s) * way[0], -4 * way[1])}
-            out["chest"] = {"turn": (-lean * 0.4 * way[0], -9 * wave(s) * way[0], 2 * wave(s))}
-            out["head"] = {"turn": (lean * 1.2 * way[0], 4 * wave(s) * way[0], 0)}
-            out["arm.l"] = {"turn": (2.5 * wave(2 * s), 0, 0)}
-            out["arm.r"] = {"turn": (2.5 * wave(2 * s), 0, 0)}
-            return out
-        return pose
-
-    def record(name, seconds, pose, keys):
-        parts = pose(0).keys()
-        m.clip(name, seconds, {part: (lambda s, part=part: pose(s)[part]) for part in parts}, keys)
-    record("idle", 2.8, stand, 21)
-    record("run", 0.62, stride((1, 0), 9), 21)
-    record("back", 0.66, stride((-1, 0), 6), 21)
-    record("left", 0.62, stride((0, 1), 0), 21)
-    record("right", 0.62, stride((0, -1), 0), 21)
-    # Where the gun and the hod are: a layer of its own. Hands go where these go.
-    m.clip("armed", 1, {"gun": lambda s: {"move": (0, 0, 0), "turn": (0, 0, 0)}, "load": lambda s: {"move": (0, 0, 0)}}, 2)
-    m.clip("shot", 0.14, {"gun": lambda s: {"move": (0, 0.012 * (1 - s), 0.075 * (1 - s) ** 2), "turn": (5 * (1 - s), 0, 0)}}, 8)
-    m.clip("loaded", 1.2, {"gun": lambda s: {"move": (-0.10, 0.10, 0.52), "turn": (68, 0, 38)},
-                           "load": lambda s: {"move": (0, 0.012 * wave(s), 0)}}, 13)
-    m.clip("work", 0.7, {"gun": lambda s: {"move": (0, -0.10 + 0.10 * abs(math.sin(math.pi * s)), -0.04),
-                                           "turn": (-24 + 18 * math.sin(math.pi * s), 0, 0)}}, 17)
 
 
 # Machines
@@ -1321,10 +1145,6 @@ MODELS = {
     "bell": bell, "lamp_post": lamp_post, "crane": crane, "cart": cart, "ingots": ingots, "stack": stack, "hall": hall,
     "tank": tank, "tower": tower, "turret_base": lambda: turret_base(True), "turret_site": lambda: turret_base(False),
     "turret_gun": turret_gun,
-    "worker_1": lambda: worker((0.05, 0.30, 0.34), (0.10, 0.85, 1.0)),
-    "worker_2": lambda: worker((0.42, 0.20, 0.03), (1.0, 0.55, 0.08)),
-    "worker_3": lambda: worker((0.13, 0.27, 0.08), (0.35, 1.0, 0.25)),
-    "worker_4": lambda: worker((0.27, 0.10, 0.32), (0.85, 0.30, 1.0)),
     "rivet_gun": rivet_gun, "hod": hod,
     "scrapper": scrapper, "breaker": breaker, "spitter": spitter, "colossus": colossus, "slag_ball": slag_ball, "furnace_solid": furnace_solid,
     "scrap": scrap, "wreck_a": lambda: wreck(0), "wreck_b": lambda: wreck(1), "wreck_c": lambda: wreck(2),

@@ -30,24 +30,37 @@
    "name": "idle"
   },
   {
-   "name": "run",
+   "name": "walk",
    "events": [
     {
      "name": "step",
-     "time": 0.15
+     "time": 0.27
     },
     {
      "name": "step",
-     "time": 0.46
+     "time": 0.83
     }
    ]
   },
   {
-   "name": "back",
+   "name": "jog",
    "events": [
     {
      "name": "step",
-     "time": 0.16
+     "time": 0.21
+    },
+    {
+     "name": "step",
+     "time": 0.62
+    }
+   ]
+  },
+  {
+   "name": "run",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.17
     },
     {
      "name": "step",
@@ -56,15 +69,41 @@
    ]
   },
   {
+   "name": "sprint",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.14
+    },
+    {
+     "name": "step",
+     "time": 0.39
+    }
+   ]
+  },
+  {
+   "name": "back",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.14
+    },
+    {
+     "name": "step",
+     "time": 0.41
+    }
+   ]
+  },
+  {
    "name": "left",
    "events": [
     {
      "name": "step",
-     "time": 0.15
+     "time": 0.18
     },
     {
      "name": "step",
-     "time": 0.46
+     "time": 0.51
     }
    ]
   },
@@ -73,11 +112,11 @@
    "events": [
     {
      "name": "step",
-     "time": 0.15
+     "time": 0.18
     },
     {
      "name": "step",
-     "time": 0.46
+     "time": 0.51
     }
    ]
   },
@@ -111,10 +150,31 @@
      ]
     },
     {
+     "clip": "walk",
+     "at": [
+      0,
+      1.35
+     ]
+    },
+    {
+     "clip": "jog",
+     "at": [
+      0,
+      3
+     ]
+    },
+    {
      "clip": "run",
      "at": [
       0,
-      5
+      5.6
+     ]
+    },
+    {
+     "clip": "sprint",
+     "at": [
+      0,
+      7
      ]
     },
     {
