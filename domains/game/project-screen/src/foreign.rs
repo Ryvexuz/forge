@@ -1,8 +1,9 @@
 //! Models in formats of other programs become GLB files on their way into the project.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use asset_db::catalog::Additions;
+use asset_db::catalog::{Additions, NewVersion, Origin, plain_path};
 use model_import::{Options, convert, reads};
 
 /// Folders within folders that are looked into. No real one goes this deep.
@@ -16,6 +17,8 @@ pub struct Translated {
     refused: Vec<(String, String)>,
     /// Folders of new files, and what they stand for.
     stands_for: Vec<(PathBuf, PathBuf)>,
+    /// What each new file was made from, as it was before.
+    origins: HashMap<PathBuf, Origin>,
     scratch: Option<Scratch>,
 }
 
@@ -37,6 +40,7 @@ impl Translated {
             notes: Vec::new(),
             refused: Vec::new(),
             stands_for: Vec::new(),
+            origins: HashMap::new(),
             scratch: None,
         };
         for path in paths {
@@ -70,7 +74,7 @@ impl Translated {
             let folder = std::env::temp_dir().join(name);
             std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
             // The paths that come back have no links in them.
-            let folder = folder.canonicalize().unwrap_or(folder);
+            let folder = plain_path(&folder.canonicalize().unwrap_or(folder));
             self.scratch = Some(Scratch(folder));
         }
         let scratch = self
@@ -87,8 +91,10 @@ impl Translated {
     }
 
     fn model(&mut self, from: &Path, to: &Path) -> Result<PathBuf, String> {
+        let origin = Origin::of(from).map_err(|error| error.to_string())?;
         let made = convert(from, &Options::default())?;
         std::fs::write(to, made.glb).map_err(|error| error.to_string())?;
+        self.origins.insert(to.to_owned(), origin);
         let name = to
             .file_name()
             .map(|it| it.to_string_lossy().into_owned())
@@ -129,9 +135,13 @@ impl Translated {
                 if let Err(reason) = self.model(&path, &free) {
                     self.refused.push((path.display().to_string(), reason));
                 }
-            } else if std::fs::hard_link(&path, &new).is_err() {
-                std::fs::copy(&path, &new)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            } else {
+                let problem = |error| format!("{}: {error}", path.display());
+                let origin = Origin::of(&path).map_err(problem)?;
+                if std::fs::hard_link(&path, &new).is_err() {
+                    std::fs::copy(&path, &new).map_err(problem)?;
+                }
+                self.origins.insert(new, origin);
             }
         }
         Ok(())
@@ -139,6 +149,12 @@ impl Translated {
 
     /// Adds to a plan what did not work, and names the files that people know in it.
     pub fn tell(&mut self, plan: &mut Additions) {
+        plan.made_from(|new| {
+            let mut origin = self.origins.get(new)?.clone();
+            // The way to it goes without links, like that to the project.
+            origin.path = plain_path(&origin.path.canonicalize().ok()?);
+            Some(origin)
+        });
         for (shown, _) in plan.skipped.iter_mut().chain(&mut plan.same) {
             for (room, above) in &self.stands_for {
                 if let Ok(rest) = Path::new(shown.as_str()).strip_prefix(room) {
@@ -149,6 +165,24 @@ impl Translated {
         }
         plan.skipped.append(&mut self.refused);
     }
+}
+
+/// What a file of the project would be if it came now, and what is different from the original.
+pub fn again(path: &str, origin: &Origin) -> Result<(NewVersion, Vec<String>), String> {
+    let new = Origin::of(&origin.path).map_err(|error| error.to_string())?;
+    let (data, notes) = if reads(&origin.path) {
+        let made = convert(&origin.path, &Options::default())?;
+        (made.glb, made.notes)
+    } else {
+        let data = std::fs::read(&origin.path).map_err(|error| error.to_string())?;
+        (data, Vec::new())
+    };
+    let version = NewVersion {
+        path: path.to_owned(),
+        data,
+        origin: new,
+    };
+    Ok((version, notes))
 }
 
 fn inside(folder: &Path) -> Vec<PathBuf> {

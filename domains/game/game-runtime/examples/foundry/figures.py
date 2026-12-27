@@ -16,8 +16,6 @@ from PIL import Image
 
 KINDS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 CODES = {5121: "u1", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
-# From +Z to -Z.
-ROUND = np.diag([-1.0, 1.0, -1.0])
 
 
 def our_name(name):
@@ -114,6 +112,11 @@ class File:
             return above @ turned, above @ at + start
         return turned, at
 
+    def facing(self):
+        """What makes it look towards -Z. Files that were made before the converter did that look towards +Z."""
+        left, right = (next(n for n, node in enumerate(self.head["nodes"]) if node["name"] == f"Bip01 {side} Thigh") for side in "LR")
+        return np.diag([-1.0, 1.0, -1.0]) if self.place(left)[1][0] > self.place(right)[1][0] else np.eye(3)
+
 
 class Take:
     """A movement as turns of joints next to those above, and as places of the hips."""
@@ -143,8 +146,9 @@ class Take:
                 when, rows = tracks.get((node["name"], "translation"), (np.zeros(1), at[None]))
                 self.hips = between(when, rows, self.times)
         # All of it looks towards -Z from here on.
-        self.turns["hips"] = ROUND @ self.turns["hips"]
-        self.hips = self.hips @ ROUND.T
+        about = file.facing()
+        self.turns["hips"] = about @ self.turns["hips"]
+        self.hips = self.hips @ about.T
 
     def copy(self):
         other = object.__new__(Take)
@@ -209,6 +213,7 @@ class Figure:
         head = file.head
         skin = head["skins"][0]
         body = next(n for n, node in enumerate(head["nodes"]) if "mesh" in node)
+        facing = file.facing()
         turned, at = file.place(body)
         self.joints, self.turned, self.at, self.above = [], [], [], []
         back = file.rows(skin["inverseBindMatrices"]).reshape(-1, 4, 4).transpose(0, 2, 1).astype(float)
@@ -235,8 +240,8 @@ class Figure:
             ours_of[node] = len(self.joints)
             self.joints.append(our_name(head["nodes"][node]["name"]))
             self.above.append(ours_of.get(file.above.get(node)))
-            self.turned.append(ROUND @ put_on[node][0])
-            self.at.append(ROUND @ put_on[node][1])
+            self.turned.append(facing @ put_on[node][0])
+            self.at.append(facing @ put_on[node][1])
 
         def kept(joint):
             while joint is not None and joint not in ours_of:
@@ -248,11 +253,11 @@ class Figure:
         spread = np.linalg.inv(turned).T
         for part in head["meshes"][head["nodes"][body]["mesh"]]["primitives"]:
             has = part["attributes"]
-            normals = file.rows(has["NORMAL"]).astype(float) @ (ROUND @ spread).T
+            normals = file.rows(has["NORMAL"]).astype(float) @ (facing @ spread).T
             weights = file.rows(has["WEIGHTS_0"]).astype(float)
             joints, weights = together(into[file.rows(has["JOINTS_0"])], weights)
             self.parts.append({
-                "points": file.rows(has["POSITION"]).astype(float) @ (ROUND @ turned).T + ROUND @ at,
+                "points": file.rows(has["POSITION"]).astype(float) @ (facing @ turned).T + facing @ at,
                 "normals": normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9),
                 "uv": file.rows(has["TEXCOORD_0"]).astype(float), "joints": joints, "weights": weights,
                 "faces": file.rows(part["indices"]).reshape(-1, 3).astype(int), "look": part["material"]})

@@ -319,6 +319,7 @@ fn ask_plan(ctx: &Context, plan: &Plan, blocked: &[String]) -> Option<Answer> {
                 }
             }
         }
+        Task::Again(paths) => (format!("Bring in {} again?", named(paths)), "Bring In"),
         _ => ("Change these files?".to_owned(), "Change"),
     };
     Dialog::new(&title, &["Cancel", main])
@@ -352,7 +353,9 @@ fn ask_plan(ctx: &Context, plan: &Plan, blocked: &[String]) -> Option<Answer> {
             }
             if !plan.broken.is_empty() {
                 let files = plan.broken.len();
+                let again = matches!(plan.task, Task::Again(_));
                 let text = match (deletes, files) {
+                    _ if again => "These stay as they are:".to_owned(),
                     (true, 1) => "1 file still needs this:".to_owned(),
                     (true, many) => format!("{many} times something still needs this:"),
                     (false, 1) => "This file cannot be changed and will miss it:".to_owned(),

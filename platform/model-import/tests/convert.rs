@@ -264,6 +264,48 @@ fn a_movement_without_a_name_gets_that_of_its_file() {
 }
 
 #[test]
+fn figures_look_the_way_of_the_engine() {
+    let folder = Folder::new("facing");
+    let text = include_str!("files/flag.fbx");
+    let at = "\"Lcl Translation\", \"\", \"A\",0,0,100";
+    assert_eq!(text.matches(at).count(), 1);
+    let sided = text
+        .replace("Model::Foot", "Model::Hand.L")
+        .replace("Model::Top", "Model::Hand.R");
+    // Where the right hand is from the left one, across the ground of a file with Z up, and where the
+    // corner of the flag at (1.025, 0, 0) goes when the right hand comes to +X.
+    for (hand, corner) in [
+        ("100,0,0", [1.025, 0.0, 0.0]),
+        ("-100,0,0", [-1.025, 0.0, 0.0]),
+        ("0,100,0", [0.0, 0.0, 1.025]),
+        ("0,-100,0", [0.0, 0.0, -1.025]),
+        // Not quite straight.
+        ("-100,30,20", [-1.025, 0.0, 0.0]),
+        // One above the other, so nothing can be said.
+        ("0,0,100", [1.025, 0.0, 0.0]),
+    ] {
+        let hand_at = at.replace("0,0,100", hand);
+        let file = folder.put("figure.fbx", sided.replace(at, &hand_at));
+        let (_, document) = read(&file);
+        let found = corners(&document, None);
+        let near = |it: &[f64; 3]| (0..3).all(|k| (it[k] - corner[k]).abs() < 1e-3);
+        assert!(found.iter().any(near), "{hand}: {found:?}");
+        let joint = |name: &str| {
+            let mut all = document.nodes.iter();
+            let node = all.find(|node| node.name.as_deref() == Some(name));
+            let place = node.unwrap().place;
+            placed(place.translation, place.rotation, place.scale)
+        };
+        // The right one hangs on the left one.
+        let world = times(joint("Hand.L"), joint("Hand.R"));
+        let place = [world[0][3], world[2][3]];
+        if hand != "0,0,100" {
+            assert!(place[0] > 0.9 && place[1].abs() < 0.31, "{hand}: {place:?}");
+        }
+    }
+}
+
+#[test]
 fn an_obj_comes_with_its_materials() {
     let folder = Folder::new("obj");
     let file = folder.put(

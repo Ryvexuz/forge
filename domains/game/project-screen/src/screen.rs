@@ -126,6 +126,10 @@ impl ProjectScreen {
         let project = self.project.as_ref();
         let undo = project.and_then(|project| project.undo.clone());
         let redo = project.and_then(|project| project.redo.clone());
+        let from_elsewhere = project.is_some_and(|project| {
+            let has = |path: &String| project.catalog.origin_of(path).is_some();
+            self.targets().iter().any(has)
+        });
         for (id, enabled) in [
             ("open", targets == 1),
             ("rename", targets == 1),
@@ -137,6 +141,7 @@ impl ProjectScreen {
             ("collect", targets > 0),
             ("save_search", self.wanted.searches()),
             ("kept_update", self.wanted.searches()),
+            ("again", from_elsewhere),
             ("users", targets == 1),
             ("copy_path", targets > 0),
             ("undo", undo.is_some()),
@@ -535,6 +540,7 @@ impl ProjectScreen {
             }
             Some(Act::Users(path)) => self.find_users(&path),
             Some(Act::Repair(missing, found)) => self.plan(Task::Repair(missing, found)),
+            Some(Act::Again(paths)) => self.plan(Task::Again(paths)),
             Some(Act::Label(label, on)) => {
                 let paths = about.files.clone();
                 self.label(paths, &label, on);
@@ -848,6 +854,7 @@ impl ProjectScreen {
                     false => self.move_into(&paths, &folder),
                 }
             }
+            "again" => self.plan(Task::Again(targets)),
             "users" => {
                 if let Some(path) = targets.first() {
                     self.find_users(path);

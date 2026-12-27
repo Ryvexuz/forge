@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use super::moves::{Content, change_files, lock, refused, visible_path};
+use super::origins::{ORIGINS, Origin, Origins, origins_text, plain_path};
 use super::{
     Catalog, Format, LABELS, Labels, NewContent, NewFile, extension_of, file_name, folder_of,
     labels_text,
@@ -39,6 +40,8 @@ pub struct Additions {
     folders: Vec<String>,
     /// Labels for the new files.
     labels: Labels,
+    /// Where they came from, if a new version could take their place later.
+    origins: Origins,
     /// Files that got another name, because theirs was taken: the name and the new path.
     pub renamed: Vec<(String, String)>,
     /// Files that are in the project already, with the same content. They are used as they are.
@@ -74,7 +77,18 @@ impl Additions {
             files: Vec::new(),
             folders: Vec::new(),
             labels: Labels::new(),
+            origins: Origins::new(),
             ..self
+        }
+    }
+
+    /// Says for files that were made from others where those are. `real` gets the path of each file
+    /// that came, and answers with what it was made from.
+    pub fn made_from(&mut self, real: impl Fn(&Path) -> Option<Origin>) {
+        for origin in self.origins.values_mut() {
+            if let Some(real) = real(&origin.path) {
+                *origin = real;
+            }
         }
     }
 }
@@ -204,7 +218,7 @@ impl Catalog {
         for path in paths {
             let shown = || path.display().to_string();
             let full = path.canonicalize().map_err(|e| e.to_string());
-            let inside = full.map(|full| as_inside(&simple(&full)));
+            let inside = full.map(|full| as_inside(&plain_path(&full)));
             let (disk, from) = match inside {
                 Ok(Some(inside)) => inside,
                 Ok(None) => {
@@ -306,6 +320,11 @@ impl Catalog {
                         elsewhere.entry(need.clone()).or_insert(there);
                     }
                 }
+            }
+            // Those that need others would have to come with all of them again.
+            if needs.is_empty() {
+                let origin = Origin::new(source.clone(), &about);
+                plan.origins.insert(free.clone(), origin);
             }
             uses.push(needs);
             plan.files.push(New {
@@ -419,6 +438,14 @@ impl Catalog {
         labels.extend(plan.labels);
         let new_labels = labels_text(&labels)?;
         let labels_path = format!("{}/{LABELS}", super::FOLDER);
+        let mut origins = Origins::clone(&self.origins);
+        for file in &plan.files {
+            // What was here before may have had one.
+            origins.remove(&file.to);
+        }
+        origins.extend(plan.origins);
+        let new_origins = origins_text(&self.root, &origins)?;
+        let origins_path = format!("{}/{ORIGINS}", super::FOLDER);
         let above = plan.files.iter().map(|file| folder_of(&file.to));
         let made = plan.folders.iter().map(String::as_str);
         let new_folders = self.new_folders(made.chain(above));
@@ -439,6 +466,10 @@ impl Catalog {
                 (&labels_path, Content::Changed(new_labels.as_bytes())),
             );
         }
+        if origins != *self.origins {
+            let content = self.own_file(&origins_path, &new_origins);
+            files.insert(&origins_path, (&origins_path, content));
+        }
         let make = || {
             plan.folders.iter().try_for_each(|folder| {
                 let full = self.root.join(folder);
@@ -450,9 +481,13 @@ impl Catalog {
             return Err(error);
         }
         self.labels = labels.into();
+        self.origins = origins.into();
         let new: BTreeSet<&str> = new_folders.iter().map(String::as_str).collect();
         let all = new.iter().copied().chain(files.keys().copied());
-        let tops = all.filter(|path| *path != labels_path && !new.contains(folder_of(path)));
+        let tops = all.filter(|path| {
+            let own = *path == labels_path || *path == origins_path;
+            !own && !new.contains(folder_of(path))
+        });
         let tops: Vec<String> = tops.map(str::to_owned).collect();
         self.refresh()?;
         Ok(tops)
@@ -505,13 +540,4 @@ fn read_uses(format: &dyn Format, path: &str, file: &mut File) -> Result<Vec<Str
         .unwrap_or_else(|_| Err("the file could not be understood".to_owned()))?;
     let uses: BTreeSet<String> = details.uses.into_iter().collect();
     Ok(uses.into_iter().collect())
-}
-
-/// Windows writes full paths as `\\?\C:\folder`, which nobody wants to read.
-fn simple(path: &Path) -> PathBuf {
-    let text = path.to_str().and_then(|text| text.strip_prefix(r"\\?\"));
-    match text {
-        Some(text) if text.as_bytes().get(1) == Some(&b':') => PathBuf::from(text),
-        _ => path.to_owned(),
-    }
 }

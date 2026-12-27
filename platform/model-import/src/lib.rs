@@ -1,11 +1,12 @@
 //! Models from other programs, made into the GLB files that games here use.
 //!
 //! [`convert`] reads FBX (binary and text, from version 3.0 on) and OBJ with its materials. Shapes, skeletons,
-//! face shapes, movements and materials with their pictures come along, in metres and with Y up. [`Converted::notes`]
-//! says in plain words what was not there or had to change.
+//! face shapes, movements and materials with their pictures come along, in metres and with Y up. Figures look towards
+//! -Z, as games here expect. [`Converted::notes`] says in plain words what was not there or had to change.
 //!
 //! [ufbx](https://github.com/ufbx/ufbx) reads the files. It is built in, and has no parts under a licence with conditions.
 
+mod facing;
 mod glb;
 mod material;
 mod movement;
@@ -56,15 +57,14 @@ pub fn convert(path: &Path, options: &Options) -> Result<Converted, String> {
     let name = path
         .to_str()
         .ok_or("the name of the file is not valid Unicode")?;
-    let scene = ufbx::load_file(name, opts()).map_err(|error| {
-        let info = error.info();
-        let more = if info.is_empty() {
-            String::new()
-        } else {
-            format!(" ({info})")
+    let mut scene = load(name, opts())?;
+    if let Some(target_axes) = facing::axes(&scene) {
+        let turned = ufbx::LoadOpts {
+            target_axes,
+            ..opts()
         };
-        format!("{}{more}", error.description)
-    })?;
+        scene = load(name, turned)?;
+    }
     let mut out = glb::File::default();
     let mut notes = warnings(&scene);
     let nodes = shape::Nodes::new(&scene);
@@ -91,6 +91,18 @@ pub fn convert(path: &Path, options: &Options) -> Result<Converted, String> {
         movements,
         notes,
         glb: out.finish(path)?,
+    })
+}
+
+fn load(name: &str, opts: ufbx::LoadOpts<'_>) -> Result<ufbx::SceneRoot, String> {
+    ufbx::load_file(name, opts).map_err(|error| {
+        let info = error.info();
+        let more = if info.is_empty() {
+            String::new()
+        } else {
+            format!(" ({info})")
+        };
+        format!("{}{more}", error.description)
     })
 }
 

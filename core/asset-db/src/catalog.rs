@@ -5,8 +5,8 @@
 //! models are built in. Anything else that refers to other files, such as a level, brings its own.
 //! A file without a format is still listed, but what it refers to is not known.
 //!
-//! The project keeps three small files in [`FOLDER`]: people's labels, the last scan (safe to
-//! delete), and the plan of a move while it is under way. Deleted files stay there too, until
+//! The project keeps four small files in [`FOLDER`]: people's labels, where files came from, the
+//! last scan (safe to delete), and the plan of a move while it is under way. Deleted files stay there too, until
 //! someone brings them back or gives them up.
 
 mod added;
@@ -14,6 +14,7 @@ mod gltf;
 mod json;
 mod media;
 mod moves;
+mod origins;
 mod removed;
 mod search;
 
@@ -22,7 +23,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
 
 use foundation::jobs::ThreadPool;
 use foundation::json::{JsonValue, parse_json, to_json_pretty};
@@ -34,8 +34,11 @@ pub use gltf::{Gltf, json as gltf_json, relative_uri, resolve_uri};
 pub use json::JsonReferences;
 pub use media::{Image, Sound};
 pub use moves::{Moves, NewContent, NewFile, Undo};
+pub use origins::{NewVersion, Origin, plain_path};
 pub use removed::Removed;
 pub use search::{Query, Sort, natural_order};
+
+use origins::{ORIGINS, Origins, modified, origins_text, outdated, read_origins};
 
 use crate::codec::{decode_rkyv_lz4_with_limit, encode_rkyv_lz4};
 use crate::store::{atomic_write_file, io_err};
@@ -248,6 +251,8 @@ pub struct Catalog {
     formats: Arc<Formats>,
     listing: Arc<Listing>,
     labels: Arc<Labels>,
+    origins: Arc<Origins>,
+    outdated: Arc<Vec<String>>,
     /// Files and folders the last scan could not list, with the reason.
     skipped: Vec<(String, String)>,
 }
@@ -275,6 +280,8 @@ impl Catalog {
             formats: Arc::new(formats),
             listing: Arc::new(Listing::new(Vec::new(), Vec::new())),
             labels: Arc::new(read_labels(&root.join(FOLDER).join(LABELS))?),
+            origins: Arc::new(read_origins(root)?),
+            outdated: Arc::default(),
             skipped: Vec::new(),
         };
         // A missing, damaged or outdated scan only costs the time of a new one.
@@ -506,6 +513,15 @@ impl Catalog {
         Ok(())
     }
 
+    fn save_origins(&mut self, origins: Origins) -> Result<(), AssetDbError> {
+        if origins != *self.origins {
+            let text = origins_text(&self.root, &origins)?;
+            atomic_write_file(&own_folder(&self.root)?.join(ORIGINS), text.as_bytes())?;
+            self.origins = Arc::new(origins);
+        }
+        Ok(())
+    }
+
     /// Prepares a scan that can run on another thread while this catalogue stays in use.
     pub fn scan(&self) -> Scan {
         Scan {
@@ -513,6 +529,8 @@ impl Catalog {
             formats: self.formats.clone(),
             known: self.listing.clone(),
             labels: self.labels.clone(),
+            origins: self.origins.clone(),
+            outdated: self.outdated.clone(),
         }
     }
 
@@ -524,6 +542,10 @@ impl Catalog {
             self.labels = Arc::new(labels);
             changes.labels = true;
         }
+        if let Some(origins) = found.origins {
+            self.origins = Arc::new(origins);
+        }
+        self.outdated = found.outdated;
         if Arc::ptr_eq(&self.listing, &found.listing) {
             return Ok(changes);
         }
@@ -544,6 +566,9 @@ impl Catalog {
                 }
             }
             self.save_labels(labels)?;
+            let mut origins = Origins::clone(&self.origins);
+            follow(&mut origins, &changes.moved);
+            self.save_origins(origins)?;
         }
         self.listing = found.listing;
         Ok(changes)
@@ -575,6 +600,16 @@ impl Catalog {
         });
         Some((files.collect(), cache.folders))
     }
+}
+
+/// Takes along what is known about files with a new path.
+fn follow<T>(known: &mut BTreeMap<String, T>, moved: &[(String, String)]) {
+    // All of them first, because two files can trade names.
+    let taken: Vec<(String, T)> = moved
+        .iter()
+        .filter_map(|(from, to)| Some((to.clone(), known.remove(from)?)))
+        .collect();
+    known.extend(taken);
 }
 
 /// A file that vanished and one that appeared with the same size, time and extension are the
@@ -785,6 +820,8 @@ pub struct Scan {
     formats: Arc<Formats>,
     known: Arc<Listing>,
     labels: Arc<Labels>,
+    origins: Arc<Origins>,
+    outdated: Arc<Vec<String>>,
 }
 
 /// What a [`Scan`] found, for [`Catalog::apply`].
@@ -793,6 +830,9 @@ pub struct Found {
     skipped: Vec<(String, String)>,
     /// If they are not the known ones.
     labels: Option<Labels>,
+    /// The same.
+    origins: Option<Origins>,
+    outdated: Arc<Vec<String>>,
     /// How many files had to be opened.
     pub read: usize,
     /// Whether anything is different from what was known.
@@ -872,11 +912,27 @@ impl Scan {
                 None
             }
         };
+        let origins = match read_origins(&self.root) {
+            Ok(origins) => Some(origins).filter(|origins| *origins != *self.origins),
+            Err(e) => {
+                skipped.push((format!("{FOLDER}/{ORIGINS}"), e.to_string()));
+                None
+            }
+        };
+        let there = listing.entries.iter().map(|entry| entry.path.as_str());
+        let outdated = outdated(origins.as_ref().unwrap_or(&self.origins), there);
+        let aged = outdated != *self.outdated;
         Ok(Found {
             listing,
             skipped,
-            changed: listed || labels.is_some(),
+            changed: listed || labels.is_some() || origins.is_some() || aged,
             labels,
+            origins,
+            outdated: if aged {
+                Arc::new(outdated)
+            } else {
+                self.outdated
+            },
             read: count,
         })
     }
@@ -930,12 +986,8 @@ impl Scan {
                 }
                 out.folders.push(shown);
             } else if meta.is_file() {
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos() as u64);
-                out.files.push(new_entry(shown, meta.len(), modified));
+                out.files
+                    .push(new_entry(shown, meta.len(), modified(&meta)));
             } else {
                 out.skipped
                     .push((shown, "links and devices are not listed".to_owned()));
