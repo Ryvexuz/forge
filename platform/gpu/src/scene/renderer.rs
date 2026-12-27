@@ -1981,6 +1981,7 @@ impl SceneRenderer {
             };
             let (all, trails) = (frame.particles, frame.ribbons);
             self.particles
+                eyes: &self.eyes.state,
                 .gather(&ctx, &self.layouts, &seen, &mut targets.layers, all, trails)
         };
         let glass = {
@@ -2971,7 +2972,11 @@ impl SceneRenderer {
                 device,
                 "resolve",
                 &l.resolve[which],
-                &[TextureView(&color), globals.clone()],
+                &[
+                    TextureView(&color),
+                    globals.clone(),
+                    self.eyes.state.as_entire_binding(),
+                ],
             ),
             bright_from: finished.iter().map(glows).collect(),
             bloom_from: bloom.iter().map(glows).collect(),

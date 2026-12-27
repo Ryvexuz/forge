@@ -91,6 +91,7 @@ impl Layer {
             TextureView(&depth),
             TextureView(scene.depth),
             TextureView(scene.color),
+            scene.eyes.as_entire_binding(),
         ];
         let from = [globals, TextureView(scene.depth)];
         Self {
@@ -120,6 +121,8 @@ pub(super) struct Scene<'a> {
     pub view: &'a View,
     pub size: (u32, u32),
     pub globals: &'a wgpu::Buffer,
+    /// How far exposure has come, see [`super::eyes::Eyes`].
+    pub eyes: &'a wgpu::Buffer,
     pub color: &'a wgpu::TextureView,
     pub depth: &'a wgpu::TextureView,
     pub nothing: &'a wgpu::TextureView,

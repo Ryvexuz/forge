@@ -190,3 +190,55 @@ fn light_from_far_behind_a_low_step_has_no_holes() {
     println!("{holes} pixels are holes");
     assert!(holes < 5, "{holes}");
 }
+
+#[test]
+fn bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
+    let _gpu = serial();
+    // A railing in front of a wall, and something low that glows on the way there.
+    let mut instances = vec![
+        Instance::at(0, 0, [0.0; 3]),
+        Instance::at(1, 0, [0.0, 2.0, 6.0]),
+        Instance::at(4, 1, [0.4, 0.5, 4.6]),
+    ];
+    for i in -14..=14 {
+        instances.push(Instance::at(2, 0, [0.17 * i as f32, 1.0, 5.5]));
+    }
+    for y in [0.4, 1.3, 1.9] {
+        instances.push(Instance::at(3, 0, [0.0, y, 5.5]));
+    }
+    let mut scene = capture(&World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::cuboid([6.0, 2.0, 0.1]),
+            Mesh::cuboid([0.012, 1.0, 0.012]),
+            Mesh::cuboid([2.5, 0.015, 0.015]),
+            Mesh::cuboid([0.1; 3]),
+        ],
+        materials: vec![grey(0.5, 1.0), glowing(12.0)],
+        instances,
+        ..World::default()
+    });
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let camera = Camera::look_at([-0.6, 1.4, 0.0], [0.0, 1.0, 6.0], 0.7);
+    let frame = Frame::new(camera, env);
+    let (width, height) = (320, 180);
+    for _ in 0..60 {
+        scene.capture(&frame, 64, 36).expect("render");
+    }
+    let image = scene.capture(&frame, width, height).expect("render");
+    let fine = scene
+        .capture(&frame, 4 * width, 4 * height)
+        .expect("render");
+    let (mut far, mut sum) = (0, 0.0);
+    for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+        let right = mean(&fine, 4 * x..4 * x + 4, 4 * y..4 * y + 4)[1];
+        let off = (f32::from(image.pixel(x, y)[1]) - right).abs();
+        far += usize::from(off > 40.0);
+        sum += off;
+    }
+    let off = sum / (width * height) as f32;
+    println!("{far} pixels are far off, and all by {off:.2} on average");
+    assert!(far < 100, "{far} pixels are far off");
+}

@@ -1,12 +1,14 @@
-// The colour of a pixel from its samples. Weighs them by brightness first, so an edge against
-// something bright stays smooth after the tone curve instead of taking the bright side.
+// The colour of a pixel from its samples. Weighs them by how bright the picture shows them, so an edge against
+// something bright stays smooth after the tone curve instead of taking the bright side (Karis 2013). With the
+// brightness of their light alone that held only where exposure leaves it as it is: at night it does not.
 fn averaged(texels: array<vec4<f32>, SAMPLES>, clip: vec4<f32>) -> vec4<f32> {
     var sum = vec4<f32>(0.0);
     var alpha = 0.0;
+    let shown = exposure();
     for (var i = 0; i < SAMPLES; i = i + 1) {
         let texel = texels[i];
         let c = clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(200.0));
-        let w = 1.0 / (1.0 + max(c.r, max(c.g, c.b)));
+        let w = 1.0 / (1.0 + shown * max(c.r, max(c.g, c.b)));
         sum = sum + vec4<f32>(c * w, w * texel.a);
         alpha = alpha + texel.a / f32(SAMPLES);
     }
