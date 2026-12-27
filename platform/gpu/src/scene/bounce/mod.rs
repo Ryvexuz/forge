@@ -342,22 +342,54 @@ struct Before {
     lights: Vec<PointLight>,
     /// Each of them as it was when probes last forgot its light.
     learned: Vec<PointLight>,
+    /// Others that shone, but gave too little to be among them.
+    left_out: Vec<PointLight>,
+    flashes: Vec<Flash>,
     things: Vec<([u32; 20], Span)>,
+}
+
+/// A lamp that goes on and off again and again. Probes cannot follow it, and would never come to rest. They learn
+/// what it gives on the whole, and once more what is left when it has stopped.
+struct Flash {
+    /// As it was when it last changed.
+    lamp: PointLight,
+    /// It got brighter the last time.
+    brighter: bool,
+    /// How many times it has turned from getting brighter to getting darker, and back.
+    turns: u32,
+    /// The frame of the last change.
+    last: u64,
+}
+
+/// After so many turns, none of them later than so many frames, a lamp is a flash.
+const FLASHES: (u32, u64) = (2, 45);
+
+impl Flash {
+    /// Whether this may be the lamp, or the next shot of the same gun.
+    fn is(&self, light: &PointLight) -> bool {
+        let away = sub(self.lamp.position, light.position);
+        let near = 0.3 * self.lamp.range.max(light.range);
+        dot(away, away) <= near * near && bare(&self.lamp) == bare(light)
+    }
 }
 
 /// The part of the light at a place that has to change for probes to forget what they know of it.
 const LITTLE: f32 = 0.2;
 
-/// Whether one is the other, perhaps brighter or darker and a little further on. Flames never stand still.
-fn same(one: &PointLight, other: &PointLight) -> bool {
-    let away = sub(one.position, other.position);
-    let near = 0.1 * one.range.min(other.range);
-    let bare = |light: &PointLight| PointLight {
+/// What a lamp is wherever it stands and however bright it is.
+fn bare(light: &PointLight) -> PointLight {
+    PointLight {
         position: [0.0; 3],
         color: [0.0; 3],
         range: 0.0,
         ..*light
-    };
+    }
+}
+
+/// Whether one is the other, perhaps brighter or darker and a little further on. Flames never stand still.
+fn same(one: &PointLight, other: &PointLight) -> bool {
+    let away = sub(one.position, other.position);
+    let near = 0.1 * one.range.min(other.range);
     bare(one) == bare(other)
         && dot(away, away) <= near * near
         && (one.range - other.range).abs() <= LITTLE * one.range.max(other.range)
@@ -391,12 +423,31 @@ fn reach_of(light: &PointLight) -> Span {
 }
 
 impl Before {
-    /// Tells probes about what is not as it was.
+    /// Whether a lamp that changes much is a flash by now. Remembers the change.
+    fn flashes(&mut self, light: &PointLight, brighter: bool, frame: u64) -> bool {
+        let Some(flash) = self.flashes.iter_mut().find(|flash| flash.is(light)) else {
+            self.flashes.push(Flash {
+                lamp: *light,
+                brighter,
+                turns: 0,
+                last: frame,
+            });
+            return false;
+        };
+        flash.turns += u32::from(flash.brighter != brighter);
+        flash.brighter = brighter;
+        flash.last = frame;
+        // What shoots may be on its way.
+        flash.lamp = *light;
+        flash.turns >= FLASHES.0
+    }
+
+    /// Tells probes about what is not as it was. `lights` are those that rays find, and others that shine.
     fn compare(
         &mut self,
         grids: &mut Grids,
         environment: &Environment,
-        lights: Vec<PointLight>,
+        [lights, left_out]: [Vec<PointLight>; 2],
         things: Vec<([u32; 20], Span)>,
     ) {
         if let Some(before) = &self.environment
@@ -426,45 +477,67 @@ impl Before {
             grids.unsettle_all(if slow { MOST } else { FEW });
         }
         self.environment = Some(*environment);
+        let frame = grids.frame;
+        self.flashes.retain(|flash| {
+            let goes_on = frame - flash.last <= FLASHES.1;
+            if !goes_on && flash.turns >= FLASHES.0 {
+                grids.relight(&flash.lamp, FEW);
+            }
+            goes_on
+        });
         if self.lights != lights {
             // Those that flicker would keep all around them from ever knowing their light. One that fades
             // is much unlike what it was after a while.
             let mut gone = self.learned.clone();
             let mut changes = Vec::with_capacity(lights.len());
+            // Whether each of them is brighter than it was.
+            let mut brighter = Vec::with_capacity(lights.len());
             let known: Vec<_> = (lights.iter())
                 .map(|light| {
                     let known = gone.iter().position(|known| same(known, light));
                     let known = known.map(|i| gone.swap_remove(i));
                     let before = known.map_or([0.0; 3], |known| known.color);
-                    let color = sub(light.color, before).map(f32::abs);
+                    let more = sub(light.color, before);
+                    let color = more.map(f32::abs);
                     changes.push(PointLight { color, ..*light });
+                    brighter.push(more.iter().sum::<f32>() > 0.0);
                     known
                 })
                 .collect();
             changes.extend(&gone);
+            brighter.resize(changes.len(), false);
             // Many small changes at one place are a large one, for those that have their share of it.
             let count = changes.iter().filter(|c| c.color != [0.0; 3]).count();
-            let rounds: Vec<u16> = (changes.iter())
+            let much: Vec<bool> = (changes.iter())
                 .map(|light| {
                     let there = light_around(light, &self.learned);
                     let there = there.max(light_around(light, &lights));
                     let all = light_around(light, &changes);
                     let own = light_around(light, std::slice::from_ref(light));
-                    let is_much = all > LITTLE * there && own * count as f32 >= 0.99 * all;
-                    if is_much { FEW } else { MOST }
+                    all > LITTLE * there && own * count as f32 >= 0.99 * all
                 })
                 .collect();
-            for (i, (light, rounds)) in changes.iter().zip(&rounds).enumerate() {
+            for (i, (light, is_much)) in changes.iter().zip(&much).enumerate() {
+                // One that others have taken the place of is as bright as it was.
+                let others = match known.get(i) {
+                    Some(None) => &self.left_out[..],
+                    Some(Some(_)) => &[],
+                    None => &left_out[..],
+                };
+                let is_new = *is_much
+                    && !others.iter().any(|other| same(other, light))
+                    && !self.flashes(light, brighter[i], frame);
                 let as_before = lights.get(i).is_some_and(|now| self.lights.contains(now));
-                if *rounds == FEW || !as_before {
-                    grids.relight(light, *rounds);
+                if *is_much || !as_before {
+                    grids.relight(light, if is_new { FEW } else { MOST });
                 }
             }
-            self.learned = (lights.iter().zip(known).zip(&rounds))
-                .map(|((light, known), rounds)| known.filter(|_| *rounds == MOST).unwrap_or(*light))
+            self.learned = (lights.iter().zip(known).zip(&much))
+                .map(|((light, known), is_much)| known.filter(|_| !is_much).unwrap_or(*light))
                 .collect();
             self.lights = lights;
         }
+        self.left_out = left_out;
         if self.things != things {
             let names = |list: &[([u32; 20], Span)]| -> HashSet<[u32; 20]> {
                 list.iter().map(|(name, _)| *name).collect()
@@ -1017,13 +1090,14 @@ impl Works {
             bright / (1.0 + gap(light).max(0.0) / SPACING[0]).powi(2)
         };
         let mut lamps: Vec<PointLight> = Vec::new();
+        let mut left_out = Vec::new();
         for some in [lights, glows] {
             let first = lamps.len();
             let shining =
                 |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
             lamps.extend(some.iter().filter(shining));
             lamps[first..].sort_by(|a, b| gives(b).total_cmp(&gives(a)));
-            lamps.truncate(LAMPS);
+            left_out.extend(lamps.drain(LAMPS.min(lamps.len())..));
         }
         let packed: Vec<PackedLight> = lamps
             .iter()
@@ -1038,6 +1112,7 @@ impl Works {
         }
         let same = self.before.things == names;
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
+        let lamps = [lamps, left_out];
         self.before.compare(grids, environment, lamps, names);
         let (turns, sending) = grids.turns(turns);
         self.now = [sending as u32, turns.len() as u32];
@@ -1254,7 +1329,12 @@ mod tests {
             };
             let lights = if power > 0.0 { vec![light] } else { Vec::new() };
             let learned = before.learned.clone();
-            before.compare(grids, &Environment::default(), lights, Vec::new());
+            before.compare(
+                grids,
+                &Environment::default(),
+                [lights, Vec::new()],
+                Vec::new(),
+            );
             let least = grids.known.iter().filter(|k| k.cell != NOWHERE);
             let least = least.map(|k| k.rounds).min().unwrap();
             settled(grids, [0.0, 1.5, 0.0], 4);
@@ -1278,6 +1358,63 @@ mod tests {
     }
 
     #[test]
+    fn probes_come_to_rest_next_to_flashes_and_among_too_many_lamps() {
+        let lamp = |x: f32, power: f32| PointLight {
+            position: [x, 1.0, 0.0],
+            color: [power; 3],
+            range: 6.0,
+            ..PointLight::default()
+        };
+        let mut grids = Grids::new();
+        let mut before = Before::default();
+        let environment = Environment::default();
+        settled(&mut grids, [0.0, 1.5, 0.0], 2000);
+        // One frame with these lamps. How many rounds the probes are left with.
+        let mut step = |lights: &[PointLight], left_out: &[PointLight]| {
+            grids.follow([0.0, 1.5, 0.0]);
+            for known in &mut grids.known {
+                known.rounds = STEADY;
+            }
+            let lamps = [lights.to_vec(), left_out.to_vec()];
+            before.compare(&mut grids, &environment, lamps, Vec::new());
+            grids.known.iter().map(|k| k.rounds).min().unwrap()
+        };
+        let room = lamp(-1.0, 1.0);
+        assert_eq!(step(&[room], &[]), FEW);
+        assert_eq!(step(&[room], &[]), STEADY);
+        // A gun that fires at something that moves. The first shots are new, and the others are not.
+        let shots: Vec<u16> = (0..60)
+            .map(|frame: i32| {
+                let shot = lamp(0.02 * frame as f32, 8.0);
+                match frame % 6 {
+                    0 | 1 => step(&[room, shot], &[]),
+                    _ => step(&[room], &[]),
+                }
+            })
+            .collect();
+        assert_eq!([shots[0], shots[2], shots[6]], [FEW, FEW, MOST]);
+        assert!(shots[3..].iter().all(|rounds| *rounds >= MOST));
+        // When it has stopped they learn once more what is left.
+        let after: Vec<u16> = (0..200).map(|_| step(&[room], &[])).collect();
+        assert_eq!(after.iter().filter(|rounds| **rounds == FEW).count(), 1);
+        assert_eq!(
+            after.iter().filter(|rounds| **rounds == STEADY).count(),
+            199
+        );
+        // The next one is new again.
+        assert_eq!(step(&[room, lamp(1.0, 8.0)], &[]), FEW);
+        assert_eq!(step(&[room], &[]), FEW);
+
+        // A spark takes the place of a lamp for a while, which goes on shining.
+        let (far, spark) = (lamp(3.0, 8.0), lamp(-2.0, 0.01));
+        assert_eq!(step(&[room, far], &[]), FEW);
+        assert_eq!(step(&[room, spark], &[far]), MOST);
+        assert_eq!(step(&[room, far], &[]), MOST);
+        // Now it really goes out.
+        assert_eq!(step(&[room], &[]), FEW);
+    }
+
+    #[test]
     fn small_changes_among_lamps_are_little_until_there_are_many() {
         let lamp = |x: f32, power: f32| PointLight {
             position: [x, 1.0, 0.0],
@@ -1291,12 +1428,22 @@ mod tests {
             let mut before = Before::default();
             let environment = Environment::default();
             grids.follow([0.0, 1.5, 0.0]);
-            before.compare(&mut grids, &environment, from.to_vec(), Vec::new());
+            before.compare(
+                &mut grids,
+                &environment,
+                [from.to_vec(), Vec::new()],
+                Vec::new(),
+            );
             grids.known.fill(Known {
                 rounds: STEADY,
                 ..UNKNOWN
             });
-            before.compare(&mut grids, &environment, to.to_vec(), Vec::new());
+            before.compare(
+                &mut grids,
+                &environment,
+                [to.to_vec(), Vec::new()],
+                Vec::new(),
+            );
             let rounds = grids.known.iter().map(|k| k.rounds);
             let least = rounds.clone().min().unwrap();
             (least, rounds.filter(|r| *r == least).count())
