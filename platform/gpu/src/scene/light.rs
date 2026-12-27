@@ -322,6 +322,32 @@ impl Tile {
             && x.abs() < z * self.tan + slack
             && y.abs() < z * self.tan + slack
     }
+
+    /// The texels that the shadow of a sphere can touch, of `size` across the map.
+    pub(super) fn texels(&self, center: Vec3, radius: f32, size: u32) -> Option<Rect> {
+        let rel = super::sub(center, self.eye);
+        let [x, y, z] = self.axes.map(|axis| dot(rel, axis));
+        // What is nearer than this is not in the map, see `new`.
+        let (from, to) = ((z - radius).max(self.range * 0.01), z + radius);
+        if to <= from {
+            return None;
+        }
+        let at = |v: f32| {
+            let low = v - radius;
+            let high = v + radius;
+            let low = low / if low < 0.0 { from } else { to };
+            let high = high / if high > 0.0 { from } else { to };
+            let texel = |v: f32| (0.5 + 0.5 * v / self.tan) * size as f32;
+            // One more for how edges are rounded.
+            let edge = |v: f32| v.clamp(0.0, size as f32) as u32;
+            [
+                edge((texel(low) - 1.0).floor()),
+                edge((texel(high) + 1.0).ceil()),
+            ]
+        };
+        let ([left, right], [top, bottom]) = (at(x), at(-y));
+        (left < right && top < bottom).then_some(Rect([left, top, right, bottom]))
+    }
 }
 
 /// Lowest and highest point of a set of spheres along the sun.

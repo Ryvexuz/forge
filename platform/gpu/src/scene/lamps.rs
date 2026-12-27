@@ -1,4 +1,5 @@
 //! Local lights: which of them reach each part of the view, and the shadow maps that they keep.
+use super::keep::Rect;
 use super::light::{MAP_SIZE, Tile, View};
 use super::{Cone, Panel, PointLight, Vec3, dot, sub, unit};
 use bytemuck::{Pod, Zeroable};
@@ -260,13 +261,23 @@ impl Source {
     }
 }
 
+/// Something that throws a shadow into a map: a name that changes when it does, and a sphere around it. One
+/// that is everywhere has an endless one.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Shading {
+    pub name: u64,
+    pub ball: (Vec3, f32),
+}
+
+/// Which map of which light in the list, and the texels of it to draw.
+pub(super) type Renewed = (usize, usize, Rect);
+
 /// One shadow map.
-#[derive(Clone, Copy)]
 pub(super) struct Map {
     pub place: Place,
     pub view: Tile,
-    /// Names what was drawn in it, once something was.
-    holds: Option<u64>,
+    /// What was drawn in it, once something was, by name.
+    holds: Option<Vec<Shading>>,
     /// Frames since something else should have been in it.
     late: u32,
 }
@@ -447,9 +458,11 @@ impl LampShadows {
         &self.kept[light].maps
     }
 
-    /// Whether a layer has nothing in it that a frame could still read, apart from these maps.
-    pub(super) fn only_holds(&self, layer: u32, these: &[(usize, usize)]) -> bool {
-        let drawn = |k: usize, m: usize| these.contains(&(k, m));
+    /// Whether a layer has nothing in it that a frame could still read, apart from these maps if all of them
+    /// is drawn.
+    pub(super) fn only_holds(&self, layer: u32, these: &[Renewed]) -> bool {
+        let whole = |k: usize, m: usize| Rect::all(self.kept[k].maps[m].place.size);
+        let drawn = |k: usize, m: usize| these.contains(&(k, m, whole(k, m)));
         let maps = (0..).zip(&self.kept).flat_map(|(k, kept)| {
             let maps = (0..).zip(&kept.maps);
             maps.map(move |(m, map)| (k, m, map))
@@ -458,19 +471,21 @@ impl LampShadows {
         others.all(|(.., map)| map.holds.is_none())
     }
 
-    /// Picks the maps to draw again, given what should be in each map as a name. Those of new
-    /// lights always are, and up to `most` others, which then show the past for a few frames.
+    /// Picks the maps to draw again, given what should be in each of them. Those of new lights always are, and
+    /// up to `most` others, which then show the past for a few frames. Of one that has something in it only
+    /// the texels around what has changed are drawn.
     pub(super) fn refresh(
         &mut self,
-        names: &[((usize, usize), u64)],
+        mut wanted: Vec<((usize, usize), Vec<Shading>)>,
         most: usize,
-    ) -> Vec<(usize, usize)> {
+    ) -> Vec<Renewed> {
         let mut now = Vec::new();
         let mut later = Vec::new();
-        for (order, &((k, m), name)) in names.iter().enumerate() {
-            let kept = &mut self.kept[k];
-            let map = &mut kept.maps[m];
-            if map.holds == Some(name) {
+        for (order, ((k, m), shading)) in wanted.iter_mut().enumerate() {
+            shading.sort_by_key(|s| s.name);
+            let kept = &mut self.kept[*k];
+            let map = &mut kept.maps[*m];
+            if map.holds.as_ref() == Some(shading) {
                 map.late = 0;
             } else if map.holds.is_none() || kept.back {
                 now.push(order);
@@ -485,16 +500,66 @@ impl LampShadows {
         now.dedup();
         now.into_iter()
             .map(|order| {
-                let ((k, m), name) = names[order];
-                let map = &mut self.kept[k].maps[m];
-                (map.holds, map.late) = (Some(name), 0);
-                (k, m)
+                let ((k, m), shading) = &mut wanted[order];
+                let map = &mut self.kept[*k].maps[*m];
+                map.late = 0;
+                let shading = std::mem::take(shading);
+                let part = map.changed(&shading);
+                map.holds = Some(shading);
+                (*k, *m, part)
             })
             .collect()
     }
 }
 
 impl Map {
+    /// The texels in which it would look different with these in it, which are sorted by name.
+    fn changed(&self, now: &[Shading]) -> Rect {
+        let size = self.place.size;
+        let Some(before) = &self.holds else {
+            return Rect::all(size);
+        };
+        let mut out: Option<Rect> = None;
+        let mut add = |s: &Shading| {
+            let (center, radius) = s.ball;
+            let part = if radius.is_finite() {
+                self.view.texels(center, radius, size)
+            } else {
+                Some(Rect::all(size))
+            };
+            out = match (out, part) {
+                (Some(a), Some(b)) => Some(a.with(b)),
+                (a, b) => a.or(b),
+            };
+        };
+        let (mut a, mut b) = (before.iter().peekable(), now.iter().peekable());
+        loop {
+            match (a.peek(), b.peek()) {
+                (Some(x), Some(y)) if x == y => {
+                    a.next();
+                    b.next();
+                }
+                (Some(x), Some(y)) if x.name == y.name => {
+                    add(x);
+                    add(y);
+                    a.next();
+                    b.next();
+                }
+                (Some(x), y) if y.is_none_or(|y| x.name < y.name) => {
+                    add(x);
+                    a.next();
+                }
+                (_, Some(y)) => {
+                    add(y);
+                    b.next();
+                }
+                _ => break,
+            }
+        }
+        // Drawing nothing takes no time, but a pass wants something.
+        out.unwrap_or(Rect([0, 0, 1, 1]))
+    }
+
     pub(super) fn packed(&self) -> PackedTile {
         let Place { layer, x, y, size } = self.place;
         let [x, y, size] = [x, y, size].map(|v| v as f32 / MAP_SIZE as f32);
@@ -655,10 +720,12 @@ mod tests {
                 .flatten()
                 .flat_map(|&k| (0..6).map(move |m| (k, m)));
             // Something moves on one side of each light.
-            let names: Vec<_> = maps
-                .map(|at| (at, if at.1 == 2 { moved } else { 7 }))
+            let ball = ([0.0; 3], 1.0);
+            let named = |name| vec![Shading { name, ball }];
+            let wanted: Vec<_> = maps
+                .map(|at| (at, named(if at.1 == 2 { moved } else { 7 })))
                 .collect();
-            shadows.refresh(&names, most).len()
+            shadows.refresh(wanted, most).len()
         };
         let [a, b] = [&lights[0], &lights[1]];
         assert_eq!(frame(&[a, b], 0, 9), 12);
@@ -678,5 +745,57 @@ mod tests {
         assert_eq!(frame(&[a, b], 3, 0), 1);
         // One that moves is another light.
         assert_eq!(frame(&[a, &lamp(21.0)], 3, 9), 7);
+    }
+
+    #[test]
+    fn only_the_texels_around_what_changes_are_drawn_again() {
+        let light = lamp(0.0);
+        let mut shadows = LampShadows::default();
+        let mut frame = |things: &[(u64, Vec3)]| {
+            let own = shadows.assign(&[(&light, 1000.0)], 1024)[0].unwrap();
+            let shading = |tile: &Tile| -> Vec<Shading> {
+                let balls = things.iter().map(|&(name, at)| Shading {
+                    name,
+                    ball: (at, 0.5),
+                });
+                balls.filter(|s| tile.holds(s.ball.0, s.ball.1)).collect()
+            };
+            let maps = shadows.maps(own).iter().enumerate();
+            let wanted = maps
+                .map(|(m, map)| ((own, m), shading(&map.view)))
+                .collect();
+            shadows.refresh(wanted, 9)
+        };
+        let [near, far] = [[5.0, 0.0, 0.0], [5.0, 0.0, 3.0]];
+        let all = frame(&[(1, near), (2, far)]);
+        assert!(all.len() == 6 && all.iter().all(|r| r.2 == Rect::all(1024)));
+        assert!(frame(&[(2, far), (1, near)]).is_empty());
+        // One goes a little to the side: where it was and where it is now.
+        let [(_, side, Rect([left, top, right, bottom]))] =
+            frame(&[(3, [5.0, 0.0, 0.5]), (2, far)])[..]
+        else {
+            panic!("only one side sees it");
+        };
+        assert_eq!(side, 0);
+        let (wide, high) = (right - left, bottom - top);
+        assert!(
+            (100..240).contains(&high) && (150..340).contains(&wide),
+            "{wide} {high}"
+        );
+        // Every point of both is in there.
+        for k in 0..1000 {
+            let [a, b] = [k as f32 * 0.7, k as f32 * 1.3];
+            let way = [a.cos() * b.cos(), b.sin(), a.sin() * b.cos()];
+            let z = [0.0, 0.5][k % 2];
+            let at = [5.0 + 0.5 * way[0], 0.5 * way[1], z + 0.5 * way[2]];
+            let m = Tile::all(&light, 1024)[0].matrix;
+            let row = |r: usize| (0..3).map(|c| m[c * 4 + r] * at[c]).sum::<f32>() + m[12 + r];
+            let [u, v] = [row(0), row(1)].map(|v| v / row(3) * 1024.0);
+            assert!(u > left as f32 && u < right as f32, "{u} {left} {right}");
+            assert!(v > top as f32 && v < bottom as f32, "{v} {top} {bottom}");
+        }
+        // What goes away leaves its place empty.
+        assert_eq!(frame(&[(2, far)]).len(), 1);
+        assert!(frame(&[(2, far)]).is_empty());
     }
 }

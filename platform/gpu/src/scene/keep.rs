@@ -30,12 +30,12 @@ impl Rect {
         u64::from(c - a) * u64::from(d - b)
     }
 
-    fn with(self, other: Self) -> Self {
+    pub(super) fn with(self, other: Self) -> Self {
         let ([a, b, c, d], [e, f, g, h]) = (self.0, other.0);
         Self([a.min(e), b.min(f), c.max(g), d.max(h)])
     }
 
-    fn within(self, other: Self) -> Option<Self> {
+    pub(super) fn within(self, other: Self) -> Option<Self> {
         let ([a, b, c, d], [e, f, g, h]) = (self.0, other.0);
         let both = [a.max(e), b.max(f), c.min(g), d.min(h)];
         (both[0] < both[2] && both[1] < both[3]).then_some(Self(both))

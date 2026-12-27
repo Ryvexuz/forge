@@ -312,6 +312,32 @@ bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut o
 mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
 picture.
 
+## What `high` costs, part by part
+
+A whole picture of 1920 × 1080 on a Radeon 740M, in milliseconds. Aiming at 8 ms, `high` and `medium` are drawn at the
+smallest allowed size, 960 × 540. From two rounds while other programs were compiling, so the same settings differ by
+up to 3 ms between runs.
+
+| | Wood, samples | Wood, temporal | Foundry, samples | Foundry, temporal |
+|---|---|---|---|---|
+| `high` | 13.3 to 16.0 | 14.0 to 15.9 | 12.7 to 15.7 | 14.9 to 16.2 |
+| `medium` | 12.0 to 12.1 | 12.3 to 13.4 | 10.3 to 10.4 | 11.5 to 12.1 |
+| `low` | 6.3 to 6.6 | 7.4 | 6.0 to 7.4 | 6.9 to 7.6 |
+
+What `high` saves without one part, against `high` right before and after. Bounced light came last, as probes learn
+again when it returns, and is only compared with the run before it. Where the two rounds disagree by as much as they
+show, or have different signs, it is within the noise.
+
+| Without | Wood, samples | Wood, temporal | Foundry, samples | Foundry, temporal |
+|---|---|---|---|---|
+| Bounced light | 1.8, 1.9 | 2.0, 2.2 | 5.6, 6.5 | 4.5, 4.2 |
+| Mist | −0.1, 1.5 | 0.8, 0.0 | 0.9, 2.6 | 1.7, 1.5 |
+| Bloom | 0.6, 1.3 | 1.1, 1.5 | −0.2, 0.7 | 0.4, 0.2 |
+| Occlusion | 1.1, 0.9 | 0.5, 0.8 | −0.4, 0.0 | 0.5, 0.6 |
+| Lamp shadows | 1.2, 0.3 | −0.5, 1.3 | 0.0, 1.2 | 0.7, 0.6 |
+| Soft shadows | 0.1, −0.7 | 0.6, 0.6 | 0.4, 0.3 | 0.2, 0.1 |
+| Mirrors | 0.6, −0.3 | −0.5, −0.3 | −0.4, 0.0 | 0.5, 0.5 |
+
 ## Light in the air
 
 With `Environment::mist` the air scatters some of the light in it to the eye: beams under spots and through
@@ -327,6 +353,8 @@ another place within them each time, and go on with what the frames before have 
 - Cells behind walls are left out.
 - On a Radeon 740M eight lamps with shadows that all reach the whole view take 1.8 ms at `high`, 1.2 ms at
   `medium` and 0.6 ms at `low`, whatever the size of the picture.
+- In Foundry, with 47 lights near, it takes about 1.7 ms at `high`: 0.9 for lamps, of which 0.33 are looks into their
+  shadow maps, 0.4 for depths and adding up, 0.2 for cells that only go on, and 0.15 for light from around.
 - Light is scattered once. Mist does not take light from what lamps shine on, only from what the eye sees, and
   probes do not know about it.
 - Shadows of things thinner than a cell, about a hundredth of the picture, are soft.
@@ -358,6 +386,11 @@ differed by up to 7 %:
 
 `tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
 renderer that has just started: at most 0.05 % of their pixels may differ.
+
+The maps of lamps stay as well, and one is drawn again when something in it has changed. Then only the texels
+around where that was and where it is now are, with all that throws a shadow there, and the map is the same as a
+new one. In Foundry, where workers walk under 26 of those maps, their shadows took 1.2 to 1.7 ms before at
+1920 × 1080 and 0.5 to 0.7 ms since then, and at half of the size 1.2 to 1.6 and 0.7 to 1.0.
 
 ## Corners, and small things in the sun
 
