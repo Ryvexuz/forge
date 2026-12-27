@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, NetSettings, Project, STEP, Saves, Source, rehearse};
@@ -561,16 +560,17 @@ fn a_crowd_thinks_within_half_a_step_without_optimization() {
     let targets = (0..400).filter(|i| known(&game, &format!("G{i}"), "target").is_some());
     assert!(targets.count() > 300);
     game.count_costs(true);
-    game.take_costs();
-    let begun = Instant::now();
-    let mut steps = 0;
-    while begun.elapsed() < Duration::from_secs(4) && steps < 120 {
-        step(&mut game);
-        steps += 1;
-    }
-    let costs = game.take_costs();
-    let minds = costs.parts.iter().find(|part| part.0 == "minds");
-    let each = minds.unwrap().1.as_secs_f64() / f64::from(steps);
+    // Everything comes round once a second. Other programs only ever add to the time, so the second
+    // that they disturbed least is the closest to what minds cost.
+    let second = |game: &mut Game| {
+        game.take_costs();
+        wait(game, 60);
+        let costs = game.take_costs();
+        let minds = costs.parts.iter().find(|part| part.0 == "minds");
+        minds.unwrap().1.as_secs_f64() / 60.0
+    };
+    let seconds: [f64; 4] = std::array::from_fn(|_| second(&mut game));
+    let each = seconds.into_iter().fold(f64::MAX, f64::min);
     println!("400 minds take {:.2} ms of a step", each * 1e3);
     assert!(each < STEP / 2.0, "{each} s");
 }
