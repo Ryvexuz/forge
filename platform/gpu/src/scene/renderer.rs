@@ -1463,6 +1463,10 @@ impl SceneRenderer {
                 grounds: still_grounds.clone(),
                 plants: Vec::new(),
             };
+            if frame.cut {
+                // What is kept is rounded each time that it moves along with the eye.
+                self.kept.iter_mut().for_each(Kept::forget);
+            }
             for (i, map) in [middle, far].into_iter().enumerate() {
                 let (names, places) = plants::names(frame.stands, &maps[map], map == far);
                 still.plants = names;
