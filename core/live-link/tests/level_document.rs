@@ -259,7 +259,11 @@ fn ground_layers_and_their_mix_are_kept_exactly() {
 fn layers_say_what_the_ground_is_like_to_touch() {
     let asset = |name: &str, kind: &str| {
         let hash = "0".repeat(64);
-        let end = if kind == "effect" { "bsfx" } else { "wav" };
+        let end = match kind {
+            "effect" => "bsfx",
+            "material" => "bsmat",
+            _ => "wav",
+        };
         format!("\nasset {name} {kind} \"{name}.{end}\"\n  sha256 {hash}\n  bytes 1\n")
     };
     let ground = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n";
@@ -268,6 +272,7 @@ fn layers_say_what_the_ground_is_like_to_touch() {
         ("squelch", "sound"),
         ("splat", "sound"),
         ("drops", "effect"),
+        ("swamp", "material"),
     ];
     let files: String = files.iter().map(|(name, kind)| asset(name, kind)).collect();
     let doc = LevelDocument::from_text(&format!("{ground}{wet}{files}")).unwrap();
@@ -281,7 +286,8 @@ fn layers_say_what_the_ground_is_like_to_touch() {
     assert_eq!((mud.friction, mud.bounce, mud.tyre_grip()), (0.3, 0.1, 0.4));
     let names = [&mud.step, &mud.hit, &mud.dust].map(Option::as_deref);
     assert_eq!(names, ["squelch", "splat", "drops"].map(Some));
-    assert_eq!(doc.used_assets().len(), 3);
+    assert_eq!(mud.material.as_deref(), Some("swamp"));
+    assert_eq!(doc.used_assets().len(), 4);
     let saved = doc.to_text().unwrap();
     assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
     // What is as usual is not written, so that older levels stay as they are.

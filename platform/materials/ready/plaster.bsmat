@@ -39,7 +39,7 @@
     {"id": 23, "kind": "greatest", "at": [-1820, 570], "set": {"b": 0.001}, "in": {"a": "18"}},
     {"id": 24, "kind": "divide", "at": [-1560, 380], "in": {"a": "22", "b": "23"}},
     {"id": 25, "kind": "smoothstep", "at": [-1300, 380], "name": "Splashed", "set": {"low": 1, "high": 0}, "in": {"x": "24"}},
-    {"id": 26, "kind": "choose", "at": [-1560, 570], "name": "With a Foot", "set": {"b": 0.001, "greater": 0.7, "else": 0}, "in": {"a": "18"}},
+    {"id": 26, "kind": "choose", "at": [-1560, 570], "name": "With a Foot", "set": {"b": 0.001, "then": 0.7, "else": 0}, "in": {"a": "18"}},
     {"id": 27, "kind": "multiply", "at": [-1040, 0], "in": {"a": "25", "b": "26"}},
     {"id": 28, "kind": "add", "at": [-780, 0], "in": {"a": "17", "b": "27"}},
     {"id": 29, "kind": "multiply", "at": [-520, 0], "in": {"a": "28", "b": "5"}},

@@ -23,6 +23,7 @@ fn folders_and_files_show_and_every_control_has_a_name() {
         files(&h),
         [
             "levels",
+            "materials",
             "models",
             "rehearsals",
             "scripts",
@@ -75,7 +76,7 @@ fn searching_filtering_and_sorting() {
     let mut h = open(&folder);
     search(&mut h, "door");
     let found = files(&h);
-    assert_eq!(found.len(), 3, "{found:?}");
+    assert_eq!(found.len(), 4, "{found:?}");
     assert!(found.contains(&"door_open.wav".to_owned()));
     choose(&mut h, "Kind of file", "Script");
     assert_eq!(files(&h), ["door.luau"]);
@@ -109,7 +110,7 @@ fn searching_filtering_and_sorting() {
     // The language of the catalogue works, too, and mistakes are explained.
     choose(&mut h, "Show", "All files");
     search(&mut h, "kind:sound -alarm");
-    assert_eq!(files(&h).len(), 2, "{:?}", files(&h));
+    assert_eq!(files(&h).len(), 8, "{:?}", files(&h));
     search(&mut h, "kind:nonsense");
     let field = h.find(Role::TextInput, "Find a file");
     let why = field.description.unwrap_or_default();
@@ -133,10 +134,10 @@ fn the_list_sorts_by_its_headers_and_keeps_the_selection() {
     h.click(Role::ColumnHeader, "Size");
     ready(&mut h);
     assert_eq!(h.state.files.wanted().order, By::Size);
-    assert!(row(&h, "door.glb").rect.top() < row(&h, "floor.glb").rect.top());
+    assert!(row(&h, "door.glb").rect.top() > row(&h, "floor.glb").rect.top());
     h.click(Role::ColumnHeader, "Size");
     ready(&mut h);
-    assert!(row(&h, "door.glb").rect.top() > row(&h, "floor.glb").rect.top());
+    assert!(row(&h, "door.glb").rect.top() < row(&h, "floor.glb").rect.top());
     assert_eq!(row(&h, "key.glb").selected, Some(true));
 }
 

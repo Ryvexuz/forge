@@ -220,18 +220,18 @@ fn a_sound_bank_brings_its_sounds_now_and_when_it_gets_more() {
 #[test]
 fn models_follow_their_files() {
     let folder = Folder::new("follow");
-    let door = folder.0.join("models/door.glb");
+    let key = folder.0.join("models/key.glb");
     let mut session = folder.open();
     until(&mut session, "the models", loaded);
-    let corners = |s: &Session| s.model("door_model").unwrap().solid.vertices().len();
+    let corners = |s: &Session| s.model("key_model").unwrap().solid.vertices().len();
     let old = corners(&session);
 
     // Another program writes a new version, first only a part of it.
     let new = fs::read(folder.0.join("models/wall.glb")).unwrap();
-    fs::write(&door, &new[..new.len() / 2]).unwrap();
+    fs::write(&key, &new[..new.len() / 2]).unwrap();
     until(&mut session, "the half file", |s| !s.problems().is_empty());
     assert_eq!(corners(&session), old, "the last good one stays");
-    fs::write(&door, &new).unwrap();
+    fs::write(&key, &new).unwrap();
     until(&mut session, "the new file", |s| corners(s) != old);
     assert_eq!(session.problems(), []);
 
@@ -239,17 +239,17 @@ fn models_follow_their_files() {
     session.play(GameOptions::default()).unwrap();
     session.save(false).unwrap();
     let saved = LevelDocument::load_from_path(session.path()).unwrap();
-    assert_eq!(saved.assets["door_model"].bytes, new.len() as u64);
+    assert_eq!(saved.assets["key_model"].bytes, new.len() as u64);
     assert_eq!(saved.verify_assets(&folder.0), []);
     assert!(!session.editor.is_dirty());
 
-    fs::remove_file(&door).unwrap();
+    fs::remove_file(&key).unwrap();
     until(&mut session, "the loss", |s| !s.problems().is_empty());
     let (name, problem) = session.problems()[0];
-    assert_eq!(name, "door_model");
+    assert_eq!(name, "key_model");
     assert!(problem.contains("missing"), "{problem}");
     let error = session.play(GameOptions::default()).err().unwrap();
-    assert!(error.contains("door_model"), "{error}");
+    assert!(error.contains("key_model"), "{error}");
     // Work can be saved all the same.
     session.save(false).unwrap();
 }
@@ -650,9 +650,17 @@ fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
     let there = names(&mut session);
     let used = before.used_assets();
     assert!(there.iter().all(|name| !used.contains(name.as_str())));
-    // The player's script requires `lib/steer`.
+    // The player's script requires `lib/steer`, and materials their pictures, sounds and dust.
     assert!(!there.contains(&"steer".to_owned()), "{there:?}");
-    assert_eq!(there.len() + 1 + used.len(), before.assets.len());
+    let of_materials = (before.assets.iter())
+        .filter(|(name, asset)| {
+            asset.path.starts_with("materials/") && !used.contains(name.as_str())
+        })
+        .inspect(|(name, _)| assert!(!there.contains(name), "{name}"))
+        .count();
+    assert!(of_materials > 0);
+    let needed = 1 + of_materials;
+    assert_eq!(there.len() + needed + used.len(), before.assets.len());
 
     let pause = session.use_file("pause.bsui", "Add File", 1).unwrap();
     session.use_file("score.bsui", "Add File", 2).unwrap();

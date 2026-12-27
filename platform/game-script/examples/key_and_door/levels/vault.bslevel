@@ -111,8 +111,8 @@ asset pillars material "materials/pillars.bsmat"
   bytes 158
 
 asset planks material "materials/planks.bsmat"
-  sha256 1159c2bf0d94312d9f65f5a6a302acd8b659cd9d82f3bc1699b244515a99d543
-  bytes 6156
+  sha256 a27fb9cff950eb9a6ee58736a99e75658823b8d776692e1105e36c2407c0c3b9
+  bytes 6153
 
 asset planks_color texture "materials/pictures/planks_color.jpg"
   sha256 5169f1ec226f3978eb559f5524f0c64023a5d4bf25913082e9256afd36839de8
@@ -187,8 +187,8 @@ asset step_wood sound "materials/sounds/step_wood.wav"
   bytes 15404
 
 asset stones material "materials/stones.bsmat"
-  sha256 8c8316274c3d79977820553d3714393a6d5f6503f3d68317523f3d51c8eb7344
-  bytes 6158
+  sha256 a3a81643ec146f1c551e7872d79764acfa77f76c0cd4ab2900be82574c6816fe
+  bytes 6155
 
 asset stones_color texture "materials/pictures/stones_color.jpg"
   sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9

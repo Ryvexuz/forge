@@ -578,7 +578,9 @@ fn laid_pictures_do_not_repeat() {
         (1, 2) => [255; 4],
         _ => [40, 40, 40, 255],
     });
-    // How many pixels are the same as one picture further on, with 32 pixels for each.
+    // How many pixels are the same as one picture further on. With 200 pixels for each, plain
+    // ground does not take a larger one instead.
+    let (side, step) = (1600, 200);
     let repeats = |laying: Option<GroundLaying>| {
         let layers = [GroundLayer {
             color: Some(&tiles),
@@ -596,11 +598,11 @@ fn laid_pictures_do_not_repeat() {
         let ids = [id.unwrap()];
         let mut frame = Frame::new(overhead(0.0, 0.0, 16.0), uniform(1.0));
         frame.grounds = &ids;
-        let image = scene.capture(&frame, 256, 256).unwrap();
+        let image = scene.capture(&frame, side, side).unwrap();
         let bright = |x: u32, y: u32| image.pixel(x, y)[1] > 120;
-        let all = || (0..256).flat_map(|y| (0..224).map(move |x| (x, y)));
+        let all = || (0..side).flat_map(|y| (0..side - step).map(move |x| (x, y)));
         let white = all().filter(|&(x, y)| bright(x, y)).count();
-        let again = all().filter(|&(x, y)| bright(x, y) && bright(x + 32, y));
+        let again = all().filter(|&(x, y)| bright(x, y) && bright(x + step, y));
         (
             white as f32 / all().count() as f32,
             again.count() as f32 / white as f32,

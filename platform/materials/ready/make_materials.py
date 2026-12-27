@@ -108,7 +108,7 @@ def material(name):
         high = g.node(3, "greatest", sets={"b": 0.001}, a=foot)
         splash = g.node(4, "divide", a=above, b=high)
         splash = g.node(5, "smoothstep", "Splashed", {"low": 1, "high": 0}, x=splash)
-        on = g.node(4, "choose", "With a Foot", {"b": 0.001, "greater": 0.7, "else": 0}, a=foot)
+        on = g.node(4, "choose", "With a Foot", {"b": 0.001, "then": 0.7, "else": 0}, a=foot)
         splash = g.node(6, "multiply", a=splash, b=on)
         lies = g.node(7, "add", a=lies, b=splash)
     amount = g.node(8, "multiply", a=lies, b=dirt)

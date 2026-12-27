@@ -246,7 +246,7 @@ fn walls_and_roads_are_like_their_material() {
     );
     let ways = ["", " material slick"].map(|worn| {
         let road = format!(
-            "entity 2 \"Road\"\n  position 0 -0.5 0\n  model squares{worn}\n  \
+            "entity 9 \"Road\"\n  position 0 -0.5 0\n  model squares{worn}\n  \
              collider box 40 1 400 static\n{CAR}"
         );
         let mut game = start(&folder.level("road", &files, &road));

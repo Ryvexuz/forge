@@ -238,8 +238,8 @@ terrain
   plant grass on Moss every 0.07 size 0.05 0.17 groups 0.7 0.5 color 0.15 0.20 0.07 reach 25
 
 asset bricks material "materials/bricks.bsmat"
-  sha256 3e768d59b5a6ca740dde7912bfa93ad686abd22e44d2a36a6dfff1b244fb8fe9
-  bytes 6171
+  sha256 a32409591418ca03054d8d5a498216950024a903092d835da56b16cb704d9c1a
+  bytes 6168
 
 asset bricks_color_texture texture "materials/pictures/bricks_color.jpg"
   sha256 1db1d29104ea5937bb0ac026070b7218b77c690d34811d0b14403c67a71638e1
@@ -262,8 +262,8 @@ asset chest model "models/chest.glb"
   bytes 18156
 
 asset concrete material "materials/concrete.bsmat"
-  sha256 5d781122a6a2ad1ee0182483077e84e955215953356447b0e502d343e4cace90
-  bytes 5705
+  sha256 25bfacebe62c643945847cf824e34e7543d9412beda5497370c750a7e4b03c08
+  bytes 5702
 
 asset concrete_color_texture texture "materials/pictures/concrete_color.jpg"
   sha256 53a96c9ba1e6d32f3ac3bc9e8178148fe29e199289284ec37d35ad7a0c437d13
@@ -338,8 +338,8 @@ asset iron material "materials/iron.bsmat"
   bytes 176
 
 asset metal material "materials/metal.bsmat"
-  sha256 7c0d338bdd2e2a3bff1437d4152b8fbd6a0b81e31f89b30a58aed292ed26b586
-  bytes 5934
+  sha256 e7c4eeaf6900e025c1ad93f7e8cdfd2b892cfb76143ad8782001894d44844294
+  bytes 5931
 
 asset metal_color_texture texture "materials/pictures/metal_color.jpg"
   sha256 c42258d5c98c044f0e9965fd9bdd0304495fbfe68fcd04cdbbb59f612f29607d
@@ -398,8 +398,8 @@ asset pier model "models/pier.glb"
   bytes 44708
 
 asset planks material "materials/planks.bsmat"
-  sha256 1159c2bf0d94312d9f65f5a6a302acd8b659cd9d82f3bc1699b244515a99d543
-  bytes 6156
+  sha256 a27fb9cff950eb9a6ee58736a99e75658823b8d776692e1105e36c2407c0c3b9
+  bytes 6153
 
 asset planks_color_texture texture "materials/pictures/planks_color.jpg"
   sha256 5169f1ec226f3978eb559f5524f0c64023a5d4bf25913082e9256afd36839de8
@@ -458,8 +458,8 @@ asset step_wood sound "materials/sounds/step_wood.wav"
   bytes 15404
 
 asset stones material "materials/stones.bsmat"
-  sha256 8c8316274c3d79977820553d3714393a6d5f6503f3d68317523f3d51c8eb7344
-  bytes 6158
+  sha256 a3a81643ec146f1c551e7872d79764acfa77f76c0cd4ab2900be82574c6816fe
+  bytes 6155
 
 asset stones_color_texture texture "materials/pictures/stones_color.jpg"
   sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9

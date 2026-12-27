@@ -102,6 +102,19 @@ fn pick_menu(h: &mut Screen, menu: &str, item: &str) {
     h.click(Role::MenuItem, item);
 }
 
+/// A folder of the project, scrolled to if the others leave no room for it.
+fn folder_row(h: &mut Screen, name: &str) -> Pos2 {
+    let tree = h.find(Role::TreeItem, "models").rect.center();
+    h.move_to(tree);
+    for _ in 0..20 {
+        if let Some(row) = h.try_find(Role::TreeItem, name) {
+            return row.rect.center();
+        }
+        h.wheel(vec2(0.0, -1.0));
+    }
+    panic!("no folder {name}\n{}", text(h));
+}
+
 /// The part in view of a file of the project, as soon as it shows.
 fn tile(h: &mut Screen, name: &str) -> Pos2 {
     until(h, name, |h| h.try_find(Role::ListBoxOption, name).is_some());
@@ -418,8 +431,8 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     .unwrap();
     let mut h = new(&folder, boxes());
     h.click(Role::TreeItem, "Post 1");
-    let sounds_dir = h.find(Role::TreeItem, "sounds");
-    h.double_click_at(sounds_dir.rect.center());
+    let sounds = folder_row(&mut h, "sounds");
+    h.double_click_at(sounds);
     let file = tile(&mut h, "main.bsbank");
     let slot = (h.nodes().iter())
         .find(|node| node.name == "Sound bank" && node.role != Role::Label)
@@ -786,7 +799,7 @@ fn an_animation_graph_is_made_changed_and_saved_beside_the_level() {
 
 /// Selects a file in the panel and does something with a key.
 fn with_file(h: &mut Screen, folder: &str, name: &str, key: Key) {
-    let at = h.find(Role::TreeItem, folder).rect.center();
+    let at = folder_row(h, folder);
     h.slow_click_at(at);
     let at = tile(h, name);
     h.slow_click_at(at);
@@ -1097,11 +1110,13 @@ fn a_sound_bank_is_made_filled_and_used_by_an_object() {
 
 #[test]
 fn a_particle_effect_is_made_and_given_to_an_object() {
+    // Beside those that the materials have.
+    const EFFECT: &str = "materials/effects/effect.bsfx";
     let folder = Folder::new("effect-panel");
     let mut h = open(&folder);
     pick_menu(&mut h, "Create", "Particle Effect…");
     h.click(Role::Button, "Make Effect");
-    let path = folder.0.join("effect.bsfx");
+    let path = folder.0.join(EFFECT);
     assert!(path.exists(), "{}", text(&h));
     until(&mut h, "the new file", |h| {
         !text(h).contains("looking for files")
@@ -1113,22 +1128,22 @@ fn a_particle_effect_is_made_and_given_to_an_object() {
     h.settle();
     fill(&mut h, Role::TextInput, "Filter properties", "effect");
     h.click(Role::ComboBox, "Effect");
-    h.type_text("bsfx");
+    h.type_text("effect.bsfx");
     h.key(Key::Enter);
     let editor = &h.state.screen.session().editor;
     let effect = editor.components(key).unwrap().into_owned().effect;
     let effect = effect.unwrap_or_else(|| panic!("no effect\n{}", text(&h)));
-    assert_eq!(level(&h).assets[&effect.asset].path, "effect.bsfx");
+    assert_eq!(level(&h).assets[&effect.asset].path, EFFECT);
 
     // A change is saved, and the level knows what is in the file now.
     let hash = level(&h).assets[&effect.asset].sha256.clone();
     h.state.screen.session_mut().save(false).unwrap();
     h.settle();
     h.click(Role::Button, "Close effect.bsfx");
-    assert!(h.state.screen.editor_of("effect.bsfx").is_none());
+    assert!(h.state.screen.editor_of(EFFECT).is_none());
     h.click(Role::Button, "Edit Effect");
     let rate = |h: &mut Screen| {
-        let Some(Editor::Effect(screen)) = h.state.screen.editor_of("effect.bsfx") else {
+        let Some(Editor::Effect(screen)) = h.state.screen.editor_of(EFFECT) else {
             panic!("the effect is open");
         };
         (screen.effect().emitters[0].rate, screen.is_dirty())
@@ -1485,9 +1500,60 @@ fn links_volumes_and_area_types_are_made_and_set() {
 #[test]
 fn a_model_is_made_to_break() {
     let folder = Folder::new("breaking");
+    // Three rows of blocks. The walls of the example have tiles on top, which are parts as well.
+    let mut corners = Vec::new();
+    let mut triangles = Vec::new();
+    for (row, blocks) in [(0, 10), (1, 11), (2, 10)] {
+        for block in 0..blocks {
+            let shift = 1.2 * (row % 2) as f32;
+            let left = (2.4 * block as f32 - shift).max(0.0) - 12.0;
+            let right = (2.4 * (block + 1) as f32 - shift).min(24.0) - 12.0;
+            let first = (corners.len() / 3) as u16;
+            for corner in 0..8 {
+                let pick =
+                    |bit: u8, low: f32, high: f32| [low, high][usize::from(corner >> bit & 1)];
+                let low = row as f32 - 1.5;
+                corners.extend([
+                    pick(0, left, right),
+                    pick(1, low, low + 1.0),
+                    pick(2, -0.25, 0.25),
+                ]);
+            }
+            let faces = [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ];
+            for [a, b, c, d] in faces {
+                triangles.extend([a, b, c, a, c, d].map(|corner: u16| first + corner));
+            }
+        }
+    }
+    let mut bytes: Vec<u8> = corners.iter().flat_map(|n: &f32| n.to_le_bytes()).collect();
+    let split = bytes.len();
+    bytes.extend(triangles.iter().flat_map(|n| n.to_le_bytes()));
+    let (all, count) = (bytes.len(), corners.len() / 3);
+    let model = format!(
+        r#"{{ "asset": {{ "version": "2.0" }},
+        "buffers": [{{ "uri": "blocks.bin", "byteLength": {all} }}],
+        "bufferViews": [{{ "buffer": 0, "byteLength": {split} }},
+            {{ "buffer": 0, "byteOffset": {split}, "byteLength": {} }}],
+        "accessors": [{{ "bufferView": 0, "componentType": 5126, "count": {count}, "type": "VEC3",
+            "min": [-12, -1.5, -0.25], "max": [12, 1.5, 0.25] }},
+            {{ "bufferView": 1, "componentType": 5123, "count": {}, "type": "SCALAR" }}],
+        "meshes": [{{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 1 }}] }}],
+        "nodes": [{{ "mesh": 0 }}], "scenes": [{{ "nodes": [0] }}], "scene": 0 }}"#,
+        all - split,
+        triangles.len()
+    );
+    fs::write(folder.0.join("blocks.bin"), bytes).unwrap();
+    fs::write(folder.0.join("blocks.gltf"), model).unwrap();
     let mut h = new(&folder, LevelDocument::new("Empty"));
-    fill(&mut h, Role::TextInput, "Find a file", "wall.glb");
-    let file = tile(&mut h, "wall.glb");
+    fill(&mut h, Role::TextInput, "Find a file", "blocks.gltf");
+    let file = tile(&mut h, "blocks.gltf");
     let to = spot(&h, DVec3::new(0.0, 0.0, 0.0));
     h.drag(file, to);
     let id = chosen(&h)[0];
@@ -1867,6 +1933,7 @@ const CHEST: &str = r#"{ "asset": { "version": "2.0" },
 
 #[test]
 fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
+    const MATERIAL: &str = "materials/material.bsmat";
     let folder = Folder::new("material-panel");
     let corners = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let bytes: Vec<u8> = corners.iter().flat_map(|n| n.to_le_bytes()).collect();
@@ -1880,9 +1947,9 @@ fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
     });
     pick_menu(&mut h, "Create", "Material…");
     h.click(Role::Button, "Make Material");
-    assert!(folder.0.join("material.bsmat").exists(), "{}", text(&h));
+    assert!(folder.0.join(MATERIAL).exists(), "{}", text(&h));
     assert!(matches!(
-        h.state.screen.editor_of("material.bsmat"),
+        h.state.screen.editor_of(MATERIAL),
         Some(Editor::Material(_))
     ));
     until(&mut h, "the new file", |h| {
@@ -1898,13 +1965,13 @@ fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
         all.map(|(part, asset)| (part.clone(), path(asset)))
             .collect()
     };
-    let file = |part: &str| (part.to_owned(), "material.bsmat".to_owned());
+    let file = |part: &str| (part.to_owned(), MATERIAL.to_owned());
     for (label, wanted) in [
         ("Material", vec![file("")]),
         ("Material on “iron”", vec![file(""), file("iron")]),
     ] {
         h.click(Role::ComboBox, label);
-        h.type_text("bsmat");
+        h.type_text("material.bsmat");
         h.key(Key::Enter);
         h.settle();
         assert_eq!(worn(&h), wanted, "{}", text(&h));
@@ -1928,7 +1995,7 @@ fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
 
     // What its panel says counts before it is saved.
     let changes = h.state.screen.wearing().changes();
-    let Some(Editor::Material(panel)) = h.state.screen.editor_of("material.bsmat") else {
+    let Some(Editor::Material(panel)) = h.state.screen.editor_of(MATERIAL) else {
         panic!("the material is open");
     };
     panel.command("new_parameter");
