@@ -41,6 +41,22 @@ fn main() {
         if !msvc {
             build.flag("-msse4.2").flag("-mpopcnt");
         }
+        if std::env::var_os("CARGO_FEATURE_AVX2").is_some() {
+            build
+                .define("JPH_USE_AVX", None)
+                .define("JPH_USE_AVX2", None)
+                .define("JPH_USE_LZCNT", None)
+                .define("JPH_USE_TZCNT", None)
+                .define("JPH_USE_F16C", None)
+                .define("JPH_USE_FMADD", None);
+            if msvc {
+                build.flag("/arch:AVX2");
+            } else {
+                for flag in ["-mavx2", "-mbmi", "-mlzcnt", "-mf16c", "-mfma"] {
+                    build.flag(flag);
+                }
+            }
+        }
     }
     if std::env::var_os("CARGO_FEATURE_CROSS_PLATFORM_DETERMINISM").is_some() {
         build.define("JPH_CROSS_PLATFORM_DETERMINISTIC", None);

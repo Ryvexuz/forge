@@ -11,6 +11,8 @@ description = "Jolt Physics behind a small C interface, for game-physics."
 cross-platform-determinism = []
 # Positions in single precision inside Jolt, to measure what double precision costs.
 single-precision = []
+# Eight numbers at a time, for processors with AVX2, to measure what that gains.
+avx2 = []
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

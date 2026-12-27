@@ -1,7 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
-project(jolt_bench LANGUAGES CXX)
+project(engine_bench LANGUAGES C CXX)
 
 set(JOLT_DIR "" CACHE PATH "Unpacked Jolt Physics source tree")
+set(BOX3D_DIR "" CACHE PATH "Unpacked Box3D source tree")
+
+# Box3D as it builds for users of it: no validation, samples or tests.
+if(BOX3D_DIR)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+    add_subdirectory("${BOX3D_DIR}" box3d)
+    add_executable(box3d_bench box3d_bench.c)
+    target_link_libraries(box3d_bench PRIVATE box3d::box3d)
+endif()
+
+if(NOT JOLT_DIR)
+    return()
+endif()
 if(NOT EXISTS "${JOLT_DIR}/Build/CMakeLists.txt")
     message(FATAL_ERROR "Pass -DJOLT_DIR=<Jolt source tree>")
 endif()
