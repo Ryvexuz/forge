@@ -894,11 +894,11 @@ impl World {
     }
 
     /// The impulses of the last step that held the bodies together, and that kept them from
-    /// turning.
-    pub fn held(&self, joint: &Joint) -> [f32; 2] {
-        let mut out = [0.0; 2];
-        // SAFETY: a live joint of this world; two floats are written.
-        unsafe { jb_joint_held(joint.raw.as_ptr(), joint.kind, out.as_mut_ptr()) };
+    /// turning. A fixed joint tells them as ways in the world; the others only how much.
+    pub fn held(&self, joint: &Joint) -> [[f32; 3]; 2] {
+        let mut out = [[0.0; 3]; 2];
+        // SAFETY: a live joint of this world; six floats are written.
+        unsafe { jb_joint_held(joint.raw.as_ptr(), joint.kind, out.as_mut_ptr().cast()) };
         out
     }
 

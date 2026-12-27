@@ -37,7 +37,7 @@ use std::sync::OnceLock;
 /// fit. No game has come near this.
 const ROOM: usize = 32_768;
 /// How far bodies may sit in each other, in metres. Jolt's own two centimetres show.
-const SLOP: f32 = 0.004;
+const SLOP: f32 = 0.0005;
 /// A contact that is new has to be this close to count, or be reached within the step.
 const TOUCHING: f32 = 0.002;
 /// And one that counts is kept until it is further apart than this.
@@ -45,6 +45,13 @@ const PARTED: f32 = 0.005;
 
 /// Pairs of bodies that pass through each other.
 type Passed = Vec<(BodyId, BodyId)>;
+
+/// Jolt takes `speed * damping * dt` off in each step, which leaves what is dragged and pulled a
+/// little short of the speed that the two make. This is the figure for it that takes off as much as
+/// Rapier does, so that damping means the same.
+fn damped(damping: f32, dt: f32) -> f32 {
+    damping / (1.0 + damping * dt)
+}
 
 pub(crate) struct Entity {
     /// One, or one for each part of a body of parts until it is taken away. Ground has none.
@@ -161,6 +168,8 @@ pub(crate) struct Jolt {
     /// Where those moved by hand are to be when the step is over.
     arrivals: Vec<(BodyId, [f32; 3], [f32; 4])>,
     vehicles: BTreeMap<Id, Vehicle<vehicle::Road>>,
+    /// Linear and angular damping of the bodies that have any.
+    damping: BTreeMap<Id, [f32; 2]>,
     joints: BTreeMap<u64, Joined>,
     next_joint: u64,
     broken_joints: Vec<BrokenJoint>,
@@ -272,6 +281,7 @@ impl Jolt {
             dt: 1.0 / 60.0,
             arrivals: Vec::new(),
             vehicles: BTreeMap::new(),
+            damping: BTreeMap::new(),
             joints: BTreeMap::new(),
             next_joint: 0,
             broken_joints: Vec::new(),
@@ -396,8 +406,8 @@ impl Jolt {
                 friction: spec.friction,
                 restitution: spec.bounce,
                 gravity: spec.gravity_scale,
-                linear_damping: spec.linear_damping,
-                angular_damping: spec.angular_damping,
+                linear_damping: damped(spec.linear_damping, self.dt),
+                angular_damping: damped(spec.angular_damping, self.dt),
                 mass,
                 inertia,
                 user: id,
@@ -453,8 +463,22 @@ impl Jolt {
             let bounds = self.jolt.bounds(body);
             entity.sleep = Some(Sleep::new(spec, &state, bounds));
         }
+        if dynamic && (spec.linear_damping > 0.0 || spec.angular_damping > 0.0) {
+            self.damping
+                .insert(id, [spec.linear_damping, spec.angular_damping]);
+        }
         self.insert(id, entity);
         Ok(())
+    }
+
+    /// The damping of every body for steps of another length.
+    fn redamp(&mut self, dt: f32) {
+        for (&id, damping) in &self.damping {
+            if let Some(body) = self.entities.get(&id).and_then(Entity::body) {
+                let [linear, angular] = damping.map(|d| damped(d, dt));
+                self.jolt.set_damping(body, linear, angular);
+            }
+        }
     }
 
     pub(crate) fn add_parts(&mut self, id: Id, spec: &BodySpec) -> Result<(), Error> {
@@ -602,6 +626,7 @@ impl Jolt {
         self.characters.remove(&id);
         self.vehicles.remove(&id);
         self.struck.remove(&id);
+        self.damping.remove(&id);
         for character in self.characters.values_mut() {
             character.lose_ground(id);
         }
@@ -708,6 +733,8 @@ impl Jolt {
             return Err(Error::Invalid("damping"));
         }
         let body = self.dynamic(id)?;
+        self.damping.insert(id, [linear, angular]);
+        let [linear, angular] = [linear, angular].map(|d| damped(d, self.dt));
         self.jolt.set_damping(body, linear, angular);
         Ok(())
     }
@@ -964,6 +991,9 @@ impl Jolt {
             return Err(Error::Invalid("time step"));
         }
         self.events = std::mem::take(&mut self.removed);
+        if dt != self.dt {
+            self.redamp(dt);
+        }
         self.dt = dt;
         self.move_kinematics(dt);
         crate::character::step_characters(self, dt);

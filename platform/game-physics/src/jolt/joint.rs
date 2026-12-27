@@ -3,7 +3,7 @@
 
 use super::{Jolt, Kind, Passed, vec3};
 use crate::joint::{check, check_settings, drive_ok, muscle_ok};
-use crate::shape::{pose, rotation, vector};
+use crate::shape::{self, pose, rotation, vector};
 use crate::types::*;
 use foundation::vec::Vec3;
 use jolt_bridge::{BodyId, Frame, JointKind, Motor, Pose as Posed};
@@ -19,6 +19,8 @@ pub(super) struct Joined {
     spec: JointSpec,
     /// In the first body and the second, from their origins; the world's from its own.
     places: [Pose; 2],
+    /// From the anchor of a fixed joint to where it is held, in the first body.
+    lever: Vector,
     /// Nothing for a joint between two that nothing moves.
     made: Option<jolt_bridge::Joint>,
     /// The pairs of bodies that pass through each other because of it.
@@ -165,13 +167,21 @@ impl Joined {
     }
 }
 
-/// The same world frame, seen from each body.
-fn places(spec: &JointSpec, poses: &[Pose; 2]) -> [Pose; 2] {
+/// The same world frame, seen from each body, and how far a fixed joint holds from its anchor.
+fn places(spec: &JointSpec, poses: &[Pose; 2], world: bool) -> ([Pose; 2], Vector) {
     let along = |axis: Vec3| Rotation::from_rotation_arc(Vector::X, vector(axis).normalize());
+    let mut lever = Vector::ZERO;
     let (points, turn) = match *spec {
-        JointSpec::Fixed { anchor } | JointSpec::Ball { anchor } => {
-            ([anchor; 2], Rotation::IDENTITY)
+        // Any point holds two bodies together that may not move against each other at all, but
+        // Jolt converges badly on one that is far from them, as a game's may be. It is held
+        // between the two, and what it holds is told for the anchor.
+        JointSpec::Fixed { anchor } => {
+            let [a, b] = poses.map(|pose| pose.translation);
+            let middle = if world { b } else { (a + b) * 0.5 };
+            lever = poses[0].rotation.inverse() * (middle - vector(anchor));
+            ([shape::vec3(middle); 2], Rotation::IDENTITY)
         }
+        JointSpec::Ball { anchor } => ([anchor; 2], Rotation::IDENTITY),
         JointSpec::SwingTwist { anchor, axis, .. }
         | JointSpec::Hinge { anchor, axis, .. }
         | JointSpec::Slider { anchor, axis, .. } => ([anchor; 2], along(axis)),
@@ -182,12 +192,13 @@ fn places(spec: &JointSpec, poses: &[Pose; 2]) -> [Pose; 2] {
             anchor_a, anchor_b, ..
         } => ([anchor_a, anchor_b], Rotation::IDENTITY),
     };
-    [0, 1].map(|i| {
+    let places = [0, 1].map(|i| {
         Pose::from_parts(
             poses[i].inverse_transform_point(vector(points[i])),
             poses[i].rotation.inverse() * turn,
         )
-    })
+    });
+    (places, lever)
 }
 
 impl Jolt {
@@ -351,11 +362,13 @@ impl Jolt {
             Some(rest) => rest.map(|at| pose(at.translation, at.rotation)),
             None => current,
         };
+        let (places, lever) = places(spec, &poses, a.is_none());
         let mut joint = Joined {
             a: *a,
             b: *b,
             spec: *spec,
-            places: places(spec, &poses),
+            places,
+            lever,
             made: None,
             passed: Vec::new(),
             collide: settings.collide,
@@ -519,8 +532,13 @@ impl Jolt {
     /// Newtons and newton metres that a joint held in the last step.
     fn held(&self, joint: &Joined) -> (f32, f32) {
         joint.made.as_ref().map_or((0.0, 0.0), |made| {
-            let [push, twist] = self.jolt.held(made);
-            (push / self.dt, twist / self.dt)
+            let [push, twist] = self.jolt.held(made).map(|part| vector(vec3(part)));
+            let turned = self.origin(joint.a).map_or(Pose::IDENTITY, |at| at);
+            let lever = turned.rotation * joint.lever;
+            (
+                push.length() / self.dt,
+                (twist + lever.cross(push)).length() / self.dt,
+            )
         })
     }
 

@@ -149,6 +149,9 @@ struct Listener final : ContactListener {
         return false;
     }
 
+    // Metres per second below which an approach is no blow.
+    static constexpr float SLOW = 0.5f;
+
     void note(const Body &one, const Body &two, const ContactManifold &manifold,
               ContactSettings &settings, bool added) {
         // Ground holds only from above. Jolt would push a body that is half through a triangle
@@ -172,7 +175,15 @@ struct Listener final : ContactListener {
         const uint n = manifold.mRelativeContactPointsOn1.size();
         CollisionEstimationResult estimate;
         float total = 0.0f;
-        if (added) {
+        // A contact that was found while the bodies were still apart may only now be about to
+        // strike.
+        bool closes = false;
+        if (!added && manifold.mPenetrationDepth < 0.0f && n > 0) {
+            const RVec3 at = manifold.GetWorldSpaceContactPointOn1(0);
+            const Vec3 relative = one.GetPointVelocity(at) - two.GetPointVelocity(at);
+            closes = relative.Dot(manifold.mWorldSpaceNormal) > SLOW;
+        }
+        if (added || closes) {
             // Jolt has solved nothing yet: this is its own estimate of what the solver will push.
             EstimateCollisionResponse(one, two, manifold, estimate, settings, 1.0f, iterations);
             for (float impulse : estimate.mContactImpulse) total += impulse;
@@ -512,12 +523,14 @@ void jb_joint_pose(Constraint *joint, uint32_t kind, uint32_t on, const float *p
 }
 
 // The impulses of the last step: what held the bodies together, and what kept them from turning.
+// A fixed joint tells both as ways in the world; the others only how much, as the first of each.
 void jb_joint_held(const Constraint *joint, uint32_t kind, float *out) {
     float push = 0.0f, twist = 0.0f;
     if (kind == FIXED) {
         const FixedConstraint &j = static_cast<const FixedConstraint &>(*joint);
-        push = j.GetTotalLambdaPosition().Length();
-        twist = j.GetTotalLambdaRotation().Length();
+        put(out, j.GetTotalLambdaPosition());
+        put(out + 3, j.GetTotalLambdaRotation());
+        return;
     } else if (kind == SWING_TWIST) {
         const SwingTwistConstraint &j = static_cast<const SwingTwistConstraint &>(*joint);
         push = j.GetTotalLambdaPosition().Length();
@@ -538,8 +551,8 @@ void jb_joint_held(const Constraint *joint, uint32_t kind, float *out) {
     } else if (kind == DISTANCE) {
         push = std::abs(static_cast<const DistanceConstraint &>(*joint).GetTotalLambdaPosition());
     }
-    out[0] = push;
-    out[1] = twist;
+    put(out, Vec3(push, 0.0f, 0.0f));
+    put(out + 3, Vec3(twist, 0.0f, 0.0f));
 }
 
 // The centre of mass of a body moved within it, by `by`.
@@ -847,6 +860,9 @@ uint32_t jb_cast_shape(const World *world, const Shape *shape, const float *posi
     ShapeCastSettings settings;
     settings.mReturnDeepestPoint = true;
     settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+    // Bodies collide with their corners rounded by the convex radius, so they are swept like that.
+    // A sweep of the sharp shape meets ground before a contact would.
+    settings.mUseShrunkenShapeAndConvexRadius = true;
     ClosestHitCollisionCollector<CastShapeCollector> closest;
     const Accept accept(*filter);
     const RVec3 base = cast.mCenterOfMassStart.GetTranslation();
