@@ -436,7 +436,12 @@ impl Shape {
 
     /// The box around it where `rows` put it.
     pub(in super::super) fn span(&self, rows: &Rows) -> Span {
-        let Node { low, high, .. } = self.nodes[0];
+        self.span_of(0, rows)
+    }
+
+    /// The same for what is in one of its boxes.
+    pub(super) fn span_of(&self, node: u32, rows: &Rows) -> Span {
+        let Node { low, high, .. } = self.nodes[node as usize];
         let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
         let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
         let half = super::super::model::turned_box(rows, half);

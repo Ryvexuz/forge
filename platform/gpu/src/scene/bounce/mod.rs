@@ -17,10 +17,10 @@ use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use tree::{Node, Span, grow};
+use tree::{NAMES, Node, Span, grow, surface};
 
 /// Probes along each side of a grid, powers of two, as in probes.wgsl.
 const CELLS: [i32; 3] = [16, 8, 16];
@@ -38,6 +38,8 @@ const REACH: (u32, u32) = (16, 14);
 const LAMPS: usize = 64;
 /// Things that rays may meet, the nearest ones.
 const THINGS: usize = 8192;
+/// Branches that the tree of things may have more than there are things, see [`branches`].
+const BRANCHES: usize = 1024;
 /// Rounds after which nothing more can be learned while nothing changes.
 const STEADY: u16 = 250;
 /// How much of what they knew probes keep when the light on them changes, when something near them
@@ -67,9 +69,9 @@ struct Turn {
 struct Thing {
     rows: Rows,
     tint: Vec3,
-    nodes: u32,
+    root: u32,
     glow: Vec3,
-    triangles: u32,
+    pad: u32,
 }
 
 /// Something that rays may meet.
@@ -478,11 +480,40 @@ impl Before {
     }
 }
 
-/// Where the triangles of one shape are.
+/// Things in the tree of things, each with where it is placed and its box. A long one is there as several
+/// branches of its own tree: a street has fronts and gutters from one end to the other, and a ray would have to go
+/// into all of them. The largest boxes are divided first. Each branch is one of these things and a node of it.
+fn branches(things: &[(&Shape, &Rows, Span)], more: usize) -> Vec<(usize, u32, Span)> {
+    let mut all: Vec<_> = (things.iter().enumerate())
+        .map(|(thing, (.., span))| (thing, 0, *span))
+        .collect();
+    // Numbers that are not negative have the order of their bits.
+    let size = |span: Span| surface(span).max(0.0).to_bits();
+    let mut largest: BinaryHeap<(u32, usize)> = (all.iter().enumerate())
+        .map(|(at, (.., span))| (size(*span), at))
+        .collect();
+    while all.len() < things.len() + more
+        && let Some((_, at)) = largest.pop()
+    {
+        let (thing, node, _) = all[at];
+        let (shape, rows, _) = things[thing];
+        let Node { first, count, .. } = shape.nodes[node as usize];
+        if count > 0 {
+            continue;
+        }
+        let [one, other] = [first, first + 1].map(|n| (thing, n, shape.span_of(n, rows)));
+        all[at] = one;
+        all.push(other);
+        largest.push((size(one.2), at));
+        largest.push((size(other.2), all.len() - 1));
+    }
+    all
+}
+
+/// Where the boxes and the triangles of one shape begin.
 struct Kept {
     shape: Arc<Shape>,
-    nodes: u32,
-    triangles: u32,
+    from: [u32; 2],
 }
 
 /// The shapes that rays run through, each once however often it is placed.
@@ -519,7 +550,8 @@ impl Pool {
             limit: ctx
                 .limits
                 .max_storage_buffer_binding_size
-                .min(ctx.limits.max_buffer_size),
+                .min(ctx.limits.max_buffer_size)
+                .min(NAMES * size_of::<Node>() as u64),
         }
     }
 
@@ -532,16 +564,20 @@ impl Pool {
 
     fn put(&mut self, queue: &wgpu::Queue, shape: &Arc<Shape>) {
         let size = Self::bytes(shape);
-        queue.write_buffer(&self.nodes, self.used[0], cast_slice(&shape.nodes));
+        let from = [
+            (self.used[0] / size_of::<Node>() as u64) as u32,
+            (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
+        ];
+        // Among all others they begin elsewhere.
+        let nodes = shape.nodes.iter().map(|node| Node {
+            first: node.first + from[usize::from(node.count > 0)],
+            ..*node
+        });
+        let nodes: Vec<Node> = nodes.collect();
+        queue.write_buffer(&self.nodes, self.used[0], cast_slice(&nodes));
         queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
-        self.kept.insert(
-            name_of(shape),
-            Kept {
-                shape: shape.clone(),
-                nodes: (self.used[0] / size_of::<Node>() as u64) as u32,
-                triangles: (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
-            },
-        );
+        let shape = shape.clone();
+        self.kept.insert(name_of(&shape), Kept { shape, from });
         self.used = std::array::from_fn(|k| self.used[k] + size[k]);
     }
 
@@ -841,7 +877,11 @@ impl Works {
                         layout: Some(&layout),
                         module: &module,
                         entry_point: Some(entry),
-                        compilation_options: Default::default(),
+                        // They write what they read of it, and to clear it takes time.
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            zero_initialize_workgroup_memory: false,
+                            ..Default::default()
+                        },
                         cache: None,
                     })
                 };
@@ -943,25 +983,27 @@ impl Works {
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
         let mut renewed = self.pool.fill(ctx, &placed);
-        let mut spans = Vec::with_capacity(near.len());
+        let mut from = Vec::with_capacity(near.len());
+        let mut solid = Vec::with_capacity(near.len());
         let mut rows = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
                 continue;
             };
-            spans.push(*span);
+            from.push(kept.from);
+            solid.push((&**thing.shape, &thing.transform, *span));
             rows.push(Thing {
                 rows: back,
                 tint: thing.tint,
-                nodes: kept.nodes,
+                root: name_of(thing.shape) as u32,
                 glow: thing.glow,
-                triangles: kept.triangles,
+                pad: 0,
             });
         }
         let names: Vec<([u32; 20], Span)> = (rows.iter())
             .map(|thing| bytemuck::cast(*thing))
-            .zip(spans.iter().copied())
+            .zip(solid.iter().map(|(.., span)| *span))
             .collect();
 
         // Lamps whose light gets to the grids, those first that give the most of it near the eye. A swarm of
@@ -1010,8 +1052,18 @@ impl Works {
             grown
         };
         if !same || renewed {
+            let all = branches(&solid, BRANCHES);
+            let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
             let (nodes, order) = grow(&spans, 1);
-            let sorted: Vec<Thing> = order.iter().map(|i| rows[*i as usize]).collect();
+            let sorted = order.iter().map(|i| {
+                let (thing, node, _) = all[*i as usize];
+                let root = solid[thing].0.nodes[node as usize].inside(from[thing]);
+                Thing {
+                    root,
+                    ..rows[thing]
+                }
+            });
+            let sorted: Vec<Thing> = sorted.collect();
             renewed |= write(&mut self.top, "tree of things", cast_slice(&nodes));
             renewed |= write(&mut self.things, "things", cast_slice(&sorted));
         }
@@ -1314,6 +1366,53 @@ mod tests {
         assert!(gone.clone().all(|t| t.weight == 0.0));
         assert_eq!(gone.count(), known);
         assert!(grids.known.iter().all(|k| k.cell == NOWHERE));
+    }
+
+    #[test]
+    fn long_things_are_divided_where_that_helps_most() {
+        let triangle = |x: f32, size: f32| shape::Triangle {
+            a: [x, 0.0, 0.0],
+            color: u32::MAX,
+            b: [x + size, 0.0, 0.0],
+            glow: 0,
+            c: [x, size, 0.3 * size],
+            both: 1,
+        };
+        let street: Vec<_> = (0..400).map(|i| triangle(i as f32, 1.0)).collect();
+        let street = Shape::new(&street).unwrap();
+        let pebble = Shape::new(&[triangle(0.0, 0.1)]).unwrap();
+        let turned = [
+            [0.0, 0.0, 2.0, 5.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0, 0.0],
+        ];
+        let mut placed = vec![(&street, &turned, street.span(&turned))];
+        placed.resize(9, (&pebble, &turned, pebble.span(&turned)));
+        assert_eq!(branches(&placed, 0).len(), 9);
+        let all = branches(&placed, 30);
+        assert_eq!(all.len(), 39);
+        // Each triangle is in one of the branches of its thing, which hold no more than they have to.
+        let mut held = vec![0; 9];
+        for (thing, node, span) in &all {
+            let mut open = vec![*node];
+            while let Some(at) = open.pop() {
+                let node = &placed[*thing].0.nodes[at as usize];
+                held[*thing] += node.count;
+                if node.count == 0 {
+                    open.extend([node.first, node.first + 1]);
+                }
+            }
+            let long = span[1][2] - span[0][2];
+            assert!(long < 2.0 * 400.0 / 8.0, "{long}");
+        }
+        assert_eq!(held, [400, 1, 1, 1, 1, 1, 1, 1, 1]);
+        // Nothing is left to divide in the end.
+        let whole = branches(&placed, 10_000);
+        assert!(
+            whole
+                .iter()
+                .all(|(thing, node, _)| { placed[*thing].0.nodes[*node as usize].count > 0 })
+        );
     }
 
     #[test]

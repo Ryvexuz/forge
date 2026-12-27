@@ -15,12 +15,13 @@ struct Triangle {
     both: u32,
 };
 
+// All of a thing, or a branch of its tree.
 struct Thing {
     rows: array<vec4<f32>, 3>,  // start the world to the thing
     tint: vec3<f32>,
-    nodes: u32,
+    root: u32,                  // what is in it, see `waiting`
     glow: vec3<f32>,
-    triangles: u32,
+    pad: u32,
 };
 
 struct Hunt {
@@ -69,24 +70,76 @@ fn box_at(node: Node, start: vec3<f32>, over: vec3<f32>, limit: f32) -> f32 {
     return select(NEVER, first, first <= last);
 }
 
-// Goes on in the triangles of one thing. `any` stops at the first of them.
-fn into_thing(which: u32, start: vec3<f32>, dir: vec3<f32>, any: bool, best: ptr<function, Hit>) {
-    let base = things[which].nodes;
-    let own = things[which].triangles;
-    let origin = vec4<f32>(start, 1.0);
-    let o = vec3<f32>(dot(things[which].rows[0], origin), dot(things[which].rows[1], origin),
-        dot(things[which].rows[2], origin));
-    let d = vec3<f32>(dot(things[which].rows[0].xyz, dir), dot(things[which].rows[1].xyz, dir),
-        dot(things[which].rows[2].xyz, dir));
-    let over = turned_over(d);
-    var stack: array<u32, 31>;
+// Boxes that rays still have to look into: where the two in one begin, or what a last one holds, and in the upper
+// eight bits how much that is. In registers these would take the room of half of the groups. They are not empty at
+// first, see bounce/mod.rs.
+var<workgroup> waiting: array<u32, 3904>;  // 61 for each ray of the group
+const BACK: u32 = 0xffffffffu;             // from the boxes of a thing to those around things
+var<private> lane: u32;
+
+fn inside_of(node: Node) -> u32 {
+    return node.first | (node.count << 24u);
+}
+
+// The first triangle along a ray, or with `any` one of them. Boxes around things and those around their
+// triangles are looked at in the same loop, so that rays of a group seldom wait for each other.
+fn nearest(start: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool) -> Hit {
+    var best = Hit(limit, 0u, 0xffffffffu);
+    if (hunt.things == 0u) {
+        return best;
+    }
+    let over_all = turned_over(dir);
+    if (box_at(top[0], start, over_all, limit) >= NEVER) {
+        return best;
+    }
+    var o = start;
+    var d = dir;
+    var over = over_all;
+    // The thing that the ray is in.
+    var which = BACK;
+    var at = inside_of(top[0]);
     var height = 0u;
-    var at = 0u;
     loop {
-        let node = nodes[base + at];
-        if (node.count > 0u) {
-            for (var i = node.first; i < node.first + node.count; i = i + 1u) {
-                let t = triangles[own + i];
+        let first = at & 0xffffffu;
+        let count = at >> 24u;
+        var next = BACK;
+        if (count == 0u) {
+            var a: Node;
+            var b: Node;
+            if (which == BACK) {
+                a = top[first];
+                b = top[first + 1u];
+            } else {
+                a = nodes[first];
+                b = nodes[first + 1u];
+            }
+            let to_a = box_at(a, o, over, best.away);
+            let to_b = box_at(b, o, over, best.away);
+            if (min(to_a, to_b) < NEVER) {
+                let second = to_b < to_a;
+                next = select(inside_of(a), inside_of(b), second);
+                if (max(to_a, to_b) < NEVER) {
+                    waiting[height * 64u + lane] = select(inside_of(b), inside_of(a), second);
+                    height = height + 1u;
+                }
+            }
+        } else if (which == BACK) {
+            if (count > 1u) {
+                waiting[height * 64u + lane] = (first + 1u) | ((count - 1u) << 24u);
+                height = height + 1u;
+            }
+            waiting[height * 64u + lane] = BACK;
+            height = height + 1u;
+            which = first;
+            let rows = things[which].rows;
+            let origin = vec4<f32>(start, 1.0);
+            o = vec3<f32>(dot(rows[0], origin), dot(rows[1], origin), dot(rows[2], origin));
+            d = vec3<f32>(dot(rows[0].xyz, dir), dot(rows[1].xyz, dir), dot(rows[2].xyz, dir));
+            over = turned_over(d);
+            next = things[which].root;
+        } else {
+            for (var i = first; i < first + count; i = i + 1u) {
+                let t = triangles[i];
                 let ab = t.b - t.a;
                 let ac = t.c - t.a;
                 let p = cross(d, ac);
@@ -97,76 +150,36 @@ fn into_thing(which: u32, start: vec3<f32>, dir: vec3<f32>, any: bool, best: ptr
                 let q = cross(s, ab);
                 let v = dot(d, q) * over_size;
                 let away = dot(ac, q) * over_size;
-                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && away > 0.0 && away < (*best).away) {
+                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && away > 0.0 && away < best.away) {
                     let there = t.color >> 24u;
                     if (there == 255u || chance() * 255.0 < f32(there)) {
-                        *best = Hit(away, which, own + i);
-                        if (any) {
-                            return;
-                        }
+                        best = Hit(away, which, i);
                     }
                 }
             }
-        } else {
-            let a = box_at(nodes[base + node.first], o, over, (*best).away);
-            let b = box_at(nodes[base + node.first + 1u], o, over, (*best).away);
-            if (min(a, b) < NEVER) {
-                let second = b < a;
-                at = node.first + select(0u, 1u, second);
-                if (max(a, b) < NEVER && height < 31u) {
-                    stack[height] = node.first + select(1u, 0u, second);
-                    height = height + 1u;
-                }
-                continue;
+            if (any && best.triangle != 0xffffffffu) {
+                return best;
             }
         }
-        if (height == 0u) {
-            return;
-        }
-        height = height - 1u;
-        at = stack[height];
-    }
-}
-
-fn nearest(start: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool) -> Hit {
-    var best = Hit(limit, 0u, 0xffffffffu);
-    if (hunt.things == 0u) {
-        return best;
-    }
-    let over = turned_over(dir);
-    var stack: array<u32, 31>;
-    var height = 0u;
-    var at = 0u;
-    if (box_at(top[0], start, over, limit) >= NEVER) {
-        return best;
-    }
-    loop {
-        let node = top[at];
-        if (node.count > 0u) {
-            for (var i = node.first; i < node.first + node.count; i = i + 1u) {
-                into_thing(i, start, dir, any, &best);
-                if (any && best.triangle != 0xffffffffu) {
+        if (next == BACK) {
+            if (height == 0u) {
+                return best;
+            }
+            height = height - 1u;
+            next = waiting[height * 64u + lane];
+            if (next == BACK) {
+                if (height == 0u) {
                     return best;
                 }
-            }
-        } else {
-            let a = box_at(top[node.first], start, over, best.away);
-            let b = box_at(top[node.first + 1u], start, over, best.away);
-            if (min(a, b) < NEVER) {
-                let second = b < a;
-                at = node.first + select(0u, 1u, second);
-                if (max(a, b) < NEVER && height < 31u) {
-                    stack[height] = node.first + select(1u, 0u, second);
-                    height = height + 1u;
-                }
-                continue;
+                which = BACK;
+                o = start;
+                d = dir;
+                over = over_all;
+                height = height - 1u;
+                next = waiting[height * 64u + lane];
             }
         }
-        if (height == 0u) {
-            return best;
-        }
-        height = height - 1u;
-        at = stack[height];
+        at = next;
     }
     return best;
 }
@@ -248,6 +261,7 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     if (turn.weight <= 0.0) {
         return;
     }
+    lane = i;
     dice = turn.seed ^ (i * 2654435769u);
     let start = (vec3<f32>(turn.cell) + 0.5) * g.probes[turn.grid].w;
     var light = light_along(start, ray_way(i, turn.seed));

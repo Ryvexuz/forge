@@ -14,13 +14,25 @@ pub(super) struct Node {
     pub count: u32,
 }
 
+/// The most boxes, or things in them, that [`Node::inside`] can tell apart.
+pub(super) const NAMES: u64 = 1 << 24;
+
+impl Node {
+    /// What is in it in one number, as in trace.wgsl, when the boxes of its tree start at the first of these places
+    /// and what they hold at the second.
+    pub(super) const fn inside(&self, [nodes, held]: [u32; 2]) -> u32 {
+        let from = if self.count == 0 { nodes } else { held };
+        (from + self.first) | self.count << 24
+    }
+}
+
 /// The lowest and the highest corner.
 pub(super) type Span = [Vec3; 2];
 
 const NOTHING: Span = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
 /// Places where a box may be divided along its longest side.
 const BINS: usize = 12;
-/// The shader remembers this many boxes on its way down. Trees stay lower than that.
+/// Trees stay lower than this, as the shader remembers a box for each step down.
 pub(super) const DEEPEST: usize = 30;
 
 fn join(a: Span, b: Span) -> Span {
@@ -31,13 +43,12 @@ fn join(a: Span, b: Span) -> Span {
 }
 
 /// In proportion to how many rays meet it.
-fn surface(span: Span) -> f32 {
+pub(super) fn surface(span: Span) -> f32 {
     let [x, y, z]: Vec3 = std::array::from_fn(|k| (span[1][k] - span[0][k]).max(0.0));
     x * y + y * z + z * x
 }
 
-/// The tree, and in which order what it holds has to lie. The last boxes hold up to `most`, or more
-/// when the tree would become too deep.
+/// The tree, and in which order what it holds has to lie. The last boxes hold up to `most`.
 pub(super) fn grow(spans: &[Span], most: usize) -> (Vec<Node>, Vec<u32>) {
     let mut order: Vec<u32> = (0..spans.len() as u32).collect();
     let mut nodes = Vec::with_capacity(2 * spans.len().div_ceil(most.max(1)));
@@ -60,11 +71,13 @@ pub(super) fn grow(spans: &[Span], most: usize) -> (Vec<Node>, Vec<u32>) {
     while let Some((at, deep)) = open.pop() {
         let Node { first, count, .. } = nodes[at];
         let (first, count) = (first as usize, count as usize);
-        if count <= most || deep + 1 >= DEEPEST {
+        if count <= most {
             continue;
         }
         let list = &mut order[first..first + count];
-        let left = divide(spans, list);
+        // Halves from here on just end in time.
+        let late = count > most << (DEEPEST - 2 - deep);
+        let left = if late { count / 2 } else { divide(spans, list) };
         let halves = [(first, left), (first + left, count - left)];
         let child = nodes.len();
         for (from, many) in halves {
@@ -237,6 +250,7 @@ mod tests {
         assert_eq!(order.len(), 380);
         let held: u32 = nodes.iter().map(|node| node.count).sum();
         assert_eq!(held, 380);
+        assert!(nodes.iter().all(|node| node.count <= 2));
         let (found, _) = met(&nodes, &order, &spans, [0.0; 3], [1.7, 1.6, 1.5]);
         assert_eq!(found.len(), 380);
     }
