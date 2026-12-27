@@ -100,6 +100,22 @@ asset brick_rough_texture texture "textures/brick_rough.jpg"
   sha256 573a6412e937deab43fa0249fc36f9582159157ea29c97a7e044b555c0182248
   bytes 138195
 
+asset bricks material "materials/bricks.bsmat"
+  sha256 a32409591418ca03054d8d5a498216950024a903092d835da56b16cb704d9c1a
+  bytes 6168
+
+asset bricks_color_texture texture "materials/pictures/bricks_color.jpg"
+  sha256 1db1d29104ea5937bb0ac026070b7218b77c690d34811d0b14403c67a71638e1
+  bytes 222762
+
+asset bricks_data_texture texture "materials/pictures/bricks_data.jpg"
+  sha256 17724797534d46e67de45fcc8a43d662342b175bcca35ddce8be3eef6caa88f8
+  bytes 388730
+
+asset bricks_relief_texture texture "materials/pictures/bricks_relief.jpg"
+  sha256 59cd9f80db64ca9af9fe596a7d0346a0d792c93d88ad83f14870f22e6eb090d0
+  bytes 774080
+
 asset built_1 sound "sounds/built_1.wav"
   sha256 03ede5c55f79c68af8f3bca9ccc05bc05da51901ae5672d3b05064a86598e581
   bytes 76688
@@ -135,6 +151,10 @@ asset chimney effect "effects/chimney.bsfx"
 asset chips effect "effects/chips.bsfx"
   sha256 32ad509b0218332d1cedaadab8fccf6a6d593258c8acb06355eefe372afb7d4a
   bytes 2075
+
+asset cinders material "materials/cinders.bsmat"
+  sha256 33d5309e5c54b64a51ff0c84b43cb9a9ded93a69654a4221c43fc53f4e63466e
+  bytes 159
 
 asset cloth_color_texture texture "textures/cloth_color.jpg"
   sha256 7e98290948f81f67fe6cd07b1a0c689afff6bfff0ea8bf3fb3ef244b4a31c5ff
@@ -180,6 +200,22 @@ asset company_script script "scripts/lib/company.luau"
   sha256 f9e84b0e996ffb3ab2bfde601ccbbd49cb24bed09e0d79b3ee4158c62e51c1a7
   bytes 3623
 
+asset concrete material "materials/concrete.bsmat"
+  sha256 25bfacebe62c643945847cf824e34e7543d9412beda5497370c750a7e4b03c08
+  bytes 5702
+
+asset concrete_color_texture texture "materials/pictures/concrete_color.jpg"
+  sha256 53a96c9ba1e6d32f3ac3bc9e8178148fe29e199289284ec37d35ad7a0c437d13
+  bytes 134627
+
+asset concrete_data_texture texture "materials/pictures/concrete_data.jpg"
+  sha256 9af5b62a79b97df7a4df2c0d5dc8e7ef147fb7c0d26876bc21630e5e69fbf7b6
+  bytes 250811
+
+asset concrete_relief_texture texture "materials/pictures/concrete_relief.jpg"
+  sha256 430d6220ad30b24a7a8c94a34c216a099b6c2d445f6daffde748eb71928ec8f1
+  bytes 182740
+
 asset crane model "models/crane.glb"
   sha256 08e2c57c80ed81a00ac0ccba6d133989b3866707b74f3631adfc210816c91efa
   bytes 199644
@@ -199,6 +235,14 @@ asset display_script script "scripts/display.luau"
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
   bytes 805
+
+asset dust_earth effect "materials/effects/dust_earth.bsfx"
+  sha256 a5ecea2e734b3a54cbb312a6d2a29ce51b0ac429f16bee6cb87aa436d04fbb82
+  bytes 542
+
+asset dust_stone effect "materials/effects/dust_stone.bsfx"
+  sha256 ba96c027ac8a3c860cf5c911947df641b8cf4420bcbc1686e7160a239c24ba47
+  bytes 540
 
 asset edges_texture texture "textures/edges.png"
   sha256 393ac31352a307a39e4a287ece377d298a6bbb7dd0c3082bf6af1395a05bf9ff
@@ -264,6 +308,26 @@ asset glint effect "effects/glint.bsfx"
   sha256 8ee6f7179c8c2e732cda7b6cd9215646772a09de93837d10cc3c9d479089893f
   bytes 644
 
+asset gravel material "materials/gravel.bsmat"
+  sha256 8a55b483ffd11e3d4d0e9475bebeaf31ec422224dac7229e43fc55033256b744
+  bytes 3482
+
+asset gravel_color_texture texture "materials/pictures/gravel_color.jpg"
+  sha256 aae5d95aa2fac0273ca334f216f47845ed107d19deda180685f3a3a5fb63c84d
+  bytes 319819
+
+asset gravel_data_texture texture "materials/pictures/gravel_data.jpg"
+  sha256 61fbda187695c0b9545ad6d85bad6d6a445dac70d410ae86f03701bba1bd9039
+  bytes 580427
+
+asset gravel_relief_texture texture "materials/pictures/gravel_relief.jpg"
+  sha256 b847ef7a173c1623b93866e7f5959c006e000c35d599f57d7bf42be9dfb9de24
+  bytes 830647
+
+asset grey material "materials/grey.bsmat"
+  sha256 63289c68583914e5eb8d2476b26a576ecf9940f8d9e58ee2f4db33e226fd362a
+  bytes 160
+
 asset ground model "models/ground.glb"
   sha256 df04bee035c93eb741479ec76c36b661356b83a3cda25f5400c3964b6bc4c759
   bytes 342120
@@ -288,6 +352,10 @@ asset hazard_rough_texture texture "textures/hazard_rough.jpg"
   sha256 d1e21d090bbd7ba95f520e8657d9881447ed879db7bd581963d0a3ed94a5a4e1
   bytes 135746
 
+asset hit_earth sound "materials/sounds/hit_earth.wav"
+  sha256 334d608482ef78446a7231fa12276be498ddf4c4208224a0619f7fd672897196
+  bytes 17324
+
 asset hit_iron_1 sound "sounds/hit_iron_1.wav"
   sha256 f204f63e05405a265ac5e4f4839ac69b202462ba2dcbf180874dced705de8d28
   bytes 32600
@@ -303,6 +371,10 @@ asset hit_iron_3 sound "sounds/hit_iron_3.wav"
 asset hit_iron_4 sound "sounds/hit_iron_4.wav"
   sha256 75f2bc18dc0bcc5c77ea0f3a9e5be9fc7c56d7292f7a41b6f050162b27b0a561
   bytes 31576
+
+asset hit_stone sound "materials/sounds/hit_stone.wav"
+  sha256 965e690adaae3c45d9102138e75179b5cc425185a62f6237526df9de27627151
+  bytes 19244
 
 asset hit_stone_1 sound "sounds/hit_stone_1.wav"
   sha256 a2a08ced39e85e664d4e12478e37a4b45cf6e77cf5a911f7490cd85ba254e5e9
@@ -588,6 +660,10 @@ asset scrapper model "models/scrapper.glb"
   sha256 032d22145727440ad9c267298fcc7be64f410cb30ad82ba39d48a249ef1e547e
   bytes 149968
 
+asset setts material "materials/setts.bsmat"
+  sha256 a4947d0e04145e4566b2908b66f1e2c8f0223027501e8c8ae2e58e2930b3a29e
+  bytes 158
+
 asset setts_color_texture texture "textures/setts_color.jpg"
   sha256 9eed6ef6ed704df97c5facd6cf1896decef66a8d399b8b868ffb252733106acc
   bytes 178401
@@ -672,6 +748,10 @@ asset solid_wall model "models/solid_wall.glb"
   sha256 b2d4beab553ae2bc5e13a1e419bc552e304733b988fe91557b98e808c0e20d04
   bytes 34052
 
+asset sooted_bricks material "materials/sooted_bricks.bsmat"
+  sha256 f48c58781619df22634d77beb510c7abd34b39ab51a575a39aab68c16a19bf16
+  bytes 175
+
 asset sparks effect "effects/sparks.bsfx"
   sha256 15d66cb04d37a86f87a57555435a5f5ed7aeb2d54c3d26d662b5ba69768b9ce4
   bytes 1384
@@ -732,6 +812,14 @@ asset step_5 sound "sounds/step_5.wav"
   sha256 5631cc93500a99a0979529457ea6572edc53a7b2c05401d3d7ed7d98b05ba5c3
   bytes 10570
 
+asset step_gravel sound "materials/sounds/step_gravel.wav"
+  sha256 af32acc04138556cad9af9888f9e90f5c7b596f2421dce41e6722f1c09fdf43d
+  bytes 16364
+
+asset step_stone sound "materials/sounds/step_stone.wav"
+  sha256 eda02ac644eaa13b4079bd290f84cac3261b9e10b42fcade6d3f287323c9e712
+  bytes 12524
+
 asset steps effect "effects/steps.bsfx"
   sha256 9603fab856bae94cc30f62f58d62129de58e99df57d4eec6785f5bfc3fac0980
   bytes 1223
@@ -751,6 +839,22 @@ asset stomp_2 sound "sounds/stomp_2.wav"
 asset stomp_3 sound "sounds/stomp_3.wav"
   sha256 132fe4f656b441c0c3ab1e7171e300ac4bfba0edbb9741bb9bf6560fc4fd5d03
   bytes 28844
+
+asset stones material "materials/stones.bsmat"
+  sha256 a3a81643ec146f1c551e7872d79764acfa77f76c0cd4ab2900be82574c6816fe
+  bytes 6155
+
+asset stones_color_texture texture "materials/pictures/stones_color.jpg"
+  sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9
+  bytes 208971
+
+asset stones_data_texture texture "materials/pictures/stones_data.jpg"
+  sha256 220cb7eaee6008572d4ad9a9194efb08074b53bd1161b7de54c29835f91a8bc6
+  bytes 334898
+
+asset stones_relief_texture texture "materials/pictures/stones_relief.jpg"
+  sha256 c184c4dd629498ce68836c7144b93254051cd8c4dac46dace98340d1397406b5
+  bytes 611978
 
 asset strong_sparks effect "effects/strong_sparks.bsfx"
   sha256 a76a949db15f67ae00c31f67a91c9e449c1beecb9f4c9360a2d468d9f027d24e
@@ -914,12 +1018,12 @@ asset yard_wall_c model "models/yard_wall_c.glb"
 
 prefab column
   node 1 "Column"
-    model column
+    model column material grey on "concrete"
     collider box 0.8 3.6 0.8 static friction 0.6 offset 0 1.8 0
 
 prefab solid_wall
   node 1 "Wall"
-    model solid_wall
+    model solid_wall material sooted_bricks on "sooted brick" material grey on "concrete"
     collider box 4 2.6 0.5 static friction 0.6 offset 0 1.3 0
 
 prefab lamp_post
@@ -937,22 +1041,22 @@ prefab column_light
 
 prefab yard_wall_a
   node 1 "Yard wall"
-    model yard_wall_a
+    model yard_wall_a material sooted_bricks on "sooted brick" material grey on "concrete"
     collider box 8 5.5 1.1 static friction 0.6 offset 0 2.75 0
 
 prefab yard_wall_b
   node 1 "Yard wall"
-    model yard_wall_b
+    model yard_wall_b material sooted_bricks on "brick" material grey on "concrete"
     collider box 8 5.5 1.1 static friction 0.6 offset 0 2.75 0
 
 prefab yard_wall_c
   node 1 "Yard wall"
-    model yard_wall_c
+    model yard_wall_c material sooted_bricks on "sooted brick" material grey on "concrete"
     collider box 8 5.5 1.1 static friction 0.6 offset 0 2.75 0
 
 prefab yard_gate
   node 1 "Yard gate"
-    model yard_gate
+    model yard_gate material grey on "concrete"
     collider box 1.7 5.8 1.5 static friction 0.6 offset -3.2 2.9 0
   node 2 "Right side"
     parent 1
@@ -964,7 +1068,7 @@ prefab yard_gate
 
 prefab brick_wall
   node 1 "Brick wall"
-    model soft_wall
+    model soft_wall material sooted_bricks on "brick"
     collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0
     breakable bricks 0.4 0.19 0.2 strength 900 density 1700 held bottom seed 3 inside brick_color_texture color 0.8 0.7 0.65 dust chips sound hit_stone
     tags wall
@@ -1111,7 +1215,7 @@ prefab wreck_d
 
 entity 1 "Ground"
   position 0 0 0
-  model ground
+  model ground material setts on "setts" material cinders on "slag"
   collider box 66 1 60 static friction 0.8 offset 0 -0.5 0
 
 entity 2 "Furnace"
@@ -1539,29 +1643,29 @@ entity 94 "Lamp post"
 
 entity 95 "Hall"
   position -17 0 -38
-  model hall
+  model hall material sooted_bricks on "sooted brick" material grey on "concrete"
 
 entity 96 "Hall"
   position 14 0 -41
-  model hall
+  model hall material sooted_bricks on "sooted brick" material grey on "concrete"
 
 entity 97 "Hall"
   position 45 0 -8
   rotation-degrees 0 90 0
-  model hall
+  model hall material sooted_bricks on "sooted brick" material grey on "concrete"
 
 entity 98 "Hall"
   position -45 0 8
   rotation-degrees 0 90 0
-  model hall
+  model hall material sooted_bricks on "sooted brick" material grey on "concrete"
 
 entity 99 "Hall"
   position 20 0 39
-  model hall
+  model hall material sooted_bricks on "sooted brick" material grey on "concrete"
 
 entity 100 "Chimney"
   position -29 0 -46
-  model stack
+  model stack material sooted_bricks on "sooted brick"
 
 entity 101 "Chimney smoke"
   position -29 21.8 -46
@@ -1569,7 +1673,7 @@ entity 101 "Chimney smoke"
 
 entity 102 "Chimney"
   position 2 0 -52
-  model stack
+  model stack material sooted_bricks on "sooted brick"
 
 entity 103 "Chimney smoke"
   position 2 21.8 -52
@@ -1577,7 +1681,7 @@ entity 103 "Chimney smoke"
 
 entity 104 "Chimney"
   position 33 0 -40
-  model stack
+  model stack material sooted_bricks on "sooted brick"
 
 entity 105 "Chimney smoke"
   position 33 21.8 -40
@@ -1585,7 +1689,7 @@ entity 105 "Chimney smoke"
 
 entity 106 "Chimney"
   position 52 0 14
-  model stack
+  model stack material sooted_bricks on "sooted brick"
 
 entity 107 "Chimney smoke"
   position 52 21.8 14
@@ -1593,7 +1697,7 @@ entity 107 "Chimney smoke"
 
 entity 108 "Chimney"
   position -52 0 -14
-  model stack
+  model stack material sooted_bricks on "sooted brick"
 
 entity 109 "Chimney smoke"
   position -52 21.8 -14
@@ -1736,7 +1840,7 @@ entity 136 "Gateway place"
 
 entity 137 "Site"
   position 5.5 0 -8.6
-  model turret_site
+  model turret_site material grey on "concrete"
   collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
   script site_script
   param ready bool false
@@ -1745,7 +1849,7 @@ entity 137 "Site"
 entity 138 "Site"
   position -5.5 0 8.6
   rotation-degrees 0 180 0
-  model turret_site
+  model turret_site material grey on "concrete"
   collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
   script site_script
   param ready bool false
@@ -1754,7 +1858,7 @@ entity 138 "Site"
 entity 139 "Site"
   position -10.6 0 -4.6
   rotation-degrees 0 90 0
-  model turret_site
+  model turret_site material grey on "concrete"
   collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
   script site_script
   param ready bool false
@@ -1763,7 +1867,7 @@ entity 139 "Site"
 entity 140 "Site"
   position 10.6 0 4.6
   rotation-degrees 0 -90 0
-  model turret_site
+  model turret_site material grey on "concrete"
   collider box 1.2 0.35 1.2 static friction 0.6 offset 0 0.175 0
   script site_script
   param ready bool false

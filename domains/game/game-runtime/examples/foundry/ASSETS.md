@@ -22,6 +22,7 @@ beside this file make them from nothing but numbers.
 | `models/worker_*.glb` | `make_workers.py`, `figures.py`, with files of Rocketbox |
 | the other `models/` | `make_models.py`, `shapes.py` |
 | `effects/` | `make_effects.py` |
+| `materials/` | `make_levels.py`, from those in `platform/materials/ready` |
 | `sounds/`, `audio/foundry.bsbank` | `make_sounds.py` |
 | `levels/*.bslevel` | `make_levels.py`, `levelfile.py` |
 

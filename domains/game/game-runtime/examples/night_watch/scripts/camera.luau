@@ -1,6 +1,6 @@
 --!strict
 -- Looks over the shoulder of the thief.
-local settings = parameters({ far = 5.5, height = 0.8 })
+local settings = parameters({ far = 5.5, height = 1.7 })
 
 function frame_update(_dt: number)
 	local thief = world.find("Thief")
