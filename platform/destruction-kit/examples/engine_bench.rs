@@ -20,7 +20,7 @@ use destruction_kit::{
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_physics::{
-    BodySpec, BodyType, CharacterSpec, Config, Engine, Id, JointSettings, JointSpec, Joining,
+    BodySpec, BodyType, CharacterSpec, Config, Engine, Id, Joining, JointSettings, JointSpec,
     RagdollSpec, Shape, VehicleInput, VehicleSpec, WheelSpec, World,
 };
 use std::sync::Arc;
@@ -66,7 +66,7 @@ impl Bench {
         self.world.step(DT).expect("step");
         let took = start.elapsed().as_secs_f64() * 1e3;
         self.steps += 1;
-        if self.steps % 10 == 0 {
+        if self.steps.is_multiple_of(10) {
             self.most = self.most.max(resident());
         }
         took
@@ -148,7 +148,13 @@ fn walls(engine: Engine, threads: usize, walls: u32) {
     let at = |i: u32| v((i % 5) as f32 * 5.0 - 10.0, 1.0, (i / 5) as f32 * 3.0);
     for i in 0..walls {
         breaking
-            .add(&mut bench.world, i.into(), asset.clone(), at(i), Quat::IDENTITY)
+            .add(
+                &mut bench.world,
+                i.into(),
+                asset.clone(),
+                at(i),
+                Quat::IDENTITY,
+            )
             .expect("wall");
     }
     bench.step();
@@ -321,7 +327,10 @@ fn report(world: &World, ids: &[Id]) {
     println!("asleep_at_end {asleep}");
     let lost = states.iter().filter(|b| b.transform.translation.y < -0.5);
     println!("lost_at_end {}", lost.count());
-    let fastest = states.iter().map(|b| b.velocity.length()).fold(0.0, f32::max);
+    let fastest = states
+        .iter()
+        .map(|b| b.velocity.length())
+        .fold(0.0, f32::max);
     println!("fastest_at_end {fastest:.3}");
     fingerprint(world, ids);
 }
@@ -369,7 +378,11 @@ fn cars(engine: Engine, threads: usize) {
     triangles(&mut bench.world, 1, 150);
     let ids: Vec<Id> = (10..30).collect();
     for (n, &id) in ids.iter().enumerate() {
-        let at = v((n % 5) as f32 * 7.0 - 14.0, 0.9, (n / 5) as f32 * 9.0 - 14.0);
+        let at = v(
+            (n % 5) as f32 * 7.0 - 14.0,
+            0.9,
+            (n / 5) as f32 * 9.0 - 14.0,
+        );
         car(&mut bench.world, id, at);
     }
     let times: Vec<f64> = (0..900)
@@ -418,7 +431,11 @@ fn walkers(engine: Engine, threads: usize) {
     }
     let ids: Vec<Id> = (1000..1200).collect();
     for (n, &id) in ids.iter().enumerate() {
-        let at = v((n % 20) as f32 * 1.5 - 14.0, 1.5, (n / 20) as f32 * 1.5 - 7.0);
+        let at = v(
+            (n % 20) as f32 * 1.5 - 14.0,
+            1.5,
+            (n / 20) as f32 * 1.5 - 7.0,
+        );
         bench
             .world
             .add_character(id, &CharacterSpec::default(), at)
@@ -430,7 +447,10 @@ fn walkers(engine: Engine, threads: usize) {
                 for (n, &id) in ids.iter().enumerate() {
                     let way = (n * 37 + step / 90 * 101) % 360;
                     let (s, c) = (way as f32).to_radians().sin_cos();
-                    bench.world.walk(id, v(2.5 * c, 0.0, 2.5 * s)).expect("walk");
+                    bench
+                        .world
+                        .walk(id, v(2.5 * c, 0.0, 2.5 * s))
+                        .expect("walk");
                 }
             }
             bench.step()
@@ -448,7 +468,11 @@ fn balls(engine: Engine, threads: usize) {
     let ids: Vec<Id> = (10..110).collect();
     let radius = 0.25;
     for (n, &id) in ids.iter().enumerate() {
-        let at = v((n % 10) as f32 * 1.3 - 40.0, radius, (n / 10) as f32 * 1.3 - 7.0);
+        let at = v(
+            (n % 10) as f32 * 1.3 - 40.0,
+            radius,
+            (n / 10) as f32 * 1.3 - 7.0,
+        );
         let weight = BodyType::Dynamic { mass: 2.0 };
         let mut ball = BodySpec::new(Shape::Sphere { radius }, weight, at);
         ball.velocity = v(8.0, 0.0, 1.0);

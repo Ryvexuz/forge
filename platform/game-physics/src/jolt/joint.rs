@@ -533,7 +533,7 @@ impl Jolt {
     fn held(&self, joint: &Joined) -> (f32, f32) {
         joint.made.as_ref().map_or((0.0, 0.0), |made| {
             let [push, twist] = self.jolt.held(made).map(|part| vector(vec3(part)));
-            let turned = self.origin(joint.a).map_or(Pose::IDENTITY, |at| at);
+            let turned = self.origin(joint.a).unwrap_or(Pose::IDENTITY);
             let lever = turned.rotation * joint.lever;
             (
                 push.length() / self.dt,

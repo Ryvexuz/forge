@@ -2,12 +2,11 @@
 //! never to, and each body's own are applied here, by Rapier's measure: the farthest point of the
 //! body moves slower than twice its sleep speed, for its time, and so does all that touches it.
 
-use super::{Jolt, Kind, vec3};
+use super::{Jolt, Kind, state_of, vec3};
 use crate::types::{BodySpec, Id};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use jolt_bridge::{BodyId, State};
-use std::collections::BTreeMap;
 
 /// A body turning faster than this, in radians per second, is not still.
 const SPINNING: f32 = std::f32::consts::FRAC_PI_2;
@@ -16,7 +15,7 @@ pub(crate) struct Sleep {
     speed: f32,
     after: f32,
     still: f32,
-    /// Jolt had it asleep after the last step.
+    /// It has slept through a step since it was last looked at.
     asleep: bool,
     centre: Vec3,
     turn: Quat,
@@ -80,30 +79,42 @@ impl Jolt {
     /// Puts to sleep every island of touching bodies of which all have been still long enough.
     pub(super) fn rest(&mut self, dt: f32) {
         let states = self.states();
-        let mut awake: BTreeMap<Id, usize> = BTreeMap::new();
+        // One that is woken in the very step after it was put to sleep has not slept, and may
+        // sleep again at once. One that stayed asleep has to be still for its time again.
+        for id in std::mem::take(&mut self.dozed) {
+            if state_of(&states, id).is_some_and(|state| state.active == 0) {
+                let entity = self.entities.get_mut(&id);
+                if let Some(sleep) = entity.and_then(|entity| entity.sleep.as_mut()) {
+                    sleep.asleep = true;
+                }
+            }
+        }
+        // By id, as the states are.
+        let mut awake: Vec<Id> = Vec::new();
         let mut bodies: Vec<(BodyId, bool)> = Vec::new();
         for (id, state) in states {
+            if state.active == 0 {
+                continue;
+            }
             let Some(entity) = self.entities.get_mut(&id) else {
                 continue;
             };
             let Some(body) = entity.body().filter(|_| entity.kind == Kind::Dynamic) else {
                 continue;
             };
-            if state.active == 0 {
-                if let Some(sleep) = &mut entity.sleep {
-                    sleep.asleep = true;
-                }
-                continue;
-            }
             let ready = entity.sleep.as_mut().is_some_and(|s| s.ready(&state, dt));
-            awake.insert(id, bodies.len());
+            awake.push(id);
             bodies.push((body, ready));
         }
+        if awake.is_empty() && self.joints.is_empty() {
+            return;
+        }
+        let at = |id: Id| awake.binary_search(&id).ok();
         let mut islands: Vec<usize> = (0..bodies.len()).collect();
         let touching = self.touching.iter().filter(|(_, sensor)| !**sensor);
         let joined = self.joints.values().filter_map(|j| Some((j.a?, j.b)));
         for (a, b) in touching.map(|(&pair, _)| pair).chain(joined) {
-            if let (Some(&a), Some(&b)) = (awake.get(&a), awake.get(&b)) {
+            if let (Some(a), Some(b)) = (at(a), at(b)) {
                 let (a, b) = (root(&mut islands, a), root(&mut islands, b));
                 islands[a.max(b)] = a.min(b);
             }
@@ -113,12 +124,13 @@ impl Jolt {
             let island = root(&mut islands, at);
             restless[island] |= !ready;
         }
-        let mut asleep: Vec<BodyId> = bodies
-            .iter()
-            .enumerate()
-            .filter(|&(at, _)| !restless[root(&mut islands, at)])
-            .map(|(_, &(body, _))| body)
-            .collect();
+        let mut asleep: Vec<BodyId> = Vec::new();
+        for (at, &(body, _)) in bodies.iter().enumerate() {
+            if !restless[root(&mut islands, at)] {
+                asleep.push(body);
+                self.dozed.push(awake[at]);
+            }
+        }
         // Jolt wakes what is joined to a body that is awake, so a kinematic one that is not
         // going anywhere sleeps too.
         let ends = self.joints.values();

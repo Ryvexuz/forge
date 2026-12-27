@@ -84,8 +84,6 @@ pub(crate) struct Entity {
     /// The shapes as characters meet them.
     outline: OnceLock<Outline>,
     sleep: Option<Sleep>,
-    /// How it moved before the last step.
-    before: State,
 }
 
 /// Where a body of parts is, and where each of its parts is within it.
@@ -132,7 +130,6 @@ impl Entity {
             swept: None,
             outline: OnceLock::new(),
             sleep: None,
-            before: State::default(),
         }
     }
 
@@ -185,9 +182,42 @@ pub(crate) struct Jolt {
     events: Vec<ContactEvent>,
     /// Those that can move, and the sensors: what a step has to look at.
     movers: BTreeSet<Id>,
+    /// Those of them that are moved by hand.
+    kinematics: BTreeSet<Id>,
+    /// The bodies of the movers, or nothing once that has changed.
+    roster: OnceLock<(Vec<Id>, Vec<BodyId>)>,
+    /// How the movers were when the last step began, and how they were when Jolt was done with
+    /// it, both by id. Looking through `entities` for each costs more than Jolt does.
+    before: Vec<(Id, State)>,
+    after: Vec<(Id, State)>,
+    /// Those that were put to sleep at the end of the last step.
+    dozed: Vec<Id>,
     sensors: BTreeSet<Id>,
     /// How many there are of fixed things made of triangles.
     surfaces: usize,
+}
+
+/// One of a list of states by id.
+fn state_of(states: &[(Id, State)], id: Id) -> Option<&State> {
+    let at = states.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+    Some(&states[at].1)
+}
+
+/// The middle of every part of a compound that lies `at` in its body, and half the thinnest way
+/// through the part. Nothing for any other shape.
+fn middles(shape: &Shape, scale: Vec3, at: Vec3) -> Result<Vec<(Vec3, f32)>, Error> {
+    let Shape::Compound(parts) = shape else {
+        return Ok(Vec::new());
+    };
+    let middle = |(place, turn, part): &(Vec3, Quat, Shape)| {
+        let place = Vec3::new(place.x * scale.x, place.y * scale.y, place.z * scale.z);
+        let part = build(part, scale, false)?;
+        // Where the part's own middle is: rubble has its points where it is, and no place.
+        let [low, high] = part.bounds([0.0; 3], [0.0, 0.0, 0.0, 1.0]).map(vec3);
+        let own = turn.rotate_vec((low + high) * 0.5);
+        Ok((at + place + own, thin(&part)))
+    };
+    parts.iter().map(middle).collect()
 }
 
 /// Half the thinnest way through a shape.
@@ -292,6 +322,11 @@ impl Jolt {
             removed: Vec::new(),
             events: Vec::new(),
             movers: BTreeSet::new(),
+            kinematics: BTreeSet::new(),
+            roster: OnceLock::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            dozed: Vec::new(),
             sensors: BTreeSet::new(),
             surfaces: 0,
         })
@@ -312,6 +347,10 @@ impl Jolt {
     fn insert(&mut self, id: Id, entity: Entity) {
         if entity.moves() {
             self.movers.insert(id);
+            self.roster = OnceLock::new();
+        }
+        if entity.kind == Kind::Kinematic {
+            self.kinematics.insert(id);
         }
         if entity.kind == Kind::Sensor {
             self.sensors.insert(id);
@@ -438,18 +477,8 @@ impl Jolt {
                 _ => None,
             };
         }
-        if let Shape::Compound(parts) = &spec.shape
-            && dynamic
-            && !spec.continuous
-        {
-            let scale = spec.transform.scale;
-            entity.middles = parts
-                .iter()
-                .map(|(place, _, part)| {
-                    let place = Vec3::new(place.x * scale.x, place.y * scale.y, place.z * scale.z);
-                    Ok((at + place, thin(&*build(part, scale, false)?)))
-                })
-                .collect::<Result<_, Error>>()?;
+        if dynamic && !spec.continuous {
+            entity.middles = middles(&spec.shape, spec.transform.scale, at)?;
         }
         if dynamic && !compound && !spec.continuous {
             entity.swept = Some((shape.clone(), thin(&shape)));
@@ -569,6 +598,8 @@ impl Jolt {
                 }
             }
         });
+        // The first part left stands for the whole.
+        self.roster = OnceLock::new();
         Ok(())
     }
 
@@ -615,7 +646,10 @@ impl Jolt {
         let Some(entity) = self.entities.remove(&id) else {
             return Err(Error::Unknown(id));
         };
-        self.movers.remove(&id);
+        if self.movers.remove(&id) {
+            self.roster = OnceLock::new();
+        }
+        self.kinematics.remove(&id);
         self.sensors.remove(&id);
         if entity.surface.is_some() {
             self.surfaces -= 1;
@@ -898,10 +932,14 @@ impl Jolt {
         if entity.parts.is_some() {
             return Err(Error::Invalid("scale of a body of parts"));
         }
+        let mut parts = Vec::new();
         let (shape, lift) = match (&entity.source, entity.body()) {
             (Some((source, at)), Some(_)) => {
                 let at = Vec3::new(at.x * scale.x, at.y * scale.y, at.z * scale.z);
                 let (shape, _) = Self::placed(source, scale, at, entity.kind, entity.centre, None)?;
+                if !entity.middles.is_empty() {
+                    parts = middles(source, scale, at)?;
+                }
                 (shape, 0.0)
             }
             _ => {
@@ -934,6 +972,7 @@ impl Jolt {
         if let Some(entity) = self.entities.get_mut(&id) {
             entity.scale = scale;
             entity.outline = OnceLock::new();
+            entity.middles = parts;
             if entity.swept.is_some() {
                 entity.swept = Some((shape.clone(), thin(&shape)));
             }
@@ -942,11 +981,11 @@ impl Jolt {
     }
 
     fn move_kinematics(&mut self, dt: f32) {
-        for id in &self.movers {
+        for id in &self.kinematics {
             let Some(entity) = self.entities.get_mut(id) else {
                 continue;
             };
-            let Some(body) = entity.body().filter(|_| entity.kind == Kind::Kinematic) else {
+            let Some(body) = entity.body() else {
                 continue;
             };
             if let Some((position, rotation)) = entity.target.take() {
@@ -974,16 +1013,17 @@ impl Jolt {
         }
     }
 
-    /// The state of every body that can move.
+    /// The state of every body that can move, by id.
     fn states(&self) -> Vec<(Id, State)> {
-        let (ids, bodies): (Vec<Id>, Vec<BodyId>) = self
-            .movers
-            .iter()
-            .filter_map(|&id| Some((id, self.entities.get(&id)?.body()?)))
-            .unzip();
+        let (ids, bodies) = self.roster.get_or_init(|| {
+            self.movers
+                .iter()
+                .filter_map(|&id| Some((id, self.entities.get(&id)?.body()?)))
+                .unzip()
+        });
         let mut states = Vec::new();
-        self.jolt.states(&bodies, &mut states);
-        ids.into_iter().zip(states).collect()
+        self.jolt.states(bodies, &mut states);
+        ids.iter().copied().zip(states).collect()
     }
 
     pub(crate) fn step(&mut self, dt: f32) -> Result<(), Error> {
@@ -998,17 +1038,14 @@ impl Jolt {
         self.move_kinematics(dt);
         crate::character::step_characters(self, dt);
         crate::vehicle::step_vehicles(self, dt);
-        for (id, state) in self.states() {
-            if let Some(entity) = self.entities.get_mut(&id) {
-                entity.before = state;
-            }
-        }
+        self.before = self.states();
         let full = self.jolt.step(dt);
         // Jolt integrates them towards their place and misses it by a rounding, which what is
         // kept of a world cannot hold.
         for (body, position, rotation) in self.arrivals.drain(..) {
             self.jolt.place(body, position, rotation);
         }
+        self.after = self.states();
         self.note_contacts(dt);
         self.hold_back();
         crate::character::character_contacts(self);
@@ -1040,18 +1077,12 @@ impl Jolt {
 
     /// Whether something is moving, so that Jolt reports what it touches.
     fn awake(&self, id: Id) -> bool {
-        self.entities.get(&id).is_some_and(|entity| {
-            entity.moves()
-                && entity
-                    .body()
-                    .is_some_and(|b| self.jolt.state(b).active != 0)
-        })
+        state_of(&self.after, id).is_some_and(|state| state.active != 0)
     }
 
     /// How fast a body moved at a point before the step.
     fn moved_at(&self, id: Id, point: Vec3) -> Vec3 {
-        self.entities.get(&id).map_or(Vec3::ZERO, |entity| {
-            let before = &entity.before;
+        state_of(&self.before, id).map_or(Vec3::ZERO, |before| {
             let spin = vec3(before.spin);
             vec3(before.velocity) + spin.cross(point - vec3(before.centre))
         })
@@ -1134,9 +1165,11 @@ impl Jolt {
         }
         // What was not seen has parted, unless both sleep or are fixed: Jolt does not look at
         // those.
+        let stirring = self.after.iter().any(|(_, state)| state.active != 0);
         let parted: Vec<(Id, Id)> = self
             .touching
             .iter()
+            .filter(|_| stirring)
             .filter(|&(&(a, b), &sensor)| {
                 // What characters touch is for `character_contacts` to say.
                 let ours = self.characters.contains_key(&a) || self.characters.contains_key(&b);
@@ -1220,7 +1253,7 @@ impl Jolt {
     /// back along its way, as on Rapier.
     fn hold_back(&mut self) {
         let mut moves = Vec::new();
-        for &id in &self.movers {
+        for &(id, now) in self.after.iter().filter(|(_, state)| state.active != 0) {
             let Some(entity) = self.entities.get(&id) else {
                 continue;
             };
@@ -1230,11 +1263,9 @@ impl Jolt {
             if self.surfaces == 0 && entity.middles.is_empty() && entity.swept.is_none() {
                 continue;
             }
-            let now = self.jolt.state(body);
-            if now.active == 0 {
+            let Some(&before) = state_of(&self.before, id) else {
                 continue;
-            }
-            let before = entity.before;
+            };
             let filter = Filter {
                 ignore: &[],
                 layers: self.config.layers.row(entity.layer),
