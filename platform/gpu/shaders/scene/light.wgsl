@@ -567,8 +567,7 @@ struct Gaps {
     sun: f32,           // share of the sun that small things leave
     lamps: f32,         // the same for all lamps together that have no shadow maps
     own: bool,          // whether what passes have found belongs to this place
-    at: vec2<f32>,      // where in the pictures with a pixel for four, or the first texel of `share`
-    share: vec4<f32>,   // of each texel around, or nothing where all four are as good
+    at: vec2<f32>,      // where that is
 };
 
 // And the light nearby.
@@ -578,11 +577,12 @@ struct Nearby {
     wide: f32,          // how much of the view what it leans to takes up, 1 for a quarter of all there is
 };
 
-// Blends the four texels around, those alone that are as far away as this, so that nothing bleeds across edges
-// (Kopf 2007). Texels that say of themselves that they are of little use, see nearby.wgsl, count where there is no
-// other. Where none fits it takes the one that comes closest.
+// Blends the four texels around where all of them are as far away as this. At edges it blends the two next to each
+// other that fit best, so that nothing bleeds across them (Kopf 2007) and one look at each picture is still enough.
+// Texels that say of themselves that they are of little use, see nearby.wgsl, count where there is no other. Where
+// none fits it takes the one that comes closest.
 fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
-    var out = Gaps(1.0, 1.0, 1.0, true, vec2<f32>(0.0), vec4<f32>(0.0));
+    var out = Gaps(1.0, 1.0, 1.0, true, vec2<f32>(0.0));
     let shut = g.finish.y > 0.0;
     if (!shut && !is_bounced()) {
         return out;
@@ -604,36 +604,34 @@ fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
         let other = 1.0 - part;
         let near = vec4<f32>(other.x, part.x, part.x, other.x) * vec4<f32>(part.y, part.y, other.y, other.y);
         let use_of = select(vec4<f32>(0.02), vec4<f32>(1.0), there > vec4<f32>(0.0));
-        out.share = select(vec4<f32>(0.0), (near + 0.01) * use_of, gaps <= vec4<f32>(1.0));
+        var share = select(vec4<f32>(0.0), (near + 0.01) * use_of, gaps <= vec4<f32>(1.0));
         if (least > 1.0) {
-            out.share = select(vec4<f32>(0.0), vec4<f32>(1.0), gaps == vec4<f32>(least));
+            share = select(vec4<f32>(0.0), vec4<f32>(1.0), gaps == vec4<f32>(least));
         }
-        out.share = out.share / dot(out.share, vec4<f32>(1.0));
-        out.at = floor(clip.xy * 0.5 - 0.5);
+        // Left, right, bottom and top.
+        let pairs = share.xyxw + share.wzyz;
+        let best = max(max(pairs.x, pairs.y), max(pairs.z, pairs.w));
+        var to = vec2<f32>(0.0);
+        if (pairs.x == best) {
+            to = vec2<f32>(0.0, share.x / best);
+        } else if (pairs.y == best) {
+            to = vec2<f32>(1.0, share.y / best);
+        } else if (pairs.z == best) {
+            to = vec2<f32>(share.y / best, 1.0);
+        } else {
+            to = vec2<f32>(share.z / best, 0.0);
+        }
+        out.at = (floor(clip.xy * 0.5 - 0.5) + 0.5 + to) / size;
     }
     // Leaves often have only pixels next to them that are a little nearer or further. Those will do.
     out.own = lacks(UNSEEN) || least < 6.0;
     if (shut) {
-        let found = blended(occlusion, out);
+        let found = textureSampleLevel(occlusion, clamped, out.at, 0.0);
         out.open = mix(1.0, found.r, g.finish.y);
         out.sun = found.b;
         out.lamps = found.a;
     }
     return out;
-}
-
-// What one of the pictures with a pixel for four has here.
-fn blended(picture: texture_2d<f32>, gaps: Gaps) -> vec4<f32> {
-    if (all(gaps.share == vec4<f32>(0.0))) {
-        return textureSampleLevel(picture, clamped, gaps.at, 0.0);
-    }
-    let last = vec2<i32>(textureDimensions(picture)) - 1;
-    let low = max(vec2<i32>(gaps.at), vec2<i32>(0));
-    let high = min(vec2<i32>(gaps.at) + 1, last);
-    return textureLoad(picture, vec2<i32>(low.x, high.y), 0) * gaps.share.x
-        + textureLoad(picture, high, 0) * gaps.share.y
-        + textureLoad(picture, vec2<i32>(high.x, low.y), 0) * gaps.share.z
-        + textureLoad(picture, low, 0) * gaps.share.w;
 }
 
 // The light nearby on a surface that faces `face`. Where what a pass has found does not belong to this place it
@@ -649,9 +647,9 @@ fn nearby(gaps: Gaps, pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>) -> Nearb
         out.light = vec4<f32>(found.light.rgb / max(1.0 + dot(out.lean, face), 0.1), found.light.w);
         return out;
     }
-    out.light = blended(near_light, gaps);
+    out.light = textureSampleLevel(near_light, clamped, gaps.at, 0.0);
     // What is longer than one says how narrow the source is.
-    let lean = blended(near_lean, gaps).xyz;
+    let lean = textureSampleLevel(near_lean, clamped, gaps.at, 0.0).xyz;
     let long = max(length(lean), 1.0);
     out.lean = lean / long;
     out.wide = clamp(2.0 - long, 0.0, 1.0);
