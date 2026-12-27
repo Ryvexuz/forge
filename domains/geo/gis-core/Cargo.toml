@@ -8,6 +8,7 @@ description = "Projections (WGS84, WebMercator, UTM), Vincenty geodesics, ASCII 
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
+threads = { path = "../../../core/threads" }
 
 [dev-dependencies]
 

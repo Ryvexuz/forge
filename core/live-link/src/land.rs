@@ -16,6 +16,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -678,11 +679,10 @@ impl Land {
         path: &Path,
         tiles: usize,
         layers: usize,
-        threads: usize,
         fill: impl Fn(usize, usize, &mut PointOf<'_>) + Sync,
     ) -> Result<Self, String> {
         let last = tiles * TILE;
-        Self::build_tiles(path, tiles, layers, threads, |id| {
+        Self::build_tiles(path, tiles, layers, |id| {
             let mut tile = LandTile {
                 shares: vec![0; POINTS * layers],
                 holes: vec![0; POINTS],
@@ -719,11 +719,10 @@ impl Land {
     pub fn with_heights(
         &self,
         path: &Path,
-        threads: usize,
         height: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Result<Self, String> {
         let last = self.cells();
-        Self::build_tiles(path, self.tiles, self.layers, threads, |id| {
+        Self::build_tiles(path, self.tiles, self.layers, |id| {
             let mut tile = LandTile::clone(&*self.tile(id)?);
             for (i, to) in tile.heights.iter_mut().enumerate() {
                 let [column, row] = point_of(id, i).map(|at| at.min(last));
@@ -742,7 +741,6 @@ impl Land {
         path: &Path,
         tiles: usize,
         layers: usize,
-        threads: usize,
         first: impl Fn(TileId) -> Result<LandTile, String> + Sync,
     ) -> Result<Self, String> {
         check_size(tiles, layers)?;
@@ -785,32 +783,19 @@ impl Land {
                     row: i / side,
                 })
                 .collect();
-            for ids in ids.chunks(threads.max(1) * 8) {
-                let share = ids.len().div_ceil(threads.max(1));
-                let done: Vec<Result<Vec<_>, String>> = std::thread::scope(|scope| {
-                    let parts: Vec<_> = ids
-                        .chunks(share)
-                        .map(|ids| {
-                            let (make, before) = (&make, before.as_ref());
-                            scope.spawn(move || {
-                                (ids.iter())
-                                    .map(|id| {
-                                        let tile = make(*id, before)?;
-                                        Ok((encode(&tile, layers), tile.span(), is_painted(&tile)))
-                                    })
-                                    .collect()
-                            })
-                        })
-                        .collect();
-                    let broken = || Err("a tile could not be made".to_owned());
-                    (parts.into_iter())
-                        .map(|part| part.join().unwrap_or_else(|_| broken()))
-                        .collect()
+            // Only so many at once, so that they need not all be in memory.
+            for ids in ids.chunks(64) {
+                let done = threads::each(ids.len(), |i| {
+                    let made = || {
+                        let tile = make(ids[i], before.as_ref())?;
+                        Ok((encode(&tile, layers), tile.span(), is_painted(&tile)))
+                    };
+                    let broken = |_| Err("a tile could not be made".to_owned());
+                    catch_unwind(AssertUnwindSafe(made)).unwrap_or_else(broken)
                 });
-                for part in done {
-                    for (bytes, span, painted) in part? {
-                        out.put(&bytes, span, painted)?;
-                    }
+                for tile in done {
+                    let (bytes, span, painted) = tile?;
+                    out.put(&bytes, span, painted)?;
                 }
             }
         }
@@ -1328,7 +1313,7 @@ mod tests {
     fn a_file_gives_back_what_was_put_in_at_every_level() {
         let folder = Folder::new("build");
         // Eleven tiles, so that the second level ends in the middle of one.
-        let land = Land::build(&folder.file("a.land"), 11, 3, 4, fill).unwrap();
+        let land = Land::build(&folder.file("a.land"), 11, 3, fill).unwrap();
         assert_eq!((land.levels(), land.cells()), (2, 1408));
         let whole = 0..=1408;
         let all = land.patch(Rect {
@@ -1377,7 +1362,7 @@ mod tests {
     #[test]
     fn changes_reach_every_level_and_the_file() {
         let folder = Folder::new("change");
-        let land = Land::build(&folder.file("a.land"), 20, 2, 4, |x, z, to| {
+        let land = Land::build(&folder.file("a.land"), 20, 2, |x, z, to| {
             *to.height = hill(x, z);
         });
         let before = land.unwrap();
@@ -1414,7 +1399,7 @@ mod tests {
                     .then(|| 5.0 + ((z - rows.start()) * wide + x - columns.start()) as f32)
             })
         };
-        let at_once = Land::build(&folder.file("b.land"), 20, 2, 4, |x, z, to| {
+        let at_once = Land::build(&folder.file("b.land"), 20, 2, |x, z, to| {
             *to.height = hill(x, z);
             if let Some(more) = moved(x, z) {
                 *to.height += more;
@@ -1445,7 +1430,7 @@ mod tests {
     #[test]
     fn layers_come_and_go() {
         let folder = Folder::new("layers");
-        let mut land = Land::build(&folder.file("a.land"), 2, 3, 2, fill).unwrap();
+        let mut land = Land::build(&folder.file("a.land"), 2, 3, fill).unwrap();
         land.change_layers(2, |old, new| {
             new.copy_from_slice(&[old[0], old[1] + old[2]]);
         })
@@ -1469,7 +1454,7 @@ mod tests {
     fn damaged_files_are_refused() {
         let folder = Folder::new("damaged");
         let path = folder.file("a.land");
-        Land::build(&path, 2, 3, 1, fill).unwrap();
+        Land::build(&path, 2, 3, fill).unwrap();
         let good = std::fs::read(&path).unwrap();
         for length in [0, 7, 31, 40, good.len() - 1] {
             std::fs::write(&path, &good[..length]).unwrap();

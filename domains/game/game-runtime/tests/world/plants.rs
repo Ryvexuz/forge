@@ -42,7 +42,7 @@ pub fn wood_level(folder: &Folder, wide: bool, walker: &str) -> std::path::PathB
     let mut ground = format!("terrain\n  size {SIDE}\n");
     if wide {
         let path = folder.0.join("wide.land");
-        Land::build(&path, 2, 1, 2, |_, _, _| {}).unwrap();
+        Land::build(&path, 2, 1, |_, _, _| {}).unwrap();
         assets.push(("wide", "wide.land"));
         ground += "  file wide\n";
     }

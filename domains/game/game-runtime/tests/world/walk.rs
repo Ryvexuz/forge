@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, NetSettings, Project, STEP};
 use game_script::{GameHost as _, NavHost as _, Walking};
+use threads::Pool;
 
 use crate::net::{self, Table, no_line};
 use crate::support::{Folder, position, start, step, wait};
@@ -117,9 +118,9 @@ impl Case {
         start(&self.level)
     }
 
-    fn start_with(&self, walk_threads: usize) -> Game {
+    fn start_with(&self, threads: usize) -> Game {
         let options = GameOptions {
-            walk_threads,
+            pool: Pool::new(threads),
             ..GameOptions::default()
         };
         Game::new(Project::open(&self.level).unwrap(), options).unwrap()

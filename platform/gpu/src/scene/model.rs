@@ -479,6 +479,7 @@ impl Model {
 
     /// Decodes the pictures that a material uses.
     fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Arc<Decoded>>>, String> {
+        profiler::zone!("unpack pictures");
         let mut wanted = vec![false; document.images.len()];
         for part in &self.parts {
             let maps = maps_of(&self.materials[part.material]);
@@ -487,33 +488,18 @@ impl Model {
             }
         }
         let jobs: Vec<usize> = (0..wanted.len()).filter(|&i| wanted[i]).collect();
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || {
-            let mut done = Vec::new();
-            while let Some(&i) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                let image = &document.images[i];
-                let picture = decoded(&image.data);
+        let pictures = threads::each(jobs.len(), |at| {
+            let image = &document.images[jobs[at]];
+            decoded(&image.data).map_err(|e| {
                 let name = image.name.as_deref().or(image.uri.as_deref()).unwrap_or("");
-                done.push((i, picture.map_err(|e| format!("image {i} {name}: {e}"))));
-            }
-            done
-        };
+                format!("image {} {name}: {e}", jobs[at])
+            })
+        });
         let mut out: Vec<Option<Arc<Decoded>>> = vec![None; wanted.len()];
-        std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..workers.min(jobs.len()))
-                .map(|_| scope.spawn(work))
-                .collect();
-            for thread in threads {
-                let done = thread
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                for (i, picture) in done {
-                    out[i] = Some(picture?);
-                }
-            }
-            Ok(out)
-        })
+        for (i, picture) in jobs.into_iter().zip(pictures) {
+            out[i] = Some(picture?);
+        }
+        Ok(out)
     }
 }
 

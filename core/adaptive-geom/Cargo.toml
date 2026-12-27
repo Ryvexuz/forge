@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 meshopt = { workspace = true }
+threads = { path = "../threads" }
 
 [lints]
 workspace = true

@@ -395,7 +395,7 @@ impl SurfaceIndex {
 
     /// Samples [`SurfaceIndex::drop_cutter_tip_z`] over a row-major grid of `ys.len()`
     /// rows by `xs.len()` columns using at most `workers.max(1)` worker threads (never more
-    /// than [`MAX_SURFACING_WORKERS`]) via `std::thread::scope`.
+    /// than [`MAX_SURFACING_WORKERS`]) in the shared pool.
     ///
     /// Element `j * xs.len() + i` holds the drop-cutter tip Z at `(xs[i], ys[j])`.
     /// Output is bit-for-bit identical for any `workers` value (`0` is treated as `1`).
@@ -884,8 +884,8 @@ where
     }
 }
 
-/// Samples an `nx x ny` row-major grid (`index = j * nx + i`) by row bands using
-/// `std::thread::scope` with [`effective_surfacing_workers`] threads.
+/// Samples an `nx x ny` row-major grid (`index = j * nx + i`) in
+/// [`effective_surfacing_workers`] bands of rows.
 ///
 /// Output is bit-for-bit identical regardless of `workers` (`0` is treated as `1`).
 fn sample_grid_by_rows<T, F>(nx: usize, ny: usize, workers: usize, eval: F) -> Vec<T>
@@ -908,7 +908,7 @@ where
 
     let rows_per_chunk = ny.div_ceil(effective_workers);
     let eval_ref = &eval;
-    std::thread::scope(|scope| {
+    threads::scope(|scope| {
         let mut chunks = grid.chunks_mut(rows_per_chunk * nx).enumerate();
         let first = chunks.next();
         for (chunk_idx, chunk) in chunks {
@@ -1173,7 +1173,7 @@ fn raster_runs_within(
         fill_raster_pass_chunk(index, r, xs_ref, &mut passes);
     } else {
         let rows_per_chunk = passes.len().div_ceil(effective_workers);
-        std::thread::scope(|scope| {
+        threads::scope(|scope| {
             let mut chunks = passes.chunks_mut(rows_per_chunk);
             let first = chunks.next();
             for chunk in chunks {
@@ -2194,12 +2194,18 @@ mod tests {
     fn grid_sampling_never_spawns_more_than_the_thread_cap() {
         let rows = MAX_SURFACING_WORKERS * 8;
         let ids = std::sync::Mutex::new(std::collections::HashSet::new());
-        let grid = sample_grid_by_rows(1, rows, usize::MAX, |_, j| {
-            ids.lock().unwrap().insert(std::thread::current().id());
-            j
+        // Twice as many threads as are allowed would like to help, and each row leaves them time to.
+        let pool = threads::Pool::new(MAX_SURFACING_WORKERS * 2);
+        let grid = pool.run(|| {
+            sample_grid_by_rows(1, rows, usize::MAX, |_, j| {
+                ids.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                j
+            })
         });
         assert_eq!(grid, (0..rows).collect::<Vec<_>>());
-        assert_eq!(ids.into_inner().unwrap().len(), MAX_SURFACING_WORKERS);
+        let used = ids.into_inner().unwrap().len();
+        assert!((2..=MAX_SURFACING_WORKERS).contains(&used), "{used}");
     }
 
     /// Mesh extruded from a 1D height profile `(u, z)`: `u` runs along X (or along Y

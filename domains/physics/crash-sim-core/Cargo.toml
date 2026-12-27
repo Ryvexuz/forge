@@ -8,6 +8,7 @@ rust-version.workspace = true
 foundation = { path = "../../../core/foundation" }
 libm = { workspace = true }
 numerics = { path = "../../../core/numerics" }
+threads = { path = "../../../core/threads" }
 
 [lints]
 workspace = true

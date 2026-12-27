@@ -9,6 +9,7 @@ brush-engine = { path = "../brush-engine" }
 gpu = { path = "../../../platform/gpu" }
 bytemuck = { workspace = true }
 pollster = { workspace = true }
+threads = { path = "../../../core/threads" }
 wgpu = { workspace = true }
 
 [lints]

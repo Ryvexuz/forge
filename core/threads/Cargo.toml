@@ -1,0 +1,15 @@
+[package]
+name = "threads"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The threads that compute: one shared pool for what a frame waits for, a small one beside it for what may take longer, and graphs of tasks."
+
+[dependencies]
+# How many cores there are, not how many threads they run. `faer` brings it along anyway.
+num_cpus = "1.17"
+rayon = "1.12"
+
+[lints]
+workspace = true

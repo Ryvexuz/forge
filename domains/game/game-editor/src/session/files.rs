@@ -113,7 +113,7 @@ impl Files {
         for _ in 0..(cores / 2).clamp(1, 4) {
             let (root, queue, results) = (root.clone(), queue.clone(), results.clone());
             // They end when `Files` is dropped, because that closes the queue.
-            std::thread::spawn(move || {
+            let thread = threads::spawn_beside("project files", move || {
                 loop {
                     let next = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
                     let Ok(job) = next else { return };
@@ -122,6 +122,7 @@ impl Files {
                     }
                 }
             });
+            thread.expect("a thread for files");
         }
         Self {
             root,

@@ -26,6 +26,7 @@ use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, GroundLayer,
     ResolvedEntity, Shape,
 };
+use threads::Pool;
 
 use super::assets::Assets;
 use super::bank::MAX_PARAMS;
@@ -135,6 +136,8 @@ pub struct World {
     pub(super) minds: Minds,
     pub(super) files: Arc<Files>,
     pub(super) crew: Arc<Crew>,
+    /// For what a step waits for.
+    pub(super) pool: Pool,
     /// What scripts are still to hear about things that broke.
     pub(super) breaks: Vec<(EntityId, BreakEvent)>,
     /// What they are still to hear about joints that gave way.
@@ -167,8 +170,8 @@ pub(super) struct Setup {
     pub smooth: bool,
     /// For what a sound leaves to chance.
     pub seed: u64,
-    /// Threads that work on navigation. The game is the same with any number.
-    pub walk_threads: usize,
+    /// Who computes. The game is the same with any number of threads.
+    pub pool: Pool,
     pub meet: Meet,
     pub spoken: Spoken,
 }
@@ -185,7 +188,7 @@ impl World {
             crew,
             smooth,
             seed,
-            walk_threads,
+            pool,
             meet,
             spoken,
         } = setup;
@@ -193,15 +196,17 @@ impl World {
             bodies: Bodies::new(
                 Vec3::from_array(level.document.world.gravity),
                 level.map.crowd,
+                pool.clone(),
             )?,
             assets: Assets::new(files.clone(), crew.clone(), &level),
             stream: Stream::new(&level.document, smooth),
             solid: None,
             far: Far::new(level.document.world.parts, &level.map),
-            walk: Walk::new(&level.document, walk_threads),
+            walk: Walk::new(&level.document, pool.clone()),
             minds: Minds::new(seed),
             files,
             crew,
+            pool,
             level,
             entered: 0,
             entities: Entities::default(),
@@ -254,6 +259,7 @@ impl World {
 
     /// Particles go on by one step.
     pub(super) fn step_effects(&mut self) {
+        profiler::zone!("particles");
         let air = effects::air(&self.level.document.world);
         (self.effects).step(STEP as f32, &self.entities, &self.bodies, &air);
     }
@@ -264,12 +270,13 @@ impl World {
         self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
-        self.walk = Walk::new(&level.document, self.walk.threads());
+        self.walk = Walk::new(&level.document, self.pool.clone());
         self.minds.restart();
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(
             Vec3::from_array(level.document.world.gravity),
             level.map.crowd,
+            self.pool.clone(),
         )?;
         self.level = level;
         if self.level.instead() != self.files.instead() {
@@ -817,6 +824,7 @@ impl World {
 
     /// Moves everything by one step and returns what began or stopped touching.
     pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+        profiler::zone!("physics");
         self.mend_joints();
         self.mend_vehicles();
         let contacts = self.bodies.step(STEP as f32)?;

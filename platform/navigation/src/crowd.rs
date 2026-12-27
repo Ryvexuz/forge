@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use foundation::vec::{Vec2, Vec3};
+use threads::Pool;
 
 use crate::geom::{closest_on_segment, flat, flat_distance, side};
 use crate::mesh::NavMesh;
@@ -15,7 +16,6 @@ use crate::orca::{Line, neighbor_line, solve, wall_line};
 use crate::path::{Hop, NavPoint, Path, PathPoint, Step};
 use crate::query::Search;
 use crate::types::{Error, Filter, usable_point};
-use crate::workers::Workers;
 
 /// Polygons ahead that steering looks at.
 const LOOK_AHEAD: usize = 32;
@@ -48,7 +48,7 @@ struct Begun {
     goal: NavPoint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CrowdSettings {
     /// Neighbours each agent avoids, the closest first.
     pub max_neighbors: usize,
@@ -65,7 +65,7 @@ pub struct CrowdSettings {
     /// fast the computer is.
     pub search_nodes_per_step: usize,
     /// The result does not depend on it.
-    pub threads: usize,
+    pub pool: Pool,
 }
 
 impl Default for CrowdSettings {
@@ -76,7 +76,7 @@ impl Default for CrowdSettings {
             wall_horizon: 0.25,
             paths_per_step: 64,
             search_nodes_per_step: 2048,
-            threads: 1,
+            pool: Pool::one(),
         }
     }
 }
@@ -300,7 +300,6 @@ pub struct Crowd {
     begun: BTreeMap<u64, Begun>,
     /// Memory of finished searches.
     spare: Vec<Search>,
-    workers: Workers,
 }
 
 impl Crowd {
@@ -312,7 +311,6 @@ impl Crowd {
             steps: 0,
             begun: BTreeMap::new(),
             spare: Vec::new(),
-            workers: Workers::new(settings.threads),
         }
     }
 
@@ -584,6 +582,7 @@ impl Crowd {
 
     /// Works out the wanted velocity of every agent for the next `dt` seconds.
     pub fn step(&mut self, surfaces: &[NavMesh], dt: f32) {
+        profiler::zone!("crowd");
         if !(dt > 0.0 && dt <= 1.0) {
             return;
         }
@@ -591,8 +590,8 @@ impl Crowd {
         let step = self.steps;
         self.follow_leaders();
 
-        let settings = self.settings;
-        self.workers.for_each(&mut self.agents, 32, |agent| {
+        let settings = self.settings.clone();
+        settings.pool.change(&mut self.agents, 32, |agent| {
             match surfaces.get(agent.params.surface) {
                 Some(mesh) => locate(agent, mesh, step),
                 None => {
@@ -604,7 +603,7 @@ impl Crowd {
 
         self.plan(surfaces);
 
-        self.workers.for_each(&mut self.agents, 32, |agent| {
+        settings.pool.change(&mut self.agents, 32, |agent| {
             if let Some(mesh) = surfaces.get(agent.params.surface) {
                 steer(agent, mesh, &settings, dt, step);
             }
@@ -612,7 +611,7 @@ impl Crowd {
 
         let neighborhood = self.neighborhood();
         let mut numbered: Vec<(usize, &mut Agent)> = self.agents.iter_mut().enumerate().collect();
-        self.workers.for_each(&mut numbered, 32, |(index, agent)| {
+        settings.pool.change(&mut numbered, 32, |(index, agent)| {
             avoid(*index, agent, &neighborhood, &settings, dt, step);
         });
         self.part(&neighborhood, dt);
@@ -662,6 +661,7 @@ impl Crowd {
     /// Runs the path searches whose turn it is, longest waiting first, until
     /// they have looked at as much as one step allows.
     fn plan(&mut self, surfaces: &[NavMesh]) {
+        profiler::zone!("ways");
         let agents = &self.agents;
         self.begun.retain(|id, _| {
             agents
@@ -687,7 +687,7 @@ impl Crowd {
                 .iter()
                 .map(|&(_, index)| (index, self.take_search(index, surfaces)))
                 .collect();
-            let done = self.workers.map_owned(jobs, |(index, begun)| {
+            let done = self.settings.pool.map(jobs, |(index, begun)| {
                 let Some(mut begun) = begun else {
                     return (index, None, 0, None);
                 };

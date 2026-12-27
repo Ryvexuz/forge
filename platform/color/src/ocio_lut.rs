@@ -4,7 +4,9 @@
 //! `desktop-studio`, and `game` crates share identical ACES 2.0 display transforms on CPU and GPU.
 
 use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use threads::Pool;
 
 use crate::boundary::{BoundaryError, MAX_BUFFER_PIXELS, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH};
 use crate::linear::srgb_to_linear_f32;
@@ -510,41 +512,17 @@ impl OcioStaticCpuProcessor {
             .min(height as usize);
         let rows_per_chunk = (height as usize).div_ceil(threads);
 
-        let mut first_err: Option<OcioNativeError> = None;
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            let mut remaining = pixels;
-            let mut row_start = 0_u32;
-            while !remaining.is_empty() {
-                let rows = (rows_per_chunk as u32).min(height - row_start);
-                let elems = (rows as usize) * (width as usize);
-                let (chunk, rest) = remaining.split_at_mut(elems);
-                remaining = rest;
-                row_start += rows;
-                handles.push(scope.spawn(move || self.apply_rgba_f32(width, rows, chunk)));
-            }
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(OcioNativeError::Internal(
-                                "OCIO parallel worker thread panicked".to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
+        let chunks = pixels.chunks_mut(rows_per_chunk * width as usize);
+        let done = Pool::shared().map(chunks.collect(), |chunk| {
+            let rows = (chunk.len() / width as usize) as u32;
+            let apply = AssertUnwindSafe(|| self.apply_rgba_f32(width, rows, chunk));
+            catch_unwind(apply).unwrap_or_else(|_| {
+                Err(OcioNativeError::Internal(
+                    "OCIO parallel worker thread panicked".to_string(),
+                ))
+            })
         });
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
+        done.into_iter().collect()
     }
 
     /// Non-mutating helper returning a transformed copy of `src` (`RGBA32F`).

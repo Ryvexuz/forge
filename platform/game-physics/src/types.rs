@@ -6,6 +6,7 @@ use std::sync::Arc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use threads::Pool;
 
 use crate::mesh::Mesh;
 
@@ -584,8 +585,8 @@ pub struct Muscle {
 pub struct Config {
     pub gravity: Vec3,
     pub layers: LayerMatrix,
-    /// Solver threads. The result is the same for any number.
-    pub threads: usize,
+    /// Who solves. The result is the same for any number of threads.
+    pub pool: Pool,
     /// Solver substeps: more is stiffer and slower.
     pub solver_iterations: usize,
     /// Bodies that there is room for from the start. There can be more, but making room for them
@@ -598,7 +599,7 @@ impl Default for Config {
         Self {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             layers: LayerMatrix::default(),
-            threads: 1,
+            pool: Pool::one(),
             solver_iterations: 4,
             room: 0,
         }

@@ -162,7 +162,7 @@ fn a_car_brakes_badly_on_ice() {
 fn large_ground_is_like_its_layers_too() {
     let folder = Folder::new("touch-wide");
     let path = folder.0.join("wide.land");
-    let made = Land::build(&path, 4, 2, 2, |column, _, to| {
+    let made = Land::build(&path, 4, 2, |column, _, to| {
         if column > 256 {
             to.shares.copy_from_slice(&[0, 255]);
         }

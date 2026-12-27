@@ -35,6 +35,7 @@ end
 "#;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    threads::for_frames();
     println!("{ENTITIES} scripted entities, {FRAMES} frames of one step each");
     let kinds = [
         ("spinning", SPIN, "collider sphere 0.4 sensor"),

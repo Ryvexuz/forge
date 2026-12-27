@@ -13,7 +13,6 @@ use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, MAX_COORDINATE,
     Volume, usable_point,
 };
-use crate::workers::Workers;
 
 /// The most tiles one triangle may lie over.
 const MAX_TILES_PER_TRIANGLE: i64 = 1 << 16;
@@ -190,6 +189,7 @@ pub struct TileJob {
 impl TileJob {
     /// The slow part, on whatever thread has time.
     pub fn build(self) -> BuiltTile {
+        profiler::zone!("walkable tile");
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
         let data = build_tile(
             self.coord,
@@ -236,7 +236,6 @@ pub struct NavMesh {
     pub(crate) poly_links: HashMap<PolyRef, Vec<LinkEnd>>,
     revision: u64,
     pub(crate) regions: crate::regions::Cache,
-    workers: Workers,
 }
 
 impl NavMesh {
@@ -244,8 +243,8 @@ impl NavMesh {
         check(&shape, &settings)?;
         Ok(Self {
             shape,
-            settings,
             grid: Grid::new(&shape, &settings),
+            settings,
             sources: BTreeMap::new(),
             tile_sources: BTreeMap::new(),
             volumes: BTreeMap::new(),
@@ -258,7 +257,6 @@ impl NavMesh {
             poly_links: HashMap::new(),
             revision: 0,
             regions: Default::default(),
-            workers: Workers::new(settings.threads),
         })
     }
 
@@ -266,8 +264,8 @@ impl NavMesh {
         self.shape
     }
 
-    pub fn settings(&self) -> BuildSettings {
-        self.settings
+    pub fn settings(&self) -> &BuildSettings {
+        &self.settings
     }
 
     /// Rises with every change of the tiles or the links.
@@ -427,13 +425,13 @@ impl NavMesh {
         let mut report = BuildReport::default();
         let mut left = limit;
         // Built in blocks, so that the input of a large world is not all held at once.
-        let block = 64 * self.workers.threads();
+        let block = 64 * self.settings.pool.size();
         while left > 0 && self.dirty.iter().any(|at| !self.building.contains(at)) {
             let take = left.min(block);
             left -= take;
             let (jobs, checked) = self.take_jobs(take, &[]);
             report.add(checked);
-            let built = self.workers.map_owned(jobs, TileJob::build);
+            let built = self.settings.pool.map(jobs, TileJob::build);
             report.add(self.install_built(built));
         }
         report
@@ -482,7 +480,7 @@ impl NavMesh {
                 coord,
                 hash,
                 grid: self.grid,
-                settings: self.settings,
+                settings: self.settings.clone(),
                 triangles: self.triangles(coord),
                 volumes,
             });
@@ -491,13 +489,14 @@ impl NavMesh {
         (jobs, report)
     }
 
-    /// Builds jobs on the mesh's own threads, for when waiting is fine.
+    /// Builds jobs in the mesh's pool, for when waiting is fine.
     pub fn build_jobs(&self, jobs: Vec<TileJob>) -> Vec<BuiltTile> {
-        self.workers.map_owned(jobs, TileJob::build)
+        self.settings.pool.map(jobs, TileJob::build)
     }
 
     /// Puts built tiles into the mesh.
     pub fn install_built(&mut self, built: Vec<BuiltTile>) -> BuildReport {
+        profiler::zone!("join walkable tiles");
         let mut report = BuildReport::default();
         let mut changed = BTreeSet::new();
         for BuiltTile { coord, hash, data } in built {

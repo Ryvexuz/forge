@@ -10,13 +10,14 @@ use destruction_kit::{
 use foundation::quat::Quat;
 use game_physics::{BodySpec, BodyType, Config, Id, Shape, World};
 use std::sync::Arc;
+use threads::Pool;
 
 const DT: f32 = 1.0 / 60.0;
 const FIRST: Id = 1 << 48;
 
 fn world(threads: usize) -> World {
     let mut world = World::new(Config {
-        threads,
+        pool: Pool::new(threads),
         ..Config::default()
     })
     .unwrap();

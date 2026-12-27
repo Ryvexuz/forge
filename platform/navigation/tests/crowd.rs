@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use common::*;
 use navigation::{AgentParams, Crowd, CrowdSettings, Geometry, Link, NavMesh, Status};
+use threads::Pool;
 
 fn crowd_of(places: &[(f32, f32)]) -> Crowd {
     let mut crowd = Crowd::new(CrowdSettings::default());
@@ -49,7 +50,7 @@ fn an_agent_walks_around_a_box_and_stops_at_the_goal() {
 }
 
 /// Two groups that change places in a corridor 6 m wide.
-fn crossing(threads: usize) -> (Crowd, [NavMesh; 1], f32) {
+fn crossing() -> (Crowd, [NavMesh; 1], f32) {
     let mut geometry = floor_only(30.0, 6.8);
     solid(&mut geometry, v(-0.2, 0.0, -0.4), v(30.2, 2.5, 0.0));
     solid(&mut geometry, v(-0.2, 0.0, 6.8), v(30.2, 2.5, 7.2));
@@ -63,7 +64,7 @@ fn crossing(threads: usize) -> (Crowd, [NavMesh; 1], f32) {
         }
     }
     let mut crowd = Crowd::new(CrowdSettings {
-        threads,
+        pool: Pool::one(),
         ..CrowdSettings::default()
     });
     for (id, &(x, z)) in places.iter().enumerate() {
@@ -85,7 +86,7 @@ fn crossing(threads: usize) -> (Crowd, [NavMesh; 1], f32) {
 
 #[test]
 fn two_groups_cross_in_a_corridor_and_all_arrive_without_overlap() {
-    let (crowd, _, closest) = crossing(1);
+    let (crowd, _, closest) = crossing();
     for id in crowd.ids() {
         let state = crowd.state(id).unwrap();
         assert_eq!(state.status, Status::Arrived, "agent {id}: {state:?}");
@@ -110,10 +111,10 @@ fn the_same_steps_give_the_same_crowd_with_any_number_of_threads() {
             .collect()
     };
     // Enough agents that the passes really are split between threads.
-    let run = |threads| {
+    let run = |pool| {
         let surfaces = [build(floor_only(40.0, 40.0))];
         let mut crowd = Crowd::new(CrowdSettings {
-            threads,
+            pool,
             ..CrowdSettings::default()
         });
         for i in 0..200u64 {
@@ -127,9 +128,9 @@ fn the_same_steps_give_the_same_crowd_with_any_number_of_threads() {
         }
         positions(&crowd)
     };
-    let one = run(1);
-    assert_eq!(one, run(4));
-    assert_eq!(one, run(1));
+    let one = run(Pool::one());
+    assert_eq!(one, run(Pool::new(4)));
+    assert_eq!(one, run(Pool::one()));
 }
 
 #[test]

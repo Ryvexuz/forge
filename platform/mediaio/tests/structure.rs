@@ -1,7 +1,17 @@
 use std::path::Path;
 
-const ALLOWED_DEPS: [&str; 5] = ["exr", "foundation", "jpeg-encoder", "png", "zune-jpeg"];
-const WORKSPACE_PATH_DEPS: [(&str, &str); 1] = [("foundation", "{ path = \"../../core/foundation\" }")];
+const ALLOWED_DEPS: [&str; 6] = [
+    "exr",
+    "foundation",
+    "jpeg-encoder",
+    "png",
+    "threads",
+    "zune-jpeg",
+];
+const WORKSPACE_PATH_DEPS: [(&str, &str); 2] = [
+    ("foundation", "{ path = \"../../core/foundation\" }"),
+    ("threads", "{ path = \"../../core/threads\" }"),
+];
 
 #[test]
 fn structure_dependencies_pinned_and_allowed() {
@@ -46,7 +56,7 @@ fn structure_dependencies_pinned_and_allowed() {
         found.push(name.to_string());
     }
     found.sort();
-    assert_eq!(found, ["exr", "foundation", "jpeg-encoder", "png", "zune-jpeg"]);
+    assert_eq!(found, ALLOWED_DEPS);
 }
 
 #[test]

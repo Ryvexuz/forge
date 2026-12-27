@@ -1611,6 +1611,7 @@ impl Rehearsal<'_> {
         });
         drawn.map_err(|e| format!("the picture: {e}"))?;
         gpu::wait_idle(&capture.renderer().context().device);
+        profiler::frame();
         Ok(capture.renderer_mut().take_gpu_times())
     }
 

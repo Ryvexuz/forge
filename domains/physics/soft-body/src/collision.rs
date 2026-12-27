@@ -201,7 +201,7 @@ impl TriColliderMesh {
         if num_t >= 4096 && threads > 1 {
             let t = threads.min(8);
             let chunk = num_t.div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 let mut rem_aabb = self.tri_aabbs.as_mut_slice();
                 let mut rem_fn = self.face_normals.as_mut_slice();
                 let mut rem_ang = self.tri_angles_scratch.as_mut_slice();
@@ -269,7 +269,7 @@ impl TriColliderMesh {
         if num_e >= 4096 && threads > 1 {
             let t = threads.min(8);
             let chunk = num_e.div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 let mut rem_en = self.edge_normals_list.as_mut_slice();
                 let mut rem_ea = self.edge_aabbs.as_mut_slice();
                 let mut off = 0usize;
@@ -871,27 +871,17 @@ pub fn measure_mesh_penetration_with_threads(
 
     if (positions.len() >= 1024 || edges.len() >= 1024) && threads > 1 {
         let t = threads.clamp(1, 8);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(t * 2);
-            let v_chunk = positions.len().div_ceil(t).max(1);
-            let mut v_off = 0usize;
-            while v_off < positions.len() {
-                let v_end = (v_off + v_chunk).min(positions.len());
-                handles.push(scope.spawn(move || check_verts(v_off, v_end)));
-                v_off = v_end;
+        let v_chunk = positions.len().div_ceil(t).max(1);
+        let v_parts = positions.len().div_ceil(v_chunk);
+        let e_parts: Vec<_> = edges.chunks(edges.len().div_ceil(t).max(1)).collect();
+        let deepest = threads::each(v_parts + e_parts.len(), |part| match part.checked_sub(v_parts) {
+            Some(part) => check_edges(e_parts[part]),
+            None => {
+                let start = part * v_chunk;
+                check_verts(start, (start + v_chunk).min(positions.len()))
             }
-            let e_chunk = edges.len().div_ceil(t).max(1);
-            for es in edges.chunks(e_chunk) {
-                handles.push(scope.spawn(move || check_edges(es)));
-            }
-            let mut max_pen = 0.0_f64;
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    max_pen = max_pen.max(v);
-                }
-            }
-            max_pen
-        })
+        });
+        deepest.into_iter().fold(0.0, f64::max)
     } else {
         check_verts(0, positions.len()).max(check_edges(edges))
     }

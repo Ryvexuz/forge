@@ -253,13 +253,12 @@ impl Import {
         if let Some(folder) = self.scratch.parent() {
             std::fs::create_dir_all(folder).map_err(|e| shown(folder, e))?;
         }
-        let threads = std::thread::available_parallelism().map_or(1, |all| (all.get() / 2).max(1));
         if let Some(land) = &terrain.land {
-            return land.with_heights(&self.scratch, threads, height);
+            return land.with_heights(&self.scratch, height);
         }
         let layers = terrain.layers.len();
         let cells = (tiles * TILE) as f64;
-        Land::build(&self.scratch, tiles, layers, threads, |column, row, to| {
+        Land::build(&self.scratch, tiles, layers, |column, row, to| {
             *to.height = height(column, row);
             if let Some(mix) = &terrain.mix {
                 let place = [column, row].map(|at| at as f64 / cells);

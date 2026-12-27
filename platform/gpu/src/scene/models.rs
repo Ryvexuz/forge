@@ -503,9 +503,8 @@ impl Tailor {
 
     pub(super) fn start(&mut self, work: impl FnOnce() + Send + 'static) {
         self.wait();
-        let thread = std::thread::Builder::new().name("pipelines".into());
         // Without a thread what is there goes on, and somebody asks again.
-        self.0 = thread.spawn(work).ok();
+        self.0 = threads::spawn_beside("pipelines", work).ok();
     }
 
     pub(super) fn wait(&mut self) {

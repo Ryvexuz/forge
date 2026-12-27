@@ -787,7 +787,7 @@ impl ClothMesh {
         if n >= 1024 && threads > 1 {
             let t = threads.clamp(1, 8);
             let chunk = n.div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 let mut rem = self.positions.as_mut_slice();
                 let mut off = 0usize;
                 while off < n {

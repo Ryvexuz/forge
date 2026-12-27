@@ -501,7 +501,7 @@ impl Work {
         };
         self.looking = true;
         let (scan, orders, generation) = (catalog.scan(), self.orders.clone(), self.generation);
-        std::thread::spawn(move || {
+        let search = move || {
             let begin = Instant::now();
             // Ends badly if a format panics, and must not end the looking with it.
             let run = std::panic::AssertUnwindSafe(|| scan.run().map_err(|e| e.to_string()));
@@ -512,7 +512,8 @@ impl Work {
                 took: begin.elapsed(),
                 found,
             });
-        });
+        };
+        threads::spawn_beside("project search", search).expect("a thread for files");
     }
 
     fn looked(&mut self) {

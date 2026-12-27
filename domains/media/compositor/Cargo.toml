@@ -11,6 +11,7 @@ color = { path = "../../../platform/color" }
 foundation = { path = "../../../core/foundation" }
 mediaio = { path = "../../../platform/mediaio" }
 nodegraph = { path = "../../../platform/nodegraph" }
+threads = { path = "../../../core/threads" }
 
 [dev-dependencies]
 

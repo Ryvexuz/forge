@@ -13,6 +13,7 @@ mesh-kernel = { path = "../../../core/mesh-kernel" }
 numerics = { path = "../../../core/numerics", features = ["nedo"] }
 rigid-body = { path = "../rigid-body" }
 scene = { path = "../../../core/scene" }
+threads = { path = "../../../core/threads" }
 
 [dev-dependencies]
 

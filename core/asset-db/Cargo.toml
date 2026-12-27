@@ -10,6 +10,7 @@ description = "Unified content-addressed asset database with live cross-mode pub
 foundation = { path = "../foundation" }
 lz4_flex = { workspace = true }
 rkyv = { workspace = true }
+threads = { path = "../threads" }
 
 [dev-dependencies]
 

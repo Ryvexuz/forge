@@ -23,6 +23,7 @@ mediaio = { path = "../../../platform/mediaio" }
 picture-blocks = { path = "../../../platform/picture-blocks" }
 preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
+threads = { path = "../../../core/threads" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 words = { path = "../../../platform/words" }

@@ -1,10 +1,10 @@
-use foundation::jobs::{GraphBuildError, TaskGraph, TaskOutcome, ThreadPool};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use threads::{GraphBuildError, Pool, TaskGraph, TaskOutcome};
 
 #[test]
 fn parallel_for_and_deterministic_reduce() {
-    let pool = ThreadPool::new(4);
+    let pool = Pool::new(4);
     let sum = Arc::new(AtomicUsize::new(0));
     let sum_ref = &sum;
     pool.parallel_for(200, |i| {
@@ -31,7 +31,7 @@ fn parallel_for_and_deterministic_reduce() {
 
 #[test]
 fn parallel_for_reports_lowest_panicked_index() {
-    let pool = ThreadPool::new(4);
+    let pool = Pool::new(4);
     let err = pool.parallel_for(50, |i| {
         if i == 17 || i == 31 || i == 9 {
             panic!("boom at {i}");
@@ -46,9 +46,12 @@ fn task_graph_refuses_cycles_and_skips_dependants_on_failure() {
     let a = cycle.add_task(|| Ok(()));
     let b = cycle.add_task(|| Ok(()));
     cycle.add_dependency(a, b).unwrap();
-    assert_eq!(cycle.add_dependency(b, a), Err(GraphBuildError::CycleDetected));
+    assert_eq!(
+        cycle.add_dependency(b, a),
+        Err(GraphBuildError::CycleDetected)
+    );
 
-    let pool = ThreadPool::new(4);
+    let pool = Pool::new(4);
     let mut g = TaskGraph::new();
     let root_ok = g.add_task(|| Ok(()));
     let fail_task = g.add_task(|| Err(()));
@@ -71,7 +74,7 @@ fn task_graph_refuses_cycles_and_skips_dependants_on_failure() {
 
 #[test]
 fn pool_survives_panics_without_poisoning_and_runs_subsequent_jobs() {
-    let pool = ThreadPool::new(4);
+    let pool = Pool::new(4);
 
     // 1. Trigger multiple panics inside parallel_for.
     let err = pool.parallel_for(64, |i| {
@@ -142,7 +145,7 @@ fn within_deadline(check: impl FnOnce() + Send + 'static) {
 #[test]
 fn one_worker_can_reduce_on_its_own_pool() {
     within_deadline(|| {
-        let pool = ThreadPool::new(1);
+        let pool = Pool::new(1);
         let result = pool.parallel_reduce(
             3,
             0,
@@ -156,8 +159,8 @@ fn one_worker_can_reduce_on_its_own_pool() {
 #[test]
 fn saturated_workers_preserve_nested_reduction_order() {
     within_deadline(|| {
-        let pool = ThreadPool::new(4);
-        let barrier = std::sync::Barrier::new(pool.worker_count());
+        let pool = Pool::new(4);
+        let barrier = std::sync::Barrier::new(pool.size());
         // No parent can start its reduction until all workers are occupied.
         let result = pool.parallel_reduce(
             4,
@@ -181,7 +184,7 @@ fn saturated_workers_preserve_nested_reduction_order() {
 #[test]
 fn nested_panics_report_lowest_index_finish_siblings_and_allow_reuse() {
     within_deadline(|| {
-        let pool = ThreadPool::new(1);
+        let pool = Pool::new(1);
         let calls = [const { AtomicUsize::new(0) }; 6];
         pool.parallel_for(1, |_| {
             let result = pool.parallel_reduce(
@@ -206,7 +209,7 @@ fn nested_panics_report_lowest_index_finish_siblings_and_allow_reuse() {
 #[test]
 fn nested_task_graph_runs_dependencies_and_isolates_failure() {
     within_deadline(|| {
-        let pool = Arc::new(ThreadPool::new(1));
+        let pool = Arc::new(Pool::new(1));
         let worker_pool = pool.clone();
         let mut outer = TaskGraph::new();
         outer.add_task(move || {
@@ -235,8 +238,8 @@ fn nested_task_graph_runs_dependencies_and_isolates_failure() {
 #[test]
 fn another_pools_worker_still_dispatches_to_the_target_pool() {
     within_deadline(|| {
-        let outer = ThreadPool::new(1);
-        let target = ThreadPool::new(1);
+        let outer = Pool::new(1);
+        let target = Pool::new(1);
         let caller = std::thread::current().id();
         let worker = target
             .parallel_reduce(1, caller, |_| std::thread::current().id(), |_, id| id)

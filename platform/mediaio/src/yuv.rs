@@ -1,4 +1,4 @@
-//! Standard-library-only BT.709 limited-range YUV 4:2:0 -> RGBA8 converter.
+//! BT.709 limited-range YUV 4:2:0 -> RGBA8 converter.
 //!
 //! Refuses BT.601 and full-range streams with `YuvError::UnsupportedColorimetry`
 //! rather than guessing wrong coefficients.
@@ -7,8 +7,9 @@
 //! matching exact `f64` BT.709 within `<= 1` code value per channel.
 
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+
+use threads::Pool;
+use threads::prelude::*;
 
 use crate::video::VideoFrame;
 
@@ -259,50 +260,10 @@ pub fn yuv420_to_rgba8_into(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct SendConstPtr(*const u8);
-// SAFETY: Shared read-only Y/U/V backing memory outlives worker execution (`remaining == 0` barrier).
-unsafe impl Send for SendConstPtr {}
-
-#[derive(Clone, Copy)]
-struct SendMutPtr(*mut u8);
-// SAFETY: Each `WorkerOutSlice` owns a distinct slice split via `split_at_mut` before dispatch.
-unsafe impl Send for SendMutPtr {}
-
-#[derive(Clone, Copy)]
-struct WorkerOutSlice {
-    out_ptr: SendMutPtr,
-    out_len: usize,
-    row_start: usize,
-    row_end: usize,
-}
-
-#[derive(Clone, Copy)]
-struct SharedJobMeta {
-    y_ptr: SendConstPtr,
-    y_len: usize,
-    u_ptr: SendConstPtr,
-    u_len: usize,
-    v_ptr: SendConstPtr,
-    v_len: usize,
-    w: usize,
-    cw: usize,
-}
-
-struct PoolState {
-    epoch: u64,
-    shutdown: bool,
-    remaining: usize,
-    meta: Option<SharedJobMeta>,
-    worker_slices: Vec<WorkerOutSlice>,
-}
-
-/// Persistent worker pool converting YUV 4:2:0 frames into caller RGBA buffers with zero
-/// per-frame thread creation or heap allocation.
+/// Converts YUV 4:2:0 frames into the caller's RGBA buffer on several threads, without taking
+/// memory for each frame.
 pub struct YuvConverter {
     workers: usize,
-    shared: Arc<(Mutex<PoolState>, Condvar)>,
-    handles: Vec<JoinHandle<()>>,
 }
 
 impl Default for YuvConverter {
@@ -317,64 +278,7 @@ impl YuvConverter {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(4);
-        let shared = Arc::new((
-            Mutex::new(PoolState {
-                epoch: 0,
-                shutdown: false,
-                remaining: 0,
-                meta: None,
-                worker_slices: Vec::with_capacity(workers),
-            }),
-            Condvar::new(),
-        ));
-        let mut handles = Vec::with_capacity(workers);
-        for tid in 0..workers {
-            let st = Arc::clone(&shared);
-            handles.push(std::thread::spawn(move || {
-                let mut seen_epoch = 0_u64;
-                loop {
-                    let work = {
-                        let (lock, cv) = &*st;
-                        let mut guard = lock.lock().expect("yuv pool mutex poisoned");
-                        while !guard.shutdown && guard.epoch == seen_epoch {
-                            guard = cv.wait(guard).expect("yuv pool wait failed");
-                        }
-                        if guard.shutdown {
-                            return;
-                        }
-                        seen_epoch = guard.epoch;
-                        guard.meta.map(|m| (m, guard.worker_slices[tid]))
-                    };
-
-                    if let Some((j, ws)) = work
-                        && ws.row_start < ws.row_end
-                    {
-                        // SAFETY: `j.y_ptr` stays valid for `j.y_len` bytes while `convert_into` waits on `remaining == 0`.
-                        let y = unsafe { std::slice::from_raw_parts(j.y_ptr.0, j.y_len) };
-                        // SAFETY: `j.u_ptr` stays valid for `j.u_len` bytes while `convert_into` waits on `remaining == 0`.
-                        let u = unsafe { std::slice::from_raw_parts(j.u_ptr.0, j.u_len) };
-                        // SAFETY: `j.v_ptr` stays valid for `j.v_len` bytes while `convert_into` waits on `remaining == 0`.
-                        let v = unsafe { std::slice::from_raw_parts(j.v_ptr.0, j.v_len) };
-                        // SAFETY: Each worker receives a disjoint `out` row slice via `split_at_mut` until `remaining == 0`.
-                        let out = unsafe { std::slice::from_raw_parts_mut(ws.out_ptr.0, ws.out_len) };
-                        convert_rows(y, u, v, out, j.w, j.cw, ws.row_start..ws.row_end);
-                    }
-
-                    let (lock, cv) = &*st;
-                    let mut guard = lock.lock().expect("yuv pool mutex poisoned");
-                    guard.remaining = guard.remaining.saturating_sub(1);
-                    if guard.remaining == 0 {
-                        guard.meta = None;
-                        cv.notify_all();
-                    }
-                }
-            }));
-        }
-        Self {
-            workers,
-            shared,
-            handles,
-        }
+        Self { workers }
     }
 
     pub fn convert_into(&self, frame: &VideoFrame, spec: YuvSpec, out: &mut [u8]) -> Result<(), YuvError> {
@@ -401,62 +305,16 @@ impl YuvConverter {
             return Ok(());
         }
 
-        let row_bytes = w * 4;
-        let pairs_total = h.div_ceil(2);
-        let (lock, cv) = &*self.shared;
-        let mut guard = lock.lock().expect("yuv pool mutex poisoned");
-        guard.worker_slices.clear();
-
-        let mut rest = &mut out[..needed];
-        let mut cursor_row = 0_usize;
-        for tid in 0..self.workers {
-            let start_pair = (pairs_total * tid) / self.workers;
-            let end_pair = (pairs_total * (tid + 1)) / self.workers;
-            let row_start = (start_pair * 2).min(h);
-            let row_end = (end_pair * 2).min(h);
-            debug_assert_eq!(row_start, cursor_row);
-            let chunk_rows = row_end - row_start;
-            let (head, tail) = rest.split_at_mut(chunk_rows * row_bytes);
-            rest = tail;
-            cursor_row = row_end;
-            guard.worker_slices.push(WorkerOutSlice {
-                out_ptr: SendMutPtr(head.as_mut_ptr()),
-                out_len: head.len(),
-                row_start,
-                row_end,
+        // Two rows share their colours.
+        let rows = 2 * h.div_ceil(2).div_ceil(self.workers);
+        Pool::shared().run(|| {
+            let parts = out[..needed].par_chunks_mut(rows * w * 4).enumerate();
+            parts.for_each(|(part, out)| {
+                let first = part * rows;
+                let rows = first..(first + rows).min(h);
+                convert_rows(&frame.y, &frame.u, &frame.v, out, w, cw, rows);
             });
-        }
-
-        guard.meta = Some(SharedJobMeta {
-            y_ptr: SendConstPtr(frame.y.as_ptr()),
-            y_len: frame.y.len(),
-            u_ptr: SendConstPtr(frame.u.as_ptr()),
-            u_len: frame.u.len(),
-            v_ptr: SendConstPtr(frame.v.as_ptr()),
-            v_len: frame.v.len(),
-            w,
-            cw,
         });
-        guard.remaining = self.workers;
-        guard.epoch += 1;
-        cv.notify_all();
-        while guard.remaining > 0 {
-            guard = cv.wait(guard).expect("yuv pool barrier wait failed");
-        }
         Ok(())
-    }
-}
-
-impl Drop for YuvConverter {
-    fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.shared;
-            let mut guard = lock.lock().expect("yuv pool mutex poisoned");
-            guard.shutdown = true;
-            cv.notify_all();
-        }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
     }
 }

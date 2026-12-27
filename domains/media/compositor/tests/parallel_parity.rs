@@ -4,7 +4,7 @@ use compositor::{
     ChromaKeyParams, ColorWheelsGrade, CompGraph, CompOp, CompositorConfig, GraphError, ImageError,
     ImageRgba, MergeMode, NodeId,
 };
-use foundation::jobs::ThreadPool;
+use threads::Pool;
 
 const WORKER_COUNTS: [usize; 4] = [1, 2, 4, 8];
 
@@ -203,7 +203,7 @@ fn parallel_parity_multi_layer_fused_and_edge_tiles() {
         );
         assert_eq!(seq_u8, ref_u8, "{w}x{h} eval_fused_rgba8 vs eval.to_rgba8");
 
-        let pool_1 = ThreadPool::new(1);
+        let pool_1 = Pool::new(1);
         let single_worker_f32 = graph.eval_fused_with_pool(root, &pool_1).unwrap();
         let (w1, h1, single_worker_u8) = graph.eval_fused_rgba8_with_pool(root, &pool_1).unwrap();
         assert_eq!((w1, h1), (w, h));
@@ -215,7 +215,7 @@ fn parallel_parity_multi_layer_fused_and_edge_tiles() {
         assert_eq!(single_worker_u8, seq_u8, "{w}x{h} 1w rgba8 vs seq");
 
         for workers in WORKER_COUNTS {
-            let pool = ThreadPool::new(workers);
+            let pool = Pool::new(workers);
             let par_f32 = graph.eval_fused_with_pool(root, &pool).unwrap();
             let (pw, ph, par_u8) = graph.eval_fused_rgba8_with_pool(root, &pool).unwrap();
             assert_eq!((pw, ph), (w, h));
@@ -288,14 +288,14 @@ fn parallel_parity_single_transform_16x16_and_point_chain() {
         ("single_transform", over, &over_expected),
         ("shifted_far", shifted_far, &far_expected),
     ] {
-        let pool_1 = ThreadPool::new(1);
+        let pool_1 = Pool::new(1);
         let one_f32 = graph.eval_fused_with_pool(root, &pool_1).unwrap();
         let (_, _, one_u8) = graph.eval_fused_rgba8_with_pool(root, &pool_1).unwrap();
         assert_bit_exact_rgba(&one_f32, expected, &format!("{label} 1w vs eval"));
         assert_eq!(one_u8, expected.to_rgba8(), "{label} 1w rgba8 vs eval");
 
         for workers in [2, 4, 8] {
-            let pool = ThreadPool::new(workers);
+            let pool = Pool::new(workers);
             let par_f32 = graph.eval_fused_with_pool(root, &pool).unwrap();
             let (_, _, par_u8) = graph.eval_fused_rgba8_with_pool(root, &pool).unwrap();
             assert_bit_exact_rgba(&par_f32, &one_f32, &format!("{label} {workers}w vs 1w"));
@@ -340,7 +340,7 @@ fn parallel_parity_unfused_merge_fallback() {
     let expected_u8 = expected.to_rgba8();
 
     for workers in WORKER_COUNTS {
-        let pool = ThreadPool::new(workers);
+        let pool = Pool::new(workers);
         let got = graph.eval_fused_with_pool(merged, &pool).unwrap();
         let (gw, gh, got_u8) = graph.eval_fused_rgba8_with_pool(merged, &pool).unwrap();
         assert_eq!((gw, gh), (w, h));
@@ -367,7 +367,7 @@ fn parallel_fused_propagates_graph_errors() {
         .unwrap();
 
     for workers in WORKER_COUNTS {
-        let pool = ThreadPool::new(workers);
+        let pool = Pool::new(workers);
         assert_eq!(
             graph.eval_fused_with_pool(bad_over, &pool),
             Err(GraphError::Image(ImageError::InvalidDimensions))

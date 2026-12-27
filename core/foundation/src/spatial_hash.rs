@@ -341,6 +341,30 @@ fn hash_cell_u64(ix: i32, iy: i32, iz: i32, mask: usize) -> usize {
     ((h ^ (h >> 16)) as usize) & mask
 }
 
+/// The cells that each box touches, and whether they are so many that it is kept apart.
+pub fn cells_of(
+    aabbs: &[(DVec3, DVec3)],
+    inv_cell: f64,
+    ranges: &mut [[i32; 6]],
+    large: &mut [u8],
+) {
+    for ((&(bmin, bmax), range), large) in aabbs.iter().zip(ranges).zip(large) {
+        let x0 = (bmin.x * inv_cell).floor() as i32;
+        let y0 = (bmin.y * inv_cell).floor() as i32;
+        let z0 = (bmin.z * inv_cell).floor() as i32;
+        let x1 = (bmax.x * inv_cell).floor() as i32;
+        let y1 = (bmax.y * inv_cell).floor() as i32;
+        let z1 = (bmax.z * inv_cell).floor() as i32;
+        *range = [x0, y0, z0, x1, y1, z1];
+        let dx = (x1 - x0) + 1;
+        let dy = (y1 - y0) + 1;
+        let dz = (z1 - z0) + 1;
+        *large = u8::from(
+            dx > 20 || dy > 20 || dz > 20 || (dx as i64 * dy as i64 * dz as i64) > 512,
+        );
+    }
+}
+
 /// Reusable CSR-packed AABB spatial hash (`f64`, zero per-substep allocation when rebuilt).
 #[derive(Debug, Clone)]
 pub struct FlatAabbSpatialHash {
@@ -370,11 +394,22 @@ impl FlatAabbSpatialHash {
             cell_ranges_scratch: Vec::new(),
             is_large_scratch: Vec::new(),
         };
-        h.rebuild(aabbs, cell_size, 1);
+        h.rebuild(aabbs, cell_size);
         h
     }
 
-    pub fn rebuild(&mut self, aabbs: &[(DVec3, DVec3)], cell_size: f64, threads: usize) {
+    pub fn rebuild(&mut self, aabbs: &[(DVec3, DVec3)], cell_size: f64) {
+        self.rebuild_with(aabbs, cell_size, cells_of);
+    }
+
+    /// The same, for who has several threads: `fill` gets what [`cells_of`] takes, and may call it
+    /// for pieces of all four at the same time.
+    pub fn rebuild_with(
+        &mut self,
+        aabbs: &[(DVec3, DVec3)],
+        cell_size: f64,
+        fill: impl FnOnce(&[(DVec3, DVec3)], f64, &mut [[i32; 6]], &mut [u8]),
+    ) {
         let cell = cell_size.max(1e-4);
         let inv_cell = 1.0 / cell;
         let item_count = aabbs.len();
@@ -391,60 +426,8 @@ impl FlatAabbSpatialHash {
         self.cell_ranges_scratch.resize(item_count, [0; 6]);
         self.is_large_scratch.resize(item_count, 0);
 
-        if item_count >= 4096 && threads > 1 {
-            let t = threads.min(8);
-            let chunk = item_count.div_ceil(t);
-            std::thread::scope(|scope| {
-                let mut rem_r = self.cell_ranges_scratch.as_mut_slice();
-                let mut rem_l = self.is_large_scratch.as_mut_slice();
-                let mut off = 0usize;
-                while off < item_count {
-                    let take = chunk.min(item_count - off);
-                    let a_slice = &aabbs[off..off + take];
-                    let (r_head, r_tail) = rem_r.split_at_mut(take);
-                    let (l_head, l_tail) = rem_l.split_at_mut(take);
-                    rem_r = r_tail;
-                    rem_l = l_tail;
-                    off += take;
-                    scope.spawn(move || {
-                        for (i, &(bmin, bmax)) in a_slice.iter().enumerate() {
-                            let x0 = (bmin.x * inv_cell).floor() as i32;
-                            let y0 = (bmin.y * inv_cell).floor() as i32;
-                            let z0 = (bmin.z * inv_cell).floor() as i32;
-                            let x1 = (bmax.x * inv_cell).floor() as i32;
-                            let y1 = (bmax.y * inv_cell).floor() as i32;
-                            let z1 = (bmax.z * inv_cell).floor() as i32;
-                            r_head[i] = [x0, y0, z0, x1, y1, z1];
-                            let dx = (x1 - x0) + 1;
-                            let dy = (y1 - y0) + 1;
-                            let dz = (z1 - z0) + 1;
-                            l_head[i] = u8::from(
-                                dx > 20
-                                    || dy > 20
-                                    || dz > 20
-                                    || (dx as i64 * dy as i64 * dz as i64) > 512,
-                            );
-                        }
-                    });
-                }
-            });
-        } else {
-            for (idx, &(bmin, bmax)) in aabbs.iter().enumerate() {
-                let x0 = (bmin.x * inv_cell).floor() as i32;
-                let y0 = (bmin.y * inv_cell).floor() as i32;
-                let z0 = (bmin.z * inv_cell).floor() as i32;
-                let x1 = (bmax.x * inv_cell).floor() as i32;
-                let y1 = (bmax.y * inv_cell).floor() as i32;
-                let z1 = (bmax.z * inv_cell).floor() as i32;
-                self.cell_ranges_scratch[idx] = [x0, y0, z0, x1, y1, z1];
-                let dx = (x1 - x0) + 1;
-                let dy = (y1 - y0) + 1;
-                let dz = (z1 - z0) + 1;
-                self.is_large_scratch[idx] = u8::from(
-                    dx > 20 || dy > 20 || dz > 20 || (dx as i64 * dy as i64 * dz as i64) > 512,
-                );
-            }
-        }
+        let (ranges, large) = (&mut self.cell_ranges_scratch, &mut self.is_large_scratch);
+        fill(aabbs, inv_cell, ranges, large);
 
         for idx in 0..item_count {
             if self.is_large_scratch[idx] != 0 {

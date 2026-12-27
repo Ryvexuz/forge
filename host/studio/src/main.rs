@@ -17,7 +17,11 @@ use studio_ui::egui::ViewportId;
 use studio_ui::gpu_screens::GpuScreens;
 use studio_ui::software_screens::SoftwareScreens;
 
+profiler::follow_memory!();
+
 fn main() -> ExitCode {
+    // Levels are edited and played in here.
+    threads::for_frames();
     let mut arguments = std::env::args_os().skip(1);
     let level = arguments.next().map(PathBuf::from);
     let unknown = level
@@ -66,6 +70,7 @@ fn run<S: Screens + 'static>(
     output: Option<Output>,
 ) -> Result<(), String> {
     while runner.step(&mut |ui: &mut Ui| studio.show(ui, output.as_ref()))? {
+        profiler::frame();
         for problem in runner.take_problems() {
             studio.warn(problem);
         }

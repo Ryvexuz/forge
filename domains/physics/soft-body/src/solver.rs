@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use foundation::hash::Fnv1a64Hasher;
@@ -1128,37 +1127,13 @@ pub fn simulate_bundle(
     let inner_threads = (avail / panel_threads).max(1);
 
     let bundle_ref: &CharacterBundle = &*bundle;
-    let next_idx = AtomicUsize::new(0);
     type PanelSimResult = (usize, Result<(SettledPanelSnapshot, PanelPhysicsStats), SoftBodyError>);
     let mut results: Vec<PanelSimResult> = Vec::with_capacity(num_panels);
 
     if panel_threads > 1 {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(panel_threads);
-            for _ in 0..panel_threads {
-                handles.push(scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= num_panels {
-                            break;
-                        }
-                        let res = simulate_panel_with_threads(
-                            bundle_ref,
-                            &panels[idx],
-                            config,
-                            inner_threads,
-                        );
-                        local.push((idx, res));
-                    }
-                    local
-                }));
-            }
-            for h in handles {
-                if let Ok(local) = h.join() {
-                    results.extend(local);
-                }
-            }
+        results = threads::each(num_panels, |idx| {
+            let panel = &panels[idx];
+            (idx, simulate_panel_with_threads(bundle_ref, panel, config, inner_threads))
         });
     } else {
         for (idx, panel) in panels.iter().enumerate() {

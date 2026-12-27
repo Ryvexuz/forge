@@ -187,7 +187,7 @@ impl HairState {
         if self.strands.len() >= 128 && threads > 1 {
             let t = threads.min(8);
             let chunk = self.strands.len().div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 for ch in self.strands.chunks_mut(chunk.max(1)) {
                     scope.spawn(|| update_slice(ch));
                 }
@@ -649,7 +649,7 @@ impl HairState {
         if self.strands.len() >= 128 && threads > 1 {
             let t = threads.clamp(1, 8);
             let chunk_size = self.strands.len().div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 for chunk in self.strands.chunks_mut(chunk_size.max(1)) {
                     scope.spawn(|| solve_chunk(chunk));
                 }
@@ -804,7 +804,7 @@ impl HairState {
         if self.strands.len() >= 128 && threads > 1 && strand_ranges.len() == self.strands.len() {
             let t = threads.clamp(1, 8);
             let chunk_size = self.strands.len().div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 for (sc, rc) in self
                     .strands
                     .chunks_mut(chunk_size.max(1))
@@ -1536,7 +1536,7 @@ impl HairState {
         if self.strands.len() >= 128 && threads > 1 {
             let t = threads.clamp(1, 8);
             let chunk_size = self.strands.len().div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 for chunk in self.strands.chunks_mut(chunk_size.max(1)) {
                     scope.spawn(|| run_slice(chunk));
                 }
@@ -1629,7 +1629,7 @@ impl HairState {
         if num_pts >= 512 && threads > 1 {
             let t = threads.clamp(1, 8);
             let chunk = num_pts.div_ceil(t);
-            std::thread::scope(|scope| {
+            threads::scope(|scope| {
                 let mut rem = self.repel_deltas.as_mut_slice();
                 let mut off = 0usize;
                 while off < num_pts {
@@ -1742,19 +1742,9 @@ impl HairState {
         if self.strands.len() >= 128 && threads > 1 {
             let t = threads.clamp(1, 8);
             let chunk = self.strands.len().div_ceil(t);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(t);
-                for sc in self.strands.chunks(chunk.max(1)) {
-                    handles.push(scope.spawn(move || measure_slice(sc)));
-                }
-                let mut max_pen = 0.0_f64;
-                for h in handles {
-                    if let Ok(v) = h.join() {
-                        max_pen = max_pen.max(v);
-                    }
-                }
-                max_pen
-            })
+            let parts: Vec<_> = self.strands.chunks(chunk.max(1)).collect();
+            let deepest = threads::each(parts.len(), |part| measure_slice(parts[part]));
+            deepest.into_iter().fold(0.0, f64::max)
         } else {
             measure_slice(&self.strands)
         }

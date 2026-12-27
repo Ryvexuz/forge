@@ -12,6 +12,7 @@ use game_script::{
     ScriptRuntime, ScriptValue, WordHost as _,
 };
 use gpu::scene::{Quality, Smoothing};
+use threads::Pool;
 use window_input::desktop::DesktopEvent;
 
 use super::costs::{CostReport, Costs, Lap};
@@ -68,9 +69,8 @@ pub struct GameOptions {
     /// still being read, as somebody who plays wants it. Without it the game waits for them, so
     /// that it does not depend on how fast the computer is.
     pub smooth: bool,
-    /// Threads that build navigation surfaces and lead walkers. The game is the same with any
-    /// number.
-    pub walk_threads: usize,
+    /// Who computes what a step waits for. The game is the same with any number of threads.
+    pub pool: Pool,
     /// Lets scripts host and join while the game runs.
     pub doors: Option<Box<dyn Doors>>,
     /// What the player reads. Without a choice that is the language the texts are written in
@@ -89,8 +89,7 @@ impl Default for GameOptions {
             saves: Saves::in_memory(),
             role: Role::Alone,
             smooth: false,
-            walk_threads: std::thread::available_parallelism()
-                .map_or(1, |all| (all.get() / 3).clamp(1, 4)),
+            pool: Pool::shared(),
             doors: None,
             language: LanguageChoice::default(),
             #[cfg(feature = "debugger")]
@@ -152,7 +151,7 @@ impl Game {
             saves,
             role,
             smooth,
-            walk_threads,
+            pool,
             doors,
             language,
             #[cfg(feature = "debugger")]
@@ -187,7 +186,7 @@ impl Game {
             crew: Arc::default(),
             smooth,
             seed,
-            walk_threads,
+            pool,
             meet: Meet::new(doors),
             spoken,
         };
@@ -379,6 +378,7 @@ impl Game {
 
     /// Lets `seconds` pass and gets everything ready to be drawn. Returns how many steps it took.
     pub fn frame(&mut self, seconds: f64) -> Result<u32, String> {
+        profiler::zone!("game");
         self.clock += Duration::try_from_secs_f64(seconds).unwrap_or_default();
         self.world.stream.new_frame();
         self.receive();
@@ -485,6 +485,7 @@ impl Game {
 
     /// Takes in what came from other computers.
     fn receive(&mut self) {
+        profiler::zone!("network");
         let now = self.line_time();
         match &mut self.line {
             Line::None => {}
@@ -514,6 +515,7 @@ impl Game {
 
     /// Returns whether there was a step. There is none while something near is still being read.
     fn try_step(&mut self) -> Result<bool, String> {
+        profiler::zone!("step");
         let mut lap = None;
         self.lap(&mut lap, "");
         self.world.walk_observe();
@@ -550,6 +552,7 @@ impl Game {
             }
             self.lap(&mut lap, "saves and changes of the level");
             Costs::end(&mut self.costs, lap);
+            profiler::step();
             return Ok(true);
         }
         let goes_on = self.world.stream(&mut self.scripts);
@@ -568,6 +571,7 @@ impl Game {
             time = server.time();
         }
         self.lap(&mut lap, "network");
+        let control = profiler::open!("scripts: control");
         self.world.party.steering = true;
         for id in self.scripts.steered() {
             if let Line::Server(server) = &self.line {
@@ -579,6 +583,7 @@ impl Game {
         }
         self.world.party.steering = false;
         self.world.party.acting = Acting::Here;
+        control.end();
         self.lap(&mut lap, "scripts");
         self.world.step_sequences(&mut self.scripts, STEP);
         self.send_scenes();
@@ -609,7 +614,9 @@ impl Game {
         for id in self.world.grow_old() {
             self.scripts.destroy(id);
         }
+        let hooks = profiler::open!("scripts");
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
+        hooks.end();
         self.lap(&mut lap, "scripts");
         self.world.step_loose();
         self.lap(&mut lap, "animation");
@@ -623,6 +630,8 @@ impl Game {
         self.end_step()?;
         self.lap(&mut lap, "saves and changes of the level");
         Costs::end(&mut self.costs, lap);
+        profiler::plot!("entities", self.world.entities.len());
+        profiler::step();
         Ok(true)
     }
 
@@ -664,6 +673,7 @@ impl Game {
 
     /// Writes the saved game if it is time to.
     fn save_sometimes(&mut self, now: bool) -> Result<(), String> {
+        profiler::zone!("saves");
         let world = &mut self.world;
         world.saves.outcome()?;
         if now {
@@ -699,6 +709,7 @@ impl Game {
 
     /// Animation graphs go on, and scripts hear of what their clips mark.
     fn step_graphs(&mut self) -> Result<(), String> {
+        profiler::zone!("animation graphs");
         for (id, GraphEvent { name, weight }) in self.world.step_graphs()? {
             let data = BTreeMap::from([
                 ("name".to_owned(), ScriptValue::Text(name)),
@@ -717,6 +728,7 @@ impl Game {
 
     /// What the player does to menus and displays reaches the scripts in the same step.
     pub(super) fn use_screens(&mut self) {
+        profiler::zone!("menus");
         let World { screen, input, .. } = &mut self.world;
         self.back |= screen.steer(input);
         for used in screen.take_used() {

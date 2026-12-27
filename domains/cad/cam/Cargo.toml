@@ -15,6 +15,7 @@ path = "examples/cam_gcode_check.rs"
 
 [dependencies]
 brep-kernel = { path = "../brep-kernel" }
+threads = { path = "../../../core/threads" }
 
 [dev-dependencies]
 

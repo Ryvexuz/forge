@@ -1271,6 +1271,8 @@ impl SceneRenderer {
     }
 
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
+        profiler::zone!("scene");
+        let choose = profiler::open!("what to draw");
         // Above the air the sun has the colour that it was given, and on the ground what gets through.
         let above = frame.environment.sun.color;
         let mut through = *frame;
@@ -2109,7 +2111,10 @@ impl SceneRenderer {
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&packed));
         }
 
+        choose.end();
+
         // ---- Passes ----
+        let record = profiler::open!("passes");
         let mut encoder = self
             .ctx
             .device
@@ -2703,10 +2708,13 @@ impl SceneRenderer {
                 .outline(&ctx, &self.layouts, enc, &canvas, what, times);
         }
 
-        if let Some(timer) = &self.timer {
+        if let Some(timer) = &mut self.timer {
             timer.resolve(&mut encoder);
         }
+        record.end();
+        let hand_over = profiler::open!("hand over");
         crate::submit(queue, Some(encoder.finish()));
+        hand_over.end();
         if let Some(timer) = &mut self.timer {
             timer.submitted();
         }
@@ -3325,17 +3333,11 @@ fn texture_arrays(ctx: &GpuContext, textures: &[Texture]) -> [wgpu::TextureView;
     let mips = size.ilog2() + 1;
     let mut bytes = [Vec::new(), Vec::new()];
     // Mip chains are the slow part of a load, and every texture is independent.
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = textures.iter().map(|t| scope.spawn(|| t.mips())).collect();
-        for job in jobs {
-            let chains = job
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (bytes, chain) in bytes.iter_mut().zip(chains) {
-                bytes.extend(chain.iter().flat_map(|level| level.as_flattened()));
-            }
+    for chains in threads::each(textures.len(), |i| textures[i].mips()) {
+        for (bytes, chain) in bytes.iter_mut().zip(chains) {
+            bytes.extend(chain.iter().flat_map(|level| level.as_flattened()));
         }
-    });
+    }
     if textures.is_empty() {
         bytes = [vec![255; 4], vec![128, 128, 255, 255]];
     }

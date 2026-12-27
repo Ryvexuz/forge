@@ -11,6 +11,7 @@ use foundation::vec::{DVec3, Vec3};
 use game_physics::Shape;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use threads::Pool;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -22,8 +23,8 @@ pub struct Settings {
     pub inner_material: u32,
     /// Texture coordinates per metre on those faces.
     pub uv_scale: f32,
-    /// Threads to cut on. The result is the same for any number.
-    pub threads: usize,
+    /// Who cuts. The result is the same for any number of threads.
+    pub pool: Pool,
 }
 
 impl Default for Settings {
@@ -36,7 +37,7 @@ impl Default for Settings {
             density: 2400.0,
             inner_material: 1,
             uv_scale: 1.0,
-            threads: 1,
+            pool: Pool::one(),
         }
     }
 }
@@ -285,7 +286,7 @@ fn uncut(surface: &Surface) -> Shard {
 /// Cuts `solid` into its parts within each cell. Cells are halved again and
 /// again, each half working only on the part of the solid around it, so that
 /// a thousand cells do not each start from the whole model.
-fn distribute(solid: &Solid, cells: &mut [Cell], tolerance: f64, threads: usize) -> Vec<Solid> {
+fn distribute(solid: &Solid, cells: &mut [Cell], tolerance: f64, pool: &Pool) -> Vec<Solid> {
     if cells.len() <= 3 {
         return cells
             .iter()
@@ -311,7 +312,7 @@ fn distribute(solid: &Solid, cells: &mut [Cell], tolerance: f64, threads: usize)
         .unwrap_or(0);
     cells.sort_by(|a, b| centre(a).to_array()[axis].total_cmp(&centre(b).to_array()[axis]));
     let (first, second) = cells.split_at_mut(cells.len() / 2);
-    let half = |cells: &mut [Cell], threads: usize| {
+    let half = |cells: &mut [Cell], pool: &Pool| {
         let (mut low, mut high) = (cells[0].low, cells[0].high);
         for c in cells.iter() {
             low = low.min(c.low);
@@ -341,23 +342,15 @@ fn distribute(solid: &Solid, cells: &mut [Cell], tolerance: f64, threads: usize)
         }
         solid
             .within(&planes, tolerance)
-            .map_or_else(Vec::new, |part| {
-                distribute(&part, cells, tolerance, threads)
-            })
+            .map_or_else(Vec::new, |part| distribute(&part, cells, tolerance, pool))
     };
-    if threads > 1 && first.len() > 8 {
-        let (mut a, b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| half(first, threads / 2));
-            let b = half(second, threads - threads / 2);
-            (a.join().unwrap_or_default(), b)
-        });
-        a.extend(b);
-        a
+    let (mut a, b) = if first.len() > 8 {
+        pool.join(|| half(first, pool), || half(second, pool))
     } else {
-        let mut a = half(first, 1);
-        a.extend(half(second, 1));
-        a
-    }
+        (half(first, pool), half(second, pool))
+    };
+    a.extend(b);
+    a
 }
 
 /// A point inside, or just under the surface, for placing seeds.
@@ -463,7 +456,7 @@ fn cut(
     pattern: &Pattern,
     next_cut: &mut u32,
     tolerance: f64,
-    threads: usize,
+    pool: &Pool,
 ) -> Result<Vec<Shard>, FractureError> {
     let (low, high) = shard.solid.bounds();
     let probe = Probe::new(shard.corners(), low, high);
@@ -480,7 +473,7 @@ fn cut(
     if cells.is_empty() {
         return Err(FractureError::Pattern);
     }
-    let parts = distribute(&shard.solid, &mut cells, tolerance, threads);
+    let parts = distribute(&shard.solid, &mut cells, tolerance, pool);
     Ok(parts.iter().flat_map(shards).collect())
 }
 
@@ -875,13 +868,12 @@ impl Fractured {
                 if level > 0 {
                     reseed(&mut pattern, parent as u64);
                 }
-                let threads = settings.threads.max(1);
                 let children = cut(
                     &shapes[parent].2,
                     &pattern,
                     &mut next_cut,
                     tolerance,
-                    threads,
+                    &settings.pool,
                 )?;
                 for child in children {
                     let volume = signed_volume(&child.solid.points, &child.triangles);

@@ -11,8 +11,6 @@ use crate::skeleton::Skeleton;
 use clip_pack::{Joint, Moments, Packed};
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 /// Metres that the skin may be away from where it was.
 const PRECISION: f64 = 0.0001;
@@ -287,8 +285,7 @@ impl Recording {
     }
 }
 
-/// Packs what can be packed in clips for a skeleton, with half of the processor at most. Only the
-/// first `bones` joints count, those that come after them are none.
+/// Packs what can be packed in clips for a skeleton. Only the first `bones` joints count, those that come after them are none.
 pub fn pack_clips(
     clips: &mut [SampledClip],
     skeleton: &Skeleton,
@@ -305,24 +302,9 @@ pub fn pack_clips(
     if jobs.is_empty() {
         return Ok(());
     }
-    let done: Vec<Mutex<Option<Result<Packed, String>>>> =
-        jobs.iter().map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    let work = || {
-        while let Some((at, (clip, piece))) = {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            jobs.get(at).map(|job| (at, *job))
-        } {
-            let made = plans[clip].as_ref().map(|plan| plan.piece(piece, &frame));
-            *done[at].lock().unwrap_or_else(PoisonError::into_inner) = made;
-        }
-    };
-    let half = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
-    std::thread::scope(|scope| {
-        for _ in 1..half.min(jobs.len()) {
-            scope.spawn(work);
-        }
-        work();
+    let done = threads::each(jobs.len(), |at| {
+        let (clip, piece) = jobs[at];
+        plans[clip].as_ref().map(|plan| plan.piece(piece, &frame))
     });
 
     let begin = |plan: &Option<Plan<'_>>| {
@@ -338,8 +320,7 @@ pub fn pack_clips(
     let mut made: Vec<_> = plans.iter().map(begin).collect();
     drop(plans);
     for ((clip, _), done) in jobs.iter().zip(done) {
-        let piece = done.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let piece = piece.unwrap_or_else(|| Err("it was not packed".to_owned()));
+        let piece = done.unwrap_or_else(|| Err("it was not packed".to_owned()));
         let piece = piece.map_err(|why| {
             AnimError::InvalidInput(format!("clip '{}': {why}", clips[*clip].name))
         })?;

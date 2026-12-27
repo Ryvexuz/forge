@@ -93,8 +93,7 @@ impl Crew {
         }));
         if queue.idle < queue.jobs.len() && queue.threads.len() < self.most {
             let shared = self.shared.clone();
-            let thread = std::thread::Builder::new().name("game crew".to_owned());
-            match thread.spawn(move || shared.work()) {
+            match threads::spawn_beside("game crew", move || shared.work()) {
                 Ok(thread) => queue.threads.push(thread),
                 Err(_) if !queue.threads.is_empty() => {}
                 Err(_) => {

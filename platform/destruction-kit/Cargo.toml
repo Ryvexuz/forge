@@ -10,6 +10,7 @@ description = "Breakable objects for games: cutting meshes into pieces, what hol
 foundation = { path = "../../core/foundation" }
 game-physics = { path = "../game-physics" }
 mesh-kernel = { path = "../../core/mesh-kernel" }
+threads = { path = "../../core/threads" }
 
 [features]
 default = ["parallel"]
