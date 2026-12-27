@@ -240,6 +240,7 @@ impl PreviewStage {
                 decals: scene.decals.clone(),
                 tracks: scene.tracks.clone(),
                 finishing: world::Finishing::default(),
+                presses: Vec::new(),
             };
             let target = self.target.view(output, size, "Preview");
             let renderer = &mut self.renderer;

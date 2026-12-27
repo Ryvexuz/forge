@@ -175,6 +175,7 @@ impl Painter {
             decals: Vec::new(),
             tracks: Vec::new(),
             finishing: world::Finishing::default(),
+            presses: Vec::new(),
         };
         let there = There {
             models: None,
@@ -236,6 +237,7 @@ impl Painter {
             decals,
             tracks: Vec::new(),
             finishing: world::Finishing::default(),
+            presses: Vec::new(),
         };
         let there = There {
             models: None,
@@ -288,6 +290,7 @@ impl Painter {
             decals: Vec::new(),
             tracks: Vec::new(),
             finishing: world::Finishing::default(),
+            presses: Vec::new(),
         };
         let there = There {
             models: Some(&models),
@@ -476,6 +479,7 @@ impl Painter {
             decals: marks,
             tracks: Vec::new(),
             finishing: world::Finishing::default(),
+            presses: Vec::new(),
         };
         let there = There {
             models: Some(&models),

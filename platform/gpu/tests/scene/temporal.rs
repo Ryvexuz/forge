@@ -16,8 +16,10 @@ fn quality(smoothing: Smoothing) -> Quality {
     Quality {
         smoothing,
         bloom: false,
-        // The pictures to compare with are larger and would take finer versions.
+        // The pictures to compare with are larger and would take finer versions, and more blades for each
+        // root of grass. At a quarter they never have more than one.
         models: 0,
+        plants: 25,
         ..Quality::HIGH
     }
 }
@@ -400,7 +402,9 @@ fn strays(image: &CapturedImage, truth: &CapturedImage) -> usize {
 fn nothing_stays_on_thin_things_that_has_passed_them() {
     let _gpu = serial();
     let mut scene = capture(&lattice());
-    let blades: Vec<Blade> = (0..900)
+    // The first quarter is what one sees.
+    let blades: Vec<Blade> = (0..3600)
+        .map(|i| i % 900)
         .map(|i| Blade {
             root: [
                 -2.4 + 0.16 * (i % 30) as f32,
@@ -419,8 +423,10 @@ fn nothing_stays_on_thin_things_that_has_passed_them() {
         ..ParticleLook::default()
     };
     // Sparks that rise in front of grass, and a camera that goes by at six metres a second. When all
-    // that is thin kept what had been in front of it, there were 204 and 1,895 such pixels.
-    for (speed, count, most) in [(0.0, 24, 110), (6.0, 0, 1000)] {
+    // that is thin kept what had been in front of it, sparks left 144 such pixels more than there are
+    // without them, and the camera 1,895.
+    let mut still = 0;
+    for (speed, count) in [(0.0, 0), (0.0, 24), (6.0, 0)] {
         let mut strayed = 0;
         for i in 20..24 {
             let frame = |i: u32, with: &mut dyn FnMut(&Frame) -> CapturedImage| {
@@ -460,7 +466,11 @@ fn nothing_stays_on_thin_things_that_has_passed_them() {
             strayed += strays(&last, &truth);
         }
         println!("{strayed} strays with {count} sparks at {speed} metres a second");
-        assert!(strayed < most, "{strayed}");
+        match (speed > 0.0, count) {
+            (false, 0) => still = strayed,
+            (false, _) => assert!(strayed < still + 50, "{strayed} {still}"),
+            (true, _) => assert!(strayed < 1000, "{strayed}"),
+        }
     }
 }
 
@@ -554,7 +564,9 @@ fn another_size_keeps_what_has_been_found() {
 fn wind_moves_grass_and_plants_without_a_blur() {
     let _gpu = serial();
     let mut scene = capture(&lattice());
-    let blades: Vec<Blade> = (0..400)
+    // The first quarter is what one sees.
+    let blades: Vec<Blade> = (0..1600)
+        .map(|i| i % 400)
         .map(|i| Blade {
             root: [
                 -1.6 + 0.16 * (i % 20) as f32,

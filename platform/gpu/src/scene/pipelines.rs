@@ -1,6 +1,6 @@
 //! Bind group layouts and pipelines. All of them are built once, with the renderer.
 use super::Line;
-use super::grass::PackedBlade;
+use super::grass::{DrawnBlade, ROWS};
 use super::ground::{MAX_GROUND_LAYERS, Piece};
 use super::model::PackedLook;
 use super::models::Placement;
@@ -245,11 +245,14 @@ impl Layouts {
                     image(D2Array),
                     image(D2Array),
                     image(D2Array),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
-            world: layout(
+            world: self::layout(
+                device,
                 "world",
+                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
             distance: both("distance", &|several| vec![uniform, depth(D2, several)]),
@@ -444,14 +447,13 @@ pub(super) struct Pipelines {
     pub nearest: wgpu::ComputePipeline,
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
-    /// Without decals, and with them.
-    pub mesh: [wgpu::RenderPipeline; 2],
+    pub mesh: Fitted,
     pub glass: wgpu::RenderPipeline,
     /// The shape of meshes for an outline, and what is seen of it.
     pub shape: [wgpu::RenderPipeline; 2],
     /// Edges of meshes, where the graphics card can draw them.
     pub wire: Option<wgpu::RenderPipeline>,
-    pub blade: wgpu::RenderPipeline,
+    pub blades: [wgpu::RenderPipeline; ROWS.len()],
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
     pub resolve: wgpu::RenderPipeline,
@@ -465,7 +467,7 @@ pub(super) struct Pipelines {
 
 pub(super) struct Adding {
     /// Where blades of grass were in the last picture.
-    pub blade: wgpu::RenderPipeline,
+    pub blades: [wgpu::RenderPipeline; ROWS.len()],
     pub past: wgpu::RenderPipeline,
     pub upscale: wgpu::RenderPipeline,
 }
@@ -475,7 +477,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 37] = [
+pub(super) const SHADERS: [(&str, &str); 38] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -516,7 +518,24 @@ pub(super) const SHADERS: [(&str, &str); 37] = [
             "decals.wgsl",
             "shaded.wgsl",
             "blade.wgsl",
+            "bright.wgsl",
             "scene.wgsl"
+        ),
+    ),
+    (
+        "grass",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "bright.wgsl",
+            "blade.wgsl",
+            "grass.wgsl"
         ),
     ),
     (
@@ -867,15 +886,88 @@ fn shadow_state() -> Option<wgpu::DepthStencilState> {
     })
 }
 
-/// How a surface that the depth pass has is drawn without decals, and with them.
-fn with_and_without(recipe: &Recipe, device: &wgpu::Device) -> [wgpu::RenderPipeline; 2] {
-    [without::DECALS, 0].map(|lacks| {
-        Recipe {
-            switches: &[("without", f64::from(lacks | without::UNSEEN))],
-            ..recipe.clone()
+/// Something to do while pictures go on without it.
+pub(super) type Task = Box<dyn FnOnce() + Send>;
+
+type Make = dyn Fn(u32) -> wgpu::RenderPipeline + Send + Sync;
+
+/// Draws a kind of surface that the depth pass has. There is a pipeline that can do everything, and ones
+/// that have only what a picture needs.
+pub(super) struct Fitted {
+    general: wgpu::RenderPipeline,
+    made: Arc<Mutex<BTreeMap<u32, wgpu::RenderPipeline>>>,
+    make: Arc<Make>,
+}
+
+impl Fitted {
+    fn new(recipe: &Recipe, device: &wgpu::Device) -> Self {
+        let (device, module) = (device.clone(), recipe.module.clone());
+        let layouts: Vec<_> = recipe.layouts.iter().copied().cloned().collect();
+        let buffers: Vec<_> = (recipe.buffers.iter())
+            .map(|b| (b.array_stride, b.step_mode, b.attributes.to_vec()))
+            .collect();
+        let [label, vertex] = [recipe.label, recipe.vertex].map(str::to_owned);
+        let fragment = recipe.fragment.map(str::to_owned);
+        let depth = recipe.depth.clone();
+        let (strip, format, blend, samples) =
+            (recipe.strip, recipe.format, recipe.blend, recipe.samples);
+        let (cull, front) = (recipe.cull, recipe.front);
+        let make = move |without: u32| {
+            let layouts: Vec<_> = layouts.iter().collect();
+            let buffers: Vec<_> = (buffers.iter())
+                .map(
+                    |(array_stride, step_mode, attributes)| wgpu::VertexBufferLayout {
+                        array_stride: *array_stride,
+                        step_mode: *step_mode,
+                        attributes,
+                    },
+                )
+                .collect();
+            Recipe {
+                label: &label,
+                layouts: &layouts,
+                module: &module,
+                vertex: &vertex,
+                fragment: fragment.as_deref(),
+                buffers: &buffers,
+                strip,
+                format,
+                blend,
+                depth: depth.clone(),
+                samples,
+                cull,
+                front,
+                switches: &[("without", f64::from(without | without::UNSEEN))],
+                wire: false,
+            }
+            .build(&device)
+        };
+        Self {
+            general: make(0),
+            made: Arc::default(),
+            make: Arc::new(make),
         }
-        .build(device)
-    })
+    }
+
+    /// The one that lacks what `without` names, or the general one while that is being made. They draw the same.
+    pub(super) fn get(&self, without: u32) -> wgpu::RenderPipeline {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.get(&without).unwrap_or(&self.general).clone()
+    }
+
+    /// Makes that one, if it is missing.
+    pub(super) fn job(&self, without: u32) -> Option<Task> {
+        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if made.contains_key(&without) {
+            return None;
+        }
+        let (made, make) = (self.made.clone(), self.make.clone());
+        Some(Box::new(move || {
+            let pipeline = make(without);
+            let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
+            made.insert(without, pipeline);
+        }))
+    }
 }
 
 fn wires(device: &wgpu::Device) -> bool {
@@ -950,8 +1042,9 @@ impl Pipelines {
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x2, 2 => Float32x2, 3 => Unorm8x4];
         let instance =
             wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32];
-        let blade =
-            wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2];
+        let blade = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Float16x2, 4 => Uint32x2
+        ];
         let sprite = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let meshes = [
             buffer(stride::<PackedVertex>(), Vertex, &vertex),
@@ -961,7 +1054,7 @@ impl Pipelines {
             buffer(stride::<PackedVertex>(), Vertex, &vertex[..1]),
             buffer(stride::<PackedInstance>(), Instance, &instance[..3]),
         ];
-        let blades = [buffer(stride::<PackedBlade>(), Instance, &blade)];
+        let blades = [buffer(stride::<DrawnBlade>(), Instance, &blade)];
         let sprites = [buffer(stride::<PackedSprite>(), Instance, &sprite)];
 
         let depth = depth_state;
@@ -1012,19 +1105,22 @@ impl Pipelines {
             let [moved, past, upscale] =
                 ["moved", "past", "upscale"].map(|name| module(device, sampling, name));
             Adding {
-                blade: Recipe {
-                    label: "way of grass",
-                    layouts: &[&layouts.globals],
-                    module: &moved,
-                    vertex: "vs_blade",
-                    fragment: Some("fs_moved"),
-                    buffers: &blades,
-                    strip: true,
-                    format: WAY,
-                    depth: depth(false, wgpu::CompareFunction::Equal),
-                    ..mesh.clone()
-                }
-                .build(device),
+                blades: ROWS.map(|rows| {
+                    Recipe {
+                        label: "way of grass",
+                        layouts: &[&layouts.globals],
+                        module: &moved,
+                        vertex: "vs_blade",
+                        fragment: Some("fs_moved"),
+                        buffers: &blades,
+                        strip: true,
+                        format: WAY,
+                        depth: depth(false, wgpu::CompareFunction::Equal),
+                        switches: &[("blade_rows", f64::from(rows))],
+                        ..mesh.clone()
+                    }
+                    .build(device)
+                }),
                 past: full("past", &layouts.past, &past, "fs_past", WAY, None),
                 upscale: full(
                     "upscale",
@@ -1114,16 +1210,27 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
-            blade: Recipe {
-                label: "grass",
-                vertex: "vs_blade",
-                fragment: Some("fs_blade"),
-                buffers: &blades,
-                strip: true,
-                depth: depth(true, wgpu::CompareFunction::Greater),
-                ..mesh.clone()
-            }
-            .build(device),
+            blades: ROWS.map(|rows| {
+                Recipe {
+                    label: "grass",
+                    vertex: if rows > 4 {
+                        "vs_blade"
+                    } else {
+                        "vs_blade_small"
+                    },
+                    fragment: Some(if rows > 4 {
+                        "fs_blade"
+                    } else {
+                        "fs_blade_small"
+                    }),
+                    buffers: &blades,
+                    strip: true,
+                    depth: depth(true, wgpu::CompareFunction::Greater),
+                    switches: &[("blade_rows", f64::from(rows))],
+                    ..mesh.clone()
+                }
+                .build(device)
+            }),
             sprite: Recipe {
                 label: "sprites",
                 vertex: "vs_sprite",
@@ -1143,7 +1250,7 @@ impl Pipelines {
                 ..mesh.clone()
             }
             .build(device),
-            mesh: with_and_without(&mesh, device),
+            mesh: Fitted::new(&mesh, device),
             distance: full(
                 "distance",
                 &layouts.distance[sampling as usize],
@@ -1322,6 +1429,8 @@ pub(super) mod without {
     /// Shadows whose edge widens with distance.
     pub const SOFT_EDGES: u32 = 2;
     pub const DECALS: u32 = 4;
+    /// Any that shine on surfaces by themselves.
+    pub const LAMPS: u32 = 64;
     pub const BOUNCE: u32 = 8;
     /// What stands around in smooth surfaces.
     pub const MIRRORS: u32 = 32;
@@ -1755,7 +1864,7 @@ pub(super) struct GroundPipelines {
     shadow: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
     wire: Option<wgpu::RenderPipeline>,
-    scene: [wgpu::RenderPipeline; 2],
+    pub scene: Fitted,
     /// Shadow and depth of pieces with holes.
     holed: Option<[wgpu::RenderPipeline; 2]>,
 }
@@ -1837,23 +1946,24 @@ impl GroundPipelines {
             shadow: shadow.build(device),
             depth: depth.build(device),
             wire: wires(device).then(|| scene.clone().wire().build(device)),
-            scene: with_and_without(&scene, device),
+            scene: Fitted::new(&scene, device),
         }
     }
 
-    pub(super) const fn get(
+    /// `without` as in [`Fitted::get`].
+    pub(super) fn get(
         &self,
         stage: Stage,
         holed: bool,
-        decals: bool,
-    ) -> Option<&wgpu::RenderPipeline> {
+        without: u32,
+    ) -> Option<wgpu::RenderPipeline> {
         match (stage, &self.holed) {
-            (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow),
-            (Stage::Depth, Some([_, depth])) if holed => Some(depth),
-            (Stage::Shadow, _) => Some(&self.shadow),
-            (Stage::Depth, _) => Some(&self.depth),
-            (Stage::Scene, _) => Some(&self.scene[decals as usize]),
-            (Stage::Wire, _) => self.wire.as_ref(),
+            (Stage::Shadow, Some([shadow, _])) if holed => Some(shadow.clone()),
+            (Stage::Depth, Some([_, depth])) if holed => Some(depth.clone()),
+            (Stage::Shadow, _) => Some(self.shadow.clone()),
+            (Stage::Depth, _) => Some(self.depth.clone()),
+            (Stage::Scene, _) => Some(self.scene.get(without)),
+            (Stage::Wire, _) => self.wire.clone(),
             (Stage::MarkAll | Stage::MarkSeen | Stage::Moved, _) => None,
         }
     }

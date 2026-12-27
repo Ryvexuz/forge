@@ -7,7 +7,7 @@ use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, Show};
 use game_script::{
     GameHost as _, NavHost as _, PlantFound, PlantHost as _, Ray, ScriptValue, Walking,
 };
-use gpu::scene::{CapturedImage, SceneCapture, SceneStats};
+use gpu::scene::{CapturedImage, Press, SceneCapture, SceneStats};
 use live_link::land::Land;
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::{LevelDocument, Terrain};
@@ -243,15 +243,27 @@ impl Seen {
 }
 
 fn garden(folder: &Folder, size: f32, plants: &str, eye: [f32; 3]) -> std::path::PathBuf {
+    garden_with(folder, size, plants, eye, "")
+}
+
+fn garden_with(
+    folder: &Folder,
+    size: f32,
+    plants: &str,
+    eye: [f32; 3],
+    things: &str,
+) -> std::path::PathBuf {
     folder.write("cube.glb", &cube(6));
+    folder.write("walker.luau", SCRIPT.as_bytes());
     let [x, y, z] = eye;
     let body = format!(
         "world\n  size {size} 100 {size}\nterrain\n  size {size}\n  layer Moss\n  layer Sand\n{plants}  \
          mix 2 2\n  mix-row 0 ff0000ff\n  mix-row 1 ff0000ff\n\
          entity 1 \"Eye\"\n  position {x} {y} {z}\n  rotation-degrees -90 0 0\n  \
-         camera fov 90 near 0.1 far 500 active\n"
+         camera fov 90 near 0.1 far 500 active\n{things}"
     );
-    folder.level("garden", &[("cube", "cube.glb")], &body)
+    let assets = [("walker", "walker.luau"), ("cube", "cube.glb")];
+    folder.level("garden", &assets, &body)
 }
 
 #[test]
@@ -425,4 +437,61 @@ fn what_a_script_fells_is_out_of_the_picture_at_once() {
     seen.draw(&game);
     let again = seen.settle(&game).0;
     assert_eq!((again.plants, again.blades), (before.plants, before.blades));
+}
+
+#[test]
+fn whoever_moves_in_grass_leaves_a_path() {
+    let folder = Folder::new("plants-path");
+    let things = "entity 2 \"Walker\"\n  position 4 0.1 0\n  collider capsule 0.4 1.8 character 70 offset 0 0.9 0\n  \
+                  script walker\n\
+                  entity 3 \"Log\"\n  position -4 0.31 0\n  collider box 4 0.6 0.6 dynamic 300\n\
+                  entity 4 \"Wall\"\n  position 0 0.5 6\n  collider box 2 1 2 static\n";
+    let grass = "  plant Grass every 0.25 size 0.3 0.6 reach 60\n";
+    let level = |plants: &str| garden_with(&folder, 64.0, plants, [0.0, 9.0, 0.0], things);
+    let bare = start(&level(""));
+    assert_eq!(bare.picture().presses, []);
+
+    let mut game = start(&level(grass));
+    let mut seen = Seen::new();
+    seen.capture.renderer_mut().set_stills(false);
+    wait(&mut game, 30);
+    // The walker is one disc, the log is a row of them, and the wall is not in it: it was built there.
+    let all = game.picture().presses;
+    let (log, walker): (Vec<&Press>, Vec<&Press>) = all.iter().partition(|press| press.at[0] < 0.0);
+    assert_eq!((walker.len(), log.len()), (1, 7), "{all:?}");
+    assert!((walker[0].radius - 0.4).abs() < 1e-3 && walker[0].at[1].abs() < 0.1);
+    let ends = log.iter().map(|press| press.at[0]);
+    let (low, high) = ends.fold((0.0_f32, -9.0_f32), |(a, b), x| (a.min(x), b.max(x)));
+    assert!(
+        (low + 5.7).abs() < 0.05 && (high + 2.3).abs() < 0.05,
+        "{all:?}"
+    );
+    assert!(
+        log.iter()
+            .all(|press| press.at[1].abs() < 0.1 && (press.radius - 0.3).abs() < 1e-3)
+    );
+
+    let id = game.world().find_by_name("Walker").unwrap();
+    let (_, before) = seen.settle(&game);
+    let way = Some(ScriptValue::Vec3([0.0, 0.0, -4.0]));
+    game.world_mut().set_property(id, "way", way).unwrap();
+    for _ in 0..60 {
+        wait(&mut game, 1);
+        seen.draw(&game);
+    }
+    let (_, after) = seen.draw(&game);
+    // From 9 m up, 64 pixels are 18 m: the walker went from the middle to 4 m above it.
+    let changed = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+        let spots = y.flat_map(|y| x.clone().map(move |x| (x, y)));
+        let gaps = spots.map(|(x, y)| {
+            let (a, b) = (before.pixel(x, y), after.pixel(x, y));
+            (0..3).map(|k| f64::from(a[k].abs_diff(b[k]))).sum::<f64>()
+        });
+        gaps.clone().sum::<f64>() / gaps.count() as f64
+    };
+    let (path, beside) = (changed(61..64, 19..30), changed(72..75, 19..30));
+    assert!(
+        path > 3.0 * beside + 3.0,
+        "{path} on the path, {beside} beside it"
+    );
 }

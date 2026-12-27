@@ -116,6 +116,11 @@ it, so that it does not light what is behind a wall
 then ever more slowly, and stops when nothing around it changes. The picture then asks the probes for one pixel
 in four.
 
+Most turns go to probes that have much to learn. Those that have had 32 rounds share a quarter of them, and those
+next to things that keep moving three eighths. A lamp that changes makes the probes it reaches start again when
+what changes there is more than a fifth of the light of all lamps. So a flame may flicker and sparks may fly, and
+one that dies down is noticed all the same. Rays find the 64 lamps that give the most near the eye.
+
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
@@ -223,10 +228,13 @@ shadows and mirrors. 50 pictures each, two rounds of both in turns, at quality `
 
 | | Samples | Temporal | Finding the way back | From samples to pixels | Bloom |
 |---|---|---|---|---|---|
-| The level "wood", all pixels | 33.5 | 31.0 | 2.3 | 0.6 → 1.7 | 1.1 → 1.5 |
-| 0.5 of its size | 16.7 | 17.9 | 0.7 | 0.2 → 1.5 | 0.6 → 1.5 |
-| The last wave of Foundry, all pixels | 30.7 | 30.3 | 1.4 | 1.2 → 2.0 | 1.2 → 1.7 |
-| 0.5 of its size | 14.5 | 17.1 | 0.4 | 0.4 → 2.0 | 0.7 → 1.8 |
+| The level "wood", all pixels | 35.3 | 31.3 | 2.7 | 0.8 → 1.9 | 0.9 → 1.4 |
+| 0.5 of its size | 15.1 | 15.4 | 0.8 | 0.2 → 1.7 | 0.4 → 1.2 |
+| The last wave of Foundry, all pixels | 32.8 | 32.6 | 1.7 | 1.5 → 2.3 | 1.1 → 1.6 |
+| 0.5 of its size | 15.9 | 17.6 | 0.5 | 0.5 → 2.2 | 0.5 → 1.4 |
+
+Other programs kept the processor busy meanwhile, and so the memory that both share. Numbers of one round go
+with each other, and those of another day may all be a tenth higher or lower.
 
 Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
 There temporal costs more than samples, as its last steps work on all pixels of the screen.
@@ -274,6 +282,35 @@ that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
 11 ms.
+
+## What a surface costs
+
+All lighting of a surface happens in one pixel shader, in `model.wgsl` for models and in `shaded.wgsl` for ground
+and simple shapes. It is long, and what decides its speed on a Radeon 740M is less the work in a pixel than how
+many registers the busiest place of the shader needs, as that says how many pixels can be on their way at once:
+96 or fewer let 10 groups run, more than that only 8. Rare paths count as much as others.
+
+- What needs the most, looking into the picture and the probes for smooth surfaces, comes before all that only
+  the end needs. New work belongs where little else is held.
+- What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
+  draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
+- Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
+
+`RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
+VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
+other programs were compiling:
+
+| | Samples, all pixels | Temporal, all pixels | Samples, half | Temporal, half |
+|---|---|---|---|---|
+| The level "wood" | 16.0 → 12.9 | 10.6 → 7.7 | 4.6 → 3.7 | 3.3 → 2.6 |
+| Foundry, first view | 17.6 → 15.0 | 15.8 → 13.4 | 4.0 → 3.5 | 4.2 → 3.8 |
+| Foundry, second view | 12.8 → 10.9 | 11.7 → 9.8 | 6.2 → 5.3 | 6.1 → 5.2 |
+
+A lit plane that fills the picture takes 5 to 6 ms with four samples:
+0.8 to be drawn at all, 1.4 for the sky's light and reflection, 1.2 to 1.6 for the sun with soft shadows, 1.1 for
+bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut out. Ground with four painted layers
+mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
+picture.
 
 ## Light in the air
 
@@ -450,6 +487,46 @@ in the wood at noon. A frame that makes all at once, after a sudden change, does
 | Here | One picture of the whole sky, a part in each frame | Being in or above them, other kinds, painted maps of them |
 | [Unreal's volumetric clouds](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine) | Rays for each view at a quarter to all of its size, from materials that can be anything; shade from maps | The page gives no cost |
 | [Unity's volumetric clouds](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-realistic-clouds-volumetric-clouds.html) | Clouds with shade that one can fly through, in its high definition renderer | The page gives no cost |
+
+## Grass
+
+A meadow is a list of roots, about one for every blade that a level paints. The graphics card makes grass of
+them for each picture, after [Ghost of Tsushima](https://gdcvault.com/play/1027214):
+a compute pass (`grass.wgsl`) finds the roots in view, lets blades grow from them and writes one draw for each of
+eight rings around the eye.
+
+- Near the eye a root has up to four thin blades, and from where one is about two pixels wide, fewer and wider
+  ones. From 0.01 to 0.14 metres a pixel they send back as much light, within 25 %. Further out only some of the
+  roots have one.
+- Blades that are 150 pixels tall have seven rows of vertices, and those of less than nine pixels are one
+  triangle. All of them cover the same share of what the full shape would.
+- They stand in tufts that lean one way, bend in the wind, and some are dry.
+- Sun, lamps and bounced light are found once for a root. Only the nearest ring is lit for each pixel.
+- `Quality::plants` takes away roots and blades alike.
+- Ground gets as much less sun and sky as the leaves over it take. A meadow knows how many square metres of leaf
+  it has over each cell of 0.375 metres, and a picture of 144 metres around the eye, made anew every few metres,
+  holds the sum. Blades throw no shadows of their own, and only a `Ground` is darker below them.
+- What it knows of bounced light is what the picture showed there last, or probes where something is in front.
+- It gives way to what touches the ground. `Frame::presses` lists discs with the height of their underside; grass
+  below one lies down away from its middle, no lower than that height, and stands again within nine seconds. A
+  picture of 64 metres around the eye in cells of 0.125 metres remembers who was where. A game passes on its
+  walkers, loose bodies and wheels by itself, within 32 metres. Plants lower than a metre tip over with
+  the grass; bushes and trees do not.
+
+`tests/scene/plants.rs` checks how much light it sends back from near and far, and that the ground below keeps the
+share of the light that theory says, within 0.05, `tests/scene/temporal.rs` that it
+moves in the wind without a blur.
+
+On an integrated Radeon 740M at 1920 × 1080 with everything at `high`, growing takes 1.5 to 1.9 ms where grass fills the
+view. Drawing a field of it takes 5 to 6 ms more than the bare ground, and the same as the earlier grass that had
+one wide blade for each root. All solid things of that picture take 19 ms with four samples and 9 ms with temporal
+smoothing: most of it is the cost of thin things in depth with four samples; the order in which the rings are drawn makes no difference.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | Roots from the level, blades from a compute pass, lit once a root | Shadows of blades, grass that catches light at its edges against the sun |
+| Ghost of Tsushima | Blades from a compute pass for tiles around the eye. Second-hand accounts say about 83,000 of them in 2.5 ms on a PlayStation 4 | The talk itself was not at hand to check that |
+| [Unreal's landscape grass](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Landscape/FGrassVariety) | Copies of meshes that the material of a landscape places | Blades that are made as they are needed; the page gives no cost |
 
 ## Exposure
 

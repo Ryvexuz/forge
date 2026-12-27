@@ -48,6 +48,7 @@
 mod bounce;
 mod capture;
 mod clouds;
+mod cover;
 mod decals;
 mod decoded;
 mod describe;
@@ -79,6 +80,7 @@ mod surroundings;
 mod temporal;
 mod texture;
 mod timing;
+mod trodden;
 mod wide;
 mod window;
 
@@ -90,7 +92,7 @@ pub use decals::{
 pub use describe::{
     Adapt, Air, Backdrop, Blade, Blend, Camera, CloudLayer, Clouds, Cone, Cover, Display,
     Environment, Facing, Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist,
-    Outline, Paint, Panel, Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post,
+    Outline, Paint, Panel, Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Press,
     Projection, Quality, RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface,
     SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
