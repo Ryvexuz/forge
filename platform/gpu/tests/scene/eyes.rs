@@ -111,8 +111,8 @@ fn edges_are_as_smooth_in_the_dark_as_in_light() {
             [0.15, 6.0, 0.3, 12.0, 0.1].map(|v: f32| [v * scale, 0.7 * v * scale, 0.4 * v * scale]);
         let mut scene = capture(&boards(&lights));
         let mut frame = looking(post, 0.0);
-        // Looking up, no edge goes straight up the picture.
-        frame.camera = Camera::look_at([0.0; 3], [0.1, 0.45, 1.0], 1.2);
+        // Looking up, no edge goes straight up the picture. Nothing but boards is in it.
+        frame.camera = Camera::look_at([0.0; 3], [0.1, 0.45, 1.0], 1.0);
         // The first picture finds out how bright it is, and the next knows.
         scene.capture(&frame, 192, 108).expect("render");
         scene.capture(&frame, 192, 108).expect("render")
