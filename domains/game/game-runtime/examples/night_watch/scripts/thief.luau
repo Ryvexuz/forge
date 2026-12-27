@@ -26,11 +26,9 @@ function control(dt: number)
 	local speed = vector.magnitude(way) * (if runs then settings.run else settings.sneak)
 	entity.velocity = (if speed > 0 then vector.normalize(way) * speed else vector.zero)
 		+ vector.create(0, entity.velocity.y, 0)
-	if speed < 0.1 then
-		entity:play_animation("idle", { loop = true, blend = 0.2 })
-	else
+	entity:animate("speed", speed)
+	if speed >= 0.1 then
 		entity:look_at(entity.position + way)
-		entity:play_animation("walk", { loop = true, speed = speed / 3, blend = 0.15 })
 	end
 
 	-- Every step of somebody who runs can be heard.
@@ -42,7 +40,7 @@ function control(dt: number)
 		end
 	end
 	if input.pressed("fire") and not state.over then
-		local pebble = world.spawn("pebble", entity.position + vector.create(0, 0.6, 0) + ahead * 0.7)
+		local pebble = world.spawn("pebble", entity.position + vector.create(0, 1.5, 0) + ahead * 0.7)
 		pebble.velocity = (ahead + vector.create(0, 0.55, 0)) * settings.throw
 	end
 

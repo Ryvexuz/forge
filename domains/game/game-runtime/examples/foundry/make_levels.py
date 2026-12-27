@@ -7,12 +7,29 @@ Run it again after any file of the project has changed, because levels hold size
 """
 
 import math
+import sys
 
 from levelfile import HERE, Level, nums
+
+sys.path.insert(0, str(HERE.parents[4] / "platform/materials/ready"))
+
+from building import bring, instance  # noqa: E402
 
 HALF_X, HALF_Z = 14, 12      # the inner wall
 YARD_X, YARD_Z = 28, 24      # the high wall around the yard
 WARM = "color 1 0.62 0.30"
+# Which ready-made materials the brick and the concrete of a model wear.
+BRICK, CONCRETE = 'material @materials/sooted_bricks.bsmat on "sooted brick"', 'material @materials/grey.bsmat on "concrete"'
+
+
+def materials():
+    folder = HERE / "materials"
+    folder.mkdir(exist_ok=True)
+    bring(folder, "stones", "gravel", "bricks", "concrete")
+    instance(folder, "setts", "stones", tint=[0.6, 0.55, 0.5], scale=0.65)
+    instance(folder, "cinders", "gravel", tint=[0.45, 0.42, 0.42], scale=1.6)
+    instance(folder, "sooted_bricks", "bricks", tint=[0.95, 0.72, 0.62], dirt=0.5, foot=0.9)
+    instance(folder, "grey", "concrete", tint=[0.72, 0.66, 0.58], dirt=0.5)
 
 
 def looks(level, night, evening=False):
@@ -37,18 +54,18 @@ def solid(x, y, z, side=0.0, up=None):
 def scenery(level):
     """What stands around, for all levels."""
     e = level.entity
-    level.prefab("column", ("Column", ["model @models/column.glb", solid(0.8, 3.6, 0.8)]))
-    level.prefab("solid_wall", ("Wall", ["model @models/solid_wall.glb", solid(4, 2.6, 0.5)]))
+    level.prefab("column", ("Column", [f"model @models/column.glb {CONCRETE}", solid(0.8, 3.6, 0.8)]))
+    level.prefab("solid_wall", ("Wall", [f"model @models/solid_wall.glb {BRICK} {CONCRETE}", solid(4, 2.6, 0.5)]))
     level.prefab("lamp_post", ("Lamp post", ["model @models/lamp_post.glb", solid(0.4, 4, 0.4)]),
                  ("Light", 1, ["position 0 3.3 -0.95", f"light point 16 {WARM} intensity 36"]))
     level.prefab("column_light", ("Light", [f"light point 14 {WARM} intensity 30"]))
     for kind in "abc":
-        level.prefab(f"yard_wall_{kind}", ("Yard wall", [f"model @models/yard_wall_{kind}.glb", solid(8, 5.5, 1.1)]))
-    level.prefab("yard_gate", ("Yard gate", ["model @models/yard_gate.glb", solid(1.7, 5.8, 1.5, -3.2)]),
+        level.prefab(f"yard_wall_{kind}", ("Yard wall", [f"model @models/yard_wall_{kind}.glb {BRICK.replace('sooted brick', 'brick') if kind == 'b' else BRICK} {CONCRETE}", solid(8, 5.5, 1.1)]))
+    level.prefab("yard_gate", ("Yard gate", [f"model @models/yard_gate.glb {CONCRETE}", solid(1.7, 5.8, 1.5, -3.2)]),
                  ("Right side", 1, [solid(1.7, 5.8, 1.5, 3.2)]),
                  ("Back", 1, ["position 0 0 -3.1", solid(5, 5, 0.4)]))
 
-    e("Ground", (0, 0, 0), 0, "model @models/ground.glb", "collider box 66 1 60 static friction 0.8 offset 0 -0.5 0")
+    e("Ground", (0, 0, 0), 0, 'model @models/ground.glb material @materials/setts.bsmat on "setts" material @materials/cinders.bsmat on "slag"', "collider box 66 1 60 static friction 0.8 offset 0 -0.5 0")
     e("Furnace", (0, 0, 0), 0, 'model @models/furnace.glb animation "work"', "collider mesh @models/furnace_solid.glb static friction 0.6", "script @scripts/furnace.luau", "tags furnace")
     e("Hall sound", (0, 2, 0), 0, "reverb box 28 9 24 decay 1.5 damping 0.45 wet 0.32 fade 4")
 
@@ -99,9 +116,9 @@ def scenery(level):
 
     # Beyond the wall.
     for x, z, turn in ((-17, -38, 0), (14, -41, 0), (45, -8, 90), (-45, 8, 90), (20, 39, 0)):
-        e("Hall", (x, 0, z), turn, "model @models/hall.glb")
+        e("Hall", (x, 0, z), turn, f"model @models/hall.glb {BRICK} {CONCRETE}")
     for x, z in ((-29, -46), (2, -52), (33, -40), (52, 14), (-52, -14)):
-        e("Chimney", (x, 0, z), 0, "model @models/stack.glb")
+        e("Chimney", (x, 0, z), 0, f"model @models/stack.glb {BRICK}")
         e("Chimney smoke", (x, 21.8, z), 0, "effect @effects/chimney.bsfx")
     for x, z in ((36, -24), (-38, -28), (-16, 40)):
         e("Tank", (x, 0, z), 0, "model @models/tank.glb")
@@ -115,7 +132,7 @@ SOFT = {(-8, -12): 0, (8, -12): 0, (-8, 12): 0, (8, 12): 0, (-14, -2): 90, (-14,
 
 def walls(level):
     level.prefab("brick_wall", ("Brick wall", [
-        "model @models/soft_wall.glb", "collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0",
+        'model @models/soft_wall.glb material @materials/sooted_bricks.bsmat on "brick"', "collider box 3.4 2.3 0.4 static friction 0.6 offset 0 1.15 0",
         "breakable bricks 0.4 0.19 0.2 strength 900 density 1700 held bottom seed 3 inside @textures/brick_color.jpg color 0.8 0.7 0.65 dust @effects/chips.bsfx sound hit_stone", "tags wall"]))
     level.prefab("barricade", ("Barricade", [
         "model @models/barricade.glb", "collider box 3.2 1.56 0.22 static friction 0.6 offset 0 0.78 0",
@@ -187,7 +204,7 @@ def shift(name, title, night):
     for z in (-HALF_Z, HALF_Z):
         e("Gateway place", (0, 0, z), 0, "script @scripts/place.luau", 'param prefab text "barricade"', "param filled bool false", "tags place")
     for k, (x, z, turn) in enumerate(((5.5, -8.6, 0), (-5.5, 8.6, 180), (-10.6, -4.6, 90), (10.6, 4.6, -90))):
-        e("Site", (x, 0, z), turn, "model @models/turret_site.glb", solid(1.2, 0.35, 1.2), "script @scripts/site.luau",
+        e("Site", (x, 0, z), turn, f"model @models/turret_site.glb {CONCRETE}", solid(1.2, 0.35, 1.2), "script @scripts/site.luau",
           f"param ready bool {'true' if k == 0 and not night else 'false'}", "tags site")
     for x, z, turn in ((-17.5, -14.5, 10), (-18.8, -14.2, 35), (17.5, 12.6, 5), (17.2, 14, 50), (24.5, 8, 0), (-24.4, 10, 15), (-3.8, -19.6, 25), (4.6, 18.9, 70), (11.8, 9.8, 0), (-12, -9.9, 0)):
         e("Crate", (x, 0, z), turn, "model @models/crate.glb", "collider box 1 1 1 static friction 0.6 offset 0 0.5 0",
@@ -208,7 +225,7 @@ def menu():
     e = level.entity
     e("Title", (8, 3, 11), 0, "camera fov 52 near 0.1 far 400 active", "script @scripts/title.luau")
     for (x, z), turn in SOFT.items():
-        e("Brick wall", (x, 0, z), turn, "model @models/soft_wall.glb")
+        e("Brick wall", (x, 0, z), turn, 'model @models/soft_wall.glb material @materials/sooted_bricks.bsmat on "brick"')
     for seat, clip, x, z, turn in ((1, "idle", 5.6, 6.4, 40), (2, "work", 1.4, 5.0, 10), (3, "loaded", -2.6, 6.6, 60)):
         worker = e("Worker", (x, 0, z), turn, f'model @models/worker_{seat}.glb animation "{clip}"')
         for title, joint, model in (("Rivet gun", "gun", "rivet_gun"), ("Hod", "load", "hod")):
@@ -235,6 +252,7 @@ def everything(level, ui_only=False):
 
 
 if __name__ == "__main__":
+    materials()
     menu()
     shift("day", "Evening shift", False)
     shift("night", "Night shift", True)

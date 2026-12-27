@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Writes the models and the level of this example. Run it again after changing a script or the mind, because the
 level holds sizes and hashes. It uses the tools of the Foundry beside it. Everything stands on y = 0, and -Z is ahead.
+The watchman and the thief are from make_people.py.
 """
 
 import math
-import shutil
 import sys
 from pathlib import Path
 
@@ -17,7 +17,6 @@ from building import bring, instance, paint, worn_box  # noqa: E402
 from shapes import Look, Model  # noqa: E402
 
 levelfile.HERE = HERE
-FIGURES = HERE.parents[4] / "platform/game-script/examples/key_and_door/models"
 
 # Those with a material of nodes in the level have it by these names. The colour is for the rest of the time.
 BRICK = Look("brick", (0.34, 0.20, 0.15), 0.9)
@@ -205,9 +204,9 @@ def ground():
 
 def level():
     level = levelfile.Level("Night watch")
-    level.world += ["size 100 30 100", "gravity 0 -9.81 0", "sky-top 0.02 0.035 0.09", "sky-horizon 0.06 0.08 0.14",
-                    "sky-ambient 0.5", "bounce 1", "mirrors 1", "sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows",
-                    "mist 0.015 height 6", "look natural adapt 0.4 even 0.1 0.15",
+    level.world += ["size 100 30 100", "gravity 0 -9.81 0", "sky-top 0.008 0.014 0.04", "sky-horizon 0.03 0.042 0.08",
+                    "sky-ambient 0.5", "bounce 1", "mirrors 1", "sun -0.4 -0.7 0.35 color 0.5 0.66 1 intensity 0.3 shadows",
+                    "mist 0.015 height 6", "look natural adapt 0.2 even 0.1 0.15",
                     "navigation radius 0.45 height 1.8 climb 0.3 slope 45"]
     e = level.entity
     level.terrain = ground()
@@ -221,9 +220,12 @@ def level():
         "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
         ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 36 shadows"]))
     level.prefab("watchman", ("Watchman", [
-        'model @models/guard.glb animation "idle"', "collider capsule 0.4 1.8 character 80 friction 0 bounce 0",
+        "model @models/guard.glb graph @models/guard_moves.bsanim",
+        "collider capsule 0.36 1.8 character 80 friction 0 bounce 0 offset 0 0.9 0",
         "walker speed 2", "mind @minds/watchman.bsmind", "senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief",
-        "script @scripts/watchman.luau", "tags watchman"]))
+        "script @scripts/watchman.luau", "tags watchman"]),
+        ("Torch", 1, ['parent-joint "lamp"', "position 0 0 -0.17", "rotation-degrees -4 0 0",
+                      "light spot 14 9 24 color 1 0.88 0.66 intensity 260 shadows"]))
     level.prefab("pebble", ("Pebble", ["model @models/pebble.glb", "collider sphere 0.05 dynamic 0.1 friction 0.9 bounce 0.2",
                                        "script @scripts/pebble.luau"]))
     edge = YARD / 2 - 1
@@ -243,9 +245,9 @@ def level():
         e("Lamp post", (x, 0, z), copy="post")
     e("Chest", (0, 0, -3), 0, 'model @models/chest.glb material @materials/crates.bsmat on "wood"', "light point 3 color 1 0.75 0.3 intensity 2")
     for x, z, turn in ((0, -8, 180), (-12, 4, 90), (12, 6, -90)):
-        e("Watchman", (x, 0.9, z), turn, copy="watchman")
-    e("Thief", (0, 0.9, 19.5), 0, 'model @models/player.glb animation "idle"',
-      "collider capsule 0.4 1.8 character 70 friction 0 bounce 0", "script @scripts/thief.luau", "tags thief")
+        e("Watchman", (x, 0, z), turn, copy="watchman")
+    e("Thief", (0, 0, 19.5), 0, "model @models/burglar.glb graph @models/burglar_moves.bsanim",
+      "collider capsule 0.36 1.8 character 70 friction 0 bounce 0 offset 0 0.9 0", "script @scripts/thief.luau", "tags thief")
     e("Camera", (0, 3, 24), 0, "camera fov 60 near 0.1 far 200 active", "script @scripts/camera.luau")
     for x, z in ((-19, -19), (19, -19), (-19, 19), (19, 19), (-4.25, 19), (4.25, 19), (-6, -8.75), (6, -8.75)):
         e("Pier", (x, 0, z), 0, f"model @models/pier.glb {stone}")
@@ -253,8 +255,6 @@ def level():
 
 
 def main():
-    for figure in ("guard", "player"):
-        shutil.copy(FIGURES / f"{figure}.glb", HERE / "models")
     materials = HERE / "materials"
     bring(materials, "gravel", "paving", "soil", "moss", "bricks", "stones", "concrete", "planks", "metal")
     instance(materials, "coping", "concrete", tint=[1.15, 1.08, 0.92], dirt=0.5)

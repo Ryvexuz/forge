@@ -1,0 +1,122 @@
+{
+ "format": "animation-graph",
+ "version": 1,
+ "parameters": [
+  {
+   "name": "speed",
+   "type": "float",
+   "smoothing_hz": 5
+  }
+ ],
+ "clips": [
+  {
+   "name": "idle"
+  },
+  {
+   "name": "sneak",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.22
+    },
+    {
+     "name": "step",
+     "time": 0.42
+    },
+    {
+     "name": "step",
+     "time": 0.64
+    }
+   ]
+  },
+  {
+   "name": "jog",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.19
+    },
+    {
+     "name": "step",
+     "time": 0.58
+    }
+   ]
+  },
+  {
+   "name": "run",
+   "events": [
+    {
+     "name": "step",
+     "time": 0.14
+    },
+    {
+     "name": "step",
+     "time": 0.39
+    }
+   ]
+  }
+ ],
+ "blend_spaces": [
+  {
+   "name": "moves",
+   "axes": [
+    "speed"
+   ],
+   "samples": [
+    {
+     "clip": "idle",
+     "at": [
+      0
+     ]
+    },
+    {
+     "clip": "sneak",
+     "at": [
+      1.8
+     ]
+    },
+    {
+     "clip": "jog",
+     "at": [
+      3.2
+     ]
+    },
+    {
+     "clip": "run",
+     "at": [
+      5.5
+     ]
+    }
+   ]
+  }
+ ],
+ "machines": [
+  {
+   "name": "body",
+   "entry": "moves",
+   "states": [
+    {
+     "name": "moves",
+     "blend_space": "moves"
+    }
+   ],
+   "transitions": []
+  }
+ ],
+ "layers": [
+  {
+   "name": "base",
+   "machine": "body"
+  }
+ ],
+ "feet": [
+  {
+   "joint": "foot.l",
+   "reach": 0.3
+  },
+  {
+   "joint": "foot.r",
+   "reach": 0.3
+  }
+ ]
+}

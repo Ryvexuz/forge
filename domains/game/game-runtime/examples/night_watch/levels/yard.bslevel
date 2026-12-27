@@ -5,14 +5,14 @@ level "Night watch"
 world
   size 100 30 100
   gravity 0 -9.81 0
-  sky-top 0.02 0.035 0.09
-  sky-horizon 0.06 0.08 0.14
+  sky-top 0.008 0.014 0.04
+  sky-horizon 0.03 0.042 0.08
   sky-ambient 0.5
   bounce 1
   mirrors 1
-  sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows
+  sun -0.4 -0.7 0.35 color 0.5 0.66 1 intensity 0.3 shadows
   mist 0.015 height 6
-  look natural adapt 0.4 even 0.1 0.15
+  look natural adapt 0.2 even 0.1 0.15
   navigation radius 0.45 height 1.8 climb 0.3 slope 45
 
 terrain
@@ -253,8 +253,16 @@ asset bricks_relief_texture texture "materials/pictures/bricks_relief.jpg"
   sha256 59cd9f80db64ca9af9fe596a7d0346a0d792c93d88ad83f14870f22e6eb090d0
   bytes 774080
 
+asset burglar model "models/burglar.glb"
+  sha256 ec28cab84e3ad795ec536b411d278684d776fd868c6f936bbf35a0187da6d72e
+  bytes 1284184
+
+asset burglar_moves animation "models/burglar_moves.bsanim"
+  sha256 e0e595756d931ec9e9a9a0dd4e2f04b74bb510c6463d33af14d18f69be5d6d1e
+  bytes 1383
+
 asset camera_script script "scripts/camera.luau"
-  sha256 41587bca207f7bf49b5dd1b3349811270f0be34038ca9569e410629be7b543aa
+  sha256 737d652632c043a753c86b1b3fb744ecc11834fb9ac27fa5a049d99cb6b5fcd3
   bytes 701
 
 asset chest model "models/chest.glb"
@@ -314,8 +322,12 @@ asset gravel_relief_texture texture "materials/pictures/gravel_relief.jpg"
   bytes 830647
 
 asset guard model "models/guard.glb"
-  sha256 b3827f4c993bc0e95fdab21e8c52654f650105c30b6c68f78c7c056650eebfba
-  bytes 222804
+  sha256 7472bf00c05185850f3f0e12c32bd445c7d68a28c51fc8fac009eb672b85a145
+  bytes 1842520
+
+asset guard_moves animation "models/guard_moves.bsanim"
+  sha256 254f44d7799ed60dfc46e02f21b58a210509402df603dc1e5e68b72b1257c8cd
+  bytes 2001
 
 asset hit_earth sound "materials/sounds/hit_earth.wav"
   sha256 334d608482ef78446a7231fa12276be498ddf4c4208224a0619f7fd672897196
@@ -413,10 +425,6 @@ asset planks_relief_texture texture "materials/pictures/planks_relief.jpg"
   sha256 fdd243448af56814419e299b7582cc35394e5eac2210be66372e4ec7fc9b6998
   bytes 315737
 
-asset player model "models/player.glb"
-  sha256 f735459478d1a4c33c58c5e7ae90152b145b7a3d1f87815b5ab089fc67069439
-  bytes 217300
-
 asset post model "models/post.glb"
   sha256 1ba71dcc1bb4d370008112f8eb2452be638c7e6bfacec6220cbc6a340b61295f
   bytes 22332
@@ -474,8 +482,8 @@ asset stones_relief_texture texture "materials/pictures/stones_relief.jpg"
   bytes 611978
 
 asset thief_script script "scripts/thief.luau"
-  sha256 583828a98b2906d55ba00f94d0656febd879399102f970b45835b96b577e5312
-  bytes 2399
+  sha256 6e73ceabb71dc54c8ede071114856b515d27bacc021f2d3ed363de8d252d0f8c
+  bytes 2282
 
 asset wall model "models/wall.glb"
   sha256 ebee9e7042cf7d7e4079ce1a96d0cd31ad8dfa0887583e06326643a2840f5167
@@ -486,8 +494,8 @@ asset watchman mind "minds/watchman.bsmind"
   bytes 1734
 
 asset watchman_script script "scripts/watchman.luau"
-  sha256 eaab42f07a11e8cd0bc1fea6041eb56b9e52e43cc7bfb4a6f68305af853a88fe
-  bytes 1384
+  sha256 9b34013c8b025c125da973d58a00010295dc4d5cdc81e554068030d683c887b0
+  bytes 1403
 
 prefab wall
   node 1 "Wall"
@@ -510,13 +518,19 @@ prefab post
 
 prefab watchman
   node 1 "Watchman"
-    model guard animation "idle"
-    collider capsule 0.4 1.8 character 80 friction 0 bounce 0
+    model guard graph guard_moves
+    collider capsule 0.36 1.8 character 80 friction 0 bounce 0 offset 0 0.9 0
     walker speed 2
     mind watchman
     senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief
     script watchman_script
     tags watchman
+  node 2 "Torch"
+    parent 1
+    parent-joint "lamp"
+    position 0 0 -0.17
+    rotation-degrees -4 0 0
+    light spot 14 9 24 color 1 0.88 0.66 intensity 260 shadows
 
 prefab pebble
   node 1 "Pebble"
@@ -695,24 +709,24 @@ entity 37 "Chest"
   light point 3 color 1 0.75 0.3 intensity 2
 
 entity 38 "Watchman"
-  position 0 0.9 -8
+  position 0 0 -8
   rotation-degrees 0 180 0
   copy-of watchman
 
 entity 39 "Watchman"
-  position -12 0.9 4
+  position -12 0 4
   rotation-degrees 0 90 0
   copy-of watchman
 
 entity 40 "Watchman"
-  position 12 0.9 6
+  position 12 0 6
   rotation-degrees 0 -90 0
   copy-of watchman
 
 entity 41 "Thief"
-  position 0 0.9 19.5
-  model player animation "idle"
-  collider capsule 0.4 1.8 character 70 friction 0 bounce 0
+  position 0 0 19.5
+  model burglar graph burglar_moves
+  collider capsule 0.36 1.8 character 70 friction 0 bounce 0 offset 0 0.9 0
   script thief_script
   tags thief
 

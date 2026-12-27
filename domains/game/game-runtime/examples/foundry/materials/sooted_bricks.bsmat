@@ -1,0 +1,14 @@
+{
+  "format": "material",
+  "version": 1,
+  "of": "bricks.bsmat",
+  "values": {
+    "tint": [
+      0.95,
+      0.72,
+      0.62
+    ],
+    "dirt": 0.5,
+    "foot": 0.9
+  }
+}
