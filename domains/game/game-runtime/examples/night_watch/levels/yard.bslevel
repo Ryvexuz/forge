@@ -530,7 +530,7 @@ prefab watchman
     parent-joint "lamp"
     position 0 0 -0.17
     rotation-degrees -4 0 0
-    light spot 14 9 24 color 1 0.88 0.66 intensity 260 shadows
+    light spot 14 9 24 color 1 0.88 0.66 intensity 180 shadows
 
 prefab pebble
   node 1 "Pebble"

@@ -225,7 +225,7 @@ def level():
         "walker speed 2", "mind @minds/watchman.bsmind", "senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief",
         "script @scripts/watchman.luau", "tags watchman"]),
         ("Torch", 1, ['parent-joint "lamp"', "position 0 0 -0.17", "rotation-degrees -4 0 0",
-                      "light spot 14 9 24 color 1 0.88 0.66 intensity 260 shadows"]))
+                      "light spot 14 9 24 color 1 0.88 0.66 intensity 180 shadows"]))
     level.prefab("pebble", ("Pebble", ["model @models/pebble.glb", "collider sphere 0.05 dynamic 0.1 friction 0.9 bounce 0.2",
                                        "script @scripts/pebble.luau"]))
     edge = YARD / 2 - 1
