@@ -318,6 +318,53 @@ fn leaves_glow_with_the_light_behind_them() {
 }
 
 #[test]
+fn leaves_on_cards_fade_before_they_are_seen_from_the_side() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let paint = |leaf: &str| {
+        let matte = factors([0.6, 0.6, 0.6], 0.0, 1.0);
+        let of = format!(
+            r#"{{"alphaMode":"MASK","doubleSided":true,{leaf}{}"#,
+            &matte[1..]
+        );
+        File::new(&plane(1.0), &of).read()
+    };
+    let leaf = paint(
+        r#""extensions":{"KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.4}},"#,
+    );
+    // How much of the picture a card covers that lies flat, from so many degrees above it.
+    let mut seen = |model: &Model, sway: f32, degrees: f32| {
+        let id = scene.renderer_mut().add_model(model).unwrap();
+        let card = StandCopy {
+            sway,
+            ..copy(put([0.0; 3], 0.0, 1.0))
+        };
+        let patch = StandPatch::new(&[card], model.bounds()).unwrap();
+        let levels = always(id);
+        let (up, back) = degrees.to_radians().sin_cos();
+        let frame = Frame {
+            stands: &[stand(&patch, &levels, None)],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 8.0 * up, 8.0 * back], [0.0; 3]), day())
+        };
+        covered(&shot(&mut scene, &frame)).0
+    };
+    let above = seen(&leaf, 1.0, 40.0);
+    let still = seen(&leaf, 0.0, 40.0);
+    assert!((above / still - 1.0).abs() < 0.02, "{above} and {still}");
+    let side = seen(&leaf, 1.0, 6.0);
+    assert!(side < 1.0, "{side} pixels of a streak");
+    // On the way there it is half gone.
+    let share = seen(&leaf, 1.0, 12.4) / seen(&leaf, 0.0, 12.4);
+    assert!((0.2..0.8).contains(&share), "{share}");
+    // What does not sway or lets no light through is no leaf.
+    for (model, sway) in [(&leaf, 0.0), (&paint(""), 1.0)] {
+        let side = seen(model, sway, 6.0);
+        assert!(side > 100.0, "{side}");
+    }
+}
+
+#[test]
 fn a_crown_keeps_the_light_of_the_sky_from_what_is_below() {
     let _gpu = serial();
     let mut scene = capture(&World {

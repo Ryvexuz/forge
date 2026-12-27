@@ -98,7 +98,7 @@ def leaf_shape(at, turn, length, width):
     return [(at[0] + x * c - y * s, at[1] + x * s + y * c) for x, y in points]
 
 
-def leaves(seed, light, count=26, size=512):
+def leaves(seed, light, count=70, size=512):
     """A twig that comes in from the bottom middle, with leaves all over the rest."""
     rng = np.random.default_rng(seed)
     big = size * 2
@@ -115,14 +115,16 @@ def leaves(seed, light, count=26, size=512):
         t = rng.uniform(0.15, 1.0)
         at = (big / 2 + (tip[0] - big / 2) * t, big * 0.72 + (tip[1] - big * 0.72) * t)
         turn = np.arctan2(tip[1] - big * 0.72, tip[0] - big / 2) + rng.choice([-1, 1]) * rng.uniform(0.3, 1.3)
-        length = big * rng.uniform(0.13, 0.19)
-        shade = rng.uniform(0.62, 1.0) * (0.75 + 0.25 * i / (count * 3))
-        color = tuple(int(c * shade) for c in light)
+        length = big * rng.uniform(0.075, 0.115)
+        shade = rng.uniform(0.6, 1.0) * (0.7 + 0.3 * i / (count * 3))
+        # Young ones are more yellow, old ones more blue.
+        age = rng.normal(0, 0.09)
+        color = tuple(int(np.clip(c * shade * f, 0, 255)) for c, f in zip(light, (1 + age, 1, 1 - 1.5 * age)))
         shape = leaf_shape(at, turn, length, length * rng.uniform(0.42, 0.55))
         draw.polygon(shape, fill=(*color, 255))
         vein = tuple(int(min(c * 1.25, 255)) for c in color)
         end = (at[0] + np.cos(turn) * length * 0.9, at[1] + np.sin(turn) * length * 0.9)
-        draw.line([at, end], fill=(*vein, 255), width=3)
+        draw.line([at, end], fill=(*vein, 255), width=2)
     return spread(image.resize((size, size), Image.LANCZOS))
 
 
@@ -367,7 +369,7 @@ def broadleaf(seed, tall, color, bark_colors, spread_out=1.0, cards=2):
     limb(np.zeros(3), UP, tall * 0.42, tall * 0.026, 0)
     # As if the crown were one round thing. That is how light falls on a tree from some way off.
     outward = lambda p: unit((np.asarray(p) - middle) / size + UP * 0.25)
-    shade = lambda p: np.clip(0.42 + 0.6 * np.linalg.norm((np.asarray(p) - middle) / size), 0.4, 1.0)
+    shade = lambda p: np.clip(0.6 + 0.45 * np.linalg.norm((np.asarray(p) - middle) / size), 0.6, 1.0)
     for at, ahead in ends:
         for _ in range(cards):
             way = unit(ahead + rng.normal(0, 0.7, 3))
