@@ -31,21 +31,23 @@ function on_event(name: string)
 	end
 end
 
-function fixed_update(_dt: number)
+function fixed_update(dt: number)
 	local velocity = entity.velocity
 	local speed = math.sqrt(velocity.x ^ 2 + velocity.z ^ 2)
-	if speed < 0.15 then
-		entity:play_animation("idle", { loop = true, blend = 0.2 })
-	else
-		-- The clip was made for 3 metres per second.
-		entity:play_animation("walk", { loop = true, speed = speed / 3, blend = 0.15 })
+	entity:animate("speed", speed)
+	-- Whoever stands for a while looks around.
+	local stood = if speed < 0.15 then (entity:get("stood") or 0) + dt else 0
+	if stood > 1.1 then
+		entity:animate("look")
+		stood = -5
 	end
+	entity:set("stood", stood)
 end
 
 function frame_update(_dt: number)
 	local name = `sign {entity.id}`
 	local sign = entity:get("sign")
-	local x, y = world.on_screen(entity.position + vector.create(0, 1.4, 0))
+	local x, y = world.on_screen(entity.position + vector.create(0, 2.15, 0))
 	if sign and x and y then
 		ui.text(name, sign, { x = x - 0.005, y = y - 0.03, size = 0.05, color = vector.create(1, 0.85, 0.3) })
 	else

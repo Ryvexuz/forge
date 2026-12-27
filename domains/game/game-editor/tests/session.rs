@@ -571,8 +571,12 @@ fn a_large_picture_makes_large_ground_and_keeps_its_layers() {
     let new = session.heights_from(&path, UNREAL).run().unwrap();
     session.take_heights(new).unwrap();
     let scratch = fs::read_dir(folder.0.join(".broadsword"));
-    let left = scratch.into_iter().flatten().flatten();
-    assert!(left.count() == 0, "nothing stays behind");
+    let left: Vec<_> = (scratch.into_iter().flatten().flatten())
+        .map(|entry| entry.file_name())
+        // Small versions of pictures are kept there as well, and stay.
+        .filter(|name| name != "pictures")
+        .collect();
+    assert!(left.is_empty(), "nothing stays behind: {left:?}");
     let ground = session.editor.level().terrain.clone().unwrap();
     let land = ground.land.as_ref().unwrap();
     assert_eq!((ground.size, land.tiles(), land.layers()), (1200.0, 10, 2));

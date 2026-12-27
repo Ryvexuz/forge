@@ -777,6 +777,42 @@ fn a_smaller_scene_keeps_the_picture_and_a_sharp_overlay() {
 }
 
 #[test]
+fn a_picture_that_stays_is_drawn_at_full_size() {
+    let _gpu = serial();
+    let mut scene = capture(&busy_world());
+    let features = scene.renderer().context().features;
+    if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+        eprintln!("no adapter that measures time");
+        return;
+    }
+    with_busy_frame(|frame| {
+        let (w, h) = (320, 180);
+        let full = scene.capture(frame, w, h).expect("render");
+        assert!(!scene.renderer().is_rough() && !scene.renderer_mut().stays());
+        // Nothing can be this fast.
+        scene.renderer_mut().set_budget(1e-6);
+        let mut drawn = 0;
+        while !scene.renderer().is_rough() {
+            scene.capture(frame, w, h).expect("render");
+            drawn += 1;
+            assert!(drawn < 200, "it never became smaller");
+        }
+        let small = scene.capture(frame, w, h).expect("render");
+        assert_ne!(small, full);
+        let again = |scene: &mut SceneCapture| (1..20).find(|_| scene.renderer_mut().stays());
+        // Whoever keeps moving never gets there.
+        assert!(!scene.renderer_mut().stays());
+        scene.capture(frame, w, h).expect("render");
+        assert_eq!(again(&mut scene), Some(8));
+        assert_eq!(scene.capture(frame, w, h).expect("render"), full);
+        assert!(!scene.renderer().is_rough());
+        assert_eq!(again(&mut scene), None);
+        // With the next movement it is fast again.
+        assert_eq!(scene.capture(frame, w, h).expect("render"), small);
+    });
+}
+
+#[test]
 fn the_compact_format_shows_the_same_picture() {
     let _gpu = serial();
     let world = busy_world();

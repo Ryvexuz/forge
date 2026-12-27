@@ -34,9 +34,27 @@ fn thrown(dir: vec3<f32>, toward: vec3<f32>) -> f32 {
     return (1.0 - k * k) / (d * sqrt(d));
 }
 
+// The part of a ray from the eye that lies in a cell.
+struct Within {
+    dir: vec3<f32>,
+    start: f32,     // metres from the eye
+    end: f32,
+    wide2: f32,     // square of how wide the cell is
+};
+
+// 1 / distance^2 to a lamp, as a mean over that part. Cells are much deeper than wide, and looking at one place
+// in them would make those next to a lamp flicker. `apart` is from the eye to the lamp. A cell shows nothing finer
+// than it is wide, so nothing finer is put into it, which would be a bright block.
+fn nearness(way: Within, apart: vec3<f32>) -> f32 {
+    let along = dot(apart, way.dir);
+    let h = sqrt(max(dot(apart, apart) - along * along, 0.0) + 4.0 * way.wide2);
+    return (atan((way.end - along) / h) - atan((way.start - along) / h)) / (h * (way.end - way.start));
+}
+
 // Share of the light of a lamp that a place in the air sends to the eye. From the air panels are as small as
 // any other lamp.
-fn lamp_in_air(light: Light, pos: vec3<f32>, dir: vec3<f32>) -> f32 {
+fn lamp_in_air(light: Light, pos: vec3<f32>, way: Within) -> f32 {
+    let dir = way.dir;
     let d = light.position.xyz - pos;
     let dist2 = max(dot(d, d), 1e-6);
     let x = dist2 / (light.position.w * light.position.w);
@@ -45,13 +63,14 @@ fn lamp_in_air(light: Light, pos: vec3<f32>, dir: vec3<f32>) -> f32 {
     }
     let toward = d * inverseSqrt(dist2);
     let facing = dot(-toward, light.axis.xyz);
+    let near = nearness(way, light.position.xyz - g.eye.xyz);
     var power = 0.0;
     if (light.across.w > 0.5) {
         let area = 4.0 * length(cross(light.across.xyz, light.along.xyz));
-        power = max(facing, 0.0) / (dist2 + area / PI);
+        power = max(facing, 0.0) / (1.0 / near + area / PI);
     } else {
         let cone = clamp((facing - light.color.w) * light.axis.w, 0.0, 1.0);
-        power = cone * cone / max(dist2, light.size.x * light.size.x);
+        power = cone * cone * min(near, 1.0 / (light.size.x * light.size.x));
     }
     let window = 1.0 - x * x;
     return power * window * window * thrown(dir, toward) / (4.0 * PI);
@@ -122,15 +141,15 @@ fn from_around(pos: vec3<f32>, dice: vec3<f32>) -> vec3<f32> {
 }
 
 // Light that the air at a place sends to the eye, if it takes all there is.
-fn light_in(pos: vec3<f32>, dice: vec3<f32>) -> vec3<f32> {
-    let dir = normalize(pos - g.eye.xyz);
+fn light_in(pos: vec3<f32>, dice: vec3<f32>, way: Within) -> vec3<f32> {
+    let dir = way.dir;
     var light = from_around(pos, dice);
     if (max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0) {
         light = light + g.sun_color.rgb * (sunlight_at(pos) * thrown(dir, g.sun_dir.xyz) / (4.0 * PI));
     }
     var walk = lamps_at(pos);
     for (var i = next_light(&walk); i >= 0; i = next_light(&walk)) {
-        let lamp = lamp_in_air(lights[i], pos, dir);
+        let lamp = lamp_in_air(lights[i], pos, way);
         if (lamp > 0.0) {
             light = light + lights[i].color.rgb * (lamp * lamp_open(lights[i], pos));
         }
@@ -174,7 +193,13 @@ fn cs_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     let taken = m.much.x * exp(-max(pos.y - m.much.z, 0.0) * m.much.y);
     var out = vec4<f32>(0.0, 0.0, 0.0, taken);
     if (taken > 1e-6) {
-        out = vec4<f32>(light_in(pos, dice) * m.color.rgb * taken, taken);
+        let ray = pos - g.eye.xyz;
+        let slant = 1.0 / dot(normalize(ray), g.forward.xyz);
+        let start = mist_metres(cell.z / size.z);
+        let end = mist_metres((cell.z + 1.0) / size.z);
+        let wide = 2.0 * length(g.right.xyz) * start / size.x;
+        let way = Within(normalize(ray), start * slant, end * slant, wide * wide);
+        out = vec4<f32>(light_in(pos, dice, way) * m.color.rgb * taken, taken);
     }
     if (!first) {
         out = mix(known, out, m.color.w);

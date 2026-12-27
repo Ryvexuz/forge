@@ -131,6 +131,82 @@ fn a_lamp_lights_the_mist_around_it() {
     assert!(worst < 0.08, "{worst}");
 }
 
+/// A torch across the view. The cells of the mist are larger than the lamp and the beginning of its
+/// cone, and must not show there.
+#[test]
+fn a_torch_begins_without_blocks() {
+    let _gpu = serial();
+    let (at, strength, density) = ([0.45_f32, 0.0, 3.0], 60.0, 0.03);
+    let mut env = dark();
+    env.mist = Some(Mist {
+        density,
+        forward: 0.0,
+        ..Mist::default()
+    });
+    let (inner, outer) = (0.12_f32, 0.35_f32);
+    let torch = PointLight {
+        position: at,
+        color: [strength; 3],
+        range: 40.0,
+        cone: Some(Cone {
+            direction: [-1.0, 0.0, 0.0],
+            inner,
+            outer,
+        }),
+        ..PointLight::default()
+    };
+    let mut scene = capture(&wall(grey(0.0, 1.0)));
+    let frame = Frame {
+        lights: &[torch],
+        ..Frame::new(view(), env)
+    };
+    for _ in 0..60 {
+        scene.draw(&frame, 128, 128).expect("render");
+    }
+    let image = scene.capture(&frame, 128, 128).expect("render");
+    let light_at = |x: u32, y: u32| {
+        let ray = way(x, y);
+        let long = length(ray);
+        let steps = 4_000;
+        let step = DEEP * long / steps as f32;
+        (0..steps)
+            .map(|i| {
+                let t = (i as f32 + 0.5) * step;
+                let from: [f32; 3] = std::array::from_fn(|k| ray[k] / long * t - at[k]);
+                let far = length(from).max(1e-3);
+                let facing = -from[0] / far;
+                let share = (facing - outer.cos()) / (inner.cos() - outer.cos());
+                let share = share.clamp(0.0, 1.0).powi(2);
+                strength * share / (far * far * 4.0 * PI) * density * (-density * t).exp() * step
+            })
+            .sum::<f32>()
+    };
+    // Up to a cell away counts as the same place.
+    let cell = 2_i32;
+    let mut worst = (0.0_f32, 0, 0);
+    for y in (20..108).step_by(3) {
+        for x in (20..108).step_by(3) {
+            let shown = light_of(image.pixel(x, y)[1].into());
+            let mut most = 0.0_f32;
+            for dy in [-cell, 0, cell] {
+                for dx in [-cell, 0, cell] {
+                    let near = light_at(x.strict_add_signed(dx), y.strict_add_signed(dy));
+                    most = most.max(near);
+                }
+            }
+            let over = shown - most;
+            if over > worst.0 {
+                worst = (over, x, y);
+            }
+        }
+    }
+    println!(
+        "{worst:?} too bright at most, {} there",
+        light_at(worst.1, worst.2)
+    );
+    assert!(worst.0 < 0.006, "{worst:?}");
+}
+
 #[test]
 fn air_in_the_shadow_is_dark() {
     let _gpu = serial();

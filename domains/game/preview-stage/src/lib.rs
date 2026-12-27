@@ -174,8 +174,8 @@ impl PreviewStage {
     }
 
     /// Bring the picture up to date, after the editor was shown. After an error
-    /// make another stage. `true` if shaders are still being made, so that the next picture of the
-    /// same scene will be another one.
+    /// make another stage. `true` if the next picture of the same scene will be another one: shaders are
+    /// still being made, or it is drawn at full size once nothing moves.
     pub fn draw(&mut self, output: &mut GpuOutput, scene: &Scene<'_>) -> Result<bool, String> {
         self.current = false;
         let size = scene.view.pixels;
@@ -187,7 +187,7 @@ impl PreviewStage {
         };
         let now = (scene.view.changes, size);
         let mut waits = false;
-        if self.drawn != Some(now) {
+        if self.drawn != Some(now) || self.renderer.stays() {
             let models = scene.figure.iter().map(|figure| (FIGURE, figure.model));
             let failed = self.show.set_models(models, &mut self.renderer);
             self.problems.extend(failed.into_iter().map(|(_, e)| e));
@@ -256,7 +256,7 @@ impl PreviewStage {
             self.drawn = (!waits).then_some(now);
         }
         self.current = true;
-        Ok(waits)
+        Ok(waits || self.renderer.is_rough())
     }
 
     /// The next picture is of something else.
