@@ -18,18 +18,27 @@ fn place(pixel: vec2<i32>, limit: vec2<i32>) -> vec4<f32> {
 }
 
 // As in occlusion.wgsl.
+fn off_line(pixel: vec2<i32>, step: vec2<i32>, limit: vec2<i32>) -> f32 {
+    let here = 1.0 / textureLoad(distances, pixel, 0).r;
+    let next = 1.0 / textureLoad(distances, clamp(pixel + step, vec2<i32>(0), limit), 0).r;
+    let after = 1.0 / textureLoad(distances, clamp(pixel + step * 2, vec2<i32>(0), limit), 0).r;
+    return abs(2.0 * next - after - here);
+}
+
 fn way_along(pixel: vec2<i32>, p: vec4<f32>, step: vec2<i32>, limit: vec2<i32>) -> vec3<f32> {
-    let a = place(pixel + step, limit) - p;
-    let b = p - place(pixel - step, limit);
     let first = any(pixel - step < vec2<i32>(0));
     let last = any(pixel + step > limit);
-    return select(b.xyz, a.xyz, !last && (first || abs(a.w) < abs(b.w)));
+    if (!last && (first || off_line(pixel, step, limit) < off_line(pixel, -step, limit))) {
+        return place(pixel + step, limit).xyz - p.xyz;
+    }
+    return p.xyz - place(pixel - step, limit).xyz;
 }
 
 struct Glowing {
     light: vec3<f32>,   // on the surface as it faces, as a white one sends it back
     way: vec3<f32>,     // where it comes from, as long as it is bright
     wide: f32,          // brightness times the solid angle of the source, over pi
+    most: f32,          // how bright it would be on surfaces that face it
 };
 
 // Area that a lamp shows.
@@ -43,7 +52,7 @@ fn shown(light: Light) -> f32 {
 // Light of small things that glow, from the lamps that stand for them. It is as soft as bounced light,
 // and mirrors show the things themselves.
 fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
-    var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+    var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     let first = u32(g.cells.w);
     var walk = lamps_at(pos);
     if (walk.word + first / 32u >= walk.last) {
@@ -56,6 +65,7 @@ fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
         let slant = dot(face, ray.matte);
         // What it would give to a surface that faces it.
         let light = lights[i].color.rgb * (ray.power / PI);
+        out.most = out.most + brightness(light);
         if (max(light.r, max(light.g, light.b)) * slant < 1e-4) {
             continue;
         }
@@ -94,6 +104,14 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     var light = found.light;
     var narrow = 0.0;
     let glows = from_glows(p.xyz, face);
+    var away = p.w;
+    // The edge of a low step can be thinner than a pixel here and face any way, and the light of small things
+    // often comes in low. What it says is of no use to the pixels next to it.
+    let torn = min(off_line(pixel, vec2<i32>(1, 0), limit), off_line(pixel, vec2<i32>(-1, 0), limit))
+        + min(off_line(pixel, vec2<i32>(0, 1), limit), off_line(pixel, vec2<i32>(0, -1), limit));
+    if (torn * p.w * p.w > 0.002 + 0.0004 * p.w && glows.most > 0.1 * brightness(light.rgb) + 0.001) {
+        away = -FURTHEST;
+    }
     if (glows.light.r + glows.light.g + glows.light.b > 0.0) {
         // Where probes know little, `surrounding_near` takes that much less of it.
         light.w = max(light.w, 0.05);
@@ -107,5 +125,5 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         narrow = (1.0 - glows.wide / max(length(glows.way), 1e-9)) * smoothstep(0.85, 1.0, length(lean));
     }
     textureStore(light_out, pixel, vec4<f32>(light.rgb / max(1.0 + dot(lean, face), 0.1), light.w));
-    textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), p.w));
+    textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away));
 }

@@ -243,6 +243,8 @@ impl Layouts {
                     image(D2),
                     image(D3),
                     image(D2Array),
+                    image(D2Array),
+                    image(D2Array),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -473,7 +475,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 36] = [
+pub(super) const SHADERS: [(&str, &str); 37] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -492,6 +494,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -506,6 +509,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -553,6 +557,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -571,6 +576,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -589,6 +595,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -693,6 +700,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -714,7 +722,12 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
         "surroundings",
-        wgsl!("globals.wgsl", "air.wgsl", "surroundings.wgsl"),
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "cloud_map.wgsl",
+            "surroundings.wgsl"
+        ),
     ),
     (
         "trace",
@@ -723,6 +736,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -731,6 +745,10 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
         ),
     ),
     ("sky", wgsl!("sky.wgsl")),
+    (
+        "clouds",
+        wgsl!("globals.wgsl", "air.wgsl", "cloud_map.wgsl", "clouds.wgsl"),
+    ),
     ("keep", wgsl!("rays.wgsl", "keep.wgsl")),
     (
         "nearby",
@@ -739,6 +757,7 @@ pub(super) const SHADERS: [(&str, &str); 36] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
@@ -774,6 +793,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                 "air.wgsl",
                 "lens.wgsl",
                 "probes.wgsl",
+                "cloud_map.wgsl",
                 "lamps.wgsl",
                 "light.wgsl",
                 "mirrors.wgsl",

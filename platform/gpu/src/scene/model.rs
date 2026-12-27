@@ -1,7 +1,8 @@
 //! Reads glTF models into what the GPU takes. All of the slow work happens here, away from the
 //! renderer, so a model can be prepared on another thread.
+use super::decoded::{Decoded, decoded};
 use super::{Rows, Vec3, cross, dot, sub, unit};
-use mediaio::image::{Image as Decoded, SampleFormat};
+use mediaio::image::{Image as Read, SampleFormat};
 use mediaio::limits::DecodeLimits;
 use mediaio::{jpeg::decode_jpeg, png::decode_png};
 use picture_blocks::{File, Kind};
@@ -68,7 +69,7 @@ pub struct Picture {
 /// A picture of a model.
 #[derive(Clone, Debug)]
 pub(super) enum Image {
-    Pixels(Picture),
+    Pixels(Arc<Decoded>),
     /// Stays as it is in its file until the loader brings it to the graphics card, for its pixels
     /// can take ten times as much memory.
     File(Arc<Ktx2>),
@@ -78,7 +79,7 @@ pub(super) enum Image {
 pub(super) struct Ktx2 {
     pub file: File,
     /// The same with [`FEW`] pixels on its longest side at most.
-    pub small: OnceLock<Picture>,
+    pub small: OnceLock<Arc<Picture>>,
 }
 
 /// Enough to know the colours in a picture by.
@@ -103,11 +104,18 @@ impl Image {
     }
 }
 
+impl From<Picture> for Image {
+    fn from(picture: Picture) -> Self {
+        Self::Pixels(Arc::new(Decoded::new(picture)))
+    }
+}
+
 impl Ktx2 {
-    pub fn colors(&self) -> &Picture {
+    pub fn colors(&self) -> &Arc<Picture> {
         self.small.get_or_init(|| {
             let read = self.file.pixels(FEW, Kind::Color);
-            Picture::new(read.unwrap_or_else(|_| (1, 1, vec![128, 128, 128, 255])))
+            let grey = |_| (1, 1, vec![128, 128, 128, 255]);
+            Arc::new(Picture::new(read.unwrap_or_else(grey)))
         })
     }
 }
@@ -560,7 +568,7 @@ impl Model {
                     let file = File::open(image.data.clone());
                     file.map(|file| Image::File(Arc::new(Ktx2 { file, small })))
                 } else {
-                    decode_picture(&image.data).map(Image::Pixels)
+                    decoded(&image.data).map(Image::Pixels)
                 };
                 let name = image.name.as_deref().or(image.uri.as_deref()).unwrap_or("");
                 done.push((i, picture.map_err(|e| format!("image {i} {name}: {e}"))));
@@ -701,7 +709,7 @@ pub(super) fn decode_picture(bytes: &[u8]) -> Result<Picture, String> {
     } else {
         return Err("is neither PNG, JPEG nor KTX2".into());
     };
-    let Decoded {
+    let Read {
         width,
         height,
         channels,

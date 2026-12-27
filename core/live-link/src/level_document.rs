@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
 
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -25,6 +24,7 @@ mod convert;
 mod expand;
 mod grips;
 mod moving;
+mod paths;
 mod plants;
 mod refresh;
 mod scene;
@@ -38,6 +38,10 @@ pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use grips::{Grip, Grips};
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
+pub use paths::{
+    AtEnd, Bend, InRow, LEAST_STEP, Lies, MAX_ALONG_PATH, MAX_PATH_POINTS, MAX_PATH_ROWS, Path,
+    PathPoint, PathRow, RideTurn, Rides, Road, RoadSurface, Solid,
+};
 pub use plants::{
     Clearing, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_CLEARING, MAX_CLEARINGS, MAX_PLANT_ROWS,
     MAX_PLANTS, Plant, Trunk,
@@ -245,8 +249,13 @@ pub struct Air {
     pub density: f32,
     /// How much of the sky is behind clouds, from 0 to 1.
     pub clouds: f32,
+    /// Metres from the height zero of the level to where clouds begin, and from there to the top of the highest.
+    pub clouds_from: f32,
+    pub clouds_high: f32,
     /// Metres from the sea to the height zero of the level.
     pub above: f32,
+    /// How bright stars are at night, one as they look to eyes that are used to the dark.
+    pub stars: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
 }
@@ -257,7 +266,10 @@ impl Default for Air {
             dust: 1.0,
             density: 1.0,
             clouds: 0.25,
+            clouds_from: 1200.0,
+            clouds_high: 1400.0,
             above: 100.0,
+            stars: 1.0,
             land: [0.2, 0.19, 0.17],
         }
     }
@@ -386,6 +398,9 @@ pub struct Terrain {
 }
 
 impl Terrain {
+    /// Points along a side of ground that has no heights yet.
+    pub(crate) const PLAIN_SIDE: usize = 257;
+
     /// Flat ground with a look the game chooses.
     pub fn flat(size: f32) -> Self {
         Self {
@@ -432,11 +447,10 @@ impl Terrain {
     /// Turns the round strokes into heights, later ones on top of earlier ones. Ground without
     /// heights of its own gets a fine flat grid first.
     pub fn settle(&mut self) -> &mut TerrainHeightfield {
-        const PLAIN_SIDE: usize = 257;
         let field = self.heightfield.get_or_insert_with(|| TerrainHeightfield {
-            ncols: PLAIN_SIDE,
-            nrows: PLAIN_SIDE,
-            heights: vec![0.0; PLAIN_SIDE * PLAIN_SIDE],
+            ncols: Self::PLAIN_SIDE,
+            nrows: Self::PLAIN_SIDE,
+            heights: vec![0.0; Self::PLAIN_SIDE * Self::PLAIN_SIDE],
         });
         let size = f64::from(self.size);
         let cell = [field.ncols, field.nrows].map(|n| size / (n - 1) as f64);
@@ -624,6 +638,8 @@ pub enum ComponentKind {
     Ragdoll,
     ParentJoint,
     Grips,
+    Path,
+    Rides,
     Sequence,
     Spawn,
     Mind,
@@ -634,7 +650,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -654,6 +670,8 @@ impl ComponentKind {
         Self::Ragdoll,
         Self::ParentJoint,
         Self::Grips,
+        Self::Path,
+        Self::Rides,
         Self::Sequence,
         Self::Spawn,
         Self::Mind,
@@ -684,6 +702,8 @@ impl ComponentKind {
             Self::Ragdoll => "ragdoll",
             Self::ParentJoint => "parent-joint",
             Self::Grips => "grip",
+            Self::Path => "path",
+            Self::Rides => "rides",
             Self::Sequence => "sequence",
             Self::Spawn => "spawn",
             Self::Mind => "mind",
@@ -718,6 +738,10 @@ pub struct Components {
     pub parent_joint: Option<String>,
     /// Where the hands of whoever carries it go.
     pub grips: Option<Grips>,
+    /// A line through the level that starts here, and what lies and stands on it.
+    pub path: Option<Path>,
+    /// The path of another entity that it moves along.
+    pub rides: Option<Rides>,
     pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
@@ -1139,12 +1163,12 @@ impl LevelDocument {
 
     /// Writes the level next to `path` first and then renames it, so that a crash or a full disk
     /// never leaves half a level.
-    pub fn save_to_path(&self, path: &Path) -> Result<(), LevelError> {
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<(), LevelError> {
         write_level(path, &self.to_text()?)
     }
 
     /// Reads a version 1 or version 2 level.
-    pub fn load_from_path(path: &Path) -> Result<Self, LevelError> {
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, LevelError> {
         let io = |e: std::io::Error| LevelError::Io(format!("{}: {e}", path.display()));
         let bytes = assets::read_limited(path, MAX_DOCUMENT_BYTES as u64)?;
         let text = String::from_utf8(bytes)
@@ -1154,7 +1178,7 @@ impl LevelDocument {
 }
 
 /// Replaces a level in one go, so that nobody ever sees half of it.
-pub fn write_level(path: &Path, text: &str) -> Result<(), LevelError> {
+pub fn write_level(path: &std::path::Path, text: &str) -> Result<(), LevelError> {
     let io = |e: std::io::Error| LevelError::Io(format!("{}: {e}", path.display()));
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1163,7 +1187,7 @@ pub fn write_level(path: &Path, text: &str) -> Result<(), LevelError> {
     }
     let mut staged = path.as_os_str().to_owned();
     staged.push(format!(".{}.tmp", std::process::id()));
-    let staged = Path::new(&staged);
+    let staged = std::path::Path::new(&staged);
     let written = fs::File::create(staged)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;

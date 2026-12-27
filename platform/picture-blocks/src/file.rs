@@ -9,6 +9,7 @@ use crate::read::{Blocks, Layout, Stored, ktx2_layout};
 use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
 use std::borrow::Cow;
 use std::io::Read;
+use std::sync::Arc;
 
 const MARK: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
 /// The longest side, and the most pixels, that a picture may have.
@@ -32,7 +33,7 @@ enum Inside {
 /// A KTX2 file with one picture.
 #[derive(Clone, PartialEq, Eq)]
 pub struct File {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     width: u32,
     height: u32,
     levels: u32,
@@ -81,7 +82,8 @@ impl File {
     }
 
     /// Looks at what the file says about itself. Its pixels are not read yet.
-    pub fn open(bytes: Vec<u8>) -> Result<Self, String> {
+    pub fn open(bytes: impl Into<Arc<[u8]>>) -> Result<Self, String> {
+        let bytes = bytes.into();
         if !Self::is_one(&bytes) {
             return Err("is not a KTX2 file".to_owned());
         }

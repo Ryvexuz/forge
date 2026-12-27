@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use foundation::vec::{DVec3, Vec3};
-use game_editor::level_edit::{EditError, Viewport};
+use game_editor::level_edit::{Drawing, EditError, NewPath, Viewport};
 use game_editor::session::{NavShown, Session};
 use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::LogLevel;
@@ -362,7 +362,10 @@ impl DockContent for Panels<'_> {
                 FILES => self.file = self.files.show(ui),
                 PROPERTIES => {
                     let files = self.files.by_kind();
-                    let picked = self.inspector.show(ui, self.session, self.commands, files);
+                    let picked = {
+                        let (session, viewport) = (&mut *self.session, &mut *self.viewport);
+                        (self.inspector).show(ui, session, viewport, self.commands, files)
+                    };
                     self.picked.extend(picked);
                 }
                 GROUND => {
@@ -868,6 +871,7 @@ impl LevelScreen {
             }
         }
         if brush {
+            self.viewport.drawing = None;
             self.viewport.sculpt = Some(self.ground.brush());
         }
         if let Some(wish) = self.ground.take_wish() {
@@ -917,7 +921,7 @@ impl LevelScreen {
         self.staging.update(ctx, &mut self.session);
         self.watch_files(ctx);
         self.watch_scripts(ctx);
-        if self.session.loading() > 0 {
+        if self.session.loading() > 0 || self.session.laying() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let (time, focused, came_back) = ctx.input(|input| {
@@ -1033,13 +1037,14 @@ impl LevelScreen {
         ] {
             set(id, enabled, None);
         }
-        let brush = viewport.sculpt.is_some();
-        let mode = |mode| Some(!brush && viewport.gizmo.mode == mode);
+        let (brush, draws) = (viewport.sculpt.is_some(), viewport.drawing.is_some());
+        let mode = |mode| Some(!brush && !draws && viewport.gizmo.mode == mode);
         for (id, checked) in [
             ("move", mode(Mode::Move)),
             ("rotate", mode(Mode::Rotate)),
             ("scale", mode(Mode::Scale)),
             ("ground", Some(brush)),
+            ("draw_path", Some(draws)),
             ("local", Some(viewport.gizmo.space == Space::Local)),
             ("snap", Some(viewport.snapping)),
             ("flat", Some(viewport.camera.orthographic)),
@@ -1068,13 +1073,14 @@ impl LevelScreen {
         if let Some(command) = commands.get_mut("go_on") {
             command.shortcut = halted.then_some(Shortcut::plain(Key::F5));
         }
+        let points = viewport.held_points(editor).is_some();
         let file = file.and_then(|path| beside.get(&path));
         let (undo, redo) = match undone.and_then(|path| beside.get(&path)) {
             Some(file) => (file.undo_label(), file.redo_label()),
             None => (editor.undo_label(), editor.redo_label()),
         };
         for (id, enabled) in [
-            ("delete", own || file.is_some()),
+            ("delete", own || points || file.is_some()),
             ("duplicate", any || file.is_some()),
             ("undo", undo.is_some()),
             ("redo", redo.is_some()),
@@ -1165,6 +1171,10 @@ impl LevelScreen {
             1 => parts.push("1 file has a problem".to_owned()),
             many => parts.push(format!("{many} files have problems")),
         }
+        if self.viewport.drawing.is_some() {
+            parts.push("click to put points, on the first one to close, Escape to end".to_owned());
+        }
+        parts.extend(self.session.path_problems().iter().cloned());
         match self.messages.mistakes() {
             0 => {}
             1 => parts.push("1 mistake in scripts".to_owned()),
@@ -1233,7 +1243,9 @@ impl LevelScreen {
                 editor.duplicate_selected()?;
             }
             "delete" => {
-                editor.delete_selected()?;
+                if !self.viewport.remove_held_points(editor)? {
+                    editor.delete_selected()?;
+                }
             }
             "select_all" => {
                 let all: Vec<u64> = editor.level().entities.keys().copied().collect();
@@ -1347,6 +1359,22 @@ impl LevelScreen {
                     editor.add_volume(at)?;
                 }
             }
+            "add_path" | "add_road" | "draw_path" => {
+                self.viewport.sculpt = None;
+                let kind = match id {
+                    "add_road" => NewPath::Road,
+                    _ => NewPath::Plain,
+                };
+                // The tool goes on with the path that is selected, and puts itself away again.
+                let mut chosen = editor.selection().iter().copied();
+                let chosen = chosen.next().filter(|_| chosen.next().is_none());
+                let open = |id: &u64| editor.path(*id).is_some_and(|path| !path.closed);
+                self.viewport.drawing = match (id, chosen.filter(open)) {
+                    ("draw_path", _) if self.viewport.drawing.is_some() => None,
+                    ("draw_path", Some(path)) => Some(Drawing::onwards(path)),
+                    _ => Some(Drawing::new(kind)),
+                };
+            }
             _ if id.starts_with("add_") => {
                 let mut entity = new_object(id);
                 entity.transform.translation = Vec3::from(self.viewport.camera.pivot);
@@ -1358,6 +1386,7 @@ impl LevelScreen {
             }
             "move" | "rotate" | "scale" => {
                 self.viewport.sculpt = None;
+                self.viewport.drawing = None;
                 self.viewport.gizmo.mode = match id {
                     "move" => Mode::Move,
                     "rotate" => Mode::Rotate,
@@ -1365,6 +1394,7 @@ impl LevelScreen {
                 };
             }
             "ground" => {
+                self.viewport.drawing = None;
                 if self.viewport.sculpt.take().is_none() {
                     self.viewport.sculpt = Some(self.ground.brush());
                     self.dock.open(GROUND);

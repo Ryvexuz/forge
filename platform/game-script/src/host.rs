@@ -601,6 +601,12 @@ pub trait GameHost {
         None
     }
 
+    /// Paths and what moves along them, for `entity:path_at` and `entity:ride`. A game without them
+    /// answers `None`.
+    fn paths(&mut self) -> Option<&mut dyn crate::PathHost> {
+        None
+    }
+
     /// Marks on things, for the library `decals`. A game without them answers `None`.
     fn decals(&mut self) -> Option<&mut dyn crate::DecalHost> {
         None

@@ -16,6 +16,8 @@
 @group(0) @binding(21) var near_light: texture_2d<f32>;     // both from nearby.wgsl
 @group(0) @binding(22) var near_lean: texture_2d<f32>;
 @group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
+@group(0) @binding(27) var cloud_maps: texture_2d_array<f32>;   // both from clouds.wgsl
+@group(0) @binding(28) var cloud_shade: texture_2d_array<f32>;
 @group(0) @binding(12) var<storage, read> lights: array<Light>;
 @group(0) @binding(13) var<storage, read> cells: array<u32>;
 @group(0) @binding(14) var<storage, read> tiles: array<LampTile>;
@@ -310,7 +312,7 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
             }
         }
     }
-    return lit + open;
+    return (lit + open) * under_clouds(pos);
 }
 
 // Share of a local light that reaches a point. `small` is what a lamp without shadow maps has left.
@@ -382,10 +384,10 @@ fn sunlight_at(pos: vec3<f32>) -> f32 {
         let at = (g.shadow[i] * vec4<f32>(pos + g.sun_dir.xyz * (g.texels[i] * 1.5), 1.0)).xyz;
         if (min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y)) > 0.01 && at.z < 1.0) {
             return textureSampleCompareLevel(shadows, shadow_cmp, at.xy * g.air.w, i,
-                at.z);
+                at.z) * under_clouds(pos);
         }
     }
-    return 1.0;
+    return under_clouds(pos);
 }
 
 // ---- Ambient ------------------------------------------------------------------------------------

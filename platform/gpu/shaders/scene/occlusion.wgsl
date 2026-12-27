@@ -25,14 +25,24 @@ fn position(pixel: vec2<i32>) -> vec3<f32> {
     return vec3<f32>(ndc * wide, z);
 }
 
-// The way to the next pixel, from the one or the other side. Seen from the flatter one both lie on the
-// same surface. Past the border of the picture there is none.
+// How far off a pixel is from where the two next to it on one side lead. Along a flat surface one over the
+// distance grows evenly, however steeply it is seen.
+fn off_line(pixel: vec2<i32>, step: vec2<i32>) -> f32 {
+    let here = 1.0 / textureLoad(distances, pixel, 0).r;
+    let next = 1.0 / textureLoad(distances, clamp(pixel + step, vec2<i32>(0), limit()), 0).r;
+    let after = 1.0 / textureLoad(distances, clamp(pixel + step * 2, vec2<i32>(0), limit()), 0).r;
+    return abs(2.0 * next - after - here);
+}
+
+// The way to the next pixel, from the side where that lies on the same surface. With the nearer of both a step in
+// the ground far away would make its edge look steep. Past the border of the picture there is none.
 fn way_along(pixel: vec2<i32>, p: vec3<f32>, step: vec2<i32>) -> vec3<f32> {
-    let a = position(pixel + step) - p;
-    let b = p - position(pixel - step);
     let first = any(pixel - step < vec2<i32>(0));
     let last = any(pixel + step > limit());
-    return select(b, a, !last && (first || abs(a.z) < abs(b.z)));
+    if (!last && (first || off_line(pixel, step) < off_line(pixel, -step))) {
+        return position(pixel + step) - p;
+    }
+    return p - position(pixel - step);
 }
 
 // Where a place in the view is among the pixels.

@@ -397,7 +397,9 @@ the top of the air, and what gets through to the ground is worked out.
   the light at the horizon, so hills far away turn blue. `Fog` comes on top.
 - `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
   lights what faces down.
-- A moon is a sun with less light. There are no stars, and only one of both at a time.
+- A moon is a sun with less light, and there is only one of both at a time.
+- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky. A bright sky hides
+  them, clouds are before them, and in a larger picture each stays as bright.
 - The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
 
 `tests/scene/sky.rs` sends 20,000 paths of light through the same air for each of twelve directions, with the sun 50, 10
@@ -412,10 +414,42 @@ computer where the same picture varied by 2 ms.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Tables for the eye near the ground | The view from high up, stars, clouds with depth |
+| Here | Tables for the eye near the ground | The view from high up |
 | [Unreal's sky atmosphere](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-in-unreal-engine) | The same tables, and more for distance | Clouds are separate; it can be seen from space |
 | [Unity's physically based sky](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-a-physically-based-sky.html) | Tables, in its high definition renderer | Clouds are separate; it can be seen from space |
 | [Godot's physical sky](https://docs.godotengine.org/en/stable/classes/class_physicalskymaterial.html) | Preetham's formula | More than one sun, the view from high up |
+
+## Clouds
+
+With `Clouds::layer`, under a [computed sky](#computed-sky), clouds are a layer of noise in space as in
+[Schneider 2015](https://advances.realtimerendering.com/s2015/), and what is seen of them is the light of the sun,
+the sky and the land that gets through them to the eye.
+
+- One picture holds the whole sky, 1024 texels a side at `high` and `best` and 512 at `medium`. Each frame works out a
+  128th part of the next one, and the sky shows what lies between the last two, moved by as much as the clouds and
+  the eye have since. When the eye or the time jumps, one frame makes all of it.
+- They shade what is below them: land, plants, puffs, the light in the air and what bounces. That comes from a
+  second picture, 12 km wide with 31 metres a texel, made in the same way. Mirrors and the light of the sky have
+  them too, as they were when the light last changed.
+- `Clouds::cover` is the share of the land that has no sun when it stands high. 0 is clear and 1 is overcast.
+- They pass over with `CloudLayer::drift`, and do not change their form on the way.
+- At `low`, and without a computed sky, they are painted on the sky and shade nothing.
+- The eye is below them. One that is among them sees them as if from right below, and there are none to look down
+  on. There is one kind, no rain and no map of where they are.
+
+`tests/scene/clouds.rs` checks that a cloud hides the sun from where the land is in the shade, that the shaded share
+is the one that was asked for within 3 % from clear to overcast, that a sky made in parts is the same as one made
+at once, and that an overcast noon is 13 % as bright as a clear one, in the range of what theory gives for layers that
+thick.
+
+On an integrated Radeon 740M at 1920 × 1080 they take 0.4 to 0.5 ms of each frame in the Foundry in the evening and 0.7 ms
+in the wood at noon. A frame that makes all at once, after a sudden change, does the work of 128.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | One picture of the whole sky, a part in each frame | Being in or above them, other kinds, painted maps of them |
+| [Unreal's volumetric clouds](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine) | Rays for each view at a quarter to all of its size, from materials that can be anything; shade from maps | The page gives no cost |
+| [Unity's volumetric clouds](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-realistic-clouds-volumetric-clouds.html) | Clouds with shade that one can fly through, in its high definition renderer | The page gives no cost |
 
 ## Exposure
 

@@ -420,6 +420,31 @@ pub struct Clouds {
     pub color: [f32; 3],
     /// 0 is a clear sky, 1 is overcast.
     pub cover: f32,
+    /// Gives them depth, under a sky with [`Sky::air`] and with [`super::Quality::clouds`]. They then shade
+    /// what is below them. Without it they are painted on the sky.
+    pub layer: Option<CloudLayer>,
+}
+
+/// Where clouds are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudLayer {
+    /// Metres from the height zero of the scene to where they begin.
+    pub from: f32,
+    /// Metres from there to the top of the highest.
+    pub high: f32,
+    /// Metres that they go in a second along X and Z.
+    pub drift: [f32; 2],
+}
+
+impl Default for CloudLayer {
+    /// Those of a fair day.
+    fn default() -> Self {
+        Self {
+            from: 1200.0,
+            high: 1400.0,
+            drift: [6.0, 4.0],
+        }
+    }
 }
 
 /// How the panorama of [`super::SceneRenderer::set_panorama`] surrounds the scene.
@@ -482,6 +507,8 @@ pub struct Air {
     pub height: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
+    /// How bright the stars are, 1 as they look to eyes that are used to the dark. A bright sky hides them.
+    pub stars: f32,
 }
 
 impl Default for Air {
@@ -492,6 +519,7 @@ impl Default for Air {
             ozone: 1.0,
             height: 100.0,
             land: [0.2, 0.19, 0.17],
+            stars: 1.0,
         }
     }
 }
@@ -635,6 +663,7 @@ impl Default for Environment {
                 clouds: Some(Clouds {
                     color: [0.92, 0.93, 0.95],
                     cover: 0.4,
+                    layer: None,
                 }),
                 ground: [0.13, 0.13, 0.12],
                 ambient: 1.0,
@@ -1041,6 +1070,9 @@ pub struct Quality {
     /// are larger lose their largest sizes when they are loaded, so this counts for what is loaded
     /// from then on. Half as much takes a quarter of the memory.
     pub pictures: u32,
+    /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
+    /// of it is worked out in each frame. With zero they are painted on the sky.
+    pub clouds: u32,
 }
 
 impl Quality {
@@ -1059,6 +1091,7 @@ impl Quality {
         glows: 0,
         mist: 64,
         pictures: 1024,
+        clouds: 0,
     };
     pub const MEDIUM: Self = Self {
         smoothing: Smoothing::Samples,
@@ -1075,6 +1108,7 @@ impl Quality {
         glows: 12,
         mist: 96,
         pictures: 2048,
+        clouds: 512,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -1088,6 +1122,7 @@ impl Quality {
         glows: 32,
         mist: 128,
         pictures: u32::MAX,
+        clouds: 1024,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {

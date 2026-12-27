@@ -12,6 +12,7 @@ use live_link::level_document::{Animation, LevelDocument, ResolvedEntity, Shape}
 
 use super::breaking::{Recipe, cook};
 use super::crew::{Crew, Task};
+use super::laid::Laid;
 use super::models::{Model, ReadyGraph};
 use super::project::{Files, LoadedLevel, clip_files, graph_on, make_graph};
 
@@ -104,6 +105,7 @@ enum Graph {
 pub struct Assets {
     files: Arc<Files>,
     document: Arc<LevelDocument>,
+    laid: Arc<Laid>,
     crew: Arc<Crew>,
     models: BTreeMap<String, Slot>,
     solids: BTreeMap<Size, Solid>,
@@ -137,6 +139,7 @@ impl Assets {
         Self {
             files,
             document,
+            laid: level.laid.clone(),
             crew,
             models: models.collect(),
             solids: BTreeMap::new(),
@@ -306,8 +309,8 @@ impl Assets {
 
     fn read(&mut self, name: &str) {
         let (files, document) = (self.files.clone(), self.document.clone());
-        let wanted = name.to_owned();
-        let task = self.crew.run(move || files.model(&document, &wanted));
+        let (laid, wanted) = (self.laid.clone(), name.to_owned());
+        let task = (self.crew).run(move || laid.model(&files, &document, &wanted));
         self.load(name.to_owned(), task);
     }
 

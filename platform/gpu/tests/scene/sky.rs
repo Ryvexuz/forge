@@ -293,3 +293,66 @@ fn everything_follows_the_sun_of_a_computed_sky() {
     let night = ground(-20.0, 300.0);
     assert!(night.iter().all(|v| *v < 1e-3), "{night:?}");
 }
+
+#[test]
+fn stars_shine_at_night_and_not_by_day() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let camera = Camera::look_at([0.0; 3], [0.2, 1.0, 0.1], 1.2);
+    let mut sky = |up: f32, stars: f32, side: u32| {
+        let mut env = clear(up);
+        env.sky.air = Some(Air {
+            stars,
+            ..Air::default()
+        });
+        // As bright as in games.
+        env.sun.color = [7.0; 3];
+        scene
+            .capture(&Frame::new(camera, env), side * 4 / 3, side)
+            .expect("capture")
+    };
+    let light = |image: &CapturedImage| {
+        let all = 0..image.width * image.height;
+        let all = all.map(|i| image.pixel(i % image.width, i / image.width));
+        all.map(|p| light_of(f32::from(p[1]))).sum::<f32>() / (image.width * image.height) as f32
+    };
+    // Brighter than everything next to them.
+    let count = |image: &CapturedImage| {
+        let at = |x: u32, y: u32| image.pixel(x, y)[1];
+        let mut found = 0;
+        for (x, y) in (1..image.height - 1).flat_map(|y| (1..image.width - 1).map(move |x| (x, y)))
+        {
+            let ring = [
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (0, 1),
+                (2, 1),
+                (0, 2),
+                (1, 2),
+                (2, 2),
+            ];
+            let ring = ring.map(|(i, j)| at(x + i - 1, y + j - 1));
+            found += u32::from(at(x, y) > 12 && ring.iter().all(|v| *v < at(x, y)));
+        }
+        found
+    };
+    let night = sky(-20.0, 1.0, 1080);
+    let some = count(&night);
+    // The picture shows 1.8 of the 12.6 parts that there are all around.
+    println!("{some} stars, {} on average", light(&night));
+    assert!((200..1300).contains(&some), "{some}");
+    // A picture of half the size has as much of their light.
+    let small = light(&sky(-20.0, 1.0, 540)) / light(&night);
+    assert!((0.7..1.4).contains(&small), "{small}");
+    assert_eq!(
+        sky(-20.0, 0.0, 540)
+            .rgba
+            .iter()
+            .filter(|v| **v > 3 && **v < 255)
+            .count(),
+        0
+    );
+    let mut day = |stars| sky(40.0, stars, 540);
+    assert_eq!(day(1.0).rgba, day(0.0).rgba, "stars by day");
+}

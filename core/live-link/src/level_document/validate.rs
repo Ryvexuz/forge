@@ -206,7 +206,7 @@ impl LevelDocument {
             .is_some_and(|node| node.parent.is_some())
     }
 
-    fn check_asset(&self, at: &str, name: &str, kind: AssetKind) -> Checked {
+    pub(super) fn check_asset(&self, at: &str, name: &str, kind: AssetKind) -> Checked {
         let asset = self
             .assets
             .get(name)
@@ -222,7 +222,7 @@ impl LevelDocument {
     }
 
     /// A picture whose white is as bright as it gets. Only the sky can be brighter.
-    fn check_picture(&self, at: &str, name: &str) -> Checked {
+    pub(super) fn check_picture(&self, at: &str, name: &str) -> Checked {
         self.check_asset(at, name, AssetKind::Texture)?;
         match self.assets.get(name) {
             Some(asset) if asset.path.ends_with(".hdr") => Err(malformed(format!(
@@ -284,7 +284,7 @@ impl LevelDocument {
             return Err(range("mirrors is a share from 0 to 1"));
         }
         if let Some(air) = &world.sky.air {
-            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above])?;
+            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above, air.stars])?;
             if air.dust > 100.0 || air.density > 100.0 {
                 return Err(range(
                     "dust and air are at most 100 times those of a clear day",
@@ -292,6 +292,13 @@ impl LevelDocument {
             }
             if air.clouds > 1.0 {
                 return Err(range("clouds cover a share from 0 to 1"));
+            }
+            if !(100.0..=10_000.0).contains(&air.clouds_from)
+                || !(100.0..=10_000.0).contains(&air.clouds_high)
+            {
+                return Err(range(
+                    "clouds begin at 100 to 10000 metres and are as high as that",
+                ));
             }
             if air.above > 50_000.0 {
                 return Err(range("a level is at most 50000 metres above the sea"));
@@ -522,6 +529,19 @@ impl LevelDocument {
         }
         if let Some(grips) = &c.grips {
             super::grips::check(at, grips)?;
+        }
+        if let Some(path) = &c.path {
+            path.check(at, self)?;
+        }
+        if let Some(rides) = &c.rides {
+            rides.check(at, entity_exists)?;
+            let body = c.collider.as_ref().map(|collider| collider.body);
+            if matches!(body, Some(Body::Static | Body::Dynamic { .. })) {
+                return Err(malformed(format!(
+                    "{at} rides along a path, so its collider has to be `kinematic`, `character` or \
+                     `sensor`"
+                )));
+            }
         }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;

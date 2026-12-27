@@ -8,6 +8,7 @@ use live_link::level_document::{
     Shape, Walker,
 };
 
+use super::paths::into_own;
 use super::{EditError, LevelEditor};
 
 /// The lines of one link or volume, with the area type it has.
@@ -152,14 +153,7 @@ impl LevelEditor {
     /// Lead a link to a place in the level. Steps with the same `token` are one.
     pub fn set_link_end(&mut self, id: u64, to: DVec3, token: u64) -> Result<(), EditError> {
         let at = self.world(id);
-        let turned = at.rotation.conjugate().rotate_vec(to - at.translation);
-        // Nothing can be said along an axis that was squashed to nothing.
-        let share = |length: f64, scale: f64| if scale == 0.0 { 0.0 } else { length / scale };
-        let end = [
-            share(turned.x, at.scale.x) as f32,
-            share(turned.y, at.scale.y) as f32,
-            share(turned.z, at.scale.z) as f32,
-        ];
+        let end = into_own(at, to);
         self.change_components("Move Link End", Some(token), &[id], |_, parts| {
             if let Some(link) = &mut parts.nav_link {
                 link.end = end;

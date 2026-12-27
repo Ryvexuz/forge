@@ -13,6 +13,7 @@ const BYTES: u64 = MARKS as u64 * 8;
 pub(super) enum Part {
     Bounce,
     Mist,
+    Clouds,
     Pieces,
     LampShadows,
     /// The far shadows of the sun, the middle ones and the near ones.
@@ -50,9 +51,10 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 16] = [
+    pub const PARTS: [&str; 17] = [
         "bounced light",
         "light in the air",
+        "clouds",
         "pieces of large models",
         "shadows of lamps",
         "shadows of the sun, far",

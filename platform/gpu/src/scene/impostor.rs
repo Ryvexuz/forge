@@ -459,7 +459,7 @@ impl Canvas {
         });
         [color.collect(), normal.collect()]
             .map(|rgba| {
-                Some(Image::Pixels(Picture {
+                Some(Image::from(Picture {
                     width: self.width as u32,
                     height: height as u32,
                     rgba,

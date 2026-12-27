@@ -4,6 +4,7 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
+use super::decoded::sum_of;
 use super::graphs::OWN_MAPS;
 use super::levels;
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
@@ -16,8 +17,8 @@ use bytemuck::cast_slice;
 use picture_blocks::read::Blocks;
 use picture_blocks::{Care, Kind, Packed, Ready as Whole, Store, Sum};
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
@@ -31,8 +32,8 @@ type Samplers = Arc<Mutex<BTreeMap<[u8; 6], wgpu::Sampler>>>;
 /// no difference.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Content {
-    /// Pixels as they are: size, whether their colours are sRGB, and a hash of them.
-    Plain(u32, u32, bool, u64),
+    /// Pixels as they are, and whether their colours are sRGB.
+    Plain(bool, Sum),
     Packed(Kind, Sum),
     /// From a file, whose bytes the sum is of, and whether it is kept as pixels.
     File(Kind, Sum, bool),
@@ -58,6 +59,8 @@ pub(super) struct Shared {
     made: OnceLock<Made>,
     /// Whether a compressed one has taken the place of the first.
     changed: AtomicBool,
+    /// The colours of a KTX2 file, see [`Ktx2::small`], for the next model that has it.
+    colors: OnceLock<Arc<Picture>>,
 }
 
 struct Made {
@@ -329,7 +332,7 @@ impl ModelLoader {
     /// A texture with this picture, whose bytes are all on their way when this returns.
     pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> wgpu::TextureView {
         let picture = &*picture.within(self.most(), kind);
-        let content = self.content(picture, kind, false);
+        let content = self.content(picture, |kind| sum_of(picture, kind), kind, false);
         let shared = self.share(content);
         let made = self.fill(&shared, content, picture);
         self.send(made);
@@ -811,10 +814,14 @@ impl ModelLoader {
     ) -> Result<Arc<Shared>, String> {
         let image = match image {
             Image::Pixels(picture) => {
-                let picture = &*picture.within(most, kind);
-                let content = self.content(picture, kind, exact);
+                let less = picture.within(most, kind);
+                let sum = |kind| match &less {
+                    Cow::Borrowed(_) => picture.sum(kind),
+                    Cow::Owned(less) => sum_of(less, kind),
+                };
+                let content = self.content(&less, sum, kind, exact);
                 let shared = self.share(content);
-                self.fill(&shared, content, picture);
+                self.fill(&shared, content, &less);
                 return Ok(shared);
             }
             Image::File(image) => image,
@@ -835,8 +842,9 @@ impl ModelLoader {
             let _ = shared.made.set(made);
         }
         if kind == Kind::Color {
-            // While there are other threads to share the work with.
-            image.colors();
+            // While there are other threads to share the work with. Another model may have done it.
+            let colors = shared.colors.get_or_init(|| image.colors().clone());
+            let _ = image.small.set(colors.clone());
         }
         Ok(shared)
     }
@@ -905,7 +913,7 @@ impl ModelLoader {
             && let Some(small) = ready.small(FEW)
         {
             // Much quicker than from the file.
-            let _ = image.small.set(Picture::new(small));
+            let _ = image.small.set(Arc::new(Picture::new(small)));
         }
         self.upload_levels(format, (ready.width, ready.height), &ready.levels)
     }
@@ -946,18 +954,18 @@ impl ModelLoader {
     }
 
     /// How a picture is kept. If it is `exact`, its pixels are to be seen one by one.
-    fn content(&self, picture: &Picture, kind: Kind, exact: bool) -> Content {
-        let &Picture {
-            width,
-            height,
-            ref rgba,
-        } = picture;
-        if self.compresses() && !exact && picture_blocks::fits(width, height) {
-            return Content::Packed(kind, Sum::of(width, height, kind, rgba));
+    fn content(
+        &self,
+        picture: &Picture,
+        sum: impl Fn(Kind) -> Sum,
+        kind: Kind,
+        exact: bool,
+    ) -> Content {
+        if self.compresses() && !exact && picture_blocks::fits(picture.width, picture.height) {
+            return Content::Packed(kind, sum(kind));
         }
-        let mut hash = DefaultHasher::new();
-        rgba.hash(&mut hash);
-        Content::Plain(width, height, kind == Kind::Color, hash.finish())
+        let colored = kind == Kind::Color;
+        Content::Plain(colored, sum(if colored { kind } else { Kind::Numbers }))
     }
 
     /// What another model has with the same picture, or something new to fill.
@@ -977,7 +985,7 @@ impl ModelLoader {
     fn fill<'a>(&self, shared: &'a Arc<Shared>, content: Content, picture: &Picture) -> &'a Made {
         shared.made.get_or_init(|| {
             let (kind, sum) = match content {
-                Content::Plain(_, _, colored, _) => return self.upload(picture, colored),
+                Content::Plain(colored, _) => return self.upload(picture, colored),
                 Content::Packed(kind, sum) | Content::File(kind, sum, _) => (kind, sum),
             };
             if let Some(store) = &self.store {

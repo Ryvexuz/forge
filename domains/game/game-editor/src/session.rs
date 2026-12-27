@@ -12,7 +12,7 @@ use decals::DecalDef;
 use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Game, GameOptions, Model, Project, SoundBank};
+use game_runtime::world::{Game, GameOptions, Model, PathScene, Project, SoundBank};
 use game_ui::{FileUse, ScreenDef};
 use live_link::land::{Land, TILE};
 use live_link::level_document::{
@@ -26,6 +26,7 @@ use vfx::EffectDef;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
+mod laid;
 mod moment;
 mod navigation;
 
@@ -49,6 +50,7 @@ pub struct Session {
     /// Why that file cannot be used.
     land_problem: Option<String>,
     others: Others,
+    laid: laid::Laid,
     rehearsing: moment::Rehearsing,
 }
 
@@ -185,6 +187,7 @@ impl Session {
             root,
             file,
             others: Others::default(),
+            laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
         })
     }
@@ -201,6 +204,12 @@ impl Session {
     /// Call this once for each frame. It never waits for a file. `true` if
     /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
+        let moment = self.editor.moment();
+        let moved = self.laid.moment != Some(moment);
+        if moved {
+            self.laid.moment = Some(moment);
+            self.laid.pictures = self.editor.pictures_of_roads().cloned().collect();
+        }
         let level = self.editor.level();
         let assets = &level.assets;
         let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
@@ -208,8 +217,9 @@ impl Session {
             .flat_map(|layer| [&layer.texture, &layer.normal])
             .chain([&level.world.sky.texture])
             .flatten()
+            .chain(&self.laid.pictures)
             .filter_map(|name| Some(assets.get(name)?.path.as_str()));
-        let changed = self.files.update(assets, &pictures.collect());
+        let mut changed = self.files.update(assets, &pictures.collect());
         if changed {
             self.others.revision = None;
         }
@@ -220,7 +230,11 @@ impl Session {
                 Some((name.clone(), shape))
             })
             .collect();
+        let paths = (changed || moved).then(|| self.paths());
+        changed |= self.laid.update(paths);
         self.shapes = ModelShapes(shapes);
+        let laid = self.laid.shapes.iter();
+        (self.shapes.0).extend(laid.map(|(name, shape)| (name.clone(), shape.clone())));
         let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
         let figures = models.filter_map(|(name, asset)| {
             let joints = &self.files.model(&asset.path)?.joints;
@@ -228,10 +242,41 @@ impl Session {
         });
         let figures = figures.collect();
         self.editor.set_figures(figures);
+        if !Arc::ptr_eq(&self.laid.shown, self.editor.laid()) {
+            self.editor.set_laid(self.laid.shown.clone());
+        }
         if changed {
             self.forget_rehearsed();
         }
         changed
+    }
+
+    /// The paths of the level that put something into it, with what is known of their files.
+    fn paths(&self) -> PathScene {
+        let mut scene = PathScene::default();
+        for path in self.editor.laying_paths() {
+            let prefabs = &self.editor.level().prefabs;
+            scene.add(
+                path,
+                prefabs,
+                |name| self.model(name),
+                |name| self.picture(name),
+            );
+        }
+        if !scene.paths.is_empty() {
+            scene.ground = self.editor.shown_ground();
+        }
+        scene
+    }
+
+    /// What is wrong with paths.
+    pub fn path_problems(&self) -> &[String] {
+        &self.laid.shown.problems
+    }
+
+    /// Whether roads and what stands along paths are still being made for the last change.
+    pub fn laying(&self) -> bool {
+        self.laid.pending()
     }
 
     /// How many models are still being read.
@@ -251,14 +296,16 @@ impl Session {
         Some(&self.files.model(&asset.path)?.model)
     }
 
-    /// The models that are read, by asset name.
+    /// The models that are read, by asset name, and those that paths put into the level.
     pub fn models(&self) -> impl Iterator<Item = (&str, &Arc<Model>)> + Clone {
         let models = self.editor.level().assets.iter();
+        let laid = self.laid.shown.models.iter();
         models
             .filter(|(_, asset)| asset.kind == AssetKind::Model)
             .filter_map(|(name, asset)| {
                 Some((name.as_str(), &self.files.model(&asset.path)?.model))
             })
+            .chain(laid.map(|(name, model)| (name.as_str(), model)))
     }
 
     /// The file with the picture of the sky, if the level has one and it is

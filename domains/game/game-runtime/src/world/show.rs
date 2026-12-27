@@ -13,8 +13,8 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Adapt, Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed,
-    PointLight, Post, SceneRenderer, Surrounded, Tone,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama,
+    Placed, PointLight, Post, SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 use picture_blocks::Store;
@@ -43,6 +43,8 @@ const UPLOADS: u64 = 4 << 20;
 /// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
 const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
+/// How much faster it blows where clouds are.
+const ALOFT: f32 = 2.0;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
@@ -432,8 +434,8 @@ impl Show {
         self.floor.forget();
         self.greenery.forget();
         self.surrounded = false;
-        self.root = None;
         self.lens = None;
+        self.root = None;
         self.stood.clear();
         self.puffs.forget();
         self.marks.forget();
@@ -575,6 +577,12 @@ impl Show {
     }
 }
 
+/// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
+/// one, such as the pieces it broke into, is one model.
+const fn key_of(entity: EntityId) -> u64 {
+    entity.wrapping_add(1)
+}
+
 /// Where the compressed pictures of a project may be, from the environment that `var` reads.
 fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let absolute = |key: &str| var(key).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -588,12 +596,6 @@ fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<P
     let own = root.join(asset_db::catalog::FOLDER).join("pictures");
     let shared = user.map(|user| user.join("broadsword-games").join("pictures"));
     std::iter::once(own).chain(shared).collect()
-}
-
-/// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
-/// one, such as the pieces it broke into, is one model.
-const fn key_of(entity: EntityId) -> u64 {
-    entity.wrapping_add(1)
 }
 
 fn add_model(
@@ -641,6 +643,12 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.mirrors = mirrors;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
         cover: air.map_or(0.25, |air| air.clouds),
+        layer: air.map(|air| CloudLayer {
+            from: air.clouds_from,
+            high: air.clouds_high,
+            // It blows harder up there.
+            drift: [x, z].map(|v| v * ALOFT),
+        }),
         ..clouds
     });
     out.sky.air = air.map(|air| gpu::scene::Air {
@@ -648,6 +656,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         dust: air.dust,
         height: air.above,
         land: air.land,
+        stars: air.stars,
         ..gpu::scene::Air::default()
     });
     match picture.fog {
