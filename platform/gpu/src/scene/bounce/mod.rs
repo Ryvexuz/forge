@@ -851,7 +851,7 @@ impl Works {
                     nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
                 }
             };
-            std::thread::spawn(work)
+            threads::spawn_beside("bounced light", work).expect("a thread for shaders")
         };
         let known = |label, side: u32, each: u64| {
             let texels = u64::from(side * side) * (PROBES * GRIDS) as u64;

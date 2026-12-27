@@ -22,10 +22,12 @@ hours before. Do not give a build with `tracy` to players.
   (with `characters`, `bodies` and `crowd`), `cutscenes`, `feet`, `particles` and so on. After that come
   `models and pictures`, and `scene` with `what to draw`, `passes` and `hand over`.
 - **GPU.** The row `scene` has the passes under the names that `measure` uses. They need a graphics card that
-  can tell the time; `measure` says so when it cannot. Tracy is told of them a few frames later, and
-  puts them where they belong.
-- **Threads** by name, with `walkable tile` where ground is made walkable: `compute 0` and up are the [shared pool](../../threads/docs/POOLS.md), `beside 0` and up
-  load things.
+  can tell the time; `measure` says so when it cannot. Tracy is told of them a few frames later, and puts
+  them where they belong. For that the renderer asks the GPU for its time when Tracy connects, which can
+  take a third of a second. A message in the recording says how exact that is: several milliseconds when
+  another program keeps the GPU busy. How long a pass takes does not depend on it.
+- **Threads** by name: `compute 0` and up are the [shared pool](../../threads/docs/POOLS.md), `beside 0` and
+  up load things. A `walkable tile` on one of them is ground that is made walkable.
 - **Memory** of the program itself, and how many `entities` there are.
 
 ## More zones

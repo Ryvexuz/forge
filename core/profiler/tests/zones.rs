@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use profiler::{Gpu, GpuPass, Moment};
+use profiler::{Gpu, GpuPass};
 
 profiler::follow_memory!();
 
@@ -44,7 +44,12 @@ fn passes_are_only_asked_for_while_the_profiler_is_connected() {
         vec![pass("depth", 10, 20), pass("solid", 15, 40)]
     };
     let mut gpu = Gpu::default();
-    gpu.show("test", 1.0, Some(Moment::now()), passes);
+    let clock = || {
+        asked.set(asked.get() + 1);
+        || Some(5)
+    };
+    gpu.follow("test", 1.0, clock);
+    gpu.show(passes);
     assert_eq!(asked.get(), 0);
 }
 

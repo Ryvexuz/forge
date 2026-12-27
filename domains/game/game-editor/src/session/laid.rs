@@ -79,7 +79,7 @@ fn start() -> Worker {
     let (jobs, todo) = channel::<PathScene>();
     let (send, done) = channel();
     // It ends once the sender of jobs is gone.
-    std::thread::spawn(move || {
+    let work = move || {
         let mut preview = PathPreview::default();
         let mut known: BTreeMap<String, (Arc<Model>, Option<Arc<ModelShape>>)> = BTreeMap::new();
         while let Ok(scene) = todo.recv() {
@@ -101,6 +101,7 @@ fn start() -> Worker {
                 break;
             }
         }
-    });
+    };
+    threads::spawn_beside("laid paths", work).expect("a thread for what lies along paths");
     Worker { jobs, done }
 }

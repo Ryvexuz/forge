@@ -348,7 +348,7 @@ impl Librarian {
             told: HashSet::new(),
             notes: Vec::new(),
         };
-        std::thread::spawn(move || work.run(&inbox));
+        threads::spawn_beside("librarian", move || work.run(&inbox)).expect("a thread for files");
         Self { orders, news }
     }
 

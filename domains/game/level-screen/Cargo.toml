@@ -34,6 +34,7 @@ sequence = { path = "../../../platform/sequence" }
 sequence-screen = { path = "../sequence-screen" }
 sound-screen = { path = "../sound-screen" }
 studio-ui = { path = "../../../platform/ui" }
+threads = { path = "../../../core/threads" }
 vfx = { path = "../../../platform/vfx" }
 viewport-tools = { path = "../../../platform/viewport-tools" }
 window-input = { path = "../../../platform/window-input" }

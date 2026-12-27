@@ -2,8 +2,9 @@
 
 use crate::one;
 use std::borrow::Cow;
-use std::num::NonZero;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::LazyLock;
+use threads::Pool;
+use threads::prelude::*;
 
 /// How much work goes into a picture. It only makes a difference for BC7, which can say the same in
 /// many ways.
@@ -21,14 +22,6 @@ impl Care {
             Self::Quick => ctt_bc7f::bindings::cPackBC7FlagDefaultFaster,
             // Tries everything that is worked out rather than searched for.
             Self::Good => ctt_bc7f::bindings::cPackBC7FlagDefaultPartiallyAnalytical,
-        }
-    }
-
-    /// Quick work goes on as many threads as leave some for everything else. The rest has time.
-    fn threads(self) -> usize {
-        match self {
-            Self::Quick => threads(),
-            Self::Good => 1,
         }
     }
 }
@@ -114,15 +107,8 @@ pub const fn fits(width: u32, height: u32) -> bool {
     width.is_multiple_of(4) && height.is_multiple_of(4) && width as u64 * height as u64 >= 64 * 64
 }
 
-/// How many threads to compress with: enough to be quick, and few enough that everything else
-/// goes on.
-fn threads() -> usize {
-    let all = std::thread::available_parallelism().map_or(1, NonZero::get);
-    (all / 2).clamp(1, 6)
-}
-
-/// Compresses a picture of four bytes for each pixel, top row first. [`Care::Quick`] does that on
-/// several threads.
+/// Compresses a picture of four bytes for each pixel, top row first. [`Care::Quick`] does that
+/// in the pool that this thread is for. The rest has time and stays here.
 ///
 /// # Panics
 /// If `rgba` is not as long as the size says, or the size does not fit, see [`fits`].
@@ -163,31 +149,35 @@ pub fn pack(width: u32, height: u32, rgba: &[u8], kind: Kind, care: Care) -> Pac
                 .enumerate()
                 .map(move |(y, out)| (y, out, [w, h], &pixels[..]))
         });
-    each(
-        care.threads(),
-        rows,
-        Vec::new,
-        |cells: &mut Vec<u8>, (y, out, size, pixels)| {
-            gather(cells, pixels, size, y);
-            match kind {
-                Kind::Color | Kind::Numbers => {
-                    ctt_bc7f::compress_blocks_into(cells, out, care.flags())
-                }
-                Kind::Single | Kind::Relief => {
-                    let halves = out.as_chunks_mut::<8>().0;
-                    let channels = kind.block() / 8;
-                    let cells = cells.as_chunks::<64>().0;
-                    for (halves, cell) in halves.chunks_exact_mut(channels).zip(cells) {
-                        for (channel, half) in halves.iter_mut().enumerate() {
-                            *half =
-                                one::compress(&std::array::from_fn(|at| cell[at * 4 + channel]));
-                        }
+    // The first is somewhere to put the pixels of a row, and serves for the next one as well.
+    let row = |cells: &mut Vec<u8>,
+               (y, out, size, pixels): (usize, &mut [u8], [usize; 2], &[u8])| {
+        gather(cells, pixels, size, y);
+        match kind {
+            Kind::Color | Kind::Numbers => ctt_bc7f::compress_blocks_into(cells, out, care.flags()),
+            Kind::Single | Kind::Relief => {
+                let halves = out.as_chunks_mut::<8>().0;
+                let channels = kind.block() / 8;
+                let cells = cells.as_chunks::<64>().0;
+                for (halves, cell) in halves.chunks_exact_mut(channels).zip(cells) {
+                    for (channel, half) in halves.iter_mut().enumerate() {
+                        *half = one::compress(&std::array::from_fn(|at| cell[at * 4 + channel]));
                     }
                 }
-                Kind::Light => {}
             }
-        },
-    );
+            Kind::Light => {}
+        }
+    };
+    match care {
+        Care::Quick => {
+            let rows: Vec<_> = rows.collect();
+            Pool::shared().run(|| rows.into_par_iter().for_each_init(Vec::new, row));
+        }
+        Care::Good => {
+            let mut cells = Vec::new();
+            rows.for_each(|of| row(&mut cells, of));
+        }
+    }
     Packed {
         kind,
         width,
@@ -195,30 +185,6 @@ pub fn pack(width: u32, height: u32, rgba: &[u8], kind: Kind, care: Care) -> Pac
         good: care == Care::Good || !matches!(kind, Kind::Color | Kind::Numbers),
         levels,
     }
-}
-
-/// Does `work` for all of `jobs` on so many threads. Each has something of its own to work with.
-fn each<J: Send, T>(
-    threads: usize,
-    jobs: impl Iterator<Item = J> + Send,
-    own: impl Fn() -> T + Sync,
-    work: impl Fn(&mut T, J) + Sync,
-) {
-    let jobs = Mutex::new(jobs);
-    let run = || {
-        let mut own = own();
-        loop {
-            let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
-            let Some(job) = next else { break };
-            work(&mut own, job);
-        }
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            scope.spawn(run);
-        }
-        run();
-    });
 }
 
 /// The pixels of a row of blocks, one block after the other. What is beyond the edge is like the

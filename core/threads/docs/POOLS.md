@@ -17,14 +17,21 @@ Many processors run two threads on each core. Both together get more done, but e
 tool gains from that. A step of a game does not: it is over when the last piece is, and most
 pieces take microseconds. Programs that have to be done with a frame in time therefore begin their `main`
 with `threads::for_frames()`. Measured on a Ryzen with 6 cores and 12 threads that other programs kept
-busy, all versions in turns, median of five runs or more:
+busy, all versions in turns. A step takes this share of the time it took when physics, navigation and the
+job system had threads of their own, as the median of 16 rounds with 5 threads and of 10 with the others:
 
 | | 4 | 5 | 6 | 8 | 11 |
 | --- | --- | --- | --- | --- | --- |
-| A step with 200 walkers that think, ms | 1.68 | 1.48 | 1.48 | 1.61 | 2.07 |
-| A step in the fourth wave of Foundry, ms | 0.49 | 0.37 | 0.68 | 0.64 | 0.77 |
-| Pure arithmetic, times one thread | | 4.0 | 4.7 | | 6.8 |
-| Taking noise out of a picture, ms | | 152 | 157 | | 135 |
+| 200 walkers that think | 0.95 | 0.84 | 0.88 | 1.11 | 1.10 |
+| 200 walkers with a script | 1.04 | 0.94 | 0.98 | 1.21 | 1.09 |
+| The fourth wave of Foundry | 0.87 | 0.85 | 0.96 | 1.04 | 0.86 |
+
+Single rounds differ a lot: 5 threads were faster than before in 34 of 48. Tools gain from more threads:
+
+| | 5 | 6 | 11 |
+| --- | --- | --- | --- |
+| Pure arithmetic, times one thread | 4.0 | 4.7 | 6.8 |
+| Taking noise out of a picture, ms | 152 | 157 | 135 |
 
 ## Which one
 
