@@ -712,7 +712,10 @@ only compare numbers from the same kind of run.
 
 ## Packages
 
-A package has the levels, exactly the assets they list, the languages with their files, `input.toml`, `network.toml` if the game has
-one, the program, SDL3, the licence notices and a launcher. `export_manifest.json` lists each
-file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
+A package has the levels, exactly the assets they list, the languages with their files, `input.toml`,
+`network.toml` if the game has one, the program, SDL3, the licence notices and a launcher. In
+`packed/` are the pictures as graphics cards keep them (BC7, BC5 and BC4), so that the first start
+does not have to compress them; the export does that for those that nobody has seen yet, which can
+take minutes. A computer without a graphics card that reads them exports without them and says so.
+`export_manifest.json` lists each file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
 those that changed.

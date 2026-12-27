@@ -4,7 +4,7 @@
 //! and everything in the folder can be deleted at any time.
 
 use crate::pack::{Care, Kind, Packed, pack};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -145,6 +145,10 @@ struct Queue {
 pub struct Store {
     /// The first one that can be used is.
     places: Vec<PathBuf>,
+    /// Pictures that came with a game. These folders are only read.
+    given: Vec<PathBuf>,
+    /// All that somebody wanted so far.
+    wanted: Mutex<BTreeSet<Sum>>,
     folder: OnceLock<Option<PathBuf>>,
     room: u64,
     /// [`WAITING`], except in tests.
@@ -162,6 +166,8 @@ impl Store {
     pub fn new(places: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             places: places.into_iter().collect(),
+            given: Vec::new(),
+            wanted: Mutex::default(),
             folder: OnceLock::new(),
             room: ROOM,
             most: WAITING,
@@ -169,6 +175,48 @@ impl Store {
             later: Mutex::default(),
             changed: Condvar::new(),
         }
+    }
+
+    /// Looks into this folder first, if it is there. Nothing in it is ever changed or deleted.
+    #[must_use]
+    pub fn with_given(mut self, folder: PathBuf) -> Self {
+        if folder.is_dir() {
+            self.given.push(folder);
+        }
+        self
+    }
+
+    /// Whether some pictures came with the game.
+    #[must_use]
+    pub const fn has_given(&self) -> bool {
+        !self.given.is_empty()
+    }
+
+    fn given(&self, sum: Sum) -> Option<Packed> {
+        let find = |folder: &PathBuf| read(&fs::read(folder.join(name(sum))).ok()?);
+        self.given.iter().find_map(find)
+    }
+
+    /// A picture that came with the game, without the sizes that are longer than `most`. `sum` is
+    /// that of the whole one, for a game brings no picture twice.
+    #[must_use]
+    pub fn given_within(&self, sum: Sum, most: u32) -> Option<Packed> {
+        self.given(sum)?.within(most)
+    }
+
+    /// The files of all pictures that were asked for so far, and how many of those are not there.
+    /// Ask after [`Self::finish`].
+    #[must_use]
+    pub fn wanted(&self) -> (Vec<PathBuf>, usize) {
+        let wanted = lock(&self.wanted);
+        let folders = || self.given.iter().chain(&self.places);
+        let find = |sum: &Sum| {
+            let mut paths = folders().map(|folder| folder.join(name(*sum)));
+            paths.find(|path| path.is_file())
+        };
+        let there: Vec<_> = wanted.iter().filter_map(find).collect();
+        let missing = wanted.len() - there.len();
+        (there, missing)
     }
 
     /// A compressed picture, see [`crate::pack`]. `sum` is that of its bytes.
@@ -328,6 +376,12 @@ impl Store {
     #[must_use]
     pub fn get(self: &Arc<Self>, sum: Sum) -> Option<Packed> {
         lock(&self.later).asked = Some(Instant::now());
+        lock(&self.wanted).insert(sum);
+        let given = self.given(sum);
+        given.or_else(|| self.get_own(sum))
+    }
+
+    fn get_own(self: &Arc<Self>, sum: Sum) -> Option<Packed> {
         self.places.iter().find_map(|place| {
             let path = place.join(name(sum));
             let bytes = fs::read(&path).ok()?;

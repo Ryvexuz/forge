@@ -83,6 +83,25 @@ impl Packed {
         self.levels.iter().map(Vec::len).sum()
     }
 
+    /// Without the sizes with a side longer than `most`. `None` if the rest is not one that would
+    /// be compressed, see [`fits`].
+    #[must_use]
+    pub fn within(mut self, most: u32) -> Option<Self> {
+        let mut gone = 0;
+        while self.width.max(self.height) > most.max(1) {
+            [self.width, self.height] = [self.width, self.height].map(|side| (side / 2).max(1));
+            gone += 1;
+        }
+        if gone == 0 {
+            return Some(self);
+        }
+        if gone >= self.levels.len() || !fits(self.width, self.height) {
+            return None;
+        }
+        self.levels.drain(..gone);
+        Some(self)
+    }
+
     /// Its blocks for a graphics card. `None` for light, whose blocks only cards can read.
     #[must_use]
     pub fn ready(self) -> Option<Ready> {

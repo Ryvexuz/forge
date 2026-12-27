@@ -263,28 +263,6 @@ fn fetch_mip_texel(tex_id: u32, mip: u32, w0: u32, h0: u32, addr_u: u32, addr_v:
     return atlas_tables[idx];
 }
 
-fn sample_mip_bilinear(tex_id: u32, uv: vec2<f32>, mip: u32, w0: u32, h0: u32, addr_u: u32, addr_v: u32) -> vec4<f32> {
-    let mw = f32(max(w0 >> mip, 1u));
-    let mh = f32(max(h0 >> mip, 1u));
-    let u = wrap_coord_norm(uv.x, addr_u);
-    let v = wrap_coord_norm(uv.y, addr_v);
-    let fx = u * mw - 0.5;
-    let fy = v * mh - 0.5;
-    let x0 = i32(floor(fx));
-    let y0 = i32(floor(fy));
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
-    var acc = vec4<f32>(0.0);
-    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
-        let dx = i32(k & 1u);
-        let dy = i32(k >> 1u);
-        let wx = select(1.0 - tx, tx, dx == 1);
-        let wy = select(1.0 - ty, ty, dy == 1);
-        acc = acc + fetch_mip_texel(tex_id, mip, w0, h0, addr_u, addr_v, x0 + dx, y0 + dy) * (wx * wy);
-    }
-    return acc;
-}
-
 fn sample_tex_2d(tex_id: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
     if (tex_id == INVALID_ID || tex_id >= params.atlas_offsets.x) {
         return vec4<f32>(1.0);
@@ -297,28 +275,48 @@ fn sample_tex_2d(tex_id: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
     let addr_v = read_meta_u32(tex_id, 5u);
     let max_mip = select(mip_count - 1u, 0u, mip_count == 0u);
 
-    if (filt == FILTER_NEAREST) {
-        let mip = u32(clamp(round(lod), 0.0, f32(max_mip)));
-        let mw = f32(max(w0 >> mip, 1u));
-        let mh = f32(max(h0 >> mip, 1u));
-        let u = wrap_coord_norm(uv.x, addr_u);
-        let v = wrap_coord_norm(uv.y, addr_v);
-        let x = clamp(i32(floor(u * mw)), 0, i32(mw) - 1);
-        let y = clamp(i32(floor(v * mh)), 0, i32(mh) - 1);
-        return fetch_mip_texel(tex_id, mip, w0, h0, addr_u, addr_v, x, y);
-    }
-    let is_trilinear = filt != FILTER_BILINEAR && max_mip > 0u;
+    // One loop with one texel fetch in it serves nearest (1 tap), bilinear (4) and
+    // trilinear (8). With the fetches in a loop inside another loop, FXC miscompiles
+    // this kernel and DX12 renders a black picture.
+    let nearest = filt == FILTER_NEAREST;
+    let is_trilinear = !nearest && filt != FILTER_BILINEAR && max_mip > 0u;
     let clamped_lod = select(0.0, clamp(lod, 0.0, f32(max_mip)), is_trilinear);
-    let m0 = min(u32(floor(clamped_lod)), max_mip);
+    var m0 = min(u32(floor(clamped_lod)), max_mip);
+    if (nearest) {
+        m0 = u32(clamp(round(lod), 0.0, f32(max_mip)));
+    }
     let m1 = min(m0 + 1u, max_mip);
     let frac = clamped_lod - f32(m0);
+    let two_mips = is_trilinear && m0 != m1 && frac > 1e-5;
+    let taps = select(select(4u, 8u, two_mips), 1u, nearest);
+    let half_texel = select(0.5, 0.0, nearest);
     var out_c = vec4<f32>(0.0);
-    let passes = select(1u, 2u, is_trilinear && m0 != m1 && frac > 1e-5);
-    for (var p: u32 = 0u; p < passes; p = p + 1u) {
-        let mip = select(m0, m1, p == 1u);
-        let w_mip = select(1.0 - frac, frac, p == 1u);
-        let s = sample_mip_bilinear(tex_id, uv, mip, w0, h0, addr_u, addr_v);
-        out_c = out_c + s * select(1.0, w_mip, passes == 2u);
+    for (var k: u32 = 0u; k < taps; k = k + 1u) {
+        let second = k >= 4u;
+        let mip = select(m0, m1, second);
+        let mw = max(w0 >> mip, 1u);
+        let mh = max(h0 >> mip, 1u);
+        let fx = wrap_coord_norm(uv.x, addr_u) * f32(mw) - half_texel;
+        let fy = wrap_coord_norm(uv.y, addr_v) * f32(mh) - half_texel;
+        var x = i32(floor(fx));
+        var y = i32(floor(fy));
+        var weight = 1.0;
+        if (nearest) {
+            x = clamp(x, 0, i32(mw) - 1);
+            y = clamp(y, 0, i32(mh) - 1);
+        } else {
+            let tx = fx - f32(x);
+            let ty = fy - f32(y);
+            let right = (k & 1u) != 0u;
+            let down = (k & 2u) != 0u;
+            x = x + select(0, 1, right);
+            y = y + select(0, 1, down);
+            weight = select(1.0 - tx, tx, right) * select(1.0 - ty, ty, down);
+            if (two_mips) {
+                weight = weight * select(1.0 - frac, frac, second);
+            }
+        }
+        out_c = out_c + fetch_mip_texel(tex_id, mip, w0, h0, addr_u, addr_v, x, y) * weight;
     }
     return out_c;
 }

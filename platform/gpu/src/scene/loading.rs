@@ -35,6 +35,8 @@ enum Content {
     /// Pixels as they are, and whether their colours are sRGB.
     Plain(bool, Sum),
     Packed(Kind, Sum),
+    /// The sizes of a compressed one that are at most this long.
+    Smaller(Kind, Sum, u32),
     /// From a file, whose bytes the sum is of, and whether it is kept as pixels.
     File(Kind, Sum, bool),
 }
@@ -331,6 +333,13 @@ impl ModelLoader {
 
     /// A texture with this picture, whose bytes are all on their way when this returns.
     pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> wgpu::TextureView {
+        let whole = || sum_of(picture, kind);
+        if let Some(shared) = self.given(picture, whole, kind, self.most())
+            && let Some(made) = shared.made.get()
+        {
+            self.send(made);
+            return lock(&made.view).clone();
+        }
         let picture = &*picture.within(self.most(), kind);
         let content = self.content(picture, |kind| sum_of(picture, kind), kind, false);
         let shared = self.share(content);
@@ -813,6 +822,11 @@ impl ModelLoader {
     ) -> Result<Arc<Shared>, String> {
         let image = match image {
             Image::Pixels(picture) => {
+                if !exact
+                    && let Some(shared) = self.given(picture, || picture.sum(kind), kind, most)
+                {
+                    return Ok(shared);
+                }
                 let less = picture.within(most, kind);
                 let sum = |kind| match &less {
                     Cow::Borrowed(_) => picture.sum(kind),
@@ -879,7 +893,14 @@ impl ModelLoader {
         let Some(store) = &self.store else {
             return self.upload_pixels(image, kind, most);
         };
-        let packed = match store.get(sum) {
+        let longest = image.file.size().0.max(image.file.size().1);
+        let given = || {
+            let whole = || Sum::of(longest, 0, kind, image.file.bytes());
+            (store.has_given() && longest > most)
+                .then(|| store.given_within(whole(), most))
+                .flatten()
+        };
+        let packed = match store.get(sum).or_else(given) {
             Some(packed) => packed,
             None => {
                 let (width, height, rgba) = image.file.pixels(most, kind)?;
@@ -979,13 +1000,38 @@ impl ModelLoader {
         new
     }
 
+    /// The smaller sizes of a picture that is longer than `most`, if it came with the game in
+    /// compressed form. `sum` is that of the whole picture.
+    fn given(
+        &self,
+        picture: &Picture,
+        sum: impl FnOnce() -> Sum,
+        kind: Kind,
+        most: u32,
+    ) -> Option<Arc<Shared>> {
+        let store = self.store.as_ref().filter(|store| store.has_given())?;
+        if picture.width.max(picture.height) <= most {
+            return None;
+        }
+        let sum = sum();
+        let shared = self.share(Content::Smaller(kind, sum, most));
+        if shared.made.get().is_none() {
+            let packed = store.given_within(sum, most)?;
+            // Another thread may have been faster.
+            let _ = shared.made.set(self.upload_packed(&packed));
+        }
+        Some(shared)
+    }
+
     /// Puts a picture into its texture unless it is there: compressed if the store has it like that,
     /// and otherwise as it is, while it is compressed in the background.
     fn fill<'a>(&self, shared: &'a Arc<Shared>, content: Content, picture: &Picture) -> &'a Made {
         shared.made.get_or_init(|| {
             let (kind, sum) = match content {
                 Content::Plain(colored, _) => return self.upload(picture, colored),
-                Content::Packed(kind, sum) | Content::File(kind, sum, _) => (kind, sum),
+                Content::Packed(kind, sum)
+                | Content::Smaller(kind, sum, _)
+                | Content::File(kind, sum, _) => (kind, sum),
             };
             if let Some(store) = &self.store {
                 if let Some(packed) = store.get(sum) {
