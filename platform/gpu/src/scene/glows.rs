@@ -471,8 +471,9 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
         }
         let whole = lamps(thing.shape.evenly(), thing.glow);
         let small = |l: &PointLight| {
+            // Balls always are.
             let sides = l.panel.map(|p| length(p.across).min(length(p.along)));
-            sides.is_some_and(|side| 2.0 * side <= SMALL)
+            sides.is_none_or(|side| 2.0 * side <= SMALL)
         };
         if !whole.is_empty() && whole.iter().all(small) {
             thing.glow = [0.0; 3];

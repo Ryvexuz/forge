@@ -307,6 +307,43 @@ fn a_model_of_which_a_part_can_move_is_lit_all_the_same() {
 }
 
 #[test]
+fn balls_and_blocks_that_glow_light_the_floor_below() {
+    let _gpu = serial();
+    // A ball sends as much to a place as a disc of its size that faces it. A block sends as much on the whole as
+    // a ball with the same surface.
+    let (radius, half, high) = (0.12_f32, 0.08_f32, 0.6_f32);
+    let alike = (6.0 * half * half / PI).sqrt();
+    for (mesh, radius) in [
+        (Mesh::sphere(radius, 12), radius),
+        (Mesh::cuboid([half; 3]), alike),
+    ] {
+        let mut scene = capture(&World {
+            meshes: vec![plane(20.0), mesh],
+            materials: vec![grey(0.5, 1.0), glowing(6.0)],
+            instances: vec![
+                Instance::at(0, 0, [0.0; 3]),
+                Instance::at(1, 1, [0.0, high, 0.0]),
+            ],
+            ..World::default()
+        });
+        let mut env = dark();
+        env.bounce = 1.0;
+        env.sky.ground = [0.0; 3];
+        let frame = Frame::new(overhead(0.0, 0.0, 3.0), env);
+        let image = scene.capture(&frame, 256, 256).expect("render");
+        for column in [168, 188, 208] {
+            let light = light_of(mean(&image, column..column + 2, 127..129)[1]);
+            // The picture shows 1.5 metres each way.
+            let away = (column as f32 + 1.0 - 128.0) / 128.0 * 1.5;
+            let long = away.hypot(high);
+            let exact = 0.5 * 6.0 * (radius / long).powi(2) * high / long;
+            println!("{away:.2} away: {light:.4}, {exact:.4} would be right");
+            assert!((light / exact - 1.0).abs() < 0.2);
+        }
+    }
+}
+
+#[test]
 fn bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
     let _gpu = serial();
     // A railing in front of a wall, and something low that glows on the way there.
