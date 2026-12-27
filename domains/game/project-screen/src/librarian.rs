@@ -17,6 +17,7 @@ use live_link::level_document::AssetKind;
 use studio_ui::Context;
 
 use crate::folders::{Folders, key};
+use crate::foreign::Translated;
 use crate::kinds::{FileKind, asset_kind};
 use crate::saved::{Saved, Searches};
 use crate::sources::counted;
@@ -216,21 +217,25 @@ pub struct Report {
     pub added: bool,
     /// Its lists. The files are not in it.
     pub about: Additions,
+    /// What is different from the files that came, by the name of the new one.
+    pub notes: Vec<(String, String)>,
 }
 
 impl Report {
-    fn new(title: &str, about: &Additions) -> Option<Box<Self>> {
+    fn new(title: &str, about: &Additions, notes: Vec<(String, String)>) -> Option<Box<Self>> {
         let worth_it = !about.renamed.is_empty()
             || !about.same.is_empty()
             || !about.brought.is_empty()
             || !about.skipped.is_empty()
             || !about.missing.is_empty()
-            || !about.damaged.is_empty();
+            || !about.damaged.is_empty()
+            || !notes.is_empty();
         worth_it.then(|| {
             Box::new(Self {
                 title: title.to_owned(),
                 added: !about.is_empty(),
                 about: about.clone().without_files(),
+                notes,
             })
         })
     }
@@ -685,9 +690,14 @@ impl Work {
     fn add(&mut self, task: &Task) {
         let done = opened(&mut self.catalog).and_then(|catalog| {
             catalog.refresh()?;
+            // Its files are needed until they are in the project.
+            let mut translated = None;
             let (plan, word, folder) = match task {
                 Task::Import(paths, folder) => {
-                    (catalog.plan_import(paths, folder)?, "Brought in", folder)
+                    let new = translated.insert(Translated::new(paths));
+                    let mut plan = catalog.plan_import(&new.paths, folder)?;
+                    new.tell(&mut plan);
+                    (plan, "Brought in", folder)
                 }
                 Task::Copy(paths, folder) => {
                     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -710,7 +720,10 @@ impl Work {
                 report: match task {
                     // People see the new names of copies anyway.
                     Task::Copy(..) if plan.missing.is_empty() && plan.damaged.is_empty() => None,
-                    _ => Report::new(&said, &plan),
+                    _ => {
+                        let notes = translated.as_mut().map(|it| std::mem::take(&mut it.notes));
+                        Report::new(&said, &plan, notes.unwrap_or_default())
+                    }
                 },
                 said,
                 ..Done::default()

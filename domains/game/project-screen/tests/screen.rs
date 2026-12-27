@@ -785,6 +785,56 @@ fn files_from_a_file_manager_arrive_with_what_they_need() {
 }
 
 #[test]
+fn models_of_other_programs_become_ones_for_levels() {
+    let folder = Folder::game("foreign");
+    let other = Folder::empty("downloads");
+    let square = "mtllib sign.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nusemtl red\nf 1 2 3\n";
+    other.write("sign.obj", square);
+    other.write("sign.mtl", "newmtl red\nKd 1 0 0\nmap_Kd lost.png\n");
+    other.write("pack/deep/post.OBJ", square);
+    other.write("pack/read me.txt", "A sign and a post.");
+    other.write("letter.fbx", "Dear all");
+    let mut h = open(&folder);
+    go(&mut h, "models");
+    let at = h.find(Role::ListBox, "Project files").rect.center();
+    let paths = ["sign.obj", "pack", "letter.fbx"].map(|it| other.0.join(it));
+    drop_files(&mut h, &paths, at);
+    for path in ["sign.glb", "pack/deep/post.glb", "pack/read me.txt"] {
+        assert!(
+            folder.has(&format!("models/{path}")),
+            "{path}: {:?}",
+            said(&h)
+        );
+    }
+    assert!(!folder.has("models/sign.obj") && !folder.has("models/pack/deep/post.OBJ"));
+    assert!(other.has("sign.obj") && other.has("pack/deep/post.OBJ"));
+    let bytes = std::fs::read(folder.0.join("models/sign.glb")).unwrap();
+    assert!(bytes.starts_with(b"glTF"));
+    let tree = h.tree_text();
+    let letter = other.0.join("letter.fbx").display().to_string();
+    for text in ["lost.png", "These cannot be added:", letter.as_str()] {
+        assert!(tree.contains(text), "no {text}\n{tree}");
+    }
+    h.click(Role::Button, "Take It Back");
+    ready(&mut h);
+    assert!(!folder.has("models/sign.glb") && !folder.has("models/pack"));
+
+    // Without anything special there is only a short note, and the second time the same file.
+    other.write("sign.mtl", "newmtl red\nKd 1 0 0\n");
+    drop_files(&mut h, &paths[..1], at);
+    assert!(!h.state.files.is_asking(), "{}", h.tree_text());
+    drop_files(&mut h, &paths[..1], at);
+    let same = other.0.join("sign.glb").display().to_string();
+    let tree = h.tree_text();
+    assert!(
+        tree.contains("These were in the project already:"),
+        "{tree}"
+    );
+    assert!(!tree.contains("broadsword-models"), "{same}: {tree}");
+    assert!(!folder.has("models/sign 2.glb"));
+}
+
+#[test]
 fn collections_hold_files_from_everywhere() {
     let folder = Folder::game("collections");
     let mut h = open_with([1100.0, 760.0], &folder);

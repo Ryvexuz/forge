@@ -392,6 +392,12 @@ fn tell(ctx: &Context, report: &Report) -> Option<Answer> {
                     false,
                 ),
                 (
+                    &report.notes,
+                    "These are not quite as they were:",
+                    None,
+                    false,
+                ),
+                (
                     &about.missing,
                     "These need something that is not there:",
                     Some(p.warning),

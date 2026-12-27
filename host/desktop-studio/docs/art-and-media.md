@@ -45,6 +45,8 @@ Read the GLB import notice. You see the first primitive of the first mesh in loc
 
 Keep the source. Studio accepts GLBs up to 128 MiB. A project embeds the original GLB bytes as base64 or OBJ vertices and faces when they fit. If Save reports an omitted mesh, reimport on reopen or simplify the asset.
 
+For the levels of a game, bring models into the project instead: **Bring In Files…** in **Project**, or drop the files on the window. FBX and OBJ become GLB on the way, with skeletons, movements, materials and pictures, and Studio says what did not come along. [Models from other programs](../../../platform/model-import/README.md) lists what is read.
+
 1. Close overlays. **F** resets the camera. **T** toggles path tracing. **C** cycles **BEAUTY**, **ALBEDO** and **NORMAL**. Check **ACES2.0** or **FILMIC**, exposure and sample count in the **PATHTRACED** header. **E** raises exposure by 0.25 EV and **Shift+E** lowers it.
 2. Check `query viewport`. It reports the tracer’s scene. Tracing without a project mesh shows a built-in showcase. `scene=none` can appear while CPU Preview shows your mesh. In path tracing, left-click with the orbit tool to check the picked name and ID.
 3. In **F9**, **EXR LIGHT** loads a linear panorama up to 4096 × 2048 and 128 MiB. Use **DEFAULT LIGHT** to reset.
