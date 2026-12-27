@@ -1850,7 +1850,12 @@ fn import_glb_parts(
     let mut samplers = Vec::new();
     for (i, v) in array(glb_field(&root, "textures"), "textures")?.iter().enumerate() {
         let p = format!("textures[{i}]");
-        let src = glb_usize(glb_field(v, "source"), &member(&p, "source"))?;
+        // Files with KTX2 pictures may name a PNG or JPEG too, for those who cannot read them.
+        let ktx2 = glb_field(v, "extensions").and_then(|e| glb_field(e, "KHR_texture_basisu"));
+        let src = match glb_usize(ktx2.and_then(|e| glb_field(e, "source")), &member(&p, "source"))? {
+            Some(source) => Some(source),
+            None => glb_usize(glb_field(v, "source"), &member(&p, "source"))?,
+        };
         if let Some(s) = src
             && s >= images.len() {
                 return Err(GltfError::BadIndex { kind: "image", index: s });
