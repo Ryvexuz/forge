@@ -233,6 +233,7 @@ fn behind_level(uv: vec2<f32>, wanted: f32) -> vec4<f32> {
 
 @fragment
 fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let side = on_this_side(in.normal, toward_eye(in.world), front);
     var glow = in.glow;
     var base = finish.base * in.color
         * textureSampleBias(base_map, base_way, map_at(finish.maps[0], in.uv), g.shift.w);
@@ -241,7 +242,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         sharper = g.shift.w;
         let seen = seen_from(graph_eye(), in.world);
         made = graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
-            normalize(in.normal) * select(-1.0, 1.0, front), in.tangent, seen.xyz, seen.w, g.eye.w,
+            normalize(in.normal) * side, in.tangent, seen.xyz, seen.w, g.eye.w,
             select(0.0, 1.0, front)));
         base = vec4<f32>(max(made.color, vec3<f32>(0.0)) * in.tint, made.alpha);
         glow = glow + max(made.glow, vec3<f32>(0.0));
@@ -261,7 +262,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             m.base = base.rgb;
             m.normal = normalize(in.normal);
             m.glow = glow;
-            mark(&m, in.world, dx, dy, m.normal * select(-1.0, 1.0, front), in.takes);
+            mark(&m, in.world, dx, dy, m.normal * side, in.takes);
             base = vec4<f32>(m.base, base.a);
             glow = m.glow;
         }
@@ -276,13 +277,12 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return vec4<f32>(stored(hazed(base.rgb + glow, in.world) * alpha, in.clip.xy), alpha);
     }
 
-    let smooth_normal = normalize(in.normal) * select(-1.0, 1.0, front);
+    let smooth_normal = normalize(in.normal) * side;
     let normal_uv = map_at(finish.maps[2], in.uv);
     var grid: Grid;
     if (has(TANGENTS)) {
         // Left as they are, because that is how normal maps are baked.
-        let turn = select(-1.0, 1.0, front);
-        grid = Grid(in.tangent.xyz * turn, cross(in.normal, in.tangent.xyz) * (in.tangent.w * turn));
+        grid = Grid(in.tangent.xyz * side, cross(in.normal, in.tangent.xyz) * (in.tangent.w * side));
     } else if (has(RELIEF) || has(GRAIN)) {
         grid = grid_from(in.world, normal_uv, smooth_normal);
     }

@@ -151,7 +151,7 @@ fn vs_shadow(in: GraphIn) -> @builtin(position) vec4<f32> {
 fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {
     let seen = seen_from(eye, in.world);
     return graph_alpha(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
-        normalize(in.normal) * select(-1.0, 1.0, front), in.tangent, seen.xyz, seen.w, seconds,
+        normalize(in.normal) * on_this_side(in.normal, seen.xyz, front), in.tangent, seen.xyz, seen.w, seconds,
         select(0.0, 1.0, front)));
 }
 

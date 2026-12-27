@@ -552,6 +552,55 @@ fn a_panorama_lights_from_where_its_light_is_and_turns() {
 }
 
 #[test]
+fn backs_of_leaves_keep_a_normal_that_faces_the_eye() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let paint =
+        r#"{"doubleSided":true,"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1}}"#;
+    // A square, seen from its front or from behind, with this normal.
+    let mut look = |normal: Vec3, front_seen: bool, light: Vec3| {
+        let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        let corners = corners.map(|[x, y]| Vertex::new([x, y, 0.0], unit(normal)));
+        let square = Mesh {
+            vertices: corners.to_vec(),
+            indices: match front_seen {
+                true => vec![0, 1, 2, 0, 2, 3],
+                false => vec![0, 2, 1, 0, 3, 2],
+            },
+        };
+        let picture = one_sided(light);
+        scene.renderer_mut().set_panorama(Some(&picture)).unwrap();
+        let id = scene
+            .renderer_mut()
+            .add_model(&File::new(&square, paint).read())
+            .unwrap();
+        let image = shot(
+            &mut scene,
+            front(4.0),
+            &surrounded(0.0),
+            &[Placed::new(id, HERE)],
+        );
+        scene.renderer_mut().remove_model(id);
+        centre(&image)[1]
+    };
+    let (up, eye) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    // Leaves of a hedge that all have normals which lead up.
+    let hedge = [0.0, 0.9, 0.3];
+    let [ahead, behind] = [true, false].map(|seen| look(hedge, seen, up));
+    assert!(
+        ahead > 100.0 && (ahead - behind).abs() < 1.0,
+        "{ahead} {behind}"
+    );
+    // The back of a sheet has the light on its own side.
+    let ahead = look(eye, true, eye);
+    let behind = look([0.0, 0.0, -1.0], false, eye);
+    assert!(
+        ahead > 100.0 && (ahead - behind).abs() < 1.0,
+        "{ahead} {behind}"
+    );
+}
+
+#[test]
 fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
     let _gpu = serial();
     let mut scene = capture(&World::default());

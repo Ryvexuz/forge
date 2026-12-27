@@ -1,4 +1,10 @@
-// How normal maps bend the light on a surface.
+// How normal maps bend the light on a surface, and which side of it the eye sees.
+
+// The normal of the side in view, for that of a corner. A surface seen from behind has it the other way round, unless
+// it faces the eye as it is: leaves of a hedge or a crown often have the normals of the whole, whichever way they lie.
+fn on_this_side(normal: vec3<f32>, toward: vec3<f32>, front: bool) -> f32 {
+    return select(-1.0, 1.0, front || dot(normal, toward) > 0.0);
+}
 
 // Tangent and bitangent, the latter up along the picture.
 struct Grid {
