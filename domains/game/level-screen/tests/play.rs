@@ -11,7 +11,7 @@ use level_screen::{Editor, LevelScreen};
 use studio_ui::accesskit::Role;
 use studio_ui::egui::{CursorGrab, ViewportCommand};
 use studio_ui::harness::Harness;
-use studio_ui::{Key, Modifiers};
+use studio_ui::{Key, Modifiers, vec2};
 use window_input::events::{EventKind, MouseButton};
 
 mod common;
@@ -239,6 +239,10 @@ fn a_wall_that_was_made_to_break_can_break_when_played() {
     let folder = Folder::new("play-breaking");
     let mut h = open(&folder);
     h.click(Role::TreeItem, "North wall");
+    // Below its materials, at the end of its properties.
+    let properties = h.find(Role::TextInput, "Name").rect.center();
+    h.move_to(properties);
+    h.wheel(vec2(0.0, -30.0));
     h.click(Role::Button, "Add part");
     h.click(Role::MenuItem, "Breaking");
     h.key(Key::F5);

@@ -1334,12 +1334,16 @@ impl LevelScreen {
                     "new_sequence" => NEW_SEQUENCE,
                     _ => NEW_MENU,
                 };
-                // Beside others of its kind, or what it is made of.
+                // Beside others of its kind, or what it is made of. Those that lie deep in the
+                // folders belong to something else, such as the sounds of a material.
                 let mut others = new
                     .near
                     .iter()
                     .filter_map(|kind| self.files.by_kind().get(kind));
-                let folder = others.find_map(|files| files.first()?.rsplit_once('/'));
+                let folder = others.find_map(|files| {
+                    let near = files.iter().min_by_key(|file| file.matches('/').count());
+                    near?.rsplit_once('/')
+                });
                 let stem = match folder {
                     Some((folder, _)) => format!("{folder}/{}", new.stem),
                     None if id == "new_script" => format!("scripts/{}", new.stem),

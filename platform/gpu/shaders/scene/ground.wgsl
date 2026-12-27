@@ -29,29 +29,29 @@ fn vs_ground(@builtin(vertex_index) index: u32, @location(0) node: vec3<u32>) ->
     return GroundOut(g.view_proj * vec4<f32>(world, 1.0), world);
 }
 
-fn layer_color(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+fn layer_color(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     switch i {
-        case 0: { return textureSampleGrad(color_0, tiled, uv, dx, dy).rgb; }
-        case 1: { return textureSampleGrad(color_1, tiled, uv, dx, dy).rgb; }
-        case 2: { return textureSampleGrad(color_2, tiled, uv, dx, dy).rgb; }
-        case 3: { return textureSampleGrad(color_3, tiled, uv, dx, dy).rgb; }
-        case 4: { return textureSampleGrad(color_4, tiled, uv, dx, dy).rgb; }
-        case 5: { return textureSampleGrad(color_5, tiled, uv, dx, dy).rgb; }
-        case 6: { return textureSampleGrad(color_6, tiled, uv, dx, dy).rgb; }
-        default: { return textureSampleGrad(color_7, tiled, uv, dx, dy).rgb; }
+        case 0: { return textureSampleGrad(color_0, tiled, uv, dx, dy); }
+        case 1: { return textureSampleGrad(color_1, tiled, uv, dx, dy); }
+        case 2: { return textureSampleGrad(color_2, tiled, uv, dx, dy); }
+        case 3: { return textureSampleGrad(color_3, tiled, uv, dx, dy); }
+        case 4: { return textureSampleGrad(color_4, tiled, uv, dx, dy); }
+        case 5: { return textureSampleGrad(color_5, tiled, uv, dx, dy); }
+        case 6: { return textureSampleGrad(color_6, tiled, uv, dx, dy); }
+        default: { return textureSampleGrad(color_7, tiled, uv, dx, dy); }
     }
 }
 
-fn layer_bump(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+fn layer_bump(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     switch i {
-        case 0: { return textureSampleGrad(bump_0, tiled, uv, dx, dy).rgb; }
-        case 1: { return textureSampleGrad(bump_1, tiled, uv, dx, dy).rgb; }
-        case 2: { return textureSampleGrad(bump_2, tiled, uv, dx, dy).rgb; }
-        case 3: { return textureSampleGrad(bump_3, tiled, uv, dx, dy).rgb; }
-        case 4: { return textureSampleGrad(bump_4, tiled, uv, dx, dy).rgb; }
-        case 5: { return textureSampleGrad(bump_5, tiled, uv, dx, dy).rgb; }
-        case 6: { return textureSampleGrad(bump_6, tiled, uv, dx, dy).rgb; }
-        default: { return textureSampleGrad(bump_7, tiled, uv, dx, dy).rgb; }
+        case 0: { return textureSampleGrad(bump_0, tiled, uv, dx, dy); }
+        case 1: { return textureSampleGrad(bump_1, tiled, uv, dx, dy); }
+        case 2: { return textureSampleGrad(bump_2, tiled, uv, dx, dy); }
+        case 3: { return textureSampleGrad(bump_3, tiled, uv, dx, dy); }
+        case 4: { return textureSampleGrad(bump_4, tiled, uv, dx, dy); }
+        case 5: { return textureSampleGrad(bump_5, tiled, uv, dx, dy); }
+        case 6: { return textureSampleGrad(bump_6, tiled, uv, dx, dy); }
+        default: { return textureSampleGrad(bump_7, tiled, uv, dx, dy); }
     }
 }
 
@@ -60,29 +60,82 @@ struct Cover {
     roughness: f32,
     bend: vec3<f32>,        // what the relief adds to the normal
     soft: f32,
+    open: f32,
+    total: f32,
 };
+
+// Of several layers in one place the higher ones come first, as sand fills the gaps of stones.
+fn stands_out(height: f32) -> f32 {
+    return exp2(7.0 * (height - 0.5));
+}
 
 // Adds one layer as seen along one axis. `level` counts how often the picture has been enlarged.
 fn add_layer(sum: ptr<function, Cover>, i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
-    right: vec3<f32>, up: vec3<f32>, level: f32, share: f32) {
+    right: vec3<f32>, up: vec3<f32>, level: f32, share: f32, shade: f32) {
     let layer = land.layers[i];
     let scale = layer.tint.w * exp2(-ENLARGED * level);
     let step = scale * g.past.y;
     let at = uv * scale + level * vec2<f32>(0.37, 0.61);
+    (*sum).total = (*sum).total + share;
+    (*sum).open = (*sum).open + share;
+    (*sum).roughness = (*sum).roughness + layer.traits.x * share;
+    let lit = share * shade;
     if (layer.traits.z > 0.5) {
         (*sum).color = (*sum).color
-            + layer.tint.rgb * layer_color(i, at, dx * step, dy * step) * share;
+            + layer.tint.rgb * layer_color(i, at, dx * step, dy * step).rgb * lit;
     } else {
-        (*sum).color = (*sum).color + layer.tint.rgb * share;
+        (*sum).color = (*sum).color + layer.tint.rgb * lit;
     }
     if (layer.traits.w > 0.5) {
-        let n = layer_bump(i, at, dx * step, dy * step) * 2.0 - 1.0039216;
+        let n = layer_bump(i, at, dx * step, dy * step).rgb * 2.0 - 1.0039216;
         (*sum).bend = (*sum).bend
-            + (right * n.x + up * n.y) * (share * layer.traits.y / max(n.z, 0.25));
+            + (right * n.x + up * n.y) * (lit * layer.traits.y / max(n.z, 0.25));
         // Where the picture is seen small its normals average out to less than one (Toksvig 2005).
         let len = max(length(n), 0.2);
         (*sum).soft = (*sum).soft + share * 2.0 * max(0.985 - len, 0.0) / len;
     }
+}
+
+// The same for a surface from pictures, which never repeats. `side` counts the axes.
+fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
+    right_of: vec3<f32>, up_of: vec3<f32>, side: f32, share: f32, broad: f32) {
+    let layer = land.layers[i];
+    var right = right_of;
+    var up = up_of;
+    if (layer.laid.w > 0.5) {
+        right = up_of;
+        up = -right_of;
+    }
+    let whole = vec2<f32>(layer.tint.w, layer.more.x);
+    let uv = vec2<f32>(dot(pos, right), -dot(pos, up)) * whole;
+    let across = vec2<f32>(dot(dx, right), -dot(dx, up)) * whole;
+    let down = vec2<f32>(dot(dy, right), -dot(dy, up)) * whole;
+    let spots = graph_spots(uv, max(length(across), length(down)), layer.laid.xy,
+        i32(layer.laid.z), side);
+    let wide = across * g.past.y;
+    let long = down * g.past.y;
+    var color = layer_color(i, spots.first, wide, long) * spots.shares.x;
+    var bump = layer_bump(i, spots.first, wide, long) * spots.shares.x;
+    if (spots.shares.y > 0.0) {
+        color = color + layer_color(i, spots.second, wide, long) * spots.shares.y;
+        bump = bump + layer_bump(i, spots.second, wide, long) * spots.shares.y;
+    }
+    if (spots.shares.z > 0.0) {
+        color = color + layer_color(i, spots.third, wide, long) * spots.shares.z;
+        bump = bump + layer_bump(i, spots.third, wide, long) * spots.shares.z;
+    }
+    let known = layer.more.z > 0.5;
+    let part = share * select(1.0, stands_out(color.a), known);
+    // Stones differ in brightness. Patches of a loose picture would show if they did.
+    let piece = select(0.5, spots.piece, layer.laid.z > 0.5);
+    let n = bump.rg * 2.0 - 1.0039216;
+    (*sum).total = (*sum).total + part;
+    (*sum).open = (*sum).open + select(1.0, bump.b, known) * part;
+    (*sum).roughness = (*sum).roughness + select(layer.traits.x, bump.a, known) * part;
+    (*sum).color = (*sum).color + layer.tint.rgb * color.rgb
+        * (part * mix(0.86, 1.14, broad) * mix(0.8, 1.2, piece));
+    (*sum).bend = (*sum).bend + (right * n.x + up * n.y)
+        * (part * layer.traits.y * layer.traits.w / sqrt(max(1.0 - dot(n, n), 0.06)));
 }
 
 // A picture that would repeat within this many pixels gives way to one 4.3 times as large, and so
@@ -124,48 +177,65 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     sum.roughness = 0.0;
     sum.bend = vec3<f32>(0.0);
     sum.soft = 0.0;
-    var total = 0.0;
+    sum.open = 0.0;
+    sum.total = 0.0;
     let x_axis = vec3<f32>(1.0, 0.0, 0.0);
     let y_axis = vec3<f32>(0.0, 1.0, 0.0);
     let z_axis = vec3<f32>(0.0, 0.0, 1.0);
     for (var i = 0; i < i32(land.center.w); i = i + 1) {
-        let share = shares[i];
+        let layer = land.layers[i];
+        // A trace of a layer of stones or leaves is not worth its pictures.
+        let share = shares[i] - select(0.0, 0.03, layer.more.y > 0.5);
         if (share < 0.002) {
             continue;
         }
-        total = total + share;
-        let layer = land.layers[i];
-        sum.roughness = sum.roughness + layer.traits.x * share;
         if (layer.traits.z + layer.traits.w < 0.5) {
+            sum.total = sum.total + share;
+            sum.open = sum.open + share;
+            sum.roughness = sum.roughness + layer.traits.x * share;
             sum.color = sum.color + layer.tint.rgb * share;
+            continue;
+        }
+        if (layer.more.y > 0.5) {
+            if (sides.y > 0.0) {
+                let up = graph_ahead(upright, i32(layer.laid.z));
+                lay_layer(&sum, i, pos, dx, dy, vec3<f32>(-up.z, 0.0, up.x), up, 1.0,
+                    share * sides.y, broad);
+            }
+            if (sides.x > 0.0) {
+                lay_layer(&sum, i, pos, dx, dy, z_axis, y_axis, 0.0, share * sides.x, broad);
+            }
+            if (sides.z > 0.0) {
+                lay_layer(&sum, i, pos, dx, dy, x_axis, y_axis, 2.0, share * sides.z, broad);
+            }
             continue;
         }
         let small = max(log2(max(grain * layer.tint.w, 1e-6) * SMALLEST) / ENLARGED, 0.0);
         let level = min(floor(small), 4.0);
         let next = smoothstep(0.5, 1.0, small - level) * step(level, 3.5);
         // Broad differences in brightness break up what is left of the pattern.
-        let shade = share * mix(0.86, 1.14, broad);
+        let shade = mix(0.86, 1.14, broad);
         for (var k = 0; k < 2; k = k + 1) {
             let part = select(1.0 - next, next, k == 1);
             if (part <= 0.0) {
                 continue;
             }
             let l = level + f32(k);
-            let w = sides * (part * shade);
+            let w = sides * (part * share);
             if (w.y > 0.0) {
-                add_layer(&sum, i, pos.xz, dx.xz, dy.xz, x_axis, -z_axis, l, w.y);
+                add_layer(&sum, i, pos.xz, dx.xz, dy.xz, x_axis, -z_axis, l, w.y, shade);
             }
             if (w.x > 0.0) {
                 add_layer(&sum, i, vec2<f32>(pos.z, -pos.y), vec2<f32>(dx.z, -dx.y),
-                    vec2<f32>(dy.z, -dy.y), z_axis, y_axis, l, w.x);
+                    vec2<f32>(dy.z, -dy.y), z_axis, y_axis, l, w.x, shade);
             }
             if (w.z > 0.0) {
                 add_layer(&sum, i, vec2<f32>(pos.x, -pos.y), vec2<f32>(dx.x, -dx.y),
-                    vec2<f32>(dy.x, -dy.y), x_axis, y_axis, l, w.z);
+                    vec2<f32>(dy.x, -dy.y), x_axis, y_axis, l, w.z, shade);
             }
         }
     }
-    let whole = 1.0 / max(total, 0.002);
+    let whole = 1.0 / max(sum.total, 0.002);
 
     var b: Bare;
     b.base = sum.color * whole;
@@ -173,7 +243,7 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     b.roughness = sum.roughness * whole;
     b.soft = min(sum.soft * whole, 0.4);
     let left = grass_over(pos);
-    b.open = left.y;
+    b.open = sum.open * whole * left.y;
     b.sun = left.x;
     b.thin = 0.0;
     let side = select(-1.0, 1.0, front);

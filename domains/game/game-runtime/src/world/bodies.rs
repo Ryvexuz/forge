@@ -11,7 +11,7 @@ use game_physics::{
     GroundTile, Hit, Mesh, Post, QueryFilter, Shape as Solid, World as Physics,
 };
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit, Shove};
-use live_link::level_document::{Body, Collider, Falling, Shape, Terrain};
+use live_link::level_document::{Body, Collider, Falling, GroundLayer, Shape, Terrain};
 use threads::Pool;
 
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline, Whole};
@@ -93,19 +93,20 @@ impl Bodies {
 
     /// Adds the terrain, which belongs to an entity of its own.
     ///
-    /// `terrain` says what it is like to touch, which is as usual without it.
+    /// `terrain` with its `layers` says what it is like to touch, which is as usual without it.
     pub fn add_ground(
         &mut self,
         id: EntityId,
         ground: &Ground,
         terrain: Option<&Terrain>,
+        layers: &[GroundLayer],
     ) -> Result<(), String> {
         let shown = |e: game_physics::Error| e.to_string();
         let size = [ground.size; 2];
         let tile = GroundTile::new(&ground.heights, ground.columns, size, |_, _| false);
         let mut tile = tile.map_err(shown)?;
         if let Some(terrain) = terrain {
-            tile = cover_whole(tile, terrain)?;
+            tile = cover_whole(tile, terrain, layers)?;
         }
         self.add_wide_ground(id)?;
         let put = self.physics.put_ground_tile(id, [0; 2], &tile, Vec3::ZERO);

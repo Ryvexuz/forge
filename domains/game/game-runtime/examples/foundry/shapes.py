@@ -102,7 +102,8 @@ class Model:
         points = points @ self.turned.T + self.moved
         normals = normals @ self.turned.T
         normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-9)
-        color = np.tile(np.array(tint or self.tint, float), (len(points), 1))
+        # One colour, or one for each point.
+        color = np.broadcast_to(np.asarray(self.tint if tint is None else tint, float), (len(points), 3))
         if self.shade:
             color = color * np.asarray(self.shade(points)).reshape(-1, 1)
         if self.current is None:

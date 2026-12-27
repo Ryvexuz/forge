@@ -78,6 +78,9 @@ pub enum Lies {
 pub struct RoadSurface {
     pub texture: Option<String>,
     pub normal: Option<String>,
+    /// A material that takes the place of the pictures, the colour and the roughness. It is laid in
+    /// the world and not along the path.
+    pub material: Option<String>,
     /// Metres that the picture covers across and along. 0 across is the whole width of the road.
     pub tile: [f32; 2],
     /// Linear RGB, multiplied with the texture.
@@ -93,6 +96,7 @@ impl Default for RoadSurface {
         Self {
             texture: None,
             normal: None,
+            material: None,
             tile: [0.0, 4.0],
             color: [1.0; 3],
             roughness: 0.9,
@@ -128,7 +132,11 @@ impl Road {
             line.push_str(" bare");
             return line;
         };
-        for (word, name) in [("texture", &surface.texture), ("normal", &surface.normal)] {
+        for (word, name) in [
+            ("texture", &surface.texture),
+            ("normal", &surface.normal),
+            ("material", &surface.material),
+        ] {
             if let Some(name) = name {
                 let _ = write!(line, " {word} {name}");
             }
@@ -176,6 +184,9 @@ impl Road {
         if line.take("normal") {
             surface.normal = Some(line.name("a texture asset")?);
         }
+        if line.take("material") {
+            surface.material = Some(line.name("a material asset")?);
+        }
         if line.take("tile") {
             surface.tile = line.floats("the metres of the picture across and along")?;
         }
@@ -200,6 +211,8 @@ impl Road {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathRow {
     pub what: InRow,
+    /// A material that a model wears instead of its own.
+    pub material: Option<String>,
     /// Metres from one to the next.
     pub every: f32,
     /// Metres that stay empty at the beginning and at the end of the path.
@@ -247,6 +260,7 @@ impl PathRow {
     pub fn new(what: InRow, every: f32) -> Self {
         Self {
             what,
+            material: None,
             every,
             gaps: [0.0; 2],
             side: 0.0,
@@ -266,7 +280,11 @@ impl PathRow {
             InRow::Model(name) => ("model", name),
             InRow::Prefab(name) => ("copy-of", name),
         };
-        let mut line = format!("along {word} {name} every {}", number(self.every));
+        let mut line = format!("along {word} {name}");
+        if let Some(material) = &self.material {
+            let _ = write!(line, " material {material}");
+        }
+        let _ = write!(line, " every {}", number(self.every));
         if self.gaps != [0.0; 2] {
             let _ = write!(line, " gaps {}", numbers(&self.gaps));
         }
@@ -306,8 +324,13 @@ impl PathRow {
                 )));
             }
         };
+        let material = match line.take("material") {
+            true => Some(line.name("a material asset")?),
+            false => None,
+        };
         line.keyword("every")?;
         let mut row = Self::new(what, line.parse("a distance")?);
+        row.material = material;
         if line.take("gaps") {
             row.gaps = line.floats("the metres at the beginning and at the end")?;
         }
@@ -352,6 +375,11 @@ impl PathRow {
         if self.bend && matches!(self.what, InRow::Prefab(_)) {
             return Err(malformed(format!(
                 "{at} bends a prefab along a path, but only a model can bend"
+            )));
+        }
+        if self.material.is_some() && matches!(self.what, InRow::Prefab(_)) {
+            return Err(malformed(format!(
+                "{at} gives a prefab along a path a material, which only its own models can have"
             )));
         }
         if self.solid == Solid::Box && !self.bend {
@@ -492,6 +520,9 @@ impl Path {
         }
         for row in &self.rows {
             row.check(at)?;
+            if let Some(material) = &row.material {
+                document.check_asset(at, material, AssetKind::Material)?;
+            }
             match &row.what {
                 InRow::Model(name) => document.check_asset(at, name, AssetKind::Model)?,
                 InRow::Prefab(name) if document.prefabs.contains_key(name) => {}
@@ -508,12 +539,14 @@ impl Path {
     /// The assets it uses.
     pub(super) fn assets(&self) -> impl Iterator<Item = &str> {
         let surface = self.road.iter().filter_map(|road| road.surface.as_ref());
-        let pictures = surface.flat_map(|s| s.texture.iter().chain(&s.normal));
+        let surface = surface.flat_map(|s| [&s.texture, &s.normal, &s.material]);
+        let materials = self.rows.iter().map(|row| &row.material);
         let models = self.rows.iter().filter_map(|row| match &row.what {
             InRow::Model(name) => Some(name),
             InRow::Prefab(_) => None,
         });
-        pictures.chain(models).map(String::as_str)
+        let own = surface.chain(materials).flatten();
+        own.chain(models).map(String::as_str)
     }
 
     /// Whether it puts things into the level: a road or what stands along it.
@@ -563,6 +596,9 @@ impl Road {
         };
         for picture in [&surface.texture, &surface.normal].into_iter().flatten() {
             document.check_picture(at, picture)?;
+        }
+        if let Some(material) = &surface.material {
+            document.check_asset(at, material, AssetKind::Material)?;
         }
         at_least_zero(format_args!("{at} road colour"), &surface.color)?;
         at_least_zero(

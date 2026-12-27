@@ -8,7 +8,7 @@ use foundation::{json_record, json_words};
 
 use crate::def::{
     As, Blend, InstanceDef, MaterialDef, MaterialFile, Node, Note, Parameter, ParameterKind,
-    PictureOf, Sides, Value, Wire, Wrap,
+    PictureOf, Sides, Touch, Value, Wire, Wrap,
 };
 
 /// Value of `format` in a saved material.
@@ -221,6 +221,16 @@ impl Form for Parameter {
     }
 }
 
+impl Record for Touch {
+    fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
+        f.field("grip", &mut self.grip, &None)?;
+        f.field("step", &mut self.step, &None)?;
+        f.field("hit", &mut self.hit, &None)?;
+        f.field("dust", &mut self.dust, &None)
+    }
+}
+json_record!(Touch, Touch::default());
+
 impl Record for MaterialDef {
     fn fields(&mut self, f: &mut Fields) -> Result<(), String> {
         let usual = Self::default();
@@ -231,6 +241,7 @@ impl Record for MaterialDef {
         f.field("sides", &mut self.sides, &usual.sides)?;
         f.field("unlit", &mut self.unlit, &usual.unlit)?;
         f.field("reach", &mut self.reach, &usual.reach)?;
+        f.field("touch", &mut self.touch, &usual.touch)?;
         f.field("parameters", &mut self.parameters, &Vec::new())?;
         f.field("nodes", &mut self.nodes, &Vec::new())?;
         let mut output = Output(self.output.clone());
@@ -290,6 +301,9 @@ impl MaterialDef {
     pub fn check(&self) -> Result<(), String> {
         if self.nodes.len() > MAX_NODES {
             return Err(format!("has more than {MAX_NODES} nodes"));
+        }
+        if (self.touch.grip).is_some_and(|grip| !(0.0..=10.0).contains(&grip)) {
+            return Err("`touch`: `grip` needs a number from 0 to 10".to_owned());
         }
         let mut ids = std::collections::BTreeSet::from([0]);
         for node in &self.nodes {

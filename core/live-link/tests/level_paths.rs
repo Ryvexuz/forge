@@ -21,6 +21,7 @@ fn read(body: &str) -> Result<LevelDocument, String> {
         asset("asphalt", "texture", "asphalt.png"),
         asset("bumps", "texture", "bumps.jpg"),
         asset("fence", "model", "fence.glb"),
+        asset("stones", "material", "stones.bsmat"),
     ];
     let text = format!("{HEAD}\n{}{body}", assets.concat());
     let level = LevelDocument::from_text(&text).map_err(|error| error.to_string())?;
@@ -42,8 +43,8 @@ entity 1 \"Road\"
   point 40 2 -10 corner width 5
   point 90 2.5 -60 in -5 0 2 out 6 0 -2 width 8 roll 4
   point 0 0 -80 roll -90
-  road shape 6 wider 1 paint Gravel texture asphalt normal bumps tile 3 5 color 1 0.5 1 roughness 0.7 thick 0.4 friction 0.8
-  along model fence every 2.5 gaps 1 2 side 4 up 0.1 turn 90 size 1.5 fit ground upright bend not-solid
+  road shape 6 wider 1 paint Gravel texture asphalt normal bumps material stones tile 3 5 color 1 0.5 1 roughness 0.7 thick 0.4 friction 0.8
+  along model fence material stones every 2.5 gaps 1 2 side 4 up 0.1 turn 90 size 1.5 fit ground upright bend not-solid
   along copy-of lamp every 20
 
 entity 2 \"Trail\"
@@ -82,7 +83,7 @@ fn paths_round_trip() {
     }
     let used = level.used_assets();
     assert!(
-        used.is_superset(&["asphalt", "bumps", "fence"].into()),
+        used.is_superset(&["asphalt", "bumps", "fence", "stones"].into()),
         "{used:?}"
     );
 
@@ -161,6 +162,15 @@ fn what_is_wrong_is_said() {
         (with("road follow paint Mud"), "no layer of the ground"),
         (with("road follow texture fence"), "fence"),
         (with("road follow texture mud"), "mud"),
+        (with("road follow material fence"), "fence"),
+        (
+            with("along model fence material asphalt every 3"),
+            "asphalt",
+        ),
+        (
+            with("along copy-of fence material stones every 3"),
+            "its own models",
+        ),
         (with("road follow tile 1 0"), "road picture"),
         (
             with("along fence every 3"),

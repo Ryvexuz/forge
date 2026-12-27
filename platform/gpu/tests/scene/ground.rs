@@ -1,8 +1,8 @@
 //! Height fields: their shape, their layers and changing them while they are shown.
 use super::*;
 use gpu::scene::{
-    Backdrop, Ground, GroundId, GroundLayer, GroundMix, Picture, Region, SceneCapture, WIDE_TILE,
-    WIDE_TILE_POINTS, WideGround, WideTile, WideTileData,
+    Backdrop, Ground, GroundId, GroundLayer, GroundLaying, GroundMix, Picture, Region,
+    SceneCapture, WIDE_TILE, WIDE_TILE_POINTS, WideGround, WideTile, WideTileData,
 };
 
 pub(super) fn hills(columns: u32, rows: u32, spacing: f32) -> Vec<f32> {
@@ -559,4 +559,114 @@ fn holes_in_ground_show_what_is_below() {
     assert_eq!(solid(-11.0, 0.0), 255);
     assert_eq!(solid(0.0, 11.0), 255);
     assert_eq!(solid(10.5, 0.0), 255);
+}
+
+/// 64 by 64 texels.
+fn drawn(texel: impl Fn(u32, u32) -> [u8; 4]) -> Picture {
+    Picture {
+        width: 64,
+        height: 64,
+        rgba: (0..64 * 64).flat_map(|i| texel(i % 64, i / 64)).collect(),
+    }
+}
+
+#[test]
+fn laid_pictures_do_not_repeat() {
+    let _gpu = serial();
+    // Of 16 pieces one is white, and that can be seen from afar.
+    let tiles = drawn(|x, y| match (x / 16, y / 16) {
+        (1, 2) => [255; 4],
+        _ => [40, 40, 40, 255],
+    });
+    // How many pixels are the same as one picture further on. With 200 pixels for each, plain
+    // ground does not take a larger one instead.
+    let (side, step) = (1600, 200);
+    let repeats = |laying: Option<GroundLaying>| {
+        let layers = [GroundLayer {
+            color: Some(&tiles),
+            tile: 2.0,
+            roughness: 1.0,
+            laying,
+            ..GroundLayer::default()
+        }];
+        let heights = [0.0; 25];
+        let mut scene = capture(&World::default());
+        let id = scene.renderer_mut().add_ground(&Ground {
+            layers: &layers,
+            ..ground(5, 5, 10.0, &heights)
+        });
+        let ids = [id.unwrap()];
+        let mut frame = Frame::new(overhead(0.0, 0.0, 16.0), uniform(1.0));
+        frame.grounds = &ids;
+        let image = scene.capture(&frame, side, side).unwrap();
+        let bright = |x: u32, y: u32| image.pixel(x, y)[1] > 120;
+        let all = || (0..side).flat_map(|y| (0..side - step).map(move |x| (x, y)));
+        let white = all().filter(|&(x, y)| bright(x, y)).count();
+        let again = all().filter(|&(x, y)| bright(x, y) && bright(x + step, y));
+        (
+            white as f32 / all().count() as f32,
+            again.count() as f32 / white as f32,
+        )
+    };
+    let laid = |kind| GroundLaying {
+        up: 2.0,
+        cells: [4.0; 2],
+        kind,
+        turned: false,
+    };
+    let (_, plain) = repeats(None);
+    assert!(plain > 0.9, "{plain}");
+    for kind in [1, 2, 3] {
+        let (white, again) = repeats(Some(laid(kind)));
+        println!("{kind}: {white} white, {again} of it again");
+        assert!((0.03..0.10).contains(&white), "{kind}: {white}");
+        assert!(again < 0.3, "{kind}: {again}");
+    }
+}
+
+#[test]
+fn the_higher_layer_stands_out_and_has_its_own_roughness() {
+    let _gpu = serial();
+    let (red, green) = (
+        drawn(|_, _| [230, 0, 0, 255]),
+        drawn(|_, _| [0, 230, 0, 255]),
+    );
+    // On its left half the red one is high, and low on the right.
+    let high = drawn(|x, _| [255, 255, if x < 32 { 230 } else { 25 }, 255]);
+    let even = drawn(|_, _| [255, 255, 128, 255]);
+    let laying = Some(GroundLaying {
+        up: 8.0,
+        cells: [1.0; 2],
+        kind: 2,
+        turned: false,
+    });
+    let layer = |color, data| GroundLayer {
+        color: Some(color),
+        data: Some(data),
+        tile: 8.0,
+        roughness: 0.0,
+        laying,
+        ..GroundLayer::default()
+    };
+    let layers = [layer(&red, &high), layer(&green, &even)];
+    let shares = [127, 128].repeat(4);
+    let heights = [0.0; 25];
+    let mut scene = capture(&World::default());
+    let id = scene.renderer_mut().add_ground(&Ground {
+        layers: &layers,
+        mix: Some(GroundMix {
+            columns: 2,
+            rows: 2,
+            shares: &shares,
+        }),
+        ..ground(5, 5, 4.0, &heights)
+    });
+    let ids = [id.unwrap()];
+    // From 0 to 8 m along x.
+    let mut frame = Frame::new(overhead(4.0, 4.0, 8.0), uniform(1.0));
+    frame.grounds = &ids;
+    let image = scene.capture(&frame, 128, 128).unwrap();
+    let (left, right) = (mean(&image, 20..40, 50..78), mean(&image, 88..108, 50..78));
+    assert!(left[0] > left[1] * 1.5, "{left:?}");
+    assert!(right[1] > right[0] * 1.5, "{right:?}");
 }

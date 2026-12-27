@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::kinds::Choice;
+
 /// What somebody wrote into a field of a node, or gave a parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -70,12 +72,45 @@ pub struct MaterialDef {
     /// Metres that its offset moves anything at most, so that nothing is left out of a picture
     /// that it moves into. Zero stands for 1.
     pub reach: f32,
+    /// What whatever wears it is like to touch.
+    pub touch: Touch,
     /// In the order in which people see them.
     pub parameters: Vec<Parameter>,
     pub nodes: Vec<Node>,
     /// What all of it is for. Its number is 0.
     pub output: Node,
     pub notes: Vec<Note>,
+}
+
+/// What a surface is like for whoever steps on it or hits it. The game plays none of it by itself:
+/// scripts find it where a ray, a blow or a wheel meets the surface. How hard it is to slide on it
+/// and how far it throws back belongs to the collider.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Touch {
+    /// How well tyres hold on it, 1 as on a dry road. `None` goes by the friction of the collider.
+    pub grip: Option<f32>,
+    /// Sounds of a foot on it, and of something that hits it, from the folder of the file.
+    pub step: Option<String>,
+    pub hit: Option<String>,
+    /// Effect of what flies up.
+    pub dust: Option<String>,
+}
+
+/// What a node `surface` lays, for the ground of a level, which has a shader of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Laying {
+    /// Colour, relief, and occlusion with roughness and height. Empty for one that is not there.
+    pub pictures: [String; 3],
+    /// Metres that the pictures cover, across and up.
+    pub size: [f32; 2],
+    /// Pieces in the pictures, across and up.
+    pub cells: [f32; 2],
+    /// As the node counts them: 0 loose, 1 bricks, 2 tiles, 3 boards, 4 a roof.
+    pub kind: u8,
+    pub turned: bool,
+    pub relief: f32,
+    /// The parameter `tint`, or white.
+    pub tint: [f32; 3],
 }
 
 /// Something that others may change without touching a node.
@@ -188,6 +223,7 @@ impl Default for MaterialDef {
             sides: Sides::Own,
             unlit: false,
             reach: 0.0,
+            touch: Touch::default(),
             parameters: Vec::new(),
             nodes: Vec::new(),
             output: Node::new(0, crate::OUTPUT, [0.0; 2]),
@@ -197,6 +233,55 @@ impl Default for MaterialDef {
 }
 
 impl MaterialDef {
+    /// The first node of the kind `surface`, as far as the ground can lay it: with the numbers that
+    /// are in the node or that a parameter gives it directly.
+    pub fn laying(&self) -> Option<Laying> {
+        let node = self.nodes.iter().find(|node| node.kind == "surface")?;
+        let inputs = crate::inputs_of(node);
+        let numbers = |name: &str| -> [f32; 2] {
+            let wire = node.wires.get(name);
+            let from = wire.and_then(|wire| self.node(wire.node));
+            let from = from.filter(|from| from.kind == "parameter");
+            let given = match from.and_then(|from| self.parameter(from.text("name"))) {
+                Some(parameter) => parameter.kind.numbers(),
+                None => node.set.get(name).map_or(&[][..], Value::numbers),
+            };
+            let usual = inputs.iter().find(|(input, _)| input == name);
+            let usual = usual.map_or(&[][..], |(_, input)| match input.usual {
+                crate::kinds::Usual::Numbers(numbers) => numbers,
+                _ => &[],
+            });
+            let given = if given.is_empty() { usual } else { given };
+            let first = given.first().copied().unwrap_or_default();
+            [first, given.get(1).copied().unwrap_or(first)]
+        };
+        let file = |option: &str| {
+            let text = node.text(option);
+            match self.parameter(text).map(|parameter| &parameter.kind) {
+                Some(ParameterKind::Picture(picture)) => picture.file.clone().unwrap_or_default(),
+                _ => text.to_owned(),
+            }
+        };
+        let words = ["loose", "bricks", "tiles", "boards", "roof"];
+        let kind = words.iter().position(|word| *word == node.text("lay"));
+        let scale = numbers("scale")[0].max(0.001);
+        let tint = self.parameter("tint").map(|parameter| &parameter.kind);
+        Some(Laying {
+            pictures: ["color", "relief", "data"].map(file),
+            size: numbers("size").map(|metres| (metres * scale).max(0.001)),
+            cells: numbers("cells").map(|count| count.round().max(1.0)),
+            kind: kind.unwrap_or(0) as u8,
+            turned: numbers("turn")[0] > 0.5,
+            relief: numbers("strength")[0],
+            tint: match tint {
+                Some(ParameterKind::Color {
+                    value: [r, g, b, _],
+                }) => [*r, *g, *b],
+                _ => [1.0; 3],
+            },
+        })
+    }
+
     /// Also the output, whose number is 0.
     pub fn node(&self, id: u32) -> Option<&Node> {
         self.all().find(|node| node.id == id)
@@ -247,6 +332,21 @@ impl Node {
             let option = kind.and_then(|kind| kind.options.iter().find(|o| o.name == option));
             option.map_or("", |option| option.usual)
         })
+    }
+
+    /// The options of its kind that say a picture.
+    pub fn picture_options(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let options = crate::kind_of(&self.kind).map_or(&[][..], |kind| kind.options);
+        let pictures = options
+            .iter()
+            .filter(|option| option.choice == Choice::Picture);
+        pictures.map(|option| option.name)
+    }
+
+    /// Whether it reads the parameter of this name.
+    pub fn reads(&self, parameter: &str) -> bool {
+        self.text("name") == parameter
+            || (self.picture_options()).any(|option| self.text(option) == parameter)
     }
 }
 

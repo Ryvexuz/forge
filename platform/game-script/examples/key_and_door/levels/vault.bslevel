@@ -23,24 +23,40 @@ asset door script "scripts/door.luau"
   bytes 1039
 
 asset door_model model "models/door.glb"
-  sha256 887c1e5830ea49288918abe68685a104b96f347ec9027668de406380be0688fc
-  bytes 22272
+  sha256 2d1570ff645530eb2df9361a7068f381ad071ee054eac30e19c9abdb9d9ad0c5
+  bytes 881252
 
 asset door_open sound "sounds/door_open.wav"
   sha256 d0673376880bbf3071debbcb6954ee7b9be2be4abc535160734eb39b28765e6c
   bytes 17684
 
+asset door_wood material "materials/door.bsmat"
+  sha256 bcbf20c7215a09916307b70df183bb6865bb64abb71f6bd222aed78bec746c5b
+  bytes 204
+
+asset dust_earth effect "materials/effects/dust_earth.bsfx"
+  sha256 a5ecea2e734b3a54cbb312a6d2a29ce51b0ac429f16bee6cb87aa436d04fbb82
+  bytes 542
+
+asset dust_stone effect "materials/effects/dust_stone.bsfx"
+  sha256 ba96c027ac8a3c860cf5c911947df641b8cf4420bcbc1686e7160a239c24ba47
+  bytes 540
+
 asset exit script "scripts/exit.luau"
   sha256 584b91353941ece197be503e24964c29cfb124ed02c13688d5c856fd2801a91a
   bytes 127
 
+asset floor material "materials/floor.bsmat"
+  sha256 8b8d5f5531d5ede4da9d2212680c7cb0f957ef69accddb1ffdf0a570a8338d5f
+  bytes 176
+
 asset floor_model model "models/floor.glb"
-  sha256 ba52fc499ad3ff4e935d7d72da089a7b9d1bbb276adfcfebd08934054981c405
-  bytes 249520
+  sha256 1f8cc090da696b305b73dd1d2d918517929d2507f0342c7a23cf9d46d699efa1
+  bytes 180160
 
 asset gate_wall_model model "models/gate_wall.glb"
-  sha256 342960f5a4d76a806383d106b218dca959a5f9894d0b1fe95b63153a191c1e93
-  bytes 40032
+  sha256 e02c7889e90bebb764f8ce9ffa6f0fc99d42b4acf6559949ed4dae22b50edee4
+  bytes 181968
 
 asset guard script "scripts/guard.luau"
   sha256 a2e99712aa3c74649c5499bafaaa9f7f5034309c3dd19dc4867333f74527d81a
@@ -50,6 +66,18 @@ asset guard_model model "models/guard.glb"
   sha256 b3827f4c993bc0e95fdab21e8c52654f650105c30b6c68f78c7c056650eebfba
   bytes 222804
 
+asset hit_earth sound "materials/sounds/hit_earth.wav"
+  sha256 334d608482ef78446a7231fa12276be498ddf4c4208224a0619f7fd672897196
+  bytes 17324
+
+asset hit_stone sound "materials/sounds/hit_stone.wav"
+  sha256 965e690adaae3c45d9102138e75179b5cc425185a62f6237526df9de27627151
+  bytes 19244
+
+asset hit_wood sound "materials/sounds/hit_wood.wav"
+  sha256 a4ed955fa0446f727f7f140f766be5f09d5e2d70127dd5b3f26eb7b561920e5f
+  bytes 19244
+
 asset key script "scripts/key.luau"
   sha256 4dfb4fa2417f4267529498407be7a32d037fd5197069a879e9c1175689c196e5
   bytes 355
@@ -58,9 +86,45 @@ asset key_model model "models/key.glb"
   sha256 1f11053ab63a682e39caf773ef57f0a7c618abade66dc5489657abae6643f2a0
   bytes 25976
 
+asset paving material "materials/paving.bsmat"
+  sha256 b00821d0e64e7c62aba2f90f6235679620b21b6087e25ade6e651842bf00fa4d
+  bytes 4878
+
+asset paving_color texture "materials/pictures/paving_color.jpg"
+  sha256 91804d3e6d98e1b6e49675087e0d283580fee0c93761fe5f5d41c3f839b6fa85
+  bytes 212178
+
+asset paving_data texture "materials/pictures/paving_data.jpg"
+  sha256 ab56e603925150ade49dfb3edea0c45936389e10df95ebad6c247c821b6e4653
+  bytes 275588
+
+asset paving_relief texture "materials/pictures/paving_relief.jpg"
+  sha256 110b99404ea26b22a0c8ed20d57d245a8959acec7f9ecd849ba1d9680c0fc1da
+  bytes 403245
+
 asset pickup sound "sounds/pickup.wav"
   sha256 c7866514f2e4672341fc862cca927797c76a2ba13e3b409bf003bb81ffb3597c
   bytes 7982
+
+asset pillars material "materials/pillars.bsmat"
+  sha256 32cf502fe708b74152a552734dfaf41c4513934139320a4b2d7110a7c7878fd9
+  bytes 158
+
+asset planks material "materials/planks.bsmat"
+  sha256 a27fb9cff950eb9a6ee58736a99e75658823b8d776692e1105e36c2407c0c3b9
+  bytes 6153
+
+asset planks_color texture "materials/pictures/planks_color.jpg"
+  sha256 5169f1ec226f3978eb559f5524f0c64023a5d4bf25913082e9256afd36839de8
+  bytes 147721
+
+asset planks_data texture "materials/pictures/planks_data.jpg"
+  sha256 893bb8e35acd08d40a85533d8bc2cab4efceaf0917664371042a6a5ee445a5d7
+  bytes 247322
+
+asset planks_relief texture "materials/pictures/planks_relief.jpg"
+  sha256 fdd243448af56814419e299b7582cc35394e5eac2210be66372e4ec7fc9b6998
+  bytes 315737
 
 asset player script "scripts/player.luau"
   sha256 a74914577f5af4289ea63e892d8c731e8fc9b853e8045605386cc7593b6a021e
@@ -70,17 +134,81 @@ asset player_model model "models/player.glb"
   sha256 f735459478d1a4c33c58c5e7ae90152b145b7a3d1f87815b5ab089fc67069439
   bytes 217300
 
+asset roof material "materials/roof.bsmat"
+  sha256 511dd9575d778bc8a741f28df314de01ab0bfcfe69758db9d8d68c1052f8c617
+  bytes 4630
+
+asset roof_color texture "materials/pictures/roof_color.jpg"
+  sha256 9024db0fa4d1ba4826bb52db28d197ace91667ee4f5fdeba5bf7cb56e1d4a4f4
+  bytes 184340
+
+asset roof_data texture "materials/pictures/roof_data.jpg"
+  sha256 ddc27da3da7351f22025687cd35f83b762b4193b710d4437107e95be458c7a48
+  bytes 322425
+
+asset roof_relief texture "materials/pictures/roof_relief.jpg"
+  sha256 2f8f16d729193f08e264b8602203dad65c39b77a8ed0ebe060586b5bb79133c1
+  bytes 517862
+
 asset rules script "scripts/rules.luau"
   sha256 e031e4c1d87c477d23dd83c769569d08b5be6d6e50b68450bff73c320c9fb78f
   bytes 3335
+
+asset soil material "materials/soil.bsmat"
+  sha256 93489223cba600113f7654d646ed9503d6544eed29fd36563df6d1f4c376d94b
+  bytes 3473
+
+asset soil_color texture "materials/pictures/soil_color.jpg"
+  sha256 a6e71eae8704d9cc9ff4be5f2ca8e743d186dbd6332f91ff3d332feb52e1b6f5
+  bytes 222798
+
+asset soil_data texture "materials/pictures/soil_data.jpg"
+  sha256 5d3a8e45a4c28086b2c17c87b934d6dd2287756a797d92eebcbd2ec9adc4999b
+  bytes 423792
+
+asset soil_relief texture "materials/pictures/soil_relief.jpg"
+  sha256 3d347e2f5f810d2bf5b03c52a34c6e79138f3ef7cf99097959662cae3d8c8832
+  bytes 883232
 
 asset steer script "scripts/lib/steer.luau"
   sha256 1d29ebfa120d734e1730ab84b9b776a5bfd3d3f023452d86424f809333b1d454
   bytes 926
 
+asset step_soft sound "materials/sounds/step_soft.wav"
+  sha256 19230ea2011973776dba4ddf93c9ce76580bd458c6551a52b9d356de8cf0cf4e
+  bytes 13484
+
+asset step_stone sound "materials/sounds/step_stone.wav"
+  sha256 eda02ac644eaa13b4079bd290f84cac3261b9e10b42fcade6d3f287323c9e712
+  bytes 12524
+
+asset step_wood sound "materials/sounds/step_wood.wav"
+  sha256 4b8608cd6524fc5e055e65efba085d52d54b8a68b749d13bbcc81819b2943fff
+  bytes 15404
+
+asset stones material "materials/stones.bsmat"
+  sha256 a3a81643ec146f1c551e7872d79764acfa77f76c0cd4ab2900be82574c6816fe
+  bytes 6155
+
+asset stones_color texture "materials/pictures/stones_color.jpg"
+  sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9
+  bytes 208971
+
+asset stones_data texture "materials/pictures/stones_data.jpg"
+  sha256 220cb7eaee6008572d4ad9a9194efb08074b53bd1161b7de54c29835f91a8bc6
+  bytes 334898
+
+asset stones_relief texture "materials/pictures/stones_relief.jpg"
+  sha256 c184c4dd629498ce68836c7144b93254051cd8c4dac46dace98340d1397406b5
+  bytes 611978
+
 asset wall_model model "models/wall.glb"
-  sha256 7824a9f108009d96194467980fd9f48ad0827d7c67f06ab18995deafc4f41221
-  bytes 78544
+  sha256 3d869acc7e6f3293e31a6dca2a3293b46f4dccaeb574370ad4fe8b2b22ffc3a8
+  bytes 355632
+
+asset walls material "materials/walls.bsmat"
+  sha256 8ad5485dcabe4400d1ac7a7b0f7f3078c48e96ce7bb080bde6ffd46532e75c7a
+  bytes 141
 
 prefab guard
   node 1 "Guard"
@@ -118,17 +246,17 @@ entity 3 "Player"
 
 entity 10 "Floor"
   position 0 -0.5 0
-  model floor_model
+  model floor_model material floor on "floor" material soil on "earth"
   collider box 24 1 24 static friction 0.5 bounce 0
 
 entity 11 "North wall"
   position 0 1.5 -12
-  model wall_model
+  model wall_model material walls on "wall" material pillars on "base" material roof on "tiles"
   collider box 24 3 0.5 static friction 0.5 bounce 0
 
 entity 12 "South wall"
   position 0 1.5 12
-  model wall_model
+  model wall_model material walls on "wall" material pillars on "base" material roof on "tiles"
   collider box 24 3 0.5 static friction 0.5 bounce 0
 
 entity 13 "West wall"
@@ -141,27 +269,27 @@ entity 14 "East wall"
 
 entity 15 "Gate wall left"
   position -6.5 1.5 -4
-  model gate_wall_model
+  model gate_wall_model material walls on "wall" material pillars on "base" material roof on "tiles"
   collider box 11 3 0.5 static friction 0.5 bounce 0
 
 entity 16 "Gate wall right"
   position 6.5 1.5 -4
-  model gate_wall_model
+  model gate_wall_model material walls on "wall" material pillars on "base" material roof on "tiles"
   collider box 11 3 0.5 static friction 0.5 bounce 0
 
 entity 17 "West wall stones"
   parent 13
   rotation 0 0.7071068 0 0.7071068
-  model wall_model
+  model wall_model material walls on "wall" material pillars on "base" material roof on "tiles"
 
 entity 18 "East wall stones"
   parent 14
   rotation 0 0.7071068 0 0.7071068
-  model wall_model
+  model wall_model material walls on "wall" material pillars on "base" material roof on "tiles"
 
 entity 20 "Door"
   position 0 1.5 -4
-  model door_model
+  model door_model material door_wood on "wood"
   collider box 2 3 0.4 static friction 0.5 bounce 0
   script door
   param keys number 2

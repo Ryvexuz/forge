@@ -44,6 +44,8 @@ fn open_file(folder: &Folder, path: &str) -> Screen {
             pictures: &pictures,
             models: &[],
             materials: &materials,
+            sounds: &[],
+            effects: &[],
         };
         screen.show(ui, &files, None);
     });

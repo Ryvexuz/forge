@@ -77,13 +77,10 @@ impl MaterialDef {
             .filter(|node| ids.contains(&node.id))
             .cloned()
             .collect();
-        let asked: BTreeSet<&str> = (nodes.iter())
-            .flat_map(|node| [node.text("name"), node.text("picture")])
-            .collect();
         let parameters = self.parameters.iter();
         Self {
             parameters: parameters
-                .filter(|parameter| asked.contains(parameter.name.as_str()))
+                .filter(|parameter| nodes.iter().any(|node| node.reads(&parameter.name)))
                 .cloned()
                 .collect(),
             nodes,
@@ -136,14 +133,16 @@ impl MaterialDef {
             }
         }
         for node in &mut self.nodes {
-            let option = match node.kind.as_str() {
-                "parameter" => "name",
-                _ => "picture",
+            let options: Vec<&str> = match node.kind.as_str() {
+                "parameter" => vec!["name"],
+                _ => node.picture_options().collect(),
             };
-            if let Some(Value::Text(text)) = node.set.get_mut(option)
-                && text == old
-            {
-                new.clone_into(text);
+            for option in options {
+                if let Some(Value::Text(text)) = node.set.get_mut(option)
+                    && text == old
+                {
+                    new.clone_into(text);
+                }
             }
         }
         Ok(())

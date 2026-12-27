@@ -24,8 +24,8 @@ pub use compile::{
     widths,
 };
 pub use def::{
-    As, Blend, InstanceDef, MaterialDef, MaterialFile, Node, Note, Parameter, ParameterKind,
-    PictureOf, Sides, Value, Wire, Wrap,
+    As, Blend, InstanceDef, Laying, MaterialDef, MaterialFile, Node, Note, Parameter,
+    ParameterKind, PictureOf, Sides, Touch, Value, Wire, Wrap,
 };
 pub use file::{MATERIAL_FORMAT, MATERIAL_VERSION, MAX_FILE_BYTES};
 pub use files::FileUse;

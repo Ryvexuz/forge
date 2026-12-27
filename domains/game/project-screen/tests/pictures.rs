@@ -345,6 +345,8 @@ fn a_material_shows_on_a_ball_and_in_the_level_that_wears_it() {
         if let Content::Own(parts) = &mut entity.content
             && let Some(model) = &mut parts.model
         {
+            // It is for all parts that have none of their own.
+            model.materials.clear();
             model.materials.insert(String::new(), "red".to_owned());
         }
     }

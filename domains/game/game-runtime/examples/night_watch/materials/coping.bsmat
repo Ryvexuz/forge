@@ -1,0 +1,13 @@
+{
+  "format": "material",
+  "version": 1,
+  "of": "concrete.bsmat",
+  "values": {
+    "tint": [
+      1.15,
+      1.08,
+      0.92
+    ],
+    "dirt": 0.5
+  }
+}

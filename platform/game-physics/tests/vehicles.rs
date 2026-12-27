@@ -387,3 +387,25 @@ fn tyres_slide_on_the_wet_part_of_the_ground() {
     // Locked wheels slide three times as far, less what tyres lose with speed.
     assert!(wet > dry * 2.5 && wet < dry * 3.5);
 }
+
+#[test]
+fn a_thing_can_say_how_tyres_hold_on_it() {
+    let way = |grip: Option<f32>| {
+        let mut w = road(&spec());
+        w.set_grip(1, grip).unwrap();
+        roll_out(&mut w, 15.0);
+        let from = place(&w).z;
+        let input = VehicleInput {
+            brake: 1.0,
+            ..gas(0.0)
+        };
+        w.drive(CAR, input).unwrap();
+        run(&mut w, 12.0);
+        place(&w).z - from
+    };
+    let (usual, wet) = (way(None), way(Some(1.0 / 3.0)));
+    println!("usual {usual:.1} m, wet {wet:.1} m");
+    assert!(wet > usual * 2.5 && wet < usual * 3.5);
+    let mut w = road(&spec());
+    assert!(w.set_grip(1, Some(-1.0)).is_err());
+}

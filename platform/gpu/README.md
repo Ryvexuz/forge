@@ -650,6 +650,15 @@ compiling:
 | `wet_stone`, cells and a noise in three layers | 5.2 to 6.0 ms | 0.4 to 0.6 s |
 | `lava` | 4.7 to 5.9 ms | 0.4 to 0.7 s |
 
+The twelve [surfaces from pictures](../materials/docs/MATERIALS.md#surfaces-from-pictures) take 1.3 to 3.2 ms more and
+show after 0.3 to 0.9 s (three runs of some, one of the others). Each has three pictures of 1024 by 1024 texels, which are not compressed on the card: 17 MB with their
+smaller copies. Two levels, 1920 × 1080, `high`, before and after they were built of these (medians of 200 pictures, two rounds):
+
+| Level | Before | After | Draws |
+|---|---|---|---|
+| The gate of `key_and_door`: walls, pillars, roofs, floor | 7.9 ms | 10.0 to 10.2 ms | 42, now 73 |
+| The yard of `night_watch`: the same, and ground of four layers with grass | 15.4 ms | 20.4 to 20.6 ms | 97, now 197 |
+
 A difference of half a millisecond is the clock of the card, not the material. `hologram` is see-through and draws no
 depth, so it cannot be compared. Noise is what costs, and a picture of it is cheaper where one will do. Turning the
 nodes into text takes less than half a millisecond, and checking it 9 to 29 ms on another thread. The times until it

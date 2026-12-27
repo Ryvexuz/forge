@@ -11,8 +11,9 @@ use decals::Spot;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{
-    self, LoadedDecal, LoadedEffect, LoadedMaterial, Model, Project, ShownDecal, ShownDress,
-    ShownEffect, ShownLight, ShownModel, air, hung, lamps_of, materials_named, place_of, tuning_of,
+    self, GroundPicture, LoadedDecal, LoadedEffect, LoadedMaterial, Model, Project, ShownDecal,
+    ShownDress, ShownEffect, ShownLight, ShownModel, air, hung, lamps_of, materials_named,
+    place_of, tuning_of,
 };
 use game_script::space::place;
 use gpu::scene::Picture;
@@ -328,6 +329,14 @@ impl Painter {
                 models.insert(name.clone(), Arc::new(read));
             }
         }
+        let layers = level.terrain.iter().flat_map(|ground| &ground.layers);
+        for asset in layers.filter_map(|layer| layer.material.as_ref()) {
+            if let Some(Ok(read)) =
+                path_of(asset).map(|path| read_material(root, path, &mut pictures))
+            {
+                worn.insert(asset.clone(), Arc::new(read));
+            }
+        }
         for entity in &entities {
             let parts = &entity.components;
             if let Some(model) = &parts.model
@@ -517,7 +526,11 @@ impl Painter {
         let worn = worn.map(|(name, material)| (name.as_str(), material));
         show.set_materials(worn, |name| there.pictures.get(name), renderer);
         let file = |name: &str| there.files.get(name).map(Vec::as_slice);
-        let set = (show.set_ground(there.ground, file, renderer)).and_then(|()| {
+        let material = |name: &str| {
+            let picture = |name: &str| there.pictures.get(name).map(|p| GroundPicture::Read(p));
+            there.materials?.get(name)?.laid(picture)
+        };
+        let set = (show.set_ground(there.ground, file, material, renderer)).and_then(|()| {
             show.set_sky(there.sky, renderer)
                 .or_else(|_| show.set_sky(None, renderer))
         });
@@ -551,8 +564,8 @@ impl Painter {
         show.set_pictures(std::iter::empty(), renderer);
         show.set_decals(std::iter::empty(), |_| None, renderer);
         show.set_materials(std::iter::empty(), |_| None, renderer);
-        let freed =
-            (show.set_ground(None, |_| None, renderer)).and_then(|()| show.set_sky(None, renderer));
+        let freed = (show.set_ground(None, |_| None, |_| None, renderer))
+            .and_then(|()| show.set_sky(None, renderer));
         show.take_notes();
         let drawn = drawn.and_then(|drawn| freed.map(|()| drawn));
         drawn

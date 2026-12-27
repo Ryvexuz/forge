@@ -67,7 +67,7 @@ use super::sight::Sight;
 use super::solid::{SolidGround, could_fall, lots};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
-use super::touch::{layer_at, surfaces};
+use super::touch::{felt, layer_at, surfaces};
 use super::walk::Walk;
 
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
@@ -369,14 +369,17 @@ impl World {
             };
             self.entities.add(vec![entity]);
             let terrain = level.document.terrain.as_ref();
+            let layers = felt(terrain, &level.materials);
             let added = match (&level.ground, &level.land) {
-                (Some(ground), _) => self.bodies.add_ground(TERRAIN_ENTITY, ground, terrain),
+                (Some(ground), _) => {
+                    self.bodies
+                        .add_ground(TERRAIN_ENTITY, ground, terrain, &layers)
+                }
                 (None, Some(land)) => {
                     let size = terrain.map_or(1.0, |t| t.size);
                     let grove = self.planted.grove.clone();
-                    let surfaces = terrain.map(|terrain| surfaces(&terrain.layers));
                     let solid = SolidGround::new(land.clone(), size, grove);
-                    self.solid = Some(solid.with_surfaces(surfaces.unwrap_or_default()));
+                    self.solid = Some(solid.with_surfaces(surfaces(&layers)));
                     self.bodies.add_wide_ground(TERRAIN_ENTITY)
                 }
                 (None, None) => Ok(()),
@@ -423,6 +426,9 @@ impl World {
                 self.take_out(id);
             }
             return Err(error);
+        }
+        if !self.level.materials.is_empty() {
+            ids.iter().for_each(|&id| self.hold_tyres(id));
         }
         self.walk_added(&ids);
         self.fall_at_start(&ids)?;
@@ -1124,6 +1130,7 @@ impl World {
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
             self.looks.forget(id);
+            let _ = self.bodies.physics.set_grip(id, None);
             self.lives.forget(id);
             self.minds.forget(id);
             self.walk_removed(id);
@@ -1490,13 +1497,18 @@ impl GameHost for World {
     }
 
     fn ground_material(&self, at: Vec3, of: Option<EntityId>) -> Option<GroundLayer> {
-        if of.is_some_and(|entity| entity != TERRAIN_ENTITY) {
-            return None;
+        if let Some(entity) = of.filter(|entity| *entity != TERRAIN_ENTITY) {
+            return self.feel_of(entity);
         }
         let level = &self.level;
         let terrain = level.document.terrain.as_ref()?;
         let (ground, land) = (level.ground.as_ref(), level.land.as_ref());
-        layer_at(terrain, ground, land, at, of.is_some()).cloned()
+        let mut layer = layer_at(terrain, ground, land, at, of.is_some())?.clone();
+        let worn = layer.material.as_ref();
+        if let Some(material) = worn.and_then(|name| level.materials.get(name)) {
+            material.fill(&mut layer);
+        }
+        Some(layer)
     }
 
     fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {

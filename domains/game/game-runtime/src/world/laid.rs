@@ -267,7 +267,7 @@ impl Laying {
                 InRow::Model(asset) => {
                     let solid = (row.solid != Solid::Not)
                         .then(|| Collider::new(Shape::Mesh(asset.clone()), Body::Static));
-                    lane.own(asset.clone(), solid)
+                    lane.own(index + 1, asset.clone(), solid)
                 }
                 InRow::Prefab(prefab) => {
                     let root = self.document.prefabs.get(prefab).and_then(|p| p.root());
@@ -315,7 +315,7 @@ impl Laying {
             ..Collider::new(Shape::Mesh(name.clone()), Body::Static)
         });
         self.laid.recipes.insert(name.clone(), recipe);
-        self.add(lane, kind, n, transform, lane.own(name, solid))
+        self.add(lane, kind, n, transform, lane.own(kind, name, solid))
     }
 
     fn add(
@@ -430,9 +430,19 @@ impl Lane {
         [("path".to_owned(), Value::Entity(self.owner))].into()
     }
 
-    fn own(&self, asset: String, collider: Option<Collider>) -> Content {
+    /// What it lays as an entity: `kind` 0 for the road, or else one more than the index of the row.
+    fn own(&self, kind: usize, asset: String, collider: Option<Collider>) -> Content {
+        let mut model = ShownModel::new(asset);
+        let material = match kind.checked_sub(1) {
+            None => {
+                (self.path.road.as_ref()).and_then(|road| road.surface.as_ref()?.material.as_ref())
+            }
+            Some(row) => self.path.rows[row].material.as_ref(),
+        };
+        let worn = material.map(|material| (String::new(), material.clone()));
+        model.materials.extend(worn);
         Content::Own(Box::new(Components {
-            model: Some(ShownModel::new(asset)),
+            model: Some(model),
             collider,
             properties: self.properties(),
             ..Components::default()

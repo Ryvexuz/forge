@@ -68,6 +68,23 @@ pub struct GroundLayer<'a> {
     pub roughness: f32,
     /// Strength of `normal`. One is the picture as it is.
     pub relief: f32,
+    /// Occlusion in red, roughness in green and height in blue, in the place of `roughness`. Where
+    /// layers mix, those that are higher there come first. As large as `color`.
+    pub data: Option<&'a Picture>,
+    /// How the pictures are laid so that they never repeat. Without it they do.
+    pub laying: Option<GroundLaying>,
+}
+
+/// Pictures laid as the node `surface` of a material does it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundLaying {
+    /// Metres that the pictures cover from their bottom to their top. [`GroundLayer::tile`] is across.
+    pub up: f32,
+    /// Pieces in the pictures, across and up.
+    pub cells: [f32; 2],
+    /// As in [`materials::Laying::kind`].
+    pub kind: u8,
+    pub turned: bool,
 }
 
 impl Default for GroundLayer<'_> {
@@ -79,6 +96,8 @@ impl Default for GroundLayer<'_> {
             tint: [1.0; 3],
             roughness: 0.9,
             relief: 1.0,
+            data: None,
+            laying: None,
         }
     }
 }
@@ -191,7 +210,16 @@ pub(super) fn check_layers(layers: &[GroundLayer], limit: u32) -> Result<(), Str
         if !(layer.tile.is_finite() && layer.tile > 0.0) {
             return Err(format!("ground layer {i} has a tile of {} m", layer.tile));
         }
-        for picture in [layer.color, layer.normal].into_iter().flatten() {
+        if let Some(laying) = &layer.laying {
+            let [across, up] = laying.cells;
+            if !(is_finite([laying.up, across, up]) && laying.up > 0.0 && across.min(up) >= 1.0) {
+                return Err(format!("ground layer {i} is laid as {laying:?}"));
+            }
+        }
+        for picture in [layer.color, layer.normal, layer.data]
+            .into_iter()
+            .flatten()
+        {
             picture
                 .check(limit)
                 .map_err(|e| format!("ground layer {i}: {e}"))?;
@@ -505,6 +533,39 @@ impl Field {
 struct PackedLayer {
     tint: [f32; 4],
     traits: [f32; 4],
+    laid: [f32; 4],
+    more: [f32; 4],
+}
+
+/// The pictures of a layer as the shader reads them: height in the fourth channel of the colour, and
+/// occlusion and roughness in the last two of the relief, whose third one can be worked out.
+fn packed(layer: &GroundLayer) -> [Option<Picture>; 2] {
+    let Some(data) = layer.data else {
+        return [None, None];
+    };
+    let with = |picture: Option<&Picture>, plain: [u8; 4], channels: &[(usize, usize)]| {
+        let (width, height) = picture.map_or((data.width, data.height), |p| (p.width, p.height));
+        let mut rgba = match picture {
+            Some(picture) => picture.rgba.clone(),
+            None => plain.repeat(width as usize * height as usize),
+        };
+        for (i, texel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            let at = (y * data.height / height) * data.width + x * data.width / width;
+            for (to, from) in channels {
+                texel[*to] = data.rgba[at as usize * 4 + from];
+            }
+        }
+        Some(Picture {
+            width,
+            height,
+            rgba,
+        })
+    };
+    [
+        with(layer.color, [255; 4], &[(3, 2)]),
+        with(layer.normal, [128, 128, 255, 255], &[(2, 0), (3, 1)]),
+    ]
 }
 
 /// `Land` in land.wgsl.
@@ -1185,6 +1246,7 @@ impl Grounds {
         } else {
             layers
         };
+        let packed: Vec<_> = layers.iter().map(packed).collect();
         let upload = |picture: Option<&Picture>, kind| {
             picture.map_or_else(
                 || tools.white.clone(),
@@ -1200,15 +1262,38 @@ impl Grounds {
                     traits: [
                         l.roughness,
                         l.relief,
-                        f32::from(u8::from(l.color.is_some())),
-                        f32::from(u8::from(l.normal.is_some())),
+                        f32::from(u8::from(l.color.or(l.data).is_some())),
+                        f32::from(u8::from(l.normal.or(l.data).is_some())),
+                    ],
+                    laid: l.laying.map_or([0.0; 4], |laying| {
+                        let [across, up] = laying.cells;
+                        [
+                            across,
+                            up,
+                            f32::from(laying.kind),
+                            f32::from(u8::from(laying.turned)),
+                        ]
+                    }),
+                    more: [
+                        1.0 / l.laying.map_or(l.tile, |laying| laying.up),
+                        f32::from(u8::from(l.laying.is_some())),
+                        f32::from(u8::from(l.data.is_some())),
+                        0.0,
                     ],
                 })
             }),
-            colors: std::array::from_fn(|i| upload(layer(i).and_then(|l| l.color), Kind::Color)),
+            colors: std::array::from_fn(|i| {
+                let own = packed.get(i).and_then(|[color, _]| color.as_ref());
+                let picture = own.or(layer(i).and_then(|l| l.color));
+                upload(picture, Kind::Color)
+            }),
             // How long the normals are where they are mixed says how rough the ground is from
-            // afar, so all three numbers count.
-            bumps: std::array::from_fn(|i| upload(layer(i).and_then(|l| l.normal), Kind::Numbers)),
+            // afar, so all numbers count.
+            bumps: std::array::from_fn(|i| {
+                let own = packed.get(i).and_then(|[_, bump]| bump.as_ref());
+                let picture = own.or(layer(i).and_then(|l| l.normal));
+                upload(picture, Kind::Numbers)
+            }),
         }
     }
 

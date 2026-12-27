@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::average::{Steps, steps};
 use crate::def::{As, Blend, MaterialDef, Node, ParameterKind, PictureOf, Sides, Value, Wrap};
 use crate::kinds::{Choice, Input, Port, Usual, Width, inputs_of, kind_of, names_of};
-use crate::library::{part, type_of};
+use crate::library::{LAID, part, type_of};
 
 /// How many pictures one material can have, besides those of the model.
 pub const MAX_PICTURES: usize = 12;
@@ -61,6 +61,18 @@ pub struct PictureUse {
     pub file: Option<String>,
     pub shows: As,
     pub wrap: Wrap,
+    /// How long its normals are where they are mixed counts, so all of its numbers have to stay.
+    pub lengths: bool,
+}
+
+impl PictureUse {
+    /// As what the graphics card has to have it.
+    pub fn kept(&self) -> As {
+        match self.lengths {
+            true => As::Data,
+            false => self.shows,
+        }
+    }
 }
 
 /// The shader text of a material, and what has to be there for it.
@@ -154,6 +166,7 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         taken: Vec::new(),
         pictures: Vec::new(),
         reads: BTreeMap::new(),
+        laid: BTreeMap::new(),
         parts: Vec::new(),
         codes: BTreeSet::new(),
         own: false,
@@ -168,6 +181,16 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
     for name in &maker.parts {
         let (lines, _) = part(name).unwrap_or_default();
         text.put(None, &lines);
+    }
+    let laid: BTreeSet<[usize; 3]> = maker.laid.values().copied().collect();
+    for all in laid {
+        let [color, relief, data] = all.map(|number| number.to_string());
+        let name = format!("{color}_{relief}_{data}");
+        let lines = LAID.replace("NAME", &name).replace("COLOR", &color);
+        text.put(
+            None,
+            &lines.replace("RELIEF", &relief).replace("DATA", &data),
+        );
     }
     for id in &maker.codes {
         maker.write_code(*id, &mut text)?;
@@ -205,7 +228,7 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
             matches!(slot, Slot::Parameter(p) if p == name).then_some(*place)
         })
     };
-    let steps = steps(def, &maker.reads, &place);
+    let steps = steps(def, &maker.reads, &maker.laid, &place);
     Ok(Compiled {
         text: text.text,
         owners: text.owners,
@@ -411,6 +434,8 @@ struct Maker<'a> {
     pictures: Vec<PictureUse>,
     /// Which picture each node reads.
     reads: BTreeMap<u32, usize>,
+    /// The same for those that read three: colour, relief and data.
+    laid: BTreeMap<u32, [usize; 3]>,
     parts: Vec<&'static str>,
     codes: BTreeSet<u32>,
     own: bool,
@@ -629,8 +654,14 @@ impl<'a> Maker<'a> {
                     let slot = format!("{{{}}}", option.name);
                     let stands = match option.choice {
                         Choice::Picture => {
-                            let which = self.picture(node)?;
-                            self.reads.insert(node.id, which);
+                            let which = self.picture(node, option.name)?;
+                            let of_three = ["color", "relief", "data"];
+                            match of_three.iter().position(|name| *name == option.name) {
+                                Some(at) => self.laid.entry(node.id).or_default()[at] = which,
+                                None => {
+                                    self.reads.insert(node.id, which);
+                                }
+                            }
                             which.to_string()
                         }
                         _ => {
@@ -710,10 +741,11 @@ impl<'a> Maker<'a> {
         }
     }
 
-    /// The number of the picture that a node reads.
-    fn picture(&mut self, node: &Node) -> Result<usize, Fault> {
-        let name = node.text("picture");
-        let relief = matches!(node.kind.as_str(), "relief" | "triplanar_relief");
+    /// The number of the picture that one of a node's options names.
+    fn picture(&mut self, node: &Node, option: &str) -> Result<usize, Fault> {
+        let name = node.text(option);
+        let relief =
+            option == "relief" || matches!(node.kind.as_str(), "relief" | "triplanar_relief");
         let from = self.def.parameter(name).map(|parameter| &parameter.kind);
         let (parameter, of) = match from {
             Some(ParameterKind::Picture(picture)) => (Some(name.to_owned()), picture.clone()),
@@ -728,6 +760,7 @@ impl<'a> Maker<'a> {
                 let shows = match (relief, node.text("as")) {
                     (true, _) => As::Relief,
                     (_, "data") => As::Data,
+                    _ if option == "data" => As::Data,
                     _ => As::Color,
                 };
                 let file = Some(name.to_owned()).filter(|name| !name.is_empty());
@@ -749,6 +782,7 @@ impl<'a> Maker<'a> {
             file: of.file,
             shows: of.shows,
             wrap: of.wrap,
+            lengths: option == "relief",
         };
         if let Some(at) = self.pictures.iter().position(|known| *known == wanted) {
             return Ok(at);

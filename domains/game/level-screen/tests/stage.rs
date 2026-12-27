@@ -726,6 +726,8 @@ fn a_material_shows_in_the_level_and_changes_while_the_game_runs() {
     (session.editor)
         .change_components("Material", None, &ids, |_, parts| {
             if let Some(model) = &mut parts.model {
+                // It is for all parts that have none of their own.
+                model.materials.clear();
                 model.materials.insert(String::new(), asset.clone());
             }
         })

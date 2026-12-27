@@ -135,6 +135,9 @@ impl LevelDocument {
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
                     self.check_picture(&at, asset)?;
                 }
+                if let Some(material) = &layer.material {
+                    self.check_asset(&at, material, AssetKind::Material)?;
+                }
                 for sound in [&layer.step, &layer.hit].into_iter().flatten() {
                     self.check_sound(&at, sound)?;
                 }

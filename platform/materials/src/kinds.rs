@@ -589,6 +589,75 @@ pub const KINDS: &[Kind] = &[
         ..PLAIN
     },
     Kind {
+        word: "surface",
+        title: "Surface from Pictures",
+        group: "Pictures",
+        about: "Colour, relief, occlusion, roughness and height at once, from three sides and never the same twice",
+        also: "pbr material tiles bricks stochastic hex tiling untiled triplanar",
+        inputs: &[
+            WORLD,
+            NORMAL,
+            input(
+                "size",
+                "Metres of a Picture",
+                Width::Two,
+                Usual::Numbers(&[2.0, 2.0]),
+            ),
+            input(
+                "cells",
+                "Pieces in a Picture",
+                Width::Two,
+                Usual::Numbers(&[1.0, 1.0]),
+            ),
+            share("turn", "Turned", &[0.0]),
+            number("strength", "Relief", &[1.0]),
+            number("scale", "Larger", &[1.0]),
+            share("moves", "Goes along with the Thing", &[0.0]),
+        ],
+        options: &[
+            Opt {
+                name: "color",
+                title: "Color",
+                ..PICTURE
+            },
+            Opt {
+                name: "relief",
+                title: "Relief",
+                ..PICTURE
+            },
+            Opt {
+                name: "data",
+                title: "Occlusion, Roughness, Height",
+                ..PICTURE
+            },
+            words(
+                "lay",
+                "Laid as",
+                "loose",
+                &[
+                    ("loose", "0"),
+                    ("bricks", "1"),
+                    ("tiles", "2"),
+                    ("boards", "3"),
+                    ("roof", "4"),
+                ],
+            ),
+        ],
+        outputs: &[
+            port("color", "Color", Width::Three, ".color"),
+            port("normal", "Normal", Width::Three, ".normal"),
+            port("roughness", "Roughness", Width::One, ".roughness"),
+            port("occlusion", "Open to Light", Width::One, ".occlusion"),
+            port("height", "Height", Width::One, ".height"),
+            port("piece", "Of the Piece", Width::One, ".piece"),
+            port("broad", "Broad Patches", Width::One, ".broad"),
+        ],
+        width: Width::Three,
+        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local)",
+        needs: &["laid"],
+        points: false,
+    },
+    Kind {
         word: "flipbook",
         title: "Flipbook",
         group: "Pictures",

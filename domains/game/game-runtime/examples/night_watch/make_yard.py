@@ -3,72 +3,119 @@
 level holds sizes and hashes. It uses the tools of the Foundry beside it. Everything stands on y = 0, and -Z is ahead.
 """
 
+import math
 import shutil
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / "foundry"))
+sys.path.insert(0, str(HERE.parents[4] / "platform/materials/ready"))
 
 import levelfile  # noqa: E402
+from building import bring, instance, paint, worn_box  # noqa: E402
 from shapes import Look, Model  # noqa: E402
 
 levelfile.HERE = HERE
 FIGURES = HERE.parents[4] / "platform/game-script/examples/key_and_door/models"
 
-PAVING = Look("paving", (0.24, 0.24, 0.25), 0.9)
-JOINT = Look("joint", (0.09, 0.09, 0.09), 0.95)
+# Those with a material of nodes in the level have it by these names. The colour is for the rest of the time.
 BRICK = Look("brick", (0.34, 0.20, 0.15), 0.9)
 STONE = Look("stone", (0.36, 0.35, 0.33), 0.85)
-WOOD = Look("crate wood", (0.40, 0.27, 0.15), 0.8)
+COPING = Look("coping", (0.36, 0.35, 0.33), 0.85)
+WOOD = Look("wood", (0.40, 0.27, 0.15), 0.8)
 IRON = Look("iron", (0.16, 0.17, 0.19), 0.5, 1.0)
 GOLD = Look("gold", (0.95, 0.68, 0.22), 0.25, 1.0)
 LAMP = Look("lamp", (1.0, 0.85, 0.6), 0.3, glow=(1.0, 0.72, 0.36), strength=6)
+PEBBLE = Look("pebble", (0.36, 0.35, 0.33), 0.85)
 
 YARD = 40  # metres along each side
-SLAB = 4
+LAND = 96  # and of the ground with what is outside of the walls
 
 
-def ground():
-    m = Model()
-    m.node("ground")
-    m.box((0, -0.26, 0), (YARD, 0.5, YARD + 8), JOINT, 0, "Y")
-    for i in range(YARD // SLAB):
-        for k in range(YARD // SLAB + 2):
-            at = (-YARD / 2 + SLAB * (i + 0.5), -0.05, -YARD / 2 - SLAB + SLAB * (k + 0.5))
-            m.box(at, (SLAB - 0.03, 0.1, SLAB - 0.03), PAVING, 0.012, "xXYzZ")
-    return m
+def near(way, reach):
+    """1 where something is met, and less further away."""
+    return math.exp(-max(way, 0.0) / reach)
+
+
+def block(m, middle, size, look, bevel=0.02, faces="xXyYzZ", rim=0.05, dirt=lambda x, y, z: 0.0, cell=0.4):
+    """A box with worn edges, and dirt where a function of the place says so."""
+    points, normals, edges, squares = worn_box(middle, size, bevel, cell, rim, faces)
+    colors = [paint(dirt(*p), e) for p, e in zip(points, edges)]
+    m.add(points, normals, [(0, 0)] * len(points), [t for a, b, c, d in squares for t in ((a, b, c), (a, c, d))], look, colors)
+
+
+def splashed(x, y, z):
+    """Dirt from the ground, and what rain washes down from the top of a wall."""
+    return max(near(y, 0.35), 0.6 * near(2.8 - y, 0.25))
+
+
+def pillar(m, x, tall, wide):
+    block(m, (x, tall / 2, 0), (wide, tall, wide), STONE, 0.03, "xXYzZ", dirt=splashed)
+    block(m, (x, 0.2, 0), (wide + 0.12, 0.4, wide + 0.12), STONE, 0.04, "xXYzZ", dirt=splashed)
+    block(m, (x, tall + 0.05, 0), (wide + 0.14, 0.12, wide + 0.14), COPING, 0.025, dirt=lambda x, y, z: 0.25)
 
 
 def wall():
     m = Model()
     m.node("wall")
-    m.box((0, 1.4, 0), (8, 2.8, 0.4), BRICK, 0.01)
-    m.box((0, 2.86, 0), (8, 0.12, 0.56), STONE, 0.02)
-    m.box((0, 0.15, 0), (8, 0.3, 0.5), STONE, 0.02)
+    block(m, (0, 1.4, 0), (8, 2.8, 0.4), BRICK, 0.01, "xXYzZ", 0, splashed)
+    block(m, (0, 0.17, 0), (8, 0.34, 0.5), STONE, 0.03, "xXYzZ", dirt=splashed)
+    # Slabs that throw off the rain, not all quite alike.
+    for n in range(8):
+        lift = 0.006 * math.sin(n * 2.4)
+        block(m, (n - 3.5, 2.86 + lift, lift), (0.985, 0.12, 0.58), COPING, 0.02, dirt=lambda x, y, z: 0.3 * near(abs(z), 0.2))
+    for x in (-3.76, 0.24):
+        pillar(m, x, 2.9, 0.48)
+    return m
+
+
+def pier():
+    """Where a wall ends, at corners and beside the gate."""
+    m = Model()
+    m.node("pier")
+    pillar(m, 0, 3.1, 0.64)
+    block(m, (0, 3.26, 0), (0.5, 0.16, 0.5), COPING, 0.05)
+    m.ball((0, 3.52, 0), 0.22, COPING)
     return m
 
 
 def crate():
     m = Model()
     m.node("crate")
-    m.box((0, 0.75, 0), (1.94, 1.44, 1.44), WOOD, 0.01)
+
+    def damp(x, y, z):
+        return 0.9 * near(y, 0.2)
+    # Boards on all sides, and a lid. They are as wide as those of the material, so that its joints are theirs.
+    for n in range(8):
+        y = 0.09 + 0.18 * n
+        out = 0.006 * (n * 5 % 3)
+        block(m, (0, y, 0), (1.9 + out, 0.174, 1.42 + out), WOOD, 0.012, rim=0.03, dirt=damp, cell=0.6)
+    for n in range(8):
+        block(m, (0, 1.455, -0.63 + 0.18 * n), (1.94, 0.05, 0.174), WOOD, 0.012, rim=0.03, cell=0.6)
     for x in (-0.95, 0.95):
         for y in (0.05, 1.45):
-            m.box((x, y, 0), (0.1, 0.1, 1.5), IRON, 0.01)
+            block(m, (x, y, 0), (0.1, 0.1, 1.5), IRON, 0.01, rim=0.02, dirt=damp)
         for z in (-0.7, 0.7):
-            m.box((x, 0.75, z), (0.1, 1.5, 0.1), IRON, 0.01)
+            block(m, (x, 0.75, z), (0.1, 1.5, 0.1), IRON, 0.01, rim=0.02, dirt=damp)
     return m
 
 
 def post():
     m = Model()
     m.node("post")
-    m.cylinder((0, 0, 0), (0, 0.25, 0), 0.16, IRON, 16)
+    block(m, (0, 0.15, 0), (0.4, 0.3, 0.4), COPING, 0.03, "xXYzZ", dirt=splashed)
+    m.cylinder((0, 0.3, 0), (0, 0.42, 0), 0.09, IRON, 12, 0.055)
     m.cylinder((0, 0.25, 0), (0, 2.7, 0), 0.05, IRON, 12)
     # Thin under the lamp, so that it does not stand in its own shadow.
     m.cylinder((0, 2.7, 0), (0, 2.9, 0), 0.02, IRON, 12)
     m.box((0, 3.05, 0), (0.26, 0.3, 0.26), LAMP, 0.02)
+    for x in (-0.14, 0.14):
+        for z in (-0.14, 0.14):
+            m.box((x, 3.05, z), (0.03, 0.34, 0.03), IRON, 0.004)
+    for side in (-0.14, 0.14):
+        m.box((side, 2.89, 0), (0.03, 0.03, 0.31), IRON, 0.004)
+        m.box((0, 2.89, side), (0.25, 0.03, 0.03), IRON, 0.004)
     m.box((0, 3.24, 0), (0.36, 0.06, 0.36), IRON, 0.01)
     return m
 
@@ -76,7 +123,7 @@ def post():
 def chest():
     m = Model()
     m.node("chest")
-    m.box((0, 0.25, 0), (0.8, 0.5, 0.5), WOOD, 0.02)
+    block(m, (0, 0.25, 0), (0.8, 0.5, 0.5), WOOD, 0.02, rim=0.03, dirt=lambda x, y, z: near(y, 0.08), cell=0.2)
     m.box((0, 0.56, 0), (0.84, 0.12, 0.54), GOLD, 0.02)
     for x in (-0.3, 0.3):
         m.box((x, 0.27, 0), (0.07, 0.54, 0.54), GOLD, 0.01)
@@ -87,25 +134,92 @@ def chest():
 def pebble():
     m = Model()
     m.node("pebble")
-    m.box((0, 0, 0), (0.09, 0.07, 0.1), STONE, 0.02)
+    m.box((0, 0, 0), (0.09, 0.07, 0.1), PEBBLE, 0.02)
     return m
+
+
+def hump(x, z, seed):
+    """Soft bumps without a pattern, from -1 to 1."""
+    return (math.sin(x * 0.31 + seed) * math.sin(z * 0.37 + seed * 2.3) * 0.5
+            + math.sin(x * 0.83 - z * 0.71 + seed * 0.7) * 0.3 + math.sin(x * 1.9 + z * 1.6 + seed) * 0.2)
+
+
+def smooth(low, high, x):
+    x = max(0.0, min(1.0, (x - low) / (high - low)))
+    return x * x * (3 - 2 * x)
+
+
+WALLS = [(-19, -20, -19, 20), (19, -20, 19, 20), (-20, -19, 20, -19), (-20, 19, -4, 19), (4, 19, 20, 19),
+         (-6, -9, -6, -1), (6, -9, 6, -1)]
+
+
+def from_wall(x, z):
+    return min(math.hypot(x - max(x0, min(x1, x)), z - max(z0, min(z1, z))) for x0, z0, x1, z1 in WALLS)
+
+
+def mix(x, z):
+    """How much of gravel, paving, soil and moss there is at a place."""
+    inside = max(abs(x), abs(z)) < 19
+    # A paved way from the gate to the chest, and a place around that. Some slabs are gone.
+    way = abs(x) - 1.6 if -3 < z < 34 else 9
+    paved = smooth(0.45, -0.45, min(way, math.hypot(x, z + 3) - 4.2) + 0.5 * hump(x * 1.7, z * 1.7, 4))
+    wall = from_wall(x, z)
+    soil = smooth(2.6, 0.5, wall + 0.9 * hump(x, z, 1)) if inside else smooth(-0.2, 0.6, hump(x, z, 6))
+    soil = max(soil, smooth(0.45, 0.8, hump(x * 0.8, z * 0.8, 9)))
+    moss = smooth(0.0, 0.7, hump(x * 1.3, z * 1.3, 2) + (0.35 * near(wall, 0.8) - 0.15 if inside else 0.9))
+    left, out = 1.0, []
+    for share in (paved, moss * (0.9 if not inside else soil), soil):
+        out.append(left * share)
+        left -= out[-1]
+    # Each kind of ground costs its pictures, so there is none of it where nobody would see it.
+    shares = [max(s - 0.08, 0.0) for s in (left, out[0], out[2], out[1])]
+    return [s / sum(shares) for s in shares]
+
+
+def ground():
+    """Flat where the game is, and banks around that."""
+    count = 48
+    lines = [f"size {LAND}", "height-scale 1", "surface Gravel", f"heights {count + 1} {count + 1}"]
+    for row in range(count + 1):
+        line = []
+        for column in range(count + 1):
+            x, z = (LAND * n / count - LAND / 2 for n in (column, row))
+            far = max(abs(x) - 22, abs(z) - 28, 0)
+            line.append(levelfile.num(round(smooth(0, 18, far) * (2.6 + 1.4 * hump(x, z, 3)), 2)))
+        lines.append(f"row {row} " + " ".join(line))
+    for layer in ("gravel", "paving", "soil", "moss"):
+        lines.append(f"layer {layer.capitalize()} material @materials/{layer}.bsmat friction 0.9")
+    count = 160
+    lines.append(f"mix {count + 1} {count + 1}")
+    for row in range(count + 1):
+        line = []
+        for column in range(count + 1):
+            shares = [round(255 * s) for s in mix(*(LAND * n / count - LAND / 2 for n in (column, row)))]
+            most = shares.index(max(shares))
+            shares[most] += 255 - sum(shares)
+            line.append("".join(f"{s:02x}" for s in shares))
+        lines.append(f"mix-row {row} " + "".join(line))
+    lines.append("plant grass on Moss every 0.07 size 0.05 0.17 groups 0.7 0.5 color 0.15 0.20 0.07 reach 25")
+    return lines
 
 
 def level():
     level = levelfile.Level("Night watch")
     level.world += ["size 100 30 100", "gravity 0 -9.81 0", "sky-top 0.02 0.035 0.09", "sky-horizon 0.06 0.08 0.14",
-                    "sky-ambient 0.5", "bounce 1", "mirrors 1",
-                    "sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows",
+                    "sky-ambient 0.5", "bounce 1", "mirrors 1", "sun -0.4 -0.7 0.35 color 0.55 0.68 1 intensity 0.5 shadows",
                     "mist 0.015 height 6", "look natural adapt 0.4 even 0.1 0.15",
                     "navigation radius 0.45 height 1.8 climb 0.3 slope 45"]
     e = level.entity
-    e("Ground", (0, 0, 0), 0, "model @models/ground.glb",
-      f"collider box {YARD} 1 {YARD + 8} static friction 0.9 offset 0 -0.5 0")
-    level.prefab("wall", ("Wall", ["model @models/wall.glb", "collider box 8 2.9 0.4 static offset 0 1.45 0"]))
-    level.prefab("crate", ("Crate", ["model @models/crate.glb", "collider box 2 1.5 1.5 static offset 0 0.75 0"]))
+    level.terrain = ground()
+    stone = 'material @materials/stones.bsmat on "stone" material @materials/coping.bsmat on "coping"'
+    wood = 'material @materials/crates.bsmat on "wood" material @materials/iron.bsmat on "iron"'
+    level.prefab("wall", ("Wall", [f'model @models/wall.glb material @materials/bricks.bsmat on "brick" {stone}',
+                                   "collider box 8 2.9 0.4 static offset 0 1.45 0"]))
+    level.prefab("crate", ("Crate", [f"model @models/crate.glb {wood}", "collider box 2 1.5 1.5 static offset 0 0.75 0"]))
     level.prefab("post", ("Lamp post", [
-        "model @models/post.glb", "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
-        ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 20 shadows"]))
+        'model @models/post.glb material @materials/iron.bsmat on "iron" material @materials/coping.bsmat on "coping"',
+        "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
+        ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 36 shadows"]))
     level.prefab("watchman", ("Watchman", [
         'model @models/guard.glb animation "idle"', "collider capsule 0.4 1.8 character 80 friction 0 bounce 0",
         "walker speed 2", "mind @minds/watchman.bsmind", "senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief",
@@ -127,19 +241,26 @@ def level():
         e("Crate", (x, 0, z), turn, copy="crate")
     for x, z in ((-9, 6), (9, 2), (0, -7), (5, 16)):
         e("Lamp post", (x, 0, z), copy="post")
-    e("Chest", (0, 0, -3), 0, "model @models/chest.glb", "light point 3 color 1 0.75 0.3 intensity 2")
+    e("Chest", (0, 0, -3), 0, 'model @models/chest.glb material @materials/crates.bsmat on "wood"', "light point 3 color 1 0.75 0.3 intensity 2")
     for x, z, turn in ((0, -8, 180), (-12, 4, 90), (12, 6, -90)):
         e("Watchman", (x, 0.9, z), turn, copy="watchman")
     e("Thief", (0, 0.9, 19.5), 0, 'model @models/player.glb animation "idle"',
       "collider capsule 0.4 1.8 character 70 friction 0 bounce 0", "script @scripts/thief.luau", "tags thief")
     e("Camera", (0, 3, 24), 0, "camera fov 60 near 0.1 far 200 active", "script @scripts/camera.luau")
+    for x, z in ((-19, -19), (19, -19), (-19, 19), (19, 19), (-4.25, 19), (4.25, 19), (-6, -8.75), (6, -8.75)):
+        e("Pier", (x, 0, z), 0, f"model @models/pier.glb {stone}")
     level.write("yard")
 
 
 def main():
     for figure in ("guard", "player"):
         shutil.copy(FIGURES / f"{figure}.glb", HERE / "models")
-    for make in (ground, wall, crate, post, chest, pebble):
+    materials = HERE / "materials"
+    bring(materials, "gravel", "paving", "soil", "moss", "bricks", "stones", "concrete", "planks", "metal")
+    instance(materials, "coping", "concrete", tint=[1.15, 1.08, 0.92], dirt=0.5)
+    instance(materials, "crates", "planks", moves=1, scale=1.2, tint=[1.15, 0.95, 0.75])
+    instance(materials, "iron", "metal", scale=0.6, tint=[0.05, 0.055, 0.06], wear=0.6)
+    for make in (wall, pier, crate, post, chest, pebble):
         print(f"{make.__name__}: {make().save(HERE / 'models' / f'{make.__name__}.glb')} triangles")
     level()
 

@@ -1,12 +1,14 @@
 //! What materials of nodes cost: on the graphics card for a surface that fills the picture, to
 //! compile, and with a hundred of them in one level. Usage:
-//! `graph_cost [--pictures <folder>] [part of a name...]`.
+//! `graph_cost [--pictures <folder>] [part of a name...]`, or
+//! `graph_cost --surfaces <folder> [part of a name...]` to see those that wear pictures: each on a
+//! ball, a wall and a floor, from half a metre, and over 60 metres.
 //!
 //! Draws at 1080p in bursts with as much rest. Set `MESA_SHADER_CACHE_DISABLE=true` for times to
 //! compile, or the driver may know the shaders from an earlier run.
 use gpu::scene::{
-    Camera, Dress, Environment, Frame, GraphId, GraphState, GraphValue, Model, ModelId, Placed,
-    SceneCapture, check_graph,
+    Camera, Dress, Environment, Frame, GraphId, GraphState, GraphValue, Model, ModelId, Picture,
+    Placed, SceneCapture, check_graph,
 };
 use materials::{MaterialDef, MaterialFile, READY_MADE, Value, compile};
 use std::error::Error;
@@ -159,11 +161,97 @@ fn wear(
     let compiled = compile(def, false).map_err(|e| e.to_string())?;
     let took = start.elapsed().as_secs_f64() * 1e3;
     let long = compiled.text.len();
+    let mut pictures = Vec::new();
+    for of in &compiled.pictures {
+        let ready = READY_MADE.iter().flat_map(|ready| ready.files);
+        let found = ready
+            .into_iter()
+            .find(|(path, _)| Some(*path) == of.file.as_deref());
+        let (_, bytes) = found.ok_or("a picture that is not ready-made")?;
+        let picture = Picture::from_file(bytes)?;
+        let loader = scene.renderer().loader();
+        pictures.push(Some(loader.graph_picture(&picture, of.kept())?));
+    }
     Ok((
-        scene.renderer_mut().add_graph(Arc::new(compiled), &[]),
+        scene
+            .renderer_mut()
+            .add_graph(Arc::new(compiled), &pictures),
         took,
         long,
     ))
+}
+
+/// Pictures of those that are made of pictures.
+fn surfaces(
+    scene: &mut SceneCapture,
+    folder: &std::path::Path,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    let ball = sheet(48, |x, y| {
+        let (around, down) = (x * std::f32::consts::TAU, y * std::f32::consts::PI);
+        let normal = [
+            around.cos() * down.sin(),
+            down.cos(),
+            -around.sin() * down.sin(),
+        ];
+        [normal.map(|v| v * 0.75), normal]
+    })?;
+    let wall = sheet(1, |x, y| {
+        [[x * 60.0 - 30.0, 12.0 - y * 12.0, -1.0], [0.0, 0.0, 1.0]]
+    })?;
+    let floor = sheet(1, |x, y| {
+        [[x * 60.0 - 30.0, 0.0, y * 61.0 - 1.0], [0.0, 1.0, 0.0]]
+    })?;
+    let ids = [ball, wall, floor].map(|model| scene.renderer_mut().add_model(&model));
+    let [ball, wall, floor] = ids;
+    let (ball, wall, floor) = (ball?, wall?, floor?);
+    let mut env = Environment::default();
+    env.sun.direction = [0.55, 0.65, 0.6];
+    let views = [
+        ("", [1.6, 1.9, 4.6], [0.1, 1.0, 0.0], 0.75),
+        ("_near", [1.8, 1.4, -0.5], [1.75, 1.38, -1.0], 0.9),
+        ("_far", [-14.0, 5.0, 30.0], [2.0, 2.0, -1.0], 0.8),
+    ];
+    for ready_made in READY_MADE.iter().filter(|made| !made.files.is_empty()) {
+        if !wanted(ready_made.name) {
+            continue;
+        }
+        let (graph, _, _) = wear(scene, &ready(ready_made.name)?)?;
+        let dress = [Dress {
+            material: None,
+            graph,
+            values: &[],
+        }];
+        let placed = [
+            (ball, [0.0, 0.75, 0.6]),
+            (wall, [0.0; 3]),
+            (floor, [0.0; 3]),
+        ];
+        let placed = placed.map(|(model, at)| Placed {
+            dresses: &dress,
+            ..Placed::new(model, place(at))
+        });
+        for (name, eye, target, fov) in views {
+            let mut frame = Frame::new(Camera::look_at(eye, target, fov), env);
+            frame.models = &placed;
+            let (wide, high) = (960, 720);
+            // It is plain until its shader is made, beside the drawing.
+            scene.capture(&frame, wide, high)?;
+            while scene.renderer().graph_state(graph) == Some(GraphState::Compiling) {
+                std::thread::sleep(Duration::from_millis(20));
+                scene.capture(&frame, wide, high)?;
+            }
+            let state = scene.renderer().graph_state(graph);
+            if state != Some(GraphState::Ready) {
+                return Err(format!("{}: {state:?}", ready_made.name).into());
+            }
+            let image = scene.capture(&frame, wide, high)?;
+            let png = mediaio::png::export_rgba_png_bytes(wide, high, &image.rgba)?;
+            std::fs::write(folder.join(format!("{}{name}.png", ready_made.name)), png)?;
+        }
+        scene.renderer_mut().remove_graph(graph);
+    }
+    Ok(())
 }
 
 fn save(
@@ -183,6 +271,12 @@ fn save(
 fn main() -> Result<(), Box<dyn Error>> {
     let mut only: Vec<String> = std::env::args().skip(1).collect();
     let mut folder = None;
+    let mut seen = None;
+    if only.first().is_some_and(|word| word == "--surfaces") {
+        let to = only.get(1).ok_or("--surfaces needs a folder")?;
+        seen = Some(PathBuf::from(to));
+        only.drain(..2);
+    }
     if only.first().is_some_and(|word| word == "--pictures") {
         let to = only.get(1).ok_or("--pictures needs a folder")?;
         folder = Some(PathBuf::from(to));
@@ -194,6 +288,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let name = scene.renderer().context().adapter_info.name.clone();
     gpu::require_named_adapter(&name)?;
     println!("{name}");
+    if let Some(folder) = seen {
+        return surfaces(&mut scene, &folder, wanted);
+    }
     // It is larger than the picture, which shows nothing else.
     let wall = sheet(32, |x, y| {
         [[x * 16.0 - 8.0, 5.0 - y * 10.0, 0.0], [0.0, 0.0, 1.0]]

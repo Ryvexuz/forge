@@ -390,12 +390,12 @@ after it:
 point X Y Z [width W] [roll DEGREES]
 point X Y Z corner [width W] [roll DEGREES]
 point X Y Z in X Y Z out X Y Z [width W] [roll DEGREES]
-road follow [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
-road shape FADE [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
-road free [texture TEXTURE] [normal TEXTURE] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road follow [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [material MATERIAL] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road shape FADE [wider M] [paint LAYER] [texture TEXTURE] [normal TEXTURE] [material MATERIAL] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
+road free [texture TEXTURE] [normal TEXTURE] [material MATERIAL] [tile ACROSS ALONG] [color R G B] [roughness R] [thick T] [friction F]
 road shape FADE [wider M] [paint LAYER] bare
 along (model ASSET | copy-of PREFAB) every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] [bend] [not-solid]
-along model ASSET every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] bend solid-box
+along model ASSET [material MATERIAL] every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S] [fit] [ground] [upright] bend solid-box
 ```
 
 | Line | What to know |
@@ -404,6 +404,7 @@ along model ASSET every METRES [gaps A B] [side M] [up M] [turn DEGREES] [size S
 | `road` | One for each path. `follow` lies on the ground, wherever that is, and the heights of the points do not matter. `shape` brings the ground to the height of the path, and back to its own within FADE metres beside it. `free` leaves the ground alone, such as on a bridge, and has an underside |
 | `wider`, `paint` | So many metres on each side belong to the road for the ground. `paint` covers the ground below with one of its layers. A `bare` road is only that: a path trodden in the ground, or a flat strip to build on |
 | `tile` | Metres of the picture across and along, 0 4 without the word. 0 across is the whole width. The upper side of the picture points along the path |
+| `material` | A material for the road, or for the models along the path. It takes the place of the pictures, the colour and the roughness, also of what the models have of their own, and says what they are like to touch. It is laid in the world, so its pieces fit, but stones and boards do not turn with a bend |
 | `thick` | How far the sides go down, 0.2 metres without the word. `roughness` is 0.9, `friction` 0.5 |
 | `along` | The same thing over and over, up to 16 lines for each path. -Z points along the path, and `turn` turns that. `side` is to the right, `gaps` keep the beginning and the end free. `fit` changes the distance a little, so that the last one is at the end of the path |
 | `ground`, `upright` | Stands on the ground instead of the path, and does not lean on slopes |
@@ -520,11 +521,16 @@ that shadows show what is in them and bright windows what is behind them. What a
 ## Ground
 
 Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
-Up to 8 `layer NAME [tile METRES] [color R G B] [roughness R] [texture ASSET] [normal ASSET]` lines
+Up to 8 `layer NAME [tile METRES] [color R G B] [roughness R] [texture ASSET] [normal ASSET] [material ASSET]` lines
 say what the ground is made of. `mix COLUMNS ROWS` is a second grid, which may be finer or coarser
 than the heights. Its `mix-row` lines hold two hexadecimal digits for every layer at every point, in
 the order of the `layer` lines. They add up to 255. Without `mix` the first layer covers everything,
 and without layers the game chooses a look by `surface`.
+
+`material` is a [material of nodes](../../../platform/materials/docs/MATERIALS.md#on-the-ground) with a node
+`surface`. The layer has its pictures, their size and its roughness, and does not repeat. `color` is multiplied
+with it, and where two such layers mix, the higher parts of one stand out of the other, as stones out of
+sand. Its grip, sounds and dust count where the layer has none.
 
 A `layer` line can go on with what the ground is like to touch:
 `[friction F] [bounce B] [grip G] [step SOUND] [hit SOUND] [dust EFFECT]`. `friction` is 0.5 and

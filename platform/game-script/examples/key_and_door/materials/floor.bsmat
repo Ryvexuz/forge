@@ -1,0 +1,14 @@
+{
+  "format": "material",
+  "version": 1,
+  "of": "paving.bsmat",
+  "values": {
+    "scale": 1.6,
+    "dirt": 0.75,
+    "tint": [
+      0.95,
+      0.9,
+      0.82
+    ]
+  }
+}

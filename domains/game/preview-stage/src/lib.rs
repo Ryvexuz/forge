@@ -209,7 +209,7 @@ impl PreviewStage {
             if self.ground.as_ref() != scene.ground {
                 // Such ground has no pictures of its own.
                 self.show
-                    .set_ground(scene.ground, |_| None, &mut self.renderer)?;
+                    .set_ground(scene.ground, |_| None, |_| None, &mut self.renderer)?;
                 self.ground = scene.ground.cloned();
             }
             let models = scene.figure.iter().map(|figure| ShownModel {

@@ -130,6 +130,8 @@ pub struct World {
     /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
     pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
     pub(crate) covers: Covers,
+    /// How well tyres hold on what is not ground, where that is not by its friction.
+    pub(crate) grips: HashMap<Id, f32>,
     pub(crate) characters: BTreeMap<Id, Character>,
     pub(crate) vehicles: BTreeMap<Id, Vehicle>,
     pub(crate) joints: BTreeMap<u64, Joint>,
@@ -195,6 +197,7 @@ impl World {
             owners: HashMap::new(),
             grounds: BTreeMap::new(),
             covers: Covers::new(),
+            grips: HashMap::new(),
             characters: BTreeMap::new(),
             vehicles: BTreeMap::new(),
             joints: BTreeMap::new(),
@@ -743,6 +746,17 @@ impl World {
         let body = self.dynamic(id)?;
         body.set_linear_damping(linear);
         body.set_angular_damping(angular);
+        Ok(())
+    }
+
+    /// Sets how well tyres hold on a body, 1 as on a dry road, or by its friction again. This is by
+    /// its name: it stays when the body is removed, until it is taken back.
+    pub fn set_grip(&mut self, id: Id, grip: Option<f32>) -> Result<(), Error> {
+        match grip {
+            Some(grip) if grip.is_finite() && grip >= 0.0 => self.grips.insert(id, grip),
+            Some(_) => return Err(Error::Invalid("grip")),
+            None => self.grips.remove(&id),
+        };
         Ok(())
     }
 

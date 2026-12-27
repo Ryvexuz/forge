@@ -483,6 +483,10 @@ pub struct GroundLayer {
     pub texture: Option<String>,
     /// Normal map from the asset table.
     pub normal: Option<String>,
+    /// Material of nodes from the asset table whose pictures it has in the place of these two, laid
+    /// as they are there, with its roughness. What it is like to touch counts where the layer says
+    /// nothing itself.
+    pub material: Option<String>,
     pub tile: f32,
     /// Linear RGB, multiplied with the texture.
     pub color: [f32; 3],
@@ -518,6 +522,7 @@ impl GroundLayer {
             name: name.into(),
             texture: None,
             normal: None,
+            material: None,
             tile: 4.0,
             color: [1.0; 3],
             roughness: 0.9,

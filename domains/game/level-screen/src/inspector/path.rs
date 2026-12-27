@@ -391,6 +391,17 @@ pub(super) fn road(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             }
         },
     );
+    work.file(
+        rows,
+        "Material",
+        AssetKind::Material,
+        |c| road_of(c)?.surface.as_ref()?.material.as_ref(),
+        |parts, asset| {
+            if let Some(surface) = surface(parts) {
+                surface.material = asset;
+            }
+        },
+    );
     // Zero is the whole width of the road.
     work.number(rows, "Picture across", length(), Some(0.0), |c| {
         Some(&mut surface(c)?.tile[0])
@@ -470,6 +481,17 @@ fn one_row(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, index: usize) {
             |parts, asset| {
                 if let (Some(row), Some(asset)) = (row(parts, index), asset) {
                     row.what = InRow::Model(asset);
+                }
+            },
+        );
+        work.file(
+            rows,
+            "Material",
+            AssetKind::Material,
+            |c| c.path.as_ref()?.rows.get(index)?.material.as_ref(),
+            |parts, asset| {
+                if let Some(row) = row(parts, index) {
+                    row.material = asset;
                 }
             },
         );

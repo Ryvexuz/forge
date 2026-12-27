@@ -47,6 +47,8 @@ pub struct LaidThing {
     pub at: Transform,
     /// The name of its model, from the asset table or from [`ShownPaths::models`].
     pub model: Option<String>,
+    /// Its materials, as [`live_link::level_document::Model::materials`].
+    pub materials: BTreeMap<String, String>,
     pub light: Option<Light>,
 }
 
@@ -221,6 +223,9 @@ impl Cause {
                 id: entity.id,
                 at: place_of(&entities, entity),
                 model: (entity.components.model.as_ref()).map(|model| model.asset.clone()),
+                materials: (entity.components.model.as_ref())
+                    .map(|model| model.materials.clone())
+                    .unwrap_or_default(),
                 light: entity.components.light.clone(),
             })
             .collect();

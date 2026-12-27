@@ -96,7 +96,7 @@ pub use laid::{LaidThing, PathInLevel, PathPreview, PathScene, ShownPaths};
 pub use languages::{LanguageChoice, Languages, WORDS_ENDING, WORDS_FOLDER};
 pub use look::{SCENE_MATERIAL, SceneDress, materials_named, scene_looks};
 pub use looks::{GpuTime, Looks, smoothing};
-pub use materials::{LoadedMaterial, ShownDress, Wardrobe};
+pub use materials::{GroundPicture, LaidMaterial, LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
 pub use models::{

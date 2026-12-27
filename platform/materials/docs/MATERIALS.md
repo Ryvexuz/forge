@@ -33,6 +33,15 @@ place `at` where its box stands. `notes` are frames with words around some boxes
 | `unlit` | false | No light falls on it, and it shows its colour as it is |
 | `reach` | 1 | Metres that the offset moves anything at most. It is not moved further. Larger ones cost shadows and make models count as in view that are not |
 
+## Touch
+
+`"touch": { "grip": 0.9, "step": "sounds/step_stone.wav", "hit": "sounds/hit_stone.wav", "dust": "effects/dust_stone.bsfx" }`
+says what the surface is like for whoever steps on it, hits it or drives over it. All of it can be left out. `grip` is how
+well tyres hold, 1 as on a dry road, and goes by the friction of the collider without it. The physics follow it. The game
+plays none of the rest by itself: a script finds it as `material` where a ray, a blow or a wheel meets the thing
+([Ground](../../game-script/README.md#ground)). How hard it is to slide on it and how far it throws back belongs to the
+collider. A thing with several materials is like the one of its whole model, or else like the first.
+
 ## Parameters and instances
 
 A parameter is a `number`, a `color`, a `vector` or a `picture`. Pictures say how they are read: `"as"` is `color`,
@@ -54,6 +63,34 @@ material of that name. A level can have both; see [LEVEL2.md](../../../core/live
 with `entity:set_material`, and change parameters for one thing with `entity:set_material_value`, at once or over some
 seconds. A cutscene has them as values that begin with `material.`, such as `material.rust`. What the server's scripts do,
 all players see, and saved games keep it.
+
+## On the ground
+
+A `layer` of the ground can wear a material with a node `surface`: `layer Path material gravel`. The ground has a shader of
+its own for up to eight layers, so it takes only the first of these nodes with its pictures, `size`, `cells`, `scale`, `turn`
+and `strength`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, and `touch`
+counts. The nodes behind it, such as those for dirt, do not.
+
+## Surfaces from pictures
+
+The node `surface` reads three pictures at once: colour, relief, and one with occlusion in red, roughness in green and height
+in blue. It lays them from three sides of the world, so the model needs no coordinates, and most places need only one side.
+Its picture stands upright on walls, and its top is towards -Z on what lies.
+
+What repeats is seen at once, so nothing does:
+
+- `loose`, for concrete, soil or bark, lays patches of the picture beside each other, each from another place in it, and
+  blends them in a narrow seam (hex tiling, Mikkelsen 2022).
+- `tiles`, `bricks` (each second row by half a piece), `boards` (each row by chance) and `roof` (as bricks, with rows that go
+  up the slope) take pictures of a plain grid with `cells` pieces across and up, and pick another piece for each place.
+  That needs one look at each picture. The joints have to lie on the edges of the pieces and be alike.
+
+With `moves` at 1 the surface goes along with its thing, as on a door or a crate that somebody pushes. Otherwise it goes on
+from one thing to the next, as on walls that stand side by side.
+
+`piece` is another number from 0 to 1 for each of them and `broad` one for patches of some metres, to make some brighter than
+others. `height` is for dirt, which lies low, and wear, which does not. Where the relief is too small to be seen it makes the
+surface rougher instead, so that it does not sparkle.
 
 ## Nodes
 
@@ -92,6 +129,7 @@ colour that goes into a number is its red.
 | `relief` | Relief | A normal from a normal map |
 | `triplanar` | Picture from Three Sides | A picture that needs no coordinates, because it comes from the directions of the world |
 | `triplanar_relief` | Relief from Three Sides | A normal from a normal map that needs no coordinates |
+| `surface` | Surface from Pictures | Colour, relief, occlusion, roughness and height at once, from three sides and never the same twice |
 | `flipbook` | Flipbook | One after the other of the small pictures that a large one is made of |
 
 ### Patterns
@@ -205,10 +243,33 @@ Numbers change without another shader, so the preview, the level and a running g
 - An offset does not turn the normals. A `bump` or the normal of a wave has to say that, as in `water.bsmat`.
 - "Place of the Thing" is the origin of the part of a model that it is on.
 - On something with a skeleton, `position` in the model is the place after the pose.
-- Ground, plants and grass cannot wear one yet, and in the far pictures of a large world things have their own materials.
+- Plants and grass cannot wear one, the ground only wears [surfaces](#on-the-ground), and in the far pictures of a large world things have their own materials.
 - There is no refraction, clear coat, cloth or light through leaves in nodes. A model's own material can have these.
 - Nodes cannot be collected into a node of one's own.
 
 ## Ready-made materials
 
-`READY_MADE` has `rusty_metal`, `wet_stone`, `pulsing_lines`, `water`, `dissolve`, `snowed_on`, `hologram` and `lava`. None needs a picture.
+`READY_MADE` has `rusty_metal`, `wet_stone`, `pulsing_lines`, `water`, `dissolve`, `snowed_on`, `hologram` and `lava`, which
+need no picture, and twelve surfaces to build with: `stones`, `paving`, `concrete`, `plaster`, `bricks`, `planks`, `bark`, `soil`,
+`moss`, `metal`, `roof` and `gravel`. **Start From** puts their pictures, sounds and dust beside the new file.
+
+Everything in them is made by scripts in [ready/](../ready): [make_pictures.py](../ready/make_pictures.py) draws the pictures,
+1024 by 1024 texels for one to 2.4 metres, [make_sounds.py](../ready/make_sounds.py) makes the sounds and
+[make_materials.py](../ready/make_materials.py) writes the files. They all have the same parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `tint` | What the colour is multiplied with. For `metal` the colour of the paint |
+| `scale` | How much larger everything on it is |
+| `relief` | How deep it looks |
+| `dirt`, `dirt_color` | Dirt in hollows and in patches, and most where the model is painted less **red** |
+| `wear` | Lighter edges, where the model is painted less **green** |
+| `moves` | 1 for things that move |
+| `turn` | 1 for a quarter turn: boards that stand. Only for those with pieces |
+| `foot`, `floor` | So many metres of dirt above a floor at this height, for what stands |
+
+A material does not know what stands beside it. Where things meet and where they stick out is painted on the points of the
+model: white is neither, red 0 is a corner full of dirt, and green 0 an edge that everybody touches. For levels that are written by a script,
+[building.py](../ready/building.py) makes boxes with round, worn edges that are painted like this, and copies materials with their
+files into a project. The examples [key_and_door](../../game-script/examples/key_and_door/make_models.py) and
+[night_watch](../../../domains/game/game-runtime/examples/night_watch/make_yard.py) are built with it.
