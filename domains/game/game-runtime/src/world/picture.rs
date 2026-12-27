@@ -8,17 +8,18 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::{Camera, Fog, LightKind, Look, Mist, Sky, Sun};
+use live_link::level_document::{Body, Camera, Collider, Fog, LightKind, Look, Mist, Sky, Sun};
 use vfx::Running;
 
 use super::decals::{ShownDecal, ShownTrack, hung};
 use super::effects::LoadedEffect;
+use super::entities::Entity;
 use super::game::Game;
 use super::look::lit;
 use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
 use super::state::{World, forward};
-use gpu::scene::Paint;
+use gpu::scene::{Paint, Press};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -29,6 +30,18 @@ pub struct View {
     pub fov_y: f32,
     pub near: f32,
     pub far: f32,
+}
+
+/// What a picture is seen through. Where it is something else than for the picture before, there is a cut
+/// between the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lens {
+    /// Levels that were there before this one.
+    level: u32,
+    /// `None` for a look at a level that has no camera.
+    camera: Option<EntityId>,
+    /// How often the camera was somewhere else at once.
+    leaps: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +130,9 @@ pub struct ShownEffect<'a> {
 #[derive(Clone, Debug)]
 pub struct Picture<'a> {
     pub view: View,
+    /// What it is seen through, and before that what the view comes from as long as it goes over from
+    /// one to the other.
+    pub lenses: [Lens; 2],
     pub sky: &'a Sky,
     pub sun: Option<&'a Sun>,
     pub fog: Option<&'a Fog>,
@@ -136,6 +152,8 @@ pub struct Picture<'a> {
     /// What wheels and feet leave behind.
     pub tracks: Vec<ShownTrack<'a>>,
     pub finishing: Finishing,
+    /// What pushes over the grass it stands on.
+    pub presses: Vec<Press>,
 }
 
 /// From a place, along the way it faces, with a usual lens.
@@ -220,21 +238,69 @@ impl World {
         parts.filter(|&id| self.animation(id).is_none()).collect()
     }
 
+    /// The bottoms of all that moves by itself or falls, and of wheels, as far away as grass gives way.
+    fn presses(&self, part: f32, eye: Vec3) -> Vec<Press> {
+        const REACH_M: f32 = 32.0;
+        let terrain = self.level.document.terrain.as_ref();
+        if terrain.is_none_or(|terrain| terrain.plants.is_empty()) {
+            return Vec::new();
+        }
+        let all = self.entities.iter().flat_map(|(id, thing)| {
+            let at = thing.drawn(part);
+            let away = at.translation - eye;
+            if away.x.hypot(away.z) > REACH_M || self.is_hidden(id) {
+                return Vec::new();
+            }
+            if let Some(wheel) = &thing.components.wheel {
+                let size = at.scale.y.abs().max(at.scale.z.abs());
+                let down = Vec3::Y * (wheel.radius * size);
+                return vec![(at.translation - down, 0.5 * wheel.radius * size)];
+            }
+            let collider = thing.components.collider.as_ref();
+            let moves =
+                |c: &&Collider| matches!(c.body, Body::Dynamic { .. } | Body::Character { .. });
+            (collider.filter(moves)).map_or_else(Vec::new, |c| self.underside(c, at))
+        });
+        all.map(|(at, radius)| Press {
+            at: at.to_array(),
+            radius,
+        })
+        .collect()
+    }
+
     /// Where the picture is taken from: the camera of a cutscene, or that of the game.
     /// `part` is how far it is on the way from the step before to the last one.
     pub(super) fn view(&self, part: f32) -> View {
-        let own = self.own_view(part);
+        self.view_through(part).0
+    }
+
+    /// The same, with [`Picture::lenses`].
+    fn view_through(&self, part: f32) -> (View, [Lens; 2]) {
+        let (own, camera) = self.own_view(part);
+        let own = (own, self.lens(camera));
         let Some(scene) = self.sequences.view(part) else {
-            return own;
+            return (own.0, [own.1; 2]);
         };
         let of = |camera: Option<EntityId>| {
-            let shown = camera.and_then(|id| self.view_of(id, part, &own));
-            shown.unwrap_or(own)
+            let shown = camera.and_then(|id| Some((self.view_of(id, part, &own.0)?, id)));
+            shown.map_or(own, |(view, id)| (view, self.lens(Some(id))))
         };
-        let now = of(scene.camera);
+        let (now, lens) = of(scene.camera);
         match scene.from {
-            Some((before, share)) => of(before).mixed(&now, share),
-            None => now,
+            Some((before, share)) => {
+                let (before, from) = of(before);
+                (before.mixed(&now, share), [from, lens])
+            }
+            None => (now, [lens; 2]),
+        }
+    }
+
+    fn lens(&self, camera: Option<EntityId>) -> Lens {
+        let thing = camera.and_then(|id| self.entities.get(id));
+        Lens {
+            level: self.entered(),
+            camera,
+            leaps: thing.map_or(0, Entity::leaps),
         }
     }
 
@@ -256,18 +322,19 @@ impl World {
         })
     }
 
-    /// The camera that is marked active, else the first one.
-    fn own_view(&self, part: f32) -> View {
-        let mut view: Option<(bool, View)> = None;
-        for (_, thing) in self.entities.iter() {
+    /// The camera that is marked active, else the first one, and which that is.
+    fn own_view(&self, part: f32) -> (View, Option<EntityId>) {
+        let mut view: Option<(bool, (View, Option<EntityId>))> = None;
+        for (id, thing) in self.entities.iter() {
             if let Some(camera) = &thing.components.camera
                 && view.is_none_or(|(active, _)| camera.active && !active)
             {
-                view = Some((camera.active, seen_by(camera, thing.drawn(part))));
+                let seen = seen_by(camera, thing.drawn(part));
+                view = Some((camera.active, (seen, Some(id))));
             }
         }
         let size = self.level.document.world.size;
-        view.map_or_else(|| overview(size), |(_, view)| view)
+        view.map_or_else(|| (overview(size), None), |(_, view)| view)
     }
 }
 
@@ -369,8 +436,10 @@ impl Game {
             (!world.is_hidden(entity)).then(|| thing.drawn(part))
         });
         decals.append(&mut hanging);
+        let (view, lenses) = world.view_through(part);
         Picture {
-            view: self.view(),
+            view,
+            lenses,
             sky: &settings.sky,
             sun: settings.sun.as_ref(),
             fog: settings.fog.as_ref(),
@@ -384,6 +453,7 @@ impl Game {
             decals,
             tracks,
             finishing: world.sight.now(),
+            presses: world.presses(part, view.eye),
         }
     }
 }

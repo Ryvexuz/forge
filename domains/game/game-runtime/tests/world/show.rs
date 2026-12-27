@@ -1,5 +1,6 @@
 //! What a frame describes, how it looks and how it sounds.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -224,6 +225,9 @@ fn the_gpu_draws_the_example() {
         let format = capture.format();
         let image = show
             .frame(&picture, 0.0, |frame| {
+                // Every one has a name of its own by which the renderer follows it.
+                let keys: BTreeSet<u64> = frame.models.iter().map(|model| model.key).collect();
+                assert!(keys.len() == picture.models.len() && !keys.contains(&0));
                 capture.capture_with(frame, width, height, |image, size| {
                     overlay.draw(game, &ctx, format, image, size)
                 })

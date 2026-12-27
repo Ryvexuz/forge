@@ -27,6 +27,7 @@ world
   sky-horizon 0.4 0.5 0.6
   sky-ambient 0.25
   sky-texture dusk
+  sky-air 2 density 0.5 clouds 0.75 clouds-from 900 clouds-high 2000 above 250 stars 0.5 land 0.25 0.5 0.125
   bounce 0.75
   mirrors 0.5
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
@@ -1273,6 +1274,16 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             roles: [("Guard".to_owned(), 1)].into(),
             ..Sequence::new("intro.bsseq")
         }),
+        path: Some(Path {
+            closed: true,
+            points: [[0.0; 3], [5.0, 0.0, 0.0], [5.0, 0.0, 5.0]]
+                .map(PathPoint::new)
+                .into(),
+            road: Some(Road::new(Lies::Follow)),
+            rows: vec![PathRow::new(InRow::Model("door.glb".into()), 2.0)],
+            ..Path::default()
+        }),
+        rides: Some(Rides::new(1, 3.0)),
         spawn: Some("player".into()),
         mind: Some("guard.bsmind".into()),
         senses: Some(Senses::default()),

@@ -382,6 +382,11 @@ pub trait GameHost {
     fn set_quality(&mut self, _level: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Chooses how edges get smooth on this computer: `temporal` or `samples`. With `None` the quality
+    /// says it.
+    fn set_smoothing(&mut self, _way: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
     /// How many milliseconds the graphics card may take for a picture before it gets fewer pixels.
     /// `None` is no limit.
     fn set_gpu_time(&mut self, _ms: Option<f64>) -> Result<(), String> {
@@ -593,6 +598,12 @@ pub trait GameHost {
 
     /// Cutscenes, for `entity:play_sequence`. A game without them answers `None`.
     fn sequences(&mut self) -> Option<&mut dyn crate::SequenceHost> {
+        None
+    }
+
+    /// Paths and what moves along them, for `entity:path_at` and `entity:ride`. A game without them
+    /// answers `None`.
+    fn paths(&mut self) -> Option<&mut dyn crate::PathHost> {
         None
     }
 

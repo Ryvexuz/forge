@@ -1,0 +1,16 @@
+[package]
+name = "picture-blocks"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Pictures as graphics cards keep them: compressed in blocks, with all smaller sizes, and kept on the disk."
+
+[dependencies]
+ctt-bc7f = { workspace = true }
+
+[dev-dependencies]
+mediaio = { path = "../mediaio" }
+
+[lints]
+workspace = true

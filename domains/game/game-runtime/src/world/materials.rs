@@ -156,7 +156,7 @@ struct Known {
 /// For each picture of a material what it was made of, and what the graphics card has.
 type Given = Vec<(Option<Weak<scene::Picture>>, Option<GraphPicture>)>;
 /// By the name of the asset, and whether they are colours.
-type Pictures = BTreeMap<(String, bool), (Weak<scene::Picture>, GraphPicture)>;
+type Pictures = BTreeMap<(String, As), (Weak<scene::Picture>, GraphPicture)>;
 
 /// The materials that the renderer has.
 #[derive(Default)]
@@ -221,7 +221,7 @@ impl Wardrobe {
                 given.push((None, None));
                 continue;
             };
-            let key = (file.clone(), of.shows == As::Color);
+            let key = (file.clone(), of.kept());
             let found = picture(file);
             if let Some(found) = found {
                 let same =
@@ -229,7 +229,7 @@ impl Wardrobe {
                 if let Some(known) = kept.remove(&key).filter(same) {
                     self.pictures.insert(key.clone(), known);
                 } else if !self.pictures.get(&key).is_some_and(same) {
-                    match renderer.loader().graph_picture(found, of.shows) {
+                    match renderer.loader().graph_picture(found, of.kept()) {
                         Ok(made) => {
                             let made = (Arc::downgrade(found), made);
                             self.pictures.insert(key.clone(), made);

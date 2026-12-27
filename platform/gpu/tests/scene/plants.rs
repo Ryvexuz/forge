@@ -2,8 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Meadow, Model, ModelId, Placed, Quality, Rows, Stand, StandCopy, StandLevel,
-    StandPatch,
+    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Placed, Press, Quality, Rows, Smoothing,
+    Stand, StandCopy, StandLevel, StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -584,6 +584,341 @@ fn grass_comes_in_patches_and_thins_with_distance() {
         poor.push(scene.renderer_mut().stats().blades);
     }
     assert_eq!(poor, [2560, counts[2].min(2560), 0]);
+}
+
+/// Black grass on white ground, seen from above. Between the blades it is as dark as leaves make it that stand
+/// upright and face all ways.
+#[test]
+fn grass_takes_light_from_the_ground_below_it() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let layers = [GroundLayer {
+        tint: [0.7; 3],
+        roughness: 1.0,
+        ..GroundLayer::default()
+    }];
+    let ground = Ground {
+        center: [0.0; 3],
+        size: [64.0; 2],
+        columns: 65,
+        rows: 65,
+        heights: &[0.0; 65 * 65],
+        layers: &layers,
+        mix: None,
+    };
+    let ground = scene.renderer_mut().add_ground(&ground).expect("ground");
+    let height = 0.4_f32;
+    let blades: Vec<Blade> = (0..80 * 160)
+        .map(|i| Blade {
+            root: [
+                -16.0 + 0.2 * (i % 80) as f32,
+                0.0,
+                -16.0 + 0.2 * (i / 80) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height,
+            lean: 0.0,
+            color: [0.0; 3],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 0.0).unwrap();
+    // Four blades on each of 25 roots a square metre.
+    let leaf = 25.0 * 2.0 * (0.0024 + 0.009 * height) * height * 0.7 * 3.55;
+    let light: [f32; 256] = std::array::from_fn(|value| super::bounce::light_of(value as f32));
+    let up = 0.5_f32;
+    let sun = [(1.0 - up * up).sqrt(), up, 0.0];
+    let slant = (1.0 - up * up).sqrt() / up * 2.0 / PI;
+    for (env, expected) in [
+        (sunny(sun, 1.0), (-leaf * slant).exp()),
+        (uniform(0.5), (-leaf * 0.9).exp()),
+    ] {
+        let mut below = |x: f32| {
+            let frame = Frame {
+                meadows: &[&meadow],
+                grounds: &[ground],
+                ..Frame::new(overhead(x, 0.0, 6.0), env)
+            };
+            let image = scene.capture(&frame, 256, 256).expect("capture");
+            let mut all: Vec<f32> = image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| light[usize::from(p[1])])
+                .collect();
+            all.sort_by(f32::total_cmp);
+            // Neither blades nor their edges.
+            all[all.len() * 3 / 4]
+        };
+        let (under, open) = (below(-7.0), below(7.0));
+        let left = under / open;
+        println!("{leaf:.2} of leaf leaves {left:.3}, and {expected:.3} by the sum");
+        assert!((left - expected).abs() < 0.05, "{left} {expected}");
+    }
+}
+
+#[test]
+fn grass_gives_way_and_gets_up_again() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let blades: Vec<Blade> = (0..60 * 60)
+        .map(|i| Blade {
+            root: [
+                -3.0 + 0.1 * (i % 60) as f32,
+                0.0,
+                -3.0 + 0.1 * (i / 60) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.0,
+            color: [0.1, 0.6, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 0.0).unwrap();
+    let mut look = |seconds: f32, presses: &[Press]| {
+        let frame = Frame {
+            time: seconds,
+            presses,
+            meadows: &[&meadow],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 0.25, 6.0], [0.0, 0.25, 0.0]), day())
+        };
+        shot(&mut scene, &frame)
+    };
+    // How much of the upper part of the grass there is in columns of the picture. All of it stands in a row
+    // from the camera to the back, so it takes a path to see through.
+    let upper = |image: &CapturedImage, columns: std::ops::Range<u32>| {
+        let rows = image.height * 5 / 12..image.height / 2;
+        let all = rows.flat_map(|y| columns.clone().map(move |x| (x, y)));
+        let all: Vec<f32> = all
+            .map(|(x, y)| f32::from(cover(image, x, y)) / 255.0)
+            .collect();
+        all.iter().sum::<f32>() / all.len() as f32
+    };
+    let before = look(0.0, &[]);
+    // Somebody walks from the back to the front.
+    let mut after = None;
+    for step in 0..=60 {
+        let press = Press {
+            at: [0.0, 0.0, -3.0 + 0.1 * step as f32],
+            radius: 0.35,
+        };
+        after = Some(look(0.05 * step as f32, &[press]));
+    }
+    let after = after.unwrap();
+    let (w, middle) = (before.width, before.width / 2);
+    let (path, beside) = (middle - w / 60..middle + w / 60, w / 8..w / 4);
+    let [had, has] = [&before, &after].map(|image| upper(image, path.clone()));
+    println!("on the path {has:.2} of what was {had:.2}");
+    assert!(had > 0.2 && has < 0.35 * had, "{had} {has}");
+    let [had, has] = [&before, &after].map(|image| upper(image, beside.clone()));
+    assert!((has / had - 1.0).abs() < 0.05, "{had} {has}");
+    // It stands as before, and stays so when the clock begins again.
+    assert_eq!(look(20.0, &[]), look(21.0, &[]));
+    assert_eq!(look(20.0, &[]), before);
+    assert_eq!(look(0.0, &[]), before);
+    // Something that floats over the grass leaves it as it is.
+    let over = Press {
+        at: [0.0, 1.0, 0.0],
+        radius: 1.0,
+    };
+    assert_eq!(look(1.0, &[over]), before);
+}
+
+#[test]
+fn small_plants_give_way_and_trees_do_not() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree("");
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let bounds = model.bounds();
+    let mut look = |size: f32, press: Option<Press>| {
+        let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, size))], bounds).unwrap();
+        let stand = Stand {
+            patch: &patch,
+            levels: &always(id),
+            flat: None,
+            reach: 100.0,
+            shadows: false,
+        };
+        let away = 6.0 * size;
+        let frame = Frame {
+            presses: press.as_slice(),
+            stands: &[stand],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, size, away], [0.0, size, 0.0]), day())
+        };
+        let image = shot(&mut scene, &frame);
+        // Where its middle is in the picture, right and up from that of the picture, in pixels.
+        let (w, h) = (image.width, image.height);
+        let spots = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+        let seen: Vec<_> = spots
+            .filter(|&(x, y)| cover(&image, x, y) > 128)
+            .map(|(x, y)| (x as f32 - 0.5 * w as f32, 0.5 * h as f32 - y as f32))
+            .collect();
+        assert!(seen.len() > 50, "{}", seen.len());
+        let sum = seen.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        [sum.0, sum.1].map(|v| v / seen.len() as f32)
+    };
+    let beside = |size: f32| Press {
+        at: [-0.3 * size, 0.0, 0.0],
+        radius: size,
+    };
+    let [stood, lies] = [None, Some(beside(0.15))].map(|press| look(0.15, press));
+    assert!(
+        lies[0] > stood[0] + 3.0 && lies[1] < stood[1] - 3.0,
+        "{stood:?} {lies:?}"
+    );
+    assert_eq!(look(1.5, None), look(1.5, Some(beside(1.5))));
+}
+
+/// Far away a root has fewer blades, which are wider by as much.
+#[test]
+fn far_grass_covers_as_much_with_fewer_blades() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(60.0)],
+        materials: vec![grey(0.0, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let light: [f32; 256] = std::array::from_fn(|value| super::bounce::light_of(value as f32));
+    let blades: Vec<Blade> = (0..6400)
+        .map(|i| Blade {
+            root: [
+                (i % 80) as f32 * 0.4 - 16.0 + 0.13 * (i % 3) as f32,
+                0.0,
+                (i / 80) as f32 * 0.4 - 16.0 + 0.11 * (i % 7) as f32,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.3 * (i as f32 * 1.7).sin(),
+            color: [0.1, 0.6, 0.1],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 1000.0, 1.0).unwrap();
+    let mut worst = 0.0_f32;
+    // Pixels of 0.01 to 0.14 metres. In a game they get that large at 170 metres.
+    for (away, sides) in [
+        (12.0_f32, &[640, 320, 160][..]),
+        (25.0, &[640, 320, 160]),
+        (45.0, &[640, 320]),
+    ] {
+        // From all sides, and from so high up that hardly any blade hides another.
+        let mut look = |side: u32| {
+            let mut share = 0.0;
+            for turn in 0..8 {
+                let (sin, cos) = (turn as f32 * 0.8).sin_cos();
+                let camera = looking([away * sin, 0.8 * away, away * cos], [0.0; 3]);
+                let frame = Frame {
+                    meadows: &[&meadow],
+                    ..Frame::new(camera, day())
+                };
+                let image = scene.capture(&frame, side, side).expect("capture");
+                let green = |p: &[u8; 4]| light[usize::from(p[1])] - light[usize::from(p[0])];
+                let all = image.rgba.as_chunks::<4>().0.iter().map(green);
+                share += all.sum::<f32>() / (8 * side * side) as f32;
+            }
+            share
+        };
+        let fine = look(1280);
+        for &side in sides {
+            let coarse = look(side);
+            println!("{away} m: {coarse:.4} with {side} pixels, {fine:.4} with 1280");
+            worst = worst.max((coarse / fine - 1.0).abs());
+        }
+    }
+    assert!(worst < 0.25, "{worst}");
+}
+
+/// A field with 100 roots on each square metre. With `PICTURES` set to a folder it is also saved there.
+#[test]
+#[ignore = "measures"]
+fn time_of_grass() {
+    let _gpu = serial();
+    let soil = Surface {
+        base_color: [0.16, 0.12, 0.07],
+        roughness: 1.0,
+        ..Surface::default()
+    };
+    let mut scene = capture(&World {
+        meshes: vec![plane(80.0)],
+        materials: vec![soil.into()],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let part = |v: f32| v.sin().mul_add(43758.547, 0.0).rem_euclid(1.0);
+    let patch = |n: i32| {
+        let blade = |i: i32| {
+            let luck = |k: f32| part((n * 14_400 + i) as f32 * 0.137 + k);
+            Blade {
+                root: [
+                    ((n % 10 - 5) * 12) as f32 + ((i % 120) as f32 + luck(1.0)) * 0.1,
+                    0.0,
+                    (-(n / 10) * 12) as f32 - ((i / 120) as f32 + luck(2.0)) * 0.1 + 6.0,
+                ],
+                yaw: luck(3.0) * 6.3,
+                height: 0.12 + 0.3 * luck(4.0),
+                lean: luck(5.0) * 2.0 - 1.0,
+                color: [0.2, 0.3, 0.07].map(|c| c * (0.55 + 0.45 * luck(6.0))),
+            }
+        };
+        Meadow::new(&(0..14_400).map(blade).collect::<Vec<_>>(), 60.0, 1.0).unwrap()
+    };
+    let meadows: Vec<Meadow> = (0..60).map(patch).collect();
+    let meadows: Vec<&Meadow> = meadows.iter().collect();
+    let mut env = Environment::default();
+    env.sun.direction = unit([0.6, 0.5, -0.5]);
+    env.sun.shadow_distance = 60.0;
+    let out = std::env::var("PICTURES").ok();
+    for (name, eye, to) in [
+        ("standing", [0.0, 1.65, 3.0], [0.0, 1.0, -5.0]),
+        ("low", [0.0, 0.5, 3.0], [1.0, 0.4, -5.0]),
+        ("down", [0.0, 1.65, 3.0], [0.0, 0.0, 1.5]),
+        ("down on nothing", [0.0, 1.65, 3.0], [0.0, 0.0, 1.5]),
+        ("standing, with time", [0.0, 1.65, 3.0], [0.0, 1.0, -5.0]),
+        ("down, with time", [0.0, 1.65, 3.0], [0.0, 0.0, 1.5]),
+    ] {
+        let camera = Camera {
+            fov_y: 1.0,
+            ..looking(eye, to)
+        };
+        let frame = Frame {
+            meadows: if name.ends_with("nothing") {
+                &[]
+            } else {
+                &meadows
+            },
+            ..Frame::new(camera, env)
+        };
+        let timed = name.ends_with("time");
+        let renderer = scene.renderer_mut();
+        renderer.set_stills(!timed);
+        renderer.set_quality(Quality {
+            smoothing: if timed {
+                Smoothing::Temporal
+            } else {
+                Smoothing::Samples
+            },
+            ..Quality::HIGH
+        });
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..40 {
+            last = Some(scene.capture(&frame, 1920, 1080).expect("render"));
+            times.extend(scene.renderer_mut().take_gpu_times());
+        }
+        times.sort_by(|a, b| a.total_ms.total_cmp(&b.total_ms));
+        let t = times[times.len() / 2];
+        println!(
+            "{name}: grown in {:.2}, solid {:.2}, of {:.2} ms",
+            t.part_ms[10], t.part_ms[11], t.total_ms
+        );
+        if let (Some(out), Some(image)) = (&out, last) {
+            let png = mediaio::export_rgba_png_bytes(image.width, image.height, &image.rgba);
+            std::fs::write(format!("{out}/grass_{name}.png"), png.unwrap()).unwrap();
+        }
+    }
 }
 
 #[test]

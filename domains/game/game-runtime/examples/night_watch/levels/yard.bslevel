@@ -418,8 +418,8 @@ asset player model "models/player.glb"
   bytes 217300
 
 asset post model "models/post.glb"
-  sha256 89aac1c1dcdc0fdad55359d00b98bbc838960bb597f7999c38f2402551c25b06
-  bytes 17652
+  sha256 1ba71dcc1bb4d370008112f8eb2452be638c7e6bfacec6220cbc6a340b61295f
+  bytes 22332
 
 asset soil material "materials/soil.bsmat"
   sha256 93489223cba600113f7654d646ed9503d6544eed29fd36563df6d1f4c376d94b
@@ -505,7 +505,7 @@ prefab post
     collider box 0.2 3 0.2 static offset 0 1.5 0
   node 2 "Lamp"
     parent 1
-    position 0 3 0
+    position 0 3.16 0
     light point 11 color 1 0.72 0.4 intensity 36 shadows
 
 prefab watchman

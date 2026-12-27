@@ -13,6 +13,7 @@ use super::breaking::BrokenState;
 use super::entities::Tie;
 use super::joints::KeptJoint;
 use super::limp::KeptLimp;
+use super::rides::KeptRide;
 use super::sequences::KeptSequence;
 use super::walk::WalkGoal;
 
@@ -58,6 +59,8 @@ pub struct Member {
     /// How it lies on the ground, or that it got up.
     pub limp: Option<KeptLimp>,
     pub sequence: Option<KeptSequence>,
+    /// Where it is on a path, or that it stopped to follow the one of the level.
+    pub ride: Option<KeptRide>,
 }
 
 impl Kept {

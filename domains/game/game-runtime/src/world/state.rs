@@ -16,11 +16,12 @@ use game_script::{
     AimHost, AnimationRequest, BreakCause, BreakEvent, BreakHost, Call, CallTarget, CarryHost,
     ClockHost, Contact, DecalHost, EffectRequest, EntityId, Event, FIRST_LOCAL_ID, GameHost,
     GraphMotion, GraphValue, JointBreak, JointHost, LevelRequest, LimpHost, LoadPoint, LogLevel,
-    LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PlantHost, PlayerId,
-    PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime, ScriptValue,
-    SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest, WarpTo, WordHost,
+    LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PathHost, PlantHost,
+    PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
+    ScriptValue, SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest,
+    WarpTo, WordHost,
 };
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 use live_link::level_document::{
     self, AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, GroundLayer,
     ResolvedEntity, Shape,
@@ -38,6 +39,7 @@ use super::effects::{self, Effects};
 use super::entities::{Entities, Entity};
 use super::far::Far;
 use super::input::{ActionState, Input};
+use super::laid::MovedPaths;
 use super::languages::Spoken;
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
@@ -56,6 +58,7 @@ use super::net::state::{Motion, MotionBody};
 use super::planted::Planted;
 use super::plants;
 use super::project::{Files, LoadedLevel};
+use super::rides::Rides;
 use super::saves::Saves;
 use super::screen::Screen;
 use super::sequences::Sequences;
@@ -92,10 +95,14 @@ pub(super) enum Moment {
 #[derive(Debug)]
 pub struct World {
     pub(super) level: Rc<LoadedLevel>,
+    /// How many levels were there before, counting each time that one started over.
+    entered: u32,
     pub(super) entities: Entities,
     pub(super) bodies: Bodies,
     pub(super) animations: Animations,
     pub(super) sequences: Sequences,
+    pub(super) rides: Rides,
+    pub(super) moved_paths: MovedPaths,
     pub(super) input: Input,
     pub(super) screen: Screen,
     pub(super) spoken: Spoken,
@@ -103,6 +110,8 @@ pub struct World {
     pub(super) sounds: Sounds,
     /// What the player has chosen, for all levels.
     pub(super) quality: Quality,
+    /// When a player has chosen one. Otherwise the quality says it.
+    pub(super) smoothing: Option<Smoothing>,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
@@ -194,15 +203,19 @@ impl World {
             files,
             crew,
             level,
+            entered: 0,
             entities: Entities::default(),
             animations: Animations::new(),
             sequences: Sequences::default(),
+            rides: Rides::default(),
+            moved_paths: MovedPaths::default(),
             input,
             screen: Screen::default(),
             spoken,
             saves,
             sounds: Sounds::new(seed),
             quality: Quality::default(),
+            smoothing: None,
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
@@ -234,6 +247,11 @@ impl World {
         Ok((world, scripts))
     }
 
+    /// How many levels were there before this one, counting each time that one started over.
+    pub(super) const fn entered(&self) -> u32 {
+        self.entered
+    }
+
     /// Particles go on by one step.
     pub(super) fn step_effects(&mut self) {
         let air = effects::air(&self.level.document.world);
@@ -243,6 +261,7 @@ impl World {
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
     pub(super) fn enter(&mut self, level: Rc<LoadedLevel>, past: Past) -> Result<Scripts, String> {
         self.party.forget_entities(past);
+        self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
         self.walk = Walk::new(&level.document, self.walk.threads());
@@ -260,6 +279,8 @@ impl World {
         self.entities = Entities::default();
         self.animations.clear();
         self.sequences.clear();
+        self.rides.clear();
+        self.moved_paths = MovedPaths::default();
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
@@ -453,6 +474,7 @@ impl World {
         }
         let joint = parts.joint.clone();
         let sequence = parts.sequence.clone();
+        let rides = parts.rides.clone();
         let model = parts.model.as_ref();
         let animation = match model.and_then(|model| model.animation.as_ref()) {
             Some(level_document::Animation::Clip(clip)) => {
@@ -502,6 +524,9 @@ impl World {
         }
         if let Some(sequence) = sequence {
             self.sequence_at_start(id, &sequence)?;
+        }
+        if let Some(rides) = rides {
+            self.ride_at_start(id, &rides);
         }
         Ok(())
     }
@@ -1037,6 +1062,7 @@ impl World {
         }
         self.walk.hash(hash);
         self.sequences.hash(hash);
+        self.rides.hash(hash);
     }
 
     fn can_break(&self, id: EntityId) -> Result<(), String> {
@@ -1092,6 +1118,7 @@ impl World {
             self.bodies.remove(id);
             self.animations.remove(&id);
             self.sequences.entity_gone(id);
+            self.rides.entity_gone(id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
             self.looks.forget(id);
@@ -1209,6 +1236,10 @@ impl GameHost for World {
         Some(self)
     }
 
+    fn paths(&mut self) -> Option<&mut dyn PathHost> {
+        Some(self)
+    }
+
     fn sequences(&mut self) -> Option<&mut dyn SequenceHost> {
         Some(self)
     }
@@ -1274,6 +1305,11 @@ impl GameHost for World {
             // For the eye only: colliders stay where the steps put them.
             self.entities.place_drawn(entity, transform, part);
             return Ok(());
+        }
+        if transform != old
+            && let Some(why) = self.stuck(entity)
+        {
+            return Err(why);
         }
         let mut changed = Vec::new();
         let mut raised = Vec::new();
@@ -1404,6 +1440,7 @@ impl GameHost for World {
         }
         let scripts = self.add(group)?;
         let scripts = scripts.into_iter().map(|(id, binding, _)| (id, binding));
+        self.say_floating(prefab);
         if everyone {
             self.stream.was_spawned(root, prefab);
         }
@@ -1606,6 +1643,11 @@ impl GameHost for World {
             let known = Quality::LEVELS.map(|(name, _)| name).join(", ");
             format!("unknown quality `{level}` (expected {known})")
         })?;
+        Ok(())
+    }
+
+    fn set_smoothing(&mut self, way: Option<&str>) -> Result<(), String> {
+        self.smoothing = way.map(looks::smoothing).transpose()?;
         Ok(())
     }
 

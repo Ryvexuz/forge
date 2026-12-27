@@ -1,0 +1,447 @@
+//! Compressed pictures on the disk, so that the next start has them at once.
+//!
+//! A picture is named by a sum of what it was made from, so one that is found is never outdated,
+//! and everything in the folder can be deleted at any time.
+
+use crate::pack::{Care, Kind, Packed, pack};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Raised whenever the same picture would be compressed in another way.
+const VERSION: u32 = 1;
+/// Bytes of pictures that wait to be compressed. They are in memory until then.
+const WAITING: usize = 256 << 20;
+/// How long nobody must have asked for a picture before work in the background goes on.
+const CALM: Duration = Duration::from_secs(2);
+/// It goes on after this time in any case, for some levels never stop loading.
+const PATIENCE: Duration = Duration::from_secs(20);
+const MARK: [u8; 4] = *b"PBLK";
+/// Mark, version, kind, width, height, whether it is good, and a sum of the rest.
+const HEAD: usize = 32;
+const ENDING: &str = "blocks";
+/// Bytes of all pictures together.
+const ROOM: u64 = 2 << 30;
+/// A picture that was used is noted once in this time, because that is a write.
+const FRESH: Duration = Duration::from_secs(24 * 3600);
+
+/// Names what a picture was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sum([u64; 2]);
+
+impl Sum {
+    /// For a picture of this size with these bytes, compressed as this kind.
+    #[must_use]
+    pub fn of(width: u32, height: u32, kind: Kind, bytes: &[u8]) -> Self {
+        let about = u64::from(width) << 32 | u64::from(height);
+        Self(mixed(bytes, [about, kind as u64]))
+    }
+}
+
+/// Any odd numbers without a pattern. These are digits of pi.
+const DIGITS: [u64; 8] = [
+    0x243f_6a88_85a3_08d3,
+    0x1319_8a2e_0370_7345,
+    0xa409_3822_299f_31d1,
+    0x082e_fa98_ec4e_6c89,
+    0x4528_21e6_38d0_1377,
+    0xbe54_66cf_34e9_0c6d,
+    0xc0ac_29b7_c97c_50dd,
+    0x3f84_d5b5_b547_0917,
+];
+
+/// Both halves of a product, which depend on every bit that goes in.
+fn folded(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// A sum of 128 bits that goes through several gigabytes in a second, for large pictures have to
+/// be looked up on every start. Products of neighbours are folded, as in wyhash. It tells pictures
+/// apart, and is no protection against somebody who looks for two with the same sum.
+fn mixed(bytes: &[u8], start: [u64; 2]) -> [u64; 2] {
+    let word = |part: &[u8]| {
+        let mut all = [0; 8];
+        all[..part.len()].copy_from_slice(part);
+        u64::from_le_bytes(all)
+    };
+    let mut lanes: [u64; 4] = std::array::from_fn(|i| start[i % 2] ^ DIGITS[i]);
+    let mut add = |words: [u64; 8]| {
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let [a, b] = [words[i * 2], words[i * 2 + 1]];
+            // The sum keeps what a factor of zero would lose.
+            *lane = folded(*lane ^ a, b ^ DIGITS[i + 4]).wrapping_add(a.rotate_left(29) ^ b);
+        }
+    };
+    let (whole, rest) = bytes.as_chunks::<64>();
+    for part in whole {
+        add(std::array::from_fn(|i| word(&part[i * 8..i * 8 + 8])));
+    }
+    let mut last = [0; 64];
+    last[..rest.len()].copy_from_slice(rest);
+    add(std::array::from_fn(|i| word(&last[i * 8..i * 8 + 8])));
+    let [a, b, c, d] = lanes;
+    let length = bytes.len() as u64;
+    let one = folded(a ^ DIGITS[0], b ^ length) ^ folded(c ^ DIGITS[1], d);
+    let two = folded(a ^ DIGITS[2], c ^ DIGITS[3]) ^ folded(b, d ^ length);
+    [
+        folded(one ^ DIGITS[5], DIGITS[6]),
+        folded(two ^ DIGITS[7], DIGITS[4]),
+    ]
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("Store");
+        out.field("places", &self.places).finish_non_exhaustive()
+    }
+}
+
+/// Something for the thread in the background. Only that one writes: while a disk is busy, each
+/// file can take a second, and nobody who loads a level should wait for it.
+enum Job {
+    Keep(Sum, Packed),
+    /// Compresses a picture, and shows the result to whoever asked for it.
+    Make(Sum, Work, Done),
+    /// Notes that this file was used.
+    Used(PathBuf),
+}
+
+type Work = Box<dyn FnOnce() -> Packed + Send>;
+type Done = Box<dyn FnOnce(Packed) + Send>;
+
+struct Waiting {
+    job: Job,
+    /// What it holds on to in memory.
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<Waiting>,
+    /// Of all that wait, and of the one that is being done.
+    bytes: usize,
+    /// Whether a thread goes through them.
+    runs: bool,
+    /// When somebody last asked for a picture.
+    asked: Option<Instant>,
+    /// Somebody waits for the end, so there is no point in waiting for a quiet moment.
+    hurry: bool,
+}
+
+/// A folder with compressed pictures. It never grows beyond 2 GB: what was not used for the longest
+/// time goes first.
+pub struct Store {
+    /// The first one that can be used is.
+    places: Vec<PathBuf>,
+    folder: OnceLock<Option<PathBuf>>,
+    room: u64,
+    /// Bytes in the folder, once that is known.
+    bytes: Mutex<Option<u64>>,
+    later: Mutex<Queue>,
+    changed: Condvar,
+}
+
+impl Store {
+    /// Uses the first of these folders that is there or can be made. Nothing is read or written
+    /// before the first picture. Without any folder, or when all of them fail, nothing is kept.
+    #[must_use]
+    pub fn new(places: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            places: places.into_iter().collect(),
+            folder: OnceLock::new(),
+            room: ROOM,
+            bytes: Mutex::new(None),
+            later: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// A compressed picture, see [`crate::pack`]. `sum` is that of its bytes.
+    ///
+    /// If it is not there yet, it is compressed quickly, while the caller waits. A thread in the
+    /// background then does it again with more care, so that the next start has the better one.
+    /// For all but small pictures, [`Self::get`] and [`Self::later`] keep nobody waiting.
+    ///
+    /// # Panics
+    /// Like [`crate::pack`].
+    #[must_use]
+    pub fn picture(
+        self: &Arc<Self>,
+        sum: Sum,
+        (width, height): (u32, u32),
+        rgba: &[u8],
+        kind: Kind,
+    ) -> Packed {
+        let packed = self.get(sum).unwrap_or_else(|| {
+            let packed = pack(width, height, rgba, kind, Care::Quick);
+            self.keep(sum, &packed);
+            packed
+        });
+        if !packed.good && !self.places.is_empty() {
+            let (bytes, rgba) = (rgba.len(), rgba.to_vec());
+            let work = move || pack(width, height, &rgba, kind, Care::Good);
+            self.later(sum, bytes, work, drop);
+        }
+        packed
+    }
+
+    /// Compresses a picture in the background, writes it down, and hands it to `done` there. `work`
+    /// does the compressing, and `bytes` is how much memory it holds on to.
+    ///
+    /// This starts once nobody has asked for a picture for two seconds, for loading a level needs
+    /// the processor and the disk itself. If too much waits already or the same picture does,
+    /// nothing happens, and the next start has to do it.
+    pub fn later(
+        self: &Arc<Self>,
+        sum: Sum,
+        bytes: usize,
+        work: impl FnOnce() -> Packed + Send + 'static,
+        done: impl FnOnce(Packed) + Send + 'static,
+    ) {
+        self.add(Job::Make(sum, Box::new(work), Box::new(done)), bytes);
+    }
+
+    /// Writes a picture down in the background. When that fails, for example because the disk is
+    /// full or read-only, it has to be made again the next time, and nothing else is lost.
+    fn keep(self: &Arc<Self>, sum: Sum, packed: &Packed) {
+        if !self.places.is_empty() {
+            self.add(Job::Keep(sum, packed.clone()), packed.bytes());
+        }
+    }
+
+    fn add(self: &Arc<Self>, job: Job, bytes: usize) {
+        let mut later = lock(&self.later);
+        if later.bytes + bytes > WAITING {
+            return;
+        }
+        if let Job::Make(new, ..) = &job {
+            let same = |it: &Waiting| matches!(&it.job, Job::Make(sum, ..) if sum == new);
+            if later.waiting.iter().any(same) {
+                return;
+            }
+        }
+        later.bytes += bytes;
+        later.waiting.push_back(Waiting { job, bytes });
+        if !later.runs {
+            let store = self.clone();
+            let thread = std::thread::Builder::new().name("pictures".into());
+            later.runs = thread.spawn(move || store.go_through()).is_ok();
+        }
+    }
+
+    /// The next job, once it is quiet.
+    fn next(&self) -> Option<Waiting> {
+        let mut later = lock(&self.later);
+        let since = Instant::now();
+        while !later.hurry && !later.waiting.is_empty() && since.elapsed() < PATIENCE {
+            let quiet = later.asked.map_or(CALM, |at| at.elapsed());
+            let rest = CALM.saturating_sub(quiet);
+            if rest.is_zero() {
+                break;
+            }
+            let woken = self.changed.wait_timeout(later, rest);
+            later = woken.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        // The program may end soon, so what is finished comes first.
+        let short = |it: &Waiting| !matches!(it.job, Job::Make(..));
+        let next = later.waiting.iter().position(short).unwrap_or(0);
+        let next = later.waiting.remove(next);
+        if next.is_none() {
+            later.runs = false;
+            self.changed.notify_all();
+        }
+        next
+    }
+
+    fn go_through(&self) {
+        while let Some(Waiting { job, bytes }) = self.next() {
+            match job {
+                Job::Keep(sum, packed) => {
+                    let _ = self.put(sum, &packed);
+                }
+                Job::Make(sum, work, done) => {
+                    let packed = work();
+                    let _ = self.put(sum, &packed);
+                    done(packed);
+                }
+                Job::Used(path) => {
+                    if let Ok(file) = OpenOptions::new().append(true).open(path) {
+                        let _ = file.set_modified(SystemTime::now());
+                    }
+                }
+            }
+            lock(&self.later).bytes -= bytes;
+        }
+    }
+
+    /// Has everything in the background done at once, and waits for it.
+    pub fn finish(&self) {
+        let mut later = lock(&self.later);
+        later.hurry = true;
+        self.changed.notify_all();
+        let done = self.changed.wait_while(later, |later| later.runs);
+        done.unwrap_or_else(PoisonError::into_inner).hurry = false;
+    }
+
+    /// Where to write. Makes the folder.
+    fn folder(&self) -> Option<&Path> {
+        let find = || self.places.iter().find(|place| ready(place)).cloned();
+        self.folder.get_or_init(find).as_deref()
+    }
+
+    /// The picture with this sum, if it is there and whole.
+    #[must_use]
+    pub fn get(self: &Arc<Self>, sum: Sum) -> Option<Packed> {
+        lock(&self.later).asked = Some(Instant::now());
+        self.places.iter().find_map(|place| {
+            let path = place.join(name(sum));
+            let bytes = fs::read(&path).ok()?;
+            let Some(packed) = read(&bytes) else {
+                // Damaged, or from another version. The next one takes its place.
+                let _ = fs::remove_file(&path);
+                return None;
+            };
+            let used = path.metadata().and_then(|about| about.modified());
+            if used.is_ok_and(|at| at.elapsed().is_ok_and(|since| since > FRESH)) {
+                self.add(Job::Used(path), 0);
+            }
+            Some(packed)
+        })
+    }
+
+    fn put(&self, sum: Sum, packed: &Packed) -> io::Result<()> {
+        let Some(folder) = self.folder() else {
+            return Ok(());
+        };
+        let path = folder.join(name(sum));
+        let mut known = lock(&self.bytes);
+        let before = known.unwrap_or_else(|| files(folder).iter().map(|(_, size, _)| size).sum());
+        let replaced = path.metadata().map_or(0, |about| about.len());
+        write(&path, packed)?;
+        let now = path.metadata().map_or(0, |about| about.len());
+        let mut bytes = (before + now).saturating_sub(replaced);
+        if bytes > self.room {
+            bytes = self.make_room(folder);
+        }
+        *known = Some(bytes);
+        Ok(())
+    }
+
+    /// Down to three quarters, so that this does not happen for every new picture. Returns the
+    /// bytes that are left.
+    fn make_room(&self, folder: &Path) -> u64 {
+        let mut all = files(folder);
+        all.sort_by_key(|(_, _, used)| *used);
+        let mut bytes: u64 = all.iter().map(|(_, size, _)| size).sum();
+        for (path, size, _) in all {
+            if bytes <= self.room / 4 * 3 {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                bytes -= size;
+            }
+        }
+        bytes
+    }
+}
+
+fn name(Sum([a, b]): Sum) -> String {
+    format!("{a:016x}{b:016x}.{ENDING}")
+}
+
+/// Makes a folder for pictures unless it is there. One that can only be read is fine, for its
+/// pictures may be all that a game needs.
+fn ready(folder: &Path) -> bool {
+    let note = folder.join(".gitignore");
+    // Git leaves out everything in here, and this note too.
+    note.exists() || (fs::create_dir_all(folder).and_then(|()| fs::write(note, "*\n"))).is_ok()
+}
+
+/// The pictures in a folder with their size and when they were last used. Half written ones count.
+fn files(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let ours = entries.filter_map(|entry| {
+        let about = entry.metadata().ok().filter(fs::Metadata::is_file)?;
+        let path = entry.path();
+        let used = about.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        (path.extension()? != "gitignore").then_some((path, about.len(), used))
+    });
+    ours.collect()
+}
+
+fn sum_of(levels: &[u8]) -> u64 {
+    mixed(levels, [0; 2])[0]
+}
+
+fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read(file: &[u8]) -> Option<Packed> {
+    let (head, body) = file.split_at_checked(HEAD)?;
+    let number =
+        |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    if head[..4] != MARK || number(4) != VERSION {
+        return None;
+    }
+    let kind = *Kind::ALL.get(number(8) as usize)?;
+    let (width, height) = (number(12), number(16));
+    let good = number(20) == 1;
+    let sum = u64::from(number(24)) | u64::from(number(28)) << 32;
+    // No card takes larger ones.
+    if width.max(height) > 1 << 15 || sum != sum_of(body) {
+        return None;
+    }
+    let mut rest = body;
+    let mut levels = Vec::new();
+    for (.., bytes) in Packed::sizes(kind, width, height) {
+        let (level, after) = rest.split_at_checked(bytes)?;
+        levels.push(level.to_vec());
+        rest = after;
+    }
+    rest.is_empty().then_some(Packed {
+        kind,
+        width,
+        height,
+        good,
+        levels,
+    })
+}
+
+/// Through a file of another name, so that nobody ever finds half a picture.
+fn write(path: &Path, packed: &Packed) -> io::Result<()> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let body = packed.levels.concat();
+    let mut file = Vec::with_capacity(HEAD + body.len());
+    file.extend(MARK);
+    let good = u32::from(packed.good);
+    for number in [
+        VERSION,
+        packed.kind as u32,
+        packed.width,
+        packed.height,
+        good,
+    ] {
+        file.extend(number.to_le_bytes());
+    }
+    file.extend(sum_of(&body).to_le_bytes());
+    file.extend(body);
+    let turn = COUNT.fetch_add(1, Ordering::Relaxed);
+    let new = path.with_extension(format!("{}-{turn}.new", std::process::id()));
+    let done = File::create(&new)
+        .and_then(|mut to| to.write_all(&file))
+        .and_then(|()| fs::rename(&new, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    done
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

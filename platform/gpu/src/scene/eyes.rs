@@ -1,5 +1,5 @@
 //! Exposure that follows how bright the picture is, as a whole and around each place, see eyes_tiles.wgsl.
-use super::pipelines::{HDR, layout, source};
+use super::pipelines::{HDR, Sampling, layout, source};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Adapt, Post};
@@ -19,7 +19,9 @@ struct Rule {
     stops: [f32; 2],
     step: f32,
     speeds: [f32; 2],
-    pad: [f32; 2],
+    /// One when alpha says how much of a pixel there is.
+    covers: f32,
+    pad: f32,
 }
 
 struct Works {
@@ -28,6 +30,7 @@ struct Works {
     rule: wgpu::Buffer,
     counts: wgpu::Buffer,
     tiles: wgpu::TextureView,
+    linear: wgpu::Sampler,
     then: Option<f32>,
 }
 
@@ -70,12 +73,20 @@ impl Eyes {
         }
     }
 
-    /// Looks at a finished picture of the scene, `time` in seconds.
+    /// The next picture starts anew.
+    pub(super) fn forget(&mut self) {
+        if let Some(works) = &mut self.works {
+            works.then = None;
+        }
+    }
+
+    /// Looks at a finished picture of the scene, `time` in seconds. `covers` says that its alpha is how
+    /// much of each pixel there is.
     pub(super) fn look(
         &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &wgpu::TextureView,
+        (scene, covers): (&wgpu::TextureView, bool),
         (post, time): (&Post, f32),
         stamps: Stamps,
     ) {
@@ -94,7 +105,8 @@ impl Eyes {
                 .filter(|step| (0.0..PAUSE_S).contains(step))
                 .unwrap_or(-1.0),
             speeds: adapt.speeds,
-            pad: [0.0; 2],
+            covers: f32::from(u8::from(covers)),
+            pad: 0.0,
         };
         ctx.queue.write_buffer(&works.rule, 0, bytes_of(&rule));
         let [first, second, third] = &works.layouts;
@@ -102,6 +114,8 @@ impl Eyes {
             TextureView(scene),
             works.counts.as_entire_binding(),
             TextureView(&works.tiles),
+            works.rule.as_entire_binding(),
+            wgpu::BindingResource::Sampler(&works.linear),
         ];
         let soften = [TextureView(&self.around), TextureView(&works.tiles)];
         let adapt = [
@@ -142,7 +156,7 @@ impl Works {
         let uniform = buffer(wgpu::BufferBindingType::Uniform);
         let write = buffer(wgpu::BufferBindingType::Storage { read_only: false });
         let read = |view_dimension| wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension,
             multisampled: false,
         };
@@ -151,13 +165,20 @@ impl Works {
             format: HDR,
             view_dimension: wgpu::TextureViewDimension::D3,
         };
+        let linear = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let compute = wgpu::ShaderStages::COMPUTE;
         let layouts = [
             layout(
                 device,
                 "tiles",
                 compute,
-                &[read(wgpu::TextureViewDimension::D2), write, into],
+                &[
+                    read(wgpu::TextureViewDimension::D2),
+                    write,
+                    into,
+                    uniform,
+                    linear,
+                ],
             ),
             layout(
                 device,
@@ -181,7 +202,7 @@ impl Works {
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(source(name).into()),
+                source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -203,6 +224,11 @@ impl Works {
             }),
             counts: storage(device, "brightness of the picture", 32 * 4),
             tiles: grid(device, "brightness of tiles"),
+            linear: device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             then: None,
         }
     }

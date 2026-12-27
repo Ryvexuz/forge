@@ -74,6 +74,7 @@ fn add_layer(sum: ptr<function, Cover>, i: i32, uv: vec2<f32>, dx: vec2<f32>, dy
     right: vec3<f32>, up: vec3<f32>, level: f32, share: f32, shade: f32) {
     let layer = land.layers[i];
     let scale = layer.tint.w * exp2(-ENLARGED * level);
+    let step = scale * g.past.y;
     let at = uv * scale + level * vec2<f32>(0.37, 0.61);
     (*sum).total = (*sum).total + share;
     (*sum).open = (*sum).open + share;
@@ -81,12 +82,12 @@ fn add_layer(sum: ptr<function, Cover>, i: i32, uv: vec2<f32>, dx: vec2<f32>, dy
     let lit = share * shade;
     if (layer.traits.z > 0.5) {
         (*sum).color = (*sum).color
-            + layer.tint.rgb * layer_color(i, at, dx * scale, dy * scale).rgb * lit;
+            + layer.tint.rgb * layer_color(i, at, dx * step, dy * step).rgb * lit;
     } else {
         (*sum).color = (*sum).color + layer.tint.rgb * lit;
     }
     if (layer.traits.w > 0.5) {
-        let n = layer_bump(i, at, dx * scale, dy * scale).rgb * 2.0 - 1.0039216;
+        let n = layer_bump(i, at, dx * step, dy * step).rgb * 2.0 - 1.0039216;
         (*sum).bend = (*sum).bend
             + (right * n.x + up * n.y) * (lit * layer.traits.y / max(n.z, 0.25));
         // Where the picture is seen small its normals average out to less than one (Toksvig 2005).
@@ -111,15 +112,17 @@ fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, d
     let down = vec2<f32>(dot(dy, right), -dot(dy, up)) * whole;
     let spots = graph_spots(uv, max(length(across), length(down)), layer.laid.xy,
         i32(layer.laid.z), side);
-    var color = layer_color(i, spots.first, across, down) * spots.shares.x;
-    var bump = layer_bump(i, spots.first, across, down) * spots.shares.x;
+    let wide = across * g.past.y;
+    let long = down * g.past.y;
+    var color = layer_color(i, spots.first, wide, long) * spots.shares.x;
+    var bump = layer_bump(i, spots.first, wide, long) * spots.shares.x;
     if (spots.shares.y > 0.0) {
-        color = color + layer_color(i, spots.second, across, down) * spots.shares.y;
-        bump = bump + layer_bump(i, spots.second, across, down) * spots.shares.y;
+        color = color + layer_color(i, spots.second, wide, long) * spots.shares.y;
+        bump = bump + layer_bump(i, spots.second, wide, long) * spots.shares.y;
     }
     if (spots.shares.z > 0.0) {
-        color = color + layer_color(i, spots.third, across, down) * spots.shares.z;
-        bump = bump + layer_bump(i, spots.third, across, down) * spots.shares.z;
+        color = color + layer_color(i, spots.third, wide, long) * spots.shares.z;
+        bump = bump + layer_bump(i, spots.third, wide, long) * spots.shares.z;
     }
     let known = layer.more.z > 0.5;
     let part = share * select(1.0, stands_out(color.a), known);
@@ -239,7 +242,9 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     b.metalness = 0.0;
     b.roughness = sum.roughness * whole;
     b.soft = min(sum.soft * whole, 0.4);
-    b.open = sum.open * whole;
+    let left = grass_over(pos);
+    b.open = sum.open * whole * left.y;
+    b.sun = left.x;
     b.thin = 0.0;
     let side = select(-1.0, 1.0, front);
     b.face = upright * side;

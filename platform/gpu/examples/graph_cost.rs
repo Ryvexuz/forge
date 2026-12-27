@@ -170,7 +170,7 @@ fn wear(
         let (_, bytes) = found.ok_or("a picture that is not ready-made")?;
         let picture = Picture::from_file(bytes)?;
         let loader = scene.renderer().loader();
-        pictures.push(Some(loader.graph_picture(&picture, of.shows)?));
+        pictures.push(Some(loader.graph_picture(&picture, of.kept())?));
     }
     Ok((
         scene

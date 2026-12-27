@@ -20,6 +20,7 @@ gpu = { path = "../../../platform/gpu" }
 image = { workspace = true, features = ["bmp", "tga"] }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
+picture-blocks = { path = "../../../platform/picture-blocks" }
 preview-stage = { path = "../preview-stage" }
 studio-ui = { path = "../../../platform/ui" }
 vfx = { path = "../../../platform/vfx" }

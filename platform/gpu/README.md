@@ -116,6 +116,11 @@ it, so that it does not light what is behind a wall
 then ever more slowly, and stops when nothing around it changes. The picture then asks the probes for one pixel
 in four.
 
+Most turns go to probes that have much to learn. Those that have had 32 rounds share a quarter of them, and those
+next to things that keep moving three eighths. A lamp that changes makes the probes it reaches start again when
+what changes there is more than a fifth of the light of all lamps. So a flame may flicker and sparks may fly, and
+one that dies down is noticed all the same. Rays find the 64 lamps that give the most near the eye.
+
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
@@ -159,6 +164,100 @@ and has traced reflections. It is made for 4 ms at 60 pictures a second in 1080p
 ([its guide](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)),
 which has several times the speed of the graphics card above.
 
+## Smooth edges and pictures made larger
+
+`Smoothing::Samples` takes four samples of the shape of things for each pixel, and every picture stands alone.
+`Smoothing::Temporal` takes one, in another place for each picture, and pictures add up at the full size of the
+target. All levels of quality start with samples, and a player can choose.
+
+- Everything that moves says where it was: things, joints, morph targets, plants and grass in the wind, and the
+  camera. Things need a `Placed::key` for that. Zero is for what never moves.
+- What was hidden in the last picture starts afresh. What the samples around a pixel do not bear out is pulled to
+  the nearest colour that they do, except where they have just missed a wire or another thin thing. Thin is what
+  is nearer than both of its sides.
+- Particles and glass have no depth, so the colour they add says where the last picture counts for little.
+- A view that is only drawn when something changes, as in an editor, should call `set_stills(true)`. What has
+  gone would stay in it, as no later picture comes to fade it.
+- The first picture and one after `Frame::cut` stand alone, and so does one after the camera has jumped. A cut also ends
+  what mirrors, light in the air and exposure know of the last picture. When the
+  scene gets more or fewer pixels to keep to its time, what has added up stays.
+- The same sequence always gives the same pictures. A `SceneCapture` has four samples unless it is asked to
+  go through a sequence.
+
+The method is written for this renderer from what is published: how to add pictures up
+([Karis 2014](https://advances.realtimerendering.com/s2014/)), how to tell what no longer holds
+([Salvi 2016](https://developer.nvidia.com/gdc-2016)), and the
+[documentation of FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2). It has none of their code.
+
+`cargo run --release --example smoothing` plays the same clips of a yard with trees, grass, wires, leaves and
+rolling balls both ways and compares them with 16 samples at twice the size. This is how far they are off at
+1280 × 720, of 255, and how much more they change between pictures than they should. On a Radeon 740M the
+left one took 13.4 ms and the right one 12.7 ms:
+
+| | Samples, 819 × 461 | | Temporal, 768 × 432 | |
+|---|---|---|---|---|
+| | Off by | Flicker | Off by | Flicker |
+| Nothing moves but the wind | 10.9 | 2.9 | **8.5** | 2.9 |
+| The camera moves slowly | 11.1 | 12.6 | **10.2** | **11.5** |
+| It walks | 10.6 | 14.6 | 10.5 | 14.5 |
+| Balls roll past fast | 10.9 | **3.4** | **9.1** | 4.2 |
+| The camera goes sideways fast | **11.0** | **14.5** | 11.8 | 15.9 |
+
+What it is not good at:
+
+- With all pixels and a camera that moves, four samples are closer: 6.6 against 8.3 when it moves slowly, and
+  6.6 against 9.1 when it moves fast.
+- A wire a third of a pixel wide looks dotted in places while the camera moves.
+- The edge of something fast shows small steps at 0.6 of the size, and a surface that moves fast a faint grid.
+  Sparks are a little dimmer.
+
+What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds. Rounds were taken in turns while other programs
+were compiling, which slows the card down by about half, so compare only within a line. The yard with nothing
+that moves:
+
+| | Samples | Temporal | Finding the way back | From samples to pixels |
+|---|---|---|---|---|
+| The yard, all pixels | 29.8 | 30.7 | 3.2 | 1.3 → 2.3 |
+| 0.77 of its size | 24.4 | 24.9 | 2.2 | 1.0 → 2.4 |
+| 0.6 of its size | 18.4 | 18.7 | 1.4 | 0.7 → 2.5 |
+
+Depth and solid surfaces get cheaper. A scene with little in it saves less than the new steps cost.
+
+The same in games that go on meanwhile, with everything that moves or sways followed, light in the air, kept
+shadows and mirrors. 50 pictures each, two rounds of both in turns, at quality `high`:
+
+| | Samples | Temporal | Finding the way back | From samples to pixels | Bloom |
+|---|---|---|---|---|---|
+| The level "wood", all pixels | 35.3 | 31.3 | 2.7 | 0.8 → 1.9 | 0.9 → 1.4 |
+| 0.5 of its size | 15.1 | 15.4 | 0.8 | 0.2 → 1.7 | 0.4 → 1.2 |
+| The last wave of Foundry, all pixels | 32.8 | 32.6 | 1.7 | 1.5 → 2.3 | 1.1 → 1.6 |
+| 0.5 of its size | 15.9 | 17.6 | 0.5 | 0.5 → 2.2 | 0.5 → 1.4 |
+
+Other programs kept the processor busy meanwhile, and so the memory that both share. Numbers of one round go
+with each other, and those of another day may all be a tenth higher or lower.
+
+Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
+There temporal costs more than samples, as its last steps work on all pixels of the screen.
+
+The two fragment passes of [Snapdragon GSR 2](https://github.com/SnapdragonStudios/snapdragon-gsr) (BSD-3-Clause)
+were tried in place of these on the same clips, with colours compressed first because its limits are made for 0
+to 1. They took about as long, and were further off in every clip at 960 × 540:
+
+| 0.6 of the size, off by | Still | Slow | Walk | Fast balls | Sideways |
+|---|---|---|---|---|---|
+| Four samples | 12.5 | 12.6 | 12.0 | 12.5 | 12.6 |
+| GSR 2 | 11.5 | 13.5 | 13.1 | 12.2 | 14.5 |
+| Here | 9.0 | 10.9 | 11.1 | 9.7 | 12.4 |
+
+| | Pictures add up at | Thin things | Particles and glass | Time its makers name |
+|---|---|---|---|---|
+| Here | The full size | Found by depth, for everything | Found by the colour they add | |
+| [Unreal's TSR](https://dev.epicgames.com/documentation/en-us/unreal-engine/temporal-super-resolution-in-unreal-engine) | The full size, or twice that at its highest levels | [Found](https://dev.epicgames.com/documentation/en-us/unreal-engine/thin-geometry-detection-with-temporal-super-resolution), on by itself with Nanite foliage only | A layer of their own, or a node in the material | 1.5 ms in Fortnite on current consoles |
+| [Unity's STP](https://docs.unity3d.com/Manual/urp/stp/stp-upscaler.html) | Its manual does not say | Its manual does not say | Its manual does not say | |
+| [Godot](https://docs.godotengine.org/en/latest/tutorials/3d/resolution_scaling.html), with AMD's [FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2) | The full size | Found by brightness | A mask that the game draws | 1.3 ms on an RX 590 for 1080p at 1.5 times |
+
+These were not run side by side with this renderer, so nothing here says whose picture is better.
+
 ## Things that glow
 
 Probes are too far from each other for the light of a lit window, a hot bar or a screen: few of their rays meet
@@ -183,6 +282,35 @@ that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
 11 ms.
+
+## What a surface costs
+
+All lighting of a surface happens in one pixel shader, in `model.wgsl` for models and in `shaded.wgsl` for ground
+and simple shapes. It is long, and what decides its speed on a Radeon 740M is less the work in a pixel than how
+many registers the busiest place of the shader needs, as that says how many pixels can be on their way at once:
+96 or fewer let 10 groups run, more than that only 8. Rare paths count as much as others.
+
+- What needs the most, looking into the picture and the probes for smooth surfaces, comes before all that only
+  the end needs. New work belongs where little else is held.
+- What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
+  draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
+- Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
+
+`RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
+VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
+other programs were compiling:
+
+| | Samples, all pixels | Temporal, all pixels | Samples, half | Temporal, half |
+|---|---|---|---|---|
+| The level "wood" | 16.0 → 12.9 | 10.6 → 7.7 | 4.6 → 3.7 | 3.3 → 2.6 |
+| Foundry, first view | 17.6 → 15.0 | 15.8 → 13.4 | 4.0 → 3.5 | 4.2 → 3.8 |
+| Foundry, second view | 12.8 → 10.9 | 11.7 → 9.8 | 6.2 → 5.3 | 6.1 → 5.2 |
+
+A lit plane that fills the picture takes 5 to 6 ms with four samples:
+0.8 to be drawn at all, 1.4 for the sky's light and reflection, 1.2 to 1.6 for the sun with soft shadows, 1.1 for
+bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut out. Ground with four painted layers
+mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
+picture.
 
 ## Light in the air
 
@@ -243,11 +371,19 @@ method before it was up to 0.18 off, always too bright.
 The same pass follows a short way towards the sun, 0.25 metres and more with the distance. It finds what shadow
 maps are too coarse for: feet on the ground, and the shadow of a slab five centimetres high.
 
+It also follows the way to the lamp that is brightest at that place, 0.6 metres and more, among those that have no
+shadow maps. So feet stand on the ground in the light of a hundred lamps as well. If another one is as bright, half of
+the shadow is left. Unreal has this for each lamp that asks for it
+([Contact Shadows](https://dev.epicgames.com/documentation/en-us/unreal-engine/contact-shadows-in-unreal-engine)), and
+Unity for up to 24 lights that do
+([Contact Shadows](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/Override-Contact-Shadows.html)).
+
 - Only what is in the picture counts, and things are taken to be about as thick as they look.
-- Lamps have no such short shadows, only those of their maps.
+- Lamps with shadow maps have no such short shadows, and of the others only the brightest at each place.
 
 On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
-method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well.
+method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well. Following
+the light of lamps takes another 0.8 ms in the Foundry, which has dozens of them, and 0.2 ms in the wood, which has none.
 
 ## Mirrors
 
@@ -285,6 +421,112 @@ rays. Surfaces that are too rough send none.
 [Unreal's screen space reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine)
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
 world where the picture ends. Here the soft view of the probes takes over.
+
+## Computed sky
+
+With `Sky::air` nobody has to choose the colours of the sky. They follow from where the sun stands and what the
+air is made of, as in [Hillaire 2020](https://sebh.github.io/publications/egsr2020.pdf): blue by day, yellow and
+red around a low sun, and blue again for a while after it has set. `Sun::color` is then what the sun sends to
+the top of the air, and what gets through to the ground is worked out.
+
+- Everything takes part: the light on the ground, shade, what smooth things mirror, clouds, mist and probes.
+- Each metre of air between the eye and a thing takes a little of its light, blue before red, and adds some of
+  the light at the horizon, so hills far away turn blue. `Fog` comes on top.
+- `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
+  lights what faces down.
+- A moon is a sun with less light, and there is only one of both at a time.
+- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky. A bright sky hides
+  them, clouds are before them, and in a larger picture each stays as bright.
+- The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
+
+`tests/scene/sky.rs` sends 20,000 paths of light through the same air for each of twelve directions, with the sun 50, 10
+and 2 degrees high. The picture is within 7 % by day and 12 % in the evening. Only the blue of the last degrees above
+the horizon at sunset is up to 19 % too dark, because light that was scattered more than once counts as coming
+from everywhere alike. That is part of the method, and more steps do not change it. What the sun and the sky
+together give to the ground at noon is 1.5 % less than what paths give.
+
+The tables are 192 × 160, 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
+On an integrated Radeon 740M the wood took about 1 ms of 46 longer with it at 1920 × 1080, measured on a busy
+computer where the same picture varied by 2 ms.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | Tables for the eye near the ground | The view from high up |
+| [Unreal's sky atmosphere](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-in-unreal-engine) | The same tables, and more for distance | Clouds are separate; it can be seen from space |
+| [Unity's physically based sky](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-a-physically-based-sky.html) | Tables, in its high definition renderer | Clouds are separate; it can be seen from space |
+| [Godot's physical sky](https://docs.godotengine.org/en/stable/classes/class_physicalskymaterial.html) | Preetham's formula | More than one sun, the view from high up |
+
+## Clouds
+
+With `Clouds::layer`, under a [computed sky](#computed-sky), clouds are a layer of noise in space as in
+[Schneider 2015](https://advances.realtimerendering.com/s2015/), and what is seen of them is the light of the sun,
+the sky and the land that gets through them to the eye.
+
+- One picture holds the whole sky, 1024 texels a side at `high` and `best` and 512 at `medium`. Each frame works out a
+  128th part of the next one, and the sky shows what lies between the last two, moved by as much as the clouds and
+  the eye have since. When the eye or the time jumps, one frame makes all of it.
+- They shade what is below them: land, plants, puffs, the light in the air and what bounces. That comes from a
+  second picture, 12 km wide with 31 metres a texel, made in the same way. Mirrors and the light of the sky have
+  them too, as they were when the light last changed.
+- `Clouds::cover` is the share of the land that has no sun when it stands high. 0 is clear and 1 is overcast.
+- They pass over with `CloudLayer::drift`, and do not change their form on the way.
+- At `low`, and without a computed sky, they are painted on the sky and shade nothing.
+- The eye is below them. One that is among them sees them as if from right below, and there are none to look down
+  on. There is one kind, no rain and no map of where they are.
+
+`tests/scene/clouds.rs` checks that a cloud hides the sun from where the land is in the shade, that the shaded share
+is the one that was asked for within 3 % from clear to overcast, that a sky made in parts is the same as one made
+at once, and that an overcast noon is 13 % as bright as a clear one, in the range of what theory gives for layers that
+thick.
+
+On an integrated Radeon 740M at 1920 × 1080 they take 0.4 to 0.5 ms of each frame in the Foundry in the evening and 0.7 ms
+in the wood at noon. A frame that makes all at once, after a sudden change, does the work of 128.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | One picture of the whole sky, a part in each frame | Being in or above them, other kinds, painted maps of them |
+| [Unreal's volumetric clouds](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine) | Rays for each view at a quarter to all of its size, from materials that can be anything; shade from maps | The page gives no cost |
+| [Unity's volumetric clouds](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-realistic-clouds-volumetric-clouds.html) | Clouds with shade that one can fly through, in its high definition renderer | The page gives no cost |
+
+## Grass
+
+A meadow is a list of roots, about one for every blade that a level paints. The graphics card makes grass of
+them for each picture, after [Ghost of Tsushima](https://gdcvault.com/play/1027214):
+a compute pass (`grass.wgsl`) finds the roots in view, lets blades grow from them and writes one draw for each of
+eight rings around the eye.
+
+- Near the eye a root has up to four thin blades, and from where one is about two pixels wide, fewer and wider
+  ones. From 0.01 to 0.14 metres a pixel they send back as much light, within 25 %. Further out only some of the
+  roots have one.
+- Blades that are 150 pixels tall have seven rows of vertices, and those of less than nine pixels are one
+  triangle. All of them cover the same share of what the full shape would.
+- They stand in tufts that lean one way, bend in the wind, and some are dry.
+- Sun, lamps and bounced light are found once for a root. Only the nearest ring is lit for each pixel.
+- `Quality::plants` takes away roots and blades alike.
+- Ground gets as much less sun and sky as the leaves over it take. A meadow knows how many square metres of leaf
+  it has over each cell of 0.375 metres, and a picture of 144 metres around the eye, made anew every few metres,
+  holds the sum. Blades throw no shadows of their own, and only a `Ground` is darker below them.
+- What it knows of bounced light is what the picture showed there last, or probes where something is in front.
+- It gives way to what touches the ground. `Frame::presses` lists discs with the height of their underside; grass
+  below one lies down away from its middle, no lower than that height, and stands again within nine seconds. A
+  picture of 64 metres around the eye in cells of 0.125 metres remembers who was where. A game passes on its
+  walkers, loose bodies and wheels by itself, within 32 metres. Plants lower than a metre tip over with
+  the grass; bushes and trees do not.
+
+`tests/scene/plants.rs` checks how much light it sends back from near and far, and that the ground below keeps the
+share of the light that theory says, within 0.05, `tests/scene/temporal.rs` that it
+moves in the wind without a blur.
+
+On an integrated Radeon 740M at 1920 × 1080 with everything at `high`, growing takes 1.5 to 1.9 ms where grass fills the
+view. Drawing a field of it takes 5 to 6 ms more than the bare ground, and the same as the earlier grass that had
+one wide blade for each root. All solid things of that picture take 19 ms with four samples and 9 ms with temporal
+smoothing: most of it is the cost of thin things in depth with four samples; the order in which the rings are drawn makes no difference.
+
+| | What it is | What it leaves out |
+|---|---|---|
+| Here | Roots from the level, blades from a compute pass, lit once a root | Shadows of blades, grass that catches light at its edges against the sun |
+| Ghost of Tsushima | Blades from a compute pass for tiles around the eye. Second-hand accounts say about 83,000 of them in 2.5 ms on a PlayStation 4 | The talk itself was not at hand to check that |
+| [Unreal's landscape grass](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Landscape/FGrassVariety) | Copies of meshes that the material of a landscape places | Blades that are made as they are needed; the page gives no cost |
 
 ## Exposure
 
@@ -398,3 +640,63 @@ A hundred balls. Those of one material in the last column are from a single run:
 
 Pictures go on meanwhile, and each thing changes as soon as its own shaders are there. Things that wear the same with the
 same numbers are drawn together, and others one by one.
+
+## Compressed pictures
+
+Graphics cards read pictures that are compressed in blocks of 4 × 4 pixels as fast as others, and they take a quarter of
+the memory. `SceneRenderer::compress_pictures` gives the renderer a folder for them (`picture_blocks::Store`). Games and
+Studio use `.broadsword/pictures` in the project, or the cache folder of the user where the project is read-only.
+
+| Picture | Kept as |
+|---|---|
+| Colours, also with holes, and glow | BC7 |
+| Roughness, metalness and others with several numbers | BC7 |
+| Occlusion and others of which one channel counts | BC4, an eighth of the memory |
+| Normal maps | BC5, and shaders work out the third number |
+| Normal maps of ground, whose length counts too | BC7 |
+| Skies | BC6H |
+
+The first start shows every picture as it is. Once nobody has asked for one for two seconds, a single thread compresses
+them with all their smaller sizes and writes them down under a sum of their contents. Models change to them while the
+game runs, 2 MB in each frame. Ground, skies, particles and pictures of node materials have them from the next start on.
+Decals share one texture and are 512 pixels wide, so they are compressed at once, in a quicker way.
+
+These stay as they are: sides that are not multiples of 4, fewer than 64 × 64 pixels, pictures that are to be seen pixel
+by pixel, the normals and roughness of decals, and everything on cards without BC. The folder holds up to 2 GB, and what
+was not used for longest goes first. At most 256 MB wait in memory; what is beyond that has its turn at the next start.
+
+The 55 pictures of the two example levels, measured with `cargo run --release -p picture-blocks --example blocks_cost`:
+
+| | 2048 × 2048 with all sizes | Mean, worst |
+|---|---|---|
+| Colours | 0.29 s on one thread | 43.7 dB, 33.2 |
+| Colours, the quick way of decals | 0.07 s on six threads | 42.0 dB, 32.0 |
+| Roughness and metalness | 0.68 s | 39.0 dB, 31.4 |
+| One channel | 0.19 s | 43.3 dB, 38.6 |
+| Normal maps | 0.47 s | 36.4 dB, 30.5, or 1.6 degrees |
+
+The levels on a Radeon 740M that shares its memory with the processor, while other programs were compiling. Memory is
+what the renderer has given out. A start is the whole program with one picture, the median of eight runs, or of four for
+the second start. Single runs were between 1.7 and 8.6 seconds in the Foundry and between 3.0 and 29 in the wood, with
+and without compressed pictures, so these differences say little:
+
+| | Foundry before | Foundry | Wood before | Wood |
+|---|---|---|---|---|
+| Memory after the first start | 303 MB | 217 MB, 5 s after the first image | 221 MB | 166 MB |
+| Memory from the second start on | 303 MB | 209 MB | 221 MB | 161 MB |
+| GPU at 1920 × 1080 | 14.0 to 15.5 ms | 13.6 to 14.7 ms | 31.5 to 32.4 ms | 30.5 to 30.7 ms |
+| First start | 2.4 s | 2.5 s | 4.0 s | 4.7 s |
+| Second start | | 2.8 s | | 4.6 s |
+
+The images differ by 0.7 of 255 on average in the Foundry (44.7 dB) and by 0.5 in the wood (43.4 dB).
+
+| | Colours | When | Large pictures |
+|---|---|---|---|
+| Here | BC7 | In the background while the picture shows | Whole |
+| [Unreal](https://docs.unrealengine.com/4.27/RenderingAndGraphics/Textures/TextureCompressionSettings) | BC1 or BC3, BC7 if asked for | At import | [Only the sizes in view](https://dev.epicgames.com/documentation/en-us/unreal-engine/streaming-virtual-texturing-in-unreal-engine) |
+| [Unity](https://docs.unity3d.com/2023.2/Documentation/Manual/texture-compression-formats.html) | BC1 or BC3, BC7 if asked for | At import | |
+| [Godot](https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/importing_images.html) | BC1 or BC3, BC7 if asked for | At import | |
+
+BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: loading only the sizes
+that are in view, packages that bring their compressed pictures along, and skipping the reading of a PNG or JPEG whose
+compressed picture is there.

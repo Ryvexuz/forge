@@ -1,7 +1,7 @@
 //! Large models that are only as fine as each piece of them has to be.
 use super::models::{File, HERE, at, factors};
 use super::*;
-use gpu::scene::{Dress, ModelId, Placed, Quality};
+use gpu::scene::{Dress, ModelId, Placed, Quality, Smoothing};
 use materials::{MaterialFile, compile};
 
 const SIZE: (u32, u32) = (640, 360);
@@ -274,4 +274,40 @@ fn time_of_large_models() {
             );
         }
     }
+}
+
+#[test]
+fn a_large_model_that_moves_is_followed_when_pictures_add_up() {
+    let _gpu = serial();
+    let mut shown = Shown::new();
+    let renderer = shown.scene.renderer_mut();
+    renderer.set_stills(false);
+    let mut last = |smoothing, key: u64| {
+        shown.scene.renderer_mut().set_quality(Quality {
+            smoothing,
+            ..Quality::HIGH
+        });
+        let all = (0..24).map(|i| {
+            let time = i as f32 / 60.0;
+            // Two metres a second to the side.
+            let models = [Placed {
+                key,
+                ..Placed::new(shown.id, at([2.0 * time - 0.8, 0.0, 0.0]))
+            }];
+            let camera = Camera::look_at([0.0, 0.4, 3.0], [0.0; 3], 0.9);
+            let frame = Frame {
+                time,
+                cut: i == 0,
+                models: &models,
+                ..Frame::new(camera, sunny(unit([0.7, 0.6, 0.5]), 3.0))
+            };
+            (shown.scene.capture(&frame, SIZE.0, SIZE.1)).expect("capture")
+        });
+        all.last().expect("some pictures")
+    };
+    let right = last(Smoothing::Samples, 0);
+    let (known, _) = apart(&last(Smoothing::Temporal, 7), &right);
+    let (unknown, _) = apart(&last(Smoothing::Temporal, 0), &right);
+    println!("{known} when it is followed, {unknown} when not");
+    assert!(known < 0.8 * unknown, "{known} {unknown}");
 }

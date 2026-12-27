@@ -170,7 +170,7 @@ fn angle(a: Vec3, b: Vec3) -> f32 {
     a.cross(b).length().atan2(a.dot(b)).to_degrees()
 }
 
-fn said(game: &mut Game) -> Vec<String> {
+pub fn said(game: &mut Game) -> Vec<String> {
     let log = game.world_mut().take_log().into_iter();
     log.map(|(_, line)| line).collect()
 }

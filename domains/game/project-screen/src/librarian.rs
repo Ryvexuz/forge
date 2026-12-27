@@ -29,6 +29,18 @@ pub type Files = BTreeMap<AssetKind, Vec<String>>;
 const LOOK: Duration = Duration::from_secs(2);
 /// Looking takes at most one part in this many of the time.
 const SHARE: u32 = 20;
+/// The longest that a change by another program stays unseen, unless looking itself takes longer than that.
+const MOST: Duration = Duration::from_secs(20);
+
+/// How long to wait after a look that took so long. One that found something has also read it, which says
+/// nothing about the next.
+fn pause(took: Duration, changed: bool) -> Duration {
+    if changed {
+        LOOK
+    } else {
+        LOOK.max((took * SHARE).min(MOST))
+    }
+}
 
 /// Which files to show.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -514,7 +526,8 @@ impl Work {
 
     fn found(&mut self, generation: u64, took: Duration, found: Result<Found, String>) {
         self.looking = false;
-        self.next_look = Instant::now() + LOOK.max(took * SHARE);
+        let changed = found.as_ref().is_ok_and(|found| found.changed);
+        self.next_look = Instant::now() + pause(took, changed);
         if generation != self.generation {
             // Something was moved in the meantime.
             self.look();
@@ -1070,6 +1083,16 @@ fn list(revision: u64, catalog: &Catalog, wanted: &Wanted) -> Listed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_look_does_not_keep_the_next_one_away_for_long() {
+        let seconds = Duration::from_secs;
+        assert_eq!(pause(Duration::from_millis(3), false), LOOK);
+        assert_eq!(pause(Duration::from_millis(500), false), seconds(10));
+        assert_eq!(pause(seconds(30), false), MOST);
+        // The first look reads every file of a project.
+        assert_eq!(pause(seconds(30), true), LOOK);
+    }
 
     #[test]
     fn paths_inside_of_others_are_found() {

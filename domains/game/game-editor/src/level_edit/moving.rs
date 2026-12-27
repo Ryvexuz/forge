@@ -8,7 +8,7 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level_document::{
     Body, Collider, ComponentKind, Components, Content, Entity, Joint, JointKind,
-    MAX_AUTHORED_ENTITY_ID, Sequence, Shape, Vehicle, Wheel,
+    MAX_AUTHORED_ENTITY_ID, Rides, Sequence, Shape, Vehicle, Wheel,
 };
 
 use super::marks::{arc, ball};
@@ -30,6 +30,28 @@ pub(super) fn joints_mut(entity: &mut Entity) -> Vec<&mut Option<Joint>> {
         Content::Instance(instance) => (instance.overrides.values_mut())
             .map(|change| &mut change.set.joint)
             .collect(),
+    }
+}
+
+/// Every ride along the path of another entity of the level.
+pub(super) fn rides_mut(entity: &mut Entity) -> Vec<&mut Option<Rides>> {
+    match &mut entity.content {
+        Content::Own(components) => vec![&mut components.rides],
+        Content::Instance(instance) => (instance.overrides.values_mut())
+            .map(|change| &mut change.set.rides)
+            .collect(),
+    }
+}
+
+/// The same for a ride as [`detach`] for a joint.
+pub(super) fn detach_ride(rides: &mut Option<Rides>, nodes: &BTreeMap<u64, u32>) -> Option<Rides> {
+    let node = rides.as_ref().and_then(|rides| nodes.get(&rides.path));
+    match (rides.as_mut(), node) {
+        (Some(rides), Some(&node)) => {
+            rides.path = node.into();
+            None
+        }
+        _ => rides.take(),
     }
 }
 

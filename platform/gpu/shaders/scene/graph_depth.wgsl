@@ -131,6 +131,19 @@ fn vs_depth(in: GraphIn) -> @invariant @builtin(position) vec4<f32> {
 }
 
 @vertex
+fn vs_moved(in: GraphIn, @location(9) before_x: vec4<f32>, @location(10) before_y: vec4<f32>,
+    @location(11) before_z: vec4<f32>, @location(12) pos_before: vec3<f32>) -> MovedOut {
+    var was = in;
+    was.pos = pos_before;
+    was.row_x = before_x;
+    was.row_y = before_y;
+    was.row_z = before_z;
+    let seconds = g.past.x;
+    return moved(placed(in, graph_eye(), vec3<f32>(g.eye.w, g.air.yz), g.eye.w).world,
+        placed(was, graph_eye(), vec3<f32>(seconds, g.air.yz), seconds).world);
+}
+
+@vertex
 fn vs_shadow(in: GraphIn) -> @builtin(position) vec4<f32> {
     return placed_in_shadow(in).clip;
 }
@@ -145,8 +158,15 @@ fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {
 // As in cutout.wgsl.
 @fragment
 fn fs_cut_depth(in: GraphOut, @builtin(front_facing) front: bool) -> @builtin(sample_mask) u32 {
+    sharper = g.shift.w;
     let alpha = left(in, front, graph_eye(), g.eye.w);
     let share = (alpha - graph_cut(finish.emissive.w)) / max(fwidth(alpha), 1e-4) + 0.5;
+    if (SAMPLES == 1) {
+        if (share < 0.5) {
+            discard;
+        }
+        return 1u;
+    }
     var masks = array<u32, 5>(0u, 1u, 9u, 11u, 15u);
     let mask = masks[u32(clamp(share, 0.0, 1.0) * 4.0 + 0.5)];
     if (mask == 0u) {
@@ -168,8 +188,8 @@ fn fs_mark_all() -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_mark_seen() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+fn fs_mark_seen(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, seen_here(clip), 0.0, 0.0);
 }
 
 @fragment
@@ -185,5 +205,5 @@ fn fs_mark_holed_seen(in: GraphOut, @builtin(front_facing) front: bool) -> @loca
     if (left(in, front, graph_eye(), g.eye.w) < graph_cut(finish.emissive.w)) {
         discard;
     }
-    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    return vec4<f32>(0.0, seen_here(in.clip), 0.0, 0.0);
 }

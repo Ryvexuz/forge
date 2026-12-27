@@ -1,6 +1,6 @@
 //! How much work a picture is, as the settings of a game say.
 use crate::support::{Folder, start, wait};
-use gpu::scene::Quality;
+use gpu::scene::{Quality, Smoothing};
 
 #[test]
 fn a_script_chooses_the_quality() {
@@ -14,12 +14,19 @@ function fixed_update()
     if step == 2 then
         game.set_quality("low")
         game.set_gpu_time(12)
+        game.set_smoothing("samples")
     elseif step == 4 then
         local fine, message = pcall(game.set_quality, "ultra")
         assert(not fine and string.find(tostring(message), "low, medium, high, best"), message)
         assert(not pcall(game.set_gpu_time, 0))
+        fine, message = pcall(game.set_smoothing, "a lot")
+        assert(not fine and string.find(tostring(message), "samples or temporal"), message)
         game.set_quality("best")
         game.set_gpu_time(nil)
+    elseif step == 6 then
+        game.set_smoothing("temporal")
+    elseif step == 8 then
+        game.set_smoothing(nil)
     end
 end
 "#,
@@ -32,8 +39,19 @@ end
     );
     let mut game = start(&level);
     assert_eq!((game.quality(), game.gpu_ms()), (Quality::HIGH, Some(8.0)));
+    let with = |quality, smoothing| Quality {
+        smoothing,
+        ..quality
+    };
     wait(&mut game, 3);
-    assert_eq!((game.quality(), game.gpu_ms()), (Quality::LOW, Some(12.0)));
-    wait(&mut game, 3);
-    assert_eq!((game.quality(), game.gpu_ms()), (Quality::BEST, None));
+    let low = with(Quality::LOW, Smoothing::Samples);
+    assert_eq!((game.quality(), game.gpu_ms()), (low, Some(12.0)));
+    // What a player has chosen stays when the level of quality changes.
+    wait(&mut game, 2);
+    let best = with(Quality::BEST, Smoothing::Samples);
+    assert_eq!((game.quality(), game.gpu_ms()), (best, None));
+    wait(&mut game, 2);
+    assert_eq!(game.quality(), with(Quality::BEST, Smoothing::Temporal));
+    wait(&mut game, 2);
+    assert_eq!(game.quality(), Quality::BEST);
 }

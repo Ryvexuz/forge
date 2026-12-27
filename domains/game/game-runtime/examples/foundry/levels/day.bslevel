@@ -8,12 +8,9 @@ world
   wind 0.8 0 0.3
   bounce 1
   mirrors 1
-  sky-top 0.05 0.09 0.22
-  sky-horizon 0.9 0.45 0.2
-  sky-ambient 0.62
-  sky-texture sky_dusk_texture
-  sun -0.62 -0.36 0.70 color 1 0.70 0.45 intensity 4.2 shadows
-  fog 0.42 0.24 0.16 density 0.0035 start 30
+  sky-ambient 0.3
+  sky-air 3 land 0.12 0.1 0.09
+  sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows
   mist 0.006 height 15
   look natural adapt 0.4 even 0.1 0.15
   navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275
@@ -615,10 +612,6 @@ asset sheet_rough_texture texture "textures/sheet_rough.jpg"
 asset site_script script "scripts/site.luau"
   sha256 f3effa0860869a1fca8c14bd37d6e9236c5ad615ce6439c494944fc462ebaf7d
   bytes 532
-
-asset sky_dusk_texture texture "textures/sky_dusk.jpg"
-  sha256 b821948b69dd8bc5cbf8a9a6702aee839e75825561decb7b391a3e15509e006c
-  bytes 158579
 
 asset slag_ball model "models/slag_ball.glb"
   sha256 b326088c70f5c3944476c6fa1e7c851644fbc3d78a172a928df6f1635bf94792

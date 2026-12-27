@@ -322,11 +322,13 @@ impl Look {
                 clouds: Some(Clouds {
                     color: shown(theme.cloud_color),
                     cover: 0.5,
+                    layer: None,
                 }),
                 ground: self.bounce.map(|v| v * 1.3),
                 ambient: self.ambient,
                 tint: 1.0,
                 panorama: None,
+                air: None,
             },
             fog: Fog {
                 start,

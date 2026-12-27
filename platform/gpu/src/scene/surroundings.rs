@@ -1,4 +1,5 @@
 //! Light from a picture of everything around the scene.
+use super::loading::ModelLoader;
 use super::model::decode_picture;
 use super::pipelines::HDR;
 use super::renderer::{bind, extent, texture};
@@ -112,6 +113,7 @@ pub(super) struct Blurrer {
     blur: wgpu::ComputePipeline,
     soften: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
+    clamped: wgpu::Sampler,
     globals: wgpu::Buffer,
 }
 
@@ -185,6 +187,9 @@ impl Blurrer {
                 view_dimension: D2Array,
             },
             uniform,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            image(D2Array),
+            image(D2Array),
         ];
         let layout =
             super::pipelines::layout(device, "surroundings", wgpu::ShaderStages::COMPUTE, &types);
@@ -217,33 +222,46 @@ impl Blurrer {
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
+            clamped: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("clouds"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             layout,
             globals,
         }
     }
 
     /// Room for the light of the painted sky. [`Blurrer::paint`] fills it.
-    pub(super) fn blank(&self, ctx: &GpuContext) -> Surroundings {
-        Surroundings::new(&ctx.device, PAINTED_SIDE, upload_picture(ctx, 1, 1, &[0]))
+    /// `computed` is that of [`super::sky::Atmosphere`].
+    pub(super) fn blank(&self, ctx: &GpuContext, computed: &wgpu::TextureView) -> Surroundings {
+        Surroundings::new(&ctx.device, PAINTED_SIDE, computed.clone())
     }
 
-    pub(super) fn unroll(&self, ctx: &GpuContext, panorama: &Panorama) -> Surroundings {
-        let texels: Vec<u32> = panorama
-            .pixels
-            .iter()
-            .map(|c| shared_exponent(*c))
-            .collect();
-        let picture = upload_picture(ctx, panorama.width, panorama.height, &texels);
+    pub(super) fn unroll(&self, loader: &ModelLoader, panorama: &Panorama) -> Surroundings {
+        let ctx = loader.context();
+        let (width, height) = (panorama.width, panorama.height);
+        let packed = loader.light_now((width, height), &panorama.pixels);
+        let picture = packed.unwrap_or_else(|| {
+            let texels = panorama.pixels.iter().map(|c| shared_exponent(*c));
+            upload_picture(ctx, width, height, &texels.collect::<Vec<_>>())
+        });
         // About as fine as the picture.
         let side = (panorama.width / 4).next_power_of_two().clamp(64, 512);
         let out = Surroundings::new(&ctx.device, side, picture);
-        self.fill(ctx, &self.unroll, 256, &out);
+        self.fill(ctx, &self.unroll, 256, None, &out);
         out
     }
 
-    /// Takes the light of the sky that the globals describe.
-    pub(super) fn paint(&self, ctx: &GpuContext, into: &Surroundings) {
-        self.fill(ctx, &self.paint, 64, into);
+    /// Takes the light of the sky that the globals describe. `clouds` are those of [`super::clouds::Clouds`].
+    pub(super) fn paint(
+        &self,
+        ctx: &GpuContext,
+        clouds: &[wgpu::TextureView; 2],
+        into: &Surroundings,
+    ) {
+        self.fill(ctx, &self.paint, 64, Some(clouds), into);
     }
 
     /// Fills the first cube with `first` and blurs the others from it.
@@ -252,6 +270,7 @@ impl Blurrer {
         ctx: &GpuContext,
         first: &wgpu::ComputePipeline,
         samples: u32,
+        clouds: Option<&[wgpu::TextureView; 2]>,
         out: &Surroundings,
     ) {
         let device = &ctx.device;
@@ -267,7 +286,14 @@ impl Blurrer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             ..texture("spare", extent(1, 1, 6), HDR, 1)
         });
+        let none = [(); 2].map(|()| {
+            spare.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        });
         let spare = whole(&spare, None);
+        let [maps, shade] = clouds.unwrap_or(&none);
         let run = |pipeline, job: [f32; 4], from: &wgpu::TextureView, to: &wgpu::Texture, level| {
             use wgpu::BindingResource::{Sampler, TextureView};
             let job = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -292,6 +318,9 @@ impl Blurrer {
                     TextureView(from),
                     TextureView(&faces),
                     self.globals.as_entire_binding(),
+                    Sampler(&self.clamped),
+                    TextureView(maps),
+                    TextureView(shade),
                 ],
             );
             let mut encoder = device.create_command_encoder(&Default::default());

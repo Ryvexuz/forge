@@ -368,6 +368,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::limp::entity_fields(r, shared);
         crate::carry::entity_fields(r, shared);
         crate::sequence::entity_fields(r, shared);
+        crate::paths::entity_fields(r, shared);
         crate::nav::entity_methods(r, shared);
         crate::look::entity_methods(r, shared);
         crate::breaking::entity_methods(r, shared);
@@ -377,6 +378,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::minds::entity_methods(r, shared);
         crate::aim::entity_methods(r, shared);
         crate::sequence::entity_methods(r, shared);
+        crate::paths::entity_methods(r, shared);
         let s = shared.clone();
         r.add_field_method_get("forward", move |_, this| {
             let t = s.transform_of(this.0)?;
@@ -1293,6 +1295,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
             return Ok(());
         }
         s.host(|host| host.set_quality(&level))?
+            .map_err(Error::runtime)
+    })?;
+    lib.add("set_smoothing", |_, s, way: Option<String>| {
+        s.need_running("game.set_smoothing")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_smoothing(way.as_deref()))?
             .map_err(Error::runtime)
     })?;
     lib.add("set_gpu_time", |_, s, ms: Option<f64>| {

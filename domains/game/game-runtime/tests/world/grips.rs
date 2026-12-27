@@ -6,7 +6,7 @@ use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, Project, Saves};
 use game_script::{CarryHost as _, GameHost as _, LimpHost as _};
 
-use crate::aim::figure;
+use crate::aim::{figure, said};
 use crate::carry::near;
 use crate::limp::tell;
 use crate::support::{Folder, cube, start, wait};
@@ -25,6 +25,8 @@ function on_event(name)
     elseif name == "in hand" then
         -- Up to where the other hand gets at it.
         world.find("Rifle"):attach_to(entity, { joint = "hand.r", position = vector.create(-0.1, 0.25, -0.1) })
+    elseif name == "too far" then
+        world.find("Rifle"):attach_to(entity, { joint = "hand.r", position = vector.create(1, 0, 0) })
     elseif name == "drop" then entity:go_limp()
     elseif name == "up" then entity:get_up(0.3)
     end
@@ -153,9 +155,21 @@ fn who_gets_up_holds_it_again() {
 fn a_hand_does_not_go_after_what_hangs_on_it() {
     let folder = Folder::new("grips-hand");
     let mut game = start(&write(&folder, &body(FAR)));
-    tell(&mut game, "Guy", "in hand");
-    wait(&mut game, 30);
-    let [_, left] = off(&game, "Rifle", RIFLE);
+    keeps_its_hand(&mut game);
+    // Also when it held it by a grip before.
+    tell(&mut game, "Guy", "let go");
+    wait(&mut game, 60);
+    tell(&mut game, "Guy", "take rifle");
+    wait(&mut game, 60);
+    holds(&game, "Rifle", RIFLE);
+    keeps_its_hand(&mut game);
+}
+
+#[track_caller]
+fn keeps_its_hand(game: &mut Game) {
+    tell(game, "Guy", "in hand");
+    wait(game, 30);
+    let [_, left] = off(game, "Rifle", RIFLE);
     assert!(left < 2e-3, "{left}");
     // The other hand is where its clip has it.
     let world = game.world();
@@ -166,6 +180,25 @@ fn a_hand_does_not_go_after_what_hangs_on_it() {
         world.joint_place(1, "hand.r").unwrap().translation,
         usual,
         1e-3,
+    );
+}
+
+#[test]
+fn a_grip_out_of_reach_is_told_once() {
+    let folder = Folder::new("grips-far");
+    let mut game = start(&write(&folder, &body(FAR)));
+    tell(&mut game, "Guy", "take rifle");
+    wait(&mut game, 120);
+    assert!(said(&mut game).is_empty());
+    for _ in 0..2 {
+        tell(&mut game, "Guy", "too far");
+        wait(&mut game, 120);
+        tell(&mut game, "Guy", "let go");
+        wait(&mut game, 60);
+    }
+    assert_eq!(
+        said(&mut game),
+        ["the grip of `Rifle` for `hand.l` is out of reach of the arm"]
     );
 }
 

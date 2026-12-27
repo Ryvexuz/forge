@@ -10,15 +10,16 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
 use super::grips::{grip, grip_lines};
+use super::paths::part;
 use super::scene::role;
 use super::{
-    Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
+    Air, Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
     ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Fog, GroundLayer,
     Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, Look,
     MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Mist,
-    Model, NavLink, NavSize, NavVolume, Override, Parts, Plant, Prefab, PrefabInstance, PrefabNode,
-    Ragdoll, ReverbShape, ReverbZone, Script, Senses, Sequence, Shape, Sound, Sun, Terrain, Value,
-    Vehicle, Walker, Wheel, WorldSettings,
+    Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab, PrefabInstance,
+    PrefabNode, Ragdoll, ReverbShape, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
+    Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -266,6 +267,12 @@ impl Writer {
         for grip in c.grips.iter().flat_map(grip_lines) {
             self.line(&grip);
         }
+        for line in c.path.iter().flat_map(Path::lines) {
+            self.line(&line);
+        }
+        if let Some(rides) = &c.rides {
+            self.line(&rides.write());
+        }
         if let Some(sequence) = &c.sequence {
             self.line(&sequence.write());
             for role in sequence.role_lines() {
@@ -349,6 +356,27 @@ impl Writer {
         }
     }
 
+    fn air(&mut self, air: &Air) {
+        let usual = Air::default();
+        let mut line = format!("sky-air {}", number(air.dust));
+        for (word, value, usual) in [
+            ("density", air.density, usual.density),
+            ("clouds", air.clouds, usual.clouds),
+            ("clouds-from", air.clouds_from, usual.clouds_from),
+            ("clouds-high", air.clouds_high, usual.clouds_high),
+            ("above", air.above, usual.above),
+            ("stars", air.stars, usual.stars),
+        ] {
+            if value != usual {
+                line += &format!(" {word} {}", number(value));
+            }
+        }
+        if air.land != usual.land {
+            line += &format!(" land {}", numbers(&air.land));
+        }
+        self.line(&line);
+    }
+
     fn look(&mut self, look: &Look) {
         let usual = Look::default();
         let curve = Curve::ALL.iter().find(|(curve, _)| *curve == look.curve);
@@ -377,6 +405,9 @@ impl Writer {
         self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
         if let Some(texture) = &world.sky.texture {
             self.line(&format!("sky-texture {texture}"));
+        }
+        if let Some(air) = &world.sky.air {
+            self.air(air);
         }
         if world.sky.bounce != 0.0 {
             self.line(&format!("bounce {}", number(world.sky.bounce)));
@@ -1120,6 +1151,8 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "ragdoll" => c.ragdoll = Some(Ragdoll::read(line)?),
         "parent-joint" => c.parent_joint = Some(line.text("the name of a joint")?),
         "grip" => grip(line, &mut c.grips)?,
+        "path" => c.path = Some(Path::read(line)?),
+        "rides" => c.rides = Some(Rides::read(line)?),
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "mind" => c.mind = Some(line.name("a mind asset")?),
@@ -1142,7 +1175,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
         }
         "property" => line.insert_value(&mut c.properties)?,
-        _ => return Ok(false),
+        _ => return part(key, line, &mut c.path),
     }
     Ok(true)
 }
@@ -1263,6 +1296,8 @@ fn repeats(key: &str) -> bool {
             | "param"
             | "role"
             | "grip"
+            | "point"
+            | "along"
             | "override"
             | "stamp"
             | "row"
@@ -1490,6 +1525,34 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
         "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
         "bounce" => world.sky.bounce = line.parse("a strength")?,
         "mirrors" => world.sky.mirrors = line.parse("a strength")?,
+        "sky-air" => {
+            let mut air = Air {
+                dust: line.parse("an amount of dust")?,
+                ..Air::default()
+            };
+            if line.take("density") {
+                air.density = line.parse("an amount of air")?;
+            }
+            if line.take("clouds") {
+                air.clouds = line.parse("a share")?;
+            }
+            if line.take("clouds-from") {
+                air.clouds_from = line.parse("a number of metres")?;
+            }
+            if line.take("clouds-high") {
+                air.clouds_high = line.parse("a number of metres")?;
+            }
+            if line.take("above") {
+                air.above = line.parse("a number of metres")?;
+            }
+            if line.take("stars") {
+                air.stars = line.parse("a strength")?;
+            }
+            if line.take("land") {
+                air.land = line.floats("a colour")?;
+            }
+            world.sky.air = Some(air);
+        }
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),
         "sun" => {
             let mut sun = Sun {

@@ -266,3 +266,58 @@ fn walls_and_roads_are_like_their_material() {
     assert!((2.5..4.5).contains(&ways[0]), "{ways:?}");
     assert!((22.0..40.0).contains(&ways[1]), "{ways:?}");
 }
+
+/// Asks about a laid road, and about a model that stands along another path.
+const UNDER: &str = r#"
+function start()
+    for _, x in { 0, 30 } do
+        local found = world.raycast(vector.create(x, 9, -10), vector.create(0, -1, 0), 20)
+        local ground = found.material
+        print(if ground then `{ground.name} {ground.step} {ground.grip < 0.2}` else "nothing")
+    end
+end
+"#;
+
+#[test]
+fn laid_roads_and_fences_wear_materials() {
+    let folder = Folder::new("touch-laid");
+    folder.write("squares.glb", &squares());
+    folder.write("looks/slick.bsmat", SLICK.as_bytes());
+    folder.write("under.luau", UNDER.as_bytes());
+    let tick = mediaio::wav::encode_pcm16_wav_bytes(48_000, &[0; 480]);
+    folder.write("tick.wav", &tick);
+    let files = [
+        ("squares", "squares.glb"),
+        ("slick", "looks/slick.bsmat"),
+        ("under", "under.luau"),
+        ("tick", "tick.wav"),
+    ];
+    for (bend, worn) in [
+        ("", " material slick"),
+        (" bend", " material slick"),
+        ("", ""),
+    ] {
+        let body = format!(
+            "entity 1 \"Road\"\n  path width 6\n  point 0 0 0\n  point 0 0 -40\n  road free{worn}\n\
+             entity 2 \"Fence\"\n  path\n  point 30 0 0\n  point 30 0 -40\n  \
+             along model squares{worn} every 10 gaps 5 0 size 4{bend}\n\
+             entity 3 \"Says\"\n  script under\n"
+        );
+        let mut game = start(&folder.level("laid", &files, &body));
+        wait(&mut game, 2);
+        let wanted = match worn {
+            "" => "nothing",
+            _ => "slick tick true",
+        };
+        assert_eq!(said(&mut game), [wanted, wanted], "{body}");
+        let picture = game.picture();
+        let dressed = picture.models.iter().filter(|m| !m.dresses.is_empty());
+        let all = if worn.is_empty() {
+            0
+        } else {
+            picture.models.len()
+        };
+        assert!(picture.models.len() > 3);
+        assert_eq!(dressed.count(), all);
+    }
+}

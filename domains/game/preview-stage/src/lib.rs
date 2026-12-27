@@ -226,6 +226,7 @@ impl PreviewStage {
                     near: 0.02,
                     far: 1e4,
                 },
+                lenses: Default::default(),
                 sky: &scene.sky,
                 sun: scene.sun.as_ref(),
                 fog: None,
@@ -239,6 +240,7 @@ impl PreviewStage {
                 decals: scene.decals.clone(),
                 tracks: scene.tracks.clone(),
                 finishing: world::Finishing::default(),
+                presses: Vec::new(),
             };
             let target = self.target.view(output, size, "Preview");
             let renderer = &mut self.renderer;

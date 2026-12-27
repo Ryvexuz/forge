@@ -61,6 +61,18 @@ pub struct PictureUse {
     pub file: Option<String>,
     pub shows: As,
     pub wrap: Wrap,
+    /// How long its normals are where they are mixed counts, so all of its numbers have to stay.
+    pub lengths: bool,
+}
+
+impl PictureUse {
+    /// As what the graphics card has to have it.
+    pub fn kept(&self) -> As {
+        match self.lengths {
+            true => As::Data,
+            false => self.shows,
+        }
+    }
 }
 
 /// The shader text of a material, and what has to be there for it.
@@ -770,6 +782,7 @@ impl<'a> Maker<'a> {
             file: of.file,
             shows: of.shows,
             wrap: of.wrap,
+            lengths: option == "relief",
         };
         if let Some(at) = self.pictures.iter().position(|known| *known == wanted) {
             return Ok(at);

@@ -106,12 +106,16 @@ def post():
     m.node("post")
     block(m, (0, 0.15, 0), (0.4, 0.3, 0.4), COPING, 0.03, "xXYzZ", dirt=splashed)
     m.cylinder((0, 0.3, 0), (0, 0.42, 0), 0.09, IRON, 12, 0.055)
-    m.cylinder((0, 0.25, 0), (0, 2.9, 0), 0.05, IRON, 12)
+    m.cylinder((0, 0.25, 0), (0, 2.7, 0), 0.05, IRON, 12)
+    # Thin under the lamp, so that it does not stand in its own shadow.
+    m.cylinder((0, 2.7, 0), (0, 2.9, 0), 0.02, IRON, 12)
     m.box((0, 3.05, 0), (0.26, 0.3, 0.26), LAMP, 0.02)
     for x in (-0.14, 0.14):
         for z in (-0.14, 0.14):
             m.box((x, 3.05, z), (0.03, 0.34, 0.03), IRON, 0.004)
-    m.box((0, 2.89, 0), (0.34, 0.04, 0.34), IRON, 0.01)
+    for side in (-0.14, 0.14):
+        m.box((side, 2.89, 0), (0.03, 0.03, 0.31), IRON, 0.004)
+        m.box((0, 2.89, side), (0.25, 0.03, 0.03), IRON, 0.004)
     m.box((0, 3.24, 0), (0.36, 0.06, 0.36), IRON, 0.01)
     return m
 
@@ -215,7 +219,7 @@ def level():
     level.prefab("post", ("Lamp post", [
         'model @models/post.glb material @materials/iron.bsmat on "iron" material @materials/coping.bsmat on "coping"',
         "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
-        ("Lamp", 1, ["position 0 3 0", "light point 11 color 1 0.72 0.4 intensity 36 shadows"]))
+        ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 36 shadows"]))
     level.prefab("watchman", ("Watchman", [
         'model @models/guard.glb animation "idle"', "collider capsule 0.4 1.8 character 80 friction 0 bounce 0",
         "walker speed 2", "mind @minds/watchman.bsmind", "senses sight 13 angle 110 near 1.2 notice 0.7 remember 10 of thief",

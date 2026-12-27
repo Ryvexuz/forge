@@ -2,8 +2,9 @@
 //! that come in tiles.
 use super::describe::is_finite;
 use super::light::View;
+use super::loading::ModelLoader;
 use super::model::Picture;
-use super::pipelines::{GroundPipelines, Layouts, ModelPipelines, Stage};
+use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage, Task};
 use super::renderer::{bind, extent, texture};
 use super::texture::half;
 use super::wide::{
@@ -13,6 +14,7 @@ use super::wide::{
 use super::{Vec3, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use picture_blocks::Kind;
 use std::ops::Range;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -834,8 +836,8 @@ pub(super) struct Grounds {
     /// Made with the first ground.
     tools: Option<Tools>,
     /// Made with the first of their kind.
-    grid: Option<GroundPipelines>,
-    wide: Option<GroundPipelines>,
+    grid: Each<GroundPipelines>,
+    wide: Each<GroundPipelines>,
 }
 
 struct Tools {
@@ -859,6 +861,28 @@ fn piece_indices() -> Vec<u16> {
 const PIECE_INDICES: u32 = PIECE * PIECE * 6;
 
 impl Grounds {
+    /// Makes what draws grounds with only what a picture needs, as far as it is missing.
+    pub(super) fn jobs(&self, without: u32) -> impl Iterator<Item = Task> {
+        let kinds = [self.grid.get(), self.wide.get()].into_iter().flatten();
+        kinds.filter_map(move |kind| kind.scene.job(without))
+    }
+
+    /// Has what draws grounds made for pictures with so many samples.
+    pub(super) fn set_sampling(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        sampling: Sampling,
+    ) {
+        for (each, wide) in [(&mut self.grid, false), (&mut self.wide, true)] {
+            each.set(sampling);
+            if each.is_used() {
+                each.need(|s| GroundPipelines::new(device, layouts, pictures.light(), (wide, s)));
+            }
+        }
+    }
+
     fn get(&self, id: GroundId) -> Option<&Shelved> {
         let slot = self.slots.get(id.slot as usize)?;
         slot.ground.as_ref().filter(|_| slot.turn == id.turn)
@@ -882,10 +906,10 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         ground: &Ground,
     ) -> GroundId {
-        let shelved = self.shelve(ctx, layouts, pictures, ground);
+        let shelved = self.shelve(ctx, layouts, loader, ground);
         self.store(shelved)
     }
 
@@ -910,11 +934,11 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         id: GroundId,
         ground: &Ground,
     ) {
-        let shelved = self.shelve(ctx, layouts, pictures, ground);
+        let shelved = self.shelve(ctx, layouts, loader, ground);
         self.slots[id.slot as usize].ground = Some(shelved);
     }
 
@@ -930,18 +954,18 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         ground: &WideGround,
     ) -> GroundId {
         let device = &ctx.device;
         self.wide
-            .get_or_insert_with(|| GroundPipelines::new(device, layouts, pictures.light(), true));
+            .need(|s| GroundPipelines::new(device, layouts, loader.pipelines().light(), (true, s)));
         let cells = ground.tiles * WIDE_TILE;
         let mut shape = Shape::new(ground.center, ground.size, [cells + 1; 2]);
         shape.measure_tiles(ground.tiles, ground.spans);
         let last = (levels_of(ground.tiles) - 1) as f32;
         let traits = [last, ground.tiles as f32];
-        let cover = self.cover(ctx, layouts, pictures, ground.layers);
+        let cover = self.cover(ctx, loader, ground.layers);
         let mixed = ground.layers.len() > 1;
         let land = cover.land(&shape, mixed, traits);
         let tiles = Tiles::new(ground);
@@ -1095,13 +1119,14 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         ground: &Ground,
     ) -> Shelved {
         let device = &ctx.device;
-        self.grid
-            .get_or_insert_with(|| GroundPipelines::new(device, layouts, pictures.light(), false));
-        let cover = self.cover(ctx, layouts, pictures, ground.layers);
+        self.grid.need(|s| {
+            GroundPipelines::new(device, layouts, loader.pipelines().light(), (false, s))
+        });
+        let cover = self.cover(ctx, loader, ground.layers);
         self.changes += 1;
 
         let field = Field::new(ground);
@@ -1202,14 +1227,7 @@ impl Grounds {
     }
 
     /// Uploads the pictures of layers.
-    fn cover(
-        &mut self,
-        ctx: &GpuContext,
-        layouts: &Layouts,
-        pictures: &ModelPipelines,
-        layers: &[GroundLayer],
-    ) -> Cover {
-        use wgpu::TextureFormat as Format;
+    fn cover(&mut self, ctx: &GpuContext, loader: &ModelLoader, layers: &[GroundLayer]) -> Cover {
         let device = &ctx.device;
         let tools = self.tools.get_or_insert_with(|| Tools {
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1217,7 +1235,7 @@ impl Grounds {
                 contents: cast_slice(&piece_indices()),
                 usage: wgpu::BufferUsages::INDEX,
             }),
-            white: pictures.upload(ctx, layouts, (1, 1), Format::Rgba8Unorm, &[255; 4]),
+            white: loader.white().clone(),
         });
         let plain = [GroundLayer {
             tint: [0.5; 3],
@@ -1229,10 +1247,10 @@ impl Grounds {
             layers
         };
         let packed: Vec<_> = layers.iter().map(packed).collect();
-        let upload = |picture: Option<&Picture>, format| {
+        let upload = |picture: Option<&Picture>, kind| {
             picture.map_or_else(
                 || tools.white.clone(),
-                |p| pictures.upload(ctx, layouts, (p.width, p.height), format, &p.rgba),
+                |picture| loader.picture_now(picture, kind),
             )
         };
         let layer = |i: usize| layers.get(i);
@@ -1267,12 +1285,14 @@ impl Grounds {
             colors: std::array::from_fn(|i| {
                 let own = packed.get(i).and_then(|[color, _]| color.as_ref());
                 let picture = own.or(layer(i).and_then(|l| l.color));
-                upload(picture, Format::Rgba8UnormSrgb)
+                upload(picture, Kind::Color)
             }),
+            // How long the normals are where they are mixed says how rough the ground is from
+            // afar, so all numbers count.
             bumps: std::array::from_fn(|i| {
                 let own = packed.get(i).and_then(|[_, bump]| bump.as_ref());
                 let picture = own.or(layer(i).and_then(|l| l.normal));
-                upload(picture, Format::Rgba8Unorm)
+                upload(picture, Kind::Numbers)
             }),
         }
     }
@@ -1429,7 +1449,7 @@ impl Grounds {
         &mut self,
         ctx: &GpuContext,
         layouts: &Layouts,
-        pictures: &ModelPipelines,
+        loader: &ModelLoader,
         spreads: &[Spread],
         encoder: &mut wgpu::CommandEncoder,
     ) {
@@ -1438,7 +1458,7 @@ impl Grounds {
                 && let Body::Grid(ground) = &mut ground.body
             {
                 for texture in std::mem::take(&mut ground.stale) {
-                    pictures.halve(ctx, layouts, encoder, &texture);
+                    loader.pipelines().halve(ctx, layouts, encoder, &texture);
                 }
             }
         }
@@ -1451,7 +1471,7 @@ impl Grounds {
         stage: Stage,
         batches: &[GroundBatch],
         stream: Option<&wgpu::Buffer>,
-        decals: bool,
+        without: u32,
     ) {
         let (Some(tools), Some(stream), false) = (&self.tools, stream, batches.is_empty()) else {
             return;
@@ -1460,13 +1480,11 @@ impl Grounds {
         pass.set_index_buffer(tools.indices.slice(..), wgpu::IndexFormat::Uint16);
         for batch in batches {
             let tools = if batch.wide { &self.wide } else { &self.grid };
-            let pipeline = tools
-                .as_ref()
-                .and_then(|t| t.get(stage, batch.holed, decals));
+            let pipeline = (tools.get()).and_then(|t| t.get(stage, batch.holed, without));
             let (Some(ground), Some(pipeline)) = (self.get(batch.id), pipeline) else {
                 continue;
             };
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&pipeline);
             match stage {
                 Stage::Scene | Stage::Wire => pass.set_bind_group(2, &ground.whole, &[]),
                 _ => pass.set_bind_group(1, &ground.shape, &[]),
@@ -1647,9 +1665,11 @@ mod tests {
     #[test]
     fn the_shader_has_the_same_layout() {
         let span = |module: &str, name: &str| {
-            let module =
-                wgpu::naga::front::wgsl::parse_str(super::super::pipelines::source(module))
-                    .expect("a module that has been checked");
+            let module = wgpu::naga::front::wgsl::parse_str(&super::super::pipelines::source(
+                Sampling::Four,
+                module,
+            ))
+            .expect("a module that has been checked");
             let mut types = module.types.iter();
             types.find_map(|(_, t)| match &t.inner {
                 wgpu::naga::TypeInner::Struct { span, .. } if t.name.as_deref() == Some(name) => {

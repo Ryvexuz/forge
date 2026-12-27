@@ -69,7 +69,8 @@ pub struct Stage {
 }
 
 struct Level {
-    terrain: Option<Terrain>,
+    /// The ground with the roads in it.
+    terrain: Option<Arc<Terrain>>,
     /// The pictures of its layers, as far as they are read.
     pictures: Vec<Option<Arc<[u8]>>>,
     sky: Option<Arc<[u8]>>,
@@ -331,6 +332,7 @@ impl Stage {
     /// Give the renderer what changed in the level since the last picture.
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
+        (self.show).compress_pictures(session.root(), &mut self.renderer);
         let (changes, revision) = (screen.changes(), session.editor.revision());
         let (pictured, _) = screen.burning().pictures();
         let (hanging, decals) = screen.hanging().loaded();
@@ -359,7 +361,7 @@ impl Stage {
         self.problems.extend(failed);
         let old = self.level.take();
 
-        let terrain = &session.editor.level().terrain;
+        let terrain = session.editor.shown_ground();
         let layers = terrain.iter().flat_map(|terrain| &terrain.layers);
         let names = layers.flat_map(|layer| [&layer.texture, &layer.normal]);
         let pictures: Vec<_> = names
@@ -373,23 +375,20 @@ impl Stage {
         let mut layers = terrain.iter().flat_map(|terrain| &terrain.layers);
         let worn = layers.any(|layer| layer.material.is_some());
         let known = old.as_ref().is_some_and(|old| {
-            old.terrain == *terrain
+            same_ground(old.terrain.as_ref(), terrain.as_ref())
                 && (!worn || old.wearing == wearing)
                 && old.pictures.len() == pictures.len()
                 && old.pictures.iter().zip(&pictures).all(|(a, b)| same(a, b))
         });
-        let terrain = if known {
-            old.as_ref().and_then(|old| old.terrain.clone())
-        } else {
+        if !known {
             let file = |name: &str| session.picture(name).map(|bytes| &**bytes);
             let done = {
                 let level = session.editor.level();
                 let material = |name: &str| screen.wearing().laid(&asset_path(level, name));
-                (self.show).set_ground(terrain.as_ref(), file, material, &mut self.renderer)
+                (self.show).set_ground(terrain.as_deref(), file, material, &mut self.renderer)
             };
             self.problems.extend(done.err());
-            terrain.clone()
-        };
+        }
 
         let sky = session.sky();
         let known = old.as_ref().map(|old| old.sky.as_ref());
@@ -437,11 +436,23 @@ impl Stage {
     }
 }
 
+/// The editor hands out the same one for as long as nothing about it changed.
+fn same_ground(a: Option<&Arc<Terrain>>, b: Option<&Arc<Terrain>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn renderer(output: &GpuOutput) -> Result<SceneRenderer, String> {
     let ctx = output.context().clone();
     let detail = Detail::suited_to(&ctx);
     let renderer = SceneRenderer::new(ctx, output.format(), detail);
     let mut renderer = renderer.map_err(|e| e.to_string())?;
     renderer.set_budget(BUDGET_MS);
+    // The view is only drawn when something changes, so there are no later pictures that what is gone
+    // could fade in.
+    renderer.set_stills(true);
     Ok(renderer)
 }

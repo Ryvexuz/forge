@@ -55,6 +55,8 @@ impl Painter {
 
     /// Draw the file at `path` in the project.
     pub fn small(&mut self, root: &Path, path: &str, edge: usize) -> Result<Small, Failed> {
+        // So that whoever opens it later has its pictures compressed already.
+        (self.show).compress_pictures(root, self.capture.renderer_mut());
         match FileKind::of(path) {
             FileKind::Effect => self.effect(root, path, edge),
             FileKind::Decal => self.decal(root, path, edge),

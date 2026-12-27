@@ -10,9 +10,15 @@ use super::keep::{Ball, Patch};
 use super::light::{Cascade, Tile, View};
 use super::model::{IDENTITY, moved, sphere, stretch};
 use super::models::{Drawn, ModelBatch, Models, Placement, halves};
+use super::trodden::Trodden;
 use super::{ModelId, Placed, Rows, Vec3, dot, sub};
 use crate::GpuContext;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Metres. What is lower than this gives way like grass does.
+const LOW: f32 = 1.0;
+/// How far it is tilted then, in radians.
+const LIES: f32 = 1.35;
 
 /// Where one copy of a model stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,6 +162,31 @@ impl Copy {
             .map(|[x, y, z, w]| [x * grow, y * grow, z * grow, w])
     }
 
+    /// The same, tilted about its foot when it is small and somebody went over it.
+    fn standing(&self, grow: f32, trodden: &Trodden) -> Rows {
+        let rows = self.grown(grow);
+        let foot = rows.map(|row| row[3]);
+        let push = (self.tall < LOW).then(|| trodden.lying_at(foot, self.tall));
+        let Some([x, z]) = push.flatten() else {
+            return rows;
+        };
+        let far = x.hypot(z);
+        if far < 1e-3 {
+            return rows;
+        }
+        let (x, z) = (x / far, z / far);
+        let (sin, cos) = (far * LIES).sin_cos();
+        let mut tilted = rows;
+        for k in 0..3 {
+            let along = rows[0][k] * x + rows[2][k] * z;
+            let more = along * (cos - 1.0) + rows[1][k] * sin;
+            tilted[0][k] += x * more;
+            tilted[1][k] = rows[1][k] * cos - along * sin;
+            tilted[2][k] += z * more;
+        }
+        tilted
+    }
+
     /// The picture that shows it best to somebody in this direction, turned there.
     fn flat(&self, toward: Vec3, grow: f32, pushed: f32) -> (usize, Rows) {
         let inside = 1.0 / self.scale;
@@ -232,13 +263,7 @@ impl Shapes {
         }
         self.first.push((model, self.slots.len()));
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
-        models.shape(
-            ctx,
-            (0, &Placed::new(model, IDENTITY)),
-            None,
-            &mut parts,
-            &mut solids,
-        );
+        models.plain_shape(ctx, &Placed::new(model, IDENTITY), &mut parts, &mut solids);
         // What is seen through would have to be sorted among everything else.
         parts.retain(|part: &Drawn| !part.blended && !part.through);
         let mut groups: Vec<Group> = Vec::new();
@@ -287,9 +312,10 @@ impl Shapes {
         heap
     }
 
-    /// Lines up what is in a heap, and says how to draw it: for the lit pass, and for the others.
-    fn batch(&self, heap: &Heap, rows: &mut Vec<Placement>) -> [Vec<ModelBatch>; 2] {
-        let mut out = [Vec::new(), Vec::new()];
+    /// Lines up what is in a heap, and says how to draw it: for the lit pass, for the others, and the
+    /// part of that which wind visibly moves because it is nearer than `sways`.
+    fn batch(&self, heap: &Heap, sways: f32, rows: &mut Vec<Placement>) -> [Vec<ModelBatch>; 3] {
+        let mut out = [const { Vec::new() }; 3];
         for (groups, copies) in self.slots.iter().zip(&heap.0) {
             if copies.is_empty() {
                 continue;
@@ -303,8 +329,14 @@ impl Shapes {
                     }
                 }
                 let last = rows.len() as u32;
-                for (out, parts) in out.iter_mut().zip([&group.parts, &group.solids]) {
-                    out.extend(parts.iter().map(|&at| ModelBatch::new(at, first..last)));
+                let near = copies.partition_point(|(away, _)| *away < sways);
+                let near = if copies[0].1.bends() { near as u32 } else { 0 };
+                let ends = [last, last, first + near];
+                let lists = [&group.parts, &group.solids, &group.solids];
+                for ((out, parts), end) in out.iter_mut().zip(lists).zip(ends) {
+                    if end > first {
+                        out.extend(parts.iter().map(|&at| ModelBatch::new(at, first..end)));
+                    }
                 }
             }
         }
@@ -317,6 +349,8 @@ impl Shapes {
 pub(super) struct Planted {
     pub lit: Vec<ModelBatch>,
     pub deep: Vec<ModelBatch>,
+    /// What of that is near enough to see it sway.
+    pub swaying: Vec<ModelBatch>,
     /// In the nearest shadow map.
     pub near: Vec<ModelBatch>,
     /// How many copies are in view.
@@ -376,13 +410,14 @@ fn in_reach(stand: &Stand, view: &View) -> bool {
 
 impl Shapes {
     /// What the eye sees of the stands, and their shadows in the nearest map, `near`. `height` is that of the
-    /// picture in pixels.
+    /// picture in pixels, and `sways` how far away one still sees plants sway from one picture to the next.
     pub(super) fn seen(
         &self,
         stands: &[Stand],
         view: &View,
-        height: f32,
+        (height, sways): (f32, f32),
         (sun, near): (Vec3, Option<&Cascade>),
+        trodden: &Trodden,
         rows: &mut Vec<Placement>,
     ) -> Planted {
         // How many pixels a metre takes one metre away.
@@ -437,7 +472,11 @@ impl Shapes {
                 });
                 if visible {
                     if let Some(level) = level {
-                        lit.put(levels[level], away, copy.placement(copy.grown(grow)));
+                        lit.put(
+                            levels[level],
+                            away,
+                            copy.placement(copy.standing(grow, trodden)),
+                        );
                     } else if let Some(flat) = flat {
                         let toward = if view.parallel {
                             view.forward.map(|v| -v)
@@ -460,7 +499,7 @@ impl Shapes {
                         dark.put(flat + side, deep, copy.placement(rows));
                     }
                     _ => {
-                        let place = copy.grown(grow);
+                        let place = copy.standing(grow, trodden);
                         dark.put(levels[levels.len() - 1], deep, copy.placement(place));
                     }
                 }
@@ -469,11 +508,12 @@ impl Shapes {
         for heap in [&mut dark, &mut lit] {
             heap.sort();
         }
-        let [lit, deep] = self.batch(&lit, rows);
-        let [_, near] = self.batch(&dark, rows);
+        let [lit, deep, swaying] = self.batch(&lit, sways, rows);
+        let [_, near, _] = self.batch(&dark, 0.0, rows);
         Planted {
             lit,
             deep,
+            swaying,
             near,
             copies,
         }
@@ -511,7 +551,7 @@ impl Shapes {
             }
         }
         heap.sort();
-        let [_, solids] = self.batch(&heap, rows);
+        let [_, solids, _] = self.batch(&heap, 0.0, rows);
         solids
     }
 
@@ -537,7 +577,7 @@ impl Shapes {
                 heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
             }
         }
-        let [_, solids] = self.batch(&heap, rows);
+        let [_, solids, _] = self.batch(&heap, 0.0, rows);
         solids
     }
 
@@ -555,7 +595,7 @@ impl Shapes {
             let copies = copies.filter(|copy| tile.holds(copy.center, copy.radius));
             heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
         }
-        let [_, solids] = self.batch(&heap, rows);
+        let [_, solids, _] = self.batch(&heap, 0.0, rows);
         solids
     }
 }

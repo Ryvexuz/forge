@@ -286,6 +286,10 @@ pub struct Placed<'a> {
     /// The layers of decals that may lie on it, a bit for each, as in [`super::Decal::on`]. All of
     /// them unless it says otherwise. What is blended, unlit or lets light through never takes any.
     pub takes: u8,
+    /// Names what this shows, so that the next picture knows how it has moved and
+    /// [`Smoothing::Temporal`] keeps it sharp on its way. No two in a frame may have the same. Zero is
+    /// for what never moves.
+    pub key: u64,
 }
 
 impl Placed<'_> {
@@ -303,6 +307,7 @@ impl Placed<'_> {
             dresses: &[],
             visible: true,
             takes: u8::MAX,
+            key: 0,
         }
     }
 }
@@ -325,6 +330,15 @@ pub struct Blade {
     pub lean: f32,
     /// Colour at the tip. The root is darker.
     pub color: [f32; 3],
+}
+
+/// Something that pushes grass over: a foot, a wheel, a crate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    /// The middle of its bottom.
+    pub at: [f32; 3],
+    /// Metres. Nothing over four pushes any grass.
+    pub radius: f32,
 }
 
 /// Baked light on a regular grid, blended between samples. Without one the sky lights everything
@@ -415,6 +429,31 @@ pub struct Clouds {
     pub color: [f32; 3],
     /// 0 is a clear sky, 1 is overcast.
     pub cover: f32,
+    /// Gives them depth, under a sky with [`Sky::air`] and with [`super::Quality::clouds`]. They then shade
+    /// what is below them. Without it they are painted on the sky.
+    pub layer: Option<CloudLayer>,
+}
+
+/// Where clouds are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudLayer {
+    /// Metres from the height zero of the scene to where they begin.
+    pub from: f32,
+    /// Metres from there to the top of the highest.
+    pub high: f32,
+    /// Metres that they go in a second along X and Z.
+    pub drift: [f32; 2],
+}
+
+impl Default for CloudLayer {
+    /// Those of a fair day.
+    fn default() -> Self {
+        Self {
+            from: 1200.0,
+            high: 1400.0,
+            drift: [6.0, 4.0],
+        }
+    }
 }
 
 /// How the panorama of [`super::SceneRenderer::set_panorama`] surrounds the scene.
@@ -459,6 +498,39 @@ pub struct Sky {
     pub tint: f32,
     /// Shows a panorama and takes light from it in place of the colours above.
     pub panorama: Option<Surrounded>,
+    /// Works out the colours above, and those of the sun and the clouds, from where the sun stands.
+    pub air: Option<Air>,
+}
+
+/// The air around the planet. With it [`Sun::color`] is what the sun sends to the top of it, and the light
+/// that gets through is less and redder the lower the sun stands. The sun may be a moon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Air {
+    /// How much there is, 1 as on Earth. It makes the sky blue, and red in the evening.
+    pub density: f32,
+    /// How much dust and moisture there is, 1 as on a clear day. It makes a white glow around the sun.
+    pub dust: f32,
+    /// 1 as on Earth. It keeps the sky blue after the sun has set.
+    pub ozone: f32,
+    /// Metres from the sea to where the scene is.
+    pub height: f32,
+    /// How much of each colour the land around sends back.
+    pub land: [f32; 3],
+    /// How bright the stars are, 1 as they look to eyes that are used to the dark. A bright sky hides them.
+    pub stars: f32,
+}
+
+impl Default for Air {
+    fn default() -> Self {
+        Self {
+            density: 1.0,
+            dust: 1.0,
+            ozone: 1.0,
+            height: 100.0,
+            land: [0.2, 0.19, 0.17],
+            stars: 1.0,
+        }
+    }
 }
 
 /// Distance fades into the sky behind it.
@@ -600,11 +672,13 @@ impl Default for Environment {
                 clouds: Some(Clouds {
                     color: [0.92, 0.93, 0.95],
                     cover: 0.4,
+                    layer: None,
                 }),
                 ground: [0.13, 0.13, 0.12],
                 ambient: 1.0,
                 tint: 1.0,
                 panorama: None,
+                air: None,
             },
             fog: Fog {
                 start: 40.0,
@@ -933,9 +1007,39 @@ pub enum Backdrop {
     Clear,
 }
 
+/// How the edges of things get smooth.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Smoothing {
+    /// Four samples of the shape of things for each pixel. Every picture stands alone. When the scene
+    /// is drawn at less than full size, it gets soft.
+    #[default]
+    Samples,
+    /// One sample for each pixel, in another place for each picture, and pictures add up. It also smooths
+    /// what goes on within surfaces and finds the detail that a scene lacks which is drawn at less than
+    /// full size. What moves takes a few pictures to get as sharp as what stands still.
+    ///
+    /// A wire frame, a parallel view, a picture without backdrop and those of a
+    /// [`super::SceneCapture`] have four samples all the same.
+    Temporal,
+}
+
+impl Smoothing {
+    /// Names for menus.
+    pub const WAYS: [(&'static str, Self); 2] =
+        [("samples", Self::Samples), ("temporal", Self::Temporal)];
+
+    /// The way with this name.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        let mut ways = Self::WAYS.into_iter();
+        ways.find(|(n, _)| *n == name).map(|(_, way)| way)
+    }
+}
+
 /// Parts of a picture that cost time and that it can do without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quality {
+    pub smoothing: Smoothing,
     /// Shadows get softer with distance from what casts them. Otherwise they all have the same
     /// narrow edge.
     pub soft_shadows: bool,
@@ -971,10 +1075,14 @@ pub struct Quality {
     /// Cells across the picture in which light in the air is worked out, see [`Environment::mist`]. With
     /// zero none is seen.
     pub mist: u32,
+    /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
+    /// of it is worked out in each frame. With zero they are painted on the sky.
+    pub clouds: u32,
 }
 
 impl Quality {
     pub const LOW: Self = Self {
+        smoothing: Smoothing::Samples,
         soft_shadows: false,
         occlusion: false,
         bloom: false,
@@ -987,8 +1095,10 @@ impl Quality {
         mirrors: 0,
         glows: 0,
         mist: 64,
+        clouds: 0,
     };
     pub const MEDIUM: Self = Self {
+        smoothing: Smoothing::Samples,
         soft_shadows: false,
         occlusion: true,
         bloom: true,
@@ -1001,6 +1111,7 @@ impl Quality {
         mirrors: 0,
         glows: 12,
         mist: 96,
+        clouds: 512,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -1013,6 +1124,7 @@ impl Quality {
         mirrors: 64,
         glows: 32,
         mist: 128,
+        clouds: 1024,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
@@ -1053,12 +1165,18 @@ pub struct Frame<'a> {
     pub environment: Environment,
     /// Seconds. Drives wind and clouds. The same time gives the same image.
     pub time: f32,
+    /// The camera has jumped, so nothing of the last picture is of use to this one: not what has added
+    /// up, nor what is in mirrors, nor how bright it was. A renderer also finds that out by itself when
+    /// the view turns or goes much farther than anybody moves.
+    pub cut: bool,
     pub backdrop: Backdrop,
     pub display: Display,
     pub models: &'a [Placed<'a>],
     pub grounds: &'a [GroundId],
     pub stands: &'a [super::Stand<'a>],
     pub meadows: &'a [&'a super::Meadow],
+    /// What pushes grass over that it stands or lies on. The grass gets up again some seconds later.
+    pub presses: &'a [Press],
     pub instances: &'a [Instance],
     pub soups: &'a [Soup],
     pub lights: &'a [PointLight],
@@ -1087,12 +1205,14 @@ impl Frame<'_> {
             camera,
             environment,
             time: 0.0,
+            cut: false,
             backdrop: Backdrop::Sky,
             display: Display::Lit,
             models: &[],
             grounds: &[],
             stands: &[],
             meadows: &[],
+            presses: &[],
             instances: &[],
             soups: &[],
             lights: &[],

@@ -9,9 +9,9 @@ use materials::{
 use std::sync::Arc;
 
 /// Nodes in a short form: kind, wires and settings. The last one is the output.
-type Short<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, Value)]);
+pub(super) type Short<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, Value)]);
 
-fn def(nodes: &[Short]) -> MaterialDef {
+pub(super) fn def(nodes: &[Short]) -> MaterialDef {
     let mut def = MaterialDef::default();
     for (kind, wires, set) in nodes {
         let id = match *kind {
@@ -46,7 +46,7 @@ fn number(name: &str, value: f32) -> Parameter {
     }
 }
 
-fn wear(scene: &mut SceneCapture, def: &MaterialDef) -> GraphId {
+pub(super) fn wear(scene: &mut SceneCapture, def: &MaterialDef) -> GraphId {
     let compiled = compile(def, false).unwrap_or_else(|e| panic!("{e}"));
     let id = scene.renderer_mut().add_graph(Arc::new(compiled), &[]);
     if let Some(GraphState::Wrong(fault)) = scene.renderer().graph_state(id) {
@@ -55,7 +55,7 @@ fn wear(scene: &mut SceneCapture, def: &MaterialDef) -> GraphId {
     id
 }
 
-const fn all(graph: GraphId, values: &[GraphValue]) -> Dress<'_> {
+pub(super) const fn all(graph: GraphId, values: &[GraphValue]) -> Dress<'_> {
     Dress {
         material: None,
         graph,
