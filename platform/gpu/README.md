@@ -22,6 +22,11 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
   the one before. Plants have [their own](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-the-ground).
 
+Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
+name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
+2.8 million triangles, needs 9.2 s of processor time for them the first time: its first picture is there after
+20 s, and on later starts after 11 s. Who changes how they are made has to raise `VERSION` in `cuts.rs`.
+
 `cargo run --release --example model_levels MODEL.glb` draws a model with and without them at the distances
 where they take over, and says what they save and how much the pictures differ.
 
@@ -92,7 +97,7 @@ choosing the pieces 0.9 to 1.5 ms. For 25 boulders side by side pieces save noth
 (25.0 and 23.4 ms, against 164 ms for all 47 million triangles), so they are not used there.
 
 Cutting takes 0.6 s for each million triangles, on half of the threads there are, and the pieces take about as
-much memory as the triangles again. There is nothing on the disk to spare that the next time.
+much memory as the triangles again.
 
 | | Here | [Unreal's Nanite](https://dev.epicgames.com/documentation/en-us/unreal-engine/nanite-virtualized-geometry-in-unreal-engine) |
 |---|---|---|

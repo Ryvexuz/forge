@@ -4,9 +4,9 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
+use super::cuts;
 use super::decoded::{PictureFile, sum_of};
 use super::graphs::OWN_MAPS;
-use super::levels;
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
 use super::models::{Bending, Bound, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pieces::{self, Fine};
@@ -207,6 +207,8 @@ pub struct ModelLoader {
     pictures: Pictures,
     /// Pictures are compressed if there is one.
     store: Option<Arc<Store>>,
+    /// The same, also for a graphics card that does not read compressed pictures.
+    cuts: Option<Arc<Store>>,
     /// The longest side of a picture. Larger ones lose their largest sizes.
     most: Arc<AtomicU32>,
     ready: Ready,
@@ -393,6 +395,7 @@ impl ModelLoader {
             samplers: Samplers::default(),
             pictures: Pictures::default(),
             store: None,
+            cuts: None,
             most: Arc::new(AtomicU32::new(u32::MAX)),
             ready: Ready::default(),
             fitting: Arc::default(),
@@ -421,6 +424,7 @@ impl ModelLoader {
     /// Compresses pictures from now on, unless the card cannot read such ones, and keeps them in
     /// this store.
     pub(super) fn keep_in(&mut self, store: Option<Arc<Store>>) {
+        self.cuts.clone_from(&store);
         self.store = store.filter(|_| self.reads_blocks());
     }
 
@@ -847,7 +851,7 @@ impl ModelLoader {
         );
         let looks = buffer("model looks", cast_slice(&model.looks), Usage::VERTEX);
         let mut triangles = model.indices.clone();
-        let (mut levels, mut cut) = levels::make(model, &mut triangles);
+        let (mut levels, mut cut) = cuts::make(self.cuts.as_ref(), model, &mut triangles);
         let limits = &self.ctx.limits;
         let size = size_of_val(&triangles[..]) as u64;
         if size > limits.max_buffer_size {

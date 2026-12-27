@@ -40,6 +40,15 @@ impl Sum {
         let about = u64::from(width) << 32 | u64::from(height);
         Self(mixed(bytes, [about, kind as u64]))
     }
+
+    /// For something else that is made from all of these.
+    #[must_use]
+    pub fn of_all(parts: &[&[u8]]) -> Self {
+        let sums = parts.iter().flat_map(|part| mixed(part, [0; 2]));
+        let sums: Vec<u8> = sums.flat_map(u64::to_le_bytes).collect();
+        // No picture is that large.
+        Self(mixed(&sums, [u64::MAX; 2]))
+    }
 }
 
 /// Any odd numbers without a pattern. These are digits of pi.
@@ -105,6 +114,8 @@ impl std::fmt::Debug for Store {
 /// file can take a second, and nobody who loads a level should wait for it.
 enum Job {
     Keep(Sum, Packed),
+    /// The same for something that is no picture.
+    Write(Sum, Vec<u8>),
     /// Compresses a picture, and shows the result to whoever asked for it.
     Make(Sum, Work, Done),
     /// Notes that this file was used.
@@ -147,8 +158,8 @@ pub struct Store {
     places: Vec<PathBuf>,
     /// Pictures that came with a game. These folders are only read.
     given: Vec<PathBuf>,
-    /// All that somebody wanted so far.
-    wanted: Mutex<BTreeSet<Sum>>,
+    /// The names of all files that somebody wanted so far.
+    wanted: Mutex<BTreeSet<String>>,
     folder: OnceLock<Option<PathBuf>>,
     room: u64,
     /// [`WAITING`], except in tests.
@@ -204,14 +215,14 @@ impl Store {
         self.given(sum)?.within(most)
     }
 
-    /// The files of all pictures that were asked for so far, and how many of those are not there.
+    /// The files of all that was asked for so far, and how many of those are not there.
     /// Ask after [`Self::finish`].
     #[must_use]
     pub fn wanted(&self) -> (Vec<PathBuf>, usize) {
         let wanted = lock(&self.wanted);
         let folders = || self.given.iter().chain(&self.places);
-        let find = |sum: &Sum| {
-            let mut paths = folders().map(|folder| folder.join(name(*sum)));
+        let find = |name: &String| {
+            let mut paths = folders().map(|folder| folder.join(name));
             paths.find(|path| path.is_file())
         };
         let there: Vec<_> = wanted.iter().filter_map(find).collect();
@@ -270,6 +281,46 @@ impl Store {
     pub fn keep(self: &Arc<Self>, sum: Sum, packed: &Packed) {
         if !self.places.is_empty() {
             self.add(Job::Keep(sum, packed.clone()), packed.bytes());
+        }
+    }
+
+    /// Bytes that somebody gave to [`Self::write_down`] in this program or an earlier one, or that came
+    /// with the game. They are whole, but may be from another version of the program that has given
+    /// something else the same name.
+    #[must_use]
+    pub fn find(self: &Arc<Self>, sum: Sum) -> Option<Vec<u8>> {
+        lock(&self.later).asked = Some(Instant::now());
+        let name = other_name(sum);
+        lock(&self.wanted).insert(name.clone());
+        let mut folders = self.given.iter().chain(&self.places);
+        let (path, file) = folders.find_map(|folder| {
+            let path = folder.join(&name);
+            let mut file = fs::read(&path).ok()?;
+            let (body, sum) = file.split_last_chunk::<8>()?;
+            let whole = sum_of(body) == u64::from_le_bytes(*sum);
+            file.truncate(body.len());
+            whole.then_some((path, file))
+        })?;
+        if self.places.iter().any(|place| path.starts_with(place)) {
+            self.used(path);
+        }
+        Some(file)
+    }
+
+    /// Writes something down in the background that is no picture, but is kept and thrown away with
+    /// them, and comes with a game as they do.
+    pub fn write_down(self: &Arc<Self>, sum: Sum, bytes: Vec<u8>) {
+        if !self.places.is_empty() {
+            let size = bytes.len();
+            self.add(Job::Write(sum, bytes), size);
+        }
+    }
+
+    /// Notes that this file is still used, once a day.
+    fn used(self: &Arc<Self>, path: PathBuf) {
+        let used = path.metadata().and_then(|about| about.modified());
+        if used.is_ok_and(|at| at.elapsed().is_ok_and(|since| since > FRESH)) {
+            self.add(Job::Used(path), 0);
         }
     }
 
@@ -335,6 +386,10 @@ impl Store {
                 Job::Keep(sum, packed) => {
                     let _ = self.put(sum, &packed);
                 }
+                Job::Write(sum, bytes) => {
+                    let check = sum_of(&bytes).to_le_bytes();
+                    let _ = self.put_file(&other_name(sum), &[&bytes, &check]);
+                }
                 Job::Make(sum, work, done) => {
                     if let Some(packed) = work() {
                         let _ = self.put(sum, &packed);
@@ -376,7 +431,7 @@ impl Store {
     #[must_use]
     pub fn get(self: &Arc<Self>, sum: Sum) -> Option<Packed> {
         lock(&self.later).asked = Some(Instant::now());
-        lock(&self.wanted).insert(sum);
+        lock(&self.wanted).insert(name(sum));
         let given = self.given(sum);
         given.or_else(|| self.get_own(sum))
     }
@@ -390,7 +445,7 @@ impl Store {
         less: impl Fn(u32, u32) -> u32,
     ) -> Option<(Packed, (u32, u32))> {
         lock(&self.later).asked = Some(Instant::now());
-        lock(&self.wanted).insert(sum);
+        lock(&self.wanted).insert(name(sum));
         let mut folders = self.given.iter().chain(&self.places);
         let found = folders.find_map(|folder| read_part(&folder.join(name(sum)), &less));
         found.or_else(|| {
@@ -409,23 +464,25 @@ impl Store {
                 let _ = fs::remove_file(&path);
                 return None;
             };
-            let used = path.metadata().and_then(|about| about.modified());
-            if used.is_ok_and(|at| at.elapsed().is_ok_and(|since| since > FRESH)) {
-                self.add(Job::Used(path), 0);
-            }
+            self.used(path);
             Some(packed)
         })
     }
 
     fn put(&self, sum: Sum, packed: &Packed) -> io::Result<()> {
+        let body = packed.levels.concat();
+        self.put_file(&name(sum), &[&head_of(packed, &body), &body])
+    }
+
+    fn put_file(&self, name: &str, parts: &[&[u8]]) -> io::Result<()> {
         let Some(folder) = self.folder() else {
             return Ok(());
         };
-        let path = folder.join(name(sum));
+        let path = folder.join(name);
         let mut known = lock(&self.bytes);
         let before = known.unwrap_or_else(|| files(folder).iter().map(|(_, size, _)| size).sum());
         let replaced = path.metadata().map_or(0, |about| about.len());
-        write(&path, packed)?;
+        write(&path, parts)?;
         let now = path.metadata().map_or(0, |about| about.len());
         let mut bytes = (before + now).saturating_sub(replaced);
         if bytes > self.room {
@@ -440,7 +497,7 @@ impl Store {
     fn make_room(&self, folder: &Path) -> u64 {
         let mut all = files(folder);
         // What somebody asked for may be asked for again, in another size.
-        let wanted: BTreeSet<_> = lock(&self.wanted).iter().map(|sum| name(*sum)).collect();
+        let wanted = lock(&self.wanted).clone();
         let kept = |path: &Path| {
             let name = path.file_name().and_then(|name| name.to_str());
             name.is_some_and(|name| wanted.contains(name))
@@ -461,6 +518,11 @@ impl Store {
 
 fn name(Sum([a, b]): Sum) -> String {
     format!("{a:016x}{b:016x}.{ENDING}")
+}
+
+/// That of something else.
+fn other_name(Sum([a, b]): Sum) -> String {
+    format!("{a:016x}{b:016x}.made")
 }
 
 /// Makes a folder for pictures unless it is there. One that can only be read is fine, for its
@@ -586,11 +648,9 @@ fn read(file: &[u8]) -> Option<Packed> {
     })
 }
 
-/// Through a file of another name, so that nobody ever finds half a picture.
-fn write(path: &Path, packed: &Packed) -> io::Result<()> {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let body = packed.levels.concat();
-    let mut file = Vec::with_capacity(HEAD + body.len());
+/// What comes before the levels of a picture in its file.
+fn head_of(packed: &Packed, body: &[u8]) -> Vec<u8> {
+    let mut file = Vec::with_capacity(HEAD);
     file.extend(MARK);
     let good = u32::from(packed.good);
     for number in [
@@ -602,12 +662,17 @@ fn write(path: &Path, packed: &Packed) -> io::Result<()> {
     ] {
         file.extend(number.to_le_bytes());
     }
-    file.extend(sum_of(&body).to_le_bytes());
-    file.extend(body);
+    file.extend(sum_of(body).to_le_bytes());
+    file
+}
+
+/// Through a file of another name, so that nobody ever finds half of one.
+fn write(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
     let turn = COUNT.fetch_add(1, Ordering::Relaxed);
     let new = path.with_extension(format!("{}-{turn}.new", std::process::id()));
     let done = File::create(&new)
-        .and_then(|mut to| to.write_all(&file))
+        .and_then(|mut to| parts.iter().try_for_each(|part| to.write_all(part)))
         .and_then(|()| fs::rename(&new, path));
     if done.is_err() {
         let _ = fs::remove_file(&new);
