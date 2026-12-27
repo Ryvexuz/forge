@@ -534,10 +534,11 @@ fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
             "bounce" => quality.bounce = 0,
             "mirrors" => quality.mirrors = 0,
             "mist" => quality.mist = 0,
+            "large-pictures" => quality.pictures = 1024,
             _ => {
                 return Err(format!(
                     "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows, \
-                     simpler-models, bounce, mirrors, mist"
+                     simpler-models, bounce, mirrors, mist, large-pictures"
                 ));
             }
         }
