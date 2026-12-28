@@ -12,8 +12,8 @@ use super::{
     MAX_BREAK_AGAIN, MAX_BREAK_PIECES, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
     MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES,
     MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS,
-    MIN_CELL, MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance,
-    ReverbShape, Shape, Terrain, Value, WorldSettings, moving, prefab_child_id,
+    MIN_CELL, MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance, Shape,
+    Terrain, Value, WorldSettings, ZoneShape, moving, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -339,22 +339,7 @@ impl LevelDocument {
                 "a look goes from -16 to 0 stops down and from 0 to 16 up",
             ));
         }
-        let mut finish = world.finish;
-        for (name, value, [least, most]) in finish.numbers() {
-            if !(least..=most).contains(value) {
-                return Err(range(format!(
-                    "the {name} of a finish is from {least} to {most}"
-                )));
-            }
-        }
-        for (name, color) in finish.colors() {
-            if !(color.iter()).all(|part| (0.0..=Finish::MOST_COLOR).contains(part)) {
-                let most = Finish::MOST_COLOR;
-                return Err(range(format!(
-                    "the {name} parts of a finish have a colour from 0 to {most}"
-                )));
-            }
-        }
+        finished(world.finish)?;
         if let Some(table) = &world.color_table {
             self.check_asset("the finish", table, AssetKind::ColorTable)?;
         }
@@ -456,10 +441,10 @@ impl LevelDocument {
         }
         if let Some(reverb) = &c.reverb {
             match reverb.shape {
-                ReverbShape::Sphere { radius } => {
+                ZoneShape::Sphere { radius } => {
                     positive(format_args!("{at} reverb radius"), &[radius])?;
                 }
-                ReverbShape::Box(size) => {
+                ZoneShape::Box(size) => {
                     positive(format_args!("{at} reverb size"), &size)?;
                 }
             }
@@ -480,6 +465,18 @@ impl LevelDocument {
                     )));
                 }
             }
+        }
+        if let Some(zone) = &c.finish {
+            match zone.shape {
+                ZoneShape::Sphere { radius } => {
+                    positive(format_args!("{at} finish radius"), &[radius])?;
+                }
+                ZoneShape::Box(size) => {
+                    positive(format_args!("{at} finish size"), &size)?;
+                }
+            }
+            at_least_zero(format_args!("{at} finish fade"), &[zone.fade])?;
+            finished(zone.finish)?;
         }
         if let Some(camera) = &c.camera {
             positive(
@@ -1142,6 +1139,25 @@ fn check_parents<K: Copy + Ord + Display, T>(
                 )));
             }
             above = parent(next);
+        }
+    }
+    Ok(())
+}
+
+fn finished(mut finish: Finish) -> Result<(), LevelError> {
+    for (name, value, [least, most]) in finish.numbers() {
+        if !(least..=most).contains(value) {
+            return Err(range(format!(
+                "the {name} of a finish is from {least} to {most}"
+            )));
+        }
+    }
+    for (name, color) in finish.colors() {
+        if !(color.iter()).all(|part| (0.0..=Finish::MOST_COLOR).contains(part)) {
+            let most = Finish::MOST_COLOR;
+            return Err(range(format!(
+                "the {name} parts of a finish have a colour from 0 to {most}"
+            )));
         }
     }
     Ok(())

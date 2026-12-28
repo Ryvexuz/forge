@@ -313,6 +313,52 @@ fn a_level_says_how_its_picture_is_finished() {
 }
 
 #[test]
+fn a_place_in_a_level_finishes_pictures_in_its_own_way() {
+    let folder = Folder::new("time-zone");
+    let script = b"local t = 0
+function fixed_update()
+        entity.position = vector.create(t, 0, 0) t += 1
+        if t == 12 then world.picture({ exposure = 4 }) end
+        if t == 14 then world.picture() end
+end";
+    folder.write("walk.luau", script);
+    // A turned box from -2 to 2 with a fade of two metres, and a ball in it that counts more.
+    let world = "world
+  finish exposure 2
+entity 1 \"Eye\"
+  camera active
+  script walk
+                 entity 2 \"Hall\"
+  rotation 0 0.70710677 0 0.70710677
+  scale 2 1 1
+                 finish box 5 4 4 fade 2 exposure 1 warmth 0.5
+                 entity 3 \"Lamp\"
+  finish sphere 0.5 fade 0 priority 1 exposure 0.5
+";
+    let level = folder.level("zone", &[("walk", "walk.luau")], world);
+    let mut game = start(&level);
+    let mut seen = Vec::new();
+    for _ in 0..16 {
+        wait(&mut game, 1);
+        let (eye, finish) = (game.picture().view.eye, game.picture().finish);
+        seen.push((eye.x, finish.exposure, finish.warmth));
+    }
+    for (x, exposure, warmth) in [
+        (0.0, 0.5, 0.0),
+        (1.0, 1.0, 0.5),
+        (2.0, 1.0, 0.5),
+        (3.0, 1.5, 0.25),
+        (4.0, 2.0, 0.0),
+    ] {
+        let now = seen.iter().find(|(at, ..)| *at == x).expect("place");
+        let off = (now.1 - exposure).abs() + (now.2 - warmth).abs();
+        assert!(off < 1e-5, "{now:?} and not {exposure} {warmth}");
+    }
+    assert!(seen.iter().any(|(_, exposure, _)| *exposure == 4.0));
+    assert_eq!(seen.last().unwrap().1, 2.0);
+}
+
+#[test]
 fn a_script_finishes_the_picture() {
     let script = r#"
         function start() world.picture({ exposure = 3, saturation = 0 }, 0.5) end

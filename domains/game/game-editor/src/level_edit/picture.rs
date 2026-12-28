@@ -2,13 +2,13 @@
 //! gives the renderer, too.
 
 use foundation::mat::DMat4;
-use foundation::transform::DTransform;
+use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView};
+use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView, finish_at};
 use live_link::level_document::{Finish, Light, WorldSettings};
 use viewport_tools::{Lens, View};
 
-use super::{LevelEditor, wide};
+use super::{LevelEditor, narrow, wide};
 
 /// Metres. Nearer than a player's camera, because editors look at small things
 /// from close up.
@@ -34,7 +34,14 @@ impl LevelEditor {
         } = &self.level.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut zones = Vec::new();
         for entity in self.objects() {
+            if let Some(zone) = self.finish_zone(entity).filter(|_| !self.is_unseen(entity)) {
+                let at = self.world(entity);
+                let at =
+                    Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into());
+                zones.push((entity, zone, at));
+            }
             let (model, light) = (self.model(entity), self.light(entity));
             if (model.is_none() && light.is_none()) || self.is_unseen(entity) {
                 continue;
@@ -96,7 +103,7 @@ impl LevelEditor {
             // Nobody would see what they do if it was blurred while the view turns.
             finish: Finish {
                 shutter: 0.0,
-                ..*finish
+                ..finish_at(*finish, zones, view.eye().into())
             },
             presses: Vec::new(),
         })

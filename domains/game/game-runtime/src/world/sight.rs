@@ -1,8 +1,9 @@
 //! What the player here has in front of them: the picture, the pointer and the devices.
 
+use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{ControlName, Device, SightHost};
-use live_link::level_document::Finish;
+use live_link::level_document::{Finish, FinishZone};
 
 use super::state::{Moment, World, no_action};
 
@@ -21,7 +22,7 @@ impl Sight {
         self.passed = (self.passed + seconds).min(self.seconds);
     }
 
-    /// `usual` is that of the level.
+    /// `usual` is that of the level where the picture is taken.
     pub fn now(&self, usual: Finish) -> Finish {
         let to = self.to.unwrap_or(usual);
         if self.passed >= self.seconds {
@@ -29,6 +30,34 @@ impl Sight {
         }
         (self.from.unwrap_or(usual)).mixed(to, self.passed / self.seconds)
     }
+
+    /// Where another change starts.
+    fn goal(&self, usual: Finish) -> Option<Finish> {
+        if self.passed >= self.seconds {
+            return self.to;
+        }
+        Some(self.now(usual))
+    }
+}
+
+/// The finish of the level where `eye` is, from the zones there.
+pub fn finish_at<'a>(
+    level: Finish,
+    zones: impl IntoIterator<Item = (u64, &'a FinishZone, Transform)>,
+    eye: Vec3,
+) -> Finish {
+    let mut near = Vec::new();
+    for (id, zone, at) in zones {
+        let away = at.rotation.inverse().rotate_vec(eye - at.translation);
+        let share = zone.share(away.to_array(), at.scale.to_array());
+        if share > 0.0 {
+            near.push((zone.priority, id, share, zone.finish));
+        }
+    }
+    near.sort_by_key(|(priority, id, ..)| (*priority, *id));
+    near.iter().fold(level, |finish, (.., share, zone)| {
+        finish.mixed(*zone, *share)
+    })
 }
 
 impl World {
@@ -82,9 +111,11 @@ impl SightHost for World {
     }
 
     fn finish(&mut self, finish: Finish, seconds: f32) {
+        let usual = self.usual_finish();
         self.sight = Sight {
-            from: Some(self.sight.now(self.usual_finish())),
-            to: Some(finish),
+            from: self.sight.goal(usual),
+            // Then the level has its say again, also where it has something else for a place.
+            to: (finish != usual).then_some(finish),
             passed: 0.0,
             seconds,
         };

@@ -734,6 +734,7 @@ pub enum ComponentKind {
     Sound,
     Reverb,
     Camera,
+    Finish,
     Walker,
     NavLink,
     NavVolume,
@@ -756,7 +757,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -767,6 +768,7 @@ impl ComponentKind {
         Self::Sound,
         Self::Reverb,
         Self::Camera,
+        Self::Finish,
         Self::Walker,
         Self::NavLink,
         Self::NavVolume,
@@ -800,6 +802,7 @@ impl ComponentKind {
             Self::Sound => "sound",
             Self::Reverb => "reverb",
             Self::Camera => "camera",
+            Self::Finish => "finish",
             Self::Walker => "walker",
             Self::NavLink => "nav-link",
             Self::NavVolume => "nav-volume",
@@ -835,6 +838,7 @@ pub struct Components {
     pub sound: Option<Sound>,
     pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
+    pub finish: Option<FinishZone>,
     pub walker: Option<Walker>,
     pub nav_link: Option<NavLink>,
     pub nav_volume: Option<NavVolume>,
@@ -1131,7 +1135,7 @@ pub struct Sound {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ReverbShape {
+pub enum ZoneShape {
     Sphere {
         radius: f32,
     },
@@ -1139,10 +1143,55 @@ pub enum ReverbShape {
     Box([f32; 3]),
 }
 
+/// Pictures taken from within are finished in a way of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinishZone {
+    pub shape: ZoneShape,
+    /// Those with higher ones come on top of others.
+    pub priority: i32,
+    /// Metres outside over which it fades.
+    pub fade: f32,
+    /// In place of that of the level.
+    pub finish: Finish,
+}
+
+impl Default for FinishZone {
+    fn default() -> Self {
+        Self {
+            shape: ZoneShape::Box([10.0, 4.0, 10.0]),
+            priority: 0,
+            fade: 2.0,
+            finish: Finish::default(),
+        }
+    }
+}
+
+impl FinishZone {
+    /// How much of it there is at a place, from 0 to 1. The place is seen from the middle of the zone and
+    /// turned with it, but in metres of the world. `scale` is that of the entity.
+    pub fn share(&self, at: [f32; 3], scale: [f32; 3]) -> f32 {
+        let scale = scale.map(f32::abs);
+        let long = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let outside = match self.shape {
+            ZoneShape::Sphere { radius } => {
+                long(at) - radius * scale[0].max(scale[1]).max(scale[2])
+            }
+            ZoneShape::Box(sides) => long(std::array::from_fn(|i| {
+                (at[i].abs() - 0.5 * sides[i] * scale[i]).max(0.0)
+            })),
+        };
+        if outside <= 0.0 {
+            1.0
+        } else {
+            (1.0 - outside / self.fade.max(1e-6)).max(0.0)
+        }
+    }
+}
+
 /// Environmental reverb room/zone picked up by the listener.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReverbZone {
-    pub shape: ReverbShape,
+    pub shape: ZoneShape,
     /// Higher priority wins when zones overlap.
     pub priority: i32,
     /// Fade distance in metres outside the zone boundary.
@@ -1160,7 +1209,7 @@ pub struct ReverbZone {
 impl Default for ReverbZone {
     fn default() -> Self {
         Self {
-            shape: ReverbShape::Box([10.0, 4.0, 10.0]),
+            shape: ZoneShape::Box([10.0, 4.0, 10.0]),
             priority: 0,
             fade: 2.0,
             decay: 2.0,

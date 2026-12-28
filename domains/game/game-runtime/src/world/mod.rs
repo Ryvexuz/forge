@@ -65,6 +65,7 @@ mod screen;
 mod sequences;
 mod show;
 mod sight;
+pub use sight::finish_at;
 mod solid;
 mod sound;
 mod speaker;

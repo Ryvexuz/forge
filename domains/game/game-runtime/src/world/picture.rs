@@ -21,6 +21,7 @@ use super::look::lit;
 use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
 use super::pools::ShownWater;
+use super::sight::finish_at;
 use super::state::{STEP, World, forward};
 use gpu::scene::{Focus, Paint, Press};
 
@@ -365,8 +366,12 @@ impl Game {
         let mut hanging = Vec::new();
         let mut broken = world.bodies.pieces(part);
         let vehicles = world.of_vehicles();
+        let mut zones = Vec::new();
         for (entity, thing) in world.entities().iter() {
             let parts = &thing.components;
+            if let Some(zone) = &parts.finish {
+                zones.push((entity, zone, thing.drawn(part)));
+            }
             if parts.model.is_none() && parts.light.is_none() && parts.decal.is_none() {
                 continue;
             }
@@ -473,7 +478,7 @@ impl Game {
             decals,
             tracks,
             waters: waters.collect(),
-            finish: world.sight.now(settings.finish),
+            finish: world.sight.now(finish_at(settings.finish, zones, view.eye)),
             presses: world.presses(part, view.eye),
         }
     }

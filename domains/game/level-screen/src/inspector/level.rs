@@ -389,10 +389,8 @@ fn look(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
     });
 }
 
-/// What is done to the picture at the end.
-fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
-    let mut now = world.now().finish;
-    let label = |name: &str| match name {
+pub(super) fn finish_label(name: &str) -> &'static str {
+    match name {
         "table" => "Colors of the Table",
         "fringe" => "Color Fringes",
         "shutter" => "Motion Blur",
@@ -407,7 +405,12 @@ fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
         "warmth" => "Warmth",
         "tint" => "Tint",
         _ => "Grain",
-    };
+    }
+}
+
+/// What is done to the picture at the end.
+fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
+    let mut now = world.now().finish;
     let has_table = world.now().color_table.is_some();
     let numbers = now
         .numbers()
@@ -419,13 +422,13 @@ fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
         let spec = NumberSpec::default()
             .range(least.into(), most.into())
             .speed(0.01);
-        world.number(rows, label(name), spec, value, |world, to| {
+        world.number(rows, finish_label(name), spec, value, |world, to| {
             *world.finish.numbers()[at].1 = to;
         });
     }
     let colors = now.colors().map(|(name, color)| (name, *color));
     for (at, (name, color)) in colors.into_iter().enumerate() {
-        world.color(rows, label(name), color, |world, to| {
+        world.color(rows, finish_label(name), color, |world, to| {
             *world.finish.colors()[at].1 = to.map(|part| part.min(Finish::MOST_COLOR));
         });
     }

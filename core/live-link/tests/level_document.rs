@@ -1289,6 +1289,16 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             autoplay: false,
         }),
         reverb: Some(ReverbZone::default()),
+        finish: Some(FinishZone {
+            shape: ZoneShape::Sphere { radius: 3.0 },
+            priority: 2,
+            fade: 0.5,
+            finish: Finish {
+                warmth: 0.5,
+                dark: [0.5, 1.0, 2.0],
+                ..Finish::default()
+            },
+        }),
         camera: Some(Camera {
             fov: 60.0,
             near: 0.1,

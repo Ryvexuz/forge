@@ -95,6 +95,8 @@ decal ASSET [size S] [picture N] [tint R G B OPACITY]
 sound ASSET [event "NAME"] [volume V] [pitch P] [range METRES] [loop] [autoplay]
 reverb sphere RADIUS [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
 reverb box X Y Z [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
+finish sphere RADIUS [fade METRES] [priority N] [WORD VALUE] ...
+finish box X Y Z [fade METRES] [priority N] [WORD VALUE] ...
 camera [fov DEGREES] [near METRES] [far METRES] [focus METRES] [stop F] [blades N] [active]
 walker speed S [acceleration A] [priority N] [size NAME]
 nav-link end X Y Z [one-way] [area NAME] [cost N]
@@ -129,6 +131,7 @@ property NAME TYPE VALUE
 | `decal` | A mark on everything below: it points along -Y, and the top of its picture along -Z. `size` and `tint` are factors, 1 without the word. `picture` is which one of a file with several, counted from 0 |
 | `sound` | A sound, an event of a bank, or a bank with `event`. Without `range` it is as loud everywhere. It waits for a script unless it says `autoplay` |
 | `reverb` | How a room sounds around whoever is in it. 2 seconds, `damping` 0.35, `wet` 0.35, `send` 0.5, `fade` 2 metres, `priority` 0 |
+| `finish` | How pictures are finished that are taken from within, in place of what the level says. The words are [those of the world](#lines) without `colors`, in the same order. What is not said is as usual, and not as in the level. `fade` is 2 metres outside of it and `priority` 0. Of two that overlap, the one with the higher priority comes on top. What a script says with `world.picture` counts everywhere |
 | `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. With `focus` things are sharp at that distance and blurred before and behind it as by the lens of a camera for full frame film: `stop`, 2.8 if nothing is said, says how wide it is open, from 0.7 for very much blur to 64 for none, and `blades` how many edges spots of light then have, which are round without it. The level starts with the `active` one, or else the first |
 | `walker`, `nav-link`, `nav-volume` | See [Navigation](#navigation) |
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |

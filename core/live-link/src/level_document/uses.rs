@@ -64,6 +64,7 @@ fn in_components<'a>(components: &'a Components, out: &mut BTreeSet<&'a str>) {
         sound,
         reverb: _,
         camera: _,
+        finish: _,
         spawn: _,
         mind,
         senses: _,
