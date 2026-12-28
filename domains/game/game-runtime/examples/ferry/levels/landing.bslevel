@@ -9,7 +9,7 @@ world
   sky-top 0.18 0.36 0.72
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.6
-  sky-air 1.1 clouds 0.2 above 600 stars 0
+  sky-air 1.1 clouds 0.2 above 600 stars 0 moon-size 1.4 moon-full
   bounce 1
   mirrors 1
   sun 0.96 -0.155 0.17 color 1 1 1 intensity 4.2 shadows

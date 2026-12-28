@@ -40,11 +40,10 @@ local function light()
 	-- What burns gets stronger from the first minute to the last.
 	local dusk = math.clamp((far - 0.12) / 0.75, 0, 1)
 	if entity:get("moon") then
-		-- The same light, high over the lake and weak: the moon.
+		-- Hours later: the moon stands over the lake.
 		dusk = 1
 		world.daylight({
-			from = up_there(33, -48), strength = 0.1, color = vector.create(0.72, 0.85, 1),
-			sky = 1.1, clouds = 0.2, stars = 1,
+			from = up_there(-16, 40), sky = 1.1, clouds = 0.2, stars = 1, moonlight = 2, moon_from = up_there(19, -62),
 		})
 		world.picture({ exposure = 1.35 })
 	else

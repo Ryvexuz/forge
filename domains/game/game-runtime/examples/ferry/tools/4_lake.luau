@@ -27,7 +27,7 @@ object.create({ name = "Lake", at = { 0, 0, -120 }, water = {
 } })
 world.change({
 	wind = { 1.3, 0, 0.9 },
-	sky = { ambient = 0.6, bounce = 1, mirrors = 1, air = { dust = 1.1, clouds = 0.2, above = 600, stars = 0 } },
+	sky = { ambient = 0.6, bounce = 1, mirrors = 1, air = { dust = 1.1, clouds = 0.2, above = 600, stars = 0, moon = { size = 1.4, full = true } } },
 	-- A low sun over the open end of the lake.
 	sun = { direction = { 0.96, -0.155, 0.17 }, color = { 1, 1, 1 }, intensity = 4.2, shadows = true },
 	mist = { density = 0.0016, height = 12 },
