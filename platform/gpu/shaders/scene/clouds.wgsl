@@ -23,6 +23,17 @@ struct Job {
 @group(0) @binding(8) var clamped: sampler;
 @group(0) @binding(9) var cloud_maps: texture_2d_array<f32>;
 @group(0) @binding(10) var cloud_shade: texture_2d_array<f32>;
+// For what the picture itself shows of them.
+struct Look {
+    last: mat4x4<f32>,  // from a direction to where the last picture has it, in clip space
+    off: vec4<f32>,     // how far what the eye sees has moved since, for a height of one; how much a new ray counts
+                        // against what was there; 1 when there is something
+    turn: vec4<u32>,    // which texel of each block has its turn; texels along a block; a number that moves noise
+};
+@group(0) @binding(11) var<uniform> look: Look;
+@group(0) @binding(12) var distances: texture_2d<f32>;
+@group(0) @binding(13) var fresh: texture_2d<f32>;
+@group(0) @binding(14) var history: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const PLANET: f32 = 6360000.0;
@@ -120,17 +131,19 @@ fn dense(at: vec2<f32>, up: f32, fine: bool) -> f32 {
     let here = clamp(cover + (weather - 0.45) * 2.4 * cover * (1.0 - cover), 0.0, 1.0);
     // Flat below and round above. The more there are, the more they join to a layer.
     let top = mix(0.35 + 0.5 * weather, 0.85, here * here);
-    let form = smoothstep(0.0, 0.05, h) * (1.0 - smoothstep(0.35 * top, 1.15 * top, h));
     let p = vec3<f32>(at.x, up, at.y);
     let mass = textureSampleLevel(shapes, tiled, p / SHAPE, 0.0);
+    // Where the air is damp enough lies at one height, and only by a little lower in the middle of a cloud.
+    let form = smoothstep(0.0, 0.16, h + 0.1 * (mass.b - 0.5)) * (1.0 - smoothstep(0.35 * top, 1.15 * top, h));
     let least = mix(0.88, 0.18, here);
     var d = clamp(stretched(mass.r * form, least, least + 0.35), 0.0, 1.0);
     if (fine && d > 0.0 && d < 1.0) {
         let curls = textureSampleLevel(details, tiled, p / DETAIL, 0.0).rg;
-        let bite = curls.r * 0.65 + curls.g * 0.35;
-        // Wisps below and lumps above.
-        let part = mix(1.0 - bite, bite, clamp(h * 6.0, 0.0, 1.0));
-        d = clamp(stretched(d, part * 0.6, 1.0) * 3.0, 0.0, 1.0);
+        let small = textureSampleLevel(details, tiled, p / (DETAIL * 0.23) + 0.31, 0.0).rg;
+        let bite = curls.r * 0.5 + curls.g * 0.25 + small.r * 0.17 + small.g * 0.08;
+        // Wisps below, and above heads that swell out of each other.
+        let part = mix(bite, 1.0 - bite, clamp(h * 8.0, 0.0, 1.0));
+        d = clamp(stretched(d, part * 0.8, 1.0) * mix(1.2, 3.0, clamp(h * 5.0, 0.0, 1.0)), 0.0, 1.0);
     }
     return d;
 }
@@ -161,11 +174,11 @@ fn thrown(cosine: f32, soft: f32) -> f32 {
 fn shaded_by(at: vec2<f32>, up: f32) -> f32 {
     var sum = 0.0;
     var before = 0.0;
-    for (var i = 1; i <= 5; i = i + 1) {
-        let to = 60.0 * f32(i * i);
+    for (var i = 1; i <= 6; i = i + 1) {
+        let to = 30.0 * f32(i * i);
         let t = mix(before, to, 0.5);
         let high = up + job.toward.y * t;
-        sum = sum + dense(at + job.toward.xz * t, high, i < 2) * (to - before);
+        sum = sum + dense(at + job.toward.xz * t, high, i < 4) * (to - before);
         before = to;
     }
     return sum * job.layer.w;
@@ -182,17 +195,14 @@ fn around() -> array<vec3<f32>, 2> {
     return array<vec3<f32>, 2>(sky, land);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_clouds(@builtin(global_invocation_id) id: vec3<u32>) {
-    let texel = id.xy + job.tile.xy;
-    let dir = cloud_way((vec2<f32>(texel) + 0.5) / f32(textureDimensions(picture).x));
+// What the clouds in a direction shine, and how much comes through them. `shift` is from 0 to 1, where rays begin.
+fn marched(dir: vec3<f32>, shift: f32) -> vec4<f32> {
     let start = rises(dir.y, job.layer.x);
     let end = rises(dir.y, job.layer.x + job.layer.y);
     // Those that far away are behind too much air to be seen, and there is not a picture of each.
     let near = 1.0 - smoothstep(50000.0, 100000.0, start);
     if (near <= 0.0) {
-        textureStore(picture, texel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        return;
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let long = min(end - start, 20000.0);
     // Long steps through the open, and short ones where there is something.
@@ -203,8 +213,6 @@ fn cs_clouds(@builtin(global_invocation_id) id: vec3<u32>) {
     var light = vec3<f32>(0.0);
     var clear = 1.0;
     var far = 0.0;
-    // Neighbours begin at different depths (Jimenez 2014).
-    let shift = fract(52.9829189 * fract(dot(vec2<f32>(texel), vec2<f32>(0.06711056, 0.00583715))));
     var t = start + wide * shift;
     var step = wide;
     var empty = 0;
@@ -277,7 +285,122 @@ fn cs_clouds(@builtin(global_invocation_id) id: vec3<u32>) {
         let share = (1.0 - seen) / max(1.0 - exp(-whole * slope), vec3<f32>(1e-4));
         out = vec4<f32>(light * seen + computed(dir) * share * (1.0 - clear), clear);
     }
-    textureStore(picture, texel, mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), out, near));
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), out, near);
+}
+
+// Neighbours begin at different depths (Jimenez 2014).
+fn spread(texel: vec2<u32>) -> f32 {
+    return fract(52.9829189 * fract(dot(vec2<f32>(texel), vec2<f32>(0.06711056, 0.00583715))));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_clouds(@builtin(global_invocation_id) id: vec3<u32>) {
+    let texel = id.xy + job.tile.xy;
+    let dir = cloud_way((vec2<f32>(texel) + 0.5) / f32(textureDimensions(picture).x));
+    textureStore(picture, texel, marched(dir, spread(texel)));
+}
+
+// ---- What the picture shows ---------------------------------------------------------------------
+
+fn way_at(place: vec2<f32>) -> vec3<f32> {
+    let ndc = place * 2.0 - 1.0;
+    return normalize(g.forward.xyz + g.right.xyz * ndc.x - g.up.xyz * ndc.y);
+}
+
+// Whether the sky shows in a texel or right beside it.
+fn is_open(texel: vec2<u32>) -> bool {
+    let limit = vec2<i32>(textureDimensions(distances)) - 1;
+    for (var i = 0; i < 9; i = i + 1) {
+        let at = clamp(vec2<i32>(texel) + vec2<i32>(i % 3, i / 3) - 1, vec2<i32>(0), limit);
+        if (textureLoad(distances, at, 0).r > 1e5) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A ray for one texel of each block. All of them lie side by side, which keeps the units of the GPU full.
+@compute @workgroup_size(8, 8, 1)
+fn cs_rays(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(distances);
+    let texel = id.xy * look.turn.z + look.turn.xy;
+    // Less than nothing says that there was no ray.
+    var out = vec4<f32>(-1.0);
+    if (all(texel < size) && is_open(texel)) {
+        let dir = way_at((vec2<f32>(texel) + 0.5) / vec2<f32>(size));
+        out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        if (dir.y > 0.0) {
+            out = marched(dir, fract(spread(texel) + f32(look.turn.w) * 0.618034));
+        }
+    }
+    textureStore(picture, id.xy, out);
+}
+
+// The last picture between texels, as sharp as it was (Catmull and Rom 1974), and nothing that none of the four
+// around it has.
+fn before(place: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(history));
+    let at = place * size;
+    let middle = floor(at - 0.5) + 0.5;
+    let f = at - middle;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let both = w1 + w2;
+    let p0 = (middle - 1.0) / size;
+    let p1 = (middle + w2 / both) / size;
+    let p3 = (middle + 2.0) / size;
+    let sum = textureSampleLevel(history, clamped, vec2<f32>(p1.x, p0.y), 0.0) * (both.x * w0.y)
+        + textureSampleLevel(history, clamped, vec2<f32>(p0.x, p1.y), 0.0) * (w0.x * both.y)
+        + textureSampleLevel(history, clamped, p1, 0.0) * (both.x * both.y)
+        + textureSampleLevel(history, clamped, vec2<f32>(p3.x, p1.y), 0.0) * (w3.x * both.y)
+        + textureSampleLevel(history, clamped, vec2<f32>(p1.x, p3.y), 0.0) * (both.x * w3.y);
+    let whole = both.x * w0.y + w0.x * both.y + both.x * both.y + w3.x * both.y + both.x * w3.y;
+    var least = vec4<f32>(1e9);
+    var most = vec4<f32>(-1e9);
+    let limit = vec2<i32>(size) - 1;
+    for (var i = 0; i < 4; i = i + 1) {
+        let near = textureLoad(history, clamp(vec2<i32>(middle) + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), limit), 0);
+        least = min(least, near);
+        most = max(most, near);
+    }
+    return clamp(sum / whole, least, most);
+}
+
+// Puts new rays into what the last picture had there. Where it had nothing the picture of the whole sky serves
+// until a ray comes.
+@compute @workgroup_size(8, 8, 1)
+fn cs_look(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(picture);
+    if (any(id.xy >= size)) {
+        return;
+    }
+    let dir = way_at((vec2<f32>(id.xy) + 0.5) / vec2<f32>(size));
+    var out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (dir.y > 0.0) {
+        var known = false;
+        if (look.off.w > 0.0) {
+            let then = vec3<f32>(dir.x + look.off.x * dir.y, dir.y, dir.z + look.off.y * dir.y);
+            let clip = look.last * vec4<f32>(then, 0.0);
+            let place = vec2<f32>(clip.x, -clip.y) / max(clip.w, 1e-6) * 0.5 + 0.5;
+            known = clip.w > 0.0 && all(place >= vec2<f32>(0.0)) && all(place <= vec2<f32>(1.0));
+            if (known) {
+                out = before(place);
+            }
+        }
+        if (!known) {
+            out = clouds_along(dir);
+        }
+        let block = id.xy / look.turn.z;
+        if (all(block * look.turn.z + look.turn.xy == id.xy)) {
+            let new_one = textureLoad(fresh, block, 0);
+            if (new_one.a >= 0.0) {
+                out = mix(out, new_one, look.off.z);
+            }
+        }
+    }
+    textureStore(picture, id.xy, out);
 }
 
 // How much of the sun gets through to a level below them.

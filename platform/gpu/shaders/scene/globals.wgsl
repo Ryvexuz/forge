@@ -52,7 +52,8 @@ struct Globals {
     // Clouds with depth, as `cloud_map.wgsl` reads them: 1 when there are any, which two pictures are shown and
     // how much of the second; how far what the eye sees has moved since each, for a height of one; where the
     // corners of the two pictures of their shade are; how far a ray of the sun goes sideways for each metre up,
-    // how much of the sun gets through on average, 1 / the width of those; and the heights that they are for.
+    // how much of the sun gets through on average, 1 / the width of those; and the heights that they are for, then
+    // 1 when there is one of what the picture itself shows of them.
     clouds: array<vec4<f32>, 5>,
     // What the finished picture goes through, for present.wgsl: three rows that balance white, with how much grain,
     // colour fringes and colours from the table there are; then what dark, middle and bright parts are multiplied

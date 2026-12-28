@@ -21,6 +21,7 @@
 @group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
 @group(0) @binding(27) var cloud_maps: texture_2d_array<f32>;   // both from clouds.wgsl
 @group(0) @binding(28) var cloud_shade: texture_2d_array<f32>;
+@group(0) @binding(37) var cloud_look: texture_2d<f32>;
 @group(0) @binding(29) var grass_cover: texture_2d<f32>;       // from cover.rs
 @group(0) @binding(12) var<storage, read> lights: array<Light>;
 @group(0) @binding(13) var<storage, read> cells: array<u32>;

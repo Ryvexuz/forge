@@ -1,9 +1,12 @@
 //! Clouds with depth. They are worked out for the whole sky in one picture, a part of it in each frame, and the
-//! sky shows what lies between the last two that are complete.
+//! sky shows what lies between the last two that are complete. That is what they light and what mirrors show.
+//! What the eye sees is finer: it has a picture of its own, see [`Above`].
+use super::light::View;
 use super::pipelines::HDR;
 use super::renderer::{extent, texture};
+use super::temporal::around;
 use super::timing::{Part, Stamps};
-use super::{CloudLayer, Vec3};
+use super::{CloudLayer, Vec3, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
@@ -38,6 +41,64 @@ struct Job {
     toward: [f32; 4],
 }
 
+/// Laid out as `Look` in clouds.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Look {
+    last: [f32; 16],
+    off: [f32; 4],
+    turn: [u32; 4],
+}
+
+/// Texels along a block of what the eye sees, of which one has a new ray in each frame, and in which order they
+/// have their turns, so that those which follow each other are far apart.
+const BLOCK: u32 = 4;
+const ORDER: [u32; 16] = [0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12];
+/// How much a new ray counts against what was there. Less lets less noise through, and changes come later.
+const NEWS: f32 = 0.8;
+/// Rays for each texel of a picture that stands alone.
+const STILL_RAYS: u32 = 4;
+
+/// The clouds as one picture shows them, with half as many texels each way. A part of them has new rays in each
+/// frame, and the rest is where the last picture had it (Schneider 2015).
+pub(super) struct Above {
+    pub view: wgpu::TextureView,
+    distances: wgpu::TextureView,
+    /// What is shown, what is being made and what new rays have found.
+    shown: wgpu::Texture,
+    made: wgpu::Texture,
+    fresh: wgpu::Texture,
+    turn: u32,
+    /// From where the last one was taken, and how far the clouds had moved by then.
+    then: Option<(View, [f32; 2])>,
+}
+
+impl Above {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        distances: &wgpu::TextureView,
+    ) -> Self {
+        use wgpu::TextureUsages as Usage;
+        let make = |label, more| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                usage: Usage::TEXTURE_BINDING | more,
+                ..texture(label, size, HDR, 1)
+            })
+        };
+        let shown = make("clouds seen", Usage::COPY_DST);
+        Self {
+            view: shown.create_view(&Default::default()),
+            distances: distances.clone(),
+            shown,
+            made: make("clouds seen next", Usage::STORAGE_BINDING | Usage::COPY_SRC),
+            fresh: make("rays into clouds", Usage::STORAGE_BINDING),
+            turn: 0,
+            then: None,
+        }
+    }
+}
+
 /// What they look like depends on this, on where the eye is and on how far they have moved.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Weather {
@@ -64,6 +125,41 @@ impl Weather {
             && (now - then).abs() <= 0.2 * now.max(then) + 0.01
     }
 
+    /// What a pass has to do for a picture from there, beginning with a texel.
+    fn job(&self, ctx: &GpuContext, then: Taken, tile: [u32; 2]) -> wgpu::Buffer {
+        let with = |v: Vec3, w: f32| [v[0], v[1], v[2], w];
+        let place = |k: usize| then.eye[2 * k] - then.moved[k];
+        ctx.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("clouds"),
+            contents: bytemuck::bytes_of(&Job {
+                layer: [
+                    self.above(then.eye),
+                    self.layer.high.max(50.0),
+                    amount(self.cover),
+                    THICKNESS,
+                ],
+                eye: [place(0), place(1), 0.0, SHADE_METRES],
+                tile: [tile[0], tile[1], 0, 0],
+                sun: with(self.light, 0.0),
+                air: with(self.air, 0.0),
+                dust: with(self.dust, 1.0 - self.cover),
+                toward: with(self.sun, 0.0),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    }
+
+    /// How far above an eye they begin. One among them sees them from right below.
+    fn above(&self, eye: Vec3) -> f32 {
+        (self.layer.from - eye[1]).max(50.0)
+    }
+
+    /// How high above an eye most of what one sees of them from below is. Measured, by how far their pictures
+    /// were off after a while.
+    fn middle(&self, eye: Vec3) -> f32 {
+        (self.layer.from + 0.2 * self.layer.high - eye[1]).max(50.0)
+    }
+
     /// How far a ray of the sun goes sideways for each metre up.
     fn slope(&self) -> [f32; 2] {
         [0, 2].map(|k| self.sun[k] / self.sun[1].max(LOW_SUN))
@@ -84,7 +180,7 @@ struct Taken {
 fn amount(cover: f32) -> f32 {
     let off = cover - 0.5;
     let full = ((cover - 0.9) / 0.1).clamp(0.0, 1.0);
-    0.383 + 0.34 * off + 0.58 * off * off * off + 0.35 * full * full
+    0.465 + 0.36 * off + 0.63 * off * off * off + 0.25 * full * full
 }
 
 /// The pictures that there are.
@@ -107,9 +203,12 @@ struct State {
 struct Works {
     clouds: wgpu::ComputePipeline,
     shade: wgpu::ComputePipeline,
+    rays: wgpu::ComputePipeline,
+    look: wgpu::ComputePipeline,
     shapes: wgpu::TextureView,
     details: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    clamped: wgpu::Sampler,
 }
 
 pub(super) struct Clouds {
@@ -196,6 +295,14 @@ fn works(ctx: &GpuContext, source: &str) -> Works {
         shade: pipeline("cs_shade"),
         shapes,
         details,
+        rays: pipeline("cs_rays"),
+        look: pipeline("cs_look"),
+        clamped: device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("clouds seen"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        }),
         sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("clouds"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -303,9 +410,9 @@ impl Clouds {
         let Some(state) = &self.state else {
             return [[0.0; 4]; 5];
         };
-        let Weather { layer, cover, .. } = state.weather;
+        let cover = state.weather.cover;
         let now = state.now;
-        let middle = (layer.from + 0.4 * layer.high - now.eye[1]).max(50.0);
+        let middle = state.weather.middle(now.eye);
         let [before, last, _] = state.order;
         let shown = [before, last].map(|at| state.taken[at]);
         let [a, b] = shown.map(|then| {
@@ -314,10 +421,12 @@ impl Clouds {
                 (now.eye[2 * k] - then.eye[2 * k] - went) / middle
             })
         });
-        // Where the corner of the shade is by now. It moves with the clouds and with the sun.
+        // Where the corner of the shade is by now. It moves with the clouds and with the sun, whose rays all of
+        // a cloud is in the way of.
+        let within = middle + 0.2 * state.weather.layer.high;
         let [c, d] = shown.map(|then| {
             [0, 1].map(|k| {
-                let went = now.moved[k] - then.moved[k] - (now.slope[k] - then.slope[k]) * middle;
+                let went = now.moved[k] - then.moved[k] - (now.slope[k] - then.slope[k]) * within;
                 then.eye[2 * k] + went - 0.5 * SHADE_METRES
             })
         });
@@ -349,30 +458,6 @@ impl Clouds {
         }
         let layer = if whole { 0 } else { state.order[2] };
         let weather = state.next;
-        let job = |then: Taken, tile: [u32; 2]| {
-            let with = |v: Vec3, w: f32| [v[0], v[1], v[2], w];
-            let CloudLayer { from, high, .. } = weather.layer;
-            let place = |k: usize| then.eye[2 * k] - then.moved[k];
-            ctx.device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("clouds"),
-                contents: bytemuck::bytes_of(&Job {
-                    // An eye among them sees them from right below.
-                    layer: [
-                        (from - then.eye[1]).max(50.0),
-                        high.max(50.0),
-                        amount(weather.cover),
-                        THICKNESS,
-                    ],
-                    eye: [place(0), place(1), 0.0, SHADE_METRES],
-                    tile: [tile[0], tile[1], 0, 0],
-                    sun: with(weather.light, 0.0),
-                    air: with(weather.air, 0.0),
-                    dust: with(weather.dust, 1.0 - weather.cover),
-                    toward: with(weather.sun, 0.0),
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
-        };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("clouds"),
             timestamp_writes: stamps.and_then(|stamps| stamps.compute(Part::Clouds)),
@@ -421,7 +506,7 @@ impl Clouds {
         let then = state.taken[layer];
         for (pipeline, texture) in [(&works.shade, &self.shade), (&works.clouds, &self.maps)] {
             let size = parts.map(|count| texture.width() / count);
-            let job = job(then, [part[0] * size[0], part[1] * size[1]]);
+            let job = weather.job(ctx, then, [part[0] * size[0], part[1] * size[1]]);
             run(pipeline, &job, &on(texture, layer), size);
         }
         if whole {
@@ -439,5 +524,113 @@ impl Clouds {
             };
             state.order = [last, next, free];
         }
+    }
+
+    /// Works out what a view shows of them, as far as the sky is open. How far things are must be known.
+    /// A picture that stands `alone` has all of it at once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn look(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        given: Given,
+        above: &mut Above,
+        view: &View,
+        alone: bool,
+        stamps: Stamps,
+    ) {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let (Some(works), Some(state)) = (&self.works, &self.state) else {
+            return;
+        };
+        let now = state.now;
+        let job = state.weather.job(ctx, now, [0; 2]);
+        let last = above.then.replace((*view, now.moved)).filter(|(last, _)| {
+            let way = sub(view.eye, last.eye);
+            !alone && !state.whole && dot(way, way) < JUMP_M * JUMP_M
+        });
+        let middle = state.weather.middle(now.eye);
+        let off = last.map_or([0.0; 2], |(last, moved)| {
+            [0, 1].map(|k| (view.eye[2 * k] - last.eye[2 * k] - now.moved[k] + moved[k]) / middle)
+        });
+        let size = above.shown.size();
+        let whole = |texture: &wgpu::Texture| texture.create_view(&Default::default());
+        let [made, fresh] = [&above.made, &above.fresh].map(whole);
+        let [block, rounds] = if alone { [1, STILL_RAYS] } else { [BLOCK, 1] };
+        for round in 0..rounds {
+            let turn = if alone { round } else { above.turn };
+            let place = ORDER[(turn % (BLOCK * BLOCK)) as usize];
+            let (place, moves) = if alone {
+                ([0; 2], round)
+            } else {
+                ([place % BLOCK, place / BLOCK], turn / (BLOCK * BLOCK))
+            };
+            let news = if alone {
+                1.0 / (round + 1) as f32
+            } else {
+                NEWS
+            };
+            let look = ctx.device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("clouds seen"),
+                contents: bytemuck::bytes_of(&Look {
+                    last: last.map_or_else(
+                        || around(view, view.eye),
+                        |(last, _)| around(&last, last.eye),
+                    ),
+                    off: [
+                        off[0],
+                        off[1],
+                        news,
+                        f32::from(u8::from(last.is_some() || round > 0)),
+                    ],
+                    turn: [place[0], place[1], block, moves % 1024],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clouds seen"),
+                timestamp_writes: stamps.compute(Part::Clouds),
+            });
+            let mut run = |pipeline: &wgpu::ComputePipeline, entries: &[_], size: [u32; 2]| {
+                let entries: Vec<_> = (entries.iter().cloned())
+                    .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+                    .collect();
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("clouds seen"),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &entries,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            };
+            let rays = [
+                (0, given.globals.as_entire_binding()),
+                (1, Sampler(&works.sampler)),
+                (2, TextureView(given.sky)),
+                (3, job.as_entire_binding()),
+                (4, TextureView(&works.shapes)),
+                (5, TextureView(&works.details)),
+                (6, TextureView(&fresh)),
+                (11, look.as_entire_binding()),
+                (12, TextureView(&above.distances)),
+            ];
+            let size = [size.width, size.height];
+            run(&works.rays, &rays, size.map(|side| side.div_ceil(block)));
+            let seen = [
+                (0, given.globals.as_entire_binding()),
+                (6, TextureView(&made)),
+                (8, Sampler(&works.clamped)),
+                (9, TextureView(&self.views[0])),
+                (11, look.as_entire_binding()),
+                (13, TextureView(&fresh)),
+                (14, TextureView(&above.view)),
+            ];
+            run(&works.look, &seen, size);
+            drop(pass);
+            let [from, to] = [&above.made, &above.shown].map(|texture| texture.as_image_copy());
+            encoder.copy_texture_to_texture(from, to, above.shown.size());
+        }
+        above.turn = above.turn.wrapping_add(1);
     }
 }

@@ -821,9 +821,15 @@ With `Clouds::layer`, under a [computed sky](#computed-sky), clouds are a layer 
 [Schneider 2015](https://advances.realtimerendering.com/s2015/), and what is seen of them is the light of the sun,
 the sky and the land that gets through them to the eye.
 
-- One picture holds the whole sky, 1024 texels a side at `high` and `best` and 512 at `medium`. Each frame works out a
-  128th part of the next one, and the sky shows what lies between the last two, moved by as much as the clouds and
-  the eye have since. When the eye or the time jumps, one frame makes all of it.
+- What the eye sees of them has a picture of its own with half as many texels each way as the one on the screen. In
+  each frame one texel in sixteen has a new ray, where the sky is open, and the rest is where the last picture had
+  it, moved by as much as the clouds and the eye have since. A picture that stands alone has four rays for each.
+- Another picture holds the whole sky, 1024 texels a side at `best` and 512 at `high` and `medium`. Each frame works
+  out a 128th part of the next one, and what lies between the last two is for mirrors, for the light of the sky and
+  for places that have just come into view, until they have rays of their own a quarter of a second later. When the
+  eye or the time jumps, one frame makes all of it.
+- Heads swell out of each other above, and below there are wisps. Rays towards the sun go through the fine parts too,
+  which gives the undersides their folds.
 - They shade what is below them: land, plants, puffs, the light in the air and what bounces. That comes from a
   second picture, 12 km wide with 31 metres a texel, made in the same way. Mirrors and the light of the sky have
   them too, as they were when the light last changed.
@@ -835,15 +841,16 @@ the sky and the land that gets through them to the eye.
 
 `tests/scene/clouds.rs` checks that a cloud hides the sun from where the land is in the shade, that the shaded share
 is the one that was asked for within 3 % from clear to overcast, that a sky made in parts is the same as one made
-at once, and that an overcast noon is 13 % as bright as a clear one, in the range of what theory gives for layers that
+at once within 0.4 of 255 steps while they pass over, that they stay sharp while the view turns, and that an overcast noon is 13 % as bright as a clear one, in the range of what theory gives for layers that
 thick.
 
-On an integrated Radeon 740M at 1920 × 1080 they take 0.4 to 0.5 ms of each frame in the Foundry in the evening and 0.7 ms
-in the wood at noon. A frame that makes all at once, after a sudden change, does the work of 128.
+On an integrated Radeon 740M at 1920 × 1080 they take 0.8 ms of each frame in the Foundry in the evening, 1.0 ms
+there at night and 0.6 to 0.8 ms in the wood at noon. A frame that makes the whole sky at once,
+after a sudden change, does the work of 128.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | One picture of the whole sky, a part in each frame | Being in or above them, other kinds, painted maps of them |
+| Here | Rays for each view at half its size, a sixteenth in each frame, and one picture of the whole sky for all else | Being in or above them, other kinds, painted maps of them |
 | [Unreal's volumetric clouds](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine) | Rays for each view at a quarter to all of its size, from materials that can be anything; shade from maps | The page gives no cost |
 | [Unity's volumetric clouds](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-realistic-clouds-volumetric-clouds.html) | Clouds with shade that one can fly through, in its high definition renderer | The page gives no cost |
 

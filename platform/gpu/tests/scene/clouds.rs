@@ -49,7 +49,7 @@ fn upward() -> Camera {
 #[test]
 fn clouds_made_a_part_at_a_time_are_as_made_at_once() {
     let _gpu = serial();
-    for (drift, most) in [(STILL, 0.0), ([20.0, 10.0], 1.5)] {
+    for drift in [STILL, [20.0, 10.0]] {
         let mut env = cloudy(0.5, HIGH_SUN, drift);
         env.sun.color = [4.0; 3];
         let mut steady = capture(&World::default());
@@ -63,21 +63,71 @@ fn clouds_made_a_part_at_a_time_are_as_made_at_once() {
             let frame = at_time(upward(), env, 100.0 + i as f32 / 60.0);
             steady.capture(&frame, 64, 64).expect("capture");
         }
-        let frame = at_time(upward(), env, 100.0 + 384.0 / 60.0);
-        let parts = steady.capture(&frame, 256, 256).expect("capture");
+        // The first of a new size shows the picture of the whole sky, and from then on rays of its own come in.
+        let mut own = |i: u32| {
+            let frame = at_time(upward(), env, 100.0 + (384 + i) as f32 / 60.0);
+            (frame, steady.capture(&frame, 512, 512).expect("capture"))
+        };
+        let (first, coarse) = own(0);
+        for i in 1..95 {
+            own(i);
+        }
+        let (frame, parts) = own(95);
+        let first = capture(&World::default())
+            .capture(&first, 512, 512)
+            .expect("capture");
         let whole = capture(&World::default())
-            .capture(&frame, 256, 256)
+            .capture(&frame, 512, 512)
             .expect("capture");
         let mut before = frame;
         before.time -= 40.0;
         let other = capture(&World::default())
-            .capture(&before, 256, 256)
+            .capture(&before, 512, 512)
             .expect("capture");
         let (off, moved) = (apart(&parts, &whole), apart(&other, &whole));
-        println!("drift {drift:?}: {off} apart, and {moved} from 40 seconds ago");
-        assert!(off <= most, "{off}");
+        let coarse = apart(&coarse, &first);
+        println!(
+            "drift {drift:?}: {off} apart, at first {coarse}, and {moved} from 40 seconds ago"
+        );
+        assert!(off <= 0.6 && coarse <= 2.0, "{off} {coarse}");
         assert!(drift == STILL || moved > 4.0 * off, "{moved} {off}");
     }
+}
+
+#[test]
+fn clouds_stay_sharp_behind_a_post_while_the_view_turns() {
+    let _gpu = serial();
+    let post = World {
+        meshes: vec![plane(3.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [-3.5, 4.0, -5.0])],
+        ..World::default()
+    };
+    let mut env = cloudy(0.5, HIGH_SUN, [20.0, 10.0]);
+    env.sun.color = [4.0; 3];
+    let look = |i: u32| {
+        let turn = 0.6 - i as f32 * 0.002;
+        let camera = Camera::look_at([0.0, 2.0, 0.0], [-turn.sin(), 2.6, -turn.cos()], 0.7);
+        at_time(camera, env, 100.0 + i as f32 / 60.0)
+    };
+    let mut turning = capture(&post);
+    turning.renderer_mut().set_stills(false);
+    turning.renderer_mut().set_quality(Quality {
+        smoothing: Smoothing::Samples,
+        ..Quality::default()
+    });
+    for i in 0..120 {
+        turning.capture(&look(i), 768, 768).expect("capture");
+    }
+    // With another size it begins anew, with the picture of the whole sky.
+    let [own, coarse] = [768, 770].map(|size| {
+        let mut alone = capture(&post);
+        let [a, b] = [&mut turning, &mut alone]
+            .map(|scene| scene.capture(&look(120), size, size).expect("capture"));
+        apart(&a, &b)
+    });
+    println!("{own} apart while the view turns, and {coarse} without rays of its own");
+    assert!(own < 0.85 * coarse, "{own} {coarse}");
 }
 
 /// White ground, 6 km wide.
