@@ -44,6 +44,10 @@ const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or n
 const GLOWS: u32 = 128u;        // small things that glow and light each pixel for itself
 const GLANCES: u32 = 256u;      // rays of their own for what smooth surfaces mirror
 
+// Whether pictures add up and each looks for shadows in other places, so that together they see what one misses. With
+// numbers of looks that are only known in each pixel, loops would take longer than the looks they save.
+override adds_up: bool = false;
+
 fn lacks(what: u32) -> bool {
     return (without & what) != 0u;
 }
@@ -190,7 +194,8 @@ fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
     let s = sin(turn * 2.0 * PI) * wide;
     var disc = DISC;
     var sum = vec2<f32>(0.0);
-    for (var i = 0; i < 12; i = i + 1) {
+    let step = select(1, 2, adds_up);
+    for (var i = 0; i < 12; i = i + step) {
         let p = disc[i];
         let off = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
         let tap = clamp(f.at.xy + off, f.low, f.high);
@@ -199,7 +204,7 @@ fn casters_near(f: Field, reach: f32, turn: f32) -> vec2<f32> {
             sum = sum + vec2<f32>(depth, 1.0);
         }
     }
-    return vec2<f32>(sum.x / max(sum.y, 1.0), sum.y / 12.0);
+    return vec2<f32>(sum.x / max(sum.y, 1.0), sum.y * f32(step) / 12.0);
 }
 
 // Whether the samples lie so close together that a place they call open or shut as one is so. A spot
@@ -217,8 +222,21 @@ fn agreed(f: Field, share: f32, reach: f32) -> bool {
     return lit == 4.0 - 4.0 * share;
 }
 
-// A tent `width` texels wide in five by five bilinear fetches.
-fn shadow_wide(f: Field, width: f32) -> f32 {
+// A tent `width` texels wide in five by five bilinear fetches, or in three by three that move with each picture.
+fn shadow_wide(f: Field, width: f32, turn: f32) -> f32 {
+    if (adds_up) {
+        let cell = 0.4 * width * g.texels.w;
+        let moved = vec2<f32>(turn, fract(turn * 97.0)) - 0.5;
+        var sum = vec2<f32>(0.0);
+        for (var i = 0; i < 9; i = i + 1) {
+            let p = vec2<f32>(f32(i % 3 - 1), f32(i / 3 - 1)) + moved;
+            let tap = clamp(f.at.xy + p * cell, f.low, f.high);
+            let open = textureSampleCompareLevel(shadows, shadow_cmp, tap, f.layer,
+                f.at.z + dot(f.slope, tap - f.at.xy));
+            sum = sum + (1.5 - abs(p.x)) * (1.5 - abs(p.y)) * vec2<f32>(open, 1.0);
+        }
+        return sum.x / sum.y;
+    }
     let step = width * g.texels.w / 5.0;
     var lit = 0.0;
     for (var j = -2; j <= 2; j = j + 1) {
@@ -323,7 +341,7 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
         if (narrow) {
             lit = shadow_tent(f.at.xy, f.at.z, i);
         } else {
-            lit = shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
+            lit = shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0), turn);
         }
     }
     if (lit <= 0.0) {
@@ -420,7 +438,7 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: 
     if (found.y <= 0.0 || width < 5.0) {
         return shadow_tent(f.at.xy, f.at.z, f.layer);
     }
-    return shadow_wide(f, min(width, 40.0));
+    return shadow_wide(f, min(width, 40.0), turn);
 }
 
 // The same from a single fetch, for things too small to show a soft edge.
