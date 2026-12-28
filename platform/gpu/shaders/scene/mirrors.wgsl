@@ -142,7 +142,7 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
 
 // How many times brighter than what is around it something in a mirror is before it counts less where it may not be
 // there. Up to that a picture shows both, and a mean of them is what looks right.
-const FAR_BRIGHTER: f32 = 16.0;
+const FAR_BRIGHTER: f32 = 4.0;
 
 // `rest` with what a ray has met. A lamp can be a thousand times as bright as what is around it, and would be seen
 // even where it is there with a chance of one in a hundred. So what is much brighter counts for less, and
