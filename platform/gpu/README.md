@@ -721,6 +721,8 @@ level, and from a roughness of 0.5 on they do without.
   times, which takes the noise out, and then rests until something changes near it. Until its turn comes it is as much
   darker or brighter as the probes say that the place has become, so a lamp that goes out is gone from windows as soon
   as from walls.
+- Rays end after 400 metres. What is further away than 180 metres counts if it is at least a tenth
+  as large as its distance, such as hills.
 - Each triangle has one colour there, as for all rays, so a mirrored wall has no bricks. Figures with joints and grass
   are missing, and a texel is a degree wide: right for windows, paint and wet stone, and too little for a large clean
   mirror, which wants a picture of its own.
@@ -1016,12 +1018,27 @@ along shores, on the crests of high waves and where a river is steep.
   ground of a lake where it cannot find the picture of its surface.
 - How far it is to the ground comes from a picture of half the size, so the edge of a bank below the surface
   has small steps where deep water begins behind it.
-- Where light bounces, water takes from [outlooks](#outlooks) what is not in the picture, such as a wall above its
-  upper edge.
+- From a low angle only those sides of waves are seen that turn to the eye. So far water mirrors what is higher up than
+  a flat surface would, as a band that is taller than wide, and sends back less. Waves and ripples that a pixel is too
+  large for widen that band. Its shape is fitted to a million facets.
+- The sun, the moon and lamps glint on the slopes of the waves alone, without the wide glow of rougher things. That
+  makes long, narrow columns that waves break up.
+- What the picture has at its left and right edge is taken to go on beyond it, as hills and shores do. What something
+  near hides, such as a post before the far shore, is taken to be as what is beside it. Both are guesses: a tower next
+  to the picture is not in the water, and half of a gap in the hills behind a post may be missing.
+- Where light bounces, water takes from [outlooks](#outlooks) what is above the picture, such as a high wall. Outside of
+  their grids it asks the outermost of them.
 - What a mirror cannot find is the sky, never the ground below the horizon, as beyond open water is more water.
 - From close above the surface, what lies on the ground jumps to the side where a post stands before it, as what
-  is in front of the water is not looked through, and edges of what the water mirrors have small steps.
+  is in front of the water is not looked through.
+- Something small that glows without being a light, such as a lit sign far away, is hardly seen in ripples, as one ray
+  for each pixel seldom meets it. Lamps are found without rays.
 - Light does not gather on the ground below waves, and nothing that moves leaves a wake.
+
+`tests/scene/lakes.rs` looks over a lake from two metres above it and compares it with rays that meet the waves and
+random facets on them. A mirrored wall is 0.02 off on the mean where it has 0.5 itself, and the
+column of a lamp has 0.8 to 1.3 times the light and is 0.95 to 1.1 times as wide. There is no brighter line below a far
+shore, and a lantern before it changes nothing.
 
 On a Radeon 740M with 1920 × 1080 pixels at `Quality::HIGH` (`cargo run --release --example water_view FOLDER
 --measure`, in a level with a sea, a lake and a river):
