@@ -652,3 +652,384 @@ fn what_it_gives_off_and_reflects_reaches_its_surroundings() {
     assert!(on[1] > off[1] + 20.0 && on[1] > 4.0 * on[0]);
     assert!(again[1] < 0.3 * on[1]);
 }
+
+/// Things of one model and one material, each with a number of its own, from the front.
+fn row(
+    scene: &mut SceneCapture,
+    model: ModelId,
+    graph: GraphId,
+    chances: [u32; 3],
+) -> CapturedImage {
+    let dress = [all(graph, &[])];
+    let mut x = -4.4;
+    let models = chances.map(|chance| {
+        x += 2.2;
+        Placed {
+            dresses: &dress,
+            chance,
+            ..Placed::new(model, at([x, 0.7, 0.0]))
+        }
+    });
+    let mut frame = Frame::new(camera(), day());
+    frame.camera = Camera::look_at([0.0, 4.0, 7.0], [0.0, 0.3, 0.0], 0.6);
+    frame.models = &models;
+    scene.capture(&frame, 320, 240).unwrap()
+}
+
+/// What two pictures of a row have in each of three columns that is not the same.
+fn columns(a: &CapturedImage, b: &CapturedImage) -> [usize; 3] {
+    // Away from each other, for the light that they give each other is not the same.
+    [52, 160, 268].map(|middle| {
+        let side = |x: u32| x.abs_diff(middle) < 30;
+        let pixels = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
+        let apart = |(x, y)| (0..3).any(|k| a.pixel(x, y)[k].abs_diff(b.pixel(x, y)[k]) > 6);
+        pixels.filter(|&(x, y)| side(x) && apart((x, y))).count()
+    })
+}
+
+#[test]
+fn equal_things_differ_and_each_keeps_its_look() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = add_ball(&mut scene, &factors([0.5; 3], 0.0, 1.0));
+    let chance = def(&[
+        ("chance", &[], &[]),
+        (
+            "output",
+            &[("color", "1")],
+            &[("roughness", Value::Number(1.0))],
+        ),
+    ]);
+    let half = def(&[(
+        "output",
+        &[],
+        &[
+            ("color", Value::of(&[0.5; 3])),
+            ("roughness", Value::Number(1.0)),
+        ],
+    )]);
+    let (chance, half) = (wear(&mut scene, &chance), wear(&mut scene, &half));
+    // One without a number is the average.
+    let usual = row(&mut scene, model, half, [0; 3]);
+    let none = row(&mut scene, model, chance, [0; 3]);
+    assert_eq!(columns(&usual, &none), [0; 3]);
+    let first = row(&mut scene, model, chance, [7, 8, 9]);
+    keep(&first, "chance");
+    let apart = columns(&first, &none);
+    assert!(apart.iter().all(|n| *n > 300), "{apart:?}");
+    // The same number is the same look, whatever the others are.
+    let [left, middle, right] = columns(&first, &row(&mut scene, model, chance, [7, 11, 9]));
+    assert!(
+        left == 0 && right == 0 && middle > 300,
+        "{left} {middle} {right}"
+    );
+}
+
+#[test]
+fn what_chance_cuts_away_has_no_shadow() {
+    let _gpu = serial();
+    let mut scene = capture(&floor());
+    let model = add_ball(&mut scene, &factors([0.5; 3], 0.0, 1.0));
+    let mut some = def(&[
+        ("chance", &[], &[]),
+        ("split", &[("x", "1")], &[]),
+        ("output", &[("alpha", "2.x")], &[]),
+    ]);
+    some.blend = Blend::Cut;
+    let some = wear(&mut scene, &some);
+    let mut empty = Frame::new(camera(), day());
+    empty.camera = Camera::look_at([0.0, 4.0, 7.0], [0.0, 0.3, 0.0], 0.6);
+    let empty = scene.capture(&empty, 320, 240).unwrap();
+    let (mut there, mut gone) = (0, 0);
+    for chance in 1..13 {
+        let image = row(&mut scene, model, some, [chance; 3]);
+        // Either all of the ball and its shadow, or nothing of both.
+        match others(&image, &empty, 6) {
+            0 => gone += 1,
+            n if n > 3000 => there += 1,
+            n => panic!("{chance}: {n} pixels are left"),
+        }
+    }
+    assert!(there > 2 && gone > 2, "{there} {gone}");
+}
+
+/// A flat square that wears a material which reads one picture, straight from above.
+fn from_above(show: &MaterialDef, picture: &Picture, chance: u32, tall: f32) -> CapturedImage {
+    let mut scene = capture(&World::default());
+    let model = File::new(&plane(20.0), &factors([0.5; 3], 0.0, 1.0)).read();
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    let compiled = Arc::new(compile(show, false).unwrap());
+    let loader = scene.renderer().loader();
+    let pictures: Vec<_> = (compiled.pictures.iter())
+        .map(|read| Some(loader.graph_picture(&picture.clone().into(), read.shows).unwrap()))
+        .collect();
+    let id = scene.renderer_mut().add_graph(compiled, &pictures);
+    let dress = [all(id, &[])];
+    let models = [Placed {
+        dresses: &dress,
+        chance,
+        ..Placed::new(model, HERE)
+    }];
+    let frame = Frame {
+        models: &models,
+        display: gpu::scene::Display::Flat,
+        ..Frame::new(overhead(0.0, 0.0, tall), dark())
+    };
+    let image = scene.capture(&frame, 800, 800).unwrap();
+    assert_eq!(scene.renderer().graph_state(id), Some(GraphState::Ready));
+    image
+}
+
+/// 64 pieces on black joints, each with a gray of its own.
+fn pieces() -> Picture {
+    let gray = |x: u32, y: u32| match x % 16 < 2 || y % 16 < 2 {
+        true => 0,
+        false => 90 + ((x / 16 * 5 + y / 16 * 3) % 8 * 20) as u8,
+    };
+    Picture {
+        width: 128,
+        height: 128,
+        rgba: (0..128 * 128)
+            .flat_map(|i| [[gray(i % 128, i / 128); 3].as_slice(), &[255]].concat())
+            .collect(),
+    }
+}
+
+#[test]
+fn pictures_can_go_on_without_repeats() {
+    let _gpu = serial();
+    // One bright spot in the dark, and eight pictures from side to side.
+    let spot = |x: u32, y: u32| match (x / 8, y / 8) {
+        (3, 5) => 255,
+        _ => 40,
+    };
+    let picture = Picture {
+        width: 64,
+        height: 64,
+        rgba: (0..64 * 64)
+            .flat_map(|i| [[spot(i % 64, i / 64); 3].as_slice(), &[255]].concat())
+            .collect(),
+    };
+    let again = |kind: &str, repeats: &str| {
+        let mut show = def(&[
+            (
+                kind,
+                &[],
+                &[("picture", word("spot.png")), ("repeats", word(repeats))],
+            ),
+            ("output", &[("color", "1")], &[]),
+        ]);
+        show.unlit = true;
+        let image = from_above(&show, &picture, 0, 8.0);
+        keep(&image, &format!("repeats-{kind}-{repeats}"));
+        let bright = |x: u32, y: u32| image.pixel(x, y)[1] > 120;
+        let all = || (0..800).flat_map(|y| (0..700).map(move |x| (x, y)));
+        let white = all().filter(|&(x, y)| bright(x, y)).count();
+        let same = all().filter(|&(x, y)| bright(x, y) && bright(x + 100, y));
+        (white as f32 / 560_000.0, same.count() as f32 / white as f32)
+    };
+    let (_, plain) = again("triplanar", "yes");
+    assert!(plain > 0.9, "{plain}");
+    let (white, same) = again("triplanar", "no");
+    println!("{white} white, {same} of it again");
+    assert!((0.005..0.03).contains(&white), "{white}");
+    assert!(same < 0.3, "{same}");
+}
+
+#[test]
+fn other_things_have_other_pieces_between_the_same_joints() {
+    let _gpu = serial();
+    let mut show = def(&[
+        ("chance", &[], &[]),
+        ("split", &[("x", "1")], &[]),
+        (
+            "surface",
+            &[("other", "2.x")],
+            &[
+                ("color", word("a.png")),
+                ("relief", word("a.png")),
+                ("data", word("a.png")),
+                ("size", Value::of(&[4.0, 4.0])),
+                ("cells", Value::of(&[8.0, 8.0])),
+                ("lay", word("tiles")),
+            ],
+        ),
+        ("output", &[("color", "3")], &[]),
+    ]);
+    show.unlit = true;
+    let [a, b, same] = [5, 6, 5].map(|chance| from_above(&show, &pieces(), chance, 8.0));
+    keep(&a, "pieces-a");
+    keep(&b, "pieces-b");
+    assert_eq!(others(&a, &same, 0), 0);
+    let joint = |image: &CapturedImage, x, y| image.pixel(x, y)[1] < 40;
+    let pixels = || (0..800).flat_map(|y| (0..800).map(move |x| (x, y)));
+    let joints = pixels().filter(|&(x, y)| joint(&a, x, y)).count();
+    let moved = pixels().filter(|&(x, y)| joint(&a, x, y) != joint(&b, x, y));
+    assert!(joints > 60_000, "{joints}");
+    assert!(moved.count() < joints / 50);
+    let changed = others(&a, &b, 12);
+    assert!(changed > 300_000, "{changed}");
+}
+
+/// A block of 2 by 2 by 2 metres in which each side has corners of its own.
+fn block() -> Mesh {
+    let mut mesh = Mesh::default();
+    for axis in 0..3 {
+        for side in [-1.0_f32, 1.0] {
+            let first = mesh.vertices.len() as u32;
+            let mut normal = [0.0; 3];
+            normal[axis] = side;
+            for [a, b] in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+                let mut p = normal;
+                (p[(axis + 1) % 3], p[(axis + 2) % 3]) = (a, b);
+                mesh.vertices.push(Vertex::new(p, normal));
+            }
+            let corners = if side > 0.0 {
+                [0, 1, 2, 0, 2, 3]
+            } else {
+                [0, 2, 1, 0, 3, 2]
+            };
+            mesh.indices.extend(corners.map(|corner| first + corner));
+        }
+    }
+    mesh
+}
+
+#[test]
+fn edges_are_known_in_metres() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut show = def(&[
+        ("edges", &[], &[]),
+        (
+            "choose",
+            &[("a", "1.edge")],
+            &[
+                ("b", Value::Number(0.2)),
+                ("then", Value::Number(1.0)),
+                ("else", Value::Number(0.0)),
+            ],
+        ),
+        (
+            "choose",
+            &[("a", "1.foot")],
+            &[
+                ("b", Value::Number(1.5)),
+                ("then", Value::Number(1.0)),
+                ("else", Value::Number(0.0)),
+            ],
+        ),
+        ("join", &[("x", "2"), ("y", "3")], &[]),
+        ("output", &[("color", "4")], &[]),
+    ]);
+    show.unlit = true;
+    let id = wear(&mut scene, &show);
+    let dress = [all(id, &[])];
+    let material = factors([0.5; 3], 0.0, 1.0);
+    let models = [block(), ball(32)].map(|mesh| {
+        let model = File::new(&mesh, &material).read();
+        scene.renderer_mut().add_model(&model).unwrap()
+    });
+    let mut look = |model| {
+        // Turned and moved: where it is in the world does not count.
+        let models = [Placed {
+            dresses: &dress,
+            ..Placed::new(model, at([5.0, 3.0, -2.0]))
+        }];
+        let mut camera = overhead(0.0, 0.0, 4.0);
+        (camera.eye, camera.forward) = ([5.0, 3.0, 3.0], [0.0, 0.0, -1.0]);
+        camera.up = [0.0, 1.0, 0.0];
+        let frame = Frame {
+            models: &models,
+            display: gpu::scene::Display::Flat,
+            ..Frame::new(camera, dark())
+        };
+        scene.capture(&frame, 400, 400).unwrap()
+    };
+    let [cube, round] = models.map(&mut look);
+    keep(&cube, "edges");
+    // 100 pixels are a metre, and the side is from 100 to 300.
+    let far = |x: u32, y: u32| cube.pixel(x, y)[0] > 128;
+    let high = |x: u32, y: u32| cube.pixel(x, y)[1] > 128;
+    for [x, y] in [[110, 200], [290, 200], [200, 110], [200, 290], [117, 283]] {
+        assert!(!far(x, y), "{x} {y} is near an edge");
+    }
+    for [x, y] in [[124, 200], [276, 200], [200, 124], [200, 276], [200, 200]] {
+        assert!(far(x, y), "{x} {y} is far from every edge");
+    }
+    // Half a metre below its top it is a metre and a half above its foot.
+    assert!(high(200, 145) && !high(200, 155));
+    assert!(round.pixel(200, 200)[0] > 128 && round.pixel(130, 200)[0] > 128);
+}
+
+#[test]
+fn surfaces_can_follow_the_second_coordinates() {
+    let _gpu = serial();
+    // A square of eight metres whose second coordinates are turned by a quarter: rows of boards
+    // that go from side to side then go from below to above.
+    let rows = Picture {
+        width: 64,
+        height: 64,
+        rgba: (0..64 * 64)
+            .flat_map(|i| {
+                [
+                    [if i / 64 % 16 < 8 { 40 } else { 220 }; 3].as_slice(),
+                    &[255],
+                ]
+                .concat()
+            })
+            .collect(),
+    };
+    let look = |along: f32| {
+        let mut show = def(&[
+            (
+                "surface",
+                &[],
+                &[
+                    ("color", word("a.png")),
+                    ("relief", word("a.png")),
+                    ("data", word("a.png")),
+                    ("size", Value::of(&[4.0, 4.0])),
+                    ("lay", word("tiles")),
+                    ("along", Value::Number(along)),
+                ],
+            ),
+            ("output", &[("color", "1")], &[]),
+        ]);
+        show.unlit = true;
+        let mut scene = capture(&World::default());
+        let mut file = File::new(&plane(20.0), &factors([0.5; 3], 0.0, 1.0));
+        let turned: Vec<[f32; 2]> = (plane(20.0).vertices.iter())
+            .map(|v| [v.position[2], -v.position[0]])
+            .collect();
+        file.attribute("TEXCOORD_1", turned.into_iter());
+        let model = scene.renderer_mut().add_model(&file.read()).unwrap();
+        let compiled = Arc::new(compile(&show, false).unwrap());
+        let loader = scene.renderer().loader();
+        let pictures: Vec<_> = (compiled.pictures.iter())
+            .map(|read| Some(loader.graph_picture(&rows.clone().into(), read.shows).unwrap()))
+            .collect();
+        let id = scene.renderer_mut().add_graph(compiled, &pictures);
+        let dress = [all(id, &[])];
+        let models = [Placed {
+            dresses: &dress,
+            ..Placed::new(model, HERE)
+        }];
+        let frame = Frame {
+            models: &models,
+            display: gpu::scene::Display::Flat,
+            ..Frame::new(overhead(0.0, 0.0, 8.0), dark())
+        };
+        let image = scene.capture(&frame, 320, 320).unwrap();
+        keep(&image, &format!("along-{along}"));
+        // How often it changes on the way across and down.
+        let bright = |x: u32, y: u32| image.pixel(x, y)[1] > 128;
+        let across = (1..320).filter(|&x| bright(x, 150) != bright(x - 1, 150));
+        let down = (1..320).filter(|&y| bright(150, y) != bright(150, y - 1));
+        (across.count(), down.count())
+    };
+    let (across, down) = look(0.0);
+    assert!(across == 0 && (15..=17).contains(&down), "{across} {down}");
+    let (across, down) = look(1.0);
+    assert!(down == 0 && (15..=17).contains(&across), "{across} {down}");
+}

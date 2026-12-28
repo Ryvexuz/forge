@@ -14,12 +14,16 @@ mod bounce;
 mod clouds;
 #[path = "scene/decals.rs"]
 mod decals;
+#[path = "scene/deep.rs"]
+mod deep;
 #[path = "scene/eyes.rs"]
 mod eyes;
 #[path = "scene/figures.rs"]
 mod figures;
 #[path = "scene/focus.rs"]
 mod focus;
+#[path = "scene/glare.rs"]
+mod glare;
 #[path = "scene/glows.rs"]
 mod glows;
 #[path = "scene/grade.rs"]
@@ -1090,10 +1094,17 @@ fn occlusion_darkens_corners_but_not_open_ground() {
 #[test]
 fn occlusion_is_as_strong_as_the_corner_makes_it() {
     let _gpu = serial();
+    // What is dark sends hardly anything on. The side of a bright step sends some of its light to the ground.
+    for bright in [0.7, 0.1] {
+        assert_corner(bright);
+    }
+}
+
+fn assert_corner(bright: f32) {
     let high = 0.3;
     let mut scene = capture(&World {
         meshes: vec![plane(20.0), Mesh::cuboid([10.0, 0.5 * high, 0.5])],
-        materials: vec![grey(0.7, 1.0)],
+        materials: vec![grey(bright, 1.0)],
         instances: vec![
             Instance::at(0, 0, [0.0; 3]),
             Instance::at(1, 0, [0.0, 0.5 * high, -0.5]),
@@ -1106,16 +1117,18 @@ fn occlusion_is_as_strong_as_the_corner_makes_it() {
     env.post.occlusion = 1.0;
     let shaded = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
     let (f, up) = (unit([0.0, -2.0, -1.6]), unit([0.0, 1.6, -2.0]));
-    let linear = |v: f32| (v / 255.0).powf(2.2);
     let mut worst = 0.0_f32;
     for x in [0.06, 0.12, 0.2, 0.35, 0.6, 0.9] {
         let rel = [0.0, -2.0, x - 2.0];
         let row = 240.0 - dot(rel, up) / dot(rel, f) * 240.0 / 0.35_f32.tan();
         let row = row as u32;
-        let at = |image: &CapturedImage| linear(mean(image, 280..360, row..row + 1)[0]);
+        let at = |image: &CapturedImage| bounce::light_of(mean(image, 280..360, row..row + 1)[0]);
         let open = at(&shaded) / at(&plain);
         let exact = 0.5 + 0.5 * x / x.hypot(high);
-        println!("{x} from the step: {open:.3} open, {exact:.3} would be right");
+        // The side gets half of its light from the sky and half from the ground, which is about 0.8 open there.
+        let side = bright * (0.5 + 0.5 * bright * 0.8);
+        let exact = exact + (1.0 - exact) * side;
+        println!("{bright}, {x} from the step: {open:.3} open, {exact:.3} would be right");
         worst = worst.max((open - exact).abs());
     }
     assert!(worst < 0.04, "{worst} off");

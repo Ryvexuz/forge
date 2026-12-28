@@ -290,6 +290,9 @@ pub struct Placed<'a> {
     /// [`Smoothing::Temporal`] keeps it sharp on its way. No two in a frame may have the same. Zero is
     /// for what never moves.
     pub key: u64,
+    /// By this number materials of nodes tell it from others like it, so that not all of them look the
+    /// same. It should stay with the thing for good. With zero it looks like the average.
+    pub chance: u32,
 }
 
 impl Placed<'_> {
@@ -308,6 +311,7 @@ impl Placed<'_> {
             visible: true,
             takes: u8::MAX,
             key: 0,
+            chance: 0,
         }
     }
 }
@@ -638,12 +642,15 @@ impl Default for Focus {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub exposure: f32,
+    /// The temperature in kelvin of light that looks white, as on a camera. 6500, daylight, changes nothing.
+    pub white: f32,
     /// Changes exposure by how bright the picture is. Without it stays as it is.
     pub adapt: Option<Adapt>,
     /// How far dark and bright parts of the picture go on the way to middle grey, from 0 to 1. What
     /// surfaces look like and edges stay.
     pub even: [f32; 2],
     pub tone: Tone,
+    /// The share of all light that glare spreads around where it comes from, from 0 to 1.
     pub bloom: f32,
     pub saturation: f32,
     pub contrast: f32,
@@ -753,6 +760,7 @@ impl Default for Environment {
             },
             post: Post {
                 exposure: 1.0,
+                white: 6500.0,
                 adapt: None,
                 even: [0.0; 2],
                 tone: Tone::Neutral,
@@ -810,6 +818,8 @@ pub struct PointLight {
     /// are drawn again. There is room for 256 small ones, or fewer for lights that are large in
     /// the picture. When there are more, the least important lights go without.
     pub shadow: bool,
+    /// What is nearer to it than this casts no shadow, such as the glass of the lantern that it is in.
+    pub clear: f32,
 }
 
 impl Default for PointLight {
@@ -822,6 +832,7 @@ impl Default for PointLight {
             cone: None,
             panel: None,
             shadow: false,
+            clear: 0.0,
         }
     }
 }
@@ -1147,6 +1158,9 @@ pub struct Quality {
     /// How many small things that glow light what is around them as lamps do, where light bounces. The
     /// others give no light, those that matter least in the picture first.
     pub glows: u32,
+    /// How many of those that are round and cast shadows light each pixel for itself, relief and highlights
+    /// included. The light of the others is found for one pixel in four.
+    pub sharp_glows: u32,
     /// Cells across the picture in which light in the air is worked out, see [`Environment::mist`]. With
     /// zero none is seen.
     pub mist: u32,
@@ -1160,6 +1174,9 @@ pub struct Quality {
     /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
     /// of it is worked out in each frame. With zero they are painted on the sky.
     pub clouds: u32,
+    /// Surfaces from pictures have the depth that their material or the ground says, see [`GroundLaying::depth`].
+    /// Otherwise they are flat.
+    pub depth: bool,
     /// Models that stand wholly behind other things are not drawn, where that is quicker. The picture stays the same.
     pub hiding: bool,
     /// What a lens does not see sharply is blurred, see [`Post::focus`].
@@ -1183,10 +1200,12 @@ impl Quality {
         mirrors: 0,
         outlooks: 0,
         glows: 0,
+        sharp_glows: 0,
         mist: 64,
         pictures: 1024,
         picture_room: 256 << 20,
         clouds: 0,
+        depth: false,
         hiding: true,
         focus: false,
         shutter: false,
@@ -1205,10 +1224,12 @@ impl Quality {
         mirrors: 0,
         outlooks: 0,
         glows: 12,
+        sharp_glows: 8,
         mist: 96,
         pictures: 2048,
         picture_room: 512 << 20,
         clouds: 512,
+        depth: true,
         hiding: true,
         focus: true,
         shutter: true,
@@ -1224,6 +1245,7 @@ impl Quality {
         mirrors: 64,
         outlooks: 48,
         glows: 32,
+        sharp_glows: 16,
         mist: 128,
         pictures: u32::MAX,
         picture_room: 1 << 30,
@@ -1239,6 +1261,7 @@ impl Quality {
         mirrors: 128,
         outlooks: 128,
         glows: 96,
+        sharp_glows: 48,
         mist: 160,
         ..Self::HIGH
     };

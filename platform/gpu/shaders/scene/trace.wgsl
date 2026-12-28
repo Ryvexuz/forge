@@ -46,8 +46,9 @@ struct Hunt {
 @group(1) @binding(6) var<storage, read> turns: array<Turn>;
 @group(1) @binding(7) var<storage, read_write> found: array<vec4<f32>>;
 
-const FAR: f32 = 400.0;
 const NEVER: f32 = 1e30;
+// As few rays as these would miss what is small and bright in a sharp sky, or find too much of it.
+const SOFT: f32 = 0.35;
 
 struct Hit {
     away: f32,
@@ -223,7 +224,7 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     let hit = nearest(start, dir, FAR, false);
     if (hit.triangle == 0xffffffffu) {
         // The sun itself is not in these, as it is looked for at every hit.
-        return vec4<f32>(reflected(dir, select(0.35, 0.0, clear), 1.0), FAR);
+        return vec4<f32>(reflected(dir, select(SOFT, 0.0, clear), 1.0), FAR);
     }
     let t = triangles[hit.triangle];
     let rows = things[hit.thing].rows;
@@ -295,9 +296,10 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     lane = i;
     dice = turn.seed ^ (i * 2654435769u);
     let start = (vec3<f32>(turn.cell) + 0.5) * g.probes[turn.grid].w;
-    var light = light_along(start, ray_way(i, turn.seed), false);
+    let way = ray_way(i, turn.seed);
+    var light = light_along(start, way, false);
     light = vec4<f32>(min(light.rgb, vec3<f32>(5000.0)), light.w);
-    if (turn.weight < 1.0) {
+    if (turn.weight < 1.0 && light.w < FAR) {
         // Something small and bright that hardly any ray meets would light up one probe and not the
         // next. A single ray may at most double what the probe has, in its strongest colour as blue counts
         // for little in how bright something is.
@@ -306,5 +308,11 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
         let strongest = max(light.r, max(light.g, light.b));
         light = vec4<f32>(light.rgb * min(most / max(strongest, 1e-9), 1.0), light.w);
     }
-    found[group.x * RAYS + i] = light;
+    let first = group.x * FOUND;
+    found[first + i] = light;
+    found[first + RAYS + i] = vec4<f32>(min(reflected(way, SOFT, 1.0), vec3<f32>(5000.0)), 0.0);
+    if (i < u32(LIGHT_SIDE * LIGHT_SIDE)) {
+        let texel = vec2<f32>(vec2<u32>(i % u32(LIGHT_SIDE), i / u32(LIGHT_SIDE)));
+        found[first + 2u * RAYS + i] = vec4<f32>(hemisphere(folded((texel + 0.5) / f32(LIGHT_SIDE)), 1.0), 0.0);
+    }
 }

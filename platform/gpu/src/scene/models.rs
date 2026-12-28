@@ -68,8 +68,11 @@ pub(super) mod feature {
 const NEARBY: f32 = 1.0;
 const FEW_LEFT: usize = 50_000;
 
-/// As in material.wgsl: eleven rows, then two for each of the maps.
-pub(super) type PackedFinish = [Vec4; 49];
+/// As in material.wgsl: twelve rows, then two for each of the maps.
+pub(super) type PackedFinish = [Vec4; 50];
+/// The row of `stand`, and the one of which the third number says whether there are `ends`.
+pub(super) const STANDS: usize = 11;
+pub(super) const ENDS: usize = 5;
 
 /// As in pose.wgsl.
 #[repr(C)]
@@ -238,7 +241,7 @@ impl Shelved {
             placement: Placement {
                 transform,
                 tint: halves(tint, f32::from(p.takes)),
-                glow: halves(glow, 0.0),
+                glow: told(halves(glow, 0.0), p.chance),
             },
             center,
             radius: radius + reach,
@@ -331,15 +334,16 @@ pub(super) struct Placement {
     transform: Rows,
     /// In half floats. The last of `tint` has the layers of decals that it takes.
     tint: [u16; 4],
-    /// The last is how far wind bends it. When that is not zero it gives off no light, and the others
-    /// are how high it is, how far above its foot the rows put it, and what tells it from others.
+    /// The last is how far wind bends it. When that is above zero it gives off no light, and the others
+    /// are how high it is, how far above its foot the rows put it, and what tells it from others. Below
+    /// zero it is what tells a thing without wind from others.
     glow: [u16; 4],
 }
 
 impl Placement {
     /// Whether wind moves it.
     pub(super) const fn bends(&self) -> bool {
-        self.glow[3] != 0
+        0 < self.glow[3] && self.glow[3] < 0x8000
     }
 
     pub(super) const fn new(transform: Rows, tint: [u16; 4], glow: [u16; 4]) -> Self {
@@ -354,7 +358,7 @@ impl Placement {
     pub(super) fn within(&self, place: &Rows) -> Self {
         let transform = after(&self.transform, place);
         let mut glow = self.glow;
-        if glow[3] != 0 {
+        if self.bends() {
             glow[1] = half((transform[1][3] - self.transform[1][3]).max(0.0));
         }
         Self {
@@ -587,6 +591,15 @@ impl Drop for Tailor {
 
 pub(super) fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
     [r, g, b, w].map(|v| half(v.max(0.0)))
+}
+
+/// Puts what tells a thing from others like it where the wind would be: a whole number below zero, as far
+/// as half floats have all of them.
+fn told(mut glow: [u16; 4], chance: u32) -> [u16; 4] {
+    if chance != 0 {
+        glow[3] = half(-((chance.wrapping_mul(0x9e37_79b1) >> 21) as f32) - 1.0);
+    }
+    glow
 }
 
 impl ModelBatch {
@@ -1725,7 +1738,7 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
     } else {
         0.0
     };
-    let mut out: PackedFinish = [[0.0; 4]; 49];
+    let mut out: PackedFinish = [[0.0; 4]; 50];
     out[..11].copy_from_slice(&[
         m.base_color_factor,
         with(
@@ -1773,8 +1786,8 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
         let t = map.map(|m| m.transform).unwrap_or_default();
         let (s, c) = t.rotation.sin_cos();
         let second = f32::from(u8::from(map.is_some_and(|m| m.tex_coord == 1)));
-        out[11 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
-        out[12 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
+        out[12 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
+        out[13 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
     }
     (out, features)
 }

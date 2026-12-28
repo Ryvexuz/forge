@@ -33,4 +33,5 @@ pub use kinds::{
     Choice, GROUPS, Input, KINDS, Kind, OUTPUT, Opt, Port, Usual, Width, inputs_of, kind_of,
     outputs_of,
 };
+pub use library::walk;
 pub use ready::{READY_MADE, ReadyMade};

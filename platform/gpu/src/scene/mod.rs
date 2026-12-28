@@ -53,6 +53,7 @@ mod cuts;
 mod decals;
 mod decoded;
 mod describe;
+mod edges;
 mod eyes;
 mod figures;
 mod focus;

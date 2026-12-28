@@ -2,6 +2,7 @@
 struct Caster {
     light: mat4x4<f32>,
     air: vec4<f32>,         // seconds and wind, as `swayed` wants them
+    eye: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;

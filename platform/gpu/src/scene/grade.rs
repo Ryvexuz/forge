@@ -1,6 +1,7 @@
 //! Colours of the finished picture: white balance, brighter and darker parts apart, and tables that say
 //! which colour takes the place of which.
 use super::describe::Grade;
+use super::eyes::{self, DAYLIGHT};
 use super::renderer::{extent, texture};
 use crate::GpuContext;
 use wgpu::util::{DeviceExt, TextureDataOrder};
@@ -242,9 +243,12 @@ pub(super) fn balance(warmth: f32, tint: f32) -> Rows {
 }
 
 /// As `grade` in globals.wgsl.
-pub(super) fn packed(grade: &Grade, (grain, fringe): (f32, f32)) -> [[f32; 4]; 6] {
-    let rows = balance(grade.warmth.clamp(-1.0, 1.0), grade.tint.clamp(-1.0, 1.0));
-    let bends = *grade != Grade::default();
+pub(super) fn packed(grade: &Grade, white: f32, (grain, fringe): (f32, f32)) -> [[f32; 4]; 6] {
+    let mut rows = balance(grade.warmth.clamp(-1.0, 1.0), grade.tint.clamp(-1.0, 1.0));
+    if white != DAYLIGHT {
+        rows = times(rows, eyes::white(white));
+    }
+    let bends = *grade != Grade::default() || white != DAYLIGHT;
     let four = |[r, g, b]: [f32; 3], w: f32| [r, g, b, w];
     [
         four(rows[0], grain),

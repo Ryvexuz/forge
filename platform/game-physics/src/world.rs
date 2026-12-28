@@ -6,6 +6,7 @@
 use crate::character::Character;
 use crate::cover::{Covers, Touches};
 use crate::joint::Joint;
+use crate::narrow::Snug;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
 use crate::vehicle::Vehicle;
@@ -18,6 +19,8 @@ use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, mpsc};
+use threads::Pool;
+use threads::prelude::*;
 
 /// A shape of a kind Rapier's continuous collision leaves out, for [`World::attach`].
 static UNSWEPT: LazyLock<SharedShape> =
@@ -37,6 +40,25 @@ pub(crate) enum Kind {
     Kinematic,
     Sensor,
     Character,
+}
+
+/// Two that began to touch, and where among the events that is told.
+struct Begun {
+    event: usize,
+    pair: (Id, Id),
+    first: ColliderHandle,
+    second: ColliderHandle,
+}
+
+/// What `work` makes of each item, in their order. On the pool's threads when
+/// there are enough items to be worth handing out.
+fn spread<I: Sync, R: Send>(pool: &Pool, items: &[I], work: impl Fn(&I) -> R + Sync) -> Vec<R> {
+    const ENOUGH: usize = 256;
+    if items.len() > ENOUGH && pool.size() > 1 {
+        let parts = items.par_iter().with_min_len(ENOUGH / 4);
+        return pool.run(|| parts.map(&work).collect());
+    }
+    items.iter().map(work).collect()
 }
 
 /// A body's motion: nothing for one that is fixed.
@@ -176,6 +198,7 @@ impl World {
         let mut rapier = PhysicsWorld {
             bodies: RigidBodySet::with_capacity(config.room),
             colliders: ColliderSet::with_capacity(config.room),
+            narrow_phase: NarrowPhase::with_query_dispatcher(Snug),
             ..PhysicsWorld::new()
         };
         rapier.gravity = vector(config.gravity);
@@ -1040,12 +1063,14 @@ impl World {
         solve.end();
         drop(collector);
         self.end_forces();
+        let mut begun = Vec::new();
         for event in received.try_iter() {
             match event {
-                CollisionEvent::Started(a, b, _) => self.began(a, b),
+                CollisionEvent::Started(a, b, _) => self.began(a, b, &mut begun),
                 CollisionEvent::Stopped(a, b, _) => self.ended(a, b),
             }
         }
+        self.measure(&begun);
         self.hold_back();
         for ((a, b), sensor) in std::mem::take(&mut self.recheck) {
             self.events.push(ContactEvent::End { a, b, sensor });
@@ -1069,6 +1094,10 @@ impl World {
     /// can come out. A compound that is not swept also has the middle of every
     /// part kept from crossing anything fixed.
     fn hold_back(&mut self) {
+        // Nothing awake has crossed anything.
+        if self.rapier.islands.active_bodies().next().is_none() {
+            return;
+        }
         let surfaces: Vec<&Collider> = self
             .rapier
             .colliders
@@ -1085,20 +1114,16 @@ impl World {
         // A level's ground can be hundreds of tiles: too many to try each on every body.
         let bounds: Vec<Aabb> = surfaces.iter().map(|c| c.compute_aabb()).collect();
         let index = Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds);
-        let mut moves = Vec::new();
-        for (handle, body) in self.rapier.bodies.iter() {
-            if !body.is_dynamic() || body.is_sleeping() {
-                continue;
-            }
-            let Some(&own) = body.colliders().first() else {
-                continue;
-            };
-            let Some(collider) = self.rapier.colliders.get(own) else {
-                continue;
-            };
-            let Some(before) = self.before.get(handle.into_raw_parts().0 as usize) else {
-                continue;
-            };
+        let awake: Vec<(RigidBodyHandle, &RigidBody)> = self
+            .rapier
+            .bodies
+            .iter()
+            .filter(|(_, body)| body.is_dynamic() && !body.is_sleeping())
+            .collect();
+        let moves = spread(&self.config.pool, &awake, |&(handle, body)| {
+            let &own = body.colliders().first()?;
+            let collider = self.rapier.colliders.get(own)?;
+            let before = self.before.get(handle.into_raw_parts().0 as usize)?;
             let mut reach = 1.0_f32;
             // How far along its way a body may go that meets something at `met`.
             let short_of = |met: f32, travel: f32| (met - 0.01).max(0.0) / travel;
@@ -1155,14 +1180,14 @@ impl World {
                 }
             }
 
-            if reach < 1.0 {
+            (reach < 1.0).then(|| {
                 let centre = was.inverse() * before.centre;
                 let turn = was.rotation.slerp(now.rotation, reach);
                 let middle = before.centre.lerp(body.center_of_mass(), reach);
-                moves.push((handle, own, Pose::from_parts(middle - turn * centre, turn)));
-            }
-        }
-        for (handle, collider, to) in moves {
+                (handle, own, Pose::from_parts(middle - turn * centre, turn))
+            })
+        });
+        for (handle, collider, to) in moves.into_iter().flatten() {
             if let Some(body) = self.rapier.bodies.get_mut(handle) {
                 body.set_position(to, true);
             }
@@ -1260,7 +1285,9 @@ impl World {
         }
     }
 
-    fn began(&mut self, first: ColliderHandle, second: ColliderHandle) {
+    /// Says that two began to touch. How they met is left for `measure`, which
+    /// finds `begun` filled in for every two that are not a sensor's.
+    fn began(&mut self, first: ColliderHandle, second: ColliderHandle, begun: &mut Vec<Begun>) {
         let Some((pair, sensor)) = self.key(first, second) else {
             return;
         };
@@ -1271,20 +1298,43 @@ impl World {
             return;
         }
         let (a, b) = pair;
-        let (point, normal, impulse, closing) = if sensor {
-            (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0)
-        } else {
-            self.contact(pair, first, second)
-        };
+        if !sensor {
+            begun.push(Begun {
+                event: self.events.len(),
+                pair,
+                first,
+                second,
+            });
+        }
         self.events.push(ContactEvent::Begin {
             a,
             b,
             sensor,
-            point,
-            normal,
-            impulse,
-            closing,
+            point: Vec3::ZERO,
+            normal: Vec3::ZERO,
+            impulse: 0.0,
+            closing: 0.0,
         });
+    }
+
+    /// How each two that began to touch met. A heap that comes down begins
+    /// thousands of contacts in one step, and each is looked up by itself.
+    fn measure(&mut self, begun: &[Begun]) {
+        let met = spread(&self.config.pool, begun, |two| {
+            self.contact(two.pair, two.first, two.second)
+        });
+        for (two, met) in begun.iter().zip(met) {
+            if let ContactEvent::Begin {
+                point,
+                normal,
+                impulse,
+                closing,
+                ..
+            } = &mut self.events[two.event]
+            {
+                (*point, *normal, *impulse, *closing) = met;
+            }
+        }
     }
 
     /// Point in the middle of the push, normal from `a`, impulse and closing

@@ -8,7 +8,9 @@ use super::cuts;
 use super::decoded::PictureFile;
 use super::graphs::OWN_MAPS;
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
-use super::models::{Bending, Bound, Job, Look, Shelved, key_of, pack_finish, solids};
+use super::models::{
+    Bending, Bound, ENDS, Job, Look, STANDS, Shelved, key_of, pack_finish, solids,
+};
 use super::pieces::{self, Fine};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
@@ -1229,7 +1231,8 @@ impl ModelLoader {
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
             ways.push(self.sampler(way));
         }
-        let (packed, features) = pack_finish(material, model.flat);
+        let (mut packed, features) = pack_finish(material, model.flat);
+        (packed[STANDS], packed[ENDS][2]) = model.stands(index);
         let finish = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("finish"),
             contents: cast_slice(&packed),

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::average::{Steps, steps};
 use crate::def::{As, Blend, MaterialDef, Node, ParameterKind, PictureOf, Sides, Value, Wrap};
 use crate::kinds::{Choice, Input, Port, Usual, Width, inputs_of, kind_of, names_of};
-use crate::library::{LAID, part, type_of};
+use crate::library::{UNTILED, laid, part, type_of};
 
 /// How many pictures one material can have, besides those of the model.
 pub const MAX_PICTURES: usize = 12;
@@ -167,6 +167,8 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         pictures: Vec::new(),
         reads: BTreeMap::new(),
         laid: BTreeMap::new(),
+        deep: BTreeSet::new(),
+        untiled: BTreeSet::new(),
         parts: Vec::new(),
         codes: BTreeSet::new(),
         own: false,
@@ -182,15 +184,16 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         let (lines, _) = part(name).unwrap_or_default();
         text.put(None, &lines);
     }
-    let laid: BTreeSet<[usize; 3]> = maker.laid.values().copied().collect();
-    for all in laid {
-        let [color, relief, data] = all.map(|number| number.to_string());
-        let name = format!("{color}_{relief}_{data}");
-        let lines = LAID.replace("NAME", &name).replace("COLOR", &color);
-        text.put(
-            None,
-            &lines.replace("RELIEF", &relief).replace("DATA", &data),
-        );
+    let sets: BTreeSet<[usize; 3]> = maker.laid.values().copied().collect();
+    for all in sets {
+        let used = |deep: bool| {
+            let mut laid = maker.laid.iter();
+            laid.any(|(id, own)| *own == all && maker.deep.contains(id) == deep)
+        };
+        text.put(None, &laid(all, used(false), used(true)));
+    }
+    for picture in &maker.untiled {
+        text.put(None, &UNTILED.replace("PICTURE", &picture.to_string()));
     }
     for id in &maker.codes {
         maker.write_code(*id, &mut text)?;
@@ -436,6 +439,10 @@ struct Maker<'a> {
     reads: BTreeMap<u32, usize>,
     /// The same for those that read three: colour, relief and data.
     laid: BTreeMap<u32, [usize; 3]>,
+    /// Those of them that have a real depth.
+    deep: BTreeSet<u32>,
+    /// Pictures that something reads without repeating them.
+    untiled: BTreeSet<usize>,
     parts: Vec<&'static str>,
     codes: BTreeSet<u32>,
     own: bool,
@@ -649,6 +656,18 @@ impl<'a> Maker<'a> {
             "code" => self.call(body, node)?,
             _ => {
                 let mut line = kind.code.to_owned();
+                if kind.word == "surface" {
+                    // One without depth has nothing of what that takes.
+                    let depth = node.set.get("depth").map_or(&[][..], Value::numbers);
+                    let none = depth.first().is_none_or(|metres| *metres <= 0.0);
+                    if none && !self.live && !node.wires.contains_key("depth") {
+                        line = line
+                            .replace("_deep_", "_")
+                            .replace(", at.view, {depth}", "");
+                    } else {
+                        self.deep.insert(node.id);
+                    }
+                }
                 // The words of options first, since some of them are in what an input usually is.
                 for option in kind.options {
                     let slot = format!("{{{}}}", option.name);
@@ -663,6 +682,10 @@ impl<'a> Maker<'a> {
                                 }
                             }
                             which.to_string()
+                        }
+                        // Points of a model are too far apart for anybody to see that.
+                        _ if option.name == "repeats" && body.stage == Stage::Points => {
+                            "picture".to_owned()
                         }
                         _ => {
                             let stands = word_of(node, option.name);
@@ -697,6 +720,12 @@ impl<'a> Maker<'a> {
         self.relief |= matches!(kind.word, "own" | "relief");
         for need in kind.needs {
             self.need(need);
+        }
+        // Each model has a foot of its own.
+        self.own |= kind.word == "edges";
+        if node.text("repeats") == "no" && body.stage == Stage::Pixels {
+            self.need("laying");
+            self.untiled.extend(self.reads.get(&node.id));
         }
         body.lines
             .push((node.id, format!("let n{} = {line};", node.id)));

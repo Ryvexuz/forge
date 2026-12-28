@@ -8,6 +8,11 @@ struct Turn {
 };
 
 const RAYS: u32 = 64u;
+const FAR: f32 = 400.0;         // where the sky begins
+const LIGHT_SIDE: i32 = 6;      // texels of the light of a probe, without their border
+// What there is of each turn: where the rays end, then what they would see if only the sky was there, and then what the
+// sky gives to a surface that faces as each texel does.
+const FOUND: u32 = 164u;
 
 fn stirred(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
@@ -17,6 +22,16 @@ fn stirred(v: u32) -> u32 {
 
 fn share_of(v: u32) -> f32 {
     return f32(v >> 8u) / 16777216.0;
+}
+
+// The direction of a place on a square, from 0 to 1.
+fn folded(at: vec2<f32>) -> vec3<f32> {
+    let e = at * 2.0 - 1.0;
+    var v = vec3<f32>(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
+    let t = max(-v.y, 0.0);
+    v.x = v.x - select(-t, t, v.x >= 0.0);
+    v.z = v.z - select(-t, t, v.z >= 0.0);
+    return normalize(v);
 }
 
 // Rays spread evenly over all directions, and turned differently each time.

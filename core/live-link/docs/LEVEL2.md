@@ -412,7 +412,7 @@ along model ASSET [material MATERIAL] every METRES [gaps A B] [side M] [up M] [t
 | `road` | One for each path. `follow` lies on the ground, wherever that is, and the heights of the points do not matter. `shape` brings the ground to the height of the path, and back to its own within FADE metres beside it. `free` leaves the ground alone, such as on a bridge, and has an underside |
 | `wider`, `paint` | So many metres on each side belong to the road for the ground. `paint` covers the ground below with one of its layers. A `bare` road is only that: a path trodden in the ground, or a flat strip to build on |
 | `tile` | Metres of the picture across and along, 0 4 without the word. 0 across is the whole width. The upper side of the picture points along the path |
-| `material` | A material for the road, or for the models along the path. It takes the place of the pictures, the colour and the roughness, also of what the models have of their own, and says what they are like to touch. It is laid in the world, so its pieces fit, but stones and boards do not turn with a bend |
+| `material` | A material for the road, or for the models along the path. It takes the place of the pictures, the colour and the roughness, also of what the models have of their own, and says what they are like to touch. It is laid in the world, so its pieces fit. On a road, stones and boards turn with its bends if the material has a parameter `along`, as the ready ones do. On models along the path they do not |
 | `thick` | How far the sides go down, 0.2 metres without the word. `roughness` is 0.9, `friction` 0.5 |
 | `along` | The same thing over and over, up to 16 lines for each path. -Z points along the path, and `turn` turns that. `side` is to the right, `gaps` keep the beginning and the end free. `fit` changes the distance a little, so that the last one is at the end of the path |
 | `ground`, `upright` | Stands on the ground instead of the path, and does not lean on slopes |
@@ -563,14 +563,18 @@ hides what is further. [How it works and what it costs](../../../platform/gpu/RE
 
 `look CURVE` says how light becomes colours on the screen. `natural` is for lamps, fire and sun: what is
 bright keeps most of its colour on the way to white, and shadows are deep, as on film. `neutral`, as
-without the line, shows things in plain light in exactly their colours, and `film` is soft and pale. With
+without the line, shows things in plain light in exactly their colours, and `film` is soft and pale.
+`exposure` makes everything brighter by so many stops: 1 is twice as bright, -1 half as bright, and nothing
+else changes it. `white` is the temperature in kelvin of light that looks white, as on a camera: 6500 is
+daylight and leaves everything as it is, and at 3000 a street in the light of its lamps is no longer orange, and
+what the moon or the sky lights is blue. With
 `adapt` the exposure follows the picture, as eyes get used to the dark: the share says how far, so at 0.6
 a night is still darker than a day, and `stops` how far down and up it may go, -3 and 2 if nothing is
-said. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
+said. `exposure` then comes on top. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
 that shadows show what is in them and bright windows what is behind them. [How it works and what it costs](../../../platform/gpu/README.md#exposure).
 
 `finish` says what is done to the whole picture at the end. A script changes the same with `world.picture`,
-for a while or for good. All are as here if nothing is said:
+for a while or for good. That comes on top of the exposure and the white of `look`. All are as here if nothing is said:
 
 | Word | Says |
 |---|---|

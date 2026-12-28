@@ -54,9 +54,13 @@ pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
     positions.iter().map(one).collect()
 }
 
-/// How far a normal may turn where the surface moves as far as it may, as the length between the
-/// two.
-const TURN: f32 = 0.1;
+/// How much it counts when normals turn. The simplifier takes the difference between two for a distance and
+/// multiplies it by how long the place is where that happens. So the wrong light on something small counts for
+/// little, and on a large plate for much.
+const TURN: f32 = 0.5;
+/// What else a vertex has is a distance already, and must not be multiplied by the length of the place. That
+/// is about as long as this many times what may stray, or as an edge if that is longer.
+const PLACE: f32 = 16.0;
 
 /// Twice the area of a triangle.
 fn double_area([a, b, c]: [[f32; 3]; 3]) -> f64 {
@@ -87,11 +91,10 @@ impl Surface<'_> {
         if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
             return self.indices.to_vec();
         }
-        // Weights turn a difference into a distance, as a part of the extent.
-        let turned = error / (TURN * extent);
-        let slid = self.length_of_uv() / extent;
-        let mut weights = vec![turned, turned, turned, slid, slid];
-        weights.resize(5 + self.more(), 1.0 / extent);
+        let place = self.edge().max(PLACE * error);
+        let slid = self.length_of_uv() / place;
+        let mut weights = vec![TURN, TURN, TURN, slid, slid];
+        weights.resize(5 + self.more(), 1.0 / place);
         let attributes = self.attributes();
         let none;
         let held = if self.held.is_empty() {
