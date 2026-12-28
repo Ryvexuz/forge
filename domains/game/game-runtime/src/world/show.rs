@@ -757,7 +757,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         mirrors,
         air,
         ..
-    } = *picture.sky;
+    } = picture.sky;
     let mut out = Environment::default();
     let [x, _, z] = picture.wind;
     let speed = x.hypot(z);
@@ -766,7 +766,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         let strength = (speed / BREEZE).min(STORM);
         out.wind = [x, z].map(|v| v / speed * strength);
     }
-    match picture.sun {
+    match &picture.sun {
         Some(sun) => {
             out.sun.direction = sun.direction.map(|v| -v);
             out.sun.color = sun.color.map(|v| v * sun.intensity * SUN);
@@ -812,7 +812,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
-    out.mist = picture.mist.map(|mist| gpu::scene::Mist {
+    out.mist = picture.mist.as_ref().map(|mist| gpu::scene::Mist {
         density: mist.density,
         height: (mist.height > 0.0).then_some(mist.height),
         floor: mist.floor,

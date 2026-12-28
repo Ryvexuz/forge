@@ -276,6 +276,20 @@ world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -
 
 - **`world.picture`** takes the words of [`finish`](../../core/live-link/docs/LEVEL2.md) in a level. What a call does
   not name is as the level has it.
+- **`world.daylight`** moves the sun and changes the sky: `from` is the way to the sun, `color` and `strength` are
+  its light, `sky` the light of the sky, then `clouds`, `stars` and `mist`. In a sky with
+  [`air`](../../core/live-link/docs/LEVEL2.md) a low sun is red by itself, and it is night when it is well below the horizon.
+  Within `seconds` the sun goes along the shortest arc. Like `world.picture` it is about the computer that it is
+  called at, and what a call does not name is as the level has it. A day follows from the time of the level, which
+  every computer and saved game knows:
+
+  ```lua
+  function frame_update()
+      local hours = 15 + world.time() / 60          -- a minute is an hour
+      local turn = (hours - 6) / 12 * math.pi       -- up at 6, down at 18
+      world.daylight({ from = vector.create(math.cos(turn), math.sin(turn), 0.4) })
+  end
+  ```
 - **In a pause** `fixed_update`, `control`, timers, contacts, physics, walkers, animation and particles
   wait. Screens and their handlers, events, calls, `frame_update`, `on_quit`, going to another level and
   saving go on. Sounds do too; `audio.bus` can lower them. `fixed_update` cannot end a pause, because

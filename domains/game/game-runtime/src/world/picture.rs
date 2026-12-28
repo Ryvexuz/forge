@@ -7,9 +7,9 @@ use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::EntityId;
+use game_script::{Daylight, EntityId};
 use live_link::level_document::{
-    Body, Camera, Collider, Finish, Fog, Light, LightKind, Look, Mist, Sky, Sun,
+    Body, Camera, Collider, Finish, Fog, Light, LightKind, Look, Mist, Sky, Sun, WorldSettings,
 };
 use vfx::Running;
 
@@ -21,7 +21,7 @@ use super::look::lit;
 use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
 use super::pools::ShownWater;
-use super::sight::finish_at;
+use super::sight::{daylight_of, finish_at};
 use super::state::{STEP, World, forward};
 use gpu::scene::{Focus, Paint, Press};
 
@@ -119,10 +119,10 @@ pub struct Picture<'a> {
     /// What it is seen through, and before that what the view comes from as long as it goes over from
     /// one to the other.
     pub lenses: [Lens; 2],
-    pub sky: &'a Sky,
-    pub sun: Option<&'a Sun>,
+    pub sky: Sky,
+    pub sun: Option<Sun>,
     pub fog: Option<&'a Fog>,
-    pub mist: Option<&'a Mist>,
+    pub mist: Option<Mist>,
     pub look: Look,
     /// Metres per second. Where the level has none, plants still move in a breeze.
     pub wind: [f32; 3],
@@ -462,13 +462,14 @@ impl Game {
             basin: basin.clone(),
             time,
         });
+        let (sky, sun, mist) = daylit(settings, world.sight.daylight.now(daylight_of(settings)));
         Picture {
             view,
             lenses,
-            sky: &settings.sky,
-            sun: settings.sun.as_ref(),
+            sky,
+            sun,
             fog: settings.fog.as_ref(),
-            mist: settings.mist.as_ref(),
+            mist,
             look: settings.look,
             wind: settings.wind,
             models,
@@ -478,10 +479,38 @@ impl Game {
             decals,
             tracks,
             waters: waters.collect(),
-            finish: world.sight.now(finish_at(settings.finish, zones, view.eye)),
+            finish: world
+                .sight
+                .finish
+                .now(finish_at(settings.finish, zones, view.eye)),
             presses: world.presses(part, view.eye),
         }
     }
+}
+
+/// The sky, the sun and the mist of a level under another light.
+fn daylit(settings: &WorldSettings, light: Daylight) -> (Sky, Option<Sun>, Option<Mist>) {
+    let mut sky = settings.sky.clone();
+    sky.ambient = light.sky;
+    if let Some(air) = &mut sky.air {
+        air.clouds = light.clouds;
+        air.stars = light.stars;
+    }
+    let sun = settings.sun.clone().or_else(|| {
+        // A level without a sun can be given one.
+        (light.strength > 0.0).then(Sun::default)
+    });
+    let sun = sun.map(|sun| Sun {
+        direction: (light.from * -1.0).to_array(),
+        color: light.color.to_array(),
+        intensity: light.strength,
+        ..sun
+    });
+    let mist = settings.mist.clone().map(|mist| Mist {
+        density: light.mist,
+        ..mist
+    });
+    (sky, sun, mist)
 }
 
 /// The light of particles.
