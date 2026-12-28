@@ -1,5 +1,5 @@
 --!strict
--- Makes a small level out of nothing: a hill, four walls around a yard, lamps on their corners, a
+-- Makes a small level out of nothing: a hill, three walls around a yard, lamps on their corners, a
 -- figure to play with, a camera that follows it, and grass. Try it in an empty level.
 --
 -- One word can be given to it: how long the walls are, in metres.
@@ -24,14 +24,16 @@ ground.add_layer({ name = "Rock", color = { 0.2, 0.19, 0.17 } })
 ground.paint_by_shape({ layer = "Rock", slope = { 25, 90 } })
 plant.add({ name = "Grass", on = "Meadow" })
 
--- A block of stone, as wide, high and deep as `size` says. Its model is a slab of 24 by 1 by 24 m.
-local function block(name: string, at: vector, size: vector): number
+-- A block of stone that stands on `at`, as wide, high and deep as `size` says. Its model is one metre
+-- each way.
+local function block(name: string, at: vector, size: vector, parent: number?): number
 	return object.create({
 		name = name,
 		at = at + vector.create(0, size.y / 2, 0),
-		scale = size / vector.create(24, 1, 24),
-		model = { file = "models/floor.glb" },
-		collider = { shape = "box", size = { 24, 1, 24 } },
+		scale = size,
+		parent = parent,
+		model = { file = "models/block.glb" },
+		collider = { shape = "box", size = { 1, 1, 1 } },
 	}).id
 end
 
@@ -42,16 +44,18 @@ for i, way in { vector.create(0, 0, -1), vector.create(-1, 0, 0), vector.create(
 end
 object.group({ ids = walls, name = "Walls" })
 
--- A post with a lamp on it, once as a prefab, and then a copy for each corner.
-local post = block("Lamp Post", vector.zero, vector.create(0.2, 3, 0.2))
-local lamp = object.create({
-	name = "Lamp",
-	at = vector.create(0, 3.3, 0),
+-- A post with a lamp on it, once as a prefab, and then a copy for each corner. Both go with an
+-- object at the foot of the post, which is where a copy stands.
+local foot = object.create({ name = "Lamp" }).id
+block("Post", vector.zero, vector.create(0.2, 3, 0.2), foot)
+object.create({
+	name = "Light",
+	at = { 0, 3.3, 0 },
 	light = { color = { 1, 0.75, 0.45 }, intensity = 30, range = 14 },
-}).id
-local both = object.group({ ids = { post, lamp }, name = "Lamp" }).id
-prefab.make({ id = both, name = "lamp" })
-object.remove({ ids = { both } })
+	parent = foot,
+})
+prefab.make({ id = foot, name = "lamp" })
+object.remove({ ids = { foot } })
 for _, corner in { { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } } do
 	prefab.place({ name = "lamp", at = vector.create(corner[1], 0, corner[2]) * (half - 1) })
 end

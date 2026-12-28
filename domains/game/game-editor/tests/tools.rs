@@ -32,11 +32,10 @@ impl Folder {
         let _ = fs::remove_dir_all(&to);
         let forge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let template = forge.join("host/studio/templates/first_level");
-        for part in ["scripts", "tools"] {
+        for part in ["models", "scripts", "tools"] {
             copy(&template.join(part), &to.join(part));
         }
         let models = forge.join("platform/game-script/examples/key_and_door/models");
-        fs::create_dir_all(to.join("models")).unwrap();
         for model in ["floor.glb", "player.glb"] {
             fs::copy(models.join(model), to.join("models").join(model)).unwrap();
         }

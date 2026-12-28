@@ -27,8 +27,9 @@ macro_rules! first_level {
     };
 }
 
-const FIRST_LEVEL: [File; 4] = first_level![
+const FIRST_LEVEL: [File; 5] = first_level![
     "levels/main.bslevel",
+    "models/block.glb",
     "scripts/camera.luau",
     "scripts/player.luau",
     "tools/camp.luau",
