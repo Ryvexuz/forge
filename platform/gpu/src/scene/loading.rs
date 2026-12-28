@@ -9,7 +9,7 @@ use super::decoded::PictureFile;
 use super::graphs::OWN_MAPS;
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
 use super::models::{
-    Bending, Bound, ENDS, Job, Look, STANDS, Shelved, key_of, pack_finish, solids,
+    Bending, Bound, ENDS, Job, Look, STANDS, Shelved, feature, key_of, pack_finish, solids,
 };
 use super::pieces::{self, Fine};
 use super::pipelines::{Layouts, ModelPipelines};
@@ -19,7 +19,7 @@ use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
 use picture_blocks::read::Blocks;
 use picture_blocks::{Care, Kind, Packed, Ready as Whole, Store, Sum};
-use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
+use scene::gltf::{GlbAlphaMode, GlbMaterial, GlbSampler, GlbWrap};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1231,7 +1231,10 @@ impl ModelLoader {
             let way = map.map(|m| model.samplers[m.index]).unwrap_or_default();
             ways.push(self.sampler(way));
         }
-        let (mut packed, features) = pack_finish(material, model.flat);
+        let (mut packed, mut features) = pack_finish(material, model.flat);
+        if is_smooth(model, material, features) {
+            features |= feature::SMOOTH;
+        }
         (packed[STANDS], packed[ENDS][2]) = model.stands(index);
         let finish = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("finish"),
@@ -1586,4 +1589,27 @@ fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
         }
     }
     out
+}
+
+/// Below this roughness a surface has rays of its own for what it mirrors, as in glance_told.wgsl.
+const SMOOTH: f32 = 0.3;
+
+/// Whether enough of a material is that smooth.
+fn is_smooth(model: &Model, material: &GlbMaterial, features: u32) -> bool {
+    if features & (feature::UNLIT | feature::FLAT | feature::LEAF | feature::GRAIN) != 0 {
+        return false;
+    }
+    if let Some(coat) = material.clearcoat.filter(|coat| coat.factor > 0.0) {
+        return coat.roughness < SMOOTH;
+    }
+    let most = SMOOTH / material.roughness_factor.max(1e-3);
+    if most > 1.0 {
+        return true;
+    }
+    let image = material
+        .metallic_roughness_texture
+        .and_then(|map| model.textures[map.index])
+        .and_then(|image| model.images[image].as_ref());
+    // One pixel in fifty is worth it.
+    image.is_some_and(|image| image.share_below(1, most) > 0.02)
 }

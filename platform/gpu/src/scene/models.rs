@@ -61,6 +61,7 @@ pub(super) mod feature {
     pub const EMISSIVE: u32 = 16384;
     pub const SPECULAR: u32 = 32768;
     pub const SPECULAR_COLOR: u32 = 65536;
+    pub const SMOOTH: u32 = 131_072;
 }
 
 /// Models further away than so many times their radius are as fine everywhere, and so are those with
@@ -250,6 +251,7 @@ impl Shelved {
             glows: look.glows,
             blended: worn.map_or(look.blended && !through, |worn| worn.blended),
             through: through && worn.is_none(),
+            smooth: look.features & feature::SMOOTH != 0 && worn.is_none(),
             fine: false,
             key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
             dress: worn.map(|worn| worn.place),
@@ -393,6 +395,8 @@ pub(super) struct Drawn {
     pub blended: bool,
     /// Lets light through, so it needs a picture of what is behind it.
     pub through: bool,
+    /// So smooth that rays look for what it mirrors.
+    pub smooth: bool,
     /// As fine as each of its pieces has to be, where [`Pieces`] have a list of them.
     pub fine: bool,
     key: ModelKey,
@@ -1431,12 +1435,13 @@ impl Models {
                 pass.set_vertex_buffer(2, model.looks.slice(..));
                 pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
                 // The passes for depth leave out what does not shape it.
-                let dress = d
-                    .dress
-                    .filter(|_| matches!(stage, Stage::Scene | Stage::Wire) || d.key.graph.shapes);
+                let dress = d.dress.filter(|_| {
+                    matches!(stage, Stage::Scene | Stage::Wire | Stage::Glance)
+                        || d.key.graph.shapes
+                });
                 match (stage, &look.bound.holes, dress) {
                     (_, _, Some(dress)) => self.graphs.set(pass, stage, dress),
-                    (Stage::Scene | Stage::Wire, ..) => {
+                    (Stage::Scene | Stage::Wire | Stage::Glance, ..) => {
                         pass.set_bind_group(2, &look.bound.group, &[])
                     }
                     (_, Some(holes), _) => pass.set_bind_group(1, holes, &[]),

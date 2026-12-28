@@ -8,6 +8,10 @@
 const RADIUS: f32 = 1.5;
 // What is nearer than this part of that counts in full.
 const FULL: f32 = 0.6;
+// How thick things are, and how much thicker for each metre between them and the surface.
+const THICK: f32 = 0.25;
+const THICKER: f32 = 0.6;
+const TOPS: f32 = 0.3;
 const SLICES: i32 = 2;
 const STEPS: i32 = 6;       // to each side
 const WAY_STEPS: i32 = 14;
@@ -53,17 +57,30 @@ fn pixel_of(p: vec3<f32>) -> vec2<f32> {
     return (p.xy / wide * 0.5 + 0.5) * vec2<f32>(limit() + 1);
 }
 
-// Share of the light from above a surface, more from where it faces, that comes through between two
-// horizons. All angles are from the eye, that of the normal too.
+// The angle with a cosine from 0 to 1 or, below zero, what is missing to half a turn, less than 0.0005 off.
+fn angle_of(cosine: vec2<f32>) -> vec2<f32> {
+    let x = abs(cosine);
+    let up = sqrt(max(1.0 - x, vec2<f32>(0.0))) * (((-0.0187293 * x + 0.0742610) * x - 0.2121144) * x + 1.5707288);
+    return select(PI - up, up, cosine >= vec2<f32>(0.0));
+}
+
+// Share of the light from above a surface, more from where it faces, that comes from between the eye and a
+// horizon. All angles are from the eye, that of the normal too.
 fn between(horizon: f32, normal: f32) -> f32 {
     return 0.25 * (cos(normal) + 2.0 * horizon * sin(normal) - cos(2.0 * horizon - normal));
 }
 
-// How much of its surroundings a surface sees (Jimenez et al. 2016, "Practical realtime strategies for
-// accurate indirect occlusion"): in each slice through the eye and the surface, how high things rise to
-// both sides.
+// How much of its surroundings a surface sees (Jimenez et al. 2016, "Practical realtime strategies for accurate
+// indirect occlusion"): in each slice through the eye and the surface, what lies to both sides. The picture shows the
+// front of things. Each counts as so thick, and light comes in behind it (Therrien et al. 2023, "Screen Space Indirect
+// Lighting with Visibility Bitmask"). A bit stands for a 32nd of the light of a slice.
 fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: vec2<f32>) -> f32 {
     let reach = min(0.5 * RADIUS / (widened(p.z) * g.right.w), 0.5 * f32(limit().y + 1));
+    // `position`, with all that is the same for each step worked out once.
+    let last = limit();
+    let wide = vec2<f32>(length(g.right.xyz), -length(g.up.xyz));
+    let each = 2.0 * wide / vec2<f32>(last + 1);
+    let corner = 0.5 * each - wide;
     var open = 0.0;
     for (var i = 0; i < SLICES; i = i + 1) {
         let angle = (f32(i) + turn.x) * PI / f32(SLICES);
@@ -73,20 +90,49 @@ fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: 
         let flat = n - axis * dot(n, axis);
         let size = max(length(flat), 1e-4);
         let lean = sign(dot(way, flat)) * acos(clamp(dot(flat, eye) / size, -1.0, 1.0));
+        let low = between(lean - 0.5 * PI, lean);
+        let all = low + between(lean + 0.5 * PI, lean);
+        let normal = vec2<f32>(cos(lean), sin(lean));
+        // In 32nds.
+        let whole = 32.0 / all;
+        var shut = 0u;
         for (var side = -1.0; side < 2.0; side = side + 2.0) {
             // As far down as the surface itself lets light come from.
-            let lowest = cos(lean + side * 0.5 * PI);
-            var highest = lowest;
+            let lowest = -side * normal.y;
+            // Rounded to the next 32nd. Steps seldom meet the very top of a thing, so its front goes a little further.
+            let start = low * whole + 0.5 - vec2<f32>(side * TOPS, 0.0);
             for (var k = 0; k < STEPS; k = k + 1) {
                 let r = (f32(k) + turn.y) / f32(STEPS);
                 let off = vec2<f32>(across.x, -across.y) * (side * (r * r * reach + 1.0));
-                let v = position(pixel + vec2<i32>(round(off))) - p;
-                let long = max(length(v), 1e-5);
+                let at = clamp(pixel + vec2<i32>(round(off)), vec2<i32>(0), last);
+                let z = textureLoad(distances, at, 0).r;
+                let v = vec3<f32>((vec2<f32>(at) * each + corner) * widened(z), z) - p;
+                let long2 = max(dot(v, v), 1e-10);
+                let long = sqrt(long2);
                 let counts = clamp((RADIUS - long) / (RADIUS * (1.0 - FULL)), 0.0, 1.0);
-                highest = max(highest, mix(lowest, dot(v, eye) / long, counts));
+                if (counts <= 0.0) {
+                    continue;
+                }
+                // How far towards the eye its front is, and its back.
+                let thick = THICK + THICKER * long;
+                let front = dot(v, eye);
+                let back = front - thick;
+                let back2 = max(long2 - thick * (front + back), 1e-10);
+                let ends = max(vec2<f32>(front, back) * inverseSqrt(vec2<f32>(long2, back2)), vec2<f32>(lowest));
+                // `between` for both horizons, from their cosines.
+                let c = clamp(mix(vec2<f32>(lowest), ends, counts), vec2<f32>(-1.0), vec2<f32>(1.0));
+                let turned = 2.0 * c * c;
+                let past = normal.x * (2.0 - turned)
+                    + side * normal.y * 2.0 * (angle_of(c) - c * sqrt(1.0 - 0.5 * turned));
+                let bits = vec2<u32>(clamp(start + side * 0.25 * whole * past, vec2<f32>(0.0), vec2<f32>(32.0)));
+                let first = min(bits.x, bits.y);
+                let count = max(bits.x, bits.y) - first;
+                if (count > 0u) {
+                    shut = shut | ((0xffffffffu >> (32u - count)) << first);
+                }
             }
-            open = open + size * between(side * acos(clamp(highest, -1.0, 1.0)), lean);
         }
+        open = open + size * all * (1.0 - f32(countOneBits(shut)) / 32.0);
     }
     return clamp(open / f32(SLICES), 0.0, 1.0);
 }

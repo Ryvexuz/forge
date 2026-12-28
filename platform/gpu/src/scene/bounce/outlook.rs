@@ -3,7 +3,7 @@
 //! Two grids of cells go along with the eye. In each that the eye sees into, one place is chosen that has some room
 //! around it, and rays find in turns what is to be seen from there. That becomes a cube, whose levels are softer
 //! for rougher surfaces. As with probes, more rounds make it better, and with nothing new they rest.
-use super::super::pipelines::{HDR, Sampling, layout, source};
+use super::super::pipelines::{HDR, Hunter, Sampling, layout, module, ray_module};
 use super::super::renderer::{bind, extent, texture};
 use super::super::{PointLight, Vec3, dot, sub};
 use super::{SOME, Span, reach_of, storage};
@@ -486,6 +486,7 @@ impl Works {
     pub(super) fn new(
         ctx: &Arc<GpuContext>,
         [frame, rays]: [&wgpu::BindGroupLayout; 2],
+        hunter: Hunter,
         pictures: &Pictures,
     ) -> Self {
         let device = &ctx.device;
@@ -554,14 +555,8 @@ impl Works {
         let making = {
             let (ctx, frame, rays) = (ctx.clone(), frame.clone(), rays.clone());
             let work = move || {
-                let module = |name: &str| {
-                    ctx.device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(name),
-                            source: wgpu::ShaderSource::Wgsl(source(Sampling::Four, name).into()),
-                        })
-                };
-                let [find, keep] = ["outlook find", "outlook keep"].map(module);
+                let find = ray_module(&ctx.device, hunter, "outlook find");
+                let keep = module(&ctx.device, Sampling::Four, "outlook keep");
                 let pipeline = |module: &wgpu::ShaderModule, entry, groups: &[_]| {
                     super::pipeline(&ctx.device, module, entry, groups)
                 };

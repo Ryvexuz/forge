@@ -110,6 +110,28 @@ impl Image {
     }
 }
 
+impl Image {
+    /// How much of it has less than `most` in one of its channels, as far as can be told from a few of its pixels.
+    /// Nothing if it cannot be read.
+    pub fn share_below(&self, channel: usize, most: f32) -> f32 {
+        let small;
+        let picture = match self {
+            Self::Pixels(picture) => picture.few(Kind::Numbers).ok(),
+            Self::File(image) => {
+                small = image.file.pixels(64, Kind::Numbers).ok().map(Picture::new);
+                small.as_ref()
+            }
+        };
+        let Some(picture) = picture else { return 0.0 };
+        let texels = picture.rgba.as_chunks::<4>().0;
+        let step = (texels.len() / 4096).max(1) | 1;
+        let some = texels.iter().step_by(step);
+        let count = some.len().max(1);
+        let below = some.filter(|texel| f32::from(texel[channel]) < most * 255.0);
+        below.count() as f32 / count as f32
+    }
+}
+
 impl From<Picture> for Image {
     fn from(picture: Picture) -> Self {
         Self::Pixels(Arc::new(picture.into()))

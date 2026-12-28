@@ -294,3 +294,55 @@ fn strong_colours_turn_white_slowly() {
         assert!(at_end > 0.95, "{at_end}");
     }
 }
+
+#[test]
+fn what_is_dim_shows_as_what_is_bright() {
+    let _gpu = serial();
+    let world = World {
+        meshes: vec![plane(50.0), Mesh::sphere(1.0, 24)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [0.0, 1.0, 0.0]),
+        ],
+        ..World::default()
+    };
+    let camera = Camera::look_at([6.0, 5.0, 6.0], [0.0, 0.8, 0.0], 1.2);
+    let shown = |scene: &mut SceneCapture, stops: i32, exposure: f32| {
+        let mut env = dark();
+        env.sun.direction = [0.3, 0.5, -0.4];
+        env.sun.color = [0.6, 0.5, 0.4].map(|c: f32| c * 2.0_f32.powi(-stops));
+        env.post.exposure = 2.0_f32.powi(stops) * exposure;
+        let frame = Frame::new(camera, env);
+        let image = scene.capture(&frame, 320, 240).expect("capture");
+        // Below the painted sky, which is as bright as ever.
+        image.rgba[4 * 320 * 80..].to_vec()
+    };
+    // The light of a full moon is 18 stops below that of the sun.
+    let ctx = capture(&world).renderer().context().clone();
+    for (detail, exposure, noises) in [
+        (Detail::Full, 1.0, [0.1, 0.5, 4.0]),
+        (Detail::Full, 0.1, [0.1, 0.5, 4.0]),
+        // Its steps are sixteen times as wide in the dark.
+        (Detail::Compact, 1.0, [0.1, 4.0, 48.0]),
+    ] {
+        let mut scene = SceneCapture::with_context(ctx.clone(), detail).expect("renderer");
+        scene.load(&world).expect("load");
+        let want = shown(&mut scene, 0, exposure);
+        for (stops, noise) in [8_i32, 13, 17].into_iter().zip(noises) {
+            let got = shown(&mut scene, stops, exposure);
+            let off = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| f32::from(*a) - f32::from(*b));
+            let count = want.len() as f32;
+            let (sum, square) = off.fold((0.0, 0.0), |(a, b), v| (a + v, b + v * v));
+            let (mean, apart) = (sum / count, (square / count).sqrt());
+            println!("{detail:?}, {stops} stops, {exposure}: {mean} on average, {apart} apart");
+            assert!(
+                mean.abs() < 0.5 * f32::max(noise, 0.2) && apart < noise,
+                "{mean} {apart}"
+            );
+        }
+    }
+}

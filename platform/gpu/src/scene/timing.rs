@@ -17,6 +17,8 @@ pub(super) enum Part {
     Bounce,
     /// The light of that on what the picture shows.
     Bounced,
+    /// What smooth surfaces mirror.
+    Mirrors,
     Mist,
     Clouds,
     Pieces,
@@ -65,9 +67,10 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 23] = [
+    pub const PARTS: [&str; 24] = [
         "bounced light",
         "bounced light on what is seen",
+        "what smooth surfaces mirror",
         "light in the air",
         "clouds",
         "pieces of large models",

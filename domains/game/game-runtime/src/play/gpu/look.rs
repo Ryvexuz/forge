@@ -321,6 +321,7 @@ impl Look {
                 tint: 1.0,
                 panorama: None,
                 air: None,
+                moon: None,
             },
             fog: Fog {
                 start,

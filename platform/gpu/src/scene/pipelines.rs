@@ -258,6 +258,8 @@ impl Layouts {
                     image(D2),
                     image(D2),
                     image(D2),
+                    texture(wgpu::TextureSampleType::Uint, D2, false),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -506,7 +508,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 46] = [
+pub(super) const SHADERS: [(&str, &str); 49] = [
     (
         "shutter",
         wgsl!(
@@ -565,6 +567,8 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
+            "packed.wgsl",
+            "held.wgsl",
             "shaded.wgsl",
             "blade.wgsl",
             "bright.wgsl",
@@ -632,6 +636,8 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
+            "packed.wgsl",
+            "held.wgsl",
             "shaded.wgsl",
             "land.wgsl",
             "ground_grid.wgsl",
@@ -654,6 +660,8 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "light.wgsl",
             "mirrors.wgsl",
             "decals.wgsl",
+            "packed.wgsl",
+            "held.wgsl",
             "shaded.wgsl",
             "wide.wgsl",
             "ground_wide.wgsl",
@@ -826,9 +834,11 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "mirrors.wgsl",
             "decals.wgsl",
             "packed.wgsl",
+            "held.wgsl",
             "material.wgsl",
             "sway.wgsl",
             "relief.wgsl",
+            "glance_told.wgsl",
             "graph.wgsl",
             "graph_none.wgsl",
             "model.wgsl"
@@ -857,6 +867,7 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "surroundings.wgsl"
         ),
     ),
+    ("sky parts", wgsl!("sky_cells.wgsl", "sky_parts.wgsl")),
     (
         "trace",
         wgsl!(
@@ -870,6 +881,8 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "light.wgsl",
             "mirrors.wgsl",
             "rays.wgsl",
+            "sky_cells.wgsl",
+            "there_by_chance.wgsl",
             "trace.wgsl"
         ),
     ),
@@ -886,11 +899,53 @@ pub(super) const SHADERS: [(&str, &str); 46] = [
             "light.wgsl",
             "mirrors.wgsl",
             "rays.wgsl",
+            "sky_cells.wgsl",
+            "there_by_chance.wgsl",
             "trace.wgsl",
             "outlook_find.wgsl"
         ),
     ),
     ("outlook keep", wgsl!("outlook_keep.wgsl")),
+    (
+        "glance ask",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "outlooks.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "packed.wgsl",
+            "glance_told.wgsl",
+            "glance_place.wgsl",
+            "glance_ask.wgsl"
+        ),
+    ),
+    (
+        "glance",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "outlooks.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "rays.wgsl",
+            "sky_cells.wgsl",
+            "trace.wgsl",
+            "packed.wgsl",
+            "glance_told.wgsl",
+            "glance_place.wgsl",
+            "glance_hit.wgsl",
+            "glance.wgsl"
+        ),
+    ),
     ("sky", wgsl!("sky.wgsl")),
     (
         "clouds",
@@ -949,9 +1004,11 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                 "mirrors.wgsl",
                 "decals.wgsl",
                 "packed.wgsl",
+                "held.wgsl",
                 "material.wgsl",
                 "sway.wgsl",
                 "relief.wgsl",
+                "glance_told.wgsl",
                 "graph.wgsl"
             ),
             wgsl!("model.wgsl"),
@@ -982,7 +1039,46 @@ pub(super) fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> w
     })
 }
 
-/// The text of a module in [`SHADERS`].
+/// What finds the triangles that rays meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hunter {
+    /// A shader, which goes through trees of boxes.
+    Boxes,
+    /// What the card has for that.
+    Units,
+}
+
+impl Hunter {
+    pub(super) const fn of(has_units: bool) -> Self {
+        if has_units { Self::Units } else { Self::Boxes }
+    }
+}
+
+/// The text of a module in [`SHADERS`] that sends rays.
+fn ray_source(hunter: Hunter, name: &str) -> String {
+    let text = source(Sampling::Four, name);
+    match hunter {
+        Hunter::Boxes => text + wgsl!("walk.wgsl"),
+        Hunter::Units => ["enable wgpu_ray_query;\n", &text, wgsl!("units.wgsl")].concat(),
+    }
+}
+
+pub(super) fn ray_module(device: &wgpu::Device, hunter: Hunter, name: &str) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        force_loop_bounding: false,
+        ray_query_initialization_tracking: false,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    };
+    let text = wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(ray_source(hunter, name).into()),
+    };
+    // SAFETY: the shaders are ours. Their loops count to a limit, or go through a tree or a query that has an end. A
+    // query is started right before its only loop, is read after it, and `is_sound` keeps infinities and NaNs from it.
+    unsafe { device.create_shader_module_trusted(text, checks) }
+}
+
+/// The text of a module in [`SHADERS`]. Those that send rays lack what [`ray_module`] adds.
 pub(super) fn source(sampling: Sampling, name: &str) -> String {
     let found = SHADERS.iter().find(|(label, _)| *label == name);
     let text = found.unwrap_or_else(|| panic!("no shader {name}")).1;
@@ -1525,6 +1621,8 @@ pub(super) enum Stage {
     MarkSeen,
     /// Where it was in the last picture.
     Moved,
+    /// How a smooth surface lies, for rays that look for what it mirrors, see glance.rs.
+    Glance,
 }
 
 /// Shares of a pixel that a shape covers, and that is seen of it.
@@ -1561,6 +1659,8 @@ const UNLIT: u32 = 8;
 const RELIEF: u32 = 1;
 const TANGENTS: u32 = 2;
 const GRAPH: u32 = 2048;
+const COAT: u32 = 16;
+const METAL_ROUGH: u32 = 4096;
 
 /// Bits of `without` in light.wgsl.
 pub(super) mod without {
@@ -1579,6 +1679,8 @@ pub(super) mod without {
     pub const UNSEEN: u32 = 16;
     /// Small things that glow and light each pixel for itself.
     pub const GLOWS: u32 = 128;
+    /// Rays of their own for what smooth surfaces mirror.
+    pub const GLANCES: u32 = 256;
 }
 
 impl ModelPipelines {
@@ -1668,7 +1770,7 @@ impl ModelPipelines {
     /// Names a pipeline by what makes a difference to it.
     fn name(&self, stage: Stage, key: ModelKey) -> Made {
         let sampling = match stage {
-            Stage::Shadow => Sampling::Four,
+            Stage::Shadow | Stage::Glance => Sampling::Four,
             _ => self.sampling(),
         };
         (stage, sampling, Self::relevant(stage, key))
@@ -1708,6 +1810,7 @@ impl ModelPipelines {
             // Edges show what moves points.
             Stage::Wire => key.features & GRAPH,
             Stage::Moved => 0,
+            Stage::Glance => key.features & (RELIEF | TANGENTS | COAT | METAL_ROUGH),
             // Holes may come from the way a relief bends.
             _ if key.graph.shapes && key.cut => key.features & (RELIEF | TANGENTS),
             _ => 0,
@@ -1730,7 +1833,7 @@ impl ModelPipelines {
             cut: key.cut && !matches!(stage, Stage::Wire | Stage::Moved),
             faces,
             graph: match stage {
-                Stage::Scene | Stage::Wire => key.graph,
+                Stage::Scene | Stage::Wire | Stage::Glance => key.graph,
                 _ if key.graph.shapes => key.graph,
                 _ => GraphKey {
                     module: 0,
@@ -1872,6 +1975,15 @@ impl ModelPipelines {
         let recipe = match stage {
             Stage::Scene => scene,
             Stage::Wire => scene.wire(),
+            Stage::Glance => Recipe {
+                label: "smooth surfaces",
+                fragment: Some("fs_glance"),
+                format: super::bounce::WISHES,
+                blend: None,
+                depth: depth_state(true, Greater),
+                samples: 1,
+                ..scene
+            },
             Stage::Moved => Recipe {
                 label: "ways of models",
                 layouts: if nodes.is_some() { &noded } else { &holed[..1] },
@@ -2106,7 +2218,7 @@ impl GroundPipelines {
             (Stage::Depth, _) => Some(self.depth.clone()),
             (Stage::Scene, _) => Some(self.scene.get(without)),
             (Stage::Wire, _) => self.wire.clone(),
-            (Stage::MarkAll | Stage::MarkSeen | Stage::Moved, _) => None,
+            (Stage::MarkAll | Stage::MarkSeen | Stage::Moved | Stage::Glance, _) => None,
         }
     }
 }

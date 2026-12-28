@@ -164,8 +164,23 @@ Rays walk two trees, one of things and one of the triangles in each, in a single
 of 48 bytes in all, and the nearest is next (`src/scene/bounce/tree.rs`). Things that are long or large, such as a
 street that is one model, are in the upper tree with several of their branches, so that rays do not enter all of it.
 
+Where the graphics card has units for rays (`VK_KHR_ray_query`) it builds both trees itself, and those units walk them
+(`src/scene/bounce/units.rs`, `units.wgsl`). They find the same. `Quality::ray_units` turns them off. By day in the
+Bistro, 1920 × 1080 on a Radeon 740M:
+
+| | Bounced light | What smooth surfaces mirror |
+|---|---|---|
+| Shaders, as they were | 6.5 ms | 5.8 ms |
+| Shaders that keep little for each ray, and trust their own loops to end | 4.2 ms | 3.8 ms |
+| Units of the card | 2.7 ms | 2.3 ms |
+
+wgpu calls this part of it experimental, so nothing depends on it.
+
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
+- When the sky changes at once, as from day to night, all that probes know is first made as much darker as the sky has
+  become, and then they learn it anew. A room is right within a frame or two, and within 3 of 255 after a third of
+  a second where a lamp stays on. A sky that jumps again within a second, as with lightning, fades instead.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
 - Leaves with a diffuse transmission pass on what falls on their other side, in its own colour. Rays see a crown of
@@ -186,6 +201,10 @@ street that is one model, are in the upper tree with several of their branches, 
   say which part of it is open, and that part is taken of the exact light. Probes keep for each direction how much of
   the light is that of the open sky. On surfaces where it is nearly all, how it changes with the direction and what is
   mirrored come from the sky itself.
+- What is small and bright in a photographed sky, as the lamps of a studio, a ray seldom meets by chance. Up to half of
+  the rays look for it, the more the more of the light comes from there, and all count less the more likely they were to
+  go where they did (Veach and Guibas 1995). A room with one such lamp outside its windows is 7.7 of 255 off paths of
+  light, and 11.3 without that.
   The pass for one pixel in four finds that out, as it knows how the triangle faces. Doing it in the scene pass costs
   1 ms more in the Foundry (740M, 1080p), as so large a shader then runs for a fifth fewer pixels at once.
 - A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
@@ -223,7 +242,7 @@ Foundry from 3.2 to 2.5 and in a wood from 3.3 to 2.2.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Probes that trace triangles | Things with joints, grass, reflections traced for each pixel |
+| Here | Probes that trace triangles, and [a ray for each pixel in four of what is smooth](#rays-for-what-is-smooth) | Things with joints, grass |
 | [Godot's SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) | Probes that trace a field of distances | Things that move do not block light, and what glows must not change |
 | [Unity's probe volumes](https://docs.unity3d.com/Manual/urp/probevolumes.html) | Probes that are baked in the editor | Whatever is not baked, except for the colour of the sky |
 | [Unreal's Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | Rays from the picture and its surroundings, against fields of distances or triangles | Things with joints without ray tracing hardware |
@@ -360,6 +379,16 @@ in a picture with four channels. Lamps next to each other have different ones, a
 gives the most there leads its channel. So every place has its own four, however many there are in the picture.
 What the others give, and that of a lamp that is about to be overtaken, comes the other way.
 
+In motion the pass for one pixel in four finds the light of every second one, like the fields of a chessboard, and
+the rest takes what the last frame found there, moved to where it is now. That goes for what is still in view, at
+the same distance and not next to a figure that moves; all else is found at once. A lamp that suddenly gives more
+or less than a twentieth of the brightest one starts everything anew, as do a cut and a change of quality. What is kept
+came from the pass itself and never from what was kept before, so nothing trails or fades in. A moving picture is on
+average 0.1 of 255 off one that finds all of it, and stills find all of it (`light_that_is_kept_for_a_frame…` in
+`tests/scene/glows.rs`).
+In Bistro at night that saves 1.4 of 6.9 ms (740M, 1920 × 1080). Where nothing glows all of it is found, as looking up
+what was found takes longer than that saves.
+
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
   beside it.
@@ -370,8 +399,8 @@ What the others give, and that of a lamp that is about to be overtaken, comes th
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
 - `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`, and
   `Quality::sharp_glows` how many of them may light each pixel for itself: 8, 16 and 48. Before one goes it fades.
-- What gives less than a hundredth of the light that a place has already is left out there, for its shadow would
-  cost as much as that of the strongest.
+- What gives less than a fiftieth of the light that a place has already is left out there, for its shadow would
+  cost as much as that of the strongest. Up to three times that it fades.
 - Rays of the probes do not look whether something is in the way of a ball. In a street with 35 lanterns that
   takes 4 ms more.
 - What bends on its joints does not light anything yet. A part that hangs on one joint does.
@@ -389,6 +418,13 @@ many registers the busiest place of the shader needs, as that says how many pixe
 
 - What needs the most, looking into the picture and the probes for smooth surfaces, comes before all that only
   the end needs. New work belongs where little else is held.
+- What is known of a surface and is needed after that is held as half floats, and directions as two numbers of 16 bits
+  (`held.wgsl`). That takes 16 registers instead of 40, and no pixel of Bistro at night gets more than 21 of 255 apart
+  by it, 65 of 2 million more than 4.
+- A function in a loop has a single way out. With several, compilers hold all that it returns from one round to the
+  next. For a lamp that was eight registers.
+- Compilers put the same steps together wherever they are, and hold what they find in between. `once_more` keeps them
+  from that where three registers cost more than three steps.
 - What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
   draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
 - Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
@@ -396,7 +432,7 @@ many registers the busiest place of the shader needs, as that says how many pixe
   0.3 ms of 14 in a street where most have none.
 
 `RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
-VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
+VGPRs"). With `ps,ir,shaderstats,nocache` and `ACO_DEBUG=liveinfo` it prints how many are held at each instruction. Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
 other programs were compiling:
 
 | | Samples, all pixels | Temporal, all pixels | Samples, half | Temporal, half |
@@ -421,16 +457,20 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
 | | As close to Cycles as that median, or closer |
 |---|---|
 | Light of the surroundings goes through everything, as in those five | 34 of 44 |
-| With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 35 of 44 |
 
-- The hall of Sponza is where it matters most: 1.9 off with bounced light, and 50 without, as in the other five.
+- The hall of Sponza is where it matters most: 2.1 off with bounced light, and 50 without, as in the other five.
   A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
-  half of the light that they should. Above the hall that studio is dark, and its lamps are as narrow as 5 degrees and
-  low at the sides. Less than one of the 64 rays of a probe meets them through the roof, and what a probe seldom sees
-  it holds as noise. Finer grids and more time change nothing about that. In a game the sun and lamps are found
-  directly.
-- With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
-  renderers light with the exact picture of that studio, and probes with 64 rays of it.
+  half of the light that they should. That studio has small lamps low at the sides, which shine on the upper walls. A
+  probe knows what of them reaches it, but where a ray ends, their light comes from probes that stand metres apart. The
+  sun and the lamps of a level are found exactly there: a court of about the same size is 4 of 255 off paths of light
+  when a sun lights it, and 13 when the picture of the sky does. So the sun of a photographed sky should also be the
+  sun of the level. Shading of corners takes about a tenth, on top of what probes know of them.
+- A probe keeps the light of 36 directions, and between them it blends. Under a studio with small lamps that is up to
+  a tenth off, and other for each way that a face looks, so smooth things of few triangles showed their edges. As the
+  light of the whole sky is known, so is how far that is off, and `mended` takes it back as far as a place has light of
+  the open sky: a ball with nothing around it is 0.1 of 255 off the exact light of a studio where it was 2.6 (`bounce::a_ball_with_nothing_around_it_is_as_the_sky_lights_it`),
+  and six more of these scenes are as close as the median.
 - What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
   highlight that ended in a hard line, and shaded sides that were 15 % too bright.
 
@@ -526,6 +566,13 @@ around where that was and where it is now are, with all that throws a shadow the
 new one. In Foundry, where workers walk under 26 of those maps, their shadows took 1.2 to 1.7 ms before at
 1920 × 1080 and 0.5 to 0.7 ms since then, and at half of the size 1.2 to 1.6 and 0.7 to 1.0.
 
+To keep a surface from shading itself, its place is usually moved off it along the normal before the map is read.
+Under a low sun that moves the edge of a shadow by five times as much, 25 centimetres on the ground of a square, and what
+stands on the ground has a gap in front of its shadow. So the edge of a soft shadow is looked for from the place
+itself, and what is too close to it along the light to be told from the surface is left out there. That can be a metre
+under a low sun, or a real pillar. It is looked for once more from the moved place, where its shadow has had no room to
+move, and the darker of the two counts.
+
 ## Corners, and small things in the sun
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
@@ -534,6 +581,15 @@ works out how much of its surroundings is left (Jimenez et al. 2016, "Practical 
 [XeGTAO](https://github.com/GameTechDev/XeGTAO)).
 On the ground in front of a step this is 0.03 off from what geometry says at most, with 1 for an open place. The
 method before it was up to 0.18 off, always too bright.
+
+The picture shows the front of things only. Each counts as 0.25 metres thick and 0.6 for each metre that it is away, and
+light comes in behind it (Therrien et al. 2023, "Screen Space Indirect Lighting with Visibility Bitmask").
+
+Probes of bounced light stand next to walls and below tables too, so their light is darker there already. Each knows
+which share of what lies in a direction is within those 1.5 metres, and corners take only what is left beyond that.
+Against paths of light under an even sky, for six small scenes, places are 3.2 of 255 levels off on average. Without
+any corners it is 4.2, and it was 4.0 before both of this, with 7.3 of 255 too dark on average around a table before a
+wall. Below that table it is still 4.3 too dark, because probes 1.25 metres apart know too little of the light there.
 
 The same pass follows a short way towards the sun, 0.25 metres and more with the distance. It finds what shadow
 maps are too coarse for: feet on the ground, and the shadow of a slab five centimetres high.
@@ -548,8 +604,9 @@ Unity for up to 24 lights that do
 - Only what is in the picture counts, and things are taken to be about as thick as they look.
 - Lamps with shadow maps have no such short shadows, and of the others only the brightest at each place.
 
-On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
-method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well. Following
+On a Radeon 740M at 1920 × 1080 it takes 3.7 ms in the Foundry and 2.7 ms in the yard, 0.5 to 0.7 ms of it for how
+thick things are, and the bounced light on what is seen takes another 0.1 ms to know what probes know.
+That includes 1.0 ms for the distances that bounced light needs as well. Following
 the light of lamps takes another 0.8 ms in the Foundry, which has dozens of them, and 0.2 ms in the wood, which has none.
 
 ## Figures
@@ -581,13 +638,16 @@ parts in large steps and stops at the exact pixel where it meets something, as i
 [AMD's FidelityFX SSSR](https://gpuopen.com/fidelityfx-sssr/), and takes the colour from the picture before
 this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
 
-- What is outside of the picture, or hidden behind something in it, comes from [outlooks](#outlooks) where light
-  bounces. Without them the surface shows what [probes](#light-that-bounces) see from there, softly, or the sky.
+- What is outside of the picture, or hidden behind something in it, comes from [rays](#rays-for-what-is-smooth) or
+  [outlooks](#outlooks) where light bounces. Without them the surface shows what [probes](#light-that-bounces) see from there, softly, or the sky.
   Towards the edges of the picture one blends into the other.
 - Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
   is behind them leads. Grass has no mirrors and is not found by the rays, only seen behind other things.
+- The picture shows only the fronts of things. Where a ray passes behind one it may meet it or not, the less
+  surely the further behind. What is more than 4 times as bright as what is around it counts for less
+  there, so that lamps have no streaks.
 - The first picture, and the first after the eye has jumped, have none. Parallel views never do.
 - `Quality::mirrors` says how many steps a ray takes at most: 64 at `high`, 128 at `best`. `low` and `medium`
   have no mirrors.
@@ -642,6 +702,31 @@ to look for, and 44 MB. What surfaces take longer is too little to measure. Unre
 which start at each pixel, so they are sharper; Unity and Godot have reflection probes, which somebody has to place, and
 which do not follow a lamp unless they are drawn again.
 
+### Rays for what is smooth
+
+An outlook has one colour for each triangle, and a window shows more than that. So models with a roughness below 0.3
+get rays of their own, for one pixel in four (`src/scene/bounce/glance.rs`):
+
+1. A pass draws how those surfaces lie, with their relief.
+2. Each of its pixels follows the depth of the picture. Where that finds nothing, it goes into a list.
+3. The pixels in the list send a ray through the triangles of the [bounced light](#light-that-bounces). These have
+   what they look like from near as well: pictures of 128 texels a side, smooth edges, and holes where the picture has
+   some. If the last picture shows the place, its light comes from there. Otherwise the sun, all lamps and the probes
+   light it, with shadows of the sun and the two lamps that give the most.
+4. The scene pass takes what the four nearest pixels have found that lie as it does.
+
+`tests/scene/glances.rs` has a polished pane with a painted wall and a ball behind the eye. What it shows is 7 % off
+from a picture of the same things on the other side of the pane, and 31 % with outlooks alone. It also draws that with
+[units for rays](#light-that-bounces) and with shaders, which differ by less than 0.1 %.
+
+By day in the Bistro 2.5 % of the picture gets such rays, windows for the most part, which takes 2.3 ms on a Radeon 740M
+at 1920 × 1080.
+
+- Edges of what a surface with a roughness of 0.1 to 0.3 mirrors are sharper than they should be, as there is one ray.
+- Figures with joints and grass are missing where the picture does not show them. The ground, meshes of the world and
+  materials of nodes still show outlooks.
+- `Quality::glances` turns it off. `high` and `best` have it.
+
 ## Computed sky
 
 With `Sky::air` nobody has to choose the colours of the sky. They follow from where the sun stands and what the
@@ -654,19 +739,38 @@ the top of the air, and what gets through to the ground is worked out.
   the light at the horizon, so hills far away turn blue. `Fog` comes on top.
 - `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
   lights what faces down.
-- A moon is a sun with less light, and there is only one of both at a time.
+- With `Sky::moon` there is a moon as well. The sun lights its face, so where the two stand says which part of it shines
+  and how much light it gives, a half one about a tenth of a full one as the real one does. The sky, the clouds and what
+  is lit by them get light from both. Direct light and shadows are those of the sun until all of it has set, and those of
+  the moon come while it goes another degree and a half down, when the sky is far brighter than either. By day it is a pale disc about as
+  bright as a cloud, and in the dark it shines ten times as bright as that. Its face is the real one, from a map of
+  NASA's.
 - `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky,
-  as many of each magnitude as there. A bright sky hides
-  them, clouds are before them, and in a larger picture each stays as bright.
+  as many of each magnitude as there. The
+  brighter the sky is the fewer of them show, down to those of magnitude 1 with the sun six degrees below the horizon.
+  Clouds are before them, and in a larger picture each stays as bright.
 - The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
 
-`tests/scene/sky.rs` sends 20,000 paths of light through the same air for each of twelve directions, with the sun 50, 10
-and 2 degrees high. The picture is within 7 % by day and 12 % in the evening. Only the blue of the last degrees above
-the horizon at sunset is up to 19 % too dark, because light that was scattered more than once counts as coming
-from everywhere alike. That is part of the method, and more steps do not change it. What the sun and the sky
-together give to the ground at noon is 1.5 % less than what paths give.
+Light has more than three colours. The three numbers for air and ozone that Hillaire publishes are those of single
+wavelengths. The red one is where ozone takes hardly anything, though it takes most of the orange next to it, and so the
+sky after sunset was up to twice as red as it should be: purple, with blood-red clouds. The numbers here are fitted to 48
+wavelengths, and a small mix at the end turns them into the red, green and blue of a screen. For light that is scattered
+once, over nine heights of the sun from 60 degrees above the horizon to 6 below, that is 0.9 % off on average and 5 % at
+most, where the published numbers are 28 % off. With twice the air or ozone, or five times the dust, it is at most 2 %.
+It costs nothing.
 
-The tables are 192 × 160, 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
+`tests/scene/sky.rs` sends paths of light of 24 wavelengths through the same air for each of sixteen directions, with the
+sun 50, 10 and 2 degrees high and 2 below the horizon. The picture is within 12 %, and 21 % in the last degrees above
+the horizon at sunset, where light that was scattered more than once counts as coming from everywhere alike. That is part
+of the method, and more steps do not change it. What the sun and the sky together give to the ground is within 2 % at
+noon, 10 % with the sun 2 degrees high, and up to 17 % too bright when it is 3 below the horizon.
+
+With the sun three degrees below the horizon the ground has about a five hundredth of the light of noon. `Post::adapt`
+finds what is as dark as that, but goes no further than its `stops`: ten or so show an evening until the blue is gone.
+Light is stored finely enough for that: with 13 stops less of it and as much more exposure a picture is within a third of
+a level of 255, and with 17, which is a full moon, 3 % too dark (`eyes::what_is_dim_shows_as_what_is_bright`).
+
+The tables are 192 × 160 (two with a moon), 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
 On an integrated Radeon 740M the wood took about 1 ms of 46 longer with it at 1920 × 1080, measured on a busy
 computer where the same picture varied by 2 ms.
 
@@ -763,7 +867,7 @@ smoothing: most of it is the cost of thin things in depth with four samples; the
 Light has no upper end, and a screen has. Three steps bring one to the other:
 
 - `Post::adapt` changes exposure by how bright the picture is. The brightness of every part of it, the middle
-  counting for more, goes into 32 steps of 0.6 stops each, and what is between the darkest tenth and the
+  counting for more, goes into 32 steps of 0.8 stops each, and what is between the darkest tenth and the
   brightest twelfth of them sets the goal. `share` is how far exposure goes towards it: with 0.6 a night is
   still darker than a day. It takes about a second to get used to the light and three to get used to the dark.
 - `Post::even` brings dark and bright parts of one picture nearer to each other. The picture is cut into

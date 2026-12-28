@@ -1,9 +1,10 @@
 //! Properties of `gpu::scene`, checked on small synthetic scenes.
 use gpu::GpuError;
 use gpu::scene::{
-    Blade, Camera, CapturedImage, Clouds, Cone, Cover, Detail, Environment, Frame, Instance,
-    LightVolume, Material, Mesh, PointLight, Projection, Quality, SceneCapture, Soup, Sprite,
-    Surface, SurfaceTexture, Texture, Vertex, World,
+    Adapt, Air, Blade, Camera, CapturedImage, CloudLayer, Clouds, Cone, Cover, Detail, Environment,
+    Focus, Frame, Instance, LightVolume, Material, Mesh, Mist, Moon, PointLight, Projection,
+    Quality, SceneCapture, Smoothing, Soup, Sprite, Surface, SurfaceTexture, Texture, Vertex,
+    World,
 };
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -22,6 +23,8 @@ mod eyes;
 mod figures;
 #[path = "scene/focus.rs"]
 mod focus;
+#[path = "scene/glances.rs"]
+mod glances;
 #[path = "scene/glare.rs"]
 mod glare;
 #[path = "scene/glows.rs"]
@@ -48,6 +51,8 @@ mod mirrors;
 mod mist;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/moon.rs"]
+mod moon;
 #[path = "scene/outlooks.rs"]
 mod outlooks;
 #[path = "scene/packed.rs"]
@@ -646,6 +651,74 @@ fn with_busy_frame<T>(draw: impl FnOnce(&Frame) -> T) -> T {
             environment,
         )
     })
+}
+
+/// Something that a picture can have and others lack.
+type Effect = (&'static str, fn(&mut Environment));
+
+const EFFECTS: [Effect; 13] = [
+    ("bloom", |e| e.post.bloom = 0.2),
+    ("focus", |e| {
+        e.post.focus = Some(Focus::default());
+    }),
+    ("shutter", |e| e.post.shutter = 0.5),
+    ("eyes", |e| e.post.adapt = Some(Adapt::default())),
+    ("dark parts", |e| e.post.even = [0.5, 0.5]),
+    ("film", |e| {
+        (e.post.grain, e.post.fringe, e.post.white) = (0.3, 0.3, 5000.0);
+    }),
+    ("corners", |e| e.post.occlusion = 0.8),
+    ("fog", |e| e.fog.limit = 0.5),
+    ("mist", |e| e.mist = Some(Mist::default())),
+    ("bounce", |e| e.bounce = 1.0),
+    ("mirrors", |e| e.mirrors = 1.0),
+    ("air", |e| {
+        e.sky.air = Some(Air::default());
+        e.sky.moon = Some(Moon::default());
+    }),
+    ("clouds", |e| {
+        e.sky.air = Some(Air::default());
+        e.sky.clouds = Some(Clouds {
+            layer: Some(CloudLayer::default()),
+            color: [0.9; 3],
+            cover: 0.6,
+        });
+    }),
+];
+
+#[test]
+fn any_two_effects_go_together() {
+    let _gpu = serial();
+    let mut scene = capture(&busy_world());
+    scene.renderer_mut().set_stills(false);
+    for smoothing in [Smoothing::Samples, Smoothing::Temporal] {
+        scene.renderer_mut().set_quality(Quality {
+            smoothing,
+            ..Quality::HIGH
+        });
+        with_busy_frame(|frame| {
+            let mut draw = |names: &[&str], effects: &[Effect]| {
+                let mut environment = dark();
+                environment.sun.color = [2.0; 3];
+                for (_, turn_on) in effects {
+                    turn_on(&mut environment);
+                }
+                let frame = Frame {
+                    environment,
+                    ..*frame
+                };
+                if let Err(error) = scene.capture(&frame, 96, 64) {
+                    panic!("{names:?} with {smoothing:?}: {error}");
+                }
+            };
+            for (i, a) in EFFECTS.iter().enumerate() {
+                for b in &EFFECTS[i..] {
+                    draw(&[a.0, b.0], &[*a, *b]);
+                }
+            }
+            draw(&["all"], &EFFECTS);
+        });
+    }
 }
 
 #[test]

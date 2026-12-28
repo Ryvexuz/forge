@@ -5,25 +5,33 @@
 //! a lamp, the glow of the surface and what the probes there know already light it, so light goes on
 //! from surface to surface. Each probe keeps what comes from every direction and how far away things
 //! are, so that it does not light what is behind a wall.
+mod glance;
 mod outlook;
 mod shape;
 mod sight;
+mod swatch;
 mod tree;
+mod units;
 
+pub(super) use glance::{Glances, WISHES};
 use outlook::Outlooks;
 pub(super) use shape::{Body, Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
-use super::pipelines::{HDR, Sampling, layout, source};
+use super::light::View;
+use super::mirrors::seen_from;
+use super::pipelines::{HDR, Hunter, OCCLUSION, Sampling, layout, module, ray_module};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use swatch::{Skin, Swatches};
 use tree::{DEEPEST, NAMES, Quad, Span, grow, inside_after, surface};
+use units::Units;
 /// The shadows of the lamps that light each pixel for itself, a channel each.
 const OPEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -35,7 +43,7 @@ const GRIDS: usize = 3;
 /// floors and walls are at round numbers.
 const SPACING: [f32; GRIDS] = [1.25, 3.75, 11.25];
 /// As in rays.wgsl.
-const FOUND: u64 = 164;
+const FOUND: u64 = 228;
 /// Texels of a probe with their border, and without: its light, and how far things are.
 const LIGHT: (u32, u32) = (8, 6);
 const REACH: (u32, u32) = (16, 14);
@@ -50,6 +58,8 @@ const STEADY: u16 = 250;
 /// How much of what they knew probes keep when the light on them changes, when something near them
 /// moves, and when either changes only a little.
 const FEW: u16 = 1;
+/// A sky that changes at once does so for the first time when it has not for so many frames.
+const LEAPS: u64 = 60;
 const SOME: u16 = 6;
 const MOST: u16 = 22;
 /// From so many rounds on a probe hardly changes. All of those together get at most a quarter of the turns,
@@ -67,7 +77,9 @@ struct Turn {
     grid: i32,
     weight: f32,
     seed: u32,
-    pad: [u32; 2],
+    /// With no weight, what a probe keeps of the light that it knows.
+    fades: f32,
+    pad: u32,
 }
 
 /// As in trace.wgsl.
@@ -101,6 +113,8 @@ pub(super) struct Setting<'a> {
     /// Whether any of a ball is in the picture.
     pub seen: &'a dyn Fn(Vec3, f32) -> bool,
     pub environment: &'a Environment,
+    /// Which parts of a photographed sky are bright.
+    pub sky: Option<&'a wgpu::TextureView>,
     pub lights: &'a [PointLight],
     /// Those that stand for what glows.
     pub glows: &'a [PointLight],
@@ -156,12 +170,28 @@ struct Grids {
     marks: Marks,
     frame: u64,
     outlooks: Outlooks,
+    /// The part of all light that is left after the sky has changed at once.
+    fades: Option<f32>,
 }
 
 fn slot(grid: usize, cell: [i32; 3]) -> usize {
     let [x, y, z]: [usize; 3] = std::array::from_fn(|k| (cell[k] & (CELLS[k] - 1)) as usize);
     let [across, up, _] = CELLS.map(|n| n as usize);
     grid * PROBES + (z * up + y) * across + x
+}
+
+/// Roughly how much light arrives from outside, to tell how much less it is than before.
+fn daylight(environment: &Environment) -> f32 {
+    let (sun, sky) = (&environment.sun, &environment.sky);
+    let bright = |c: Vec3| dot(c, [0.2126, 0.7152, 0.0722]);
+    let sunny = if sun.direction[1] > 0.0 { 0.5 } else { 0.0 };
+    let above = match (sky.panorama, sky.air) {
+        (Some(panorama), _) => panorama.strength,
+        // The sky is as much brighter as the sun that lights it.
+        (None, Some(_)) => 0.05 * bright(sun.color),
+        (None, None) => 0.5 * (bright(sky.zenith) + bright(sky.horizon)),
+    };
+    (sunny * bright(sun.color) + std::f32::consts::PI * sky.ambient * above).max(1e-6)
 }
 
 /// How much what a probe finds counts against what it knows after so many rounds. At first it
@@ -188,6 +218,7 @@ impl Grids {
             marks: [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS],
             frame: 0,
             outlooks: Outlooks::new(),
+            fades: None,
         }
     }
 
@@ -276,6 +307,21 @@ impl Grids {
         }
     }
 
+    /// Turns for all that know something, which only keep a part of their light.
+    fn faded(&self, part: f32) -> Vec<Turn> {
+        let known = self.known.iter().enumerate();
+        let known = known.filter(|(_, known)| known.cell != NOWHERE);
+        let turn = |(at, known): (usize, &Known)| Turn {
+            cell: known.cell,
+            grid: (at / PROBES) as i32,
+            weight: 0.0,
+            seed: 0,
+            fades: part,
+            pad: 0,
+        };
+        known.map(turn).collect()
+    }
+
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
     /// as enough probes have much to learn. `seen` says whether the eye sees any of a ball.
@@ -295,7 +341,8 @@ impl Grids {
                         let is_new = known.cell != cell;
                         if row >> x & 1 == 1 {
                             // New ones first, and the nearer grids more often.
-                            let due = if is_new {
+                            let due = if is_new || known.rounds == 0 {
+                                // What a probe knew before the sky changed at once stands until its turn comes.
                                 fresh += 1;
                                 u64::MAX - grid as u64
                             } else if known.rounds < STEADY {
@@ -353,7 +400,8 @@ impl Grids {
                 grid: grid as i32,
                 weight: weight(known.rounds, known.haste),
                 seed,
-                pad: [0; 2],
+                fades: 0.0,
+                pad: 0,
             });
             *known = Known {
                 cell,
@@ -371,7 +419,8 @@ impl Grids {
                 grid: grid as i32,
                 weight: 0.0,
                 seed: 0,
-                pad: [0; 2],
+                fades: 0.0,
+                pad: 0,
             });
         }
         (turns, sending)
@@ -382,6 +431,8 @@ impl Grids {
 #[derive(Default)]
 struct Before {
     environment: Option<Environment>,
+    /// The frame in which the sky last changed at once.
+    leapt: Option<u64>,
     lights: Vec<PointLight>,
     /// Each of them as it was when probes last forgot its light.
     learned: Vec<PointLight>,
@@ -500,6 +551,7 @@ impl Before {
         [lights, left_out]: [Vec<PointLight>; 2],
         things: Vec<([u32; 20], Span)>,
     ) {
+        let mut fades = None;
         if let Some(before) = &self.environment
             && (before.sun, before.sky, before.bounce)
                 != (environment.sun, environment.sky, environment.bounce)
@@ -524,9 +576,21 @@ impl Before {
                 && (c.ambient - d.ambient).abs() < 0.02
                 && before.bounce == environment.bounce
                 && c.panorama == d.panorama;
-            grids.unsettle_all(if slow { MOST } else { FEW });
+            if slow {
+                grids.unsettle_all(MOST);
+            } else {
+                // Nobody expects it to fade when day becomes night at once. Where it goes on, as with lightning or
+                // when hours pass in seconds, nothing would be known for long enough.
+                let is_first = (self.leapt).is_none_or(|last| grids.frame - last > LEAPS);
+                grids.unsettle_all(if is_first { 0 } else { FEW });
+                self.leapt = Some(grids.frame);
+                if is_first {
+                    fades = Some((daylight(environment) / daylight(before)).clamp(0.02, 1.0));
+                }
+            }
         }
         self.environment = Some(*environment);
+        grids.fades = fades;
         let frame = grids.frame;
         self.flashes.retain(|flash| {
             let goes_on = frame - flash.last <= FLASHES.1;
@@ -648,16 +712,23 @@ fn branches(things: &[(&Shape, &Rows, Span)], more: usize) -> Vec<(usize, u32, S
 struct Kept {
     shape: Arc<Shape>,
     from: [u32; 2],
+    /// What the card has made of it for its own units.
+    built: Option<units::Built>,
 }
 
 /// The shapes that rays run through, each once however often it is placed.
 struct Pool {
     quads: wgpu::Buffer,
     triangles: wgpu::Buffer,
-    /// Taken and all there is of each.
+    /// What each triangle looks like from near, and the pictures for that.
+    skins: wgpu::Buffer,
+    swatches: Swatches,
+    /// Taken of each of the first two. The third goes with the second.
     used: [u64; 2],
     kept: BTreeMap<usize, Kept>,
     limit: u64,
+    /// With these the boxes are not for the card.
+    units: Option<Units>,
 }
 
 fn name_of(shape: &Arc<Shape>) -> usize {
@@ -673,12 +744,30 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     })
 }
 
+fn corners(device: &wgpu::Device, size: u64, has_units: bool) -> wgpu::Buffer {
+    use wgpu::BufferUsages as Usage;
+    let more = if has_units {
+        Usage::BLAS_INPUT
+    } else {
+        Usage::empty()
+    };
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("triangles of shapes"),
+        size: size.max(256),
+        usage: Usage::STORAGE | Usage::COPY_DST | more,
+        mapped_at_creation: false,
+    })
+}
+
 impl Pool {
-    fn new(ctx: &GpuContext) -> Self {
+    fn new(ctx: &GpuContext, units: Option<Units>) -> Self {
         let device = &ctx.device;
         Self {
             quads: storage(device, "boxes of shapes", 0),
-            triangles: storage(device, "triangles of shapes", 0),
+            triangles: corners(device, 0, units.is_some()),
+            units,
+            skins: storage(device, "skins of triangles", 0),
+            swatches: Swatches::new(device),
             used: [0; 2],
             kept: BTreeMap::new(),
             limit: ctx
@@ -689,25 +778,47 @@ impl Pool {
         }
     }
 
-    fn bytes(shape: &Shape) -> [u64; 2] {
+    fn bytes(&self, shape: &Shape) -> [u64; 2] {
+        let boxes = size_of_val(&shape.quads[..]) as u64;
         [
-            size_of_val(&shape.quads[..]) as u64,
+            if self.units.is_some() { 0 } else { boxes },
             size_of_val(&shape.triangles[..]) as u64,
         ]
     }
 
-    fn put(&mut self, queue: &wgpu::Queue, shape: &Arc<Shape>) {
-        let size = Self::bytes(shape);
+    /// `built` is what the card has made of it before.
+    fn put(&mut self, ctx: &GpuContext, shape: &Arc<Shape>, built: Option<units::Built>) {
+        let queue = &ctx.queue;
+        let size = self.bytes(shape);
         let from = [
             (self.used[0] / size_of::<Quad>() as u64) as u32,
             (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
         ];
-        // Among all others they begin elsewhere.
-        let quads: Vec<Quad> = shape.quads.iter().map(|quad| quad.after(from)).collect();
-        queue.write_buffer(&self.quads, self.used[0], cast_slice(&quads));
-        queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
+        let places: Vec<_> = (shape.swatches.iter())
+            .map(|swatch| self.swatches.place(queue, swatch))
+            .collect();
+        let known = shape.skins.iter().map(|skin| skin.among(&places));
+        let mut skins: Vec<Skin> = known.collect();
+        skins.resize(shape.triangles.len(), Skin::default());
+        let first = u64::from(from[1]) * size_of::<Skin>() as u64;
+        let built = if let Some(units) = &mut self.units {
+            let order = units::order(shape);
+            let triangles: Vec<_> = order.iter().map(|i| shape.triangles[*i as usize]).collect();
+            skins = order.iter().map(|i| skins[*i as usize]).collect();
+            queue.write_buffer(&self.triangles, self.used[1], cast_slice(&triangles));
+            let plan = || units.plan(&ctx.device, shape, &self.triangles, from[1]);
+            Some(built.unwrap_or_else(plan))
+        } else {
+            // Among all others they begin elsewhere.
+            let quads: Vec<Quad> = shape.quads.iter().map(|quad| quad.after(from)).collect();
+            queue.write_buffer(&self.quads, self.used[0], cast_slice(&quads));
+            queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
+            None
+        };
+        queue.write_buffer(&self.skins, first, cast_slice(&skins));
         let shape = shape.clone();
-        self.kept.insert(name_of(&shape), Kept { shape, from });
+        self.kept
+            .insert(name_of(&shape), Kept { shape, from, built });
         self.used = std::array::from_fn(|k| self.used[k] + size[k]);
     }
 
@@ -724,26 +835,29 @@ impl Pool {
         if missing.is_empty() {
             return false;
         }
+        let news = missing.values().flat_map(|shape| shape.swatches.iter());
+        let news: BTreeSet<_> = news.map(Arc::as_ptr).collect();
+        let grown = self.swatches.reserve(ctx, news.len());
         let mut need = self.used;
         for shape in missing.values() {
-            let size = Self::bytes(shape);
+            let size = self.bytes(shape);
             need = std::array::from_fn(|k| need[k] + size[k]);
         }
         let room = [self.quads.size(), self.triangles.size()];
         if (0..2).all(|k| need[k] <= room[k]) {
             for shape in missing.into_values() {
-                self.put(&ctx.queue, shape);
+                self.put(ctx, shape, None);
             }
-            return false;
+            return grown;
         }
         // Start over with what is in use. The nearest come first, in case not all of it fits.
-        self.kept.clear();
+        let mut before = std::mem::take(&mut self.kept);
         self.used = [0; 2];
         let mut size = [0; 2];
         let mut list: Vec<&Arc<Shape>> = Vec::new();
         let mut listed = HashSet::new();
         for thing in wanted {
-            let more = Self::bytes(thing.shape);
+            let more = self.bytes(thing.shape);
             let sum = std::array::from_fn(|k| size[k] + more[k]);
             if sum.iter().all(|s| *s <= self.limit) && listed.insert(name_of(thing.shape)) {
                 size = sum;
@@ -752,9 +866,13 @@ impl Pool {
         }
         let with_more = |size: u64| (size + size / 2).max(1 << 16).min(self.limit) / 256 * 256;
         self.quads = storage(&ctx.device, "boxes of shapes", with_more(size[0]));
-        self.triangles = storage(&ctx.device, "triangles of shapes", with_more(size[1]));
+        self.triangles = corners(&ctx.device, with_more(size[1]), self.units.is_some());
+        let count = self.triangles.size() / size_of::<shape::Triangle>() as u64;
+        let skins = count * size_of::<Skin>() as u64;
+        self.skins = storage(&ctx.device, "skins of triangles", skins);
         for shape in list {
-            self.put(&ctx.queue, shape);
+            let built = before.remove(&name_of(shape)).and_then(|kept| kept.built);
+            self.put(ctx, shape, built);
         }
         true
     }
@@ -763,6 +881,16 @@ impl Pool {
     fn tidy(&mut self) {
         self.kept
             .retain(|_, kept| Arc::strong_count(&kept.shape) > 1);
+        self.swatches.tidy();
+    }
+
+    /// Gives back what the trees of the card do not need. Whether any has changed.
+    fn shrink(&mut self, queue: &wgpu::Queue) -> bool {
+        let trees = self
+            .kept
+            .values_mut()
+            .filter_map(|kept| kept.built.as_mut());
+        (self.units.as_ref()).is_some_and(|units| units.shrink(queue, trees))
     }
 }
 
@@ -785,10 +913,13 @@ struct Pipelines {
     trace: wgpu::ComputePipeline,
     keep: wgpu::ComputePipeline,
     nearby: wgpu::ComputePipeline,
+    again: wgpu::ComputePipeline,
 }
 
 /// What the frames share. Made when light bounces for the first time.
 struct Works {
+    /// Whether it may use what the card has for rays.
+    units: bool,
     grids: Grids,
     before: Before,
     pool: Pool,
@@ -803,6 +934,9 @@ struct Works {
     lamps: wgpu::Buffer,
     turns: wgpu::Buffer,
     found: wgpu::Buffer,
+    /// What is bright in the sky, and what stands for it where that makes no difference.
+    sky: Option<wgpu::TextureView>,
+    no_sky: wgpu::TextureView,
     trace_from: Option<wgpu::BindGroup>,
     keep_from: Option<wgpu::BindGroup>,
     spacings: wgpu::Buffer,
@@ -810,6 +944,8 @@ struct Works {
     /// Turns that send rays in this frame, and all.
     now: [u32; 2],
     outlooks: Option<outlook::Works>,
+    /// Rays for each pixel of what is smooth. There are none without outlooks, as rougher things have those.
+    glances: Option<glance::Works>,
     /// The tree of things as the card has it, and of what is in it the number of the thing and a branch of its
     /// own tree.
     boxes: Vec<Quad>,
@@ -818,11 +954,95 @@ struct Works {
 
 /// What the scene pass reads of the light on what it shows.
 pub(super) struct Nearby {
-    pub views: [wgpu::TextureView; 3],
-    /// For each channel what arrives of the light of the lamp that leads it, and which one that is.
-    pub lamps: [wgpu::TextureView; 2],
-    from: wgpu::BindGroup,
-    groups: [u32; 2],
+    /// The light, where it comes from and what of it the sky gives. Then for each channel what arrives of the light of the lamp that leads
+    /// it, and which one that is, and at last how open places are to the light around, without what is known from the
+    /// light itself. There are two of each, and frames take turns.
+    pub views: [[wgpu::TextureView; 6]; 2],
+    from: [wgpu::BindGroup; 2],
+    size: [u32; 2],
+    numbers: wgpu::Buffer,
+    turn: u32,
+    /// Whether this frame finds each pixel and not every second one.
+    whole: bool,
+    /// The eye and the lamps of the last frame, of which so many can lead.
+    then: Option<(View, Vec<PackedLight>, usize)>,
+}
+
+/// As in nearby.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Past {
+    before: [f32; 16],
+    turn: u32,
+    every: u32,
+    pad: [u32; 2],
+    names: [u8; 256],
+}
+
+/// Lamps get brighter or darker by this share of the brightest from one frame to the next before every pixel is found
+/// anew, so that nobody sees them in one half of the pixels first.
+const SUDDEN: f32 = 0.05;
+
+/// For each name of a lamp that can lead in the last frame the one that it has now. `None` when lamps have changed so
+/// much that nothing should be kept.
+fn renamed(old: (&[PackedLight], usize), new: (&[PackedLight], usize)) -> Option<[u8; 256]> {
+    let brightest = new.0.iter().chain(old.0).map(PackedLight::bright);
+    let sudden = SUDDEN * brightest.fold(0.0, f32::max);
+    let find = |lamp: &PackedLight, among: &[PackedLight]| among.iter().position(|l| l.is(lamp));
+    let mut names = [0; 256];
+    for (at, lamp) in old.0.iter().enumerate() {
+        let now = find(lamp, new.0);
+        let bright = now.map_or(0.0, |now| new.0[now].bright());
+        if (bright - lamp.bright()).abs() > sudden {
+            return None;
+        }
+        if let Some(now) = now.filter(|now| at < old.1 && *now < new.1) {
+            names[at + 1] = now as u8 + 1;
+        }
+    }
+    let fresh = |lamp: &PackedLight| lamp.bright() > sudden && find(lamp, old.0).is_none();
+    (!new.0.iter().any(fresh)).then_some(names)
+}
+
+impl Nearby {
+    /// Nothing that was found is of use, and the next frame finds each pixel.
+    pub(super) fn forget(&mut self) {
+        self.then = None;
+    }
+
+    /// Whether this frame finds only every second pixel.
+    pub(super) const fn keeps(&self) -> bool {
+        !self.whole
+    }
+
+    /// Goes on to the next frame and says which of the two sets of pictures it fills. `lamps` are those of things that
+    /// glow, of which the first `leading` can lead.
+    pub(super) fn turn(
+        &mut self,
+        ctx: &GpuContext,
+        view: &View,
+        lamps: &[PackedLight],
+        leading: usize,
+    ) -> usize {
+        self.turn = self.turn.wrapping_add(1);
+        let then = self.then.replace((*view, lamps.to_vec(), leading));
+        let past = then.and_then(|(last, old, led)| {
+            let before = seen_from(&last, view)?;
+            Some((before, renamed((&old, led), (lamps, leading))?))
+        });
+        // Without lamps the light is found almost as fast as what was found is looked up.
+        self.whole = past.is_none() || lamps.is_empty();
+        let (before, names) = past.unwrap_or(([0.0; 16], [0; 256]));
+        let past = Past {
+            before,
+            turn: self.turn,
+            every: if self.whole { 1 } else { 2 },
+            pad: [0; 2],
+            names,
+        };
+        ctx.queue.write_buffer(&self.numbers, 0, bytes_of(&past));
+        (self.turn & 1) as usize
+    }
 }
 
 pub(super) struct Bounce {
@@ -834,8 +1054,13 @@ pub(super) struct Bounce {
 
 fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 4] {
     let make = |label, side| {
+        // Below how probes lean is what they make of the whole sky, see keep.wgsl.
+        let more = if side == 1 { LIGHT.0 } else { 0 };
         let (across, down) = if whole {
-            ((CELLS[0] * CELLS[1]) as u32 * side, CELLS[2] as u32 * side)
+            (
+                (CELLS[0] * CELLS[1]) as u32 * side,
+                CELLS[2] as u32 * side + more,
+            )
         } else {
             (1, 1)
         };
@@ -879,21 +1104,33 @@ impl Bounce {
         ctx: &Arc<GpuContext>,
         frame: &wgpu::BindGroupLayout,
         mirrored: bool,
+        units: bool,
     ) -> bool {
+        if self
+            .works
+            .as_ref()
+            .is_some_and(|works| works.units != units)
+        {
+            self.end(&ctx.device);
+        }
         let is_new = self.works.is_none();
         if is_new {
             self.pictures = pictures(&ctx.device, true);
             self.views = viewed(&self.pictures);
         }
-        let works = self.works.get_or_insert_with(|| Works::new(ctx, frame));
+        let works = self
+            .works
+            .get_or_insert_with(|| Works::new(ctx, frame, units));
         let mirrored = mirrored && outlook::Pictures::fit(ctx);
         if mirrored == self.outlooks.is_whole {
             return is_new;
         }
         self.outlooks = outlook::Pictures::new(&ctx.device, mirrored);
         works.grids.outlooks = Outlooks::new();
-        works.outlooks = mirrored
-            .then(|| outlook::Works::new(ctx, [frame, &works.trace_layout], &self.outlooks));
+        let (hunter, rays) = (works.hunter(), &works.trace_layout);
+        works.outlooks =
+            mirrored.then(|| outlook::Works::new(ctx, [frame, rays], hunter, &self.outlooks));
+        works.glances = mirrored.then(|| glance::Works::new(ctx, [frame, rays], hunter));
         // With what it is to bind.
         works.trace_from = None;
         true
@@ -927,12 +1164,12 @@ impl Bounce {
     }
 
     pub(super) fn run(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::BindGroup,
         stamps: Stamps,
     ) {
-        if let Some(works) = &self.works {
+        if let Some(works) = &mut self.works {
             works.run(encoder, frame, stamps, &self.outlooks);
         }
     }
@@ -945,33 +1182,82 @@ impl Bounce {
         [distance, open]: [&wgpu::TextureView; 2],
         figures: &wgpu::Buffer,
     ) -> Option<Nearby> {
-        let works = self.works.as_ref()?;
-        let views = ["light nearby", "lean nearby", "part of the sky nearby"].map(|label| {
-            let picture = device.create_texture(&wgpu::TextureDescriptor {
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-                ..texture(label, size, HDR, 1)
-            });
-            picture.create_view(&Default::default())
+        let layout = &self.works.as_ref()?.near_layout;
+        let kinds = [
+            ("light nearby", HDR),
+            ("lean nearby", HDR),
+            ("part of the sky nearby", HDR),
+            ("lamps nearby", OPEN),
+            ("names of lamps nearby", OPEN),
+            ("corners and gaps nearby", OCCLUSION),
+        ];
+        let views = [(); 2].map(|()| {
+            kinds.map(|(label, format)| {
+                let picture = device.create_texture(&wgpu::TextureDescriptor {
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::COPY_DST,
+                    ..texture(label, size, format, 1)
+                });
+                picture.create_view(&Default::default())
+            })
         });
-        let lamps = ["lamps nearby", "names of lamps nearby"].map(|label| {
-            let picture = device.create_texture(&wgpu::TextureDescriptor {
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-                ..texture(label, size, OPEN, 1)
-            });
-            picture.create_view(&Default::default())
+        let numbers = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light nearby, the last"),
+            size: size_of::<Past>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let ([light, lean, part], [arrives, names]) = (&views, &lamps);
-        let [distance, light, lean, part, open, arrives, names] =
-            [distance, light, lean, part, open, arrives, names]
-                .map(wgpu::BindingResource::TextureView);
-        let figures = figures.as_entire_binding();
-        let from = [distance, light, lean, open, figures, part, arrives, names];
+        let from = [0, 1].map(|now: usize| {
+            use wgpu::BindingResource::TextureView;
+            let [light, lean, part, arrives, names, shade] = views[now].each_ref().map(TextureView);
+            let [old @ .., old_shade] = views[1 - now].each_ref().map(TextureView);
+            let [distance, open] = [distance, open].map(TextureView);
+            let figures = figures.as_entire_binding();
+            let mut all = vec![distance, light, lean, open, figures, part, arrives, names];
+            all.extend(old);
+            all.extend([numbers.as_entire_binding(), shade, old_shade]);
+            bind(device, "light nearby", layout, &all)
+        });
         Some(Nearby {
-            from: bind(device, "light nearby", &works.near_layout, &from),
-            groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
+            from,
+            size: [size.width, size.height],
             views,
-            lamps,
+            numbers,
+            turn: 0,
+            whole: true,
+            then: None,
         })
+    }
+
+    /// Room for what smooth surfaces mirror, for one pixel in four.
+    pub(super) fn glances(&self, device: &wgpu::Device, size: wgpu::Extent3d) -> Option<Glances> {
+        let works = self.works.as_ref()?.glances.as_ref()?;
+        Some(works.room(device, size))
+    }
+
+    /// Whether everything is there that finds it. `waits` for shaders that are not ready.
+    pub(super) fn can_glance(&mut self, waits: bool) -> bool {
+        self.works.as_mut().is_some_and(|works| {
+            let ready = works.trace_from.is_some();
+            ready && (works.glances.as_mut()).is_some_and(|glances| glances.is_ready(waits))
+        })
+    }
+
+    /// Finds what the surfaces mirror that are in `glances`. The depth of the picture must be there.
+    pub(super) fn glance(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::BindGroup,
+        glances: &Glances,
+        stamps: Stamps,
+    ) {
+        let Some(works) = &self.works else { return };
+        if let (Some(all), Some(rays)) = (&works.glances, &works.trace_from) {
+            let looks = (&works.pool.skins, &works.pool.swatches.view);
+            all.run(ctx, encoder, (frame, rays), glances, looks, stamps);
+        }
     }
 
     /// Fills that. The distances must be there, and how open places are to the light around if anybody asks.
@@ -990,17 +1276,27 @@ impl Bounce {
             label: Some("bounced light nearby"),
             timestamp_writes: stamps.compute(Part::Bounced),
         });
-        pass.set_pipeline(&pipelines.nearby);
         pass.set_bind_group(0, frame, &[]);
-        pass.set_bind_group(1, &nearby.from, &[]);
-        let [across, down] = nearby.groups;
+        pass.set_bind_group(1, &nearby.from[(nearby.turn & 1) as usize], &[]);
+        let [width, height] = nearby.size;
+        let down = height.div_ceil(8);
+        pass.set_pipeline(&pipelines.nearby);
+        if nearby.whole {
+            pass.dispatch_workgroups(width.div_ceil(8), down, 1);
+            return;
+        }
+        let across = width.div_ceil(16);
+        pass.dispatch_workgroups(across, down, 1);
+        pass.set_pipeline(&pipelines.again);
         pass.dispatch_workgroups(across, down, 1);
     }
 }
 
 impl Works {
-    fn new(ctx: &Arc<GpuContext>, frame: &wgpu::BindGroupLayout) -> Self {
+    fn new(ctx: &Arc<GpuContext>, frame: &wgpu::BindGroupLayout, units: bool) -> Self {
         let device = &ctx.device;
+        let own = units.then(|| Units::new(ctx)).flatten();
+        let hunter = Hunter::of(own.is_some());
         let buffer = |ty| wgpu::BindingType::Buffer {
             ty,
             has_dynamic_offset: false,
@@ -1015,17 +1311,23 @@ impl Works {
             view_dimension: wgpu::TextureViewDimension::D2Array,
         };
         let compute = wgpu::ShaderStages::COMPUTE;
-        let trace = [uniform, read, read, read, read, read, read, write];
-        let trace_layout = layout(device, "rays", compute, &trace);
-        let keep = [
-            uniform, read, read, write, write, shown, shown, shown, write, shown,
-        ];
-        let keep_layout = layout(device, "probes", compute, &keep);
+        let boxes = match hunter {
+            Hunter::Boxes => read,
+            Hunter::Units => wgpu::BindingType::AccelerationStructure {
+                vertex_return: false,
+            },
+        };
         let plain = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let trace = [uniform, boxes, read, read, read, read, read, write, plain];
+        let trace_layout = layout(device, "rays", compute, &trace);
+        let keep = [
+            uniform, read, read, write, write, shown, shown, shown, write, shown,
+        ];
+        let keep_layout = layout(device, "probes", compute, &keep);
         let flat = wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
             format: HDR,
@@ -1036,25 +1338,27 @@ impl Works {
             format: OPEN,
             view_dimension: wgpu::TextureViewDimension::D2,
         };
-        let near = [plain, flat, flat, plain, uniform, flat, shadows, shadows];
+        let near = [
+            plain, flat, flat, plain, uniform, flat, shadows, shadows, plain, plain, plain, plain,
+            plain, uniform, flat, plain,
+        ];
         let near_layout = layout(device, "light nearby", compute, &near);
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
             let near_layout = near_layout.clone();
             let work = move || {
+                let device = &ctx.device;
                 let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
-                    let device = &ctx.device;
-                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(name),
-                        source: wgpu::ShaderSource::Wgsl(source(Sampling::Four, name).into()),
-                    });
+                    let module = module(device, Sampling::Four, name);
                     self::pipeline(device, &module, entry, groups)
                 };
+                let trace = ray_module(device, hunter, "trace");
                 Pipelines {
-                    trace: pipeline("trace", "cs_trace", &[&frame, &trace_layout]),
+                    trace: self::pipeline(device, &trace, "cs_trace", &[&frame, &trace_layout]),
                     keep: pipeline("keep", "cs_keep", &[&keep_layout]),
                     nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
+                    again: pipeline("nearby", "cs_again", &[&frame, &near_layout]),
                 }
             };
             threads::spawn_beside("bounced light", work).expect("a thread for shaders")
@@ -1065,9 +1369,10 @@ impl Works {
         };
         let spacings = [SPACING[0], SPACING[1], SPACING[2], 0.0];
         Self {
+            units,
             grids: Grids::new(),
             before: Before::default(),
-            pool: Pool::new(ctx),
+            pool: Pool::new(ctx, own),
             trace_layout,
             keep_layout,
             near_layout,
@@ -1083,19 +1388,28 @@ impl Works {
             ),
             turns: storage(device, "turns", (PROBES * GRIDS * size_of::<Turn>()) as u64),
             found: storage(device, "ends of rays", 0),
+            sky: None,
+            no_sky: device
+                .create_texture(&texture("no sky", extent(1, 1, 1), HDR, 1))
+                .create_view(&Default::default()),
             trace_from: None,
             keep_from: None,
             spacings: uniform_of(ctx, &spacings.map(f32::to_bits)),
             known: [
                 known("light that probes know", LIGHT.1, 8),
-                known("reach that probes know", REACH.1, 4),
+                known("reach that probes know", REACH.1, 8),
                 known("sight that probes know", REACH.1, 8),
             ],
             now: [0; 2],
             outlooks: None,
+            glances: None,
             boxes: Vec::new(),
             held: Vec::new(),
         }
+    }
+
+    const fn hunter(&self) -> Hunter {
+        Hunter::of(self.pool.units.is_some())
     }
 
     fn is_ready(&mut self, waits: bool) -> bool {
@@ -1126,6 +1440,7 @@ impl Works {
             eye,
             seen,
             environment,
+            sky,
             lights,
             glows,
             things,
@@ -1154,10 +1469,13 @@ impl Works {
         near.truncate(THINGS);
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
-        let mut renewed = self.pool.fill(ctx, &placed);
+        // Before there are new ones, which the card builds later in this frame.
+        let mut renewed = self.pool.shrink(&ctx.queue);
+        renewed |= self.pool.fill(ctx, &placed);
         let mut from = Vec::with_capacity(near.len());
         let mut solid = Vec::with_capacity(near.len());
         let mut rows = Vec::with_capacity(near.len());
+        let mut trees = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
             unmet += usize::from(kept.is_none());
@@ -1165,6 +1483,9 @@ impl Works {
                 continue;
             };
             from.push(kept.from);
+            if let Some(built) = &kept.built {
+                trees.push((built.clone(), kept.from[1], thing.transform));
+            }
             solid.push((&**thing.shape, &thing.transform, *span));
             rows.push(Thing {
                 rows: back,
@@ -1229,7 +1550,11 @@ impl Works {
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
-        let (turns, sending) = grids.turns(most, seen);
+        let (turns, sending) = match grids.fades.take() {
+            // Rays would bring back what is left of the light before.
+            Some(part) => (grids.faded(part), 0),
+            None => grids.turns(most, seen),
+        };
         self.now = [sending as u32, turns.len() as u32];
 
         let device = &ctx.device;
@@ -1254,8 +1579,22 @@ impl Works {
                     ..rows[thing]
                 }
             });
-            let sorted: Vec<Thing> = sorted.collect();
-            renewed |= write(&mut self.top, "tree of things", cast_slice(&quads));
+            let mut sorted: Vec<Thing> = sorted.collect();
+            if let Some(units) = &mut self.pool.units {
+                // They know each thing as one, and its triangles only.
+                sorted = (rows.iter().zip(&from))
+                    .map(|(thing, from)| Thing {
+                        root: from[1],
+                        ..*thing
+                    })
+                    .collect();
+                let trees = trees
+                    .iter()
+                    .map(|(built, first, rows)| (built, *first, rows));
+                renewed |= units.place(device, trees);
+            } else {
+                renewed |= write(&mut self.top, "tree of things", cast_slice(&quads));
+            }
             renewed |= write(&mut self.things, "things", cast_slice(&sorted));
             self.boxes = quads;
         }
@@ -1267,11 +1606,14 @@ impl Works {
             self.found = storage(device, "ends of rays", ends.next_power_of_two());
             renewed = true;
         }
+        if self.sky.as_ref() != sky {
+            self.sky = sky.cloned();
+            renewed = true;
+        }
         if renewed || self.trace_from.is_none() {
             let rays = |turns: &wgpu::Buffer, found: &wgpu::Buffer| {
+                let units = self.pool.units.as_ref().map(Units::binding);
                 let buffers = [
-                    &self.hunt,
-                    &self.pool.quads,
                     &self.pool.triangles,
                     &self.top,
                     &self.things,
@@ -1279,7 +1621,11 @@ impl Works {
                     turns,
                     found,
                 ];
-                let all = buffers.map(wgpu::Buffer::as_entire_binding);
+                let boxes = units.unwrap_or_else(|| self.pool.quads.as_entire_binding());
+                let mut all = vec![self.hunt.as_entire_binding(), boxes];
+                all.extend(buffers.map(wgpu::Buffer::as_entire_binding));
+                let sky = self.sky.as_ref().unwrap_or(&self.no_sky);
+                all.push(wgpu::BindingResource::TextureView(sky));
                 bind(device, "rays", &self.trace_layout, &all)
             };
             self.trace_from = Some(rays(&self.turns, &self.found));
@@ -1334,12 +1680,15 @@ impl Works {
     }
 
     fn run(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::BindGroup,
         stamps: Stamps,
         outlooks: &outlook::Pictures,
     ) {
+        if let Some(units) = &mut self.pool.units {
+            units.build(encoder);
+        }
         let [sending, all] = self.now;
         let (Some(pipelines), Some(trace), Some(keep)) =
             (&self.pipelines, &self.trace_from, &self.keep_from)
@@ -1425,6 +1774,42 @@ fn uniform_of(ctx: &GpuContext, words: &[u32; 4]) -> wgpu::Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lamp of a radius that says which one it is.
+    fn lamp(which: f32, bright: f32, channel: Option<usize>) -> PackedLight {
+        let light = PointLight {
+            radius: which,
+            color: [bright; 3],
+            ..PointLight::default()
+        };
+        let packed = pack(&light, None);
+        channel.map_or(packed, |channel| packed.through(channel))
+    }
+
+    #[test]
+    fn lamps_keep_what_was_found_under_their_new_names_and_sudden_ones_do_not() {
+        let [a, b, c] = [0.1, 0.2, 0.3].map(|which| lamp(which, 10.0, Some(1)));
+        let old = [a, b, c, lamp(0.4, 10.0, None)];
+        // The first cannot lead any more, and the others have changed places.
+        let new = [c, b, lamp(0.1, 10.0, None), lamp(0.4, 10.0, None)];
+        let names = renamed((&old, 3), (&new, 2));
+        // It is another one to the pixels, as their channel had only that.
+        assert!(names.is_none());
+        let new = [c, b, a, lamp(0.4, 10.0, None)];
+        let names = renamed((&old, 3), (&new, 2)).expect("the same lamps");
+        assert_eq!(names[..5], [0, 0, 2, 1, 0]);
+        // One that comes or goes slowly is no reason to find everything anew, and one that is switched on or off is.
+        let with = |bright| [a, b, c, lamp(0.5, bright, Some(2))];
+        assert!(renamed((&old[..3], 3), (&with(0.4), 4)).is_some());
+        assert!(renamed((&with(0.4), 4), (&old[..3], 3)).is_some());
+        assert!(renamed((&old[..3], 3), (&with(5.0), 4)).is_none());
+        assert!(renamed((&with(5.0), 4), (&old[..3], 3)).is_none());
+        // So is one that flares up.
+        assert!(renamed((&with(5.0), 4), (&with(7.0), 4)).is_none());
+        // Another channel has another shadow.
+        let other = [lamp(0.1, 10.0, Some(2)), b, c];
+        assert!(renamed((&old[..3], 3), (&other, 3)).is_none());
+    }
 
     const ROOM: Span = [[-3.0, 0.0, -3.0], [3.0, 3.0, 3.0]];
 
