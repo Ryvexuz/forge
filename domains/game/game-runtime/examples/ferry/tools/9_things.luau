@@ -27,6 +27,17 @@ put("wooden_bucket_01", -13.4, 20.0, 0)
 put("wooden_stool_01", 13.9, 29.6, 30)
 put("wicker_basket_01", 9.6, 25.0, 10)
 put("wooden_bucket_01", 14.8, 30.4, 0)
+-- Flowers in the boxes at the windows. The house stands at 15, 24 and is turned by -50 degrees.
+local turned = math.rad(-50)
+for i = 0, 12 do
+	local along = if i < 8 then -2.85 + i * 0.185 else 2.68 + (i - 8) * 0.2
+	local out = 3.09 + 0.05 * math.noise(i * 2.1, 3)
+	table.insert(all, object.create({
+		name = "Flower", at = { 15 + along * math.cos(turned) + out * math.sin(turned), 1.42 + 1.17, 24 - along * math.sin(turned) + out * math.cos(turned) },
+		turn = { 10 * math.noise(i * 1.3, 4), i * 67, 10 * math.noise(i * 3.1, 8) }, scale = { 0.75, 0.62 + 0.16 * math.noise(i * 1.9, 6), 0.75 },
+		model = { file = "models/flower.glb" }, collider = false,
+	}).id)
+end
 put("stone_fire_pit", 9.4, 10.4, 0)
 put("wooden_stool_01", 10.9, 11.2, 10)
 put("wooden_stool_01", 8.1, 11.5, 80)
@@ -82,7 +93,7 @@ local function fence(side: number, last: number)
 	return pieces
 end
 local fences = fence(-1, 36)
-for _, id in fence(1, 43) do
+for _, id in fence(1, 53) do
 	table.insert(fences, id)
 end
 object.group({ ids = fences, name = "Fences" })

@@ -1,0 +1,108 @@
+{
+  "emitters": [
+    {
+      "angle": [
+        0,
+        360
+      ],
+      "color": [
+        [
+          0.3,
+          0.29,
+          0.28,
+          0.34
+        ],
+        [
+          0.42,
+          0.41,
+          0.4,
+          0.34
+        ]
+      ],
+      "color_over": [
+        [
+          0,
+          1,
+          1,
+          1,
+          0
+        ],
+        [
+          0.05,
+          1,
+          1,
+          1,
+          1
+        ],
+        [
+          0.45,
+          1,
+          1,
+          1,
+          0.5
+        ],
+        [
+          1,
+          1,
+          1,
+          1,
+          0
+        ]
+      ],
+      "drag": 0.35,
+      "gravity": -0.012,
+      "life": [
+        6,
+        9
+      ],
+      "look": {
+        "frames": "any",
+        "grid": [
+          4,
+          4
+        ],
+        "lit": 1,
+        "picture": "smoke.png",
+        "soft": 0.4
+      },
+      "name": "smoke",
+      "rate": 3.2,
+      "shape": {
+        "angle": 5,
+        "kind": "cone",
+        "radius": 0.08
+      },
+      "size": [
+        0.45,
+        0.65
+      ],
+      "size_over": [
+        [
+          0,
+          0.5
+        ],
+        [
+          1,
+          4.2
+        ]
+      ],
+      "speed": [
+        0.7,
+        1
+      ],
+      "spin": [
+        -8,
+        8
+      ],
+      "turbulence": {
+        "drift": 0.4,
+        "size": 2,
+        "speed": 0.35
+      },
+      "wind": 0.55
+    }
+  ],
+  "format": "particle-effect",
+  "version": 1,
+  "warm_up": 10
+}

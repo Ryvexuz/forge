@@ -31,13 +31,17 @@ local function figure(name: string, model: string, graph: string, at: { number }
 	end
 	object.create(what)
 end
-figure("Walker", "people/Female_Adult_04.glb", "people/woman.bsanim", { 4.4, 43 }, 8, {
+figure("Walker", "people/Gardener_Male_01.glb", "people/walker.bsanim", { 4.4, 43 }, 8, {
 	tags = { "player" }, script = { file = "scripts/walker.luau" },
 })
-figure("Keeper", "people/Male_Adult_20.glb", "people/keeper.bsanim", { -2.0, 18.6 }, 160, {
+figure("Keeper", "people/Delivery_Male_01.glb", "people/keeper.bsanim", { -2.0, 18.6 }, 160, {
 	walker = { speed = 1 }, mind = "minds/keeper.bsmind", script = { file = "scripts/keeper.luau" },
 	senses = { sight = 9, angle = 200, near = 3, notice = 0.3, remember = 3, of = { "player" } },
 })
+object.create({ name = "Lighter", at = { 4.4, 3, 43 }, model = { file = "models/lighter.glb" } })
+for _, thing in object.list({ name = "Lighter" }).objects do
+	object.create({ name = "Small Flame", at = { 0, 0, -0.3 }, parent = thing.id, effect = { file = "effects/small_flame.bsfx" }, light = { color = { 1, 0.6, 0.26 }, intensity = 1.2, range = 3, size = 0.03 } })
+end
 object.create({ name = "Camera", at = { 4.8, 3.4, 46.5 }, camera = { fov = 58, near = 0.08, far = 900, active = true }, script = { file = "scripts/camera.luau" } })
 object.create({ name = "Evening", at = { 0, 6, 30 }, script = { file = "scripts/evening.luau" } })
 object.create({ name = "Display", at = { 0, 7, 30 }, script = { file = "scripts/display.luau" } })
@@ -50,6 +54,9 @@ object.create({ name = "Ending", at = { 0, 0, 0 }, script = { file = "scripts/en
 for _, name in { "Shore Camera", "Jetty Camera" } do
 	object.create({ name = name, at = { 0, 12, -80 }, camera = { fov = 46, near = 0.1, far = 900 } })
 end
+-- Close to the two who meet, with the far shore out of focus, and a cool light that draws their edges.
+object.create({ name = "Greeting Camera", at = { 0, 12, -80 }, camera = { fov = 33, near = 0.1, far = 900, focus = 4.5, stop = 1.6 } })
+object.create({ name = "Rim Light", at = { -3.4, 4.6, -19.6 }, light = { color = { 0.6, 0.76, 1 }, intensity = 0, range = 11, size = 0.5 } })
 for _, thing in object.list({ name = "Ferry" }).objects do
 	if thing.name == "Ferry" then
 		object.place({ ids = { thing.id }, at = { 52, 0, -104 }, turn = { 0, 135, 0 } })
@@ -63,7 +70,7 @@ for _, thing in object.list({ name = "Ferry" }).objects do
 		object.create({ name = "Passenger", at = { -0.7, 1.0, -3.6 }, parent = thing.id, model = { file = "people/Male_Adult_03.glb", graph = "people/keeper.bsanim" } })
 	elseif thing.name == "Ferry House" then
 		object.change({ ids = { thing.id }, tags = { "home" } })
-		object.create({ name = "Light at the Door", at = { 1.2, 2.45, 4.1 }, parent = thing.id, tags = { "porch_light" }, light = { color = { 1, 0.66, 0.34 }, intensity = 9, range = 8, size = 0.12, shadows = true } })
+		object.create({ name = "Light at the Door", at = { 0.42, 2.36, 3.13 }, parent = thing.id, tags = { "porch_light" }, light = { color = { 1, 0.66, 0.34 }, intensity = 9, range = 8, size = 0.12, shadows = true } })
 		object.create({ name = "Light in the Room", at = { -2.0, 2.3, 0.4 }, parent = thing.id, tags = { "house_light" }, light = { color = { 1, 0.68, 0.36 }, intensity = 6, range = 7, size = 0.2, shadows = true } })
 		object.create({ name = "Light in the Kitchen", at = { 2.4, 2.4, 0.2 }, parent = thing.id, tags = { "house_light" }, light = { color = { 1, 0.68, 0.36 }, intensity = 6, range = 7, size = 0.2, shadows = true } })
 	end

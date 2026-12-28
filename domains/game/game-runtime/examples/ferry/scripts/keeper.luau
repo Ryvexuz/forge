@@ -4,10 +4,10 @@ local state = persist({ stood = 0, says = "", until_when = 0 })
 
 local WORDS = {
 	"Five lamps, before it is dark.",
-	"There is one out on the jetty.",
-	"One is on the headland, behind my house.",
-	"And one at the end of the spit.",
-	"Without lamps the ferry goes by.",
+	"The headland is up the path behind my house.",
+	"The map on the board shows all five.",
+	"One is out at the end of the spit.",
+	"Without the lamps she sails past us.",
 }
 
 function start()
@@ -41,7 +41,8 @@ function on_event(name: string, data: any)
 	if name == "ferry_comes" then
 		entity:set("ferry_comes", true)
 	elseif name == "over" and data.won then
-		say("Good evening, captain.")
+		entity:animate("wave")
+		say("Good evening! Mind the step.")
 	end
 end
 
@@ -56,11 +57,18 @@ function fixed_update(dt: number)
 	end
 end
 
+-- Below, with the name, so that it is clear who speaks.
 function frame_update(_dt: number)
-	local x, y = world.on_screen(entity.position + vector.create(0, 2.05, 0))
-	if x and y and world.time() < state.until_when then
-		ui.text("keeper", state.says, { x = x - #state.says * 0.0062, y = y - 0.03, size = 0.03, color = vector.create(1, 0.94, 0.82) })
+	if world.time() < state.until_when and not ui.is_open("end") then
+		ui.show("said", ui.column {
+			through = true, align = "center", justify = "end", padding = { 0, 92 },
+			ui.row {
+				background = "#141a1eb8", radius = 6, padding = { 22, 12 }, gap = 14, align = "baseline",
+				ui.label { "The keeper", text_size = 24, weight = 700, color = "#ffc56a" },
+				ui.label { state.says, text_size = 27, weight = 500, color = "#fff3dc" },
+			},
+		})
 	else
-		ui.clear("keeper")
+		ui.close("said")
 	end
 end

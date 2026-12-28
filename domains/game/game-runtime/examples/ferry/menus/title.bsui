@@ -2,59 +2,74 @@
   "format": "game-screen",
   "looks": {
     "button": {
-      "background": "#ffffff0f",
+      "background": "#ffffff00",
+      "border": 2,
+      "border_color": "#fff1d666",
       "color": "#fff1d6",
       "focused": {
-        "background": "#ffc56a3d"
+        "background": "#ffc56a",
+        "border_color": "#ffc56a",
+        "color": "#1b1510"
       },
+      "font": "../fonts/Limelight-Regular.ttf",
       "hover": {
-        "background": "#ffc56a33"
+        "background": "#ffc56a",
+        "border_color": "#ffc56a",
+        "color": "#1b1510"
       },
+      "justify": "start",
       "padding": [
-        26,
-        14
+        30,
+        12
       ],
       "pressed": {
         "scale": 0.98
       },
       "radius": 4,
-      "text_size": 27,
-      "transition": 0.14,
-      "weight": 600
+      "text_size": 31,
+      "transition": 0.14
     },
     "head": {
       "color": "#fff1d6",
-      "text_size": 58,
-      "weight": 700
-    },
-    "sheet": {
-      "background": "#141a1ee6",
-      "border": 1,
-      "border_color": "#ffe2b01f",
-      "gap": 18,
-      "padding": [
-        56,
-        44
-      ],
-      "radius": 6,
-      "shadow": [
-        "#00000080",
-        40,
+      "font": "../fonts/Limelight-Regular.ttf",
+      "text_shadow": [
+        "#000000a0",
+        14,
         0,
-        12
-      ]
+        3
+      ],
+      "text_size": 96
     },
     "text": {
-      "color": "#cfd3cc",
+      "color": "#f1ebdc",
+      "text_shadow": [
+        "#00000090",
+        8,
+        0,
+        2
+      ],
       "text_size": 25
     }
   },
   "modal": true,
   "root": {
-    "align": "start",
+    "align": "stretch",
     "children": [
       {
+        "background": [
+          "#0b131df2",
+          "#0b131d00",
+          0
+        ],
         "children": [
+          {
+            "fit": "contain",
+            "height": 189,
+            "kind": "image",
+            "name": "motif",
+            "picture": "../pictures/ferry.png",
+            "width": 640
+          },
           {
             "kind": "label",
             "look": "head",
@@ -64,78 +79,364 @@
           {
             "kind": "label",
             "look": "text",
+            "max_width": 620,
             "name": "text",
-            "text": "The sun is going down, and one more ferry is due. It only lands where it sees the five lamps of the shore. Light them all before it is dark."
+            "text": "The sun is going down, and one more ferry is on her way. She only lands if all five lamps along the shore are burning. Light them before it is dark."
           },
           {
             "children": [
               {
-                "kind": "label",
-                "look": "text",
-                "name": "k1",
-                "text": "W A S D  walk      Shift  run"
+                "align": "center",
+                "children": [
+                  {
+                    "align": "center",
+                    "background": "#fff1d61a",
+                    "border": 2,
+                    "border_color": "#fff1d6b0",
+                    "children": [
+                      {
+                        "color": "#fff1d6",
+                        "kind": "label",
+                        "name": "k_w",
+                        "text": "W",
+                        "text_size": 21,
+                        "weight": 700
+                      }
+                    ],
+                    "justify": "center",
+                    "kind": "column",
+                    "min_width": 36,
+                    "padding": [
+                      11,
+                      3
+                    ],
+                    "radius": 6
+                  },
+                  {
+                    "align": "center",
+                    "background": "#fff1d61a",
+                    "border": 2,
+                    "border_color": "#fff1d6b0",
+                    "children": [
+                      {
+                        "color": "#fff1d6",
+                        "kind": "label",
+                        "name": "k_a",
+                        "text": "A",
+                        "text_size": 21,
+                        "weight": 700
+                      }
+                    ],
+                    "justify": "center",
+                    "kind": "column",
+                    "min_width": 36,
+                    "padding": [
+                      11,
+                      3
+                    ],
+                    "radius": 6
+                  },
+                  {
+                    "align": "center",
+                    "background": "#fff1d61a",
+                    "border": 2,
+                    "border_color": "#fff1d6b0",
+                    "children": [
+                      {
+                        "color": "#fff1d6",
+                        "kind": "label",
+                        "name": "k_s",
+                        "text": "S",
+                        "text_size": 21,
+                        "weight": 700
+                      }
+                    ],
+                    "justify": "center",
+                    "kind": "column",
+                    "min_width": 36,
+                    "padding": [
+                      11,
+                      3
+                    ],
+                    "radius": 6
+                  },
+                  {
+                    "align": "center",
+                    "background": "#fff1d61a",
+                    "border": 2,
+                    "border_color": "#fff1d6b0",
+                    "children": [
+                      {
+                        "color": "#fff1d6",
+                        "kind": "label",
+                        "name": "k_d",
+                        "text": "D",
+                        "text_size": 21,
+                        "weight": 700
+                      }
+                    ],
+                    "justify": "center",
+                    "kind": "column",
+                    "min_width": 36,
+                    "padding": [
+                      11,
+                      3
+                    ],
+                    "radius": 6
+                  },
+                  {
+                    "kind": "column",
+                    "width": 5
+                  },
+                  {
+                    "color": "#e4dfd2",
+                    "kind": "label",
+                    "text": "walk",
+                    "text_size": 22
+                  }
+                ],
+                "gap": 7,
+                "kind": "row",
+                "name": "walk_keys"
               },
               {
-                "kind": "label",
-                "look": "text",
-                "name": "k2",
-                "text": "E  light a lamp      Esc  pause"
+                "align": "center",
+                "children": [
+                  {
+                    "align": "center",
+                    "background": "#fff1d61a",
+                    "border": 2,
+                    "border_color": "#fff1d6b0",
+                    "children": [
+                      {
+                        "color": "#fff1d6",
+                        "kind": "label",
+                        "name": "k_stick",
+                        "text": "Left stick",
+                        "text_size": 21,
+                        "weight": 700
+                      }
+                    ],
+                    "justify": "center",
+                    "kind": "column",
+                    "min_width": 36,
+                    "padding": [
+                      11,
+                      3
+                    ],
+                    "radius": 6
+                  },
+                  {
+                    "kind": "column",
+                    "width": 5
+                  },
+                  {
+                    "color": "#e4dfd2",
+                    "kind": "label",
+                    "text": "walk",
+                    "text_size": 22
+                  }
+                ],
+                "gap": 7,
+                "kind": "row",
+                "name": "walk_pad"
               },
               {
-                "kind": "label",
-                "look": "text",
-                "name": "k3",
-                "text": "A gamepad works as well."
+                "align": "center",
+                "children": [
+                  {
+                    "align": "center",
+                    "children": [
+                      {
+                        "align": "center",
+                        "background": "#fff1d61a",
+                        "border": 2,
+                        "border_color": "#fff1d6b0",
+                        "children": [
+                          {
+                            "color": "#fff1d6",
+                            "kind": "label",
+                            "name": "k_run",
+                            "text": "Shift",
+                            "text_size": 21,
+                            "weight": 700
+                          }
+                        ],
+                        "justify": "center",
+                        "kind": "column",
+                        "min_width": 36,
+                        "padding": [
+                          11,
+                          3
+                        ],
+                        "radius": 6
+                      },
+                      {
+                        "kind": "column",
+                        "width": 5
+                      },
+                      {
+                        "color": "#e4dfd2",
+                        "kind": "label",
+                        "text": "run",
+                        "text_size": 22
+                      }
+                    ],
+                    "gap": 7,
+                    "kind": "row",
+                    "name": "run"
+                  },
+                  {
+                    "align": "center",
+                    "children": [
+                      {
+                        "align": "center",
+                        "background": "#fff1d61a",
+                        "border": 2,
+                        "border_color": "#fff1d6b0",
+                        "children": [
+                          {
+                            "color": "#fff1d6",
+                            "kind": "label",
+                            "name": "k_use",
+                            "text": "E",
+                            "text_size": 21,
+                            "weight": 700
+                          }
+                        ],
+                        "justify": "center",
+                        "kind": "column",
+                        "min_width": 36,
+                        "padding": [
+                          11,
+                          3
+                        ],
+                        "radius": 6
+                      },
+                      {
+                        "kind": "column",
+                        "width": 5
+                      },
+                      {
+                        "color": "#e4dfd2",
+                        "kind": "label",
+                        "text": "light a lamp",
+                        "text_size": 22
+                      }
+                    ],
+                    "gap": 7,
+                    "kind": "row",
+                    "name": "use"
+                  },
+                  {
+                    "align": "center",
+                    "children": [
+                      {
+                        "align": "center",
+                        "background": "#fff1d61a",
+                        "border": 2,
+                        "border_color": "#fff1d6b0",
+                        "children": [
+                          {
+                            "color": "#fff1d6",
+                            "kind": "label",
+                            "name": "k_pause",
+                            "text": "Esc",
+                            "text_size": 21,
+                            "weight": 700
+                          }
+                        ],
+                        "justify": "center",
+                        "kind": "column",
+                        "min_width": 36,
+                        "padding": [
+                          11,
+                          3
+                        ],
+                        "radius": 6
+                      },
+                      {
+                        "kind": "column",
+                        "width": 5
+                      },
+                      {
+                        "color": "#e4dfd2",
+                        "kind": "label",
+                        "text": "pause",
+                        "text_size": 22
+                      }
+                    ],
+                    "gap": 7,
+                    "kind": "row",
+                    "name": "stop"
+                  }
+                ],
+                "gap": 34,
+                "kind": "row"
               }
             ],
-            "gap": 6,
+            "gap": 11,
             "kind": "column",
+            "margin": [
+              0,
+              8
+            ],
             "name": "keys"
           },
           {
             "children": [
               {
-                "kind": "label",
-                "text": "Begin"
-              }
-            ],
-            "kind": "button",
-            "look": "button",
-            "name": "begin"
-          },
-          {
-            "children": [
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Begin"
+                  }
+                ],
+                "kind": "button",
+                "look": "button",
+                "name": "begin"
+              },
               {
-                "kind": "label",
-                "text": "Quit"
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Quit"
+                  }
+                ],
+                "kind": "button",
+                "look": "button",
+                "name": "quit"
               }
             ],
-            "kind": "button",
-            "look": "button",
-            "name": "quit"
+            "gap": 12,
+            "kind": "column",
+            "name": "choices",
+            "width": 340
           }
         ],
         "enter": {
           "offset": [
-            0,
-            24
+            -30,
+            0
           ],
           "opacity": 0
         },
+        "gap": 20,
+        "justify": "center",
         "kind": "column",
-        "look": "sheet",
         "name": "sheet",
-        "transition": 0.35,
-        "width": 640
+        "padding": [
+          84,
+          60,
+          110,
+          60
+        ],
+        "transition": 0.4,
+        "width": 980
       }
     ],
-    "justify": "end",
-    "kind": "column",
-    "name": "screen",
-    "padding": [
-      70,
-      70
-    ]
+    "kind": "row",
+    "name": "screen"
   },
   "version": 1
 }
