@@ -35,6 +35,8 @@ use super::state::STEP;
 
 /// Images drawn before one that is kept, for what builds up over several.
 const WARM_UP: usize = 4;
+/// The same where pictures are as in a window, with one sample each that add up.
+const ADD_UP: usize = 16;
 /// Pictures until a size that fits the time has been found.
 const FITTING: u32 = 120;
 const JOIN_STEPS: u32 = 1_800;
@@ -1563,7 +1565,8 @@ impl Rehearsal<'_> {
             None => None,
         };
         let mut image = None;
-        for _ in 0..WARM_UP {
+        let fitted = self.seats[self.at].fitted;
+        for _ in 0..if fitted { ADD_UP } else { WARM_UP } {
             image = Some(self.draw()?);
         }
         if let Some(mut image) = image {

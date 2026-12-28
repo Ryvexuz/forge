@@ -527,6 +527,51 @@ fn an_even_panorama_hides_a_white_ball_and_shows_its_own_light() {
     }
 }
 
+/// Bumps stand on something. Where they turn to the side they have it before them and not only the surroundings, and a
+/// mirror shows it, with the surroundings in it once more.
+#[test]
+fn relief_has_the_surface_that_carries_it_before_it() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let even = Panorama {
+        width: 32,
+        height: 16,
+        pixels: vec![[0.5; 3]; 512],
+    };
+    scene.renderer_mut().set_panorama(Some(&even)).unwrap();
+    let mut light = |degrees: f32, metallic: f32| {
+        let (side, up) = degrees.to_radians().sin_cos();
+        let [side, up] = [side, up].map(|v| (127.5 + 127.5 * v).round() as u8);
+        let paint = format!(
+            r#"{{"pbrMetallicRoughness":{{"baseColorFactor":[0.6,0.6,0.6,1],"metallicFactor":{metallic:?},
+            "roughnessFactor":{:?}}},"normalTexture":{{"index":0}}}}"#,
+            1.0 - metallic
+        );
+        let mut file = File::new(&plane(1.0), &paint);
+        file.picture([[side, 128, up, 255]; 4]);
+        let id = scene.renderer_mut().add_model(&file.read()).unwrap();
+        let camera = overhead(0.0, 0.0, 1.5);
+        let image = shot(
+            &mut scene,
+            camera,
+            &surrounded(0.0),
+            &[Placed::new(id, HERE)],
+        );
+        scene.renderer_mut().remove_model(id);
+        super::bounce::light_of(centre(&image)[1])
+    };
+    // A mirror that is turned by 20 degrees still shows the surroundings, and one turned by 60 the plate.
+    let [flat, some, more] = [0.0, 20.0, 60.0].map(|degrees| light(degrees, 1.0));
+    assert!(
+        (flat - 0.3).abs() < 0.01 && (some - flat).abs() < 0.01,
+        "{flat} {some}"
+    );
+    assert!((more / flat - 0.6).abs() < 0.03, "{more} of {flat}");
+    // A quarter of what is around the turned one is the plate, which sends back six tenths.
+    let [flat, more] = [0.0, 60.0].map(|degrees| light(degrees, 0.0));
+    assert!((more / flat - 0.9).abs() < 0.02, "{more} of {flat}");
+}
+
 #[test]
 fn a_panorama_lights_from_where_its_light_is_and_turns() {
     let _gpu = serial();

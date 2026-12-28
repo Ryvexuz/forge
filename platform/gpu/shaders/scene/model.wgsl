@@ -688,9 +688,13 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let own = unpack_color(glow_held);
     let open = own.w;
     let mirrors = s.f0 * r.table.x + s.f90 * r.table.y;
-    let mirror = reflected_near(release_shown(shown), near, s.normal, lobe, r.roughness, indirect,
+    var mirror = reflected_near(release_shown(shown), near, s.normal, lobe, r.roughness, indirect,
         narrowed(s.n_dot_v, open, r.roughness));
-    let around = surrounding_near(near, s.normal, indirect);
+    var around = surrounding_near(near, s.normal, indirect);
+    if (!has(LEAF)) {
+        mirror = over(mirror, mirrors, around * s.albedo * r.left, s, face, r.roughness);
+        around = around * beside(s.normal, face, s.albedo);
+    }
     let again = scattered_again(s.f0, r.table);
     var glossy = 1.0;
     if (has(LEAF)) {
