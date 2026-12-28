@@ -29,7 +29,7 @@ def materials():
     instance(folder, "setts", "stones", tint=[0.6, 0.55, 0.5], scale=0.65)
     instance(folder, "cinders", "gravel", tint=[0.45, 0.42, 0.42], scale=1.6)
     instance(folder, "sooted_bricks", "bricks", tint=[0.95, 0.72, 0.62], dirt=0.5, foot=0.9)
-    instance(folder, "grey", "concrete", tint=[0.72, 0.66, 0.58], dirt=0.5)
+    instance(folder, "grey", "concrete", tint=[0.72, 0.66, 0.58], dirt=0.5, foot=0.45)
 
 
 def looks(level, night, evening=False):

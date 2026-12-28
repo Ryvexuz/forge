@@ -398,7 +398,7 @@ pub const KINDS: &[Kind] = &[
             "set",
             "Set",
             "first",
-            &[("first", "at.uv"), ("second", "at.uv2")],
+            &[("first", "at.uv"), ("second", "second_uv(at)")],
         )],
         outputs: &[
             port("out", "Coordinates", Width::Two, ""),
@@ -452,6 +452,23 @@ pub const KINDS: &[Kind] = &[
         width: Width::Three,
         code: "graph_of_thing()",
         needs: &["of_thing"],
+        ..PLAIN
+    },
+    Kind {
+        word: "edges",
+        title: "Edges and Corners",
+        group: "Surface",
+        about: "How many metres it is to the next edge of a flat side, to the next corner that dirt gets \
+                stuck in, and up from the lowest point of the model",
+        also: "curvature wear dirt mask bevel ground height contact",
+        outputs: &[
+            port("edge", "To an Edge", Width::One, ".x"),
+            port("corner", "To a Corner", Width::One, ".y"),
+            port("foot", "Above Its Foot", Width::One, ".z"),
+        ],
+        width: Width::Three,
+        code: "edges_at(at)",
+        points: false,
         ..PLAIN
     },
     Kind {
@@ -633,6 +650,7 @@ pub const KINDS: &[Kind] = &[
             number("scale", "Larger", &[1.0]),
             share("moves", "Goes along with the Thing", &[0.0]),
             number("other", "Other Pieces for Each Number", &[0.0]),
+            share("along", "Turns with a Road", &[0.0]),
         ],
         options: &[
             Opt {
@@ -673,7 +691,7 @@ pub const KINDS: &[Kind] = &[
             port("broad", "Broad Patches", Width::One, ".broad"),
         ],
         width: Width::Three,
-        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local, {other})",
+        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local, {other}, {along}, second_uv(at))",
         needs: &["laid"],
         points: false,
     },

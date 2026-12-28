@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use game_script::{
     Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost, MaterialChange,
 };
-use gpu::scene::Paint;
+use gpu::scene::{GraphValue, Paint};
 use live_link::level_document::{self as level, Effect, GroundLayer, Light, LightKind};
 use vfx::Tuning;
 
@@ -49,6 +49,9 @@ const NAMES: [&str; 21] = [
     "effect b",
     "effect opacity",
 ];
+/// The parameter of materials that lays them along a road.
+const ALONG: &str = "along";
+
 const VISIBLE: usize = 0;
 const LIGHT: usize = 1;
 const LIGHT_COLOR: usize = 2;
@@ -885,6 +888,7 @@ impl World {
                 }
             }
         }
+        let road = super::laid::is_road(&model.asset);
         let rest = (!all.is_empty() && !one_by_one).then_some((None, (all, "")));
         let parts = parts.into_iter().map(|(index, worn)| (Some(index), worn));
         (rest.into_iter().chain(parts))
@@ -893,7 +897,14 @@ impl World {
                 part: index,
                 material,
                 values: match self.level.materials.get(material) {
-                    Some(loaded) => self.dyed(entity, part, loaded),
+                    Some(loaded) => {
+                        let mut values = self.dyed(entity, part, loaded);
+                        let told = |value: &GraphValue| value.name == ALONG;
+                        if road && !values.iter().any(told) && loaded.takes(ALONG, &[1.0]).is_ok() {
+                            values.push(GraphValue::new(ALONG, &[1.0]));
+                        }
+                        values
+                    }
                     None => Vec::new(),
                 },
             })

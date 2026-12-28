@@ -85,6 +85,9 @@ pub struct GroundLaying {
     /// As in [`materials::Laying::kind`].
     pub kind: u8,
     pub turned: bool,
+    /// From 0 to 1 how much dirt lies in its hollows and in patches, for a layer that has heights.
+    pub dirt: f32,
+    pub dirt_color: [f32; 3],
 }
 
 impl Default for GroundLayer<'_> {
@@ -535,6 +538,7 @@ struct PackedLayer {
     traits: [f32; 4],
     laid: [f32; 4],
     more: [f32; 4],
+    dirt: [f32; 4],
 }
 
 /// The pictures of a layer as the shader reads them: height in the fourth channel of the colour, and
@@ -1280,6 +1284,10 @@ impl Grounds {
                         f32::from(u8::from(l.data.is_some())),
                         0.0,
                     ],
+                    dirt: l.laying.map_or([0.0; 4], |laying| {
+                        let [r, g, b] = laying.dirt_color;
+                        [r, g, b, laying.dirt]
+                    }),
                 })
             }),
             colors: std::array::from_fn(|i| {

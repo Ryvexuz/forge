@@ -58,8 +58,11 @@ pub(super) mod feature {
 const NEARBY: f32 = 1.0;
 const FEW_LEFT: usize = 50_000;
 
-/// As in material.wgsl: eleven rows, then two for each of the maps.
-pub(super) type PackedFinish = [Vec4; 49];
+/// As in material.wgsl: twelve rows, then two for each of the maps.
+pub(super) type PackedFinish = [Vec4; 50];
+/// The row of `stand`, and the one of which the third number says whether there are `ends`.
+pub(super) const STANDS: usize = 11;
+pub(super) const ENDS: usize = 5;
 
 /// As in pose.wgsl.
 #[repr(C)]
@@ -1527,7 +1530,7 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
     } else {
         0.0
     };
-    let mut out: PackedFinish = [[0.0; 4]; 49];
+    let mut out: PackedFinish = [[0.0; 4]; 50];
     out[..11].copy_from_slice(&[
         m.base_color_factor,
         with(
@@ -1575,8 +1578,8 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
         let t = map.map(|m| m.transform).unwrap_or_default();
         let (s, c) = t.rotation.sin_cos();
         let second = f32::from(u8::from(map.is_some_and(|m| m.tex_coord == 1)));
-        out[11 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
-        out[12 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
+        out[12 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
+        out[13 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
     }
     (out, features)
 }

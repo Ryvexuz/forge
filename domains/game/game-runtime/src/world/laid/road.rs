@@ -78,6 +78,19 @@ pub fn piece(
             out.point(point(row, column), normal, [u(row, column), v(row)]);
         }
     }
+    // In metres along the path and from its middle, for materials whose stones turn with the road.
+    let metres = |row: usize, column: usize| {
+        let share = column as f64 / (sheet.columns - 1) as f64;
+        [
+            (share - 0.5) * sheet.spots[row].width,
+            -sheet.spots[row].along,
+        ]
+    };
+    for row in rows.clone() {
+        for column in 0..sheet.columns {
+            out.metres(metres(row, column));
+        }
+    }
     let wide = sheet.columns as u32;
     for row in 0..rows.len() as u32 - 1 {
         for column in 0..wide - 1 {
@@ -114,6 +127,9 @@ pub fn piece(
                 let (at, u) = (point(row, column), u(row, column));
                 out.point(at, normal, [u, v(row)]);
                 out.point(at + down(row), normal, [u + side * deep(row), v(row)]);
+                let [x, y] = metres(row, column);
+                out.metres([x, y]);
+                out.metres([x + side * thick, y]);
             }
             for row in 0..rows.len() as u32 - 1 {
                 let cut = match side > 0.0 {
@@ -133,6 +149,9 @@ pub fn piece(
                 let (at, u) = (point(row, column), u(row, column));
                 out.point(at, normal, [u, v(row)]);
                 out.point(at + down(row), normal, [u, v(row) - side * thick / along]);
+                let [x, y] = metres(row, column);
+                out.metres([x, y]);
+                out.metres([x, y - side * thick]);
             }
             for column in 0..wide - 1 {
                 let cut = match side > 0.0 {
@@ -152,6 +171,7 @@ pub fn piece(
                         normal,
                         [u(row, column), v(row)],
                     );
+                    out.metres(metres(row, column));
                 }
             }
             for row in 0..rows.len() as u32 - 1 {
@@ -177,6 +197,11 @@ impl Out {
         self.part.positions.push((at - self.middle).to_f32_array());
         self.part.normals.push(normal.to_f32_array());
         self.part.texcoords.push(uv.map(|v| v as f32));
+    }
+
+    /// The second set of coordinates of the next point.
+    fn metres(&mut self, at: [f64; 2]) {
+        self.part.texcoords_1.push(at.map(|v| v as f32));
     }
 
     fn triangles(&mut self, first: u32, corners: &[[u32; 3]]) {

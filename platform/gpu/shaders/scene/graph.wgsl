@@ -76,6 +76,41 @@ fn own_material(at: At) -> Own {
     );
 }
 
+// The second set of texture coordinates of the model, if it has one.
+fn second_uv(at: At) -> vec2<f32> {
+    return select(at.uv2, vec2<f32>(0.0), finish.body.z > 0.5);
+}
+
+// Metres to the next edge of a flat side, metres to the next corner that dirt gets stuck in, and
+// metres above the lowest point of the model. edges.rs says what the coordinates are.
+fn edges_at(at: At) -> vec3<f32> {
+    let stands = any(finish.stand != vec4<f32>(0.0));
+    let high = select(at.world.y - at.origin.y, dot(finish.stand, vec4<f32>(at.local, 1.0)), stands);
+    if (finish.body.z < 0.5) {
+        return vec3<f32>(1e3, 1e3, high);
+    }
+    let corners = round(at.uv2 * 0.25);
+    let place = at.uv2 - 4.0 * corners;
+    // How much of the coordinates a metre is.
+    let dx = dpdx(at.world);
+    let dy = dpdy(at.world);
+    let across = cross(dy, at.normal);
+    let along = cross(at.normal, dx);
+    let size = max(abs(dot(dx, across)), 1e-20);
+    let ways_x = dpdx(at.uv2);
+    let ways_y = dpdy(at.uv2);
+    let fast = vec2<f32>(length(across * ways_x.x + along * ways_y.x),
+        length(across * ways_x.y + along * ways_y.y)) / size;
+    // Low and high ends of both coordinates.
+    let far = max(vec4<f32>(1.0 + place, 1.0 - place), vec4<f32>(0.0)) / max(fast.xyxy, vec4<f32>(1e-3));
+    let bits = vec2<u32>(max(corners, vec2<f32>(0.0)));
+    let filled = vec4<bool>((bits.x & 1u) != 0u, (bits.y & 1u) != 0u, (bits.x & 2u) != 0u, (bits.y & 2u) != 0u);
+    let edge = select(far, vec4<f32>(1e3), filled);
+    let corner = select(vec4<f32>(1e3), far, filled);
+    return vec3<f32>(min(min(edge.x, edge.y), min(edge.z, edge.w)),
+        min(min(corner.x, corner.y), min(corner.z, corner.w)), high);
+}
+
 // The normal that a texel of a normal map says, whichever way its coordinates were turned.
 fn relief(at: At, uv: vec2<f32>, texel: vec3<f32>, strength: f32) -> vec3<f32> {
     return bent(at.normal, grid_from(at.world, uv, at.normal), texel, strength);

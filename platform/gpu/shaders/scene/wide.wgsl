@@ -12,6 +12,7 @@ struct LandLayer {
     traits: vec4<f32>,      // roughness, relief, 1 with a picture, 1 with a normal map
     laid: vec4<f32>,        // pieces across and up, how they are laid, 1 for a quarter turn
     more: vec4<f32>,        // 1 / metres up, 1 if laid, 1 with occlusion, roughness and height
+    dirt: vec4<f32>,        // its colour, and how much of it there is
 };
 
 struct Wide {

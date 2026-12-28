@@ -52,6 +52,7 @@ mod cover;
 mod decals;
 mod decoded;
 mod describe;
+mod edges;
 mod eyes;
 mod glows;
 mod governor;

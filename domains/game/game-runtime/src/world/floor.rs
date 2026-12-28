@@ -157,6 +157,8 @@ impl<'a> Looks<'a> {
                         cells: laid.cells,
                         kind: laid.kind,
                         turned: laid.turned,
+                        dirt: laid.dirt.map_or(0.0, |(amount, _)| amount),
+                        dirt_color: laid.dirt.map_or([0.0; 3], |(_, color)| color),
                     }),
                     ..plain
                 }

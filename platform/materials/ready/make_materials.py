@@ -32,6 +32,9 @@ ALL = {
 # How far one thing can be from another in hue, brightness and roughness, where that is natural.
 DIFFER = {"planks": (0.012, 0.10, 0.06), "bricks": (0.008, 0.08, 0.05), "concrete": (0.006, 0.07, 0.05),
           "metal": (0.015, 0.10, 0.08)}
+# Metres that are worn along the edges of flat sides. What often goes on in the next thing, such as a wall
+# of bricks, has none.
+EDGE = {"planks": 0.03, "metal": 0.03, "concrete": 0.04}
 # Those that stand on something. The others lie.
 STANDS = ("stones", "concrete", "plaster", "bricks", "planks", "bark", "metal")
 
@@ -71,11 +74,12 @@ def material(name):
     scale = g.parameter("scale", 1, "How much larger everything on it is", 4)
     relief = g.parameter("relief", 1, "How deep it looks", 2)
     moves = g.parameter("moves", 0, "1 for things that move, so that it goes along with them", 1)
+    along = g.parameter("along", 0, "1 for pieces that turn with a road. Roads of a level have that by themselves", 1)
     dirt = g.parameter("dirt", dirt, "Dirt in hollows, in patches, and where the model is painted less red", 1)
     dirt_color = g.parameter("dirt_color", dirt_color + [1], "The colour of the dirt")
     sets = {"color": f"pictures/{name}_color.jpg", "relief": f"pictures/{name}_relief.jpg",
             "data": f"pictures/{name}_data.jpg", "size": size, "cells": cells, "lay": lay}
-    wires = {"scale": scale, "strength": relief, "moves": moves}
+    wires = {"scale": scale, "strength": relief, "moves": moves, "along": along}
     if cells != [1, 1] and lay != "roof":
         wires["turn"] = g.parameter("turn", 0, "1 for a quarter turn, such as boards that stand", 1)
     if name in DIFFER:
@@ -115,17 +119,16 @@ def material(name):
     # Dirt lies deep, in patches, near the floor, and where the model says that things meet.
     deep = g.node(2, "invert", "Hollows", x=f"{laid}.height")
     met = g.node(3, "invert", "Where Things Meet", x=f"{painted}.x")
+    ends = g.node(1, "edges")
+    corner = g.node(2, "smoothstep", "In Its Corners", {"low": 0.15, "high": 0}, x=f"{ends}.corner")
+    met = g.node(4, "greatest", a=met, b=corner)
     lies = g.node(3, "add", a=deep, b=f"{laid}.broad")
     lies = g.node(4, "multiply", sets={"b": 0.5}, a=lies)
     lies = g.node(5, "add", a=lies, b=met)
     if name in STANDS:
-        foot = g.parameter("foot", 0, "Metres that dirt goes up from the floor. 0 for none", 3)
-        floor = g.parameter("floor", 0, "How high the floor is in the world, for `foot`")
-        place = g.node(1, "position")
-        place = g.node(2, "split", "Place", x=place)
-        above = g.node(3, "subtract", "Above the Floor", a=f"{place}.y", b=floor)
+        foot = g.parameter("foot", 0, "Metres that dirt goes up from its lowest point. 0 for none", 3)
         high = g.node(3, "greatest", sets={"b": 0.001}, a=foot)
-        splash = g.node(4, "divide", a=above, b=high)
+        splash = g.node(4, "divide", a=f"{ends}.foot", b=high)
         splash = g.node(5, "smoothstep", "Splashed", {"low": 1, "high": 0}, x=splash)
         on = g.node(4, "choose", "With a Foot", {"b": 0.001, "then": 0.7, "else": 0}, a=foot)
         splash = g.node(6, "multiply", a=splash, b=on)
@@ -137,8 +140,12 @@ def material(name):
     mud = g.node(7, "multiply", "Dirt", a=dirt_color, b=shade)
 
     if wear:
-        wear = g.parameter("wear", wear, "Lighter edges, where the model is painted less green", 1)
-        out = g.node(3, "invert", "Edges", x=f"{painted}.y")
+        wear = g.parameter("wear", wear, "Lighter edges, where flat sides end and where the model is painted less green", 1)
+        edge = g.parameter("edge", EDGE.get(name, 0), "Metres that are worn along the edges of flat sides", 0.5)
+        out = g.node(3, "invert", "Painted Edges", x=f"{painted}.y")
+        wide = g.node(1, "greatest", sets={"b": 0.0001}, a=edge)
+        near = g.node(2, "smoothstep", "Edges", {"high": 0}, x=f"{ends}.edge", low=wide)
+        out = g.node(4, "greatest", a=out, b=near)
         high = g.node(4, "multiply", sets={"b": 0.6}, a=f"{laid}.height")
         out = g.node(5, "add", a=out, b=high)
         out = g.node(6, "multiply", a=out, b=wear)

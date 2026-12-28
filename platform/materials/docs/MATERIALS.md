@@ -68,8 +68,8 @@ all players see, and saved games keep it.
 
 A `layer` of the ground can wear a material with a node `surface`: `layer Path material gravel`. The ground has a shader of
 its own for up to eight layers, so it takes only the first of these nodes with its pictures, `size`, `cells`, `scale`, `turn`
-and `strength`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, and `touch`
-counts. The nodes behind it, such as those for dirt, do not.
+and `strength`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, `dirt` and
+`dirt_color` put dirt into its hollows and in patches, and `touch` counts. The nodes behind it do not.
 
 ## Surfaces from pictures
 
@@ -95,6 +95,23 @@ surface rougher instead, so that it does not sparkle.
 A plain picture repeats, unless `repeats` of its node is `no`. `picture`, `relief`, `triplanar` and `triplanar_relief` then lay it as
 `loose` does. That is for large surfaces with pictures that have no joints, and [costs more](../../gpu/README.md#materials-of-nodes),
 because where patches meet it takes two or three looks at the picture instead of one.
+
+`along` at 1 lays the surface by the second coordinates of the model, which then are metres: across, and back from the
+beginning. Stones turn with a road like that. The roads of a level have such coordinates, and set a parameter `along` to 1
+in the material that they wear. A road without beginning and end has one place where its rows do not meet evenly.
+
+## Edges, corners and the foot
+
+The node `edges` knows where the flat sides of a model end, without a picture and without anything painted on it. A side is
+flat if its triangles and its normals are, so it needs corners of its own, as programs export them for hard edges. It has an
+edge where the model turns away by more than 30 degrees, and a corner where it turns up. Where it goes over into a
+curve, or into the next side at a smaller angle, there is neither. Three things to know:
+
+- It takes the rectangle around each side. The slanted ends of a gable only have edges near its corners.
+- Boxes that are pushed into each other make no corner, since their triangles do not meet. Models that bend, and those with
+  a second set of coordinates, have no edges.
+- `foot` counts from the lowest point of the model, before the thing is made larger. In a file whose parts
+  are turned differently it counts from where the thing has its zero.
 
 ## Things that are not alike
 
@@ -126,6 +143,7 @@ colour that goes into a number is its red.
 | `coordinates` | Coordinates | Where on its pictures a point is: larger or smaller, turned, moved, and moving with time |
 | `position` | Place | Where a point is: in the world, next to the thing it is on, or in its model |
 | `thing` | Place of the Thing | Where the thing itself is. The same for all of its points |
+| `edges` | Edges and Corners | Metres to the next edge of a flat side, to the next corner that dirt gets stuck in, and up from the lowest point of the model |
 | `chance` | Chance of the Thing | Three numbers from 0 to 1 that are others for each thing and stay with it, so that equal things differ |
 | `normal` | Normal | The direction that the surface faces, in the world |
 | `view` | View | The direction to the eye, and how far away it is |
@@ -276,11 +294,13 @@ Everything in them is made by scripts in [ready/](../ready): [make_pictures.py](
 | `tint` | What the colour is multiplied with. For `metal` the colour of the paint |
 | `scale` | How much larger everything on it is |
 | `relief` | How deep it looks |
-| `dirt`, `dirt_color` | Dirt in hollows and in patches, and most where the model is painted less **red** |
-| `wear` | Lighter edges, where the model is painted less **green** |
+| `dirt`, `dirt_color` | Dirt in hollows and in patches, and most in corners and where the model is painted less **red** |
+| `wear` | Lighter edges, where flat sides end and where the model is painted less **green** |
 | `moves` | 1 for things that move |
 | `turn` | 1 for a quarter turn: boards that stand. Only for those with pieces |
-| `foot`, `floor` | So many metres of dirt above a floor at this height, for what stands |
+| `foot` | So many metres of dirt above the lowest point of the model, for what stands |
+| `edge` | So many metres of worn edge around flat sides. Not 0 only for `planks`, `metal` and `concrete` |
+| `along` | 1 for pieces that turn with a road |
 
 Things made of `planks`, `bricks`, `concrete` and `metal` are not all alike, and have parameters for that:
 
@@ -292,8 +312,8 @@ Things made of `planks`, `bricks`, `concrete` and `metal` are not all alike, and
 
 With all of them at 0 they look the same.
 
-A material does not know what stands beside it. Where things meet and where they stick out is painted on the points of the
-model: white is neither, red 0 is a corner full of dirt, and green 0 an edge that everybody touches. For levels that are written by a script,
+A material does not know what stands beside it. Where things meet, and where something round sticks out, is painted on the points
+of the model: white is neither, red 0 is a corner full of dirt, and green 0 an edge that everybody touches. For levels that are written by a script,
 [building.py](../ready/building.py) makes boxes with round, worn edges that are painted like this, and copies materials with their
 files into a project. The examples [key_and_door](../../game-script/examples/key_and_door/make_models.py) and
 [night_watch](../../../domains/game/game-runtime/examples/night_watch/make_yard.py) are built with it.

@@ -96,6 +96,11 @@ fn add_layer(sum: ptr<function, Cover>, i: i32, uv: vec2<f32>, dx: vec2<f32>, dy
     }
 }
 
+// Dirt lies in the hollows of a layer and in patches, as in the ready-made materials.
+fn dirt_on(layer: LandLayer, height: f32, broad: f32) -> f32 {
+    return smoothstep(0.16, 0.56, 0.5 * (1.0 - height + broad) * layer.dirt.w);
+}
+
 // The same for a surface from pictures, which never repeats. `side` counts the axes.
 fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
     right_of: vec3<f32>, up_of: vec3<f32>, side: f32, share: f32, broad: f32) {
@@ -131,9 +136,10 @@ fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, d
     let n = bump.rg * 2.0 - 1.0039216;
     (*sum).total = (*sum).total + part;
     (*sum).open = (*sum).open + select(1.0, bump.b, known) * part;
-    (*sum).roughness = (*sum).roughness + select(layer.traits.x, bump.a, known) * part;
-    (*sum).color = (*sum).color + layer.tint.rgb * color.rgb
-        * (part * mix(0.86, 1.14, broad) * mix(0.8, 1.2, piece));
+    let dirt = select(0.0, dirt_on(layer, color.a, broad), known);
+    (*sum).roughness = (*sum).roughness + mix(select(layer.traits.x, bump.a, known), 0.95, dirt) * part;
+    let clean = layer.tint.rgb * color.rgb * (mix(0.86, 1.14, broad) * mix(0.8, 1.2, piece));
+    (*sum).color = (*sum).color + mix(clean, layer.dirt.rgb * mix(0.6, 1.3, color.a), dirt) * part;
     (*sum).bend = (*sum).bend + (right * n.x + up * n.y)
         * (part * layer.traits.y * layer.traits.w / sqrt(max(1.0 - dot(n, n), 0.06)));
 }

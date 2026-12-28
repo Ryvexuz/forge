@@ -189,6 +189,7 @@ fn large_ground_is_like_its_layers_too() {
 /// A slippery surface that a wall, a road or a layer of the ground can wear.
 const SLICK: &str = r#"{ "format": "material", "version": 1,
     "touch": { "grip": 0.1, "step": "../tick.wav", "hit": "../tick.wav" },
+    "parameters": [{ "name": "along", "type": "number", "value": 0 }],
     "output": { "set": { "color": [0.1, 0.1, 0.1] } } }"#;
 
 /// Asks about a wall, before and after a script has changed what it wears, and about the ground.
@@ -314,6 +315,13 @@ fn laid_roads_and_fences_wear_materials() {
         assert_eq!(said(&mut game), [wanted, wanted], "{body}");
         let picture = game.picture();
         let dressed = picture.models.iter().filter(|m| !m.dresses.is_empty());
+        // Stones turn with a road, and not with a fence.
+        let along = |m: &&game_runtime::world::ShownModel| {
+            let mut values = m.dresses.iter().flat_map(|dress| &dress.values);
+            values.any(|value| &*value.name == "along" && value.numbers[0] == 1.0)
+        };
+        let turning = picture.models.iter().filter(along).count();
+        assert_eq!(turning, if worn.is_empty() { 0 } else { 2 });
         let all = if worn.is_empty() {
             0
         } else {

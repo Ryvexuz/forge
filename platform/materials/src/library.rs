@@ -379,10 +379,11 @@ pub(crate) const LAID: &str = "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, 
     (*sum).piece = (*sum).piece + spots.piece * share;
 }
 fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: vec2<f32>, lay: i32, turn: f32,
-    strength: f32, moves: f32, inside: vec3<f32>, other: f32) -> GraphLaid {
+    strength: f32, moves: f32, inside: vec3<f32>, other: f32, along: f32, road: vec2<f32>) -> GraphLaid {
     // What moves takes its surface along, so that is laid in the space of the model. It is flat there.
-    let own = moves > 0.5;
-    let at = select(place, inside, own);
+    // A road is unrolled, and lies on a floor of its own.
+    let own = max(moves, along) > 0.5;
+    let at = select(select(place, inside, own), vec3<f32>(road.x, 0.0, road.y), along > 0.5);
     let dx = dpdx(at);
     let dy = dpdy(at);
     let face = select(normal, graph_unit(cross(dx, dy)), own);

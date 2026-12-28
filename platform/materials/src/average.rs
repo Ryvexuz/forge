@@ -176,6 +176,8 @@ fn does(word: &str) -> Option<Does> {
         },
         "thing" => |_, _, _, _| [0.0; 4],
         "chance" => |_, _, _, _| [0.5; 4],
+        // Most of a thing is neither at an edge nor at its foot.
+        "edges" => |_, _, _, _| [1e3; 4],
         "normal" | "relief" | "triplanar_relief" | "bump" | "add_relief" => |_, at, _, _| at.normal,
         "view" => |_, at, _, _| at.view,
         "vertex_color" | "side" => |_, _, _, _| [1.0; 4],

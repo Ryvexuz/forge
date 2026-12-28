@@ -87,7 +87,7 @@ impl Model {
             if all.is_empty() {
                 continue;
             }
-            let geometry = out.take_pieces(self, &all, larger, shape.tangents);
+            let geometry = out.take_pieces(self, &all, larger, shape);
             out.parts.push(Part {
                 geometry,
                 ..part.clone()
@@ -101,7 +101,7 @@ impl Model {
         from: &Self,
         pieces: &[Vec<[u32; 3]>],
         larger: f32,
-        tangents: bool,
+        shape: &Geometry,
     ) -> Geometry {
         let (first_index, first_vertex) = (self.indices.len(), self.positions.len());
         for piece in pieces {
@@ -136,7 +136,8 @@ impl Model {
             half: half_box(points(), center),
             reach: Vec::new(),
             joints: Vec::new(),
-            tangents,
+            tangents: shape.tangents,
+            ends: shape.ends,
         }
     }
 

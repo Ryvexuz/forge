@@ -870,3 +870,166 @@ fn other_things_have_other_pieces_between_the_same_joints() {
     let changed = others(&a, &b, 12);
     assert!(changed > 300_000, "{changed}");
 }
+
+/// A block of 2 by 2 by 2 metres in which each side has corners of its own.
+fn block() -> Mesh {
+    let mut mesh = Mesh::default();
+    for axis in 0..3 {
+        for side in [-1.0_f32, 1.0] {
+            let first = mesh.vertices.len() as u32;
+            let mut normal = [0.0; 3];
+            normal[axis] = side;
+            for [a, b] in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+                let mut p = normal;
+                (p[(axis + 1) % 3], p[(axis + 2) % 3]) = (a, b);
+                mesh.vertices.push(Vertex::new(p, normal));
+            }
+            let corners = if side > 0.0 {
+                [0, 1, 2, 0, 2, 3]
+            } else {
+                [0, 2, 1, 0, 3, 2]
+            };
+            mesh.indices.extend(corners.map(|corner| first + corner));
+        }
+    }
+    mesh
+}
+
+#[test]
+fn edges_are_known_in_metres() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut show = def(&[
+        ("edges", &[], &[]),
+        (
+            "choose",
+            &[("a", "1.edge")],
+            &[
+                ("b", Value::Number(0.2)),
+                ("then", Value::Number(1.0)),
+                ("else", Value::Number(0.0)),
+            ],
+        ),
+        (
+            "choose",
+            &[("a", "1.foot")],
+            &[
+                ("b", Value::Number(1.5)),
+                ("then", Value::Number(1.0)),
+                ("else", Value::Number(0.0)),
+            ],
+        ),
+        ("join", &[("x", "2"), ("y", "3")], &[]),
+        ("output", &[("color", "4")], &[]),
+    ]);
+    show.unlit = true;
+    let id = wear(&mut scene, &show);
+    let dress = [all(id, &[])];
+    let material = factors([0.5; 3], 0.0, 1.0);
+    let models = [block(), ball(32)].map(|mesh| {
+        let model = File::new(&mesh, &material).read();
+        scene.renderer_mut().add_model(&model).unwrap()
+    });
+    let mut look = |model| {
+        // Turned and moved: where it is in the world does not count.
+        let models = [Placed {
+            dresses: &dress,
+            ..Placed::new(model, at([5.0, 3.0, -2.0]))
+        }];
+        let mut camera = overhead(0.0, 0.0, 4.0);
+        (camera.eye, camera.forward) = ([5.0, 3.0, 3.0], [0.0, 0.0, -1.0]);
+        camera.up = [0.0, 1.0, 0.0];
+        let frame = Frame {
+            models: &models,
+            display: gpu::scene::Display::Flat,
+            ..Frame::new(camera, dark())
+        };
+        scene.capture(&frame, 400, 400).unwrap()
+    };
+    let [cube, round] = models.map(&mut look);
+    keep(&cube, "edges");
+    // 100 pixels are a metre, and the side is from 100 to 300.
+    let far = |x: u32, y: u32| cube.pixel(x, y)[0] > 128;
+    let high = |x: u32, y: u32| cube.pixel(x, y)[1] > 128;
+    for [x, y] in [[110, 200], [290, 200], [200, 110], [200, 290], [117, 283]] {
+        assert!(!far(x, y), "{x} {y} is near an edge");
+    }
+    for [x, y] in [[124, 200], [276, 200], [200, 124], [200, 276], [200, 200]] {
+        assert!(far(x, y), "{x} {y} is far from every edge");
+    }
+    // Half a metre below its top it is a metre and a half above its foot.
+    assert!(high(200, 145) && !high(200, 155));
+    assert!(round.pixel(200, 200)[0] > 128 && round.pixel(130, 200)[0] > 128);
+}
+
+#[test]
+fn surfaces_can_follow_the_second_coordinates() {
+    let _gpu = serial();
+    // A square of eight metres whose second coordinates are turned by a quarter: rows of boards
+    // that go from side to side then go from below to above.
+    let rows = Picture {
+        width: 64,
+        height: 64,
+        rgba: (0..64 * 64)
+            .flat_map(|i| {
+                [
+                    [if i / 64 % 16 < 8 { 40 } else { 220 }; 3].as_slice(),
+                    &[255],
+                ]
+                .concat()
+            })
+            .collect(),
+    };
+    let look = |along: f32| {
+        let mut show = def(&[
+            (
+                "surface",
+                &[],
+                &[
+                    ("color", word("a.png")),
+                    ("relief", word("a.png")),
+                    ("data", word("a.png")),
+                    ("size", Value::of(&[4.0, 4.0])),
+                    ("lay", word("tiles")),
+                    ("along", Value::Number(along)),
+                ],
+            ),
+            ("output", &[("color", "1")], &[]),
+        ]);
+        show.unlit = true;
+        let mut scene = capture(&World::default());
+        let mut file = File::new(&plane(20.0), &factors([0.5; 3], 0.0, 1.0));
+        let turned: Vec<[f32; 2]> = (plane(20.0).vertices.iter())
+            .map(|v| [v.position[2], -v.position[0]])
+            .collect();
+        file.attribute("TEXCOORD_1", turned.into_iter());
+        let model = scene.renderer_mut().add_model(&file.read()).unwrap();
+        let compiled = Arc::new(compile(&show, false).unwrap());
+        let loader = scene.renderer().loader();
+        let pictures: Vec<_> = (compiled.pictures.iter())
+            .map(|read| Some(loader.graph_picture(&rows, read.shows).unwrap()))
+            .collect();
+        let id = scene.renderer_mut().add_graph(compiled, &pictures);
+        let dress = [all(id, &[])];
+        let models = [Placed {
+            dresses: &dress,
+            ..Placed::new(model, HERE)
+        }];
+        let frame = Frame {
+            models: &models,
+            display: gpu::scene::Display::Flat,
+            ..Frame::new(overhead(0.0, 0.0, 8.0), dark())
+        };
+        let image = scene.capture(&frame, 320, 320).unwrap();
+        keep(&image, &format!("along-{along}"));
+        // How often it changes on the way across and down.
+        let bright = |x: u32, y: u32| image.pixel(x, y)[1] > 128;
+        let across = (1..320).filter(|&x| bright(x, 150) != bright(x - 1, 150));
+        let down = (1..320).filter(|&y| bright(150, y) != bright(150, y - 1));
+        (across.count(), down.count())
+    };
+    let (across, down) = look(0.0);
+    assert!(across == 0 && (15..=17).contains(&down), "{across} {down}");
+    let (across, down) = look(1.0);
+    assert!(down == 0 && (15..=17).contains(&across), "{across} {down}");
+}

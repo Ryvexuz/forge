@@ -708,6 +708,8 @@ impl<'a> Maker<'a> {
         for need in kind.needs {
             self.need(need);
         }
+        // Each model has a foot of its own.
+        self.own |= kind.word == "edges";
         if node.text("repeats") == "no" && body.stage == Stage::Pixels {
             self.need("laying");
             self.untiled.extend(self.reads.get(&node.id));

@@ -111,6 +111,8 @@ pub struct Laying {
     pub relief: f32,
     /// The parameter `tint`, or white.
     pub tint: [f32; 3],
+    /// The parameters `dirt` and `dirt_color`, if it has both.
+    pub dirt: Option<(f32, [f32; 3])>,
 }
 
 /// Something that others may change without touching a node.
@@ -265,7 +267,16 @@ impl MaterialDef {
         let words = ["loose", "bricks", "tiles", "boards", "roof"];
         let kind = words.iter().position(|word| *word == node.text("lay"));
         let scale = numbers("scale")[0].max(0.001);
-        let tint = self.parameter("tint").map(|parameter| &parameter.kind);
+        let color = |name: &str| match self.parameter(name)?.kind {
+            ParameterKind::Color {
+                value: [r, g, b, _],
+            } => Some([r, g, b]),
+            _ => None,
+        };
+        let dirt = match self.parameter("dirt").map(|parameter| &parameter.kind) {
+            Some(ParameterKind::Number { value, .. }) => color("dirt_color").map(|c| (*value, c)),
+            _ => None,
+        };
         Some(Laying {
             pictures: ["color", "relief", "data"].map(file),
             size: numbers("size").map(|metres| (metres * scale).max(0.001)),
@@ -273,12 +284,8 @@ impl MaterialDef {
             kind: kind.unwrap_or(0) as u8,
             turned: numbers("turn")[0] > 0.5,
             relief: numbers("strength")[0],
-            tint: match tint {
-                Some(ParameterKind::Color {
-                    value: [r, g, b, _],
-                }) => [*r, *g, *b],
-                _ => [1.0; 3],
-            },
+            tint: color("tint").unwrap_or([1.0; 3]),
+            dirt,
         })
     }
 

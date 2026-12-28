@@ -87,8 +87,8 @@ asset key_model model "models/key.glb"
   bytes 25976
 
 asset paving material "materials/paving.bsmat"
-  sha256 b00821d0e64e7c62aba2f90f6235679620b21b6087e25ade6e651842bf00fa4d
-  bytes 4878
+  sha256 5cb15963dba69cc1e385d788cf166b824b18fea6316530c8be713d964809c52e
+  bytes 5983
 
 asset paving_color texture "materials/pictures/paving_color.jpg"
   sha256 91804d3e6d98e1b6e49675087e0d283580fee0c93761fe5f5d41c3f839b6fa85
@@ -111,8 +111,8 @@ asset pillars material "materials/pillars.bsmat"
   bytes 158
 
 asset planks material "materials/planks.bsmat"
-  sha256 c1360917da44635805f8a168a7db6790f123c3cb6bf7da6e602d7469c8f4c5ed
-  bytes 8230
+  sha256 9666f019b2e4cd824b9f8b859aecb896cf51c306f66c24c01f84377ec5027432
+  bytes 8896
 
 asset planks_color texture "materials/pictures/planks_color.jpg"
   sha256 5169f1ec226f3978eb559f5524f0c64023a5d4bf25913082e9256afd36839de8
@@ -135,8 +135,8 @@ asset player_model model "models/player.glb"
   bytes 217300
 
 asset roof material "materials/roof.bsmat"
-  sha256 511dd9575d778bc8a741f28df314de01ab0bfcfe69758db9d8d68c1052f8c617
-  bytes 4630
+  sha256 635356fd6df09e32c722f582867ac1160493c8ecb772d234b9db95b16d5d47ec
+  bytes 5736
 
 asset roof_color texture "materials/pictures/roof_color.jpg"
   sha256 9024db0fa4d1ba4826bb52db28d197ace91667ee4f5fdeba5bf7cb56e1d4a4f4
@@ -155,8 +155,8 @@ asset rules script "scripts/rules.luau"
   bytes 3335
 
 asset soil material "materials/soil.bsmat"
-  sha256 93489223cba600113f7654d646ed9503d6544eed29fd36563df6d1f4c376d94b
-  bytes 3473
+  sha256 2c8fcc3a66b233a11d35d6293273992c8c6a2c1a980c51ca45a356045c0d867f
+  bytes 4013
 
 asset soil_color texture "materials/pictures/soil_color.jpg"
   sha256 a6e71eae8704d9cc9ff4be5f2ca8e743d186dbd6332f91ff3d332feb52e1b6f5
@@ -187,8 +187,8 @@ asset step_wood sound "materials/sounds/step_wood.wav"
   bytes 15404
 
 asset stones material "materials/stones.bsmat"
-  sha256 a3a81643ec146f1c551e7872d79764acfa77f76c0cd4ab2900be82574c6816fe
-  bytes 6155
+  sha256 fcefe9676a80e7c0373888ed6e745e9fd25938b76cdae0299b05d34ff898d0eb
+  bytes 6817
 
 asset stones_color texture "materials/pictures/stones_color.jpg"
   sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9
