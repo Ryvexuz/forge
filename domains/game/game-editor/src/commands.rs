@@ -458,7 +458,7 @@ fn with_chosen<R>(
 }
 
 /// Turns in degrees around x, then y, then z.
-fn turned(degrees: [f64; 3]) -> Quat {
+pub fn turned(degrees: [f64; 3]) -> Quat {
     // Angles that are short enough are the ones that people write, and mean what they mean in the
     // file of a level.
     if degrees.iter().all(|&angle| tidy(angle as f32) == angle) {

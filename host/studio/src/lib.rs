@@ -332,6 +332,8 @@ impl Studio {
             }
             Request::HeightsFrom => self.files.ask(ctx, Question::HeightsFrom, self.folder()),
             Request::HeightsTo => self.files.ask(ctx, Question::HeightsTo, self.folder()),
+            // Not into the project, where it would be a part of the next one.
+            Request::ExportTo => self.files.ask(ctx, Question::ExportTo, self.folder()),
             Request::Close => self.leave(),
             Request::Quit => {
                 self.leave();
@@ -383,6 +385,11 @@ impl Studio {
             Question::HeightsTo => {
                 if let Some(screen) = &mut self.level {
                     screen.heights_to(path);
+                }
+            }
+            Question::ExportTo => {
+                if let Some(screen) = &mut self.level {
+                    screen.export_to(path);
                 }
             }
             Question::OpenLevel => match &mut self.level {

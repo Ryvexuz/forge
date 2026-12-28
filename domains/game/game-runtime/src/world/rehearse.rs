@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
 use game_net::{Conditions, PublicKey, ServerKey, SimNet};
-use game_script::{Device, EntityId, GameHost as _, HostWish, ScriptValue};
+use game_script::{Device, EntityId, GameHost as _, HostWish, LogLevel, ScriptValue};
 use game_ui::Shown;
 use gpu::scene::{CapturedImage, Detail, GpuTimes, Quality, SceneCapture, Smoothing};
 use window_input::desktop::DesktopEvent;
@@ -27,7 +27,7 @@ use super::nav_picture;
 use super::net::{Connection, HostOptions, JoinOptions, Role};
 use super::overlay::Overlay;
 use super::project::Project;
-use super::run::{Source, print_log};
+use super::run::{Source, print_line};
 use super::show::Show;
 use super::sound::SoundCommand;
 use super::speaker::is_mute;
@@ -837,6 +837,7 @@ impl Doors for SimDoors {
 
 struct Rehearsal<'a> {
     source: Source<'a>,
+    audience: &'a mut dyn Audience,
     seats: Vec<Seat>,
     /// Who carries out the instruction.
     at: usize,
@@ -847,12 +848,45 @@ struct Rehearsal<'a> {
     pictures: usize,
 }
 
+/// Whoever wants to know what happens in a rehearsal.
+pub trait Audience {
+    /// What scripts print and what was asked for with `show` or `measure`.
+    fn hear(&mut self, level: LogLevel, line: &str);
+    /// A picture as a PNG file, for the path that the instructions gave it.
+    fn see(&mut self, path: &Path, png: Vec<u8>) -> Result<(), String>;
+}
+
+/// Prints lines and writes pictures to their files.
+struct Console;
+
+impl Audience for Console {
+    fn hear(&mut self, level: LogLevel, line: &str) {
+        print_line(level, line);
+    }
+
+    fn see(&mut self, path: &Path, png: Vec<u8>) -> Result<(), String> {
+        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+        std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
 /// Plays the instructions of a file. A script error and an expectation that is not met end it.
 /// Nothing is saved.
 pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, String> {
     let name = instructions.display();
     let text = std::fs::read_to_string(instructions).map_err(|e| format!("{name}: {e}"))?;
-    let acts = read(&text).map_err(|e| format!("{name}: {e}"))?;
+    rehearse_for(source, &text, &mut Console).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Plays instructions for somebody else than the console.
+pub fn rehearse_for(
+    source: Source<'_>,
+    instructions: &str,
+    audience: &mut dyn Audience,
+) -> Result<Rehearsed, String> {
+    let acts = read(instructions)?;
     let (project, _) = source.open(true)?;
     let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_) | Act::Computer(_));
     let by_menu = (acts.iter()).any(|(_, _, act)| matches!(act, Act::Computer(_)));
@@ -866,7 +900,7 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     };
     let served = acts.first().is_some_and(|(_, _, act)| *act == Act::Serve);
     if served && by_menu {
-        return Err(format!("{name}: `serve` and `computer` do not go together"));
+        return Err("`serve` and `computer` do not go together".to_owned());
     }
     let mut doors = network.as_mut().map(Network::plug_in).transpose()?;
     let role = match &mut doors {
@@ -880,6 +914,7 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     let doors = doors.map(|doors| Box::new(doors) as Box<dyn Doors>);
     let mut rehearsal = Rehearsal {
         source,
+        audience,
         seats: vec![Seat::new("", project, role, doors)?],
         at: 0,
         network,
@@ -889,10 +924,10 @@ pub fn rehearse(source: Source<'_>, instructions: &Path) -> Result<Rehearsed, St
     };
     match rehearsal.play(&acts) {
         Ok(()) | Err(Stop::Over(_)) => {}
-        Err(Stop::Wrong(why)) => return Err(format!("{name}: {why}")),
+        Err(Stop::Wrong(why)) => return Err(why),
         Err(Stop::At(line, why)) => {
             let step = rehearsal.steps;
-            return Err(format!("{name}: line {line}, step {step}: {why}"));
+            return Err(format!("line {line}, step {step}: {why}"));
         }
     }
     let game = &rehearsal.seats[0].game;
@@ -1066,7 +1101,9 @@ impl Rehearsal<'_> {
                 name => format!("{name}: "),
             };
             seat.game.frame(STEP).map_err(|e| format!("{who}{e}"))?;
-            print_log(&mut seat.game, &who);
+            for (level, line) in seat.game.world_mut().take_log() {
+                self.audience.hear(level, &format!("{who}{line}"));
+            }
             if let Some(fault) = seat.game.take_faults().first() {
                 return Err(format!("{who}{fault}").into());
             }
@@ -1469,14 +1506,17 @@ impl Rehearsal<'_> {
         self.game_mut().event(&event);
     }
 
-    fn show(&self, name: &str) {
+    fn say(&mut self, line: String) {
+        self.audience.hear(LogLevel::Info, &line);
+    }
+
+    fn show(&mut self, name: &str) {
         let count = find_all(self.game(), name).len();
         if count < 2 {
-            println!("{}", self.describe(name));
-            return;
+            return self.say(self.describe(name));
         }
         for number in 1..=count {
-            println!("{}", self.describe(&format!("{name}#{number}")));
+            self.say(self.describe(&format!("{name}#{number}")));
         }
     }
 
@@ -1537,10 +1577,7 @@ impl Rehearsal<'_> {
             pixel[3] = 255;
         }
         let data = mediaio::export_rgba_png_bytes(image.width, image.height, &image.rgba)?;
-        if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        }
-        std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.audience.see(path, data)?;
         self.pictures += 1;
         Ok(())
     }
@@ -1622,7 +1659,7 @@ impl Rehearsal<'_> {
         });
         let notes = stage.show.take_notes().into_iter();
         for note in notes.chain(stage.overlay.take_notes()) {
-            eprintln!("warning: {note}");
+            self.audience.hear(LogLevel::Warning, &note);
         }
         drawn.map_err(wrong)
     }
@@ -1684,8 +1721,11 @@ impl Rehearsal<'_> {
         // A `repeat` around it may be over in the middle, and goes on with what comes after it.
         played?;
         if plays {
-            println!("measured from step {} of the rehearsal on", from + 1);
-            println!("{report}");
+            self.say(format!(
+                "measured from step {} of the rehearsal on",
+                from + 1
+            ));
+            self.say(report.to_string());
         }
         let seat = &self.seats[self.at];
         let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {
@@ -1700,29 +1740,44 @@ impl Rehearsal<'_> {
         let (width, height) = seat.size;
         let stats = stage.capture.renderer().stats();
         let [median, most] = middle(&|t| t.total_ms);
-        println!(
+        let mut lines = Vec::new();
+        lines.push(format!(
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
-        );
+        ));
         if let Some(bytes) = stage.capture.renderer().context().memory() {
-            println!("  {:.0} MB on the graphics card", bytes as f64 / 1e6);
+            lines.push(format!(
+                "  {:.0} MB on the graphics card",
+                bytes as f64 / 1e6
+            ));
             let fitted = stage.capture.renderer().fitted_bytes();
             if fitted > 0 {
-                println!("  {:.0} MB of it pictures of models", fitted as f64 / 1e6);
+                lines.push(format!(
+                    "  {:.0} MB of it pictures of models",
+                    fitted as f64 / 1e6
+                ));
             }
         }
         let scale = stage.capture.renderer().scale();
         if scale < 1.0 {
             let [width, height] = [width, height].map(|v| (v as f32 * scale).round());
-            println!("  drawn with {width} x {height} pixels to fit the time");
+            lines.push(format!(
+                "  drawn with {width} x {height} pixels to fit the time"
+            ));
         }
         for (i, name) in GpuTimes::PARTS.iter().enumerate() {
             let [ms, _] = middle(&|t| t.part_ms[i]);
             if ms > 0.0 {
-                println!("  {ms:6.3} ms  {name}");
+                lines.push(format!("  {ms:6.3} ms  {name}"));
             }
         }
-        println!("  {} triangles, {} draws", stats.triangles, stats.draws);
+        lines.push(format!(
+            "  {} triangles, {} draws",
+            stats.triangles, stats.draws
+        ));
+        for line in lines {
+            self.say(line);
+        }
         Ok(())
     }
 }

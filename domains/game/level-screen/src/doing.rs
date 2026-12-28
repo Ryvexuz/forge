@@ -55,8 +55,7 @@ impl Desk for LevelScreen {
     }
 
     fn made_file(&mut self, path: &str) {
-        let ctx = self.ctx.clone();
-        self.files.rescan(&ctx, self.session.root());
+        self.files_changed();
         self.open_file(path);
     }
 
@@ -162,14 +161,15 @@ reflect! {
 }
 
 reflect! {
-    pub enum Shown { Grid, Colliders, Effects, Navigation, BreakLines, Flat }
+    pub enum Shown { Grid, Marks, Colliders, Effects, Navigation, BreakLines, Flat }
 }
 
 reflect! {
     #[reflect(version = 1)]
     pub struct Show {
-        #[reflect(help = "`colliders` are all shapes for physics, `effects` move, `flat` is \
-                          without perspective.")]
+        #[reflect(help = "`marks` are the icons and lines of lamps, sounds and the like, \
+                          `colliders` all shapes for physics, `effects` move, `flat` is without \
+                          perspective.")]
         what: Shown,
         #[reflect(help = "Without it, the other way around.")]
         on: Option<bool>
@@ -221,7 +221,14 @@ reflect! {
     pub struct Create {
         kind: Kind,
         #[reflect(help = "A new file in the project, with the ending of its kind or without one.")]
-        path: String
+        path: String,
+        #[reflect(help = "Of a material: one of the ready-made ones, such as `planks`, `plaster`, \
+                          `stones` or `roof`. Its pictures and sounds come along. Any other name \
+                          lists them all.")]
+        ready: Option<String>,
+        #[reflect(help = "Of a material: another one of the project. The new one is like it, but \
+                          with values of its own.")]
+        of: Option<String>
     }
 }
 
@@ -422,7 +429,7 @@ fn new_path(session: &Session, path: &str, ending: &str) -> Result<String, Strin
 }
 
 /// The folder for a new file, if it is not there yet.
-fn make_folder(session: &Session, path: &str) -> Result<(), String> {
+pub(crate) fn make_folder(session: &Session, path: &str) -> Result<(), String> {
     let file = in_project(session, path)?;
     let folder = file.parent().unwrap_or(&file);
     std::fs::create_dir_all(folder).map_err(|e| format!("`{path}` cannot be made: {e}"))
@@ -434,6 +441,7 @@ fn add(all: &mut Commands<LevelScreen>) {
     files(all);
     games(all);
     questions(all);
+    crate::project::add(all);
 }
 
 fn tools(all: &mut Commands<LevelScreen>) {
@@ -531,6 +539,7 @@ fn views(all: &mut Commands<LevelScreen>) {
         |screen, what: Show| {
             let on = match what.what {
                 Shown::Grid => &mut screen.view.grid,
+                Shown::Marks => &mut screen.view.marks,
                 Shown::Colliders => &mut screen.view.all_colliders,
                 Shown::Effects => &mut screen.burning.moves,
                 Shown::Navigation => &mut screen.view.navigation.on,
@@ -640,10 +649,7 @@ fn files(all: &mut Commands<LevelScreen>) {
     all.add(plain(
         ("file.look_for_new", "Look for New Files", help),
         Shows,
-        |screen| {
-            let ctx = screen.ctx.clone();
-            screen.files.rescan(&ctx, screen.session.root());
-        },
+        LevelScreen::files_changed,
     ));
     let help = "Takes back what was last moved, renamed or removed among the files.";
     all.add(plain(
@@ -739,10 +745,23 @@ fn files(all: &mut Commands<LevelScreen>) {
             return Err(format!("a tool script is in the folder `{TOOL_FOLDER}`"));
         }
         make_folder(&screen.session, &path)?;
-        (new.create)(screen.session.root(), &path)?;
+        let root = screen.session.root();
+        match (what.kind, what.ready, what.of) {
+            (_, None, None) => (new.create)(root, &path)?,
+            (Kind::Material, Some(ready), None) => {
+                material_screen::create_ready(root, &path, &ready)?
+            }
+            (Kind::Material, None, Some(of)) => {
+                in_project(&screen.session, &of)?;
+                material_screen::create_instance(root, &path, &of)?;
+            }
+            (Kind::Material, ..) => {
+                return Err("`ready` and `of` do not go together".to_owned());
+            }
+            _ => return Err("only a material has `ready` or `of`".to_owned()),
+        }
         screen.beside.made(Kind::of(&new), &path);
-        let ctx = screen.ctx.clone();
-        screen.files.rescan(&ctx, screen.session.root());
+        screen.files_changed();
         Ok(Path { path })
     };
     all.add(Command::new(
@@ -759,8 +778,7 @@ fn files(all: &mut Commands<LevelScreen>) {
         make_folder(&screen.session, &path)?;
         graphs::create(&mut screen.session, &path)?;
         screen.beside.made(Kind::of(&crate::NEW_GRAPH), &path);
-        let ctx = screen.ctx.clone();
-        screen.files.rescan(&ctx, screen.session.root());
+        screen.files_changed();
         Ok(Path { path })
     };
     let graph = Command::new(
@@ -873,6 +891,10 @@ fn questions(all: &mut Commands<LevelScreen>) {
     });
     ask("ask.open", "Open", "Asks for another level.", |screen| {
         screen.request = Some(Request::Choose);
+    });
+    let help = "Asks for a folder, and writes the game into a new one there.";
+    ask("ask.export", "Export Game", help, |screen| {
+        screen.request = Some(Request::ExportTo);
     });
     let help = "Closes the level, and asks first if changes would be lost.";
     ask("ask.close", "Close Level", help, |screen| {

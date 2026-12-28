@@ -6,7 +6,7 @@ use foundation::mat::DMat4;
 use foundation::vec::DVec3;
 use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{
-    Button, EditError, Keys, MarkOptions, PathMarkKind, Role, Shapes, Viewport,
+    Button, EditError, Keys, MarkOptions, Marks, PathMarkKind, Role, Shapes, Viewport,
 };
 use game_editor::session::{Session, kind_of};
 use reflect::command::Loose;
@@ -38,6 +38,8 @@ const LONGEST: f64 = 0.1;
 pub struct ViewPanel {
     pub grid: bool,
     pub all_colliders: bool,
+    /// Icons of what has no look of its own, and lines around it.
+    pub marks: bool,
     pub navigation: Overlay,
     pub cuts: breaking::Overlay,
     /// Flying, in metres a second.
@@ -58,6 +60,7 @@ impl Default for ViewPanel {
         Self {
             grid: true,
             all_colliders: false,
+            marks: true,
             navigation: Overlay::default(),
             cuts: breaking::Overlay::default(),
             speed: SPEED,
@@ -360,7 +363,10 @@ impl ViewPanel {
             all_colliders: self.all_colliders,
             ..MarkOptions::default()
         };
-        let marks = session.editor.marks(session.shapes(), options);
+        let marks = match self.marks {
+            true => session.editor.marks(session.shapes(), options),
+            false => Marks::default(),
+        };
         for mark in &marks.lines {
             let color = match mark.role {
                 Role::Selection => p.warning,

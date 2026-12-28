@@ -548,13 +548,13 @@ fn read<F: Format>(file: &Path) -> Result<(String, F::Content), String> {
 }
 
 /// Writes all of the file or nothing.
-pub fn write(file: &Path, text: &str) -> Result<(), String> {
+pub fn write(file: &Path, content: impl AsRef<[u8]>) -> Result<(), String> {
     let mut staged = file.as_os_str().to_owned();
     staged.push(format!(".{}.tmp", std::process::id()));
     let staged = Path::new(&staged);
     let written = fs::File::create(staged)
         .and_then(|mut out| {
-            out.write_all(text.as_bytes())?;
+            out.write_all(content.as_ref())?;
             out.sync_all()
         })
         .and_then(|()| fs::rename(staged, file));

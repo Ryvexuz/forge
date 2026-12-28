@@ -2285,6 +2285,7 @@ dependencies = [
  "menu-screen",
  "mind-screen",
  "minds",
+ "model-import",
  "preview-stage",
  "project-screen",
  "reflect",

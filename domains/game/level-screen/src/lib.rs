@@ -50,6 +50,7 @@ mod messages;
 mod navigation;
 mod outline;
 mod playing;
+mod project;
 mod settings;
 mod stage;
 mod stepping;
@@ -60,6 +61,7 @@ mod wearing;
 pub mod working;
 
 pub use doing::table;
+pub use project::Outside;
 pub use stage::Stage;
 
 pub use beside::Editor;
@@ -122,6 +124,8 @@ pub enum Request {
     /// where to write one, for [`LevelScreen::heights_to`].
     HeightsFrom,
     HeightsTo,
+    /// Ask the person for a folder, and give it to [`LevelScreen::export_to`].
+    ExportTo,
     /// Close the screen. Everything here is saved or given up.
     Close,
     /// End the application. Everything here is saved or given up.
@@ -195,6 +199,7 @@ pub struct LevelScreen {
     inspector: Inspector,
     ground: Ground,
     heights: Option<heights::Work>,
+    exporting: Option<project::Exporting>,
     files: ProjectScreen,
     told_files: files::Told,
     question: Option<Question>,
@@ -240,6 +245,8 @@ pub struct LevelScreen {
     working: Option<working::Working>,
     /// How often the level was read again, which gives its steps other numbers.
     readings: u64,
+    /// What commands may read and write outside of the project.
+    pub outside: Outside,
     /// Whether agents and scripts outside of this window may work on the level in it.
     pub shares: bool,
     /// Those that do now.
@@ -469,6 +476,7 @@ impl LevelScreen {
             inspector: Inspector::default(),
             ground: Ground::default(),
             heights: None,
+            exporting: None,
             files: ProjectScreen::default(),
             told_files: files::Told::default(),
             question: None,
@@ -485,6 +493,7 @@ impl LevelScreen {
             told_ground: None,
             working: None,
             readings: 0,
+            outside: Outside::default(),
             shares: true,
             guests: 0,
             arguments: String::new(),
@@ -724,6 +733,11 @@ impl LevelScreen {
         self.next(Next::Leave(request));
     }
 
+    /// Whether icons stand for what has no look of its own.
+    pub fn show_marks(&mut self, on: bool) {
+        self.view.marks = on;
+    }
+
     /// Bring files and folders from anywhere on the disk into the folder that
     /// shows among the files.
     pub fn bring_in(&mut self, paths: Vec<PathBuf>) {
@@ -920,6 +934,7 @@ impl LevelScreen {
             self.request = Some(wish);
         }
         self.follow_heights(&ctx);
+        self.follow_export(&ctx);
         if let Some(file) = file {
             self.pick(file, &ctx);
         }
@@ -1135,6 +1150,7 @@ impl LevelScreen {
             ("snap", Some(viewport.snapping)),
             ("flat", Some(viewport.camera.orthographic)),
             ("grid", Some(view.grid)),
+            ("marks", Some(view.marks)),
             ("colliders", Some(view.all_colliders)),
             ("effects", Some(burning.moves)),
             ("navigation", Some(view.navigation.on)),

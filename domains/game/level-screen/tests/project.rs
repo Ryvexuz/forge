@@ -1,0 +1,213 @@
+//! Scripts and agents find files, bring some in and make models, as people do in the Files panel.
+
+use std::fs;
+
+use game_editor::commands::Step;
+use game_editor::session::Session;
+use level_screen::{LevelScreen, Outside};
+use reflect::command::{Loose, Refusal};
+
+mod common;
+
+use common::Folder;
+
+fn open(folder: &Folder) -> LevelScreen {
+    let mut screen = LevelScreen::new(Session::open(&folder.level()).unwrap());
+    screen.sound = false;
+    screen.session_mut().set_patient(true);
+    screen
+}
+
+fn call(screen: &mut LevelScreen, name: &str, inputs: &str) -> Result<Loose, Refusal> {
+    let inputs = Loose::from_json(&foundation::json::parse_json(inputs).unwrap());
+    screen.run_command(name, &inputs, Step::default())
+}
+
+fn done(screen: &mut LevelScreen, name: &str, inputs: &str) -> Loose {
+    call(screen, name, inputs).unwrap_or_else(|why| panic!("{name} {inputs}: {why}"))
+}
+
+fn fails(screen: &mut LevelScreen, name: &str, inputs: &str, why: &str) {
+    let problem = call(screen, name, inputs).unwrap_err().to_string();
+    assert!(problem.contains(why), "{name} {inputs}: {problem}");
+}
+
+fn paths(answer: &Loose) -> Vec<String> {
+    let files = answer.get("files").and_then(Loose::list).unwrap();
+    let path = |file: &Loose| file.get("path").unwrap_or(file).text().unwrap().to_owned();
+    files.iter().map(path).collect()
+}
+
+fn numbers(answer: &Loose, name: &str) -> Vec<f64> {
+    let list = answer.get(name).and_then(Loose::list).unwrap();
+    list.iter().map(|value| value.number().unwrap()).collect()
+}
+
+#[test]
+fn files_of_the_project_are_found_by_their_words() {
+    let folder = Folder::new("project-find");
+    let mut screen = open(&folder);
+    let all = done(&mut screen, "file.find", "{}");
+    let found = paths(&all);
+    assert!(
+        found.iter().any(|path| path == "models/player.glb"),
+        "{found:?}"
+    );
+    let models = done(&mut screen, "file.find", r#"{ "words": "ext:glb play" }"#);
+    assert_eq!(paths(&models), ["models/player.glb"]);
+    let one = models.get("files").and_then(Loose::list).unwrap()[0].clone();
+    assert_eq!(one.get("kind").and_then(Loose::text), Some("model"));
+    let about = one.get("about").and_then(Loose::text).unwrap();
+    assert!(
+        about.contains("triangles") && about.contains("animations"),
+        "{about}"
+    );
+    let few = done(&mut screen, "file.find", r#"{ "most": 1 }"#);
+    assert_eq!(paths(&few).len(), 1);
+    assert_eq!(few.get("all"), all.get("all"));
+}
+
+#[test]
+fn files_come_only_from_folders_that_were_named() {
+    let folder = Folder::new("project-bring");
+    let mut screen = open(&folder);
+    let bring = r#"{ "files": ["shelf/props/lamp.wav"], "into": "sounds/new" }"#;
+    fails(&mut screen, "file.bring_in", bring, "--from");
+    fails(&mut screen, "file.find", r#"{ "outside": true }"#, "--from");
+    fails(&mut screen, "game.export", "{}", "--to");
+
+    let outside = Folder::new("project-shelf");
+    let shelf = outside.0.join("shelf");
+    fs::create_dir_all(shelf.join("props")).unwrap();
+    let sound = folder.0.join("sounds/pickup.wav");
+    fs::copy(&sound, outside.0.join("secret.wav")).unwrap();
+    fs::copy(&sound, shelf.join("props/lamp.wav")).unwrap();
+    screen.outside = Outside {
+        from: vec![shelf.canonicalize().unwrap()],
+        to: None,
+    };
+    let found = done(
+        &mut screen,
+        "file.find",
+        r#"{ "outside": true, "words": "LAMP wav" }"#,
+    );
+    assert_eq!(paths(&found), ["shelf/props/lamp.wav"]);
+    for path in [
+        "shelf/../secret.wav",
+        "secret.wav",
+        "shelf/none.wav",
+        "/etc/hosts",
+    ] {
+        let inputs = format!(r#"{{ "files": ["{path}"] }}"#);
+        assert!(
+            call(&mut screen, "file.bring_in", &inputs).is_err(),
+            "{path}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.0.join("secret.wav"), shelf.join("way.wav")).unwrap();
+        let inputs = r#"{ "files": ["shelf/way.wav"] }"#;
+        fails(&mut screen, "file.bring_in", inputs, "leads out");
+    }
+    fails(
+        &mut screen,
+        "file.bring_in",
+        r#"{ "files": ["shelf/props/lamp.wav"], "into": "../sounds" }"#,
+        "..",
+    );
+    let brought = done(&mut screen, "file.bring_in", bring);
+    assert_eq!(paths(&brought), ["sounds/new/lamp.wav"]);
+    assert!(folder.0.join("sounds/new/lamp.wav").is_file());
+    // Once is enough.
+    let same = done(&mut screen, "file.bring_in", bring);
+    let notes = same.get("notes").and_then(Loose::list).unwrap();
+    let note = notes[0].text().unwrap();
+    assert!(paths(&same).is_empty(), "{same}");
+    assert!(
+        note.contains("is there already as sounds/new/lamp.wav"),
+        "{note}"
+    );
+    // A level can use it at once.
+    let made = r#"{ "name": "Lamp", "sound": { "file": "sounds/new/lamp.wav" } }"#;
+    done(&mut screen, "object.create", made);
+}
+
+#[test]
+fn ready_made_materials_come_with_their_pictures() {
+    let folder = Folder::new("project-ready");
+    let mut screen = open(&folder);
+    let planks = r#"{ "kind": "material", "path": "looks/deck", "ready": "planks" }"#;
+    done(&mut screen, "file.create", planks);
+    assert!(folder.0.join("looks/pictures/planks_color.jpg").is_file());
+    let dark = r#"{ "kind": "material", "path": "looks/dark", "of": "looks/deck.bsmat" }"#;
+    done(&mut screen, "file.create", dark);
+    let text = fs::read_to_string(folder.0.join("looks/dark.bsmat")).unwrap();
+    assert!(text.contains("\"deck.bsmat\""), "{text}");
+    let none = r#"{ "kind": "material", "path": "looks/gold", "ready": "gold" }"#;
+    fails(&mut screen, "file.create", none, "planks: ");
+    assert!(!folder.0.join("looks/gold.bsmat").exists());
+    let effect = r#"{ "kind": "effect", "path": "looks/fire", "ready": "planks" }"#;
+    fails(&mut screen, "file.create", effect, "only a material");
+}
+
+#[test]
+fn a_house_is_made_of_simple_shapes() {
+    let folder = Folder::new("project-house");
+    let mut screen = open(&folder);
+    let house = r#"{ "path": "models/house", "parts": [
+        { "size": [4, 3, 0.3], "at": [0, 1.5, 0], "look": "wall", "bevel": 0.02, "openings": [
+            { "at": [0, 0], "size": [1, 2.1] },
+            { "at": [1.4, 1], "size": [0.8, 1], "arch": true } ] },
+        { "form": "outline", "outline": [[-2.2, 0], [2.2, 0], [0, 1.5]], "size": [1, 1, 0.3],
+          "at": [0, 3, 0], "look": "wall" },
+        { "form": "cylinder", "size": [0.3, 1, 0.3], "at": [1, 4, 0], "narrow": 0.7 },
+        { "size": [0.5, 0.5, 0.5], "at": [0, 5, 0], "narrow": 0, "look": "lamp" } ],
+        "looks": [{ "name": "lamp", "glow": [8, 6, 3] }] }"#;
+    let made = done(&mut screen, "model.make", house);
+    assert_eq!(
+        made.get("path").and_then(Loose::text),
+        Some("models/house.glb")
+    );
+    assert_eq!(numbers(&made, "low"), [-2.2, 0.0, -0.25]);
+    assert_eq!(numbers(&made, "high"), [2.2, 5.25, 0.25]);
+    fails(&mut screen, "model.make", house, "is there already");
+
+    // It can be placed at once, wears what the level says, and stops whoever walks into it.
+    let place = r#"{ "name": "House", "model": { "file": "models/house.glb", "materials": [
+        { "on": "wall", "file": "looks/stones.bsmat" } ] }, "collider": { "shape": "mesh" } }"#;
+    let stones = r#"{ "kind": "material", "path": "looks/stones", "ready": "stones" }"#;
+    done(&mut screen, "file.create", stones);
+    done(&mut screen, "object.create", place);
+    let problems = done(&mut screen, "level.check", "{}");
+    let problems = problems.get("problems").and_then(Loose::list).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let wrong = |part: &str| format!(r#"{{ "path": "models/w", "parts": [{{}}, {part}] }}"#);
+    for (part, why) in [
+        (r#"{ "size": [1, 0, 1] }"#, "part 2: `size`"),
+        (r#"{ "form": "outline" }"#, "part 2: `outline` is missing"),
+        (
+            r#"{ "openings": [{ "at": [0, 0], "size": [2, 0.5] }] }"#,
+            "over the edge",
+        ),
+        (
+            r#"{ "openings": [{ "at": [0, 0], "size": [0.5, 1] }] }"#,
+            "as high as the wall",
+        ),
+        (
+            r#"{ "narrow": 0.5, "openings": [{ "at": [0, 0], "size": [0.1, 0.1] }] }"#,
+            "openings",
+        ),
+        (r#"{ "look": "a", "bevel": -1 }"#, "bevel"),
+    ] {
+        fails(&mut screen, "model.make", &wrong(part), why);
+    }
+    assert!(!folder.0.join("models/w.glb").exists());
+    fails(
+        &mut screen,
+        "model.make",
+        r#"{ "path": "../w", "parts": [{}] }"#,
+        "..",
+    );
+}

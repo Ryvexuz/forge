@@ -117,7 +117,7 @@ fn an_agent_finds_commands_and_changes_the_level_with_them() {
     let level = folder.file("levels/main.bslevel");
     let before = std::fs::read(&level).unwrap();
     let mut talk = Talk::new(&level, false);
-    assert_eq!(talk.tools(), ["commands", "run", "script", "look"]);
+    assert_eq!(talk.tools(), ["commands", "run", "script", "look", "play"]);
 
     let all = talk.works("commands", "{}");
     assert!(all.contains("object.create@1 – "), "{all}");
@@ -218,7 +218,7 @@ fn an_agent_gets_reasons_and_stays_in_the_project() {
 fn an_agent_that_only_looks_changes_nothing() {
     let folder = Folder::new("looks");
     let mut talk = Talk::new(&folder.game(), true);
-    assert_eq!(talk.tools(), ["commands", "run", "look"]);
+    assert_eq!(talk.tools(), ["commands", "run", "look", "play"]);
     let all = talk.works("commands", "{}");
     assert!(
         all.contains("object.list") && !all.contains("object.create"),
@@ -230,6 +230,41 @@ fn an_agent_that_only_looks_changes_nothing() {
         talk.fails("run", &inputs, "cannot be used from here");
     }
     assert!(!talk.server.tools.level.unsaved());
+}
+
+/// Text as an input of a tool.
+fn quoted(text: &str) -> String {
+    line(&JsonValue::String(text.to_owned()))
+}
+
+#[test]
+fn an_agent_plays_what_it_made() {
+    let folder = Folder::new("play");
+    let mut talk = Talk::new(&folder.game(), false);
+    let walks =
+        "show Player\nnote Player x\nhold d\nwait 60\nlet go d\nexpect Player x > noted + 1";
+    let doing = quoted(walks);
+    let doing = format!(r#"{{ "doing": {doing}, "keep": "rehearsals/walk.txt" }}"#);
+    let said = talk.works("play", &doing);
+    assert!(
+        said.contains("steps=60") && said.contains("walk.txt"),
+        "{said}"
+    );
+    let kept = std::fs::read_to_string(folder.game().join("rehearsals/walk.txt")).unwrap();
+    assert_eq!(kept.trim_end(), walks);
+    // What did not go as it should is told and not kept.
+    let lost = r#"{ "doing": "wait 5\nexpect won", "keep": "rehearsals/no.txt" }"#;
+    let said = talk.works("play", lost);
+    assert!(said.contains("ended early: line 2, step 5"), "{said}");
+    assert!(!folder.game().join("rehearsals/no.txt").exists());
+    let out = r#"{ "doing": "wait 5", "keep": "../walk.txt" }"#;
+    talk.fails("play", out, "rehearsals/");
+    let out = r#"{ "doing": "wait 5", "keep": "rehearsals/../../walk.txt" }"#;
+    talk.fails("play", out, "..");
+    let mut looks = Talk::new(&folder.game(), true);
+    looks.works("play", r#"{ "doing": "wait 5" }"#);
+    let out = r#"{ "doing": "wait 5", "keep": "rehearsals/walk.txt" }"#;
+    looks.fails("play", out, "keep");
 }
 
 /// With `STUDIO_PICTURES` set to a folder, the picture is kept there.

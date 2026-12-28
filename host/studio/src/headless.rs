@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use game_editor::commands::{Desk, Step};
 use game_editor::session::Session;
+use game_runtime::world::{Audience, Rehearsed, Source, rehearse_for};
+use game_script::LogLevel;
 use level_screen::{LevelScreen, Stage};
 use live_link::level_document::LevelDocument;
 use reflect::command::{Effect, Loose, Refusal};
@@ -45,6 +47,40 @@ pub struct Headless {
 /// Commands that only look, but take long or have to do with the camera, so that a window does not
 /// have to stand still for them.
 const HERE: [&str; 2] = ["level.play", "level.check"];
+/// These have to do with files outside of the project, which are only open to whoever started this
+/// program with them. The window finds what is new in the project by itself.
+const OUTSIDE: [&str; 3] = ["file.find", "file.bring_in", "game.export"];
+/// Pictures that one rehearsal can show.
+const MOST_PICTURES: usize = 12;
+
+/// What was to be heard and seen in a game that was played by instructions.
+#[derive(Default)]
+pub struct Watched {
+    pub lines: Vec<String>,
+    /// The name that the instructions gave it, and the PNG file.
+    pub pictures: Vec<(String, Vec<u8>)>,
+}
+
+impl Audience for Watched {
+    fn hear(&mut self, level: LogLevel, line: &str) {
+        const MOST: usize = 500;
+        if self.lines.len() < MOST {
+            self.lines.push(match level {
+                LogLevel::Info => line.to_owned(),
+                LogLevel::Warning => format!("warning: {line}"),
+                LogLevel::Error => format!("error: {line}"),
+            });
+        }
+    }
+
+    fn see(&mut self, path: &Path, png: Vec<u8>) -> Result<(), String> {
+        if self.pictures.len() >= MOST_PICTURES {
+            return Err(format!("more than {MOST_PICTURES} pictures at once"));
+        }
+        self.pictures.push((path.display().to_string(), png));
+        Ok(())
+    }
+}
 
 impl Headless {
     /// Opens a level, or the first one of a project folder. A level that is not there yet is a new
@@ -64,6 +100,8 @@ impl Headless {
         screen.session_mut().set_patient(true);
         screen.sound = false;
         screen.show_view_only(true);
+        // Whoever gets pictures wants to see the level. `view.show` brings the icons back.
+        screen.show_marks(false);
         let ctx = Context::default();
         studio_ui::install(&ctx, Theme::Dark);
         let step = screen.session().editor.last_step();
@@ -88,6 +126,7 @@ impl Headless {
         }
         let here = known.effect == Effect::Shows
             || HERE.contains(&known.name.as_str())
+            || OUTSIDE.contains(&known.name.as_str())
             || known.name.starts_with("view.");
         self.join();
         let Some(window) = &mut self.window else {
@@ -161,6 +200,37 @@ impl Headless {
         self.screen.unsaved()
     }
 
+    /// Plays the level by instructions as somebody at the keyboard would, and says how it went. It
+    /// is played as it is now, saved or not.
+    pub fn rehearse(&mut self, instructions: &str) -> (Result<Rehearsed, String>, Watched) {
+        let mut watched = Watched::default();
+        self.join();
+        let done = self.follow().and_then(|()| {
+            let session = self.screen.session_mut();
+            session.read_all();
+            let project = session.to_play()?;
+            rehearse_for(Source::Open(&project), instructions, &mut watched)
+        });
+        (done, watched)
+    }
+
+    /// Takes over what the level in the window is now.
+    fn follow(&mut self) -> Result<(), String> {
+        let Some(window) = &mut self.window else {
+            return Ok(());
+        };
+        match window.follow(&mut self.screen) {
+            Ok(()) => Ok(()),
+            Err(Trouble::Refused(why)) => Err(why.to_string()),
+            Err(Trouble::Gone) => {
+                self.window = None;
+                self.screen.read_again()?;
+                self.empty = None;
+                Ok(())
+            }
+        }
+    }
+
     /// The view of the level as a picture, and why it is less than it should be.
     pub fn picture(&mut self, size: [u32; 2]) -> Result<(Image, Option<String>), String> {
         let mut problem = None;
@@ -178,17 +248,7 @@ impl Headless {
             });
         }
         self.join();
-        if let Some(window) = &mut self.window {
-            match window.follow(&mut self.screen) {
-                Ok(()) => {}
-                Err(Trouble::Refused(why)) => return Err(why.to_string()),
-                Err(Trouble::Gone) => {
-                    self.window = None;
-                    self.screen.read_again()?;
-                    self.empty = None;
-                }
-            }
-        }
+        self.follow()?;
         if !self.screen.session_mut().read_all() {
             problem = Some("Some files of the level are still being read.".to_owned());
         }
