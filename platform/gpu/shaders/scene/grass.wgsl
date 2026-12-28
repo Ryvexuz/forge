@@ -112,13 +112,17 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     var even = vec3<f32>(0.0);
     var lamplight = vec3<f32>(0.0);
     if (!is_flat()) {
-        sun = sunlight_at(root + up * (tall * 0.6));
+        let middle = root + up * (tall * 0.6);
+        sun = sunlight_at(middle);
         even = surrounding_seen(root, up, baked(root, up));
         var walk = lamps_at(root);
         for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
             let ray = local_light(lights[i], root, up, 1.0);
-            lamplight = lamplight
-                + lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
+            if (ray.power > 0.0) {
+                let reach = ray.power * lamplight_at(lights[i], middle);
+                lamplight = lamplight
+                    + lights[i].color.rgb * (reach * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
+            }
         }
     }
     let ambient = pack_bright(even);

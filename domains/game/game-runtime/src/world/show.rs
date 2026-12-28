@@ -48,8 +48,6 @@ const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
 /// How much faster it blows where clouds are.
 const ALOFT: f32 = 2.0;
-/// Radius of a lamp in metres. The format does not have one.
-const LAMP: f32 = 0.05;
 
 /// What there is of a model to draw.
 enum Look {
@@ -119,6 +117,8 @@ pub struct Show {
     /// The project whose compressed pictures the renderer uses.
     root: Option<PathBuf>,
     notes: Vec<String>,
+    /// It has been said that light does not bounce off all of this level.
+    told: bool,
 }
 
 impl Show {
@@ -154,6 +154,7 @@ impl Show {
             self.level = Some(level.clone());
             return Ok(());
         }
+        self.told = false;
         self.lay_ground(level, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
@@ -207,7 +208,7 @@ impl Show {
     /// this user. [`Self::sync`] does this for a game.
     pub fn compress_pictures(&mut self, root: &Path, renderer: &mut SceneRenderer) {
         if self.root.as_deref() != Some(root) {
-            let store = pictures_of(root).with_given(root.join(PACKED_PICTURES));
+            let store = store_of(root);
             renderer.compress_pictures(Some(Arc::new(store)));
             self.root = Some(root.to_path_buf());
         }
@@ -432,6 +433,14 @@ impl Show {
     /// [`Self::set_models`]. Returns whether that goes on, so that the next picture will be another one.
     /// [`Self::sync`] does this for a game.
     pub fn follow_ground(&mut self, eye: Vec3, renderer: &mut SceneRenderer) -> bool {
+        let left_out = renderer.stats().left_out;
+        if left_out > 0 && !self.told {
+            self.told = true;
+            self.notes.push(format!(
+                "the graphics card has no room for {left_out} of the things around here in bounced light, so light \
+                 goes through them: use simpler models or fewer triangles"
+            ));
+        }
         let models = &self.models;
         let model = |name: &str| models.get(name).map(|(model, look)| (model, look.id()));
         let mut budget = UPLOADS;
@@ -476,6 +485,7 @@ impl Show {
         self.puffs.forget();
         self.marks.forget();
         self.wardrobe.forget();
+        self.told = false;
     }
 
     /// What is in the level but not in the picture.
@@ -550,7 +560,7 @@ impl Show {
                 position: light.position.to_array(),
                 color,
                 range,
-                radius: LAMP,
+                radius: 0.5 * light.size,
                 shadow: light.shadows,
                 cone,
                 ..PointLight::default()
@@ -620,6 +630,11 @@ impl Show {
 /// one, such as the pieces it broke into, is one model.
 const fn key_of(entity: EntityId) -> u64 {
     entity.wrapping_add(1)
+}
+
+/// The same for a game, which may have brought some along.
+pub(super) fn store_of(root: &Path) -> Store {
+    pictures_of(root).with_given(root.join(PACKED_PICTURES))
 }
 
 /// The compressed pictures of the project at `root`, which are made when somebody asks for them.

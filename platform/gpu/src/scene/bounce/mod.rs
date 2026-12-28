@@ -8,7 +8,7 @@
 mod shape;
 mod tree;
 
-pub(super) use shape::{Shape, mean, whole};
+pub(super) use shape::{Body, Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
 use super::pipelines::{HDR, Sampling, layout, source};
@@ -77,6 +77,8 @@ struct Thing {
 pub(super) struct Placed<'a> {
     pub shape: &'a Arc<Shape>,
     pub transform: Rows,
+    /// Where the lamps for what glows on it are, if it moves a little.
+    pub lamps: Option<Rows>,
     pub tint: Vec3,
     pub glow: Vec3,
 }
@@ -100,6 +102,8 @@ pub(super) struct Setting<'a> {
 pub(super) struct Rule {
     pub grids: [[f32; 4]; GRIDS],
     pub bounced: [f32; 4],
+    /// How many things light goes through because the card has no room for them.
+    pub left_out: u32,
 }
 
 /// What a probe is known to have.
@@ -742,9 +746,10 @@ impl Bounce {
         &self,
         device: &wgpu::Device,
         size: wgpu::Extent3d,
-        distance: &wgpu::TextureView,
+        [distance, open]: [&wgpu::TextureView; 2],
+        figures: &wgpu::Buffer,
     ) -> Option<Nearby> {
-        let layout = &self.works.as_ref()?.near_layout;
+        let works = self.works.as_ref()?;
         let views = ["light nearby", "lean nearby"].map(|label| {
             let picture = device.create_texture(&wgpu::TextureDescriptor {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
@@ -753,15 +758,18 @@ impl Bounce {
             picture.create_view(&Default::default())
         });
         let [light, lean] = &views;
-        let from = [distance, light, lean].map(wgpu::BindingResource::TextureView);
+        let [distance, light, lean, open] =
+            [distance, light, lean, open].map(wgpu::BindingResource::TextureView);
+        let figures = figures.as_entire_binding();
+        let from = [distance, light, lean, open, figures];
         Some(Nearby {
-            from: bind(device, "light nearby", layout, &from),
+            from: bind(device, "light nearby", &works.near_layout, &from),
             groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
             views,
         })
     }
 
-    /// Fills that. The distances must be there.
+    /// Fills that. The distances must be there, and how open places are to the light around if anybody asks.
     pub(super) fn gather(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -818,7 +826,12 @@ impl Works {
             format: HDR,
             view_dimension: wgpu::TextureViewDimension::D2,
         };
-        let near_layout = layout(device, "light nearby", compute, &[plain, flat, flat]);
+        let near_layout = layout(
+            device,
+            "light nearby",
+            compute,
+            &[plain, flat, flat, plain, uniform],
+        );
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
@@ -939,6 +952,7 @@ impl Works {
             .filter(|(away, ..)| *away < far)
             .collect();
         near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+        let mut left_out = near.len().saturating_sub(THINGS);
         near.truncate(THINGS);
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
@@ -947,6 +961,7 @@ impl Works {
         let mut rows = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
+            left_out += usize::from(kept.is_none());
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
                 continue;
             };
@@ -1063,6 +1078,7 @@ impl Works {
                 [x, y, z, SPACING[i]]
             }),
             bounced: [environment.bounce.max(1e-3), 0.0, 0.0, 0.0],
+            left_out: left_out as u32,
         }
     }
 

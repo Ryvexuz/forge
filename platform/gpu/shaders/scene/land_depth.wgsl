@@ -16,7 +16,5 @@ fn vs_depth(@builtin(vertex_index) index: u32, @location(0) node: vec3<u32>)
 @vertex
 fn vs_shadow(@builtin(vertex_index) index: u32, @location(0) node: vec3<u32>)
     -> @builtin(position) vec4<f32> {
-    let at = caster.light * vec4<f32>(corner_of(node, index), 1.0);
-    // As in shadow.wgsl.
-    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
+    return on_map(caster.light, corner_of(node, index));
 }

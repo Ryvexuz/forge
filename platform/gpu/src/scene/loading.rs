@@ -872,7 +872,8 @@ impl ModelLoader {
         } else if size > limits.max_storage_buffer_binding_size {
             cut = None;
         }
-        let traced = super::bounce::Shape::of_model(model, &triangles, &levels).map(Arc::new);
+        let traced = super::bounce::Body::of_model(model, &triangles, &levels).map(Arc::new);
+        let rods = super::figures::rods(model);
         let read = if cut.is_some() {
             Usage::STORAGE
         } else {
@@ -914,6 +915,7 @@ impl ModelLoader {
                 parts: model.parts.clone(),
                 levels,
                 traced,
+                rods,
                 materials,
                 pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),
@@ -1550,6 +1552,11 @@ fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
             };
             let way = model.samplers[map.index];
             let exact = way.nearest_mag || way.nearest_min;
+            // There they have how it answers light, in four numbers. See impostor.rs.
+            let kind = match kind {
+                Kind::Single if model.flat => Kind::Numbers,
+                _ => kind,
+            };
             let known = out
                 .entry((image, kind == Kind::Color))
                 .or_insert((kind, exact));

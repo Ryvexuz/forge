@@ -209,6 +209,7 @@ impl Layouts {
                 depth(D2, false),
                 depth(D2, several),
                 plain(several),
+                storage,
             ]
         };
         Self {
@@ -272,11 +273,14 @@ impl Layouts {
                 self::layout(device, "nearest", wgpu::ShaderStages::COMPUTE, &types)
             },
             occlusion: {
-                let types = [uniform, texture(float(false), D2, false), storage, storage];
-                layout("occlusion", &types)
+                let distances = texture(float(false), D2, false);
+                layout(
+                    "occlusion",
+                    &[uniform, distances, storage, storage, uniform],
+                )
             },
             blur: layout("blur", &[image(D2)]),
-            resolve: both("resolve", &|several| vec![plain(several), uniform]),
+            resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
@@ -675,6 +679,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "stored.wgsl",
             "lens.wgsl",
             "fullscreen.wgsl",
+            "light_scale.wgsl",
             "average.wgsl",
             "veil.wgsl",
             "veiled.wgsl"
@@ -694,6 +699,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "globals.wgsl",
             "land.wgsl",
             "depth_grid.wgsl",
+            "cast.wgsl",
             "land_depth.wgsl"
         ),
     ),
@@ -702,11 +708,12 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
         wgsl!(
             "globals.wgsl",
             "wide.wgsl",
+            "cast.wgsl",
             "land_depth.wgsl",
             "depth_wide.wgsl"
         ),
     ),
-    ("shadow", wgsl!("shadow.wgsl")),
+    ("shadow", wgsl!("cast.wgsl", "shadow.wgsl")),
     (
         "distance",
         wgsl!(
@@ -723,6 +730,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "lens.wgsl",
             "fullscreen.wgsl",
             "lamps.wgsl",
+            "figures.wgsl",
             "occlusion.wgsl"
         ),
     ),
@@ -734,6 +742,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "globals.wgsl",
             "stored.wgsl",
             "fullscreen.wgsl",
+            "light_scale.wgsl",
             "average.wgsl",
             "resolve.wgsl"
         ),
@@ -777,6 +786,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "lens.wgsl",
             "material.wgsl",
             "sway.wgsl",
+            "cast.wgsl",
             "cutout.wgsl"
         ),
     ),
@@ -823,6 +833,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
+            "figures.wgsl",
             "nearby.wgsl"
         ),
     ),
@@ -843,7 +854,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                     "relief.wgsl",
                     "graph.wgsl"
                 ),
-                wgsl!("way.wgsl", "graph_depth.wgsl"),
+                wgsl!("way.wgsl", "cast.wgsl", "graph_depth.wgsl"),
             ]
         };
     }

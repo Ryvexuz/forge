@@ -3,6 +3,7 @@
 use super::bounce::Placed;
 use super::light::View;
 use super::{Panel, PointLight, Rows, Vec3, cross, dot, lamps, sub, unit};
+use std::collections::VecDeque;
 
 /// Something is small when one of its sides is no longer than this, in metres. What is larger the probes find.
 const SMALL: f32 = 2.5;
@@ -11,8 +12,14 @@ const THICK: f32 = 0.9;
 /// A panel is split when it is longer than this, as all of its light has to come from close to its middle for
 /// shadows and for the range to be right.
 const LONG: f32 = 4.0;
-/// Panels for one model.
+/// Panels for what glows in one place.
 const MOST: usize = 12;
+/// A place is no smaller than this, in metres: what glows in it may have to share panels.
+const PLACE: f32 = 2.5;
+/// Panels for one model, from which on its places stay as large as they are.
+const MOST_IN_ALL: usize = 1024;
+/// With more triangles than this something large is taken apart before anyone looks for panels in it.
+const MANY: usize = 20_000;
 /// How much of a panel has to glow, unless there are no more panels.
 const FULL: f32 = 0.6;
 /// What gives less light than this one metre away is not worth a lamp.
@@ -138,7 +145,9 @@ impl Group {
     /// It would be better as two.
     fn loose(&self, longest: f32) -> bool {
         let [w, h] = self.sides();
-        self.full < FULL || w.max(h) > longest
+        // Rays find what is this large and glows on a good part of it, such as a front with all its windows lit.
+        let wall = longest.is_finite() && w.min(h) > 2.0 * SMALL && self.full > 0.5 * FULL;
+        !wall && (self.full < FULL || w.max(h) > longest)
     }
 
     /// Cuts it in two where the boxes around both get smallest.
@@ -193,6 +202,67 @@ fn held(spot: &Spot, axes: &[Vec3; 3]) -> Box3 {
     })
 }
 
+/// The two sides of a place, cut in the middle or beside it where most room is between what glows. `None` when it
+/// is small.
+fn halved(spots: &[Spot], all: &[usize]) -> Option<[Vec<usize>; 2]> {
+    const AXES: [Vec3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut boxes: Vec<(usize, Box3)> = (all.iter())
+        .map(|i| (*i, held(&spots[*i], &AXES)))
+        .collect();
+    let (low, high) = boxes.iter().fold(EMPTY, |b, (_, own)| joined(b, *own));
+    let axis = (0..3).max_by(|a, b| (high[*a] - low[*a]).total_cmp(&(high[*b] - low[*b])))?;
+    if high[axis] - low[axis] <= PLACE || boxes.len() < 2 {
+        return None;
+    }
+    let middle = |b: &Box3| b.0[axis] + b.1[axis];
+    boxes.sort_by(|(_, a), (_, b)| middle(a).total_cmp(&middle(b)));
+    let mut before = f32::NEG_INFINITY;
+    let mut best = (f32::NEG_INFINITY, 1);
+    let inner = boxes.len() / 4..=boxes.len() - boxes.len() / 4;
+    for (i, (_, own)) in boxes.iter().enumerate() {
+        let gap = own.0[axis] - before;
+        if i > 0 && inner.contains(&i) && gap > best.0 {
+            best = (gap, i);
+        }
+        before = before.max(own.1[axis]);
+    }
+    let (one, other) = boxes.split_at(best.1);
+    Some([one, other].map(|part| part.iter().map(|(i, _)| *i).collect()))
+}
+
+/// Finds up to twelve flat groups among some of the triangles, and whether more would be no better.
+fn grouped(spots: &[Spot], normals: &[Vec3], all: &[usize], long: f32) -> (Vec<Group>, bool) {
+    let mut ways: [Vec<usize>; 6] = Default::default();
+    for i in all {
+        let normal = normals[*i];
+        let axis = (0..3).max_by(|a, b| normal[*a].abs().total_cmp(&normal[*b].abs()));
+        let axis = axis.unwrap_or(0);
+        ways[2 * axis + usize::from(normal[axis] < 0.0)].push(*i);
+    }
+    let mut groups: Vec<Group> = (ways.into_iter())
+        .filter(|all| !all.is_empty())
+        .map(|all| Group::new(spots, normals, all))
+        .collect();
+    loop {
+        let waste = |g: &Group| g.power * (1.0 - g.full.min(1.0) + 1e-3);
+        let next = (0..groups.len())
+            .filter(|i| !groups[*i].done && groups[*i].loose(long))
+            .max_by(|a, b| waste(&groups[*a]).total_cmp(&waste(&groups[*b])));
+        let Some(next) = next else {
+            return (groups, true);
+        };
+        if groups.len() >= MOST {
+            return (groups, false);
+        }
+        let Some(two) = groups[next].split(spots, long) else {
+            groups[next].done = true;
+            continue;
+        };
+        groups.swap_remove(next);
+        groups.extend(two.map(|all| Group::new(spots, normals, all)));
+    }
+}
+
 /// Panels that glow as these triangles do.
 #[derive(Default)]
 pub(super) struct Panels {
@@ -217,30 +287,26 @@ pub(super) fn patches(spots: &[Spot], own_size: bool) -> Panels {
              }| cross(sub(*b, *a), sub(*c, *a)),
         )
         .collect();
-    let mut ways: [Vec<usize>; 6] = Default::default();
-    for (i, (spot, normal)) in spots.iter().zip(&normals).enumerate() {
-        if brightness(spot.light) > 0.0 && length(*normal) > 0.0 {
-            let axis = (0..3).max_by(|a, b| normal[*a].abs().total_cmp(&normal[*b].abs()));
-            let axis = axis.unwrap_or(0);
-            ways[2 * axis + usize::from(normal[axis] < 0.0)].push(i);
-        }
-    }
-    let mut groups: Vec<Group> = (ways.into_iter())
-        .filter(|all| !all.is_empty())
-        .map(|all| Group::new(spots, &normals, all))
-        .collect();
-    while groups.len() < MOST {
-        let waste = |g: &Group| g.power * (1.0 - g.full.min(1.0) + 1e-3);
-        let next = (0..groups.len())
-            .filter(|i| !groups[*i].done && groups[*i].loose(long))
-            .max_by(|a, b| waste(&groups[*a]).total_cmp(&waste(&groups[*b])));
-        let Some(next) = next else { break };
-        let Some(two) = groups[next].split(spots, long) else {
-            groups[next].done = true;
-            continue;
+    let shine = |i: &usize| brightness(spots[*i].light) > 0.0 && length(normals[*i]) > 0.0;
+    let mut groups: Vec<Group> = Vec::new();
+    // Twelve panels are few for a street with all of its lanterns. Where they do not do, each half of the place
+    // gets as many.
+    let mut open = VecDeque::from([(0..spots.len()).filter(shine).collect::<Vec<_>>()]);
+    while let Some(here) = open.pop_front() {
+        let halves = if own_size && groups.len() + open.len() * MOST < MOST_IN_ALL {
+            halved(spots, &here)
+        } else {
+            None
         };
-        groups.swap_remove(next);
-        groups.extend(two.map(|all| Group::new(spots, &normals, all)));
+        if let (Some(halves), true) = (&halves, here.len() > MANY) {
+            open.extend(halves.clone());
+            continue;
+        }
+        let (found, enough) = grouped(spots, &normals, &here, long);
+        match halves {
+            Some(halves) if !enough => open.extend(halves),
+            _ => groups.extend(found),
+        }
     }
 
     for group in groups {
@@ -395,7 +461,7 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
     for thing in things {
         let lamps = |all: &[Patch], shade: Vec3| -> Vec<PointLight> {
             all.iter()
-                .map(|p| p.lamp(&thing.transform, shade))
+                .map(|p| p.lamp(thing.lamps.as_ref().unwrap_or(&thing.transform), shade))
                 .collect()
         };
         out.extend(lamps(&thing.shape.glows, [1.0; 3]));
@@ -405,8 +471,9 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
         }
         let whole = lamps(thing.shape.evenly(), thing.glow);
         let small = |l: &PointLight| {
+            // Balls always are.
             let sides = l.panel.map(|p| length(p.across).min(length(p.along)));
-            sides.is_some_and(|side| 2.0 * side <= SMALL)
+            sides.is_none_or(|side| 2.0 * side <= SMALL)
         };
         if !whole.is_empty() && whole.iter().all(small) {
             thing.glow = [0.0; 3];
@@ -535,6 +602,36 @@ mod tests {
             // On average something convex shows a quarter of its surface.
             assert!((lamp.color[0] / 0.24 - 1.0).abs() < 1e-3, "{lamp:?}");
         }
+    }
+
+    #[test]
+    fn a_street_in_one_model_has_a_lamp_for_each_lantern() {
+        // Forty panes at two heights along two hundred metres.
+        let spots: Vec<Spot> = (0..40)
+            .flat_map(|i| {
+                let center = [5.0 * i as f32, 3.0 + (i % 2) as f32, (i % 3) as f32];
+                sheet(center, [0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [8.0, 5.0, 2.0])
+            })
+            .collect();
+        let panels = patches(&spots, true);
+        assert_eq!(panels.all.len(), 40);
+        assert!(panels.covered.iter().all(|c| *c));
+        for panel in &panels.all {
+            assert!((panel.light[0] - 8.0).abs() < 1e-3, "{panel:?}");
+        }
+        // As a whole it may have any size, and gets no more than before.
+        assert!(patches(&spots, false).all.len() <= MOST);
+    }
+
+    #[test]
+    fn a_wall_of_many_parts_is_left_to_the_probes() {
+        let part = |i: usize| {
+            let center = [(i % 40) as f32 + 0.5, (i / 40) as f32 + 0.5, 0.0];
+            sheet(center, [0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [1.0; 3])
+        };
+        let spots: Vec<Spot> = (0..40 * 20).flat_map(part).collect();
+        let panels = patches(&spots, true);
+        assert!(panels.all.is_empty() && panels.covered.iter().all(|c| !c));
     }
 
     #[test]

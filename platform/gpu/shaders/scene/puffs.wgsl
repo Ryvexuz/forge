@@ -61,9 +61,11 @@ fn around(out: ptr<function, PuffOut>, pos: vec3<f32>, right: vec3<f32>, up: vec
     var lamps = vec3<f32>(0.0);
     var walk = lamps_at(pos);
     for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
-        // Half of what a surface that faces it would get.
-        lamps = lamps + lights[i].color.rgb
-            * (local_light(lights[i], pos, toward, 1.0).power * 0.5 / PI);
+        let power = local_light(lights[i], pos, toward, 1.0).power;
+        if (power > 0.0) {
+            // Half of what a surface that faces it would get.
+            lamps = lamps + lights[i].color.rgb * (power * lamplight_at(lights[i], pos) * 0.5 / PI);
+        }
     }
     let up_there = vec3<f32>(0.0, 1.0, 0.0);
     let open = Indirect(vec3<f32>(0.0), 1.0);

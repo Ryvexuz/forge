@@ -21,5 +21,5 @@ its name; the leaves were taken from the 2K JPG packs and all else from the 1K o
 `take_scans.py` cuts the leaves out one by one, lays a part of the shade in the gaps over the colours and makes
 everything smaller. It is only needed again for other scans.
 
-The rest is our own and comes out of numbers: the shapes of all plants and stones, the ferns and the flowers from
+The rest is our own and comes out of numbers: the shapes of all plants, stones, twigs and fallen leaves, the ferns and the flowers from
 `make_plants.py`, the mushroom, the ground and the level from `make_wood.py`.

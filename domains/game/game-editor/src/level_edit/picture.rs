@@ -104,6 +104,7 @@ fn shown_light(entity: u64, light: &Light, at: DTransform) -> ShownLight {
         position: at.translation.into(),
         direction: at.rotation.rotate_vec(-DVec3::Z).into(),
         color: Vec3::from_array(light.color) * light.intensity,
+        size: light.size,
         shadows: light.shadows,
     }
 }

@@ -33,6 +33,7 @@ use super::screen::{Choice, Used};
 use super::sound::SoundCommand;
 use super::state::{Moment, STEP, Setup, World};
 use super::stream::start_scripts;
+use super::walk::Tiles;
 
 /// Steps one frame may catch up on. A computer that is slower than that plays in slow motion.
 const MAX_STEPS: u32 = 8;
@@ -189,6 +190,7 @@ impl Game {
             pool,
             meet: Meet::new(doors),
             spoken,
+            tiles: Tiles::of(&project.root),
         };
         let (world, scripts) = World::new(level.clone(), setup)?;
         let mut game = Self {

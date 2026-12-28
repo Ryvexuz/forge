@@ -2,6 +2,7 @@
 @group(0) @binding(1) var distances: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read> lights: array<Light>;
 @group(0) @binding(3) var<storage, read> cells: array<u32>;
+@group(0) @binding(4) var<uniform> figures: Figures;
 
 // How far around corners and gaps count, in metres. Bounced light knows of what is further away.
 const RADIUS: f32 = 1.5;
@@ -129,8 +130,8 @@ fn sun_open(p: vec3<f32>, n: vec3<f32>, turn: f32) -> f32 {
     return way_open(p, n, sun, min(0.25 + 0.02 * looks_away(p.z), 1.5), turn);
 }
 
-// How much of the light of lamps without shadow maps gets past what is close to a surface. Only the way to the
-// brightest there is looked at, so the more of them are alike the less one sees of it.
+// How much of the light of lamps without shadow maps gets past figures and what is close to a surface. For the
+// latter only the way to the brightest there is looked at, so the more of them are alike the less one sees of it.
 fn lamps_open(p: vec3<f32>, n: vec3<f32>, turn: vec2<f32>) -> f32 {
     let far = looks_away(p.z);
     if (g.cells.z == 0.0 || far > 60.0) {
@@ -138,8 +139,11 @@ fn lamps_open(p: vec3<f32>, n: vec3<f32>, turn: vec2<f32>) -> f32 {
     }
     let pos = g.eye.xyz + normalize(g.right.xyz) * p.x + normalize(g.up.xyz) * p.y + g.forward.xyz * p.z;
     let face = normalize(g.right.xyz) * n.x + normalize(g.up.xyz) * n.y + g.forward.xyz * n.z;
+    let around = figures_at(pos);
     var sum = 0.0;
+    var left = 0.0;
     var most = 0.0;
+    var past = 1.0;
     var way = vec4<f32>(0.0);
     var walk = lamps_at(pos);
     for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
@@ -162,9 +166,16 @@ fn lamps_open(p: vec3<f32>, n: vec3<f32>, turn: vec2<f32>) -> f32 {
         let light = max(color.r, max(color.g, color.b)) * cone * cone * (1.0 - x * x) * (1.0 - x * x)
             * dot(l, face) / max(dist2, size.x * size.x);
         if (size.y < 0.0) {
+            var open = 1.0;
+            // A shadow in little of the light does not show.
+            if (around != 0u && light > 0.06 * sum) {
+                open = lamp_past_figures(around, pos, face, d, size.x);
+            }
             sum = sum + light;
+            left = left + light * open;
             if (light > most) {
                 most = light;
+                past = open;
                 way = vec4<f32>(d, size.x);
             }
         }
@@ -180,10 +191,10 @@ fn lamps_open(p: vec3<f32>, n: vec3<f32>, turn: vec2<f32>) -> f32 {
     let aim = way.xyz + (side * cos(angle) + cross(dir, side) * sin(angle)) * (way.w * sqrt(turn.x));
     let long = min(0.6 + 0.04 * far, dist - way.w);
     if (long <= 0.0) {
-        return 1.0;
+        return left / sum;
     }
     let open = way_open(p, n, to_view(normalize(aim)), long, turn.x);
-    return 1.0 - most / sum * (1.0 - open);
+    return max(left - most * max(past - open, 0.0), 0.0) / sum;
 }
 
 // For one pixel in four. Red is the open share of the hemisphere, green the distance it belongs to, and the

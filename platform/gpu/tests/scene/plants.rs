@@ -2,8 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Placed, Press, Quality, Rows, Smoothing,
-    Stand, StandCopy, StandLevel, StandPatch,
+    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Particle, ParticleBatch, ParticleLook,
+    Placed, Press, Quality, Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -184,6 +184,9 @@ fn a_flat_picture_stands_in_for_a_model_from_every_side() {
     let flat = renderer.add_model(&model.impostor()).unwrap();
     // Turned, so that the side has to be chosen as the tree has it.
     let patch = StandPatch::new(&[copy(put([5.0, 1.0, -2.0], 1.1, 1.5))], model.bounds()).unwrap();
+    // The flat one knows how its parts keep the sky from each other.
+    let mut light = day();
+    light.post.occlusion = 1.0;
     let mut worst = (0.0_f32, 0.0_f32);
     for i in 0..12 {
         let around = i as f32 * 0.55;
@@ -203,7 +206,7 @@ fn a_flat_picture_stands_in_for_a_model_from_every_side() {
                     fov_y: 0.13,
                     ..looking(eye, middle)
                 },
-                day(),
+                light,
             )
         };
         let mut take = |levels: &[StandLevel], flat| {
@@ -227,6 +230,97 @@ fn a_flat_picture_stands_in_for_a_model_from_every_side() {
         assert!(shade < 16.0, "side {i}: {real:?} and {pretended:?}");
     }
     println!("at most {worst:?} apart");
+}
+
+/// A ball full of leaves that face any way.
+fn crown() -> Model {
+    let mut mesh = Mesh::default();
+    let mut dice = 7_u32;
+    let mut roll = || {
+        dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (dice >> 8) as f32 / (1 << 23) as f32 - 1.0
+    };
+    while mesh.vertices.len() < 4 * 1200 {
+        let [middle, across, other] = [(); 3].map(|()| [roll(), roll(), roll()]);
+        if dot(middle, middle) > 1.0 || dot(across, across) > 1.0 || dot(other, other) > 1.0 {
+            continue;
+        }
+        let across = unit(across);
+        let lean = dot(across, other);
+        let along = unit(std::array::from_fn(|k| other[k] - across[k] * lean));
+        let normal = [
+            across[1] * along[2] - across[2] * along[1],
+            across[2] * along[0] - across[0] * along[2],
+            across[0] * along[1] - across[1] * along[0],
+        ];
+        let first = mesh.vertices.len() as u32;
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let at = |k: usize| middle[k] + 0.07 * (across[k] * a + along[k] * b);
+            let corner = Vertex::new(std::array::from_fn(at), normal);
+            mesh.vertices.push(corner);
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|n| first + n));
+    }
+    let green = factors([0.12, 0.3, 0.05], 0.0, 0.8);
+    let leaf = r#""extensions":{"KHR_materials_diffuse_transmission":{
+        "diffuseTransmissionFactor":0.4,"diffuseTransmissionColorFactor":[0.2,0.4,0.05]}}"#;
+    let of = format!(
+        r#"{{"alphaMode":"MASK","doubleSided":true,{leaf},{}"#,
+        &green[1..]
+    );
+    File::new(&mesh, &of).read()
+}
+
+/// Leaves shade each other, and those that are smaller than a pixel still face any way.
+#[test]
+fn a_flat_crown_is_as_bright_as_its_leaves() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = crown();
+    let renderer = scene.renderer_mut();
+    let id = renderer.add_model(&model).unwrap();
+    let flat = renderer.add_model(&model.impostor()).unwrap();
+    let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, 1.0))], model.bounds()).unwrap();
+    // With the sun behind the eye, beside it and in front of it, and without.
+    let sun = |turn: f32| Environment {
+        sun: super::sunny(unit([turn.sin(), 0.8, turn.cos()]), 3.0).sun,
+        ..dark()
+    };
+    let lights = [sun(0.4), sun(1.6), sun(2.8), uniform(0.6)];
+    for (i, mut env) in lights.into_iter().enumerate() {
+        env.post.occlusion = 1.0;
+        env.sun.shadow_distance = 8.0;
+        let mut take = |away: f32, levels: &[StandLevel], flat| {
+            let stands = [stand(&patch, levels, flat)];
+            let camera = looking([0.0, 0.1 * away, away], [0.0; 3]);
+            let frame = Frame {
+                backdrop: Backdrop::Clear,
+                stands: &stands,
+                ..Frame::new(
+                    Camera {
+                        fov_y: 2.4 / away,
+                        ..camera
+                    },
+                    env,
+                )
+            };
+            // From further away lit and dark leaves become one as light, not as what a screen is told.
+            let image = shot(&mut scene, &frame);
+            let (mut count, mut sum) = (0.0, 0.0);
+            for (x, y) in (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))) {
+                let share = f32::from(cover(&image, x, y)) / 255.0;
+                count += share;
+                sum += (f32::from(image.pixel(x, y)[1]) / 255.0).powf(2.2) * share;
+            }
+            (sum / count).powf(1.0 / 2.2) * 255.0
+        };
+        let real = take(4.0, &always(id), None);
+        let near = take(20.0, &never(id), Some(flat));
+        let far = take(100.0, &never(id), Some(flat));
+        println!("light {i}: {real} for the leaves, {near} and {far} flat");
+        assert!((near - real).abs() < 10.0, "{near} instead of {real}");
+        assert!((far - near).abs() < 3.0, "{far} from further away");
+    }
 }
 
 #[test]
@@ -362,6 +456,59 @@ fn leaves_on_cards_fade_before_they_are_seen_from_the_side() {
         let side = seen(model, sway, 6.0);
         assert!(side > 100.0, "{side}");
     }
+}
+
+/// Needles that are much smaller than a pixel: neither do they grow together to a sheet, nor do they vanish.
+#[test]
+fn leaves_too_small_to_see_cover_their_share() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    // Squares of two by two texels, of which so many are there, 64 times along each side.
+    let paint = |there: usize, through: f32| {
+        let of = format!(
+            r#"{{"alphaMode":"MASK","alphaCutoff":0.4,"doubleSided":true,
+            "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"metallicFactor":0}},
+            "extensions":{{"KHR_materials_diffuse_transmission":{{"diffuseTransmissionFactor":{through:?}}}}}}}"#
+        );
+        let mut sheet = File::new(&plane(1.0), &of);
+        let corners = plane(1.0).vertices;
+        sheet.attributes.clear();
+        sheet.attribute("POSITION", corners.iter().map(|v| v.position));
+        sheet.attribute("NORMAL", corners.iter().map(|v| v.normal));
+        sheet.attribute("TEXCOORD_0", corners.iter().map(|v| v.uv.map(|c| c * 64.0)));
+        let texels = [0, 1, 2, 3].map(|i| [90, 160, 60, 255 * u8::from(i < there)]);
+        sheet.image(2, &texels, 9729);
+        sheet.read()
+    };
+    // From as far up as one of the flat pictures shows it. The flat ones stand in for it with `far`.
+    let mut seen = |model: &Model, far: bool| {
+        let renderer = scene.renderer_mut();
+        let id = renderer.add_model(model).unwrap();
+        let flat = far.then(|| renderer.add_model(&model.impostor()).unwrap());
+        let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, 1.0))], model.bounds()).unwrap();
+        let levels = if far { never(id) } else { always(id) };
+        let (up, back) = 66_f32.to_radians().sin_cos();
+        let frame = Frame {
+            stands: &[stand(&patch, &levels, flat)],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 6.0 * up, 6.0 * back], [0.0; 3]), day())
+        };
+        covered(&shot(&mut scene, &frame)).0
+    };
+    let whole = [false, true].map(|far| seen(&paint(4, 0.5), far));
+    for there in 1..4 {
+        let wanted = there as f32 / 4.0;
+        for far in [false, true] {
+            let share = seen(&paint(there, 0.5), far) / whole[usize::from(far)];
+            assert!(
+                (share - wanted).abs() < 0.06,
+                "{share} instead of {wanted}, far: {far}"
+            );
+        }
+    }
+    // Other materials end where they say.
+    assert_eq!(seen(&paint(1, 0.0), false), 0.0);
+    assert!((seen(&paint(2, 0.0), false) / whole[0] - 1.0).abs() < 0.01);
 }
 
 #[test]
@@ -561,6 +708,77 @@ fn lamps_throw_shadows_of_plants() {
     let shaded = dark(&[stand(&patch, &levels, None)]);
     assert!(shaded < bare * 0.6, "{shaded} of {bare}");
     assert_eq!(dark(&[]), bare);
+}
+
+/// What stands in the shadow of a roof gets nothing from the lamp above it, and what stands beside it all.
+#[test]
+fn grass_and_smoke_lie_in_the_shadow_of_lamps() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![Mesh::cuboid([4.0, 0.2, 10.0])],
+        materials: vec![grey(0.0, 1.0)],
+        instances: vec![Instance::at(0, 0, [4.0, 4.0, 0.0])],
+        ..World::default()
+    });
+    let blades: Vec<Blade> = (0..80 * 80)
+        .map(|i| Blade {
+            root: [
+                (i % 80) as f32 * 0.1 - 4.0,
+                0.0,
+                (i / 80) as f32 * 0.1 - 4.0,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.1,
+            color: [0.6; 3],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 1.0).unwrap();
+    let puffs = [-2.5, 3.0].map(|x| Particle {
+        position: [x, 1.0, 0.0],
+        size: 2.0,
+        ..Particle::default()
+    });
+    let smoke = ParticleBatch {
+        look: ParticleLook {
+            lit: 1.0,
+            ..ParticleLook::default()
+        },
+        particles: &puffs,
+        bounds: ([0.0; 3], 8.0),
+    };
+    let camera = looking([0.0, 3.0, 9.0], [0.0, 0.5, 0.0]);
+    for (meadows, particles) in [(&[&meadow][..], &[][..]), (&[][..], &[smoke][..])] {
+        let mut sides = |shadow| {
+            let lights = [PointLight {
+                position: [0.0, 8.0, 0.0],
+                color: [60.0; 3],
+                range: 30.0,
+                shadow,
+                ..PointLight::default()
+            }];
+            let frame = Frame {
+                meadows,
+                particles,
+                lights: &lights,
+                backdrop: Backdrop::Clear,
+                ..Frame::new(camera, dark_sky())
+            };
+            // The maps of lamps take turns.
+            shot(&mut scene, &frame);
+            let image = shot(&mut scene, &frame);
+            // Left and right of the middle, without a strip where the shadow begins.
+            [8..64, 96..152].map(|x| mean(&image, x, 60..110)[1])
+        };
+        let (free, kept) = (sides(false), sides(true));
+        println!("without shadows {free:?}, with them {kept:?}");
+        assert!(free[0] > 20.0 && free[1] > 20.0, "{free:?}");
+        assert!(
+            (kept[0] - free[0]).abs() < 0.02 * free[0],
+            "{free:?} {kept:?}"
+        );
+        assert!(kept[1] < 1.0, "{free:?} {kept:?}");
+    }
 }
 
 fn dark_sky() -> Environment {

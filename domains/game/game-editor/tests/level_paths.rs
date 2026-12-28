@@ -445,6 +445,7 @@ fn roads_and_rows_show_and_a_click_on_them_takes_the_path() {
             kind: live_link::level_document::LightKind::Point { range: 5.0 },
             color: [1.0; 3],
             intensity: 2.0,
+            size: live_link::level_document::Light::SIZE,
             shadows: false,
         }),
         ..Components::default()

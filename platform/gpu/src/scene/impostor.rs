@@ -1,8 +1,8 @@
 //! Flat pictures of a model that stand in for it far away.
 //!
-//! The model is drawn from many sides into one picture, with its colours and the directions of its
-//! surfaces, so that light falls on the flat picture as on the model. All of it happens on the
-//! processor, away from the renderer.
+//! The model is drawn from many sides into one picture, with its colours, the directions of its
+//! surfaces and how much of the light from each way they send on, so that the flat picture is lit
+//! as the model. All of it happens on the processor, away from the renderer.
 use super::decoded::PictureFile;
 use super::model::{
     Geometry, IDENTITY, Image, Model, PackedLook, Part, moved, pack_direction, pack_tangent,
@@ -14,7 +14,7 @@ use scene::gltf::{GlbAlphaMode, GlbDiffuseTransmission, GlbMaterial, GlbSampler,
 use std::sync::{Arc, OnceLock};
 
 /// Raise this when the same model gets other pictures than before.
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
 /// Sides that a model is drawn from: around it, and from how far up, in degrees.
 pub(super) const AROUND: usize = 16;
 pub(super) const UP: [f32; 3] = [4.0, 34.0, 66.0];
@@ -23,8 +23,12 @@ pub(super) const SIDES: usize = AROUND * UP.len();
 pub(super) const CELL: usize = 128;
 /// Each pixel is made of so many by so many.
 const FINE: usize = 2;
+const WIDE: usize = CELL * FINE;
 /// What is less covered than this has a hole there.
 const CUTOFF: f32 = 0.42;
+
+/// Height of the mean of the ways that light can come from. model.wgsl has it too.
+const MIDDLE: f32 = 0.4828;
 
 /// The way from the model to whoever sees this side of it.
 fn toward(side: usize) -> Vec3 {
@@ -37,6 +41,17 @@ fn toward(side: usize) -> Vec3 {
 pub(super) fn facing(toward: Vec3) -> [Vec3; 3] {
     let right = unit([toward[2], 0.0, -toward[0]], [1.0, 0.0, 0.0]);
     [right, cross(toward, right), toward]
+}
+
+/// A number above 0 and below 1 that differs from pixel to pixel and from triangle to triangle.
+fn luck(x: usize, y: usize, triangle: usize) -> f32 {
+    let mixed = [x, y, triangle]
+        .into_iter()
+        .fold(0x9e37_79b9_u32, |mixed, v| {
+            let mixed = (mixed ^ v as u32).wrapping_mul(0x85eb_ca6b);
+            mixed ^ (mixed >> 15)
+        });
+    ((mixed >> 9) as f32 + 0.5) / (1 << 23) as f32
 }
 
 /// The side that shows a model best to somebody in this direction.
@@ -52,6 +67,12 @@ pub(super) fn side_for(toward: Vec3) -> usize {
 struct Shrunk(Vec<(usize, usize, Vec<[f32; 4]>)>);
 
 impl Shrunk {
+    /// Whether its texels are smaller than pixels that are so far apart in it.
+    fn is_crowded(&self, across: f32) -> bool {
+        let (width, height, _) = &self.0[0];
+        across * (*width.max(height) as f32) > 1.0
+    }
+
     fn new(picture: &Picture) -> Self {
         let texels = picture.rgba.as_chunks::<4>().0.iter();
         let first = texels.map(|&[r, g, b, a]| {
@@ -128,16 +149,33 @@ fn turned(rows: &Rows, v: Vec3) -> Vec3 {
     unit(out, [0.0, 1.0, 0.0])
 }
 
+/// The share of light that goes through a material, and the colour it has then as a share of the colour of the material.
+/// Where a picture gives that colour, it is taken to be the same as for the material itself.
+fn through(material: &GlbMaterial) -> (f32, Vec3) {
+    let Some(leaf) = &material.diffuse_transmission else {
+        return (0.0, [0.0; 3]);
+    };
+    if leaf.color_texture.is_some() || material.base_color_texture.is_some() {
+        return (leaf.factor, leaf.color);
+    }
+    let own = material.base_color_factor;
+    let share = |k: usize| (leaf.color[k] / own[k].max(1e-3)).min(4.0);
+    (leaf.factor, std::array::from_fn(share))
+}
+
 struct Pixel {
     deep: f32,
     color: Vec3,
     normal: Vec3,
+    /// How much of the light that falls on it it sends back, and through to its other side.
+    leaf: [f32; 2],
 }
 
 /// The picture of all sides while it is drawn.
 struct Canvas {
     color: Vec<[f32; 4]>,
     normal: Vec<Vec3>,
+    answer: Vec<[f32; 4]>,
     width: usize,
 }
 
@@ -182,11 +220,9 @@ impl Model {
             let weight = part.geometry.indices as f32;
             rough.0 += self.materials[part.material].roughness_factor.max(0.4) * weight;
             rough.1 += weight;
-            if let Some(own) = &self.materials[part.material].diffuse_transmission {
-                leaf += own.factor * weight;
-                leaf_color =
-                    std::array::from_fn(|k| leaf_color[k] + own.color[k] * own.factor * weight);
-            }
+            let (own, color) = through(&self.materials[part.material]);
+            leaf += own * weight;
+            leaf_color = std::array::from_fn(|k| leaf_color[k] + color[k] * own * weight);
         }
         let map = |index| GlbTextureInfo {
             index,
@@ -196,13 +232,14 @@ impl Model {
         let material = GlbMaterial {
             base_color_texture: Some(map(0)),
             normal_texture: Some(map(1)),
+            occlusion_texture: Some(map(2)),
             metallic_factor: 0.0,
             roughness_factor: if rough.1 > 0.0 {
                 rough.0 / rough.1
             } else {
                 0.9
             },
-            // Most leaves let through what is not far from their own colour.
+            // Of its own colour, see `through`.
             diffuse_transmission: (leaf > 0.0).then(|| GlbDiffuseTransmission {
                 factor: leaf / rough.1,
                 texture: None,
@@ -222,8 +259,8 @@ impl Model {
             deltas: Vec::new(),
             parts: Vec::new(),
             materials: vec![material],
-            samplers: vec![GlbSampler::default(); 2],
-            textures: vec![Some(0), Some(1)],
+            samplers: vec![GlbSampler::default(); 3],
+            textures: vec![Some(0), Some(1), Some(2)],
             images: self.flat_pictures(),
             rest: Vec::new(),
             weights: 0,
@@ -275,6 +312,17 @@ impl Model {
         model
     }
 
+    /// The share of light that goes through all of it.
+    fn through(&self) -> f32 {
+        let (mut sum, mut all) = (0.0, 0.0);
+        for part in &self.parts {
+            let weight = part.geometry.indices as f32;
+            sum += through(&self.materials[part.material]).0 * weight;
+            all += weight;
+        }
+        if all > 0.0 { sum / all } else { 0.0 }
+    }
+
     /// Its colours and directions from all sides.
     fn flat_pictures(&self) -> Vec<Option<Image>> {
         let name = self.looks_like();
@@ -288,7 +336,7 @@ impl Model {
             let file = PictureFile::drawn(&name, size, draw);
             Some(Image::Pixels(Arc::new(file)))
         };
-        [0, 1].map(picture).into()
+        [0, 1, 2].map(picture).into()
     }
 
     /// Whether an image is the colour of something. Only these are looked at, and the others would
@@ -332,13 +380,14 @@ impl Model {
     }
 
     /// Draws it from all sides.
-    fn draw_all(&self) -> [Picture; 2] {
+    fn draw_all(&self) -> [Picture; 3] {
         let (center, radius) = self.bounds();
         let radius = radius.max(1e-3);
         let (width, height) = (AROUND * CELL, UP.len() * CELL);
         let mut canvas = Canvas {
             color: vec![[0.0; 4]; width * height],
             normal: vec![[0.0, 0.0, 1.0]; width * height],
+            answer: vec![[0.0; 4]; width * height],
             width,
         };
         let pictures: Vec<Option<Shrunk>> = (self.images.iter().enumerate())
@@ -347,8 +396,12 @@ impl Model {
                 Some(Shrunk::new(image.colors()))
             })
             .collect();
+        let sides: Vec<_> = (0..SIDES)
+            .map(|side| self.draw_side(side, (center, radius), &pictures, &mut canvas))
+            .collect();
+        canvas.answer(&sides, radius, self.through());
         for side in 0..SIDES {
-            self.draw_side(side, (center, radius), &pictures, &mut canvas);
+            canvas.spread([side % AROUND * CELL, side / AROUND * CELL]);
         }
         canvas.pictures(height)
     }
@@ -359,8 +412,7 @@ impl Model {
         (center, radius): (Vec3, f32),
         pictures: &[Option<Shrunk>],
         canvas: &mut Canvas,
-    ) {
-        const WIDE: usize = CELL * FINE;
+    ) -> Vec<Option<Pixel>> {
         let axes = facing(toward(side));
         let scale = WIDE as f32 / (2.0 * radius);
         let mut pixels: Vec<Option<Pixel>> = Vec::new();
@@ -373,7 +425,12 @@ impl Model {
             let range =
                 part.geometry.first_index..part.geometry.first_index + part.geometry.indices;
             let indices = &self.indices[range.start as usize..range.end as usize];
-            for triangle in indices.as_chunks::<3>().0 {
+            let (through, tone) = through(material);
+            let tone = tone.iter().sum::<f32>() / 3.0;
+            let leafy = material
+                .diffuse_transmission
+                .is_some_and(|l| l.factor > 0.0);
+            for (number, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
                 let corners = triangle.map(|index| self.corner(part, index));
                 // Pixels to the right and down, and how near it is.
                 let flat = corners.map(|corner| {
@@ -435,6 +492,13 @@ impl Model {
                             GlbAlphaMode::Mask => material.alpha_cutoff,
                             GlbAlphaMode::Blend => 0.5,
                         };
+                        // As in cutout.wgsl: what is smaller than a pixel covers a share of it, and
+                        // must neither grow together nor vanish.
+                        let least = if leafy && picture.is_some_and(|p| p.is_crowded(across)) {
+                            luck(x, y, number)
+                        } else {
+                            least
+                        };
                         if own(3) < least {
                             continue;
                         }
@@ -452,6 +516,7 @@ impl Model {
                             deep,
                             color: [own(0), own(1), own(2)],
                             normal,
+                            leaf: [1.0 - through, through * tone],
                         });
                     }
                 }
@@ -477,11 +542,90 @@ impl Model {
                 }
             }
         }
-        canvas.spread(corner);
+        pixels
     }
 }
 
 impl Canvas {
+    /// Works out how much of the light from each way every pixel sends on: what falls on its leaves from there, and
+    /// only if that place was seen when the side from there was drawn. Keeps the mean of all ways, and how much more
+    /// it is to the right, upwards and towards the eye. `leaf` is the share of light that goes through all of it.
+    fn answer(&mut self, sides: &[Vec<Option<Pixel>>], radius: f32, leaf: f32) {
+        let scale = WIDE as f32 / (2.0 * radius);
+        let views: Vec<_> = (0..SIDES).map(|side| facing(toward(side))).collect();
+        // The share of the sky that each row of sides stands for ends halfway to the next.
+        let middles = UP.windows(2);
+        let middles = middles.map(|pair| (0.5 * (pair[0] + pair[1])).to_radians().sin());
+        let edges: Vec<f32> = [0.0].into_iter().chain(middles).chain([1.0]).collect();
+        let share = |side: usize| {
+            let row = side / AROUND;
+            (edges[row + 1] - edges[row]) / AROUND as f32
+        };
+        let off = |side: usize| {
+            let [x, y, z] = views[side][2];
+            [x, y - MIDDLE, z]
+        };
+        let vary: Vec3 = std::array::from_fn(|k| {
+            let all = (0..SIDES).map(|side| share(side) * off(side)[k].powi(2));
+            all.sum()
+        });
+        let ways: Vec<(f32, Vec3)> = (0..SIDES)
+            .map(|side| {
+                let (share, off) = (share(side), off(side));
+                (share, std::array::from_fn(|k| share * off[k] / vary[k]))
+            })
+            .collect();
+        // What is a pixel or two away may be the same leaf.
+        let near = 2.5 / scale;
+        for (side, pixels) in sides.iter().enumerate() {
+            let axes = views[side];
+            // The other ways as this side has them.
+            let turned: Vec<Vec3> = (views.iter())
+                .map(|view| axes.map(|axis| dot(view[2], axis)))
+                .collect();
+            for (x, y) in (0..CELL * CELL).map(|i| (i % CELL, i / CELL)) {
+                let (mut mean, mut lean, mut all) = (0.0, [0.0; 3], 0.0);
+                for i in 0..FINE * FINE {
+                    let (px, py) = (x * FINE + i % FINE, y * FINE + i / FINE);
+                    let Some(pixel) = &pixels[py * WIDE + px] else {
+                        continue;
+                    };
+                    let across = (px as f32 + 0.5 - WIDE as f32 * 0.5) / scale;
+                    let up = (WIDE as f32 * 0.5 - py as f32 - 0.5) / scale;
+                    let place: Vec3 = std::array::from_fn(|k| {
+                        axes[0][k] * across + axes[1][k] * up + axes[2][k] * pixel.deep
+                    });
+                    // Bright leaves count for more, as they are what one sees.
+                    let bright = 0.01 + pixel.color.iter().sum::<f32>();
+                    all += bright;
+                    let [kept, passed] = pixel.leaf.map(|v| v * bright / (1.0 - leaf).max(0.05));
+                    let ways = views.iter().zip(&turned).zip(&ways).zip(sides);
+                    for (((view, way), (share, slope)), seen) in ways {
+                        let facing = dot(pixel.normal, *way);
+                        let light = if facing > 0.0 { kept } else { -passed } * facing;
+                        if light <= 0.0 {
+                            continue;
+                        }
+                        let x = dot(place, view[0]) * scale + WIDE as f32 * 0.5;
+                        let y = WIDE as f32 * 0.5 - dot(place, view[1]) * scale;
+                        let [x, y] = [x, y].map(|v| (v.max(0.0) as usize).min(WIDE - 1));
+                        let open = (seen[y * WIDE + x].as_ref())
+                            .is_none_or(|hides| hides.deep <= dot(place, view[2]) + near);
+                        if open {
+                            mean += share * light;
+                            lean = std::array::from_fn(|k| lean[k] + slope[k] * light);
+                        }
+                    }
+                }
+                if all > 0.0 {
+                    let at = (side / AROUND * CELL + y) * self.width + side % AROUND * CELL + x;
+                    let [right, above, ahead] = axes.map(|axis| dot(lean, axis) / all);
+                    self.answer[at] = [mean / all, right, above, ahead];
+                }
+            }
+        }
+    }
+
     /// Gives the holes of a side the colours around them, so that smaller sizes have no dark rims.
     fn spread(&mut self, [left, top]: [usize; 2]) {
         let index = |x: usize, y: usize| (top + y) * self.width + left + x;
@@ -493,6 +637,7 @@ impl Canvas {
             let mut new = Vec::new();
             for (x, y) in cells().filter(|(x, y)| !known[y * CELL + x]) {
                 let (mut color, mut normal, mut count) = ([0.0; 3], [0.0; 3], 0.0_f32);
+                let mut answer = [0.0; 4];
                 for (nx, ny) in [
                     (x.wrapping_sub(1), y),
                     (x + 1, y),
@@ -503,23 +648,31 @@ impl Canvas {
                         let at = index(nx, ny);
                         color = std::array::from_fn(|k| color[k] + self.color[at][k]);
                         normal = std::array::from_fn(|k| normal[k] + self.normal[at][k]);
+                        answer = std::array::from_fn(|k| answer[k] + self.answer[at][k]);
                         count += 1.0;
                     }
                 }
                 if count > 0.0 {
-                    new.push((x, y, color.map(|v| v / count), normal));
+                    new.push((
+                        x,
+                        y,
+                        color.map(|v| v / count),
+                        normal,
+                        answer.map(|v| v / count),
+                    ));
                 }
             }
-            for (x, y, [r, g, b], normal) in new {
+            for (x, y, [r, g, b], normal, answer) in new {
                 let at = index(x, y);
                 self.color[at] = [r, g, b, 0.0];
                 self.normal[at] = unit(normal, [0.0, 0.0, 1.0]);
+                self.answer[at] = answer;
                 known[y * CELL + x] = true;
             }
         }
     }
 
-    fn pictures(&self, height: usize) -> [Picture; 2] {
+    fn pictures(&self, height: usize) -> [Picture; 3] {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let srgb = |v: f32| byte(v.max(0.0).sqrt());
         let color = self.color.iter();
@@ -529,7 +682,12 @@ impl Canvas {
             let [x, y, z] = n.map(|v| byte(v * 0.5 + 0.5));
             [x, y, z, 255]
         });
-        [color.collect(), normal.collect()].map(|rgba| Picture {
+        let answer = self.answer.iter();
+        let answer = answer.flat_map(|[mean, lean @ ..]| {
+            let [x, y, z] = lean.map(|v| byte(v * 0.25 + 0.5));
+            [byte(*mean), x, y, z]
+        });
+        [color.collect(), normal.collect(), answer.collect()].map(|rgba| Picture {
             width: self.width as u32,
             height: height as u32,
             rgba,

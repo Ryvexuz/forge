@@ -54,6 +54,7 @@ mod decals;
 mod decoded;
 mod describe;
 mod eyes;
+mod figures;
 mod glows;
 mod governor;
 mod graphs;

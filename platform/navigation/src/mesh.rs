@@ -7,6 +7,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::vec::Vec3;
 
 use crate::build::{Grid, Triangle, build_tile};
+use crate::kept::{self, TileStore};
 use crate::path::Step;
 use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
 use crate::types::{
@@ -159,6 +160,8 @@ pub(crate) struct LinkEnd {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildReport {
     pub built: usize,
+    /// How many of those were in the [`TileStore`].
+    pub found: usize,
     /// Tiles whose inputs turned out to be what they were built from.
     pub unchanged: usize,
     pub removed: usize,
@@ -169,6 +172,7 @@ pub struct BuildReport {
 impl BuildReport {
     fn add(&mut self, other: Self) {
         self.built += other.built;
+        self.found += other.found;
         self.unchanged += other.unchanged;
         self.removed += other.removed;
         self.failed.extend(other.failed);
@@ -184,6 +188,9 @@ pub struct TileJob {
     settings: BuildSettings,
     triangles: Vec<Triangle>,
     volumes: Vec<Volume>,
+    store: Option<Arc<dyn TileStore>>,
+    /// Whether the store gets this tile if it does not have it.
+    keep: bool,
 }
 
 impl TileJob {
@@ -191,17 +198,44 @@ impl TileJob {
     pub fn build(self) -> BuiltTile {
         profiler::zone!("walkable tile");
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
-        let data = build_tile(
-            self.coord,
-            &self.grid,
-            &self.settings,
-            &self.triangles,
-            &volumes,
-        );
+        let make = || {
+            build_tile(
+                self.coord,
+                &self.grid,
+                &self.settings,
+                &self.triangles,
+                &volumes,
+            )
+        };
+        let mut found = false;
+        let data = match &self.store {
+            None => make(),
+            Some(store) => {
+                let name = kept::name(
+                    self.coord,
+                    &self.grid,
+                    &self.settings,
+                    &self.triangles,
+                    &volumes,
+                );
+                let there = store.find(&name);
+                if let Some(data) = there.and_then(|file| kept::read(&name, &file)) {
+                    found = true;
+                    Ok(data)
+                } else {
+                    let data = make();
+                    if let (true, Ok(data)) = (self.keep, &data) {
+                        store.keep(&name, kept::written(&name, data));
+                    }
+                    data
+                }
+            }
+        };
         BuiltTile {
             coord: self.coord,
             hash: self.hash,
             data,
+            found,
         }
     }
 }
@@ -211,6 +245,7 @@ pub struct BuiltTile {
     coord: (i32, i32),
     hash: u64,
     data: Result<TileData, String>,
+    found: bool,
 }
 
 /// The walkable surface for one [`AgentShape`].
@@ -226,6 +261,11 @@ pub struct NavMesh {
     tile_sources: BTreeMap<(i32, i32), BTreeSet<u64>>,
     volumes: BTreeMap<u64, Volume>,
     dirty: BTreeSet<(i32, i32)>,
+    store: Option<Arc<dyn TileStore>>,
+    /// Whether what changes now is kept, see [`NavMesh::keep_changes`].
+    keeping: bool,
+    /// Waiting tiles that are only looked up.
+    unkept: BTreeSet<(i32, i32)>,
     /// Tiles whose jobs were taken and are not installed yet.
     building: BTreeSet<(i32, i32)>,
     pub(crate) slots: Vec<Slot>,
@@ -249,6 +289,9 @@ impl NavMesh {
             tile_sources: BTreeMap::new(),
             volumes: BTreeMap::new(),
             dirty: BTreeSet::new(),
+            store: None,
+            keeping: true,
+            unkept: BTreeSet::new(),
             building: BTreeSet::new(),
             slots: Vec::new(),
             coords: BTreeMap::new(),
@@ -278,6 +321,29 @@ impl NavMesh {
         self.grid.tile_size()
     }
 
+    /// Looks tiles up in `store` before building them, and keeps there those that had to be
+    /// built.
+    pub fn keep_in(&mut self, store: Arc<dyn TileStore>) {
+        self.store = Some(store);
+    }
+
+    /// Whether the tiles that changes from now on touch are kept, as they are unless said
+    /// otherwise. What play makes of a level is looked up but better not kept, for there is no
+    /// end of it.
+    pub fn keep_changes(&mut self, keep: bool) {
+        self.keeping = keep;
+    }
+
+    /// Has the tile at `coord` built again.
+    fn mark(&mut self, coord: (i32, i32)) {
+        self.dirty.insert(coord);
+        if self.keeping {
+            self.unkept.remove(&coord);
+        } else {
+            self.unkept.insert(coord);
+        }
+    }
+
     /// Adds geometry, or replaces what `id` had before.
     pub fn set_source(&mut self, id: u64, geometry: Arc<Geometry>) -> Result<(), Error> {
         self.set_sorted(id, self.sorter().sort(geometry)?)
@@ -300,7 +366,7 @@ impl NavMesh {
         for (coord, bucket) in tiles {
             let before = old_tiles.and_then(|tiles| tiles.get(coord));
             if before.is_none_or(|before| before.hash != bucket.hash) {
-                self.dirty.insert(*coord);
+                self.mark(*coord);
             }
             self.tile_sources.entry(*coord).or_default().insert(id);
         }
@@ -331,7 +397,7 @@ impl NavMesh {
                 self.tile_sources.remove(&coord);
             }
         }
-        self.dirty.insert(coord);
+        self.mark(coord);
     }
 
     /// Adds a volume, or replaces the one of `id`.
@@ -387,7 +453,9 @@ impl NavMesh {
             .copied()
             .filter(|&coord| self.overlaps(volume, coord))
             .collect();
-        self.dirty.extend(touched);
+        for coord in touched {
+            self.mark(coord);
+        }
     }
 
     /// Marks every tile for the next rebuild, which then drops the ones that
@@ -457,6 +525,7 @@ impl NavMesh {
         let mut removed = BTreeSet::new();
         for coord in batch {
             self.dirty.remove(&coord);
+            let keep = !self.unkept.remove(&coord);
             if !self.tile_sources.contains_key(&coord) {
                 if self.remove_tile(coord) {
                     report.removed += 1;
@@ -483,6 +552,8 @@ impl NavMesh {
                 settings: self.settings.clone(),
                 triangles: self.triangles(coord),
                 volumes,
+                store: self.store.clone(),
+                keep,
             });
         }
         self.tiles_changed(&removed);
@@ -502,7 +573,13 @@ impl NavMesh {
         profiler::zone!("join walkable tiles");
         let mut report = BuildReport::default();
         let mut changed = BTreeSet::new();
-        for BuiltTile { coord, hash, data } in built {
+        for BuiltTile {
+            coord,
+            hash,
+            data,
+            found,
+        } in built
+        {
             self.building.remove(&coord);
             // What lay over it may have been taken away meanwhile.
             let data = self.tile_sources.contains_key(&coord).then_some(data);
@@ -510,6 +587,7 @@ impl NavMesh {
                 Some(Ok(data)) => {
                     self.install(coord, hash, data);
                     report.built += 1;
+                    report.found += usize::from(found);
                     changed.insert(coord);
                 }
                 Some(Err(why)) => {

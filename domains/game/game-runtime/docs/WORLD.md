@@ -263,6 +263,10 @@ builds nothing and pays nothing.
   editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
   there.
+- A surface is built once. Its tiles are kept with the compressed pictures of the project, in
+  `.broadsword/pictures`, each named after all that it is made from, so that the next start reads them
+  and a changed wall, walker or setting builds the tiles it touches anew. What only happens in play,
+  such as where something has been pushed, is looked up there but not written down.
 - [Large ground](STREAMING.md) has surfaces where physics has it: around players and around
   everything that stands on it, walkers included, also where nobody looks. A tile is cut into 16
   pieces beside the step, and two of them go into the surfaces per step.
@@ -731,8 +735,8 @@ only compare numbers from the same kind of run.
 
 A package has the levels, exactly the assets they list, the languages with their files, `input.toml`,
 `network.toml` if the game has one, the program, SDL3, the licence notices and a launcher. In
-`packed/` are the pictures as graphics cards keep them (BC7, BC5 and BC4) and the simpler versions of
-models, so that the first start does not have to make them; the export does that for those that nobody
-has seen yet, which can take minutes. A computer without a graphics card that reads them exports without them and says so.
+`packed/` are the pictures as graphics cards keep them (BC7, BC5 and BC4), the simpler versions of
+models and the walking surfaces of the levels, so that the first start does not have to make them; the
+export does that for those that nobody has seen yet, which can take minutes. A computer without a graphics card that reads compressed pictures exports without those and says so.
 `export_manifest.json` lists each file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
 those that changed.

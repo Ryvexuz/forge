@@ -315,24 +315,25 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
     return (lit + open) * under_clouds(pos);
 }
 
+// Which of six tiles something lies in, seen from the lamp: +X, -X, +Y, -Y, +Z, -Z.
+fn way_out(ray: vec3<f32>) -> i32 {
+    let a = abs(ray);
+    if (a.x >= a.y && a.x >= a.z) {
+        return select(0, 1, ray.x < 0.0);
+    }
+    if (a.y >= a.z) {
+        return select(2, 3, ray.y < 0.0);
+    }
+    return select(4, 5, ray.z < 0.0);
+}
+
 // Share of a local light that reaches a point. `small` is what a lamp without shadow maps has left.
 fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: f32) -> f32 {
     if (lacks(SPECIAL_LAMPS) || light.size.y < 0.0) {
         return small;
     }
-    var tile = i32(light.size.y);
     let ray = pos - light.position.xyz;
-    if (light.size.z > 0.5) {
-        // One tile for each way out: +X, -X, +Y, -Y, +Z, -Z.
-        let a = abs(ray);
-        if (a.x >= a.y && a.x >= a.z) {
-            tile = tile + select(0, 1, ray.x < 0.0);
-        } else if (a.y >= a.z) {
-            tile = tile + select(2, 3, ray.y < 0.0);
-        } else {
-            tile = tile + select(4, 5, ray.z < 0.0);
-        }
-    }
+    let tile = i32(light.size.y) + select(0, way_out(ray), light.size.z > 0.5);
     let m = tiles[tile].matrix;
     let place = tiles[tile].place;
     let away = length(ray);
@@ -354,7 +355,9 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: 
     }
     // Depth is a - b / distance.
     let far = light.position.w;
-    let near = far * 0.01;
+    // As in light.rs.
+    let glows = select(1.5 * light.size.x, 0.0, light.across.w > 0.5);
+    let near = clamp(glows, far * 0.01, far * 0.5);
     let b = far * near / (far - near);
     let a = far / (far - near);
     let right = normalize(vec3<f32>(m[0].x, m[1].x, m[2].x)
@@ -388,6 +391,23 @@ fn sunlight_at(pos: vec3<f32>) -> f32 {
         }
     }
     return under_clouds(pos);
+}
+
+// The same for a local light, one texel of its map. A lamp without one shines through everything.
+fn lamplight_at(light: Light, pos: vec3<f32>) -> f32 {
+    if (light.size.y < 0.0) {
+        return 1.0;
+    }
+    let ray = pos - light.position.xyz;
+    let tile = i32(light.size.y) + select(0, way_out(ray), light.size.z > 0.5);
+    let place = tiles[tile].place;
+    let at = tiles[tile].matrix * vec4<f32>(pos - ray * (1.5 * light.size.w), 1.0);
+    if (at.w <= 0.0 || at.z >= at.w) {
+        return 1.0;
+    }
+    let edge = g.texels.w;
+    let uv = clamp(place.xy + at.xy / at.w * place.z, place.xy + edge, place.xy + place.z - edge);
+    return textureSampleCompareLevel(shadows, shadow_cmp, uv, 3 + i32(place.w), at.z / at.w);
 }
 
 // ---- Ambient ------------------------------------------------------------------------------------
@@ -577,44 +597,71 @@ struct Nearby {
     wide: f32,          // how much of the view what it leans to takes up, 1 for a quarter of all there is
 };
 
-// Blends the four texels around where all of them are as far away as this, and takes the one that
-// fits best at edges, so that nothing bleeds across them (Jansen and Bavoil 2011).
+// Blends the four texels around where all of them are on the surface that is here. At edges it blends the two next to
+// each other that are closest to it, so that hardly anything bleeds across them and one look at each picture is still
+// enough. One over the distance changes evenly across a flat surface, so it says how far away that is at each texel.
+// To compare the distances alone would not do: a bar ten centimetres in front of a wall is about as far away as that.
+// Texels that say of themselves that they are of little use, see nearby.wgsl, count where there is no other.
 fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
     var out = Gaps(1.0, 1.0, 1.0, true, vec2<f32>(0.0));
+    let view_z = dot(pos - g.eye.xyz, g.forward.xyz);
+    let even = select(1.0 / view_z, view_z, is_parallel());
+    let slope = vec2<f32>(dpdx(even), dpdy(even));
     let shut = g.finish.y > 0.0;
     if (!shut && !is_bounced()) {
         return out;
     }
-    let view_z = dot(pos - g.eye.xyz, g.forward.xyz);
     let size = vec2<f32>(textureDimensions(occlusion));
-    let uv = clip.xy * 0.5 / size;
-    var there: vec4<f32>;
+    let at = clip.xy * 0.5 - 0.5;
+    let first = floor(at);
+    let part = at - first;
+    out.at = (at + 0.5) / size;
+    let corner = (first + 1.0) / size;
+    var found: vec4<f32>;
     if (is_bounced()) {
-        there = textureGather(3, near_lean, clamped, uv);
+        found = textureGather(3, near_lean, clamped, corner);
     } else {
-        there = textureGather(1, occlusion, clamped, uv);
+        found = textureGather(1, occlusion, clamped, corner);
     }
-    let gaps = abs(there - view_z) / (0.04 * looks_away(view_z) + 0.02);
-    let least = min(min(gaps.x, gaps.y), min(gaps.z, gaps.w));
-    out.at = uv;
-    if (any(gaps > vec4<f32>(1.0))) {
-        var step = vec2<f32>(0.0);
-        if (gaps.x == least) {
-            step = vec2<f32>(0.0, 1.0);
-        } else if (gaps.y == least) {
-            step = vec2<f32>(1.0, 1.0);
-        } else if (gaps.z == least) {
-            step = vec2<f32>(1.0, 0.0);
+    let there = abs(found);
+    // In the order of `textureGather`: below left, below right, above right and above left.
+    // Each has the distance at the second of its two pixels, see distance.wgsl.
+    let across = 2.0 * (vec4<f32>(0.0, 1.0, 1.0, 0.0) - part.x) + 0.5;
+    let down = 2.0 * (vec4<f32>(1.0, 1.0, 0.0, 0.0) - part.y) + 0.5;
+    let flat = even + slope.x * across + slope.y * down;
+    let expected = select(1.0 / max(flat, vec4<f32>(1e-6)), flat, is_parallel());
+    let far = looks_away(view_z);
+    let off = (there - expected) / (0.005 * far + 0.01);
+    if (any(abs(off) > vec4<f32>(1.0)) || any(found < vec4<f32>(0.0))) {
+        let other = 1.0 - part;
+        let near = vec4<f32>(other.x, part.x, part.x, other.x) * vec4<f32>(part.y, part.y, other.y, other.y);
+        let use_of = select(vec4<f32>(0.02), vec4<f32>(1.0), found > vec4<f32>(0.0));
+        let gap = 1.0 + min(off * off, vec4<f32>(1e4));
+        let share = (near + 0.01) * use_of / (gap * gap * gap);
+        // Left, right, bottom and top.
+        let pairs = share.xyxw + share.wzyz;
+        let best = max(max(pairs.x, pairs.y), max(pairs.z, pairs.w));
+        var to = vec2<f32>(0.0);
+        if (pairs.x == best) {
+            to = vec2<f32>(0.0, share.x / best);
+        } else if (pairs.y == best) {
+            to = vec2<f32>(1.0, share.y / best);
+        } else if (pairs.z == best) {
+            to = vec2<f32>(share.y / best, 1.0);
+        } else {
+            to = vec2<f32>(share.z / best, 0.0);
         }
-        out.at = (floor(clip.xy * 0.5 - 0.5) + 0.5 + step) / size;
+        out.at = (first + 0.5 + to) / size;
     }
+    let gaps = abs(there - view_z) / (0.04 * far + 0.02);
+    let least = min(min(gaps.x, gaps.y), min(gaps.z, gaps.w));
     // Leaves often have only pixels next to them that are a little nearer or further. Those will do.
     out.own = lacks(UNSEEN) || least < 6.0;
     if (shut) {
-        let found = textureSampleLevel(occlusion, clamped, out.at, 0.0);
-        out.open = mix(1.0, found.r, g.finish.y);
-        out.sun = found.b;
-        out.lamps = found.a;
+        let shade = textureSampleLevel(occlusion, clamped, out.at, 0.0);
+        out.open = mix(1.0, shade.r, g.finish.y);
+        out.sun = shade.b;
+        out.lamps = shade.a;
     }
     return out;
 }

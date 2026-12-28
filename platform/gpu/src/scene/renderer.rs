@@ -10,6 +10,7 @@ use super::describe::{
     is_finite,
 };
 use super::eyes::{self, Eyes};
+use super::figures::Figures;
 use super::glows;
 use super::governor::Governor;
 use super::graphs::{GraphId, GraphPicture, GraphState};
@@ -558,6 +559,10 @@ pub struct SceneStats {
     pub plants: u32,
     /// Shadow maps of local lights that were drawn. The others stayed as they were.
     pub lamp_maps: u32,
+    /// Shadow maps of the sun that something was drawn to.
+    pub sun_maps: u32,
+    /// Things nearby that light goes through and does not bounce off, because the card has no room for them.
+    pub left_out: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
     pub loads: u64,
     /// Shaders that would draw the same faster are still being compiled.
@@ -573,6 +578,8 @@ pub struct SceneRenderer {
     pipelines: Each<Pipelines>,
     layouts: Layouts,
     globals: wgpu::Buffer,
+    /// What figures keep light from, see figures.rs.
+    figures: wgpu::Buffer,
     globals_only: wgpu::BindGroup,
     /// The same without the move of the samples, for marks on the finished picture.
     steady: wgpu::Buffer,
@@ -786,6 +793,7 @@ impl SceneRenderer {
                 &[globals.as_entire_binding()],
             ),
             globals,
+            figures: uniform("figures", size_of::<Figures>() as u64),
             casters: Vec::new(),
             lights,
             lamp_shadows: LampShadows::default(),
@@ -1515,6 +1523,9 @@ impl SceneRenderer {
         }
 
         let lit = frame.display == Display::Lit;
+        // Without light of the sun there is nothing that maps could take away. What they still show stays
+        // true, and is there when it comes back.
+        let sunlit = lit && frame.environment.sun.color.iter().any(|c| *c > 0.0);
         let wire = frame.display == Display::Wire && p.wire.is_some();
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
         self.grounds.renew(&ctx.device, &self.layouts);
@@ -1553,7 +1564,7 @@ impl SceneRenderer {
         let mut fresh = [Fresh::default(), Fresh::default()];
         // The first maps can show what moves, and the last one has nothing else.
         let [middle, far] = [1, CASCADES - 1];
-        if lit {
+        if sunlit {
             let mut still = Still {
                 models: named(frame.models, &solids),
                 grounds: still_grounds.clone(),
@@ -1580,7 +1591,7 @@ impl SceneRenderer {
             still: None,
         }];
         // The nearest map, what moves in the middle one, and the parts of that with still things.
-        if lit {
+        if sunlit {
             views.extend([(0, None), (middle, Some(false))].map(|(i, still)| Sought {
                 planes: maps[i].planes(),
                 still,
@@ -1603,6 +1614,7 @@ impl SceneRenderer {
                     [0.0, 1.0, 0.0, 0.0],
                     [0.0, 0.0, 1.0, 0.0],
                 ],
+                lamps: None,
                 tint: [1.0; 3],
                 glow: [0.0; 3],
             });
@@ -1611,6 +1623,7 @@ impl SceneRenderer {
                 Some(bounce::Placed {
                     shape: loaded.traced[i.mesh as usize].as_ref()?,
                     transform: i.transform,
+                    lamps: None,
                     tint,
                     glow,
                 })
@@ -1619,6 +1632,7 @@ impl SceneRenderer {
             let models = models.iter().map(|p| bounce::Placed {
                 shape: &p.shape,
                 transform: p.transform,
+                lamps: p.lamps,
                 tint: p.tint,
                 glow: p.glow,
             });
@@ -1800,7 +1814,7 @@ impl SceneRenderer {
                 .press(&ctx, frame.camera.eye, frame.time, frame.presses);
         }
         let planted = {
-            let shades = (sun, lit.then_some(&maps[0]));
+            let shades = (sun, sunlit.then_some(&maps[0]));
             let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
             let trodden = &self.grass.trodden;
             shapes.seen(
@@ -1849,7 +1863,7 @@ impl SceneRenderer {
         let mut moved = Vec::new();
         // Where the middle map is put together again from what stands still and what does not.
         let mut mixed = Vec::new();
-        if lit {
+        if sunlit {
             let models = &mut self.models;
             let plants = planted.near;
             near_draws = casters(models, &maps[0], None, Some(1), plants, &mut rows);
@@ -2013,6 +2027,7 @@ impl SceneRenderer {
                 size: inner,
                 depth: &targets.depth,
                 globals: &self.globals,
+                eyes: &self.eyes.state,
                 color: &targets.color,
                 nothing: &self.nothing,
             };
@@ -2140,6 +2155,10 @@ impl SceneRenderer {
             globals.before = before;
         }
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        if bounces || self.quality.occlusion {
+            let figures = self.models.figures(&view, frame.models);
+            queue.write_buffer(&self.figures, 0, bytemuck::bytes_of(&figures));
+        }
         let sky = Sky {
             // These come in later, and what is below the horizon counts as ground.
             ground: [0.0; 3],
@@ -2419,7 +2438,7 @@ impl SceneRenderer {
                 draw_casters(&mut pass, &movers);
             }
         }
-        {
+        if sunlit {
             let to = &self.shadow_layers[0];
             let mut pass = shadow_pass(&mut encoder, to, Some(1.0), parts[0]);
             pass.set_bind_group(0, &self.casters[0].1, &[]);
@@ -2472,6 +2491,13 @@ impl SceneRenderer {
             let (from, to) = (&targets.distance_from, &targets.distance);
             full(enc, "distance", &p.distance, from, to, part, clear);
         }
+        if shades {
+            let [rough, smooth] = &targets.occlusion;
+            let from = &targets.occlusion_from;
+            full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
+            let from = &targets.blur_from;
+            full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
+        }
         if let Some(nearby) = gathers {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
         }
@@ -2480,13 +2506,6 @@ impl SceneRenderer {
         }
         if let Some(mirrors) = &targets.mirrors {
             mirrors.measure(enc, p, stamps);
-        }
-        if shades {
-            let [rough, smooth] = &targets.occlusion;
-            let from = &targets.occlusion_from;
-            full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
-            let from = &targets.blur_from;
-            full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
 
         let blades = grass.iter().map(|patch| patch.count).sum();
@@ -2891,6 +2910,10 @@ impl SceneRenderer {
             .chain(veiled_models)
             .map(|b| Models::triangles(&placed, b));
         let model_triangles = model_triangles.sum::<u64>() + self.models.chosen();
+        let drawn_to = moved.iter().zip([!mixed.is_empty(), false]);
+        let drawn_to =
+            drawn_to.filter(|(m, mixed)| *mixed || m.shift.is_some() || !m.fresh.is_empty());
+        let drawn_to = drawn_to.count();
         let plants = planted.lit.iter();
         let plant_triangles = plants.map(|b| Models::triangles(&shapes.list, b));
         self.stats = SceneStats {
@@ -2902,6 +2925,8 @@ impl SceneRenderer {
             blades,
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
+            left_out: rule.left_out,
+            sun_maps: u32::from(sunlit) + drawn_to as u32,
             loads: self.stats.loads,
             compiling,
             decals: listed[2] as u32,
@@ -2972,7 +2997,9 @@ impl SceneRenderer {
         let globals = self.globals.as_entire_binding();
         let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
-        let nearby = self.bounce.nearby(device, half, &distance);
+        let nearby = self
+            .bounce
+            .nearby(device, half, [&distance, &occlusion[1]], &self.figures);
         let which = sampling as usize;
         let resolved = (!adds).then(|| view(make("scene resolved", full, self.light, 1, read, 1)));
         let finished = match (&resolved, &self.temporal) {
@@ -3022,6 +3049,7 @@ impl SceneRenderer {
                     TextureView(&distance),
                     self.lights[0].as_entire_binding(),
                     self.lights[1].as_entire_binding(),
+                    self.figures.as_entire_binding(),
                 ],
             ),
             distance_from: bind(
@@ -3040,7 +3068,11 @@ impl SceneRenderer {
                 device,
                 "resolve",
                 &l.resolve[which],
-                &[TextureView(&color), globals.clone()],
+                &[
+                    TextureView(&color),
+                    globals.clone(),
+                    self.eyes.state.as_entire_binding(),
+                ],
             ),
             bright_from: finished.iter().map(glows).collect(),
             bloom_from: bloom.iter().map(glows).collect(),

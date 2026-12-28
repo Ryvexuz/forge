@@ -102,6 +102,44 @@ fn exposure_goes_as_far_as_it_is_told() {
 }
 
 #[test]
+fn edges_are_as_smooth_in_the_dark_as_in_light() {
+    let _gpu = serial();
+    // The same picture twice: once bright, and once so dim that exposure has to make up for it.
+    let stops = 3.5_f32;
+    let shot = |scale: f32, post: &dyn Fn(&mut gpu::scene::Post)| {
+        let lights =
+            [0.15, 6.0, 0.3, 12.0, 0.1].map(|v: f32| [v * scale, 0.7 * v * scale, 0.4 * v * scale]);
+        let mut scene = capture(&boards(&lights));
+        let mut frame = looking(post, 0.0);
+        // Looking up, no edge goes straight up the picture. Nothing but boards is in it.
+        frame.camera = Camera::look_at([0.0; 3], [0.1, 0.45, 1.0], 1.0);
+        // The first picture finds out how bright it is, and the next knows.
+        scene.capture(&frame, 192, 108).expect("render");
+        scene.capture(&frame, 192, 108).expect("render")
+    };
+    let bright = shot(1.0, &|_| {});
+    let dim = shot((-stops).exp2(), &adapting(1.0, [stops; 2]));
+    let (mut most, mut between) = (0, 0);
+    for (a, b) in bright
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dim.rgba.as_chunks::<4>().0)
+    {
+        between += usize::from((90..225).contains(&a[1]));
+        most = (0..3)
+            .map(|k| a[k].abs_diff(b[k]))
+            .max()
+            .unwrap_or(0)
+            .max(most);
+    }
+    println!("{between} pixels on edges, and up to {most} of 255 apart");
+    assert!(between > 100, "nothing to see");
+    assert!(most <= 4, "{most} of 255 apart");
+}
+
+#[test]
 fn eyes_take_longer_to_get_used_to_the_dark() {
     let _gpu = serial();
     let (dim, bright) = (boards(&[[0.01; 3]]), boards(&[[1.0; 3]]));
