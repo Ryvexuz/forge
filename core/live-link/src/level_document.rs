@@ -763,12 +763,13 @@ pub enum ComponentKind {
     Mind,
     Senses,
     Script,
+    Hidden,
     Tags,
     Properties,
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -797,6 +798,7 @@ impl ComponentKind {
         Self::Mind,
         Self::Senses,
         Self::Script,
+        Self::Hidden,
         Self::Tags,
         Self::Properties,
     ];
@@ -831,6 +833,7 @@ impl ComponentKind {
             Self::Mind => "mind",
             Self::Senses => "senses",
             Self::Script => "script",
+            Self::Hidden => "hidden",
             Self::Tags => "tags",
             Self::Properties => "properties",
         }
@@ -874,6 +877,8 @@ pub struct Components {
     pub mind: Option<String>,
     pub senses: Option<Senses>,
     pub script: Option<Script>,
+    /// It is not seen, with all that hangs on it, until a script or a cutscene shows it.
+    pub hidden: bool,
     pub tags: BTreeSet<String>,
     /// Free-form data that scripts and tools can read.
     pub properties: BTreeMap<String, Value>,

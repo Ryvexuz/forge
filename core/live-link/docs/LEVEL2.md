@@ -116,6 +116,7 @@ spawn GROUP
 mind ASSET
 senses [sight METRES] [angle DEGREES] [near METRES] [notice SECONDS] [hearing H] [remember SECONDS] of TAG ...
 script ASSET
+hidden
 tags TAG ...
 property NAME TYPE VALUE
 ```
@@ -142,6 +143,7 @@ property NAME TYPE VALUE
 | `water` | See [Water](#water) |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
+| `hidden` | It is not seen from the start, with all that hangs on it: models, lights, effects, marks and water. It still collides, and its scripts go on. A script shows it with `entity.visible = true`, and a cutscene with its `visible`. The editor always shows it, so that it can be placed |
 | `tags` | For `world.find_all` |
 
 The lines of `world` that have several words:

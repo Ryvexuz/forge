@@ -306,6 +306,9 @@ fn objects_and_parts_are_made_from_menus() {
         matches!(shape, Shape::Sphere { radius } if *radius == 0.5),
         "{shape:?}"
     );
+    h.click(Role::CheckBox, "Hidden at Start");
+    let parts = h.state.screen.session().editor.components(id);
+    assert!(parts.unwrap().hidden);
     h.click(Role::Button, "Remove Light");
     assert_eq!(h.state.screen.session().editor.light(id), None);
     h.key_with(ctrl(), Key::Z);
@@ -897,6 +900,11 @@ fn an_animation_graph_is_made_changed_and_saved_beside_the_level() {
         })
         .unwrap();
     h.state.screen.session_mut().editor.select([guard]);
+    h.settle();
+    // It is below what fits into the panel.
+    let name = h.find(Role::TextInput, "Name").rect.center();
+    h.move_to(name);
+    h.wheel(vec2(0.0, -30.0));
     h.settle();
     h.click(Role::Button, "Make Graph…");
     h.click(Role::Button, "Make Graph");

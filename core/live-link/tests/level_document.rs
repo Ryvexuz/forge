@@ -92,6 +92,7 @@ prefab door
     script door
     param handle entity 2
     param key text "blue"
+    hidden
     tags door
     property locked bool true
   node 2 "Handle"
@@ -123,6 +124,7 @@ entity 3 "Blue door"
   position 0 0 -4
   layer night
   copy-of door
+  override 1 without hidden
   override 1 param key text "red"
   override 1 param speed number 2
   override 2 without light
@@ -130,6 +132,7 @@ entity 3 "Blue door"
   override 2 without decal
   override 2 position 0 2 0
   override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
+  override 2 hidden
   override 2 tags shiny
 
 entity 9 "Rock"
@@ -1346,6 +1349,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             asset: "door.luau".into(),
             params: BTreeMap::new(),
         }),
+        hidden: true,
         tags: ["one".to_owned()].into(),
         properties: [("speed".to_owned(), Value::Number(5.0))].into(),
     };

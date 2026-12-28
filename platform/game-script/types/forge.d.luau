@@ -191,7 +191,7 @@ declare extern type Entity with
 	-- How much there is of each shape of the model now.
 	function shapes(self): { [string]: number }
 	-- Whether it is seen, with all that hangs on it: models, lights and effects. It still collides,
-	-- and its scripts go on.
+	-- and its scripts go on. One that is `hidden` in the level begins with false.
 	visible: boolean
 	-- Changes its light. What is left out stays, and without a table it is as the level has it.
 	-- `color` is linear, `range` in metres.

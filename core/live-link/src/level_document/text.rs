@@ -316,6 +316,9 @@ impl Writer {
             self.line(&format!("script {}", script.asset));
             self.values("param", &script.params);
         }
+        if c.hidden {
+            self.line("hidden");
+        }
         if !c.tags.is_empty() {
             let tags: Vec<_> = c.tags.iter().map(String::as_str).collect();
             self.line(&format!("tags {}", tags.join(" ")));
@@ -1218,6 +1221,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                 params: BTreeMap::new(),
             });
         }
+        "hidden" => c.hidden = true,
         "tags" => {
             while line.has_more() {
                 let tag = line.name("a tag")?;
