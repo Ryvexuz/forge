@@ -377,6 +377,15 @@ struct Step {
     token: Option<u64>,
 }
 
+/// Edits that are still being collected to become one step.
+struct Group {
+    parts: Parts,
+    /// What was selected before them.
+    selection: BTreeSet<u64>,
+    /// The revision that was saved in between, if any.
+    saved: Option<u64>,
+}
+
 /// One selected object during a drag.
 struct Dragged {
     id: u64,
@@ -397,6 +406,8 @@ pub struct LevelEditor {
     selection: BTreeSet<u64>,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// Those that were begun and not finished, the innermost last.
+    groups: Vec<Group>,
     next_step: u64,
     /// The step before the oldest one kept.
     base: u64,
@@ -425,6 +436,7 @@ impl LevelEditor {
             selection: BTreeSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            groups: Vec::new(),
             next_step: 1,
             base: 0,
             saved: Some(0),
@@ -839,8 +851,18 @@ impl LevelEditor {
         if old.is_empty() {
             return Ok(value);
         }
-        self.redo.clear();
         self.revision += 1;
+        if let Some(group) = self.groups.last_mut() {
+            old.merge(std::mem::take(&mut group.parts));
+            group.parts = old;
+            return Ok(value);
+        }
+        self.push_step(label, token, old, before);
+        Ok(value)
+    }
+
+    fn push_step(&mut self, label: &str, token: Option<u64>, old: Parts, before: BTreeSet<u64>) {
+        self.redo.clear();
         let id = self.next_step;
         self.next_step += 1;
         let mut step = Step {
@@ -860,7 +882,66 @@ impl LevelEditor {
         step.bytes = step.parts.bytes(&self.level);
         self.undo.push(step);
         self.trim();
-        Ok(value)
+    }
+
+    /// Collect all edits from here on as one step. Groups can be in each other: the outermost one
+    /// becomes the step. Ends a drag in progress without keeping it.
+    pub fn begin_group(&mut self) {
+        self.cancel_live();
+        self.groups.push(Group {
+            parts: Parts::default(),
+            selection: self.selection.clone(),
+            saved: None,
+        });
+    }
+
+    /// Whether edits are being collected. Nothing can be undone until that is over.
+    pub fn grouping(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    /// Make the edits since [`Self::begin_group`] one step, which joins the step before if it has
+    /// the same `token`. `true` if they changed anything.
+    pub fn finish_group(&mut self, label: &str, token: Option<u64>) -> bool {
+        self.cancel_live();
+        let Some(mut group) = self.groups.pop() else {
+            return false;
+        };
+        group.parts.drop_unchanged(&self.level);
+        let changed = !group.parts.is_empty();
+        if let Some(outer) = self.groups.last_mut() {
+            group.parts.merge(std::mem::take(&mut outer.parts));
+            outer.parts = group.parts;
+            outer.saved = group.saved.or(outer.saved);
+            return changed;
+        }
+        if changed {
+            self.push_step(label, token, group.parts, group.selection);
+        }
+        if let Some(saved) = group.saved {
+            // What is on the disk is either how it is now, or something in the middle of the step.
+            self.saved = (saved == self.revision).then(|| self.current_step());
+        }
+        changed
+    }
+
+    /// Put everything back as it was at [`Self::begin_group`].
+    pub fn abort_group(&mut self) {
+        self.cancel_live();
+        let Some(mut group) = self.groups.pop() else {
+            return;
+        };
+        group.parts.swap(&mut self.level);
+        self.selection = group.selection;
+        self.moment += 1;
+        if !group.parts.is_empty() {
+            self.revision += 1;
+        }
+        if let Some(outer) = self.groups.last_mut() {
+            outer.saved = group.saved.or(outer.saved);
+        } else if group.saved.is_some() {
+            self.saved = None;
+        }
     }
 
     fn trim(&mut self) {
@@ -888,6 +969,9 @@ impl LevelEditor {
             self.cancel_live();
             return true;
         }
+        if self.grouping() {
+            return false;
+        }
         let Some(step) = self.undo.pop() else {
             return false;
         };
@@ -898,6 +982,9 @@ impl LevelEditor {
 
     pub fn redo(&mut self) -> bool {
         self.cancel_live();
+        if self.grouping() {
+            return false;
+        }
         let Some(step) = self.redo.pop() else {
             return false;
         };
@@ -911,6 +998,9 @@ impl LevelEditor {
     /// another token.
     pub fn take_back(&mut self, token: u64) -> bool {
         let led = self.cancel_by_hand(token);
+        if self.grouping() {
+            return led;
+        }
         let Some(step) = self.undo.pop_if(|last| last.token == Some(token)) else {
             return led;
         };
@@ -934,11 +1024,17 @@ impl LevelEditor {
 
     /// Whether the level differs from what was last saved.
     pub fn is_dirty(&self) -> bool {
+        let mut groups = self.groups.iter().rev();
+        if let Some(saved) = groups.find_map(|group| group.saved) {
+            return saved != self.revision;
+        }
         self.saved != Some(self.current_step())
+            || self.groups.iter().any(|group| !group.parts.is_empty())
     }
 
     /// Count the level as changed until it is saved, as when it is new.
     pub fn mark_unsaved(&mut self) {
+        self.groups.iter_mut().for_each(|group| group.saved = None);
         self.saved = None;
     }
 
@@ -970,7 +1066,7 @@ impl LevelEditor {
         now: &LevelDocument,
         new_path: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        if self.drag.is_some() || self.stroke.is_some() {
+        if self.drag.is_some() || self.stroke.is_some() || self.grouping() {
             return false;
         }
         // The file at this path, if it changed because it names one that was moved.
@@ -1015,6 +1111,10 @@ impl LevelEditor {
     }
 
     pub fn mark_saved(&mut self) {
+        if let Some(group) = self.groups.last_mut() {
+            group.saved = Some(self.revision);
+            return;
+        }
         self.saved = Some(self.current_step());
     }
 }
