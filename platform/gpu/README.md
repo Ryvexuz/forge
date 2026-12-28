@@ -853,6 +853,13 @@ The Bistro street at 1920 × 1080 with `high`, on a Radeon 740M:
 Pictures that stand alone, as in tests and in Studio, have all sizes. So have those of ground, decals, particles and
 materials of nodes, and those that are not compressed yet.
 
+### Packed models
+
+glTF files may have their vertices, triangles and movements packed with `EXT_meshopt_compression` or
+`KHR_meshopt_compression`, as `gltfpack` writes them, with all filters, and as small numbers with
+`KHR_mesh_quantization`. They are unpacked while the file is read, 350 MB a second on one core. `KHR_draco_mesh_compression` is
+not read, and a file that needs it says so.
+
 ### KTX2 files
 
 Models may bring `.ktx2` pictures, named by `KHR_texture_basisu` in their glTF, and so may everything else that reads a

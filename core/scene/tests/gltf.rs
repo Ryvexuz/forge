@@ -1114,3 +1114,61 @@ fn text_gltf_names_what_it_cannot_read() {
     let bone = LAMP.replace("\"joints\": [2, 1]", "\"joints\": [2, 11]");
     assert_eq!(import(&bone), Err(GltfError::BadIndex { kind: "node", index: 11 }));
 }
+
+#[test]
+fn packed_views_are_what_they_were_before() {
+    let text = String::from_utf8(fixture("meshopt/MeshoptCubeTest.gltf")).unwrap();
+    let import = |text: &str, spare: bool| {
+        scene::gltf::import_gltf_file(text.as_bytes(), |name: &str| match name {
+            "MeshoptCubeTestFallback.bin" if !spare => Err("nobody needs it".into()),
+            _ if name.ends_with(".png") => Ok(name.as_bytes().to_vec()),
+            _ => Ok(fixture(&format!("meshopt/{name}"))),
+        })
+        .map(|mut doc| {
+            // The way triangles are packed may name another of the three corners first.
+            for part in doc.meshes.iter_mut().flat_map(|m| &mut m.primitives) {
+                for corners in part.indices.as_chunks_mut::<3>().0 {
+                    let least = (0..3).min_by_key(|k| corners[*k]).unwrap();
+                    corners.rotate_left(least);
+                }
+            }
+            doc
+        })
+    };
+    // Who does not know the extension gets the same numbers from the other file.
+    let plain = import(&text.replace("KHR_meshopt_compression", "NOT_KNOWN"), true).expect("the plain form");
+    let vertices = plain.meshes.iter().flat_map(|m| &m.primitives).map(|p| p.positions.len());
+    assert!(vertices.sum::<usize>() > 500);
+    let named = r#""uri": "MeshoptCubeTestFallback.bin","#;
+    assert!(text.contains(named));
+    let alone = text.replace(named, "");
+    let untold = edit(&alone, r#""fallback": true"#, r#""other": 1"#);
+    for text in [&text, &alone, &untold, &text.replace("KHR_meshopt", "EXT_meshopt")] {
+        assert_eq!(import(text, false).as_ref(), Ok(&plain));
+    }
+    let missing = untold.replace("KHR_meshopt_compression", "NOT_KNOWN");
+    assert!(matches!(import(&missing, false), Err(GltfError::OutOfRange(_))));
+
+    let first = text.find(r#""mode": "ATTRIBUTES""#).unwrap();
+    let (before, after) = text.split_at(first);
+    let broken = |from: &str, to: &str| {
+        let at = before.rfind(from).unwrap();
+        import(&format!("{}{to}{}{after}", &before[..at], &before[at + from.len()..]), false)
+    };
+    for (from, to) in [
+        (r#""count": 24"#, r#""count": 25"#),
+        (r#""byteStride": 20"#, r#""byteStride": 10"#),
+        (r#""byteLength": 158"#, r#""byteLength": 90"#),
+        (r#""byteLength": 158"#, r#""byteLength": 0"#),
+    ] {
+        assert!(matches!(broken(from, to), Err(GltfError::Invalid(_))), "{to}");
+    }
+    assert!(matches!(
+        broken(r#""byteLength": 158"#, r#""byteLength": 99999"#),
+        Err(GltfError::OutOfRange(_))
+    ));
+    for (from, to) in [("ATTRIBUTES", "TRIANGLES"), ("ATTRIBUTES", "WHATEVER")] {
+        let text = format!("{before}{}", after.replacen(from, to, 1));
+        assert!(matches!(import(&text, false), Err(GltfError::Invalid(_))), "{to}");
+    }
+}

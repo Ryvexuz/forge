@@ -6,6 +6,7 @@
 //! Validation order: JSON, document, asset, buffers, views, accessor fields,
 //! meshes/data, nodes, scenes, then the shared hierarchy validator.
 
+use crate::gltf_packed::{Packed, unpack};
 use crate::hierarchy::{Hierarchy, HierarchyError, Node};
 use crate::json::{self, Value};
 use crate::math::{Quat, Vec3};
@@ -1083,6 +1084,13 @@ fn glb_f32_array<const N: usize>(v: Option<&Value>, path: &str) -> Result<Option
     Ok(Some(out))
 }
 
+/// What makes a buffer view smaller, or says that a buffer stands in for such views. Both extensions have the same
+/// members; the newer one is named after Khronos.
+fn meshopt_of(v: &Value) -> Option<&Value> {
+    let all = glb_field(v, "extensions")?;
+    glb_field(all, "KHR_meshopt_compression").or_else(|| glb_field(all, "EXT_meshopt_compression"))
+}
+
 struct GlbView {
     offset: usize,
     length: usize,
@@ -1782,7 +1790,7 @@ fn import_glb_parts(
     let json_text = std::str::from_utf8(json_bytes).map_err(|_| GltfError::Utf8)?;
     let root = json::read(json_text).map_err(GltfError::Json)?;
     for name in array(glb_field(&root, "extensionsRequired"), "extensionsRequired")? {
-        if let Some(name @ ("KHR_draco_mesh_compression" | "EXT_meshopt_compression")) = glb_str(Some(name)) {
+        if let Some(name @ "KHR_draco_mesh_compression") = glb_str(Some(name)) {
             return Err(GltfError::Unsupported(name.into()));
         }
     }
@@ -1795,6 +1803,13 @@ fn import_glb_parts(
             let p = format!("buffers[{i}]");
             let length = glb_usize(glb_field(v, "byteLength"), &member(&p, "byteLength"))?
                 .ok_or_else(|| invalid(&member(&p, "byteLength")))?;
+            // What packed views have for those who cannot unpack them. Often there is nothing in it, and then only a
+            // view that needs it is wrong.
+            let spare = meshopt_of(v).and_then(|e| glb_field(e, "fallback"));
+            if matches!(spare, Some(Value::Bool(true))) || i > 0 && glb_field(v, "uri").is_none() {
+                buffers.push(GlbBuffer { within: end..end, from: None });
+                continue;
+            }
             let outside = glb_str(glb_field(v, "uri")).map(|uri| glb_resource(uri, read)).transpose()?;
             let (actual, from) = match outside {
                 Some(file) => {
@@ -1804,8 +1819,7 @@ fn import_glb_parts(
                     })?;
                     (bytes.len(), Some(GlbOrigin { file, bytes: Some(bytes), start: 0 }))
                 }
-                None if i == 0 => (bin.len(), own()),
-                None => (0, None),
+                None => (bin.len(), own()),
             };
             if length > actual {
                 return Err(GltfError::BinLength { declared: length, actual });
@@ -1829,25 +1843,54 @@ fn import_glb_parts(
         [one] => Cow::Borrowed(one),
         _ => Cow::Owned(parts.concat()),
     };
-    let bin_slice = &joined[..];
-
     let mut views = Vec::new();
+    // What was packed, one after the other. Views of it begin after all buffers.
+    let mut unpacked: Vec<u8> = Vec::new();
     for (i, v) in array(glb_field(&root, "bufferViews"), "bufferViews")?.iter().enumerate() {
         let p = format!("bufferViews[{i}]");
         let len = glb_usize(glb_field(v, "byteLength"), &member(&p, "byteLength"))?
             .ok_or_else(|| invalid(&member(&p, "byteLength")))?;
         let off = glb_usize(glb_field(v, "byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0);
         let stride = glb_usize(glb_field(v, "byteStride"), &member(&p, "byteStride"))?;
-        let buffer = glb_usize(glb_field(v, "buffer"), &member(&p, "buffer"))?.unwrap_or(0);
-        let within = buffers
-            .get(buffer)
-            .map(|buffer| &buffer.within)
-            .ok_or(GltfError::BadIndex { kind: "buffer", index: buffer })?;
-        if off.checked_add(len).is_none_or(|e| e > within.len()) {
-            return Err(GltfError::OutOfRange(p));
+        let range = |v: &Value, p: &str, off: usize, len: usize| {
+            let buffer = glb_usize(glb_field(v, "buffer"), &member(p, "buffer"))?.unwrap_or(0);
+            let within = buffers
+                .get(buffer)
+                .map(|buffer| &buffer.within)
+                .ok_or(GltfError::BadIndex { kind: "buffer", index: buffer })?;
+            if off.checked_add(len).is_none_or(|e| e > within.len()) {
+                return Err(GltfError::OutOfRange(p.to_owned()));
+            }
+            Ok(within.start + off..within.start + off + len)
+        };
+        if let Some(v) = meshopt_of(v) {
+            let p = member(&p, "extensions.EXT_meshopt_compression");
+            let number = |key: &str| glb_usize(glb_field(v, key), &member(&p, key));
+            let needed = |key: &str| number(key)?.ok_or_else(|| invalid(&member(&p, key)));
+            let bytes = range(v, &p, number("byteOffset")?.unwrap_or(0), needed("byteLength")?)?;
+            let packed = Packed {
+                bytes: &joined[bytes],
+                stride: needed("byteStride")?,
+                count: needed("count")?,
+                mode: glb_str(glb_field(v, "mode")).ok_or_else(|| invalid(&member(&p, "mode")))?,
+                filter: glb_str(glb_field(v, "filter")).unwrap_or("NONE"),
+            };
+            let bytes = unpack(&packed, len).ok_or_else(|| invalid(&p))?;
+            views.push(GlbView { offset: joined.len() + unpacked.len(), length: len, stride });
+            unpacked.extend(bytes);
+            continue;
         }
-        views.push(GlbView { offset: within.start + off, length: len, stride });
+        let within = range(v, &p, off, len)?;
+        views.push(GlbView { offset: within.start, length: len, stride });
     }
+    let joined = if unpacked.is_empty() {
+        joined
+    } else {
+        let mut all = joined.into_owned();
+        all.extend(unpacked);
+        Cow::Owned(all)
+    };
+    let bin_slice = &joined[..];
 
     let mut accessors = Vec::new();
     for (i, v) in array(glb_field(&root, "accessors"), "accessors")?.iter().enumerate() {
