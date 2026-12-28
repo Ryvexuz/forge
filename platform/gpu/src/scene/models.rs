@@ -1,7 +1,9 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
 use super::bounce::{Body, Shape};
+use super::figures::{Figures, Rods, Standing};
 use super::graphs::{Graphs, Tone, Worn, dress_of};
 use super::levels::{Level, Sight, choose};
+use super::light::View;
 use super::loading::{Coming, ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
@@ -129,6 +131,8 @@ pub(super) struct Shelved {
     pub laid: Laid,
     /// What bounced light meets. Without it light goes through.
     pub traced: Option<Arc<Body>>,
+    /// The same of a figure, roughly.
+    pub rods: Rods,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -881,6 +885,23 @@ impl Models {
             }
         }
         out
+    }
+
+    /// The placed models that bend, for what they keep bounced light from.
+    pub(super) fn figures(&self, view: &View, placed: &[Placed]) -> Figures {
+        let standing = placed.iter().filter(|p| p.visible).filter_map(|p| {
+            let model = self.get(p.model)?;
+            let joints = match p.joints.is_empty() {
+                true => &model.rest,
+                false => p.joints,
+            };
+            Some(Standing {
+                rods: &model.rods,
+                transform: &p.transform,
+                joints,
+            })
+        });
+        Figures::around(view, standing)
     }
 
     /// What bounced light meets of a model.

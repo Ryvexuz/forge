@@ -873,6 +873,7 @@ impl ModelLoader {
             cut = None;
         }
         let traced = super::bounce::Body::of_model(model, &triangles, &levels).map(Arc::new);
+        let rods = super::figures::rods(model);
         let read = if cut.is_some() {
             Usage::STORAGE
         } else {
@@ -914,6 +915,7 @@ impl ModelLoader {
                 parts: model.parts.clone(),
                 levels,
                 traced,
+                rods,
                 materials,
                 pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),

@@ -10,6 +10,7 @@ use super::describe::{
     is_finite,
 };
 use super::eyes::{self, Eyes};
+use super::figures::Figures;
 use super::glows;
 use super::governor::Governor;
 use super::graphs::{GraphId, GraphPicture, GraphState};
@@ -577,6 +578,8 @@ pub struct SceneRenderer {
     pipelines: Each<Pipelines>,
     layouts: Layouts,
     globals: wgpu::Buffer,
+    /// What figures keep light from, see figures.rs.
+    figures: wgpu::Buffer,
     globals_only: wgpu::BindGroup,
     /// The same without the move of the samples, for marks on the finished picture.
     steady: wgpu::Buffer,
@@ -790,6 +793,7 @@ impl SceneRenderer {
                 &[globals.as_entire_binding()],
             ),
             globals,
+            figures: uniform("figures", size_of::<Figures>() as u64),
             casters: Vec::new(),
             lights,
             lamp_shadows: LampShadows::default(),
@@ -2151,6 +2155,10 @@ impl SceneRenderer {
             globals.before = before;
         }
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        if bounces || self.quality.occlusion {
+            let figures = self.models.figures(&view, frame.models);
+            queue.write_buffer(&self.figures, 0, bytemuck::bytes_of(&figures));
+        }
         let sky = Sky {
             // These come in later, and what is below the horizon counts as ground.
             ground: [0.0; 3],
@@ -2483,6 +2491,13 @@ impl SceneRenderer {
             let (from, to) = (&targets.distance_from, &targets.distance);
             full(enc, "distance", &p.distance, from, to, part, clear);
         }
+        if shades {
+            let [rough, smooth] = &targets.occlusion;
+            let from = &targets.occlusion_from;
+            full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
+            let from = &targets.blur_from;
+            full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
+        }
         if let Some(nearby) = gathers {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
         }
@@ -2491,13 +2506,6 @@ impl SceneRenderer {
         }
         if let Some(mirrors) = &targets.mirrors {
             mirrors.measure(enc, p, stamps);
-        }
-        if shades {
-            let [rough, smooth] = &targets.occlusion;
-            let from = &targets.occlusion_from;
-            full(enc, "occlusion", &p.occlusion, from, rough, part, clear);
-            let from = &targets.blur_from;
-            full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
 
         let blades = grass.iter().map(|patch| patch.count).sum();
@@ -2989,7 +2997,9 @@ impl SceneRenderer {
         let globals = self.globals.as_entire_binding();
         let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
-        let nearby = self.bounce.nearby(device, half, &distance);
+        let nearby = self
+            .bounce
+            .nearby(device, half, [&distance, &occlusion[1]], &self.figures);
         let which = sampling as usize;
         let resolved = (!adds).then(|| view(make("scene resolved", full, self.light, 1, read, 1)));
         let finished = match (&resolved, &self.temporal) {
@@ -3039,6 +3049,7 @@ impl SceneRenderer {
                     TextureView(&distance),
                     self.lights[0].as_entire_binding(),
                     self.lights[1].as_entire_binding(),
+                    self.figures.as_entire_binding(),
                 ],
             ),
             distance_from: bind(

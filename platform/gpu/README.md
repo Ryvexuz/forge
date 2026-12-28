@@ -130,8 +130,8 @@ one that dies down is noticed all the same. Rays find the 64 lamps that give the
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
-- What bends on its joints, such as a character, gets bounced light, and neither blocks it nor passes it on. A part
-  that hangs on one joint, such as a door or a lantern in the wind, does both where it is now, and so does the rest
+- What bends on its joints, such as a character, gets bounced light and does not pass it on. What it keeps from
+  its surroundings comes from [rods](#figures). A part that hangs on one joint, such as a door or a lantern in the wind, does both where it is now, and so does the rest
   of its model. Trees, bushes and stones do, unlike grass and flowers.
 - A level may be one large model. For rays it comes apart into pieces of up to 40,000 triangles that are close
   together, and those that are nearest have room first. `SceneStats::left_out` says how many have none; games
@@ -444,6 +444,27 @@ Unity for up to 24 lights that do
 On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
 method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well. Following
 the light of lamps takes another 0.8 ms in the Foundry, which has dozens of them, and 0.2 ms in the wood, which has none.
+
+## Figures
+
+The light around and that of lamps without shadow maps pass a figure as if it were a handful of rods with round ends.
+They come from the skin of the model: for each joint the area that hangs on it says where a rod lies and how thick it
+is, small ones such as fingers join what is next to them, and in each picture the joints move them. Nobody has to draw
+them. The nearest 32 figures count, up to 40 metres away.
+
+- Light from around: each rod takes the light that would come from behind it, more of it on the side that light comes
+  from (`past_figures`). Under an even sky, 0.4 to 2 metres next to a post, it takes 0.71 to 0.77 of what geometry says;
+  15 of 100 are left out on purpose, as figures send back light themselves. For this the trunk and the limbs are enough.
+- Lamps without shadow maps: up to 16 rods throw soft shadows, for every lamp that gives more than a little at a place
+  (`lamp_past_figures`). Half in the shadow of a post 0.46 of the light is left, and 0.52 with a shadow map.
+- Coats, hair and what a figure carries are only as thick as the skin of the joint that they hang on.
+
+On a Radeon 740M at 1920 × 1080 and `high`, with a figure close to the camera in the yard of the Foundry, the light
+around takes 0.6 ms longer and that of its many lamps 0.5 ms.
+
+Unreal has this as
+[Capsule Shadows](https://dev.epicgames.com/documentation/en-us/unreal-engine/capsule-shadows-in-unreal-engine),
+with capsules from the physics asset of a figure.
 
 ## Mirrors
 

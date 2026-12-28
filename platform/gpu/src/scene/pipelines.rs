@@ -273,8 +273,11 @@ impl Layouts {
                 self::layout(device, "nearest", wgpu::ShaderStages::COMPUTE, &types)
             },
             occlusion: {
-                let types = [uniform, texture(float(false), D2, false), storage, storage];
-                layout("occlusion", &types)
+                let distances = texture(float(false), D2, false);
+                layout(
+                    "occlusion",
+                    &[uniform, distances, storage, storage, uniform],
+                )
             },
             blur: layout("blur", &[image(D2)]),
             resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
@@ -727,6 +730,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "lens.wgsl",
             "fullscreen.wgsl",
             "lamps.wgsl",
+            "figures.wgsl",
             "occlusion.wgsl"
         ),
     ),
@@ -829,6 +833,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
+            "figures.wgsl",
             "nearby.wgsl"
         ),
     ),

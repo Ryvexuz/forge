@@ -746,9 +746,10 @@ impl Bounce {
         &self,
         device: &wgpu::Device,
         size: wgpu::Extent3d,
-        distance: &wgpu::TextureView,
+        [distance, open]: [&wgpu::TextureView; 2],
+        figures: &wgpu::Buffer,
     ) -> Option<Nearby> {
-        let layout = &self.works.as_ref()?.near_layout;
+        let works = self.works.as_ref()?;
         let views = ["light nearby", "lean nearby"].map(|label| {
             let picture = device.create_texture(&wgpu::TextureDescriptor {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
@@ -757,15 +758,18 @@ impl Bounce {
             picture.create_view(&Default::default())
         });
         let [light, lean] = &views;
-        let from = [distance, light, lean].map(wgpu::BindingResource::TextureView);
+        let [distance, light, lean, open] =
+            [distance, light, lean, open].map(wgpu::BindingResource::TextureView);
+        let figures = figures.as_entire_binding();
+        let from = [distance, light, lean, open, figures];
         Some(Nearby {
-            from: bind(device, "light nearby", layout, &from),
+            from: bind(device, "light nearby", &works.near_layout, &from),
             groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
             views,
         })
     }
 
-    /// Fills that. The distances must be there.
+    /// Fills that. The distances must be there, and how open places are to the light around if anybody asks.
     pub(super) fn gather(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -822,7 +826,12 @@ impl Works {
             format: HDR,
             view_dimension: wgpu::TextureViewDimension::D2,
         };
-        let near_layout = layout(device, "light nearby", compute, &[plain, flat, flat]);
+        let near_layout = layout(
+            device,
+            "light nearby",
+            compute,
+            &[plain, flat, flat, plain, uniform],
+        );
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
