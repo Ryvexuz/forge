@@ -207,7 +207,7 @@ impl Show {
     /// this user. [`Self::sync`] does this for a game.
     pub fn compress_pictures(&mut self, root: &Path, renderer: &mut SceneRenderer) {
         if self.root.as_deref() != Some(root) {
-            let store = pictures_of(root).with_given(root.join(PACKED_PICTURES));
+            let store = store_of(root);
             renderer.compress_pictures(Some(Arc::new(store)));
             self.root = Some(root.to_path_buf());
         }
@@ -620,6 +620,11 @@ impl Show {
 /// one, such as the pieces it broke into, is one model.
 const fn key_of(entity: EntityId) -> u64 {
     entity.wrapping_add(1)
+}
+
+/// The same for a game, which may have brought some along.
+pub(super) fn store_of(root: &Path) -> Store {
+    pictures_of(root).with_given(root.join(PACKED_PICTURES))
 }
 
 /// The compressed pictures of the project at `root`, which are made when somebody asks for them.

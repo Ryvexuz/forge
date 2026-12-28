@@ -181,6 +181,11 @@ fn write(project: &Project, folder: &Path, game: &str, player: &Player) -> Resul
             Err(error) => lacks_pictures = Some(error),
         }
     }
+    // So that the game does not have to build them when it starts.
+    for file in super::walk::of_all_levels(project)? {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        stage.copy(&format!("{PACKED_PICTURES}/{name}"), &file)?;
+    }
     stage.add(
         NOTICES,
         include_bytes!("../../../../../THIRD_PARTY_NOTICES.md"),
