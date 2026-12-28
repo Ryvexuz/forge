@@ -447,6 +447,52 @@ pub(crate) fn written(text: &str) -> Document {
     document.unwrap()
 }
 
+impl Contents for Document {
+    fn values(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::String(self.text.as_str().to_owned()))
+    }
+
+    fn set_values(&mut self, _: &str, _: u64, values: &JsonValue) -> Result<(), String> {
+        let text = values.as_str().ok_or("a script is a text")?;
+        if text.len() as u64 > MOST_BYTES {
+            return Err("a script may not be larger than a megabyte".to_owned());
+        }
+        self.put("Change Script", &plain(text));
+        Ok(())
+    }
+
+    fn new_step(&mut self) -> u64 {
+        0
+    }
+
+    fn mark(&self) -> u64 {
+        self.states
+    }
+
+    fn back_to(&mut self, mark: u64) {
+        while self.undo.last().is_some_and(|step| step.after.0 > mark) {
+            self.undo();
+        }
+        self.redo.retain(|step| step.after.0 <= mark);
+        if self.before.0 > mark {
+            self.redo = std::mem::take(&mut self.before.1);
+        }
+    }
+
+    fn follow(&mut self) -> Result<(), String> {
+        let differs = |now: Vec<u8>| now != self.there.as_bytes();
+        match !self.is_dirty() && fs::read(&self.file).is_ok_and(differs) {
+            true => self.reload(),
+            false => Ok(()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        "A script is one text, in Luau. `content.read` gives it and `content.put` replaces it."
+            .to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,52 +567,5 @@ mod tests {
         document.watch(&Context::default());
         assert!(document.is_contested());
         fs::remove_dir_all(&folder).unwrap();
-    }
-}
-
-/// A script is one text.
-impl Contents for Document {
-    fn values(&self) -> Result<JsonValue, String> {
-        Ok(JsonValue::String(self.text.as_str().to_owned()))
-    }
-
-    fn set_values(&mut self, _: &str, _: u64, values: &JsonValue) -> Result<(), String> {
-        let text = values.as_str().ok_or("a script is a text")?;
-        if text.len() as u64 > MOST_BYTES {
-            return Err("a script may not be larger than a megabyte".to_owned());
-        }
-        self.put("Change Script", &plain(text));
-        Ok(())
-    }
-
-    fn new_step(&mut self) -> u64 {
-        0
-    }
-
-    fn mark(&self) -> u64 {
-        self.states
-    }
-
-    fn back_to(&mut self, mark: u64) {
-        while self.undo.last().is_some_and(|step| step.after.0 > mark) {
-            self.undo();
-        }
-        self.redo.retain(|step| step.after.0 <= mark);
-        if self.before.0 > mark {
-            self.redo = std::mem::take(&mut self.before.1);
-        }
-    }
-
-    fn follow(&mut self) -> Result<(), String> {
-        let differs = |now: Vec<u8>| now != self.there.as_bytes();
-        match !self.is_dirty() && fs::read(&self.file).is_ok_and(differs) {
-            true => self.reload(),
-            false => Ok(()),
-        }
-    }
-
-    fn describe(&self) -> String {
-        "A script is one text, in Luau. `content.read` gives it and `content.put` replaces it."
-            .to_owned()
     }
 }

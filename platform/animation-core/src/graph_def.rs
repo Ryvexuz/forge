@@ -1212,12 +1212,9 @@ mod tests {
         let code = code.split("#[cfg(test)]").next().unwrap();
         let reader =
             &code[code.find("fn parse_parameter").unwrap()..code.find("fn object<").unwrap()];
-        let mut lists = reader
-            .split("&[")
-            .skip(1)
-            .map(|rest| rest.split(']').next().unwrap());
+        let lists = reader.split("&[").skip(1);
         let mut known = 0;
-        while let Some(list) = lists.next() {
+        for list in lists.map(|rest| rest.split(']').next().unwrap()) {
             for name in list.split('"').skip(1).step_by(2) {
                 assert!(
                     used.iter().any(|key| key == name),
