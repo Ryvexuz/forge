@@ -114,6 +114,17 @@ impl Loose {
     }
 }
 
+/// Whether a script can write a name as it is.
+fn is_word(name: &str) -> bool {
+    const TAKEN: &str = "and break do else elseif end false for function if in local nil not or \
+                         repeat return then true until while";
+    let letters = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let first = |c: char| c.is_ascii_alphabetic() || c == '_';
+    name.starts_with(first)
+        && name.chars().all(letters)
+        && !TAKEN.split(' ').any(|word| word == name)
+}
+
 /// As Luau writes it.
 impl fmt::Display for Loose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -132,10 +143,40 @@ impl fmt::Display for Loose {
             Self::Map(map) => {
                 f.write_str("{")?;
                 for (i, (name, item)) in map.iter().enumerate() {
-                    write!(f, "{}{name} = {item}", if i > 0 { ", " } else { " " })?;
+                    f.write_str(if i > 0 { ", " } else { " " })?;
+                    match is_word(name) {
+                        true => write!(f, "{name} = {item}")?,
+                        false => write!(f, "[{name:?}] = {item}")?,
+                    }
                 }
                 f.write_str(if map.is_empty() { "}" } else { " }" })
             }
+        }
+    }
+}
+
+/// One command with its inputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub name: String,
+    pub inputs: Loose,
+}
+
+impl Call {
+    pub fn new(name: &str, inputs: impl Into<Loose>) -> Self {
+        Self {
+            name: name.to_owned(),
+            inputs: inputs.into(),
+        }
+    }
+}
+
+/// As a script writes it.
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inputs {
+            Loose::None => write!(f, "{}()", self.name),
+            inputs => write!(f, "{}({inputs})", self.name),
         }
     }
 }

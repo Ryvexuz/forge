@@ -24,6 +24,7 @@ use minds::MindDef;
 use sequence::SequenceDef;
 use vfx::EffectDef;
 
+use crate::commands::recording::Recorder;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
@@ -57,6 +58,10 @@ pub struct Session {
     pub(crate) patient: bool,
     /// Whether a script of [`crate::commands`] runs.
     pub(crate) scripting: bool,
+    /// Writes down what is done, if somebody asked for that.
+    pub(crate) recorder: Option<Recorder>,
+    /// Whether a command runs that is written down as a whole.
+    pub(crate) noting: bool,
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -196,6 +201,8 @@ impl Session {
             rehearsing: moment::Rehearsing::default(),
             patient: true,
             scripting: false,
+            recorder: None,
+            noting: false,
         })
     }
 
@@ -651,6 +658,28 @@ impl Session {
             })?;
         }
         Ok(name)
+    }
+
+    /// As [`Self::use_file`], under a name of one's own. A file that came with another one, which
+    /// knows it by its path, can still have it.
+    pub fn use_file_as(&mut self, path: &str, name: &str, token: u64) -> Result<(), EditError> {
+        let now = self.use_file(path, "Add File", token)?;
+        if now == name {
+            return Ok(());
+        }
+        let level = self.editor.level();
+        if level.used_assets().contains(now.as_str()) {
+            return refuse(format!("the level uses `{path}` as `{now}` already"));
+        }
+        if level.assets.contains_key(name) {
+            return refuse(format!("there is a file `{name}` in the level already"));
+        }
+        let asset = level.assets[&now].clone();
+        self.editor.edit_live("Add File", token, |tx| {
+            tx.put_asset(&now, None);
+            tx.put_asset(name, Some(asset));
+            Ok(())
+        })
     }
 
     /// The files that nothing in the level and no other file of its table names, by name. They are

@@ -22,8 +22,12 @@ use crate::level_edit::{LevelEditor, NavKind, Shapes, WALKER_SIZE};
 
 /// Most objects that one answer lists if nobody asks for more.
 const LISTED: u64 = 1000;
-const TURN: &str = "Degrees around x, then y, then z.";
-const OF_PARENT: &str = "In the space of the object above it, or of the level without one.";
+pub(super) const TURN: &str = "Degrees around x, then y, then z.";
+pub(super) const ALWAYS: &str =
+    "It is there wherever the players are, in a level that is loaded in pieces.";
+pub(super) const FREE: &str = "A number that no other object has. Without it, the next one.";
+pub(super) const OF_PARENT: &str =
+    "In the space of the object above it, or of the level without one.";
 
 reflect! {
     #[reflect(version = 1)]
@@ -37,7 +41,13 @@ reflect! {
         #[reflect(usual = [1.0, 1.0, 1.0])]
         scale: Option<[f64; 3]>,
         #[reflect(unit = "object", help = "The object that it goes with.")]
-        parent: Option<u64>
+        parent: Option<u64>,
+        #[reflect(help = "The layer of the world that it belongs to.")]
+        layer: Option<String>,
+        #[reflect(default = false, help = ALWAYS)]
+        always: bool,
+        #[reflect(help = FREE)]
+        id: Option<u64>
     }
 }
 
@@ -67,7 +77,7 @@ reflect! {
         ids: Option<Vec<u64>>,
         #[reflect(help = "The layer of the world that it belongs to.")]
         layer: Option<Option<String>>,
-        #[reflect(help = "It is there wherever the players are, in a level that is loaded in pieces.")]
+        #[reflect(help = ALWAYS)]
         always: Option<bool>
     }
 }
@@ -101,6 +111,27 @@ reflect! {
         turn: Option<[f64; 3]>,
         #[reflect(help = "Along the axes of the object.")]
         scale: Option<[f64; 3]>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct OnePlace {
+        #[reflect(unit = "object")]
+        id: u64,
+        #[reflect(unit = "m", help = OF_PARENT)]
+        at: Option<[f64; 3]>,
+        #[reflect(unit = "degrees", help = TURN)]
+        turn: Option<[f64; 3]>,
+        #[reflect(help = "Along the axes of the object.")]
+        scale: Option<[f64; 3]>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct PlaceEach {
+        places: Vec<OnePlace>
     }
 }
 
@@ -270,6 +301,8 @@ fn make<D: Desk>(desk: &mut D, new: With<Create, ObjectParts>) -> Result<Made, S
     needs_navigation(&mut desk.session_mut().editor, &components)?;
     let mut entity = Entity::new(head.name, components);
     entity.parent = head.parent;
+    entity.layer = head.layer;
+    entity.always = head.always;
     let here = match head.parent {
         Some(_) => [0.0; 3],
         None => desk.here(),
@@ -282,12 +315,13 @@ fn make<D: Desk>(desk: &mut D, new: With<Create, ObjectParts>) -> Result<Made, S
     if let Some(scale) = head.scale {
         entity.transform.scale = vector(scale);
     }
-    let id = desk.session_mut().editor.add(entity).map_err(shown)?;
+    let editor = &mut desk.session_mut().editor;
+    let id = editor.add_as(head.id, entity).map_err(shown)?;
     Ok(Made { id })
 }
 
 /// Walkers and what guides them need a world with navigation, so a level gets it with the first.
-fn needs_navigation(editor: &mut LevelEditor, parts: &Components) -> Result<(), String> {
+pub(super) fn needs_navigation(editor: &mut LevelEditor, parts: &Components) -> Result<(), String> {
     let wants = parts.walker.is_some() || parts.nav_link.is_some() || parts.nav_volume.is_some();
     if !wants || !editor.level().world.navigation.is_empty() {
         return Ok(());
@@ -611,7 +645,7 @@ fn look<D: Desk>(desk: &mut D, what: This) -> Result<With<Object, ObjectParts>, 
 }
 
 /// Without the parts that an object does not have.
-fn only_there(all: Value) -> Value {
+pub(super) fn only_there(all: Value) -> Value {
     let Value::Struct(mut values) = all else {
         return all;
     };
@@ -645,6 +679,31 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
         ("object.place", "Place Object", help),
         Changes,
         place,
+    ));
+    let place_each = |desk: &mut D, to: PlaceEach| {
+        let editor = &mut desk.session_mut().editor;
+        let ids: Vec<u64> = to.places.iter().map(|one| one.id).collect();
+        if meant(editor, Some(ids.clone()))?.len() != ids.len() {
+            return Err("an object has two places".to_owned());
+        }
+        let mut places = to.places.into_iter();
+        let done = editor.change_places("Place", None, &ids, |_, place| {
+            // It asks in the order of the ids.
+            let Some(to) = places.next() else {
+                return;
+            };
+            place.translation = to.at.map_or(place.translation, vector);
+            place.rotation = to.turn.map_or(place.rotation, turned);
+            place.scale = to.scale.map_or(place.scale, vector);
+        });
+        done.map_err(shown)?;
+        Ok(ManyMade { ids })
+    };
+    let help = "Moves, turns and scales several objects, each to a place of its own.";
+    all.add(command(
+        ("object.place_each", "Place Objects", help),
+        Changes,
+        place_each,
     ));
     let rename = |desk: &mut D, what: Rename| {
         let editor = &mut desk.session_mut().editor;

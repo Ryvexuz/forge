@@ -61,8 +61,22 @@ fn numbered(taken: &BTreeSet<String>, name: &str) -> String {
 impl LevelEditor {
     /// Add an entity and select it. Returns its id.
     pub fn add(&mut self, entity: Entity) -> Result<u64, EditError> {
+        self.add_as(None, entity)
+    }
+
+    /// As [`Self::add`], with an id that is still free, or any.
+    pub fn add_as(&mut self, id: Option<u64>, entity: Entity) -> Result<u64, EditError> {
         self.edit("Add", |tx| {
-            let id = tx.new_id()?;
+            let id = match id {
+                None => tx.new_id()?,
+                Some(id) if !(1..=MAX_AUTHORED_ENTITY_ID).contains(&id) => {
+                    return refused(format!("{id} is no number that an object can have"));
+                }
+                Some(id) if tx.level().entities.contains_key(&id) => {
+                    return refused(format!("there is an object {id} already"));
+                }
+                Some(id) => id,
+            };
             tx.put_entity(id, Some(entity));
             tx.select([id]);
             Ok(id)

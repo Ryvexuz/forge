@@ -47,6 +47,11 @@ impl LevelEditor {
         }
     }
 
+    /// What one object of a prefab copy consists of in the prefab.
+    pub fn original_components(&self, id: u64) -> Option<Cow<'_, Components>> {
+        self.unfold(id, false).map(Cow::Owned)
+    }
+
     /// One object of a prefab copy, with or without the changes of the copy.
     fn unfold(&self, id: u64, changed: bool) -> Option<Components> {
         let copy = owner(id);

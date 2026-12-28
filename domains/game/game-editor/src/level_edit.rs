@@ -47,7 +47,9 @@ pub use paint::ShapeRule;
 pub use paths::NewPath;
 pub use shapes::{Limb, ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
-pub use viewport::{Button, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport};
+pub use viewport::{
+    BrushStroke, Button, Deed, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport,
+};
 
 /// Undo steps kept, and roughly how much memory they may hold.
 const MAX_STEPS: usize = 1000;
@@ -84,7 +86,7 @@ fn refused<T>(why: impl Into<String>) -> Result<T, EditError> {
 
 /// The parts of the level an edit touched, as they were on the other side of
 /// it. `None` means the part did not exist.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Parts {
     name: Option<String>,
     world: Option<WorldSettings>,
@@ -771,6 +773,12 @@ impl LevelEditor {
         true
     }
 
+    /// What is being dragged and where it was, without what a cutscene leads.
+    pub fn dragged(&self) -> Vec<(u64, Transform)> {
+        let own = self.drag.iter().flatten().filter(|item| !item.led);
+        own.map(|item| (item.id, item.local)).collect()
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -961,6 +969,8 @@ impl LevelEditor {
         }
         if changed {
             self.push_step(label, token, group.parts, group.selection);
+        } else {
+            self.next_step += 1;
         }
         if let Some(saved) = group.saved {
             // What is on the disk is either how it is now, or something in the middle of the step.
@@ -983,7 +993,11 @@ impl LevelEditor {
         }
         if let Some(outer) = self.groups.last_mut() {
             outer.saved = group.saved.or(outer.saved);
-        } else if group.saved.is_some() {
+            return;
+        }
+        // Somebody may have remembered the number of the step that this would have been.
+        self.next_step += 1;
+        if group.saved.is_some() {
             self.saved = None;
         }
     }
@@ -1064,6 +1078,44 @@ impl LevelEditor {
 
     fn current_step(&self) -> u64 {
         self.undo.last().map_or(self.base, |step| step.id)
+    }
+
+    /// The number of the last step, which no other has.
+    pub fn last_step(&self) -> u64 {
+        self.current_step()
+    }
+
+    /// The step that what is done now belongs to.
+    pub fn coming_step(&self) -> u64 {
+        match self.grouping() {
+            true => self.next_step,
+            false => self.current_step(),
+        }
+    }
+
+    /// The steps since this one that count, and can still be undone.
+    pub fn steps_after(&self, id: u64) -> Vec<u64> {
+        let steps = self.undo.iter().map(|step| step.id);
+        steps.filter(|step| *step > id).collect()
+    }
+
+    /// The level right before and right after a step that can still be undone.
+    pub fn around(&self, id: u64) -> Option<[LevelDocument; 2]> {
+        let at = self.undo.iter().position(|step| step.id == id)?;
+        let mut before = self.level.clone();
+        let mut after = None;
+        for (i, step) in self.undo.iter().enumerate().skip(at).rev() {
+            if i == at {
+                after = Some(before.clone());
+            }
+            step.parts.clone().swap(&mut before);
+        }
+        Some([before, after?])
+    }
+
+    /// Whether a step counts, so that it was not undone.
+    pub fn has_step(&self, id: u64) -> bool {
+        id <= self.base || self.undo.iter().any(|step| step.id == id)
     }
 
     /// Whether the level differs from what was last saved.

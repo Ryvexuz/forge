@@ -6,6 +6,7 @@
 
 use std::sync::LazyLock;
 
+use game_editor::commands::changes::ask;
 use game_editor::commands::{Desk, Step, call, in_project, level_commands};
 use game_editor::level_edit::{Drawing, EditError, NewPath};
 use game_editor::session::Session;
@@ -48,6 +49,12 @@ impl Desk for LevelScreen {
 
     fn saved(&mut self) {
         self.told = false;
+    }
+
+    fn made_file(&mut self, path: &str) {
+        let ctx = self.ctx.clone();
+        self.files.rescan(&ctx, self.session.root());
+        self.open_file(path);
     }
 
     fn reloaded(&mut self) {
@@ -387,10 +394,13 @@ fn tools(all: &mut Commands<LevelScreen>) {
     ));
     let help = "Removes the points of a path that are held in the view, or else what is chosen.";
     let delete = |screen: &mut LevelScreen, _: Nothing| {
-        let editor = &mut screen.session.editor;
+        let session = &mut screen.session;
         let shown = |e: EditError| e.to_string();
-        if !screen.viewport.remove_held_points(editor).map_err(shown)? {
-            editor.delete_selected().map_err(shown)?;
+        let held = screen.viewport.remove_held_points(&mut session.editor);
+        if held.map_err(shown)? {
+            session.note_deeds(screen.viewport.take_deeds());
+        } else {
+            ask(session, "object.remove", Loose::None, Step::default()).map_err(shown)?;
         }
         Ok(NOTHING)
     };

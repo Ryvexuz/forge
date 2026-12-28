@@ -155,7 +155,14 @@ impl Outline {
             .show(ui, &mut self.tree, &source);
         self.id = Some(out.response.id);
         if out.selection_changed {
-            editor.select(self.tree.selected());
+            let ids = self
+                .tree
+                .selected()
+                .into_iter()
+                .map(|id| (id as f64).into());
+            let ids = [("ids", Loose::List(ids.collect()))];
+            changes::ask(session, "object.choose", ids, Step::default())?;
+            let editor = &session.editor;
             self.shown.clone_from(editor.selection());
         }
         let mut picked = context_menu(&out.response, commands, &commands::on_objects());
@@ -168,13 +175,13 @@ impl Outline {
                 changes::ask(session, "object.rename", inputs, Step::default())?;
             }
             Some(TreeChange::Move { keys, parent, .. }) => {
-                editor.select(keys);
+                session.editor.select(keys);
                 let parent = parent.map_or(Loose::None, |id| Loose::Number(id as f64));
                 let inputs = [("parent", parent)];
                 changes::ask(session, "object.set_parent", inputs, Step::default())?;
             }
             Some(TreeChange::Delete { keys }) => {
-                editor.select(keys);
+                session.editor.select(keys);
                 changes::ask(session, "object.remove", Loose::None, Step::default())?;
             }
             None => {}
