@@ -18,7 +18,8 @@ use super::game::Game;
 use super::look::lit;
 use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
-use super::state::{World, forward};
+use super::pools::ShownWater;
+use super::state::{STEP, World, forward};
 use gpu::scene::{Paint, Press};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,6 +152,7 @@ pub struct Picture<'a> {
     pub decals: Vec<ShownDecal<'a>>,
     /// What wheels and feet leave behind.
     pub tracks: Vec<ShownTrack<'a>>,
+    pub waters: Vec<ShownWater>,
     pub finishing: Finishing,
     /// What pushes over the grass it stands on.
     pub presses: Vec<Press>,
@@ -437,6 +439,14 @@ impl Game {
         });
         decals.append(&mut hanging);
         let (view, lenses) = world.view_through(part);
+        // Everything else is between its last two steps, too.
+        let time = world.waters.time() - STEP * f64::from(1.0 - part);
+        let waters = world.waters.basins();
+        let waters = waters.filter(|(id, ..)| !world.is_hidden(*id));
+        let waters = waters.map(|(_, basin, _)| ShownWater {
+            basin: basin.clone(),
+            time,
+        });
         Picture {
             view,
             lenses,
@@ -452,6 +462,7 @@ impl Game {
             effects,
             decals,
             tracks,
+            waters: waters.collect(),
             finishing: world.sight.now(),
             presses: world.presses(part, view.eye),
         }

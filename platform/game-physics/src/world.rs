@@ -9,6 +9,7 @@ use crate::joint::Joint;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
 use crate::vehicle::Vehicle;
+use crate::water::Volume;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
@@ -16,7 +17,7 @@ use rapier3d::parry::partitioning::{Bvh, BvhBuildStrategy};
 use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 
 /// A shape of a kind Rapier's continuous collision leaves out, for [`World::attach`].
 static UNSWEPT: LazyLock<SharedShape> =
@@ -143,7 +144,9 @@ pub struct World {
     /// Pairs of a resized entity, waiting to be found again.
     recheck: BTreeMap<(Id, Id), bool>,
     /// Bodies with a force on them, until the next step is over.
-    forced: BTreeSet<Id>,
+    pub(crate) forced: BTreeSet<Id>,
+    /// Of what has been in water.
+    pub(crate) volumes: BTreeMap<Id, Arc<Volume>>,
     /// End events caused by removals, delivered by the next step.
     removed: Vec<ContactEvent>,
     /// How each body that can move did so before the step, by the index of its
@@ -206,6 +209,7 @@ impl World {
             touching: BTreeMap::new(),
             recheck: BTreeMap::new(),
             forced: BTreeSet::new(),
+            volumes: BTreeMap::new(),
             removed: Vec::new(),
             before: Vec::new(),
             events: Vec::new(),
@@ -635,6 +639,7 @@ impl World {
             character.lose_ground(id);
         }
         self.vehicles.remove(&id);
+        self.volumes.remove(&id);
         let removed = &mut self.removed;
         self.recheck.retain(|&(a, b), &mut sensor| {
             let involved = a == id || b == id;
@@ -691,8 +696,9 @@ impl World {
         match self.entities.get(&id)?.kind {
             Kind::Static | Kind::Sensor => None,
             Kind::Character => {
-                let fall = self.config.gravity.y * self.rapier.integration_parameters.dt;
-                Some(self.characters.get(&id)?.velocity(fall))
+                let dt = self.rapier.integration_parameters.dt;
+                let gravity = self.config.gravity.y;
+                Some(self.characters.get(&id)?.velocity(gravity, dt))
             }
             Kind::Dynamic | Kind::Kinematic => Some(self.body(id)?.velocity),
         }

@@ -19,6 +19,7 @@ threads = { path = "../../core/threads" }
 wgpu = { workspace = true }
 
 [dev-dependencies]
+live-link = { path = "../../core/live-link" }
 log = "0.4"
 
 [lints]

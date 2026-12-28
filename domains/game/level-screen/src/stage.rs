@@ -44,6 +44,8 @@ struct Drawn {
 
 pub struct Stage {
     renderer: SceneRenderer,
+    /// How many milliseconds the GPU may take for a picture, if anybody minds.
+    limit: Option<f64>,
     show: Show,
     /// Menus and displays of the running game.
     overlay: Overlay,
@@ -88,8 +90,20 @@ struct Level {
 impl Stage {
     /// Uses the device of the interface.
     pub fn new(output: &GpuOutput) -> Result<Self, String> {
+        Self::within(output, Some(BUDGET_MS))
+    }
+
+    /// The same without a limit for the time that a picture takes. None is ever drawn smaller, or
+    /// before the shaders are there that it will have in the end, so what it shows does not depend on
+    /// what else the computer has to do.
+    pub fn patient(output: &GpuOutput) -> Result<Self, String> {
+        Self::within(output, None)
+    }
+
+    fn within(output: &GpuOutput, limit: Option<f64>) -> Result<Self, String> {
         Ok(Self {
-            renderer: renderer(output)?,
+            renderer: renderer(output, limit)?,
+            limit,
             show: Show::default(),
             overlay: Overlay::default(),
             cover: CoverScreen::default(),
@@ -108,7 +122,7 @@ impl Stage {
 
     /// Go on with the new device of the interface after the old one was lost.
     fn renew(&mut self, output: &GpuOutput) -> Result<(), String> {
-        self.renderer = renderer(output)?;
+        self.renderer = renderer(output, self.limit)?;
         self.show = Show::default();
         self.overlay.forget();
         self.cover.forget();
@@ -232,6 +246,7 @@ impl Stage {
         let drew = if let Some((game, seconds)) = screen.game() {
             self.level = None;
             self.drawn = None;
+            self.coming = false;
             self.try_on(screen);
             self.show.sync(game, &mut self.renderer)?;
             let view = self.target.view(output, size, "3D view");
@@ -308,13 +323,13 @@ impl Stage {
         Ok(self.picture() != before || self.coming || self.is_sharpening())
     }
 
-    /// Whether the same view will soon look better: at full size, once nothing moves, or with the
-    /// compressed pictures of models.
+    /// Whether the same view will soon look better: at full size, once nothing moves, with the
+    /// compressed pictures of models, or with ground and materials that are still being made.
     pub fn is_sharpening(&self) -> bool {
         // While the level is not drawn, nothing changes to them.
         let still = self.drawn.is_some();
         let better = still && self.renderer.is_rough() || self.renderer.has_better_pictures();
-        self.renderer.is_compressing() || self.current && better
+        self.renderer.is_compressing() || self.current && (better || self.coming)
     }
 
     /// Give the running game the materials as they are in their panels.
@@ -455,12 +470,15 @@ fn same_ground(a: Option<&Arc<Terrain>>, b: Option<&Arc<Terrain>>) -> bool {
     }
 }
 
-fn renderer(output: &GpuOutput) -> Result<SceneRenderer, String> {
+fn renderer(output: &GpuOutput, limit: Option<f64>) -> Result<SceneRenderer, String> {
     let ctx = output.context().clone();
     let detail = Detail::suited_to(&ctx);
     let renderer = SceneRenderer::new(ctx, output.format(), detail);
     let mut renderer = renderer.map_err(|e| e.to_string())?;
-    renderer.set_budget(BUDGET_MS);
+    match limit {
+        Some(limit) => renderer.set_budget(limit),
+        None => renderer.set_wait_for_shaders(true),
+    }
     // The view is only drawn when something changes, so there are no later pictures that what is gone
     // could fade in.
     renderer.set_stills(true);

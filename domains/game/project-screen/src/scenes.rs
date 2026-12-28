@@ -17,10 +17,11 @@ use game_runtime::world::{
     place_of, tuning_of,
 };
 use game_script::space::place;
-use gpu::scene::Picture;
+use gpu::scene::PictureFile;
 use live_link::LevelError;
 use live_link::land::Land;
 use live_link::level_document::{LevelDocument, ResolvedEntity, Sky, Sun, Terrain};
+use live_link::water::Basin;
 use materials::MaterialFile;
 use preview_stage::{Floor, LOOK_STEP, extent, solids};
 use vfx::{Air, Place, Running, Tuning};
@@ -40,7 +41,7 @@ const BURNING: u32 = 60;
 /// How long shaders may take on a busy computer.
 const SHADERS: Duration = Duration::from_secs(30);
 
-type Pictures = BTreeMap<String, Arc<Picture>>;
+type Pictures = BTreeMap<String, Arc<PictureFile>>;
 type Files = BTreeMap<String, FileBytes>;
 
 /// The effect at `path` in the project.
@@ -60,7 +61,7 @@ fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<Loade
 fn read_picture(root: &Path, path: &str, pictures: &mut Pictures) -> Result<(), String> {
     if !pictures.contains_key(path) {
         let bytes = fs::read(root.join(path)).map_err(|e| format!("`{path}`: {e}"))?;
-        let picture = Picture::from_file(&bytes).map_err(|e| format!("`{path}`: {e}"))?;
+        let picture = PictureFile::unpacked(&bytes.into()).map_err(|e| format!("`{path}`: {e}"))?;
         pictures.insert(path.to_owned(), Arc::new(picture));
     }
     Ok(())
@@ -176,6 +177,7 @@ impl Painter {
             effects,
             decals: Vec::new(),
             tracks: Vec::new(),
+            waters: Vec::new(),
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -238,6 +240,7 @@ impl Painter {
             effects: Vec::new(),
             decals,
             tracks: Vec::new(),
+            waters: Vec::new(),
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -292,6 +295,7 @@ impl Painter {
             effects: Vec::new(),
             decals: Vec::new(),
             tracks: Vec::new(),
+            waters: Vec::new(),
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -376,6 +380,7 @@ impl Painter {
         }
 
         let (mut shown, mut lights, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut waters = Vec::new();
         let mut burning: Vec<(&LoadedEffect, Running)> = Vec::new();
         let begin = Instant::now();
         for entity in &entities {
@@ -399,6 +404,10 @@ impl Painter {
                     }
                 }
                 shown.push(one);
+            }
+            if let Some(water) = &parts.water {
+                let basin = Arc::new(Basin::new(water, parts.path.as_ref(), at));
+                waters.push(world::ShownWater { basin, time: 0.0 });
             }
             if let Some(light) = &parts.light {
                 lights.push(ShownLight {
@@ -451,6 +460,7 @@ impl Painter {
                 let scale = scale.x.max(scale.y).max(scale.z);
                 Some((at.transform_point(*middle), radius * scale))
             })
+            .chain(waters.iter().filter_map(|water| pool(&water.basin)))
             .collect();
         let size = [edge as u32 * 2, edge as u32 * 9 / 8];
         let view = view_of(&entities, &places, &round, size)
@@ -494,6 +504,7 @@ impl Painter {
             effects,
             decals: marks,
             tracks: Vec::new(),
+            waters,
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -534,7 +545,7 @@ impl Painter {
         show.set_materials(worn, |name| there.pictures.get(name), renderer);
         let file = |name: &str| there.files.get(name);
         let material = |name: &str| {
-            let picture = |name: &str| there.pictures.get(name).map(|p| GroundPicture::Read(p));
+            let picture = |name: &str| there.pictures.get(name).map(GroundPicture::Read);
             there.materials?.get(name)?.laid(picture)
         };
         let set = (show.set_ground(there.ground, file, material, renderer)).and_then(|()| {
@@ -634,6 +645,18 @@ fn bounds(points: &[Vec3]) -> Option<(Vec3, f32)> {
     Some((middle, (high - middle).length()))
 }
 
+/// Where a lake or river is, and how large. The sea is everywhere.
+fn pool(basin: &Basin) -> Option<(Vec3, f32)> {
+    let [low, high] = basin.bounds();
+    let middle = DVec3::new(
+        (low[0] + high[0]) * 0.5,
+        basin.highest(),
+        (low[1] + high[1]) * 0.5,
+    );
+    let radius = 0.5 * (high[0] - low[0]).hypot(high[1] - low[1]);
+    radius.is_finite().then(|| (middle.into(), radius as f32))
+}
+
 fn around(round: &[(Vec3, f32)]) -> Option<(Vec3, f32)> {
     let ends = |&(middle, radius): &(Vec3, f32)| {
         let reach = Vec3::new(radius, radius, radius);
@@ -644,7 +667,7 @@ fn around(round: &[(Vec3, f32)]) -> Option<(Vec3, f32)> {
     bounds(&points).map(|(middle, radius)| (middle, radius / 3_f32.sqrt()))
 }
 
-/// Through the camera that the level begins with, if it sees any model from there. Often a script
+/// Through the camera that the level begins with, if it sees any model or water from there. Often a script
 /// moves it to its place first.
 fn view_of(
     entities: &[ResolvedEntity],

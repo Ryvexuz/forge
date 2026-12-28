@@ -1,9 +1,10 @@
 //! Height fields: their shape, their layers and changing them while they are shown.
 use super::*;
 use gpu::scene::{
-    Backdrop, Ground, GroundId, GroundLayer, GroundLaying, GroundMix, Picture, Region,
+    Backdrop, Ground, GroundId, GroundLayer, GroundLaying, GroundMix, Picture, PictureFile, Region,
     SceneCapture, WIDE_TILE, WIDE_TILE_POINTS, WideGround, WideTile, WideTileData,
 };
+use std::sync::Arc;
 
 pub(super) fn hills(columns: u32, rows: u32, spacing: f32) -> Vec<f32> {
     let height = |i: u32| {
@@ -302,6 +303,7 @@ fn pictures_do_not_stretch_on_cliffs() {
         height: 64,
         rgba: checks,
     };
+    let picture = Arc::new(picture.into());
     let layers = [GroundLayer {
         color: Some(&picture),
         tile: 1.0,
@@ -562,12 +564,13 @@ fn holes_in_ground_show_what_is_below() {
 }
 
 /// 64 by 64 texels.
-fn drawn(texel: impl Fn(u32, u32) -> [u8; 4]) -> Picture {
-    Picture {
+fn drawn(texel: impl Fn(u32, u32) -> [u8; 4]) -> Arc<PictureFile> {
+    let picture = Picture {
         width: 64,
         height: 64,
         rgba: (0..64 * 64).flat_map(|i| texel(i % 64, i / 64)).collect(),
-    }
+    };
+    Arc::new(picture.into())
 }
 
 #[test]

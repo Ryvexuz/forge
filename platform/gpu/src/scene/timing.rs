@@ -26,6 +26,8 @@ pub(super) enum Part {
     Occlusion,
     Grass,
     Solid,
+    /// With the copy of the scene that shows through it.
+    Water,
     /// Glass, particles and all else that is drawn over the solid scene.
     Clear,
     /// Where everything was in the last picture.
@@ -54,7 +56,7 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 18] = [
+    pub const PARTS: [&str; 19] = [
         "bounced light",
         "light in the air",
         "clouds",
@@ -67,6 +69,7 @@ impl GpuTimes {
         "ambient occlusion",
         "blades of grass",
         "solid surfaces",
+        "water",
         "particles and glass",
         "ways since the last picture",
         "samples to pixels",

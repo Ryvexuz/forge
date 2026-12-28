@@ -374,6 +374,33 @@ fn a_material_shows_on_a_ball_and_in_the_level_that_wears_it() {
 }
 
 #[test]
+fn a_level_shows_its_water() {
+    let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
+    let folder = Folder::game("water");
+    let level = |water: &str| {
+        format!(
+            "BSLEVEL 2\nlevel \"pond\"\nterrain\n  size 200\n  layer Red color 1 0 0\n\
+             entity 1 \"Eye\"\n  position 0 60 0\n  rotation-degrees -89 0 0\n  \
+             camera fov 60 near 0.1 far 500 active\n\
+             entity 2 \"Pond\"\n  position 0 10 0\n{water}"
+        )
+    };
+    folder.write("levels/dry.bslevel", level(""));
+    let lake = "  water lake 30 30 color 0 0.4 0 clear 0.5\n";
+    folder.write("levels/pond.bslevel", level(lake));
+    let mut h = open(&folder);
+    h.state.files.set_card(&card);
+    go(&mut h, "levels");
+    drawn(&mut h);
+    keep(&h, "water");
+    let [dry, pond] = ["dry.bslevel", "pond.bslevel"].map(|name| {
+        let picture = preview(&h, name);
+        share(&picture, |c| c.g() > c.r() && c.g() > c.b())
+    });
+    assert!(dry < 0.01 && pond > 0.1, "{dry} and {pond}");
+}
+
+#[test]
 fn a_level_shows_its_large_ground() {
     let card = gpu::shared_context().expect("a Vulkan or DX12 adapter");
     let folder = Folder::game("ground");

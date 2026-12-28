@@ -8,6 +8,7 @@
 use crate::shape::{finite, pose, vec3, vector};
 use crate::sweep::{Obstacle, Push, SKIN, Sweeper};
 use crate::types::{CharacterMotion, CharacterSpec, CharacterState, ContactEvent, Error, Id};
+use crate::water::Swim;
 use crate::world::{Kind, World};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
@@ -45,6 +46,7 @@ pub(crate) struct Character {
     /// Colliders near its last movement.
     near: Vec<ColliderHandle>,
     pub(crate) state: CharacterState,
+    pub(crate) swim: Option<Swim>,
 }
 
 impl Character {
@@ -65,6 +67,15 @@ impl Character {
                 grounded: false,
                 ground: None,
             },
+            swim: None,
+        }
+    }
+
+    /// The speed up or down after a step in which nothing is in the way.
+    fn falls(&self, speed: f32, gravity: f32, dt: f32) -> f32 {
+        match &self.swim {
+            Some(swim) => swim.rise(speed, gravity, dt),
+            None => speed + gravity * dt,
         }
     }
 
@@ -88,11 +99,11 @@ impl Character {
 
     /// What [`World::velocity`] reports: its own movement across, and the speed
     /// up or down it would have in the next step if nothing were said.
-    pub(crate) fn velocity(&self, fall_per_step: f32) -> Vec3 {
+    pub(crate) fn velocity(&self, gravity: f32, dt: f32) -> Vec3 {
         let up = self.vertical.unwrap_or(if self.state.grounded {
             0.0
         } else {
-            self.rise + fall_per_step
+            self.falls(self.rise, gravity, dt)
         });
         Vec3::new(self.own.x, up, self.own.z)
     }
@@ -307,7 +318,7 @@ impl World {
             } else {
                 character.rise
             };
-            held + self.config.gravity.y * dt
+            character.falls(held, self.config.gravity.y, dt)
         });
         let capsule = character.capsule();
         let centre = from.translation + vector(spec.offset);
@@ -334,7 +345,10 @@ impl World {
                 _ => Vector::ZERO,
             }
         });
-        let walk = vector(character.walk) * dt;
+        let swim = character.swim.as_ref();
+        let walk = swim.map_or(character.walk, |swim| swim.walk(character.walk));
+        let drift = vector(swim.map_or(Vec3::ZERO, Swim::drift)) * dt;
+        let walk = vector(walk) * dt + drift;
         let height = rise * dt;
 
         let reach = walk.length()
@@ -402,7 +416,9 @@ impl World {
         let walked = if before.grounded && rise <= 0.0 {
             sweeper.walk(start, walk, -height)
         } else {
-            sweeper.fly(start, walk, height)
+            let climbs = swim.is_some_and(Swim::carries);
+            let climbs = if climbs { spec.step_height } else { 0.0 };
+            sweeper.fly(start, walk, height, climbs)
         };
         let ground = walked.ground.map(|i| sweeper.obstacles[i].id);
         let own = walked.at - start;
@@ -418,7 +434,7 @@ impl World {
             id,
             from,
             moved: at - centre,
-            own,
+            own: own - drift,
             intent: vector(character.walk) + Vector::Y * rise,
             rise: if landed || walked.bumped { 0.0 } else { rise },
             grounded: landed,

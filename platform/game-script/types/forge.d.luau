@@ -147,6 +147,10 @@ declare extern type Entity with
 	-- Where it is on the path and how fast it goes, or nil if it does not ride. Both can be set.
 	ride_distance: number?
 	ride_speed: number?
+	-- Whether water carries it, for a character that does not stand on anything. Read only.
+	swimming: boolean
+	-- The part of it that is below the surface of water, from 0 to 1. Read only.
+	submerged: number
 	function has_tag(self, tag: string): boolean
 	-- Gives it a tag or takes one away, for everybody. `world.find_all` knows at once.
 	function add_tag(self, tag: string): ()
@@ -526,6 +530,24 @@ declare plants: {
 	-- Takes away what stands there for good, for everybody who plays along and in saved games that keep
 	-- the level. Grass goes too, unless `kind` says otherwise. Returns what was there.
 	clear: (at: vector, radius: number, kind: string?) -> { PlantFound },
+}
+
+export type WaterSpot = {
+	-- Of the surface, with its waves.
+	height: number,
+	-- Metres from the place that was asked for up to the surface. Below 0 above the water.
+	depth: number,
+	-- Away from the water.
+	normal: vector,
+	-- How fast the water moves.
+	flow: vector,
+	-- What is the sea, the lake or the river.
+	entity: Entity,
+}
+
+declare water: {
+	-- The surface above or below a place, or nil if there is none.
+	at: (at: vector) -> WaterSpot?,
 }
 
 declare input: {

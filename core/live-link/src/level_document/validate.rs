@@ -546,6 +546,9 @@ impl LevelDocument {
                 )));
             }
         }
+        if let Some(water) = &c.water {
+            water.check(at, c.path.is_some())?;
+        }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;
             sequence.check(at, entity_exists)?;

@@ -338,3 +338,27 @@ fn what_was_asked_for_goes_last() {
     assert!(small.get(sums[0]).is_some(), "the oldest, but in use");
     assert!(small.get(sums[1]).is_none());
 }
+
+#[test]
+fn other_things_are_kept_with_the_pictures() {
+    let (own, given) = (Folder::new("others"), Folder::new("others-given"));
+    let sum = Sum::of_all(&[b"what it", b"is made of"]);
+    assert_ne!(sum, Sum::of_all(&[b"what itis", b" made of"]));
+    let fresh = || Arc::new(Store::new([own.0.clone()]).with_given(given.0.clone()));
+    let store = fresh();
+    assert_eq!(store.find(sum), None);
+    assert_eq!(store.wanted().1, 1);
+    store.write_down(sum, b"something".to_vec());
+    store.finish();
+    assert_eq!(fresh().find(sum), Some(b"something".to_vec()));
+    let (files, missing) = store.wanted();
+    assert_eq!((files.len(), missing), (1, 0));
+
+    // It comes with a game like a picture, and what came with it goes first.
+    fs::create_dir_all(&given.0).unwrap();
+    fs::copy(&files[0], given.0.join(files[0].file_name().unwrap())).unwrap();
+    fs::write(&files[0], b"damaged and long enough").unwrap();
+    assert_eq!(fresh().find(sum), Some(b"something".to_vec()));
+    fs::remove_dir_all(&given.0).unwrap();
+    assert_eq!(fresh().find(sum), None);
+}

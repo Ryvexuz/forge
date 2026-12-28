@@ -571,6 +571,7 @@ impl Game {
             time = server.time();
         }
         self.lap(&mut lap, "network");
+        self.world.wade(time)?;
         let control = profiler::open!("scripts: control");
         self.world.party.steering = true;
         for id in self.scripts.steered() {
@@ -593,6 +594,9 @@ impl Game {
         }
         self.lap(&mut lap, "rides");
         let contacts = self.world.simulate()?;
+        for (id, event) in self.world.splashes() {
+            self.scripts.send_event(Some(id), event);
+        }
         self.lap(&mut lap, "physics");
         self.step_graphs()?;
         self.world.step_balance()?;

@@ -1953,6 +1953,7 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "foundation",
+ "live-link",
  "log",
  "materials",
  "mediaio",

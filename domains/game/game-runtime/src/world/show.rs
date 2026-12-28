@@ -30,6 +30,7 @@ use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
 use super::package::PACKED_PICTURES;
 use super::picture::{Lens, Picture};
+use super::pools::Pools;
 use super::project::{LoadedLevel, Project};
 use super::puffs::Puffs;
 
@@ -90,7 +91,7 @@ impl Look {
 /// A material that is not as the level has it, with its pictures.
 type Tried = (
     Arc<LoadedMaterial>,
-    BTreeMap<String, Arc<gpu::scene::Picture>>,
+    BTreeMap<String, Arc<gpu::scene::PictureFile>>,
 );
 
 /// What the renderer has of a level, and room for what changes in every frame.
@@ -114,6 +115,7 @@ pub struct Show {
     wardrobe: Wardrobe,
     /// Materials that somebody edits while the game goes on, by asset name.
     tried: BTreeMap<String, Tried>,
+    pools: Pools,
     /// The project whose compressed pictures the renderer uses.
     root: Option<PathBuf>,
     notes: Vec<String>,
@@ -261,9 +263,10 @@ impl Show {
                 continue;
             }
             let file = level.textures.get(name);
-            let read = (file.ok_or_else(|| "it is not loaded".to_owned()))
-                .and_then(|file| file.read().map_err(|e| e.to_string()))
-                .and_then(|bytes| gpu::scene::Picture::from_file(&bytes));
+            let read = (file.ok_or_else(|| "it is not loaded".to_owned())).and_then(|file| {
+                let file = gpu::scene::PictureFile::open(file);
+                file.map_err(|error| format!("the picture {error}"))
+            });
             match read {
                 Ok(picture) => {
                     pictures.insert(name.as_str(), Arc::new(picture));
@@ -286,7 +289,7 @@ impl Show {
     /// used any more. Returns the ones that it refused. For editors, like [`Self::set_models`].
     pub fn set_pictures<'a>(
         &mut self,
-        pictures: impl Iterator<Item = (&'a str, &'a Arc<gpu::scene::Picture>)>,
+        pictures: impl Iterator<Item = (&'a str, &'a Arc<gpu::scene::PictureFile>)>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
@@ -298,7 +301,7 @@ impl Show {
     pub fn set_decals<'a>(
         &mut self,
         decals: impl Iterator<Item = &'a LoadedDecal>,
-        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
@@ -310,7 +313,7 @@ impl Show {
     pub fn set_materials<'a>(
         &mut self,
         materials: impl Iterator<Item = (&'a str, &'a Arc<LoadedMaterial>)>,
-        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
@@ -593,12 +596,14 @@ impl Show {
         };
         self.puffs.collect(&picture.effects, view);
         self.marks.collect(&picture.decals, &picture.tracks);
+        self.pools.collect(&picture.waters, view.eye);
         draw(&Frame {
             time: seconds,
             particles: &self.puffs.clouds(),
             ribbons: &self.puffs.trails(),
             decals: &self.marks.decals,
             tracks: &self.marks.tracks(),
+            waters: &self.pools.waters,
             models: &models,
             grounds: self.floor.ids(),
             stands: &self.greenery.stands(),
@@ -668,6 +673,10 @@ pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
                     Ok(())
                 }))?;
             }
+            until_all_are_there(Box::new(|| {
+                super::greenery::prepare(&level, &models.loader());
+                Ok(())
+            }))?;
             until_all_are_there(Box::new(|| Show::default().lay_out(&level, &mut fresh()?)))?;
         }
     }

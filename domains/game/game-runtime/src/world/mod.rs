@@ -53,6 +53,7 @@ mod package;
 mod picture;
 mod planted;
 mod plants;
+mod pools;
 mod project;
 mod puffs;
 mod refresh;
@@ -73,6 +74,7 @@ mod touch;
 mod translating;
 mod vehicles;
 mod walk;
+mod water;
 mod window;
 
 pub use bank::{
@@ -108,6 +110,7 @@ pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
 pub use picture::{
     Finishing, Lens, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
 };
+pub use pools::ShownWater;
 pub use project::{LoadedLevel, Project, is_level};
 pub use refresh::refresh;
 pub use rehearse::{Rehearsed, rehearse};

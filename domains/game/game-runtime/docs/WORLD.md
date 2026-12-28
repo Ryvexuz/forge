@@ -238,6 +238,15 @@ What the lines of a [path](../../../../core/live-link/docs/LEVEL2.md#paths) say 
   `world.spawn` takes that one. In the level itself, a road moves after its path at the end of a step, if it may.
 - `rides` goes on by a step before physics, after cutscenes. The server decides where everybody is.
 
+## Water
+
+- Before `control`, water goes where its entities are and characters learn how deep they are in it. Before physics,
+  everything that falls is lifted and slowed down by it. A computer that plays steps again does the same with the
+  time of each step, so that its player swims as on the server.
+- The surface is worked out from the time of the level alone (`live_link::water`). Something wider than a metre lies on
+  the plane that fits nine places around it best.
+- At rest in still water things sleep. Waves keep what floats on them awake, but not what lies on the ground below.
+
 ## Walking
 
 A level with a `navigation` line has surfaces for its walkers to walk on; the lines are in
@@ -715,8 +724,8 @@ only compare numbers from the same kind of run.
 
 A package has the levels, exactly the assets they list, the languages with their files, `input.toml`,
 `network.toml` if the game has one, the program, SDL3, the licence notices and a launcher. In
-`packed/` are the pictures as graphics cards keep them (BC7, BC5 and BC4), so that the first start
-does not have to compress them; the export does that for those that nobody has seen yet, which can
-take minutes. A computer without a graphics card that reads them exports without them and says so.
+`packed/` are the pictures as graphics cards keep them (BC7, BC5 and BC4) and the simpler versions of
+models, so that the first start does not have to make them; the export does that for those that nobody
+has seen yet, which can take minutes. A computer without a graphics card that reads them exports without them and says so.
 `export_manifest.json` lists each file with size and SHA-256. The folder can be moved. Checks without `--play` read every file and name
 those that changed.

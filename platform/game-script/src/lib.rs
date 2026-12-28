@@ -37,6 +37,7 @@ mod sight;
 pub mod space;
 mod value;
 mod vm;
+mod water;
 
 pub use aim::{AimHost, Goal, How, Mark};
 pub use breaking::{BreakCause, BreakEvent, BreakHost};
@@ -68,6 +69,7 @@ pub use shared::ScriptLimits;
 pub use sight::{ControlName, Device, Finish, SightHost};
 pub use value::ScriptValue;
 pub use vm::{HOOKS, REMOVED, required_path, requires};
+pub use water::{InWater, WaterHost, WaterSpot};
 
 /// Whether the game calls the function of a script with this name by itself.
 pub fn is_hook(name: &str) -> bool {

@@ -16,7 +16,7 @@ type Names = [Option<String>; 4];
 
 /// One set of pictures at the renderer.
 struct Known {
-    from: [Option<Weak<scene::Picture>>; 4],
+    from: [Option<Weak<scene::PictureFile>>; 4],
     /// `None` if the renderer refused it.
     id: Option<DecalPictureId>,
 }
@@ -45,7 +45,7 @@ impl Marks {
     pub fn set_pictures<'a>(
         &mut self,
         decals: impl Iterator<Item = &'a LoadedDecal>,
-        picture: impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         let mut old = std::mem::take(&mut self.pictures);
@@ -179,7 +179,7 @@ impl Marks {
 }
 
 fn add(
-    [color, normal, surface, glow]: [Option<&Arc<scene::Picture>>; 4],
+    [color, normal, surface, glow]: [Option<&Arc<scene::PictureFile>>; 4],
     renderer: &mut SceneRenderer,
 ) -> Result<DecalPictureId, String> {
     // One without any picture is filled with its tint.
@@ -189,11 +189,14 @@ fn add(
         rgba: vec![255; 4],
     };
     let none = [color, normal, surface, glow].iter().all(Option::is_none);
+    fn pixels(file: Option<&Arc<scene::PictureFile>>) -> Result<Option<&scene::Picture>, String> {
+        file.map(|file| file.pixels()).transpose()
+    }
     let picture = DecalPicture {
-        color: color.map(|picture| &**picture).or(none.then_some(&plain)),
-        normal: normal.map(|picture| &**picture),
-        metal_rough: surface.map(|picture| &**picture),
-        glow: glow.map(|picture| &**picture),
+        color: pixels(color)?.or(none.then_some(&plain)),
+        normal: pixels(normal)?,
+        metal_rough: pixels(surface)?,
+        glow: pixels(glow)?,
     };
     (renderer.add_decal_picture(&picture)).map_err(|error| error.to_string())
 }

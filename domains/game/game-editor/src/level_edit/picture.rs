@@ -90,6 +90,7 @@ impl LevelEditor {
             effects: Vec::new(),
             decals: Vec::new(),
             tracks: Vec::new(),
+            waters: self.waters(),
             finishing: Finishing::default(),
             presses: Vec::new(),
         })

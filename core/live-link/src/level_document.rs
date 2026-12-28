@@ -32,6 +32,7 @@ mod text;
 mod thinking;
 mod uses;
 mod validate;
+mod water;
 
 pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
@@ -50,6 +51,7 @@ pub use refresh::Refreshed;
 pub use scene::Sequence;
 pub use thinking::Senses;
 pub use validate::is_identifier;
+pub use water::{STEEPEST_WAVES, Water, WaterKind, Waves};
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
 pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -645,6 +647,7 @@ pub enum ComponentKind {
     Grips,
     Path,
     Rides,
+    Water,
     Sequence,
     Spawn,
     Mind,
@@ -655,7 +658,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -677,6 +680,7 @@ impl ComponentKind {
         Self::Grips,
         Self::Path,
         Self::Rides,
+        Self::Water,
         Self::Sequence,
         Self::Spawn,
         Self::Mind,
@@ -709,6 +713,7 @@ impl ComponentKind {
             Self::Grips => "grip",
             Self::Path => "path",
             Self::Rides => "rides",
+            Self::Water => "water",
             Self::Sequence => "sequence",
             Self::Spawn => "spawn",
             Self::Mind => "mind",
@@ -747,6 +752,8 @@ pub struct Components {
     pub path: Option<Path>,
     /// The path of another entity that it moves along.
     pub rides: Option<Rides>,
+    /// Its surface is as high as the entity, or as its path.
+    pub water: Option<Water>,
     pub sequence: Option<Sequence>,
     /// Name of the group that starts here, for example `player`.
     pub spawn: Option<String>,
