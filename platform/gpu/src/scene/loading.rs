@@ -872,7 +872,7 @@ impl ModelLoader {
         } else if size > limits.max_storage_buffer_binding_size {
             cut = None;
         }
-        let traced = super::bounce::Shape::of_model(model, &triangles, &levels).map(Arc::new);
+        let traced = super::bounce::Body::of_model(model, &triangles, &levels).map(Arc::new);
         let read = if cut.is_some() {
             Usage::STORAGE
         } else {

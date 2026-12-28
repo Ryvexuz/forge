@@ -209,6 +209,7 @@ impl Layouts {
                 depth(D2, false),
                 depth(D2, several),
                 plain(several),
+                storage,
             ]
         };
         Self {
@@ -276,7 +277,7 @@ impl Layouts {
                 layout("occlusion", &types)
             },
             blur: layout("blur", &[image(D2)]),
-            resolve: both("resolve", &|several| vec![plain(several), uniform]),
+            resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
@@ -675,6 +676,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "stored.wgsl",
             "lens.wgsl",
             "fullscreen.wgsl",
+            "light_scale.wgsl",
             "average.wgsl",
             "veil.wgsl",
             "veiled.wgsl"
@@ -734,6 +736,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "globals.wgsl",
             "stored.wgsl",
             "fullscreen.wgsl",
+            "light_scale.wgsl",
             "average.wgsl",
             "resolve.wgsl"
         ),
