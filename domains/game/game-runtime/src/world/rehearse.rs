@@ -1637,12 +1637,14 @@ impl Rehearsal<'_> {
 
     /// Draws without menus and without waiting for the pixels, so that the GPU is as busy as in a
     /// window. Otherwise it saves power and says that everything takes three times as long.
-    fn draw_unread(&mut self) -> Result<Option<GpuTimes>, String> {
+    /// Says how many milliseconds it took to prepare, too.
+    fn draw_unread(&mut self) -> Result<(Option<GpuTimes>, f64), String> {
         let seconds = self.steps as f32 * STEP as f32;
         let seat = &mut self.seats[self.at];
         let Some(stage) = &mut seat.stage else {
-            return Ok(None);
+            return Ok((None, 0.0));
         };
+        let start = Instant::now();
         let (width, height) = seat.size;
         stage.show.sync(&seat.game, stage.capture.renderer_mut())?;
         let capture = &mut stage.capture;
@@ -1651,14 +1653,15 @@ impl Rehearsal<'_> {
             capture.draw(frame, width, height)
         });
         drawn.map_err(|e| format!("the picture: {e}"))?;
+        let prepared = start.elapsed().as_secs_f64() * 1e3;
         gpu::wait_idle(&capture.renderer().context().device);
         profiler::frame();
-        Ok(capture.renderer_mut().take_gpu_times())
+        Ok((capture.renderer_mut().take_gpu_times(), prepared))
     }
 
     fn measure(&mut self, count: u32, what: What) -> Result<(), Stop> {
         let (plays, drawn) = (what != What::Pictures, what != What::Steps);
-        let mut pictures = Vec::new();
+        let (mut pictures, mut prepared) = (Vec::new(), Vec::new());
         if drawn {
             // Loading is not what a player sees over and over.
             for _ in 0..WARM_UP {
@@ -1666,6 +1669,10 @@ impl Rehearsal<'_> {
             }
         }
         self.add_up(drawn);
+        if drawn {
+            // Pictures that add up have shaders of their own, which are made with the first of them.
+            self.draw_unread()?;
+        }
         let limited = |seat: &Seat| seat.stage.as_ref().is_some_and(|s| s.limited);
         if drawn && limited(&self.seats[self.at]) {
             for _ in 0..FITTING {
@@ -1680,7 +1687,9 @@ impl Rehearsal<'_> {
                     self.step()?;
                 }
                 if drawn {
-                    pictures.extend(self.draw_unread()?);
+                    let (times, ms) = self.draw_unread()?;
+                    pictures.extend(times);
+                    prepared.push(ms);
                 }
             }
             Ok(())
@@ -1711,6 +1720,14 @@ impl Rehearsal<'_> {
         println!(
             "{} pictures of {width} x {height}: the GPU took {median:.2} ms, 95 % below {most:.2} ms",
             pictures.len()
+        );
+        prepared.sort_by(f64::total_cmp);
+        let at = |share: f64| prepared[((prepared.len() as f64 - 1.0) * share) as usize];
+        println!(
+            "  {:.2} ms to prepare one on the processor, 95 % below {:.2} ms, longest {:.2} ms",
+            at(0.5),
+            at(0.95),
+            at(1.0)
         );
         if let Some(bytes) = stage.capture.renderer().context().memory() {
             println!("  {:.0} MB on the graphics card", bytes as f64 / 1e6);
