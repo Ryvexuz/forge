@@ -323,3 +323,87 @@ fn all_scripts_are_searched_and_changed_at_once() {
         h.tree_text()
     );
 }
+
+const LAMPS: &str = "
+for i = 1, tonumber(arguments[1]) or 2 do
+    object.create({ name = 'Tool Lamp', at = { i, 2, 0 }, light = true })
+end
+view.show({ what = 'grid', on = false })
+print(object.list({ name = 'Tool Lamp' }).count, 'lamps')
+";
+
+#[test]
+fn a_tool_script_runs_from_the_menu_and_is_one_step() {
+    let folder = Folder::new("run-tool");
+    fs::create_dir_all(folder.0.join("tools")).unwrap();
+    fs::write(folder.0.join("tools/lamps.luau"), LAMPS).unwrap();
+    let mut h = open(&folder);
+    let before = h.state.session().editor.level().clone();
+    h.click(Role::MenuItem, "Tools");
+    h.click(Role::MenuItem, "Run Tool Script…");
+    assert!(shows(&h, "lamps.luau"), "{}", h.tree_text());
+    h.click(Role::TextInput, "Words for it, with spaces between them");
+    h.type_text("3");
+    h.click(Role::Button, "Run");
+    until(&mut h, "its words", |h| {
+        shows(h, "tools/lamps.luau: 3 lamps")
+    });
+    let editor = &h.state.session().editor;
+    assert_eq!(editor.undo_label(), Some("Run lamps"));
+    assert_eq!(editor.level().entities.len(), before.entities.len() + 3);
+    h.key_with(Modifiers::CTRL, Key::Z);
+    assert_eq!(*h.state.session().editor.level(), before);
+
+    // One that fails says where, and leaves the level alone.
+    let wrong = "object.create({})\nobject.create({ colour = 1 })";
+    fs::write(folder.0.join("tools/lamps.luau"), wrong).unwrap();
+    h.key_with(Modifiers::CTRL | Modifiers::SHIFT, Key::R);
+    h.click(Role::Button, "Run");
+    until(&mut h, "what is wrong", |h| {
+        shows(h, "tools/lamps.luau:2: object.create: there is no `colour`")
+    });
+    assert_eq!(*h.state.session().editor.level(), before);
+}
+
+#[test]
+fn a_new_tool_script_is_checked_against_the_commands() {
+    let folder = Folder::new("new-tool");
+    // The example that new projects have is right as well.
+    let camp = "../../../host/studio/templates/first_level/tools/camp.luau";
+    let camp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(camp);
+    fs::create_dir_all(folder.0.join("tools")).unwrap();
+    fs::copy(camp, folder.0.join("tools/camp.luau")).unwrap();
+    let mut h = open(&folder);
+    h.click(Role::MenuItem, "Tools");
+    h.click(Role::MenuItem, "New Tool Script…");
+    h.click(Role::Button, "Make Script");
+    let path = "tools/tool.luau";
+    until(&mut h, "the script", |h| {
+        h.try_find(Role::MultilineTextInput, path).is_some()
+    });
+    messages(&mut h);
+    let checked = |h: &Screen| {
+        let all = h.state.scripts();
+        !all.is_busy() && all.problems().contains_key(path)
+    };
+    until(&mut h, "the checker", checked);
+    let problems = |h: &Screen| {
+        let all = h.state.scripts().problems();
+        let of = |path: &str| all.get(path).cloned().unwrap_or_else(|| panic!("{path}"));
+        (of(path), of("tools/camp.luau"))
+    };
+    let (new, camp) = problems(&h);
+    assert_eq!((new, camp), (Vec::new(), Vec::new()));
+
+    change(
+        &folder,
+        "tools/camp.luau",
+        "level.rename({ name",
+        "level.rename({ nmae",
+    );
+    until(&mut h, "the mistake", |h| shows(h, "tools/camp.luau:"));
+    // What it made can be run at once.
+    h.key_with(Modifiers::CTRL | Modifiers::SHIFT, Key::R);
+    h.click(Role::Button, "Run");
+    until(&mut h, "the lamps", |h| shows(h, "10 lamps are there"));
+}

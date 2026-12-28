@@ -13,10 +13,11 @@ use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::{NavShown, Session};
 use game_runtime::world::{Cover, Cuts, Game, View};
-use game_script::LogLevel;
 use game_script::debug::Go;
+use game_script::{LogLevel, TOOL_FOLDER, is_tool};
 use live_link::level_document::{AssetKind, Components, MAX_AUTHORED_ENTITY_ID, Script};
 use reflect::command::Loose;
+use studio_ui::controls::choice::choice;
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
 use studio_ui::controls::menu::{Menu, menu_bar};
@@ -157,6 +158,12 @@ enum Question {
         name: String,
         problem: Option<String>,
     },
+    /// Which tool script is to run, and with what.
+    Tool {
+        paths: Vec<String>,
+        chosen: usize,
+        arguments: String,
+    },
     New {
         new: NewFile,
         name: String,
@@ -199,6 +206,8 @@ pub struct LevelScreen {
     request: Option<Request>,
     playing: Option<Playing>,
     messages: Messages,
+    /// What the last tool script was started with.
+    arguments: String,
     scripts: Scripts,
     debug: DebugPanel,
     search: Search,
@@ -417,7 +426,9 @@ impl LevelScreen {
             ctx: Context::default(),
             burning: Burning::new(session.root()),
             texts: Texts::new(session.root()),
-            scripts: Scripts::new(session.root()),
+            scripts: Scripts::new(session.root(), || {
+                game_editor::commands::definitions(doing::table())
+            }),
             debug: DebugPanel::default(),
             search: Search::new(session.root()),
             halts: 0,
@@ -449,6 +460,7 @@ impl LevelScreen {
             request: None,
             playing: None,
             messages: Messages::default(),
+            arguments: String::new(),
             beside: Beside::default(),
             sound: true,
             changes: 0,
@@ -459,6 +471,11 @@ impl LevelScreen {
     /// The files of the project, as their panel shows them.
     pub fn files(&self) -> &ProjectScreen {
         &self.files
+    }
+
+    /// The scripts of the project, and what is wrong with them.
+    pub fn scripts(&self) -> &Scripts {
+        &self.scripts
     }
 
     pub fn session(&self) -> &Session {
@@ -1563,7 +1580,7 @@ impl LevelScreen {
                         match self.act("file.create", inputs, Step::default()) {
                             Ok(_) => {
                                 self.open_new(ctx, &path);
-                                if new.ending == script_screen::ENDING {
+                                if new.ending == script_screen::ENDING && !is_tool(&path) {
                                     let done = give_script(&mut self.session, &path);
                                     self.report(done);
                                 }
@@ -1575,6 +1592,46 @@ impl LevelScreen {
                         }
                     }
                     Named::Cancelled => {}
+                }
+            }
+            Question::Tool {
+                paths,
+                mut chosen,
+                mut arguments,
+            } => {
+                let names: Vec<&str> = paths
+                    .iter()
+                    .map(|path| path.strip_prefix(TOOL_FOLDER).unwrap_or(path))
+                    .collect();
+                let answer = Dialog::new("Run Tool Script", &["Cancel", "Run"])
+                    .main_enabled(!paths.is_empty())
+                    .show(ctx, |ui| {
+                        if paths.is_empty() {
+                            let text = "The project has no scripts in its folder `tools` yet. \
+                                        New Tool Script in the menu Tools makes one.";
+                            return ui_text(ui, text);
+                        }
+                        ui_text(ui, "All that it does is one step to undo.");
+                        let mut values = [chosen];
+                        let width = ui.available_width();
+                        let _ = choice(ui, "Script", &names, &mut values, width);
+                        chosen = values[0];
+                        let _ = TextField::new("Words for it, with spaces between them")
+                            .show(ui, &mut arguments);
+                    });
+                match answer {
+                    None => {
+                        self.question = Some(Question::Tool {
+                            paths,
+                            chosen,
+                            arguments,
+                        });
+                    }
+                    Some(Answer::Button(1)) => {
+                        self.arguments = arguments;
+                        self.run_tool(&paths[chosen]);
+                    }
+                    _ => {}
                 }
             }
             Question::SaveAs { mut name, problem } => {
@@ -1632,6 +1689,35 @@ impl LevelScreen {
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    /// Runs a script for the person at the screen, who sees what it says.
+    fn run_tool(&mut self, path: &str) {
+        let words = self.arguments.split_whitespace().map(Loose::from).collect();
+        let inputs = [("path", path.into()), ("arguments", Loose::List(words))];
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let step = format!("Run {}", name.trim_end_matches(".luau"));
+        match self.act("script.run", inputs, Step::once(&step)) {
+            Ok(answer) => {
+                let printed = answer.get("printed").and_then(Loose::list);
+                let returned = answer.get("returned");
+                let lines: Vec<&str> = (printed.unwrap_or_default().iter())
+                    .chain(returned)
+                    .filter_map(Loose::text)
+                    .collect();
+                if !lines.is_empty() {
+                    self.dock.open(MESSAGES);
+                }
+                for line in lines {
+                    self.messages.add(LogLevel::Info, format!("{path}: {line}"));
+                }
+                self.toasts.push(ToastKind::Success, format!("Ran {name}"));
+            }
+            Err(problem) => {
+                self.dock.open(MESSAGES);
+                self.messages.add(LogLevel::Error, problem.to_string());
             }
         }
     }
@@ -1766,6 +1852,17 @@ const NEW_SCRIPT: NewFile = NewFile {
     stem: "script",
     near: &[AssetKind::Script],
     create: script_screen::create,
+};
+
+const NEW_TOOL: NewFile = NewFile {
+    title: "New Tool Script",
+    button: "Make Script",
+    about: "It works on the level that is open, with all that the menus can do. Run Tool Script in \
+            the menu Tools starts it.",
+    ending: script_screen::ENDING,
+    stem: "tool",
+    near: &[],
+    create: script_screen::create_tool,
 };
 
 const NEW_DECAL: NewFile = NewFile {

@@ -10,6 +10,7 @@ use game_editor::commands::{Desk, Step, call, in_project, level_commands};
 use game_editor::level_edit::{Drawing, EditError, NewPath};
 use game_editor::session::Session;
 use game_script::debug::Go;
+use game_script::{TOOL_FOLDER, is_tool};
 use reflect::command::{Command, Commands, Effect, Loose, Nothing, Record, Refusal};
 use reflect::reflect;
 use viewport_tools::{Camera, Mode, Side, Space};
@@ -22,6 +23,17 @@ use crate::{
 };
 
 impl Desk for LevelScreen {
+    fn table() -> &'static Commands<Self> {
+        table()
+    }
+
+    fn text(&self, path: &str) -> Option<String> {
+        match self.beside.get(path)? {
+            Editor::Script(script) => Some(script.text().to_owned()),
+            _ => None,
+        }
+    }
+
     fn session(&self) -> &Session {
         &self.session
     }
@@ -142,7 +154,7 @@ reflect! {
 }
 
 reflect! {
-    pub enum Kind { SoundBank, Effect, Script, Decal, Material, Mind, Menu, Cutscene }
+    pub enum Kind { SoundBank, Effect, Script, Decal, Material, Mind, Menu, Cutscene, Tool }
 }
 
 reflect! {
@@ -204,12 +216,14 @@ impl Kind {
             Self::Mind => crate::NEW_MIND,
             Self::Menu => crate::NEW_MENU,
             Self::Cutscene => crate::NEW_SEQUENCE,
+            Self::Tool => crate::NEW_TOOL,
         }
     }
 
     /// The word for it.
     pub fn of(new: &NewFile) -> &'static str {
         match new.ending {
+            _ if new.title == crate::NEW_TOOL.title => "tool",
             sound_screen::ENDING => "sound_bank",
             effect_screen::ENDING => "effect",
             script_screen::ENDING => "script",
@@ -524,6 +538,9 @@ fn files(all: &mut Commands<LevelScreen>) {
     let create = |screen: &mut LevelScreen, what: Create| {
         let new = what.kind.new_file();
         let path = new_path(&screen.session, &what.path, new.ending)?;
+        if what.kind == Kind::Tool && !is_tool(&path) {
+            return Err(format!("a tool script is in the folder `{TOOL_FOLDER}`"));
+        }
         (new.create)(screen.session.root(), &path)?;
         let ctx = screen.ctx.clone();
         screen.files.rescan(&ctx, screen.session.root());
@@ -668,6 +685,18 @@ fn questions(all: &mut Commands<LevelScreen>) {
     ask("ask.command", "Find Command", help, |screen| {
         screen.palette.open()
     });
+    let help = "Asks which script of the folder `tools` should run.";
+    ask("ask.script", "Run Tool Script", help, |screen| {
+        let paths = screen.session.tools();
+        // The one that is open is probably meant.
+        let open = |path: &String| screen.beside.get(path).is_some();
+        let chosen = paths.iter().position(open).unwrap_or(0);
+        screen.question = Some(Question::Tool {
+            paths,
+            chosen,
+            arguments: screen.arguments.clone(),
+        });
+    });
     let help = "Asks what a prefab of the chosen object should be called.";
     ask("ask.prefab", "Make Prefab", help, |screen| {
         let editor = &screen.session.editor;
@@ -706,6 +735,7 @@ fn questions(all: &mut Commands<LevelScreen>) {
                 near?.rsplit_once('/')
             });
             let stem = match folder {
+                _ if what.kind == Kind::Tool => format!("{TOOL_FOLDER}{}", new.stem),
                 Some((folder, _)) => format!("{folder}/{}", new.stem),
                 None if new.ending == script_screen::ENDING => format!("scripts/{}", new.stem),
                 None => new.stem.to_owned(),

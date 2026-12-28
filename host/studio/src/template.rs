@@ -27,10 +27,11 @@ macro_rules! first_level {
     };
 }
 
-const FIRST_LEVEL: [File; 3] = first_level![
+const FIRST_LEVEL: [File; 4] = first_level![
     "levels/main.bslevel",
     "scripts/camera.luau",
     "scripts/player.luau",
+    "tools/camp.luau",
 ];
 const FIRST_LEVEL_SHARED: [File; 3] = example![".luaurc", "models/floor.glb", "models/player.glb"];
 

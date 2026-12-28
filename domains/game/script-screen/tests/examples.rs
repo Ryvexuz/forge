@@ -25,7 +25,7 @@ fn check(project: &str) {
     scripts(&root, &root, &mut paths);
     assert!(!paths.is_empty());
     let ctx = Context::default();
-    let mut all = Scripts::new(&root);
+    let mut all = Scripts::new(&root, String::new);
     let end = Instant::now() + Duration::from_secs(40);
     while all.problems().len() < paths.len() || all.is_busy() {
         assert!(Instant::now() < end, "{:?}", all.problems().keys());

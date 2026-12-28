@@ -94,6 +94,12 @@ pub fn all() -> CommandSet {
         new("to_top", "Edit", "Move Out of Group")
             .calls("object.set_parent", NONE)
             .shortcut(ctrl_shift(Key::G)),
+        new("run_tool", "Tools", "Run Tool Script…")
+            .calls("ask.script", NONE)
+            .icon(Icon::Script)
+            .shortcut(ctrl_shift(Key::R)),
+        new("new_tool", "Tools", "New Tool Script…")
+            .calls("ask.new_file", [("kind", "tool".into())]),
         new("prefab_make", "Prefab", "Make Prefab…").calls("ask.prefab", NONE),
         new("prefab_reset", "Prefab", "Undo Changes of This Copy").calls("prefab.reset", NONE),
         new("prefab_unpack", "Prefab", "Unpack Copy").calls("prefab.unpack", NONE),
@@ -520,6 +526,9 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("local"),
                 Command("snap"),
+                Separator,
+                Command("run_tool"),
+                Command("new_tool"),
             ],
         ),
         Menu::new(
