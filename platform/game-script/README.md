@@ -195,7 +195,8 @@ place. What is gone stays gone for everybody who plays along, for walkers and in
 
 How things look can change while the game goes on:
 
-- `entity.visible = false` hides the entity and all that hangs on it.
+- `entity.visible = false` hides the entity and all that hangs on it. One with the word `hidden` in the level begins
+  like that.
 - `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
   light, and `lamp:light()` says what it is like now.
 - `camera:set_camera({ focus = 3, stop = 1.8, fov = 40 })` changes a camera: things are sharp that many metres
@@ -277,7 +278,10 @@ world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -
 - **`world.picture`** takes the words of [`finish`](../../core/live-link/docs/LEVEL2.md) in a level. What a call does
   not name is as the level has it.
 - **`world.daylight`** moves the sun and changes the sky: `from` is the way to the sun, `color` and `strength` are
-  its light, `sky` the light of the sky, then `clouds`, `stars` and `mist`. In a sky with
+  its light, `sky` the light of the sky, then `clouds`, `ice` (thin clouds, far above the others),
+  `stars` and `mist`. `moon` is the day of the month,
+  `moonlight` how strong the moon shines, and `moon_from` the way to it. Without them it is as in the level, by itself a
+  full moon that comes up when the sun sets. In a sky with
   [`air`](../../core/live-link/docs/LEVEL2.md) a low sun is red by itself, and it is night when it is well below the horizon.
   Leave `strength` alone there: it is the sun outside of the air, so a weaker one makes the evening sky black.
   Within `seconds` the sun goes along the shortest arc. Like `world.picture` it is about the computer that it is

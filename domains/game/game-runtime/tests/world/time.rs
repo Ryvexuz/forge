@@ -318,11 +318,11 @@ fn a_script_moves_the_sun() {
     let folder = Folder::new("time-day");
     folder.write(
         "day.luau",
-        b"function start() world.daylight({ from = vector.create(0, 0, 5), sky = 0.5, stars = 3 }, 1) end\n\
+        b"function start() world.daylight({ from = vector.create(0, 0, 5), sky = 0.5, stars = 3, ice = 0.75 }, 1) end\n\
           function on_event(name)\n\
           if name == 'night' then world.daylight({ strength = 0, clouds = 1 }) else world.daylight() end end",
     );
-    let world = "world\n  sky-ambient 0.25\n  sky-air 1 clouds 0.5\n  sun 0 -2 0 intensity 4\n\
+    let world = "world\n  sky-ambient 0.25\n  sky-air 1 clouds 0.5 ice 0.25\n  sun 0 -2 0 intensity 4\n\
                  entity 1 \"Hall\"\n  script day\n";
     let level = folder.level("day", &[("day", "day.luau")], world);
     let mut game = start(&level);
@@ -341,6 +341,7 @@ fn a_script_moves_the_sun() {
     assert!(near(sun.intensity, 4.0));
     assert!(near(half.sky.ambient, 0.375), "{}", half.sky.ambient);
     assert!(near(half.sky.air.unwrap().clouds, 0.5));
+    assert!(near(half.sky.air.unwrap().ice, 0.5));
     let event = |name: &str| game_script::Event {
         name: name.to_owned(),
         data: None,
@@ -353,10 +354,78 @@ fn a_script_moves_the_sun() {
     assert_eq!(night.sun.unwrap().intensity, 0.0);
     assert_eq!(night.sky.ambient, 0.25);
     assert_eq!(night.sky.air.unwrap().clouds, 1.0);
+    assert_eq!(night.sky.air.unwrap().ice, 0.25);
     game.send_event(None, event("day"));
     wait(&mut game, 2);
     let day = game.picture();
     assert_eq!((day.sky, day.sun), own);
+}
+
+/// Days have no moon unless they say so, nights have a full one, and scripts another one.
+#[test]
+fn the_moon_shines_at_night() {
+    let folder = Folder::new("time-moon");
+    folder.write(
+        "moon.luau",
+        b"local all = {
+              night = { from = vector.create(0, -1, 0.2) },
+              half = { from = vector.create(-1, 0, 0), moon = 7.4 },
+              none = { from = vector.create(0, -1, 0.2), moonlight = 0 },
+              own = { from = vector.create(0, -1, 0.2), moonlight = 2, moon_from = vector.create(0, 2, 0) },
+          }
+          function on_event(name) world.daylight(all[name]) end",
+    );
+    // One level begins at noon, and the other one at night.
+    let script = "entity 1 \"Hall\"\n  script moon\n";
+    for (sun, name) in [
+        ("  sun 0 -2 0 intensity 4\n", "moon"),
+        ("  sun 0 1 -0.2 intensity 4\n", "moon-night"),
+    ] {
+        let world = format!("world\n  sky-air 1\n{sun}{script}");
+        let level = folder.level(name, &[("moon", "moon.luau")], &world);
+        let mut game = start(&level);
+        let mut show = game_runtime::world::Show::default();
+        let mut now = |game: &mut Game, name: &str| {
+            let event = game_script::Event {
+                name: name.to_owned(),
+                data: None,
+                sender: None,
+                everywhere: false,
+            };
+            game.send_event(None, event);
+            wait(game, 2);
+            show.frame(&game.picture(), 0.0, |frame| frame.environment.sky.moon)
+        };
+        let near = |moon: gpu::scene::Moon, [x, y, z]: [f32; 3]| {
+            let d = moon.direction;
+            (d[0] - x).abs() < 0.01 && (d[1] - y).abs() < 0.01 && (d[2] - z).abs() < 0.01
+        };
+        let usual = gpu::scene::Moon::default();
+        let level = now(&mut game, "as the level has it");
+        assert_eq!(level.is_some(), name == "moon-night");
+        let night = now(&mut game, "night").unwrap();
+        assert!(near(night, [0.0, 0.98, -0.196]), "{night:?}");
+        for (one, two) in night.color.iter().zip(usual.color) {
+            assert!((one - two).abs() < 1e-4, "{night:?}");
+        }
+        assert!((night.size - usual.size).abs() < 2e-4 && !night.full);
+        let half = now(&mut game, "half").unwrap();
+        assert!(near(half, [0.0, 0.707, 0.707]), "{half:?}");
+        assert_eq!(now(&mut game, "none"), None);
+        let own = now(&mut game, "own").unwrap();
+        assert!(near(own, [0.0, 1.0, 0.0]), "{own:?}");
+        assert!((own.color[2] - 0.11).abs() < 1e-4);
+    }
+    // A light of an entity can be the sun, and without any there is nothing to light a moon.
+    let moon = |name: &str, body: &str| {
+        let level = folder.level(name, &[], &format!("world\n  sky-air 1\n{body}"));
+        let game = start(&level);
+        game_runtime::world::Show::default()
+            .frame(&game.picture(), 0.0, |frame| frame.environment.sky.moon)
+    };
+    let up = "entity 1 \"Sun\"\n  rotation 0.70710677 0 0 0.70710677\n  light directional color 1 1 1 intensity 3\n";
+    assert!(moon("moon-lamp", up).is_some());
+    assert_eq!(moon("moon-dark", ""), None);
 }
 
 #[test]

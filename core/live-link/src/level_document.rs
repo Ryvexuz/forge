@@ -23,6 +23,7 @@ mod catalog;
 mod convert;
 mod expand;
 mod grips;
+mod moon;
 mod moving;
 mod paths;
 mod plants;
@@ -38,6 +39,7 @@ pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use grips::{Grip, Grips};
+pub use moon::Moon;
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use paths::{
     AtEnd, Bend, InRow, LEAST_STEP, Lies, MAX_ALONG_PATH, MAX_PATH_POINTS, MAX_PATH_ROWS, Path,
@@ -259,12 +261,15 @@ pub struct Air {
     /// Metres from the height zero of the level to where clouds begin, and from there to the top of the highest.
     pub clouds_from: f32,
     pub clouds_high: f32,
+    /// How much of the sky has thin clouds of ice, far above the others, from 0 to 1.
+    pub ice: f32,
     /// Metres from the sea to the height zero of the level.
     pub above: f32,
     /// How bright stars are at night, one as they look to eyes that are used to the dark.
     pub stars: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
+    pub moon: Moon,
 }
 
 impl Default for Air {
@@ -275,9 +280,11 @@ impl Default for Air {
             clouds: 0.25,
             clouds_from: 1200.0,
             clouds_high: 1400.0,
+            ice: 0.0,
             above: 100.0,
             stars: 1.0,
             land: [0.2, 0.19, 0.17],
+            moon: Moon::default(),
         }
     }
 }
@@ -759,12 +766,13 @@ pub enum ComponentKind {
     Mind,
     Senses,
     Script,
+    Hidden,
     Tags,
     Properties,
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -793,6 +801,7 @@ impl ComponentKind {
         Self::Mind,
         Self::Senses,
         Self::Script,
+        Self::Hidden,
         Self::Tags,
         Self::Properties,
     ];
@@ -827,6 +836,7 @@ impl ComponentKind {
             Self::Mind => "mind",
             Self::Senses => "senses",
             Self::Script => "script",
+            Self::Hidden => "hidden",
             Self::Tags => "tags",
             Self::Properties => "properties",
         }
@@ -870,6 +880,8 @@ pub struct Components {
     pub mind: Option<String>,
     pub senses: Option<Senses>,
     pub script: Option<Script>,
+    /// It is not seen, with all that hangs on it, until a script or a cutscene shows it.
+    pub hidden: bool,
     pub tags: BTreeSet<String>,
     /// Free-form data that scripts and tools can read.
     pub properties: BTreeMap<String, Value>,

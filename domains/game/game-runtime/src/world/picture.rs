@@ -9,7 +9,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{Daylight, EntityId};
 use live_link::level_document::{
-    Body, Camera, Collider, Finish, Fog, Light, LightKind, Look, Mist, Sky, Sun, WorldSettings,
+    Body, Camera, Collider, Finish, Fog, Light, LightKind, Look, Mist, Moon, Sky, Sun,
+    WorldSettings,
 };
 use vfx::Running;
 
@@ -494,7 +495,14 @@ fn daylit(settings: &WorldSettings, light: Daylight) -> (Sky, Option<Sun>, Optio
     sky.ambient = light.sky;
     if let Some(air) = &mut sky.air {
         air.clouds = light.clouds;
+        air.ice = light.ice;
         air.stars = light.stars;
+        air.moon = Moon {
+            day: light.moon,
+            light: light.moonlight,
+            from: light.moon_from.map(|from| from.to_array()),
+            ..air.moon
+        };
     }
     let sun = settings.sun.clone().or_else(|| {
         // A level without a sun can be given one.

@@ -1154,7 +1154,10 @@ mod tests {
             daylight: Way::of_kept(&[
                 vec![0.3, 2.5],
                 Vec::new(),
-                vec![-0.7, 0.1, 0.0, 1.0, 0.9, 0.3, 4.2, 0.4, 1.0, 0.6, 0.0],
+                vec![
+                    -0.7, 0.1, 0.0, 1.0, 0.9, 0.3, 4.2, 0.4, 1.0, 0.6, 0.0, 1.5, 7.3, 0.4, 0.3,
+                    0.2, 0.1,
+                ],
             ])
             .unwrap(),
             marks: KeptMarks {
@@ -1203,6 +1206,7 @@ mod tests {
         }
         assert_eq!(again.end(), memory);
 
+        // As saved before there was a moon.
         let light = "\"daylight\":[[0,1],[],[1,0,0,1,1,1,1,1,1,1,1]]";
         let head =
             |light: &str| format!("{{\"layers\":{{}},\"next\":{{\"$entity\":\"9\"}},{light}}}");

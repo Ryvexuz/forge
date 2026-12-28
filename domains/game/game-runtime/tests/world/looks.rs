@@ -188,6 +188,55 @@ fn what_is_hidden_hides_all_that_hangs_on_it() {
 }
 
 #[test]
+fn what_the_level_hides_is_there_when_a_script_shows_it() {
+    let folder = Folder::new("looks-hidden");
+    let level = build_with(&folder, "");
+    let text = std::fs::read_to_string(&level).unwrap();
+    let text = text.replace("  script post\n", "  script post\n  hidden\n");
+    std::fs::write(&level, text).unwrap();
+    let data = folder.0.join("data");
+    let play = || {
+        let options = GameOptions {
+            saves: Saves::open(&data, "one").unwrap(),
+            ..GameOptions::default()
+        };
+        Game::new(Project::open(&level).unwrap(), options).unwrap()
+    };
+    let shown = |game: &Game| {
+        // The sparks shine as well once there are some.
+        (game.picture().models.len(), lamp(game))
+    };
+    let mut game = play();
+    wait(&mut game, 2);
+    say(&mut game, "say");
+    // To hide it once more changes nothing.
+    say(&mut game, "hide");
+    wait(&mut game, 2);
+    assert!(game.picture().lights.is_empty());
+    assert_eq!(shown(&game), (0, None));
+    let log = game.world_mut().take_log();
+    assert!(
+        log[0].1.ends_with("false true true 1, 0.5, 0 2 6"),
+        "{log:?}"
+    );
+    say(&mut game, "show");
+    say(&mut game, "say");
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), (1, Some(USUAL)));
+    let log = game.world_mut().take_log();
+    assert!(log[0].1.contains("true true true"), "{log:?}");
+    // The level remembers that it is shown now.
+    game.save().unwrap();
+    drop(game);
+    let mut game = play();
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), (1, Some(USUAL)));
+    say(&mut game, "hide");
+    wait(&mut game, 2);
+    assert_eq!(shown(&game), (0, None));
+}
+
+#[test]
 fn what_is_held_by_something_hidden_is_hidden() {
     let folder = Folder::new("looks-held");
     let more = "entity 4 \"Box\"\n  model cube\n  position 5 0 0\n\

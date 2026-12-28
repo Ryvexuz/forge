@@ -9,8 +9,8 @@ use game_editor::commands::Step;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
-    Animation, Body, BreakPattern, Collider, Components, Content, Drive, Effect, Entity, Guide,
-    Held, JointKind, LevelDocument, LightKind, Ragdoll, Shape, Terrain,
+    Air, Animation, Body, BreakPattern, Collider, Components, Content, Drive, Effect, Entity,
+    Guide, Held, JointKind, LevelDocument, LightKind, Ragdoll, Shape, Sun, Terrain,
 };
 use reflect::command::Loose;
 use studio_ui::accesskit::Role;
@@ -306,10 +306,51 @@ fn objects_and_parts_are_made_from_menus() {
         matches!(shape, Shape::Sphere { radius } if *radius == 0.5),
         "{shape:?}"
     );
+    h.click(Role::CheckBox, "Hidden at Start");
+    let parts = h.state.screen.session().editor.components(id);
+    assert!(parts.unwrap().hidden);
     h.click(Role::Button, "Remove Light");
     assert_eq!(h.state.screen.session().editor.light(id), None);
     h.key_with(ctrl(), Key::Z);
     assert!(h.state.screen.session().editor.light(id).is_some());
+}
+
+#[test]
+fn a_level_gets_another_moon() {
+    let folder = Folder::new("moon");
+    let mut empty = LevelDocument::new("Night");
+    empty.world.sky.air = Some(Air::default());
+    // It has just set.
+    empty.world.sun = Some(Sun {
+        direction: [1.0, 0.02, 0.0],
+        ..Sun::default()
+    });
+    let mut h = new(&folder, empty);
+    let moon = |h: &Screen| level(h).world.sky.air.unwrap().moon;
+    // The first half one, wide as in a picture book.
+    fill(&mut h, Role::SpinButton, "Day of the Moon", "7.383");
+    fill(&mut h, Role::SpinButton, "Size of the Moon", "4");
+    let now = moon(&h);
+    assert_eq!((now.day, now.size, now.from), (7.383, 4.0, None));
+    // A place of its own begins where that one stood, in the south.
+    h.click(Role::CheckBox, "Own Place of the Moon");
+    let height = h.find(Role::SpinButton, "Height of the Moon");
+    assert!((height.number.unwrap() - 45.0).abs() < 0.5, "{height:?}");
+    fill(&mut h, Role::SpinButton, "Height of the Moon", "10");
+    let [x, y, z] = moon(&h).from.unwrap();
+    assert!((y - 0.1736).abs() < 1e-3 && z > 0.98 && x.abs() < 0.03);
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(moon(&h), now);
+    fill(&mut h, Role::SpinButton, "Clouds of Ice", "0.5");
+    assert_eq!(level(&h).world.sky.air.unwrap().ice, 0.5);
+    // Without its light there is nothing else to say about it.
+    fill(&mut h, Role::SpinButton, "Moonlight", "0");
+    assert_eq!(moon(&h).light, 0.0);
+    assert!(
+        h.try_find(Role::SpinButton, "Day of the Moon").is_none(),
+        "it is still there"
+    );
 }
 
 #[test]
@@ -861,6 +902,11 @@ fn an_animation_graph_is_made_changed_and_saved_beside_the_level() {
         })
         .unwrap();
     h.state.screen.session_mut().editor.select([guard]);
+    h.settle();
+    // It is below what fits into the panel.
+    let name = h.find(Role::TextInput, "Name").rect.center();
+    h.move_to(name);
+    h.wheel(vec2(0.0, -30.0));
     h.settle();
     h.click(Role::Button, "Make Graph…");
     h.click(Role::Button, "Make Graph");

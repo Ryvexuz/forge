@@ -578,6 +578,7 @@ fn has(c: &Components, kind: ComponentKind) -> bool {
         ComponentKind::Mind => c.mind.is_some(),
         ComponentKind::Senses => c.senses.is_some(),
         ComponentKind::Script => c.script.is_some(),
+        ComponentKind::Hidden => c.hidden,
         ComponentKind::Tags => !c.tags.is_empty(),
         ComponentKind::Properties => !c.properties.is_empty(),
     }
@@ -673,8 +674,10 @@ pub(super) fn only_there(all: Value) -> Value {
     };
     let nothing = Value::Option(Some(Box::new(Value::Option(None))));
     let empty = Value::Option(Some(Box::new(Value::List(Vec::new()))));
+    // Only `hidden` is a yes or no by itself.
+    let off = Value::Option(Some(Box::new(Value::Bool(false))));
     for value in &mut values {
-        if *value == nothing || *value == empty {
+        if *value == nothing || *value == empty || *value == off {
             *value = Value::Option(None);
         }
     }

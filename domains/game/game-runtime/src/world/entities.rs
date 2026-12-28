@@ -223,6 +223,8 @@ pub struct Entities {
     names: BTreeMap<String, BTreeSet<EntityId>>,
     tags: BTreeMap<String, BTreeSet<EntityId>>,
     cameras: BTreeSet<EntityId>,
+    /// What the level does not show from the start.
+    hidden: BTreeSet<EntityId>,
     moved: Vec<EntityId>,
     /// What is fastened to joints.
     seated: BTreeSet<EntityId>,
@@ -283,6 +285,11 @@ impl Entities {
         all.find(active).or(first)
     }
 
+    /// Whether the level hides anything from the start.
+    pub fn hides(&self) -> bool {
+        !self.hidden.is_empty()
+    }
+
     /// Adds a group in which parents may come after their children.
     pub fn add(&mut self, group: Vec<ResolvedEntity>) {
         let ids: BTreeSet<EntityId> = group.iter().map(|entity| entity.id).collect();
@@ -300,6 +307,9 @@ impl Entities {
             }
             if entity.components.camera.is_some() {
                 self.cameras.insert(id);
+            }
+            if entity.components.hidden {
+                self.hidden.insert(id);
             }
             let properties = entity.components.properties.iter();
             let properties = properties.map(|(k, v)| (k.clone(), v.into())).collect();
@@ -579,6 +589,7 @@ impl Entities {
                 continue;
             };
             self.cameras.remove(id);
+            self.hidden.remove(id);
             self.seated.remove(id);
             if let Some(base) = entity.base.and_then(|base| self.all.get_mut(&base)) {
                 base.riders.remove(id);

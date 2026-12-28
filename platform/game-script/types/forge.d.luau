@@ -191,7 +191,7 @@ declare extern type Entity with
 	-- How much there is of each shape of the model now.
 	function shapes(self): { [string]: number }
 	-- Whether it is seen, with all that hangs on it: models, lights and effects. It still collides,
-	-- and its scripts go on.
+	-- and its scripts go on. One that is `hidden` in the level begins with false.
 	visible: boolean
 	-- Changes its light. What is left out stays, and without a table it is as the level has it.
 	-- `color` is linear, `range` in metres.
@@ -415,11 +415,20 @@ declare world: {
 			strength: number?,
 			-- The light that the sky itself gives, as `ambient` in the level.
 			sky: number?,
-			-- These two only show in a sky with air.
+			-- These three only show in a sky with air: how much of it is behind clouds, how much has thin
+			-- clouds of ice far above them, and how bright the stars are.
 			clouds: number?,
+			ice: number?,
 			stars: number?,
 			-- How dense the mist is, in a level that has some.
 			mist: number?,
+			-- The moon of a sky with air: its day of the month, from 0 for a new one over 14.8 for a full
+			-- one to 29.5, and how strong it shines, 0 for none. By itself it is full and comes up when
+			-- the sun sets.
+			moon: number?,
+			moonlight: number?,
+			-- The way to it, instead of the place that follows from its day and the sun.
+			moon_from: vector?,
 		}?,
 		seconds: number?
 	) -> (),

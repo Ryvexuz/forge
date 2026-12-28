@@ -228,6 +228,7 @@ impl Override {
             mind: _,
             senses: _,
             script: _,
+            hidden: _,
             tags: _,
             properties: _,
         } = wanted;
@@ -276,6 +277,12 @@ impl Override {
             }
         } else if original.script.is_some() {
             remove.insert(ComponentKind::Script);
+        }
+        if original.hidden != wanted.hidden {
+            set.hidden = wanted.hidden;
+            if !wanted.hidden {
+                remove.insert(ComponentKind::Hidden);
+            }
         }
         if original.tags.is_subset(&wanted.tags) {
             set.tags = wanted.tags.difference(&original.tags).cloned().collect();
@@ -340,6 +347,7 @@ impl Override {
         replace(&mut components.mind, &set.mind);
         replace(&mut components.senses, &set.senses);
         replace(&mut components.script, &set.script);
+        components.hidden |= set.hidden;
         components.tags.extend(set.tags.iter().cloned());
         components.properties.extend(set.properties.clone());
         if let Some(Script { params, .. }) = &mut components.script {
@@ -379,6 +387,7 @@ impl Components {
             ComponentKind::Mind => self.mind = None,
             ComponentKind::Senses => self.senses = None,
             ComponentKind::Script => self.script = None,
+            ComponentKind::Hidden => self.hidden = false,
             ComponentKind::Tags => self.tags.clear(),
             ComponentKind::Properties => self.properties.clear(),
         }

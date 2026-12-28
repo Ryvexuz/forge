@@ -9,7 +9,7 @@ world
   bounce 1
   mirrors 1
   sky-ambient 0.3
-  sky-air 3 land 0.12 0.1 0.09
+  sky-air 3 ice 0.25 land 0.12 0.1 0.09
   sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows
   mist 0.006 height 15
   look natural adapt 0.4 even 0.1 0.15

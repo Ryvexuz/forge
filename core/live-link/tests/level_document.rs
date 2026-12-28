@@ -27,7 +27,7 @@ world
   sky-horizon 0.4 0.5 0.6
   sky-ambient 0.25
   sky-texture dusk
-  sky-air 2 density 0.5 clouds 0.75 clouds-from 900 clouds-high 2000 above 250 stars 0.5 land 0.25 0.5 0.125
+  sky-air 2 density 0.5 clouds 0.75 clouds-from 900 clouds-high 2000 ice 0.375 above 250 stars 0.5 land 0.25 0.5 0.125 moon 7.5 moonlight 2 moon-from 0.5 1 -0.25 moon-color 1 0.5 0.25 moon-size 2 moon-full
   bounce 0.75
   mirrors 0.5
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
@@ -92,6 +92,7 @@ prefab door
     script door
     param handle entity 2
     param key text "blue"
+    hidden
     tags door
     property locked bool true
   node 2 "Handle"
@@ -123,6 +124,7 @@ entity 3 "Blue door"
   position 0 0 -4
   layer night
   copy-of door
+  override 1 without hidden
   override 1 param key text "red"
   override 1 param speed number 2
   override 2 without light
@@ -130,6 +132,7 @@ entity 3 "Blue door"
   override 2 without decal
   override 2 position 0 2 0
   override 2 collider sphere 0.5 dynamic 2 friction 0.5 bounce 0.25
+  override 2 hidden
   override 2 tags shiny
 
 entity 9 "Rock"
@@ -230,6 +233,10 @@ fn plants_are_kept_exactly_and_checked() {
         ("plant Fern every 0.2 solid 0.1 1", "at least 0.5 m apart"),
         ("plant Fern size 2 1", "smaller than the smallest"),
         ("plant Fern leans 1.5", "must be 0 to 1"),
+        (
+            "plant Fern material moss",
+            "materials in the file of their model",
+        ),
         ("clear 0 0", "`radius` is missing"),
         ("clear 0 0 radius 0", "radius of a clearing"),
         ("clear 0 0 radius 501", "at most 500 m"),
@@ -1346,6 +1353,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             asset: "door.luau".into(),
             params: BTreeMap::new(),
         }),
+        hidden: true,
         tags: ["one".to_owned()].into(),
         properties: [("speed".to_owned(), Value::Number(5.0))].into(),
     };
