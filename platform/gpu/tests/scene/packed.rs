@@ -4,6 +4,7 @@ use super::graphs::{all, def, word};
 use super::ground::{gap, ground, hills};
 use super::models::{File, HERE, ball, front, shot, surrounded};
 use super::*;
+use foundation::file_bytes::FileBytes;
 use gpu::scene::{
     Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Particle, ParticleBatch,
     ParticleLook, Picture, PictureFile, Placed,
@@ -755,7 +756,8 @@ fn a_file_is_not_unpacked_if_its_compressed_picture_is_there() {
     let mut scene = capture(&World::default());
     let store = folder.hold(&mut scene);
     let packed = pack(256, 256, texels.as_flattened(), Kind::Color, Care::Quick);
-    store.keep(Sum::of(256, 256, Kind::Color, &bytes), &packed);
+    let sum = FileBytes::from(bytes).sum().unwrap();
+    store.keep(Sum::of(256, 256, Kind::Color, &sum), &packed);
     store.finish();
     let got = shown(&mut scene, &model);
     let (near, _) = gap(&want, &got);
@@ -767,7 +769,7 @@ fn a_file_is_not_unpacked_if_its_compressed_picture_is_there() {
 fn pictures_of_ground_are_not_unpacked_on_the_next_start() {
     let _gpu = serial();
     let folder = Folder::new("ground-files");
-    let file = |color: fn(f32, f32) -> [f32; 4]| -> Arc<[u8]> {
+    let file = |color: fn(f32, f32) -> [f32; 4]| -> FileBytes {
         let texels = painted(256, color);
         let png = mediaio::png::export_rgba_png_bytes(256, 256, texels.as_flattened());
         png.unwrap().into()

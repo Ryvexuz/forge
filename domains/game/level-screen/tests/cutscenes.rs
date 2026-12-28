@@ -341,6 +341,7 @@ fn a_role_offers_what_the_game_can_change_of_it() {
         kind: LightKind::Point { range: 9.0 },
         color: [1.0; 3],
         intensity: 2.0,
+        size: Light::SIZE,
         shadows: false,
     };
     let guard = Components {

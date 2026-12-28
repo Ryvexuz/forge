@@ -1952,6 +1952,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "bytemuck",
+ "foundation",
  "live-link",
  "log",
  "materials",
@@ -3283,6 +3284,7 @@ version = "0.1.0"
 dependencies = [
  "basisu",
  "ctt-bc7f",
+ "foundation",
  "mediaio",
  "ruzstd",
  "threads",

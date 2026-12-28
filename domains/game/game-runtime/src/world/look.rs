@@ -350,6 +350,7 @@ pub(super) fn lit(worn: Option<Worn>, light: &Light) -> Option<Light> {
         kind,
         color: now.color,
         intensity: now.intensity,
+        size: light.size,
         shadows: light.shadows,
     })
 }

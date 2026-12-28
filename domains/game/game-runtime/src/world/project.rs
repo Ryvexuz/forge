@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::resolve_uri;
+use foundation::file_bytes::FileBytes;
 use game_physics::Prepared;
 use game_ui::{FileUse, ScreenDef};
 use live_link::land::Land;
@@ -45,7 +46,7 @@ pub fn is_level(path: &Path) -> bool {
         && matches!(start.last(), Some(b'\n' | b'\r' | b' '))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Project {
     /// What the paths of assets start from.
     pub root: PathBuf,
@@ -82,7 +83,7 @@ pub struct LoadedLevel {
     /// By asset name, like all of the following.
     pub models: BTreeMap<String, Arc<Model>>,
     /// In a level with parts only those of the sky, of effects, of decals and of materials.
-    pub textures: BTreeMap<String, Arc<[u8]>>,
+    pub textures: BTreeMap<String, FileBytes>,
     /// None in a level with parts.
     pub sounds: BTreeMap<String, Arc<[u8]>>,
     pub fonts: BTreeMap<String, Arc<[u8]>>,
@@ -131,7 +132,12 @@ pub struct Files {
     known: BTreeMap<String, Arc<Model>>,
     /// Files that the language of the player has in the place of others.
     instead: Instead,
+    held: Arc<Held>,
 }
+
+/// By path, with the SHA-256 that it was compared with. Whoever needs one that is being read waits
+/// for that.
+type Held = Mutex<BTreeMap<String, Arc<Mutex<Option<(Option<String>, FileBytes)>>>>>;
 
 impl Files {
     /// The same files in another language.
@@ -140,6 +146,7 @@ impl Files {
             root: self.root.clone(),
             known: self.known.clone(),
             instead,
+            held: self.held.clone(),
         }
     }
 
@@ -164,8 +171,40 @@ impl Files {
         let asset = level.assets.get(name);
         let asset = asset.filter(|asset| asset.kind == AssetKind::Model);
         let asset = asset.ok_or("the level has no such model")?;
-        let bytes = self.bytes(level, name)?;
-        Model::new(bytes, |uri| self.beside(level, asset, uri))
+        Model::held(&self.held(level, name)?, |uri| {
+            self.beside(level, asset, uri)
+        })
+    }
+
+    /// A file for somebody who may need it again later, compared like in [`Self::bytes`]. Many models
+    /// can have the same picture, and all of them get the same one.
+    pub fn held(&self, level: &LevelDocument, name: &str) -> Result<FileBytes, String> {
+        let asset = level.assets.get(name);
+        let asset = asset.ok_or_else(|| format!("there is no asset `{name}`"))?;
+        let own = self.instead.get(&asset.path);
+        let path = own.unwrap_or(&asset.path);
+        let sum = own.is_none().then(|| asset.sha256.clone());
+        let slot = {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.entry(path.clone()).or_default().clone()
+        };
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((known, file)) = &*slot
+            && *known == sum
+            && file.is_current()
+        {
+            return Ok(file.clone());
+        }
+        let read = match own {
+            Some(own) => {
+                let read = FileBytes::open(&self.root.join(own), u64::MAX);
+                read.map_err(|e| format!("{own}: {e}"))
+            }
+            None => asset.hold(&self.root).map_err(|e| e.to_string()),
+        };
+        let (file, _) = read?;
+        *slot = Some((sum, file.clone()));
+        Ok(file)
     }
 
     /// Reads a file and compares it with the size and hash in the level. One that a language has in
@@ -205,9 +244,9 @@ impl Files {
     }
 
     /// Reads a file that a model names, which has to be an asset of the level too.
-    fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
+    fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<FileBytes, String> {
         let (name, _) = neighbour(level, model, uri)?;
-        self.bytes(level, name)
+        self.held(level, name)
     }
 }
 
@@ -235,7 +274,7 @@ enum Loaded {
     Sequence(SequenceDef),
     Bank(SoundBank),
     Model(Arc<Model>),
-    Texture(Vec<u8>),
+    Texture(FileBytes),
     Sound(Vec<u8>),
     Font(Vec<u8>),
     Ground(Land),
@@ -442,8 +481,8 @@ impl Loader {
                 Ok(Loaded::Model(model)) => {
                     loaded.models.insert(asset_name, model);
                 }
-                Ok(Loaded::Texture(bytes)) => {
-                    loaded.textures.insert(asset_name, bytes.into());
+                Ok(Loaded::Texture(file)) => {
+                    loaded.textures.insert(asset_name, file);
                 }
                 Ok(Loaded::Sound(bytes)) => {
                     loaded.sounds.insert(asset_name, bytes.into());
@@ -554,7 +593,7 @@ impl Loader {
                 Loaded::Sequence(sequence)
             }
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
-            AssetKind::Texture => Loaded::Texture(bytes()?),
+            AssetKind::Texture => Loaded::Texture(self.files.held(&self.document, name)?),
             AssetKind::Sound => Loaded::Sound(bytes()?),
             AssetKind::Font => Loaded::Font(bytes()?),
             AssetKind::SoundBank => {
@@ -564,7 +603,10 @@ impl Loader {
                 let path = asset.verify(&self.files.root).map_err(|e| e.to_string())?;
                 Loaded::Ground(Land::open(&path)?)
             }
-            AssetKind::Data => bytes().map(|_| Loaded::Data)?,
+            AssetKind::Data => self
+                .files
+                .held(&self.document, name)
+                .map(|_| Loaded::Data)?,
         })
     }
 
@@ -866,7 +908,7 @@ impl LoadedLevel {
             // What is not there has been said already.
             let model = self.models.get(model)?;
             let picture = recipe.breakable.inside.as_ref();
-            let picture = picture.map(|name| files.bytes(&self.document, name));
+            let picture = picture.map(|name| files.held(&self.document, name));
             let picture = picture.transpose();
             Some(picture.and_then(|picture| cook(model, recipe, picture)))
         });
@@ -1084,6 +1126,7 @@ impl Project {
             root: self.root.clone(),
             known: self.known.clone(),
             instead: Instead::new(),
+            held: Arc::default(),
         }
     }
 

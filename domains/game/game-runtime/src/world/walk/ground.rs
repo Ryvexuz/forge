@@ -47,10 +47,9 @@ impl Bounds {
                 (Vec3::ZERO, Vec3::new(radius, tall * 0.5, radius))
             }
             Shape::Mesh(_) => {
-                let vertices = mesh.map_or(&[][..], Mesh::vertices);
-                let mut all = vertices.iter().map(|&v| scaled(v, scale));
-                let first = all.next().unwrap_or(Vec3::ZERO);
-                let (low, high) = all.fold((first, first), |(a, b), v| (a.min(v), b.max(v)));
+                let ends = mesh.and_then(Mesh::ends).unwrap_or_default();
+                let [a, b] = ends.map(|v| scaled(v, scale));
+                let (low, high) = (a.min(b), a.max(b));
                 ((low + high) * 0.5, (high - low) * 0.5)
             }
         };
@@ -123,8 +122,9 @@ pub(super) fn solid(collider: &Collider, at: Transform, mesh: Option<&Mesh>) -> 
         }
         Shape::Mesh(_) => {
             let mesh = mesh?;
-            let vertices = mesh.vertices().iter().map(|&v| scaled(v, scale)).collect();
-            let mut triangles = mesh.indices().to_vec();
+            let mesh = mesh.triangles();
+            let vertices = mesh.vertices.iter().map(|&v| scaled(v, scale)).collect();
+            let mut triangles = mesh.indices.clone();
             // Mirroring turns a model inside out.
             if scale.x * scale.y * scale.z < 0.0 {
                 for triangle in &mut triangles {

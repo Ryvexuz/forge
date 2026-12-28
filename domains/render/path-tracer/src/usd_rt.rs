@@ -1488,7 +1488,7 @@ impl PreparedRtScene {
             };
             let tid = upload_encoded_image_to_rt(
                 rt,
-                &img_entry.data,
+                &img_entry.data.read().ok()?,
                 img_entry.mime_type.as_deref(),
                 is_srgb,
                 max_dim,

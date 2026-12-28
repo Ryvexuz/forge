@@ -1,6 +1,7 @@
 //! A level file that is open in the editor: the level, what its files look
 //! like, and playing it without saving. It draws nothing and knows no toolkit.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -310,12 +311,12 @@ impl Session {
 
     /// The file with the picture of the sky, if the level has one and it is
     /// read.
-    pub fn sky(&self) -> Option<&Arc<[u8]>> {
+    pub fn sky(&self) -> Option<&FileBytes> {
         self.picture(self.editor.level().world.sky.texture.as_ref()?)
     }
 
     /// The file of a picture that the sky or the ground uses, by its asset name, once it is read.
-    pub fn picture(&self, asset: &str) -> Option<&Arc<[u8]>> {
+    pub fn picture(&self, asset: &str) -> Option<&FileBytes> {
         let asset = self.editor.level().assets.get(asset)?;
         self.files.picture(&asset.path)
     }

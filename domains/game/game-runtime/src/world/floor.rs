@@ -1,5 +1,6 @@
 //! Draws the ground of a level, small as one grid or large in tiles that come and go.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ impl GroundPicture<'_> {
     /// Where it is, which is another place for another one.
     fn place(&self) -> (usize, usize) {
         match self {
-            Self::File(bytes) => (bytes.as_ptr().addr(), bytes.len()),
+            Self::File(file) => (file.id(), file.len()),
             Self::Read(file) => (Arc::as_ptr(file).addr(), 0),
         }
     }
@@ -107,7 +108,7 @@ impl Looks {
         let mut open = |layer: &GroundLayer, picture: Option<GroundPicture>| {
             let picture = match picture? {
                 GroundPicture::Read(file) => Ok(file.clone()),
-                GroundPicture::File(bytes) => PictureFile::open(&bytes.into()).map(Arc::new),
+                GroundPicture::File(file) => PictureFile::open(file).map(Arc::new),
             };
             picture.map_err(|e| notes.push(broken(layer, &e))).ok()
         };
@@ -252,7 +253,7 @@ impl Floor {
     pub fn set<'a>(
         &mut self,
         terrain: Option<&Terrain>,
-        file: impl Fn(&str) -> Option<&'a [u8]>,
+        file: impl Fn(&str) -> Option<&'a FileBytes>,
         material: impl Fn(&str) -> Option<LaidMaterial<'a>>,
         renderer: &mut SceneRenderer,
         notes: &mut Vec<String>,

@@ -10,8 +10,14 @@ use foundation::native::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Held from copying this program until the copy has run. A process that another test starts
+/// meanwhile has the half-written copy open for a moment, and Linux refuses to run a file that
+/// is open for writing.
+static COPIES: Mutex<()> = Mutex::new(());
 
 struct TempDir {
     path: PathBuf,
@@ -72,6 +78,7 @@ fn relocated_executable_owns_its_native_configuration() {
     }
     let exe = std::env::current_exe().unwrap();
     let copy = root.join("bin").join(exe.file_name().unwrap());
+    let _alone = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
     fs::copy(exe, &copy).unwrap();
     for (case, config) in [
         ("moved", "native_dir = \"packaged\""),
@@ -147,6 +154,7 @@ fn opted_in_harness_is_a_fallback_for_relocated_executables() {
     fs::write(source.join(CONFIG_FILE), r#"native_dir = "source-sdk""#).unwrap();
     let exe = std::env::current_exe().unwrap();
     let copy = bin.join(exe.file_name().unwrap());
+    let _alone = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
     fs::copy(&exe, &copy).unwrap();
     let mut failures = Vec::new();
     for case in ["harness", "manifest", "cwd", "packaged"] {

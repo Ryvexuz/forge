@@ -1,6 +1,6 @@
 //! Reads glTF models into what the GPU takes. All of the slow work happens here, away from the
 //! renderer, so a model can be prepared on another thread.
-use super::decoded::{PictureFile, decoded};
+use super::decoded::{PictureFile, opened};
 use super::{Rows, Vec3, cross, dot, sub, unit};
 use mediaio::image::{Image as Read, SampleFormat};
 use mediaio::jpeg::{decode_jpeg, jpeg_size};
@@ -606,14 +606,7 @@ impl Model {
         let jobs: Vec<usize> = (0..wanted.len()).filter(|&i| wanted[i]).collect();
         let pictures = threads::each(jobs.len(), |at| {
             let image = &document.images[jobs[at]];
-            let picture = if File::is_one(&image.data) {
-                let small = OnceLock::new();
-                let file = File::open(image.data.clone());
-                file.map(|file| Image::File(Arc::new(Ktx2 { file, small })))
-            } else {
-                decoded(&image.data).map(Image::Pixels)
-            };
-            picture.map_err(|e| {
+            opened(&image.data).map_err(|e| {
                 let name = image.name.as_deref().or(image.uri.as_deref()).unwrap_or("");
                 format!("image {} {name}: {e}", jobs[at])
             })

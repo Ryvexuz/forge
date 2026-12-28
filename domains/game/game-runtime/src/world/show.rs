@@ -3,6 +3,7 @@
 //! The renderer reads the models of a level itself. This keeps the ones that the next level uses
 //! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -47,8 +48,6 @@ const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
 /// How much faster it blows where clouds are.
 const ALOFT: f32 = 2.0;
-/// Radius of a lamp in metres. The format does not have one.
-const LAMP: f32 = 0.05;
 
 /// What there is of a model to draw.
 enum Look {
@@ -118,6 +117,8 @@ pub struct Show {
     /// The project whose compressed pictures the renderer uses.
     root: Option<PathBuf>,
     notes: Vec<String>,
+    /// It has been said that light does not bounce off all of this level.
+    told: bool,
 }
 
 impl Show {
@@ -153,6 +154,7 @@ impl Show {
             self.level = Some(level.clone());
             return Ok(());
         }
+        self.told = false;
         self.lay_ground(level, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
@@ -181,7 +183,7 @@ impl Show {
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
         }
-        let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
+        let file = |name: &str| level.textures.get(name);
         let material = |name: &str| {
             let material = level.materials.get(name)?;
             material.laid(|name| file(name).map(GroundPicture::File))
@@ -197,7 +199,7 @@ impl Show {
             }
             None => None,
         };
-        self.set_sky(sky.map(|bytes| &**bytes), renderer)
+        self.set_sky(sky, renderer)
             .map_err(|e| format!("the sky: {e}"))
     }
 
@@ -206,7 +208,7 @@ impl Show {
     /// this user. [`Self::sync`] does this for a game.
     pub fn compress_pictures(&mut self, root: &Path, renderer: &mut SceneRenderer) {
         if self.root.as_deref() != Some(root) {
-            let store = pictures_of(root).with_given(root.join(PACKED_PICTURES));
+            let store = store_of(root);
             renderer.compress_pictures(Some(Arc::new(store)));
             self.root = Some(root.to_path_buf());
         }
@@ -261,9 +263,9 @@ impl Show {
                 pictures.insert(name.as_str(), given.clone());
                 continue;
             }
-            let bytes = level.textures.get(name);
-            let read = (bytes.ok_or_else(|| "it is not loaded".to_owned())).and_then(|bytes| {
-                let file = gpu::scene::PictureFile::open(bytes);
+            let file = level.textures.get(name);
+            let read = (file.ok_or_else(|| "it is not loaded".to_owned())).and_then(|file| {
+                let file = gpu::scene::PictureFile::open(file);
                 file.map_err(|error| format!("the picture {error}"))
             });
             match read {
@@ -416,7 +418,7 @@ impl Show {
     pub fn set_ground<'a>(
         &mut self,
         terrain: Option<&Terrain>,
-        file: impl Fn(&str) -> Option<&'a [u8]>,
+        file: impl Fn(&str) -> Option<&'a FileBytes>,
         material: impl Fn(&str) -> Option<LaidMaterial<'a>>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
@@ -431,6 +433,14 @@ impl Show {
     /// [`Self::set_models`]. Returns whether that goes on, so that the next picture will be another one.
     /// [`Self::sync`] does this for a game.
     pub fn follow_ground(&mut self, eye: Vec3, renderer: &mut SceneRenderer) -> bool {
+        let left_out = renderer.stats().left_out;
+        if left_out > 0 && !self.told {
+            self.told = true;
+            self.notes.push(format!(
+                "the graphics card has no room for {left_out} of the things around here in bounced light, so light \
+                 goes through them: use simpler models or fewer triangles"
+            ));
+        }
         let models = &self.models;
         let model = |name: &str| models.get(name).map(|(model, look)| (model, look.id()));
         let mut budget = UPLOADS;
@@ -445,15 +455,17 @@ impl Show {
             }
     }
 
-    /// Surrounds the level with a picture, given as the bytes of its file.
+    /// Surrounds the level with a picture, given as its file.
     pub fn set_sky(
         &mut self,
-        file: Option<&[u8]>,
+        file: Option<&FileBytes>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
         self.level = None;
         self.surrounded = false;
-        let panorama = file.map(Panorama::from_file).transpose()?;
+        let bytes = file.map(FileBytes::read).transpose();
+        let bytes = bytes.map_err(|e| e.to_string())?;
+        let panorama = bytes.map(|bytes| Panorama::from_file(&bytes)).transpose()?;
         let set = renderer.set_panorama(panorama.as_ref());
         set.map_err(|e| e.to_string())?;
         self.surrounded = panorama.is_some();
@@ -473,6 +485,7 @@ impl Show {
         self.puffs.forget();
         self.marks.forget();
         self.wardrobe.forget();
+        self.told = false;
     }
 
     /// What is in the level but not in the picture.
@@ -548,7 +561,7 @@ impl Show {
                 position: light.position.to_array(),
                 color,
                 range,
-                radius: LAMP,
+                radius: 0.5 * light.size,
                 shadow: light.shadows,
                 cone,
                 ..PointLight::default()
@@ -631,6 +644,11 @@ fn chance_of(entity: EntityId, model: &str) -> u32 {
 
 const fn key_of(entity: EntityId) -> u64 {
     entity.wrapping_add(1)
+}
+
+/// The same for a game, which may have brought some along.
+pub(super) fn store_of(root: &Path) -> Store {
+    pictures_of(root).with_given(root.join(PACKED_PICTURES))
 }
 
 /// The compressed pictures of the project at `root`, which are made when somebody asks for them.

@@ -116,9 +116,7 @@ fn vs_cut_depth(in: GraphIn) -> GraphOut {
 
 fn placed_in_shadow(in: GraphIn) -> GraphOut {
     var out = placed(in, caster.eye, caster.air.xyz, caster.air.w);
-    let at = caster.light * vec4<f32>(out.world, 1.0);
-    // As in shadow.wgsl.
-    out.clip = vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
+    out.clip = on_map(caster.light, out.world);
     return out;
 }
 

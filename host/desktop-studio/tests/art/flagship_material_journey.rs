@@ -246,8 +246,11 @@ fn decode_glb_base_color_rgba64(path: &Path) -> Vec<u8> {
         .unwrap_or_else(|| panic!("missing hero base_color_texture in {}", path.display()));
     let image_idx = doc.textures[texture.index]
         .unwrap_or_else(|| panic!("missing base color image in {}", path.display()));
-    let png = decode_png_raw(&doc.images[image_idx].data, &DecodeLimits::standard_4k())
-        .unwrap_or_else(|e| panic!("invalid embedded PNG in {}: {e}", path.display()));
+    let png = decode_png_raw(
+        &doc.images[image_idx].data.read().unwrap(),
+        &DecodeLimits::standard_4k(),
+    )
+    .unwrap_or_else(|e| panic!("invalid embedded PNG in {}: {e}", path.display()));
     assert_eq!(
         (png.width, png.height, png.bit_depth, png.color_type),
         (64, 64, 8, PngColorType::Rgba),

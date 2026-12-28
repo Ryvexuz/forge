@@ -213,7 +213,7 @@ impl Assets {
             let recipe = recipe.clone();
             let task = self.crew.run(move || {
                 let picture = recipe.breakable.inside.as_ref();
-                let picture = picture.map(|name| files.bytes(&document, name));
+                let picture = picture.map(|name| files.held(&document, name));
                 cook(&whole, &recipe, picture.transpose()?)
             });
             self.load(name, task);

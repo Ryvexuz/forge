@@ -946,7 +946,14 @@ pub struct Light {
     pub kind: LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
+    /// How wide what glows is, in metres: small lamps throw sharp shadows and wide ones soft ones.
+    pub size: f32,
     pub shadows: bool,
+}
+
+impl Light {
+    /// A bulb.
+    pub const SIZE: f32 = 0.1;
 }
 
 /// Lights shine along the entity's -Z axis, as in glTF.

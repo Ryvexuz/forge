@@ -340,7 +340,7 @@ fn cli_export_deliverables_writes_valid_multi_studio_bundle() {
         .and_then(|i| glb.materials[i].base_color_texture)
         .expect("hero base_color_texture");
     let img_idx = glb.textures[tex.index].expect("base_color image index");
-    let embedded = decode_png_raw(&glb.images[img_idx].data, &DecodeLimits::standard_4k())
+    let embedded = decode_png_raw(&glb.images[img_idx].data.read().unwrap(), &DecodeLimits::standard_4k())
         .expect("decode embedded GLB PNG");
     assert_eq!(embedded.data, png.data, "GLB base color != exported PNG");
 

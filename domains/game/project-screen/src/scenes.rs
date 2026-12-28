@@ -1,5 +1,6 @@
 //! Pictures of levels, particle effects, decals and materials, drawn with the renderer of the game.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -41,7 +42,7 @@ const BURNING: u32 = 60;
 const SHADERS: Duration = Duration::from_secs(30);
 
 type Pictures = BTreeMap<String, Arc<PictureFile>>;
-type Files = BTreeMap<String, Vec<u8>>;
+type Files = BTreeMap<String, FileBytes>;
 
 /// The effect at `path` in the project.
 fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<LoadedEffect, String> {
@@ -266,7 +267,8 @@ impl Painter {
         let material = read_material(root, path, &mut pictures).map_err(Failed::File)?;
         let materials = BTreeMap::from([(path.to_owned(), Arc::new(material))]);
         let ball = Arc::new(solids::ball().map_err(Failed::File)?);
-        let (middle, radius) = bounds(ball.solid.vertices()).unwrap_or((Vec3::ZERO, 1.0));
+        let (middle, radius) =
+            bounds(&ball.solid.triangles().vertices).unwrap_or((Vec3::ZERO, 1.0));
         let models = BTreeMap::from([(BALL.to_owned(), ball)]);
         let [x, y, z, _] = Transform::IDENTITY.to_mat4().to_rows();
         let mut shown = ShownModel::new(1, BALL, [x, y, z]);
@@ -414,6 +416,7 @@ impl Painter {
                     position: at.translation,
                     direction: at.rotation.rotate_vec(Vec3::Z * -1.0),
                     color: Vec3::from_array(light.color) * light.intensity,
+                    size: light.size,
                     shadows: light.shadows,
                 });
             }
@@ -445,7 +448,9 @@ impl Painter {
         lights.extend(lamps_of(&effects));
 
         let bounds: BTreeMap<&str, (Vec3, f32)> = (models.iter())
-            .filter_map(|(name, model)| Some((name.as_str(), bounds(model.solid.vertices())?)))
+            .filter_map(|(name, model)| {
+                Some((name.as_str(), bounds(&model.solid.triangles().vertices)?))
+            })
             .collect();
         let round: Vec<(Vec3, f32)> = (entities.iter())
             .filter_map(|entity| {
@@ -466,7 +471,10 @@ impl Painter {
             })
             .ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?;
 
-        let read = |name: &str| fs::read(root.join(path_of(name)?)).ok();
+        let read = |name: &str| {
+            let (file, _) = FileBytes::open(&root.join(path_of(name)?), u64::MAX).ok()?;
+            Some(file)
+        };
         let mut ground = level.terrain.clone();
         if let Some(terrain) = &mut ground
             && let Some(file) = &terrain.file
@@ -507,7 +515,7 @@ impl Painter {
             pictures: &pictures,
             ground: ground.as_ref(),
             files: &files,
-            sky: sky.as_deref(),
+            sky: sky.as_ref(),
         };
         self.scene(&there, &picture, size, edge)
     }
@@ -536,7 +544,7 @@ impl Painter {
         let worn = there.materials.into_iter().flatten();
         let worn = worn.map(|(name, material)| (name.as_str(), material));
         show.set_materials(worn, |name| there.pictures.get(name), renderer);
-        let file = |name: &str| there.files.get(name).map(Vec::as_slice);
+        let file = |name: &str| there.files.get(name);
         let material = |name: &str| {
             let picture = |name: &str| there.pictures.get(name).map(GroundPicture::Read);
             there.materials?.get(name)?.laid(picture)
@@ -593,7 +601,7 @@ struct There<'a> {
     ground: Option<&'a Terrain>,
     /// The pictures of the ground, by the names of their assets.
     files: &'a Files,
-    sky: Option<&'a [u8]>,
+    sky: Option<&'a FileBytes>,
 }
 
 fn read_model(root: &Path, path: &str) -> Result<Model, String> {

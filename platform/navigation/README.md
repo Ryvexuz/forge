@@ -18,6 +18,11 @@ To build beside the game, `take_jobs` takes waiting tiles out as `TileJob`s that
 Sorting a large piece of ground into tiles is slow as well: a `Sorter` of the mesh does it on any
 thread, and `set_sorted` puts the result in, in 13 µs instead of 350 µs for two pieces of 32 m by 32 m.
 
+A level need not build its surfaces on every start: with `keep_in`, a mesh looks each tile up in a
+`TileStore` before building it, under a name worked out from all that the tile is made from,
+including the source of this crate. What is found is what building would give, bit for bit; a damaged
+file is built anew. `keep_changes(false)` looks up without keeping, for what only happens in play.
+
 `waits_between` says whether tiles of one part of the surface are still to come. On a surface that
 moves along with somebody some always are, so whoever finds no way asks around that way only.
 

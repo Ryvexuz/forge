@@ -8,7 +8,9 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::{Body, Camera, Collider, Fog, LightKind, Look, Mist, Sky, Sun};
+use live_link::level_document::{
+    Body, Camera, Collider, Fog, Light, LightKind, Look, Mist, Sky, Sun,
+};
 use vfx::Running;
 
 use super::decals::{ShownDecal, ShownTrack, hung};
@@ -94,6 +96,8 @@ pub struct ShownLight {
     pub direction: Vec3,
     /// Colour times intensity.
     pub color: Vec3,
+    /// How wide what glows is, in metres.
+    pub size: f32,
     pub shadows: bool,
 }
 
@@ -420,6 +424,7 @@ impl Game {
                     position: at.translation,
                     direction: forward(at.rotation),
                     color: Vec3::from_array(light.color) * light.intensity,
+                    size: light.size,
                     shadows: light.shadows,
                 });
             }
@@ -483,6 +488,7 @@ pub fn lamps_of<'a>(effects: &[ShownEffect<'a>]) -> impl Iterator<Item = ShownLi
         position: lamp.position,
         direction: Vec3::Y * -1.0,
         color: Vec3::from_array(lamp.color),
+        size: Light::SIZE,
         shadows: false,
     })
 }
