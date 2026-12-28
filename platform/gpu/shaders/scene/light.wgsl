@@ -268,12 +268,12 @@ fn cascade_field(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field 
 
 // The same around the surface itself and not in front of it, where the edge of a shadow is somewhere else: under a low
 // sun by five times as much as that is. What is just as far from the light in the map as the surface could not be told
-// from it, nor could the flat sides of something round that looks smooth. So what lies closer to it along the light
-// than the place in front of it would be casts no shadow here.
+// from it. So what lies closer to it along the light than the place in front of it would be casts no shadow here. The
+// flat sides of something round may face the light less than it looks, by three degrees with 64 of them around.
 fn cascade_field_on(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field {
     var f = cascade_field(pos, normal, 0.0, i);
     let m = g.shadow[i];
-    let near = g.texels[i] * lift / clamp(dot(normal, g.sun_dir.xyz), 0.05, 1.0);
+    let near = g.texels[i] * lift / clamp(dot(normal, g.sun_dir.xyz) - 0.05, 0.05, 1.0);
     f.at.z = f.at.z - near * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
     return f;
 }
