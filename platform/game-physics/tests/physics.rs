@@ -587,6 +587,13 @@ fn casts_and_overlaps_find_what_is_there() {
         ..QueryFilter::default()
     };
     assert!(w.raycast(Vec3::ZERO, x, 100.0, &ignoring).is_none());
+    // Within a thing there is no side to meet, so it is the one a ray came from.
+    let within = w.raycast(v(5.1, 0.0, 0.0), x, 100.0, &all).unwrap();
+    assert_eq!((within.id, within.distance), (4, 0.0));
+    assert_eq!(within.normal, v(-1.0, 0.0, 0.0));
+    let turn = (v(9.0, 0.0, 0.0), Quat::IDENTITY);
+    let moved = w.raycast_moved(4, turn, v(9.1, 0.0, 0.0), x, 100.0);
+    assert_eq!(moved.unwrap().normal, v(-1.0, 0.0, 0.0));
 
     let probe = ball(0.5);
     let swept = w
