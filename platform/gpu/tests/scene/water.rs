@@ -123,7 +123,7 @@ fn on_the_card(waves: &[[f32; 4]; WAVES], places: &[[f32; 2]]) -> Vec<[f32; 4]> 
         @compute @workgroup_size(64)
         fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let swell = swell_at(places[id.x], 0.0);
-            found[id.x] = vec4<f32>(swell.up, swell.slope, swell.lost);
+            found[id.x] = vec4<f32>(swell.up, swell.slope, swell.lost.x);
         }"
     );
     let module = (ctx.device).create_shader_module(wgpu::ShaderModuleDescriptor {

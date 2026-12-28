@@ -17,7 +17,7 @@ struct Water {
 struct Swell {
     up: f32,
     slope: vec2<f32>,
-    lost: f32,      // what went missing of the square of the slope, because it is too fine to be shown
+    lost: vec3<f32>,    // mean squares of the slopes that are too fine to be shown: by x, by z, and of both together
 };
 
 // As in core/live-link/src/water.rs: the waves that bodies float on. Those shorter than a few
@@ -28,7 +28,7 @@ fn swell_at(at: vec2<f32>, fine: f32) -> Swell {
 
 // The same for the time of the last picture.
 fn swell_in(at: vec2<f32>, fine: f32, last: bool) -> Swell {
-    var out = Swell(0.0, vec2<f32>(0.0), 0.0);
+    var out = Swell(0.0, vec2<f32>(0.0), vec3<f32>(0.0));
     for (var i = 0; i < 6; i = i + 1) {
         let wave = water.waves[i];
         if (wave.z <= 0.0) {
@@ -42,8 +42,8 @@ fn swell_in(at: vec2<f32>, fine: f32, last: bool) -> Swell {
         let sharp = 0.5 * steep * wave.z;
         out.up = out.up + kept * wave.z * (c + sharp * (2.0 * c * c - 1.0));
         out.slope = out.slope - wave.xy * (kept * wave.z * (s + 4.0 * sharp * s * c));
-        let whole = steep * wave.z;
-        out.lost = out.lost + 0.5 * whole * whole * (1.0 - kept * kept);
+        let whole = wave.xy * wave.z;
+        out.lost = out.lost + 0.5 * (1.0 - kept * kept) * vec3<f32>(whole * whole, whole.x * whole.y);
     }
     return out;
 }

@@ -63,6 +63,11 @@ fn grain_at(at: vec2<f32>, level: f32) -> f32 {
     return textureSampleLevel(noise, tiled, at, max(level, 0.0)).r;
 }
 
+// How steep ripples are on the mean, along each axis, by `Water::look`.
+const RIPPLED: f32 = 0.5;
+// The same for what is too small for any picture.
+const SMALLEST: f32 = 0.028;
+
 // How fast ripples go up along their two axes. They come from two layers that go different ways, so
 // that no pattern is seen to move. `fine` is the logarithm of how many metres a pixel covers.
 fn ripple(at: vec2<f32>, fine: f32) -> vec2<f32> {
@@ -74,7 +79,8 @@ fn ripple(at: vec2<f32>, fine: f32) -> vec2<f32> {
     let here = vec2<f32>(grain_at(a, la), grain_at(b, lb));
     let da = vec2<f32>(grain_at(a + vec2<f32>(e, 0.0), la), grain_at(a + vec2<f32>(0.0, e), la)) - here.x;
     let db = vec2<f32>(grain_at(b + vec2<f32>(0.0, e), lb), grain_at(b + vec2<f32>(e, 0.0), lb)) - here.y;
-    return (da + db) * (0.5 * 6.0 * water.look.y);
+    // This noise goes up by 0.0324 on the mean from one place to the next, in any direction.
+    return (da + db) * (RIPPLED / 0.0324 * water.look.y);
 }
 
 // How far away the nearest and the furthest of what is around a place are. The picture is finer than
@@ -117,7 +123,8 @@ fn far_behind(uv: vec2<f32>, away: f32) -> f32 {
 struct Skin {
     face: vec3<f32>,
     normal: vec3<f32>,
-    alpha: f32,         // how rough what is too small to be seen makes it
+    spread: vec3<f32>,  // of slopes that are too small to be seen, as `Swell::lost`
+    alpha: f32,         // how rough those make it
     crest: f32,         // metres above still water
     fine: f32,          // see `ripple`
     mirrors: f32,       // how much of the light that comes along the view goes back
@@ -143,14 +150,169 @@ fn skin_at(in: WaterOut, view: vec3<f32>, front: bool) -> Skin {
     let normal = side * normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
     out.normal = normalize(normal + view * max(0.02 - dot(normal, view), 0.0));
     out.crest = swell.up;
-    let unseen = smoothstep(0.02, 0.6, most);
-    let alpha = sqrt(0.0016 + 2.0 * swell.lost + unseen * water.look.y * water.look.y);
-    out.alpha = min(alpha, 1.0);
+    // What a pixel shows of the ripples and what it does not add up to the same everywhere.
+    let steep = RIPPLED * water.look.y;
+    let unseen = 1.0 - 1.0 / (1.0 + pow(exp2(out.fine) / 0.12, 1.3));
+    let own = SMALLEST * SMALLEST + unseen * steep * steep;
+    out.spread = swell.lost + vec3<f32>(own, own, 0.0);
+    out.alpha = min(sqrt(out.spread.x + out.spread.y), 1.0);
     // Rough water never mirrors as much at a low angle as a smooth one.
+    // After Bruneton 2010, "Real-time realistic ocean lighting", for slopes of this size along each axis.
+    let along = steep_along(out.spread, view);
     let cosine = max(dot(out.normal, view), 0.02);
-    out.mirrors = SHINE + (1.0 - SHINE) * pow(1.0 - cosine, 5.0 * exp(-2.7 * out.alpha))
-        / (1.0 + 22.7 * out.alpha * out.alpha);
+    out.mirrors = SHINE + (1.0 - SHINE) * pow(1.0 - cosine, 5.0 * exp(-2.69 * along))
+        / (1.0 + 22.7 * along * sqrt(along));
     return out;
+}
+
+// How steep what is too small to be seen is along a way over the water.
+fn steep_along(spread: vec3<f32>, way: vec3<f32>) -> f32 {
+    let at = normalize(way.xz + vec2<f32>(1e-5, 0.0));
+    return sqrt(max(dot(at * at, spread.xy) + 2.0 * at.x * at.y * spread.z, 1e-6));
+}
+
+// What a pixel of water mirrors, with all the waves in it that are too small to be seen.
+struct Lobe {
+    way: vec3<f32>,     // where it comes from on the mean
+    tall: f32,          // how far it goes up and down from there, in radians
+    wide: f32,          // and to the sides
+    parts: vec4<f32>,   // how far above `way` the middles of four equal parts of it are
+};
+
+// From a low angle only those sides of waves are seen that turn to the eye. So what they show is higher up than what
+// flat water would show, a band that is much taller than wide: the long columns below lamps. The numbers
+// are fitted to a million facets with random slopes, and their fresnel effect.
+fn lobe_at(skin: Skin, view: vec3<f32>) -> Lobe {
+    let steep = steep_along(skin.spread, view);
+    let low = max(dot(skin.normal, view), 0.0);
+    let flatter = low / steep;
+    let parts = steep * mix(vec4<f32>(-2.5, -0.85, 0.4, 2.05), vec4<f32>(0.8, 1.65, 2.5, 3.8), exp(-0.43 * flatter));
+    let lift = dot(parts, vec4<f32>(0.25));
+    var out: Lobe;
+    out.parts = parts - lift;
+    out.way = above(normalize(reflect(-view, skin.normal) + skin.normal * lift), skin.face);
+    out.tall = steep * mix(2.0, 1.3, exp(-0.5 * flatter));
+    out.wide = 2.0 * steep_along(skin.spread, vec3<f32>(-view.z, 0.0, view.x)) * sqrt(low * low + 1.5 * steep * steep);
+    return out;
+}
+
+// How far a surface with these slopes turns to a direction, and how much larger its facets are than that from there, as
+// those that turn away from it hide behind others (Smith 1967).
+fn turned_to(dir: vec3<f32>, slope: vec2<f32>, spread: vec3<f32>) -> vec2<f32> {
+    let turned = max(dir.y - dot(dir.xz, slope), 1e-3);
+    let steep = max(steep_along(spread, dir) * length(dir.xz), 1e-4);
+    let x = turned / steep;
+    return vec2<f32>(turned, 1.0 / (1.0 + exp(-1.7 * x)) + 0.3989 * exp(-0.5 * x * x) / x);
+}
+
+// The light of a lamp or the sun that facets send to the eye. The slopes of water are spread like a bell, without
+// the wide glow of rougher things: that makes a path of light as long and narrow as it is. `wide` is the radius of the
+// lamp as seen from the water.
+fn glint(skin: Skin, view: vec3<f32>, light: vec3<f32>, wide: f32) -> f32 {
+    let h = normalize(view + light);
+    if (light.y <= 0.0 || h.y <= 0.01) {
+        return 0.0;
+    }
+    let slope = -skin.normal.xz / max(skin.normal.y, 0.01);
+    let spread = skin.spread + vec3<f32>(vec2<f32>(wide * wide / 16.0), 0.0);
+    let off = -h.xz / h.y - slope;
+    let area = spread.x * spread.y - spread.z * spread.z;
+    let far = (off.x * off.x * spread.y + off.y * off.y * spread.x - 2.0 * off.x * off.y * spread.z) / area;
+    let many = exp(-0.5 * far) / (2.0 * PI * sqrt(area));
+    let seen = turned_to(view, slope, spread);
+    let lit = turned_to(light, slope, spread);
+    let sent = SHINE + (1.0 - SHINE) * pow(1.0 - max(dot(view, h), 0.0), 5.0);
+    let up = h.y * h.y;
+    return sent * many / (4.0 * up * up * seen.x * (seen.y + lit.y - 1.0));
+}
+
+// Whether a softer picture shows nothing that is nearer to the eye than `most`, as a stored depth, between two heights.
+// Some of what is next to a place gets into it. Cells that reach down to the `ground` show the near water, too, so right
+// above that it takes smaller ones.
+fn is_clear(across: f32, highest: f32, bottom: f32, ground: f32, soft: i32, most: f32) -> bool {
+    let size = vec2<f32>(textureDimensions(last_picture));
+    let top = highest - f32(1u << u32(soft)) / size.y;
+    let rows = max((ground - top) * size.y, 1.0);
+    let level = clamp(i32(log2(rows)) - 1, max(soft - 3, 0), soft);
+    let cells = size / f32(1u << u32(level));
+    let limit = vec2<i32>(textureDimensions(nearest_stored, level)) - 1;
+    let last = min(min(i32(floor(bottom * cells.y)), i32(floor(ground * cells.y)) - 1), limit.y);
+    let sides = 1 << u32(soft - level);
+    let middle = i32(floor(across * cells.x));
+    var nearest = 0.0;
+    for (var y = max(i32(floor(top * cells.y)), 0); y <= last; y = y + 1) {
+        for (var x = -sides; x <= sides; x = x + 1) {
+            let at = vec2<i32>(clamp(middle + x, 0, limit.x), y);
+            nearest = max(nearest, textureLoad(nearest_stored, at, level).r);
+        }
+    }
+    return nearest < most;
+}
+
+// The light of the last picture where a ray has met something, and what is above and below that in the lobe. In w is
+// whether the picture shows it.
+fn looked_up(met: Met, lobe: Lobe, away: f32) -> vec4<f32> {
+    // Seen from the eye, the lobe is smaller the nearer to the water things are.
+    let scale = select(met.away / (met.away + away), 1.0, met.away <= 0.0);
+    let texel = met.texel / select(met.away + away, 1.0, met.away <= 0.0);
+    let height = f32(textureDimensions(last_picture).y);
+    let blur = log2(max(max(2.0 * lobe.wide * scale, 0.7 * lobe.tall * scale) / texel, 1.0));
+    let beyond = 8.0 * max(max(-met.uv.x, met.uv.x - 1.0), 0.0);
+    var soft = min(blur + beyond, 4.0);
+    var ups = met.uv.y - max(lobe.parts, vec4<f32>(-lobe.way.y)) * (scale / texel / height);
+    let ground = met.uv.y + lobe.way.y * scale / texel / height;
+    // Nothing that is nearer to the eye than the water can be in its mirror.
+    let most = g.up.w / (0.9 * away);
+    let middle = clamp(met.uv.x, 0.001, 0.999);
+    if (is_clear(middle, ups.w, ups.x, ground, i32(ceil(soft)), most)) {
+        return vec4<f32>(lobe_seen(middle, ups, soft), 1.0);
+    }
+    // What it hides is most likely between what is to the left and to the right of it, more like the nearer. Where there
+    // is no gap for the whole lobe, there may be one for the middle of it.
+    var sum = vec4<f32>(0.0);
+    for (var narrow = 0; narrow < 2 && sum.w <= 0.0; narrow = narrow + 1) {
+        let level = i32(ceil(soft));
+        for (var side = -1.0; side < 2.0; side = side + 2.0) {
+            var by = max(0.012, exp2(f32(level)) / f32(textureDimensions(last_picture).x));
+            for (var i = 0; i < 8; i = i + 1) {
+                let across = middle + side * by;
+                if (across < 0.0 || across > 1.0) {
+                    break;
+                }
+                if (is_clear(across, ups.w, ups.x, ground, level, most)) {
+                    sum = sum + vec4<f32>(lobe_seen(across, ups, soft), 1.0) / by;
+                    break;
+                }
+                by = by * 1.6;
+            }
+        }
+        soft = max(soft - 2.0, 0.0);
+        ups = mix(vec4<f32>(met.uv.y), ups, 0.25);
+    }
+    return vec4<f32>(sum.rgb / max(sum.w, 1e-6), min(sum.w, 1.0));
+}
+
+// The mean of four heights in a softer picture.
+fn lobe_seen(across: f32, ups: vec4<f32>, soft: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        sum = sum + seen_at(vec2<f32>(across, clamp(ups[i], 0.001, 0.999)), soft);
+    }
+    return 0.25 * sum;
+}
+
+// What the air between the eye and a place lets through, and what it adds.
+struct Between {
+    kept: vec3<f32>,
+    added: vec3<f32>,
+};
+
+fn between(pos: vec3<f32>) -> Between {
+    let haze = haze_at(pos);
+    let mist = mist_at(pos);
+    let none = aired(vec3<f32>(0.0), pos);
+    let all = aired(vec3<f32>(1.0), pos);
+    return Between((all - none) * ((1.0 - haze.a) * mist.a), mix(none, haze.rgb, haze.a) * mist.a + mist.rgb);
 }
 
 // Light that comes back out of deep water.
@@ -170,38 +332,70 @@ fn fs_stands(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) v
     let away = dot(in.world - g.eye.xyz, g.forward.xyz);
     let at = vec2<i32>(in.clip.xy);
     let limit = vec2<i32>(textureDimensions(distances)) - 1;
-    // Pixels next to one in which the water is seen may need it.
+    // Pixels next to one in which the water is seen may need it. There it is as much nearer as it is from pixel to
+    // pixel here, which is a lot before a far shore.
+    let near = 1.5 * (abs(dpdx(away)) + abs(dpdy(away)));
     var far = 0.0;
     for (var i = 0; i < 9; i = i + 1) {
         let by = vec2<i32>(i % 3 - 1, i / 3 - 1);
         far = max(far, textureLoad(distances, clamp(at + by, vec2<i32>(0), limit), 0).r);
     }
-    if (far < away || !front) {
+    if (far + near < away || !front) {
         return vec4<f32>(0.0);
     }
     let view = toward_eye(in.world);
+    // What is below the ground shows what the last of the water before it does.
+    let own = 0.98 * textureLoad(distances, clamp(at, vec2<i32>(0), limit), 0).r;
+    let pos = g.eye.xyz + (in.world - g.eye.xyz) * min(own / away, 1.0);
     let skin = skin_at(in, view, front);
     // Of what is straight below, so little comes back that nobody sees what it is.
     let wanted = smoothstep(0.025, 0.05, skin.mirrors);
-    let ray = above(reflect(-view, skin.normal), skin.face);
+    let lobe = lobe_at(skin, view);
     // Ripples break up what is seen, so that nobody sees larger steps along the ray.
-    let rough = sqrt(skin.alpha);
-    let found = mirrored_in(in.world, skin.face, ray, rough, wanted, 1, 1.0);
-    let there = found.share * found.firm;
-    let share = there * wanted;
-    var sum = vec4<f32>(found.light * share, share);
-    let clear = by_outlook(rough, skin.mirrors) * wanted * (1.0 - there);
+    let met = met_along(pos, skin.face, lobe.way, 0.0, wanted, 2, 1.0,
+        select(1.5, 0.25, is_bounced() && g.outlooks[0].w > 0.0));
+    var there = met.share * met.firm;
+    var sum = vec4<f32>(0.0);
+    if (there * wanted > 0.0) {
+        let seen = looked_up(met, lobe, min(own, away));
+        there = there * seen.w;
+        sum = vec4<f32>(seen.rgb, 1.0) * (there * wanted);
+    }
+    let clear = by_outlook(0.0, skin.mirrors) * wanted * (1.0 - there);
     if (is_bounced() && clear > 0.01) {
-        let seen = outlooked(in.world, skin.face, ray, rough);
-        sum = sum + vec4<f32>(seen.rgb, 1.0) * (seen.w * clear);
+        let seen = outlooked_far(pos, skin.face, lobe.way, sqrt(0.6 * lobe.tall), true);
+        // The picture has the air up to what it shows, and this has not. The way there is as long as if it went on
+        // behind the surface.
+        let on = vec3<f32>(-view.x, abs(view.y), -view.z);
+        let air = between(g.eye.xyz + on * (distance(in.world, g.eye.xyz) + min(seen.away, 1000.0)));
+        sum = sum + vec4<f32>(seen.seen.rgb * air.kept + air.added, 1.0) * (seen.seen.w * clear);
     }
     return sum;
 }
 
 // Four pixels of `stands` and those around them, as its edges would show their steps.
-fn stands_at(uv: vec2<f32>) -> vec4<f32> {
-    let half = 0.5 / vec2<f32>(textureDimensions(stands));
+fn stands_at(uv: vec2<f32>, away: f32) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(stands));
+    let half = 0.5 / size;
     var sum = vec4<f32>(0.0);
+    // Below the ground at a shore, and behind what stands in the water, nobody has looked for it.
+    let ends = far_at(uv);
+    if (ends.x < away && ends.y >= away) {
+        let base = vec2<i32>(floor(uv * size - 0.5));
+        let limit = vec2<i32>(size) - 1;
+        var weights = 0.0;
+        for (var i = 0; i < 16; i = i + 1) {
+            let at = clamp(base + vec2<i32>(i & 3, i >> 2u) - 1, vec2<i32>(0), limit);
+            let by = (vec2<f32>(at) + 0.5 - uv * size) / 1.5;
+            let weight = max(1.0 - dot(by, by), 0.0) * step(away, textureLoad(distances, at, 0).r);
+            sum = sum + textureLoad(stands, at, 0) * weight;
+            weights = weights + weight;
+        }
+        if (weights > 0.0) {
+            return sum / weights;
+        }
+    }
+    sum = vec4<f32>(0.0);
     for (var i = 0; i < 4; i = i + 1) {
         let by = vec2<f32>(vec2<i32>(i & 1, i >> 1u)) * 2.0 - 1.0;
         sum = sum + textureSampleLevel(stands, clamped, uv + by * half, 0.0);
@@ -253,29 +447,22 @@ fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var color = mix(own, beyond, passed(through));
 
     // The sky, or as much less of it as comes in below a roof, and what stands around.
-    let ray = above(reflect(-view, normal), skin.face);
+    let lobe = lobe_at(skin, view);
+    let ray = lobe.way;
     // Beyond open water is more water, not the ground that the surroundings have below the horizon.
-    let rough = sqrt(skin.alpha);
-    let sky = normalize(vec3<f32>(ray.x, max(ray.y, rough), ray.z));
+    let rough = sqrt(0.5 * lobe.tall);
+    let sky = normalize(vec3<f32>(ray.x, max(ray.y, lobe.tall), ray.z));
     let even = max(hemisphere(vec3<f32>(0.0, 1.0, 0.0), 1.0), vec3<f32>(1e-4));
     let open = clamp(brightness(in.around) / brightness(even), 0.0, 1.0);
     var mirror = in.around * mix(vec3<f32>(1.0), reflected(sky, rough, 1.0) / even, open);
+    var found = vec4<f32>(0.0);
     if (!lacks(MIRRORS)) {
-        let found = stands_at(uv);
-        mirror = mirror * (1.0 - found.a) + found.rgb;
+        found = stands_at(uv, away);
+        mirror = mirror * (1.0 - found.a);
     }
     color = mix(color, mirror, skin.mirrors);
 
-    var s: Lit;
-    s.normal = normal;
-    s.view = view;
-    s.n_dot_v = cosine;
-    s.albedo = vec3<f32>(0.0);
-    s.f0 = vec3<f32>(SHINE);
-    s.f90 = 1.0;
-    s.alpha = skin.alpha;
-    s.gloss = 1.0;
-    var glints = g.sun_color.rgb * reflect_light(s, sun_ray());
+    var glints = g.sun_color.rgb * glint(skin, view, g.sun_dir.xyz, 0.0);
     if (brightness(glints) > 0.004) {
         glints = glints * sunlight(pos, vec3<f32>(0.0, 1.0, 0.0), -1.0);
     }
@@ -304,14 +491,24 @@ fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let lamp = local_light(light, pos, reflect(-view, normal), skin.alpha);
         if (lamp.power > 0.0 && lamp.matte.y > 0.0) {
             let reach = light.color.rgb * (lamp.power * lamplight(light, pos, vec3<f32>(0.0, 1.0, 0.0), -1.0, 1.0));
-            glints = glints + reach * reflect_light(s, lamp);
+            let gap = light.position.xyz - pos;
+            if (!lacks(SPECIAL_LAMPS) && light.across.w > 0.5) {
+                glints = glints + reach * (lamp.focus * glint(skin, view, lamp.shine, 0.0));
+            } else {
+                let wide = light.size.x / max(length(gap), light.size.x);
+                glints = glints + reach * glint(skin, view, normalize(gap), wide);
+            }
             lamps = lamps + reach * (lamp.matte.y / PI);
         }
     }
     color = color + glints * (1.0 - foam);
     let lit = in.around + sun * (max(dot(skin.face, g.sun_dir.xyz), 0.0) / PI) + lamps;
     color = mix(color, 0.8 * lit, foam);
-    return vec4<f32>(stored(hazed(color, pos), in.clip.xy), 1.0);
+    // What stands around has been seen through all of the air already.
+    let air = between(pos);
+    found = found * (skin.mirrors * (1.0 - foam));
+    color = color * air.kept + air.added * (1.0 - found.a) + found.rgb;
+    return vec4<f32>(stored(color, in.clip.xy), 1.0);
 }
 
 struct UnderOut {
