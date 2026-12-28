@@ -19,6 +19,7 @@ use studio_ui::controls::button::{Button, checkbox_with};
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid};
 use studio_ui::controls::sides::{Side, Sides};
+use studio_ui::document::Contents;
 use studio_ui::{
     Align2, CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Pos2, Rect,
     RichText, Shortcut, TextureId, Ui, theme, vec2,
@@ -221,6 +222,16 @@ pub fn create(root: &Path, path: &str, clips: &[String]) -> Result<(), String> {
     studio_ui::document::write(&file, &text)
 }
 
+/// Writes a new graph without anything in it. An existing file is not replaced.
+pub fn create_empty(root: &Path, path: &str) -> Result<(), String> {
+    let file = root.join(path);
+    if file.symlink_metadata().is_ok() {
+        return Err(format!("`{path}` is already there"));
+    }
+    let text = GraphFormat::write(&Default::default()).map_err(|e| GraphFormat::words(&e))?;
+    studio_ui::document::write(&file, &text)
+}
+
 /// A graph that is open.
 pub struct GraphScreen {
     document: Document,
@@ -310,6 +321,16 @@ impl GraphScreen {
     }
 
     /// The keyboard is on the canvas or on something in it, so that letters
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
+    }
+
     /// are commands.
     pub fn takes(&self, command: &str) -> bool {
         self.commands.get(command).is_some() || matches!(command, "undo" | "redo" | "save")

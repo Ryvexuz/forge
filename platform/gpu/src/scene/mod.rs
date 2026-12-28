@@ -53,13 +53,17 @@ mod cuts;
 mod decals;
 mod decoded;
 mod describe;
+mod edges;
 mod eyes;
 mod figures;
+mod focus;
 mod glows;
 mod governor;
+mod grade;
 mod graphs;
 mod grass;
 mod ground;
+mod hiding;
 mod impostor;
 mod keep;
 mod lamps;
@@ -77,6 +81,7 @@ mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;
+mod shutter;
 mod sizes;
 mod sky;
 mod surroundings;
@@ -90,17 +95,18 @@ mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
 pub use decals::{
-    Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
-    TrackPoint,
+    Decal, DecalPicture, DecalPictureId, DecalSource, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS,
+    Track, TrackPoint,
 };
 pub use decoded::PictureFile;
 pub use describe::{
     Adapt, Air, Backdrop, Blade, Blend, Camera, CloudLayer, Clouds, Cone, Cover, Display,
-    Environment, Facing, Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist,
-    Outline, Paint, Panel, Particle, ParticleBatch, ParticleLook, Placed, PointLight, Post, Press,
-    Projection, Quality, RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun, Surface,
-    SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Environment, Facing, Focus, Fog, Frame, Grade, Grid, Instance, LightVolume, Line, Material,
+    Mesh, Mist, Outline, Paint, Panel, Particle, ParticleBatch, ParticleLook, Placed, PointLight,
+    Post, Press, Projection, Quality, RibbonBatch, RibbonPoint, Sky, Smoothing, Soup, Sprite, Sun,
+    Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
+pub use grade::Lookup;
 pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};
 pub use grass::Meadow;
 pub use ground::{

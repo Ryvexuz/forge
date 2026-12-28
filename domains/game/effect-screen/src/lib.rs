@@ -11,6 +11,7 @@ use studio_ui::controls::button::Button;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::PropertyGrid;
 use studio_ui::controls::sides::{Side, Sides};
+use studio_ui::document::Contents;
 use studio_ui::document::Format as _;
 use studio_ui::units::Unit;
 use studio_ui::{
@@ -198,6 +199,16 @@ impl EffectScreen {
     pub fn refresh(&mut self) {
         self.library.refresh();
         self.document.look_again();
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {

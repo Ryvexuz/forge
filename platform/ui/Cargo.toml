@@ -11,9 +11,11 @@ egui = { version = "=0.38.1", default-features = false }
 egui_extras = { version = "=0.38.1", default-features = false }
 egui_tiles = { version = "=0.19.0", default-features = false, features = ["serde"] }
 egui-wgpu = { version = "=0.38.1", default-features = false }
+foundation = { path = "../../core/foundation" }
 gpu = { path = "../gpu" }
 png = { workspace = true }
 profiler = { path = "../../core/profiler" }
+reflect = { path = "../../core/reflect" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 threads = { path = "../../core/threads" }

@@ -14,8 +14,8 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, LoadedModel, ModelId,
-    Panorama, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, Grade, LoadedModel,
+    Lookup, ModelId, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 use picture_blocks::Store;
@@ -200,7 +200,16 @@ impl Show {
             None => None,
         };
         self.set_sky(sky, renderer)
-            .map_err(|e| format!("the sky: {e}"))
+            .map_err(|e| format!("the sky: {e}"))?;
+        let table = match &level.document.world.color_table {
+            Some(name) => {
+                let bytes = level.textures.get(name);
+                Some(bytes.ok_or_else(|| format!("color table `{name}`: it is not loaded"))?)
+            }
+            None => None,
+        };
+        self.set_colors(table, renderer)
+            .map_err(|e| format!("the color table: {e}"))
     }
 
     /// Has the renderer compress the pictures that come from now on, and keeps them for the next
@@ -463,13 +472,28 @@ impl Show {
     ) -> Result<(), String> {
         self.level = None;
         self.surrounded = false;
-        let bytes = file.map(FileBytes::read).transpose();
-        let bytes = bytes.map_err(|e| e.to_string())?;
-        let panorama = bytes.map(|bytes| Panorama::from_file(&bytes)).transpose()?;
-        let set = renderer.set_panorama(panorama.as_ref());
+        let set = renderer.set_panorama_file(file);
         set.map_err(|e| e.to_string())?;
-        self.surrounded = panorama.is_some();
+        self.surrounded = file.is_some();
         Ok(())
+    }
+
+    /// Sets the table of [`Finish::table`], given as its file.
+    ///
+    /// [`Finish::table`]: live_link::level_document::Finish::table
+    pub fn set_colors(
+        &mut self,
+        file: Option<&FileBytes>,
+        renderer: &mut SceneRenderer,
+    ) -> Result<(), String> {
+        self.level = None;
+        let table = file.map(|file| {
+            let bytes = file.read().map_err(|e| e.to_string())?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| "it is not text".to_owned())?;
+            Lookup::from_cube(text)
+        });
+        let set = renderer.set_lookup(table.transpose()?.as_ref());
+        set.map_err(|e| e.to_string())
     }
 
     /// Starts over, for a new renderer.
@@ -538,6 +562,7 @@ impl Show {
                     paints: &shown.paints,
                     dresses: &dresses[worn],
                     key: key_of(shown.entity),
+                    chance: chance_of(shown.entity, shown.model),
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -628,6 +653,19 @@ impl Show {
 
 /// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
 /// one, such as the pieces it broke into, is one model.
+/// What tells a thing from others that are like it, for everybody who plays and in every game that goes on.
+/// The pieces of one road or fence are like each other.
+fn chance_of(entity: EntityId, model: &str) -> u32 {
+    let from = match super::laid::whole_of(model) {
+        Some(whole) => (whole.bytes()).fold(7, |sum: u64, byte| {
+            sum.wrapping_mul(0x100_0000_01b3) ^ u64::from(byte)
+        }),
+        None => entity,
+    };
+    let mixed = (from ^ (from >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed >> 32) as u32).max(1)
+}
+
 const fn key_of(entity: EntityId) -> u64 {
     entity.wrapping_add(1)
 }
@@ -667,6 +705,9 @@ pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
         let mut before = usize::MAX;
         loop {
             ask()?;
+            // What the card has made is written down once it is done with it.
+            let done = ctx.device.poll(gpu::wgpu::PollType::wait_indefinitely());
+            done.map_err(|e| format!("the graphics card: {e}"))?;
             store.finish();
             let (_, missing) = store.wanted();
             if missing == 0 || missing >= before {
@@ -792,13 +833,26 @@ fn environment(picture: &Picture<'_>) -> Environment {
         color: mist.color,
         forward: mist.forward,
     });
-    let finishing = picture.finishing;
+    let finish = picture.finish;
     out.post = Post {
-        exposure: finishing.exposure,
-        saturation: finishing.saturation,
-        contrast: finishing.contrast,
-        bloom: finishing.bloom,
-        vignette: finishing.vignette,
+        exposure: finish.exposure * picture.look.exposure.exp2(),
+        white: picture.look.white,
+        saturation: finish.saturation,
+        contrast: finish.contrast,
+        bloom: finish.bloom,
+        vignette: finish.vignette,
+        focus: picture.view.focus,
+        shutter: finish.shutter,
+        grade: Grade {
+            warmth: finish.warmth,
+            tint: finish.tint,
+            dark: finish.dark,
+            middle: finish.middle,
+            bright: finish.bright,
+            lookup: finish.table,
+        },
+        grain: finish.grain,
+        fringe: finish.fringe,
         tone: match picture.look.curve {
             Curve::Neutral => Tone::Neutral,
             Curve::Film => Tone::Film,
@@ -818,12 +872,24 @@ fn environment(picture: &Picture<'_>) -> Environment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::Finishing;
+
+    #[test]
+    fn things_differ_and_pieces_of_one_road_do_not() {
+        let all: std::collections::BTreeSet<u32> =
+            (0..1000).map(|entity| chance_of(entity, "crate")).collect();
+        assert_eq!(all.len(), 1000);
+        assert!(!all.contains(&0));
+        // Not by the model, which can change.
+        assert_eq!(chance_of(4, "crate"), chance_of(4, "broken_crate"));
+        let piece = |entity, n| chance_of(entity, &format!("(road 7 road {n})"));
+        assert_eq!(piece(90, 0), piece(91, 13));
+        assert_ne!(piece(90, 0), chance_of(90, "(road 8 road 0)"));
+    }
 
     #[test]
     fn the_usual_picture_is_that_of_the_renderer() {
         let post = Environment::default().post;
-        let usual = Finishing::default();
+        let usual = live_link::level_document::Finish::default();
         let same = [
             usual.exposure,
             usual.saturation,

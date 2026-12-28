@@ -112,6 +112,12 @@ macro_rules! __reflect_attrs {
         field.label = ::core::option::Option::Some(value.to_string());
         $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
     }};
+    ($desc:expr, $ty:ty; help = $value:expr $(, $($rest:tt)*)?) => {{
+        let mut field = $desc;
+        let value: &str = $value;
+        field.help = ::core::option::Option::Some(value.to_string());
+        $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
+    }};
     ($desc:expr, $ty:ty; unit = $value:expr $(, $($rest:tt)*)?) => {{
         let mut field = $desc;
         let value: &str = $value;
@@ -142,6 +148,11 @@ macro_rules! __reflect_attrs {
         let mut field = $desc;
         let value: $ty = $value;
         field.default = ::core::option::Option::Some(<$ty as $crate::macros::Field>::to_value(&value));
+        $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
+    }};
+    ($desc:expr, $ty:ty; usual = $value:expr $(, $($rest:tt)*)?) => {{
+        let mut field = $desc;
+        field.usual = ::core::option::Option::Some($crate::macros::Field::to_value(&$value));
         $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
     }};
     ($desc:expr, $ty:ty; renamed_from = $value:expr $(, $($rest:tt)*)?) => {{

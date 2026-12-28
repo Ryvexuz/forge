@@ -16,8 +16,11 @@ struct Triangle {
     b: vec3<f32>,
     glow: u32,      // shared exponent
     c: vec3<f32>,
-    both: u32,
+    both: u32,      // BOTH and LAMP
 };
+
+const BOTH: u32 = 1u;   // it has two outsides
+const LAMP: u32 = 2u;   // a lamp gives its light, so to probes it is dark
 
 // All of a thing, or a branch of its tree.
 struct Thing {
@@ -25,7 +28,7 @@ struct Thing {
     tint: vec3<f32>,
     root: u32,                  // what is in it, see `waiting`
     glow: vec3<f32>,
-    pad: u32,
+    lamps: u32,                 // what glows but has lamps for that, as in `Triangle`
 };
 
 struct Hunt {
@@ -43,8 +46,9 @@ struct Hunt {
 @group(1) @binding(6) var<storage, read> turns: array<Turn>;
 @group(1) @binding(7) var<storage, read_write> found: array<vec4<f32>>;
 
-const FAR: f32 = 400.0;
 const NEVER: f32 = 1e30;
+// As few rays as these would miss what is small and bright in a sharp sky, or find too much of it.
+const SOFT: f32 = 0.35;
 
 struct Hit {
     away: f32,
@@ -214,19 +218,20 @@ fn unpack_glow(bits: u32) -> vec3<f32> {
 }
 
 // Light that leaves the place where a ray ends, and how far that is. Less than nothing for the
-// inside of a thing.
-fn light_along(start: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
+// inside of a thing. With `clear` it is what a smooth surface shows: the sky is sharp, and what has
+// lamps glows as well.
+fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     let hit = nearest(start, dir, FAR, false);
     if (hit.triangle == 0xffffffffu) {
         // The sun itself is not in these, as it is looked for at every hit.
-        return vec4<f32>(reflected(dir, 0.35, 1.0), FAR);
+        return vec4<f32>(reflected(dir, select(SOFT, 0.0, clear), 1.0), FAR);
     }
     let t = triangles[hit.triangle];
     let rows = things[hit.thing].rows;
     let across = cross(t.b - t.a, t.c - t.a);
     let into = vec3<f32>(dot(rows[0].xyz, dir), dot(rows[1].xyz, dir), dot(rows[2].xyz, dir));
     let behind = dot(across, into) > 0.0;
-    if (behind && t.both == 0u) {
+    if (behind && (t.both & BOTH) == 0u) {
         return vec4<f32>(0.0, 0.0, 0.0, -hit.away);
     }
     var normal = normalize(rows[0].xyz * across.x + rows[1].xyz * across.y + rows[2].xyz * across.z);
@@ -272,7 +277,14 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 * (ray.power * max(dot(normal, ray.matte), 0.0) / PI * total / share);
         }
     }
-    return vec4<f32>(light * base * g.bounced.x + unpack_glow(t.glow) + things[hit.thing].glow, hit.away);
+    var glow = things[hit.thing].glow;
+    if (clear || (t.both & LAMP) == 0u) {
+        glow = glow + unpack_glow(t.glow);
+    }
+    if (clear) {
+        glow = glow + unpack_glow(things[hit.thing].lamps);
+    }
+    return vec4<f32>(light * base * g.bounced.x + glow, hit.away);
 }
 
 @compute @workgroup_size(64)
@@ -284,14 +296,23 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     lane = i;
     dice = turn.seed ^ (i * 2654435769u);
     let start = (vec3<f32>(turn.cell) + 0.5) * g.probes[turn.grid].w;
-    var light = light_along(start, ray_way(i, turn.seed));
+    let way = ray_way(i, turn.seed);
+    var light = light_along(start, way, false);
     light = vec4<f32>(min(light.rgb, vec3<f32>(5000.0)), light.w);
-    if (turn.weight < 1.0) {
+    if (turn.weight < 1.0 && light.w < FAR) {
         // Something small and bright that hardly any ray meets would light up one probe and not the
-        // next. A single ray may at most double what the probe has.
+        // next. A single ray may at most double what the probe has, in its strongest colour as blue counts
+        // for little in how bright something is.
         let known = textureLoad(probe_lean, vec2<i32>(probe_square(turn.cell)), turn.grid, 0).w;
         let most = f32(RAYS) * known + 1e-3;
-        light = vec4<f32>(light.rgb * min(most / max(brightness(light.rgb), 1e-9), 1.0), light.w);
+        let strongest = max(light.r, max(light.g, light.b));
+        light = vec4<f32>(light.rgb * min(most / max(strongest, 1e-9), 1.0), light.w);
     }
-    found[group.x * RAYS + i] = light;
+    let first = group.x * FOUND;
+    found[first + i] = light;
+    found[first + RAYS + i] = vec4<f32>(min(reflected(way, SOFT, 1.0), vec3<f32>(5000.0)), 0.0);
+    if (i < u32(LIGHT_SIDE * LIGHT_SIDE)) {
+        let texel = vec2<f32>(vec2<u32>(i % u32(LIGHT_SIDE), i / u32(LIGHT_SIDE)));
+        found[first + 2u * RAYS + i] = vec4<f32>(hemisphere(folded((texel + 0.5) / f32(LIGHT_SIDE)), 1.0), 0.0);
+    }
 }

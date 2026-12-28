@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
-use foundation::json_form::{Fields, Form, Record, list, read_record, write_record};
+use foundation::json_form::{Fields, Form, Record, Types, list, read_record, write_record};
 use foundation::{json_kinds, json_record, json_words};
 
 use crate::curve::{Curve, Gradient};
@@ -29,6 +29,11 @@ impl Form for Span {
             false => [self.0, self.1].write(),
         }
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("One number, or the least and the most.", |_| {
+            "number | { number }".to_owned()
+        })
+    }
 }
 
 /// One number, or points of `[when, value]`.
@@ -48,6 +53,12 @@ impl Form for Curve {
             points => JsonValue::Array(points.iter().map(|&(at, v)| [at, v].write()).collect()),
         }
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "One number, or points of { when, value } with `when` from 0 to 1.",
+            |_| "number | { { number } }".to_owned(),
+        )
+    }
 }
 
 /// Points of `[when, red, green, blue, opacity]`.
@@ -65,6 +76,12 @@ impl Form for Gradient {
             .iter()
             .map(|&(at, [r, g, b, a])| [at, r, g, b, a].write());
         JsonValue::Array(points.collect())
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "Points of { when, red, green, blue, opacity } with `when` from 0 to 1.",
+            |_| "{ { number } }".to_owned(),
+        )
     }
 }
 
@@ -84,6 +101,12 @@ impl Form for Colors {
             true => self.0[0].write(),
             false => self.0.write(),
         }
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "{ red, green, blue, opacity }, or two of these to mix.",
+            |_| "{ number } | { { number } }".to_owned(),
+        )
     }
 }
 
@@ -106,6 +129,12 @@ impl Form for Frames {
             Self::Any => JsonValue::String("any".into()),
             Self::Rate(rate) => rate.write(),
         }
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "Once in its life, any one of them, or pictures per second.",
+            |_| "\"life\" | \"any\" | number".to_owned(),
+        )
     }
 }
 
@@ -319,5 +348,10 @@ impl EffectDef {
         (self.emitters.iter())
             .flat_map(|e| [Some(&e.look), e.trail.as_ref().map(|t| &t.look)])
             .flatten()
+    }
+
+    /// What such a file can say, for scripts and for people.
+    pub fn describe() -> String {
+        foundation::json_form::describe(Self::default())
     }
 }

@@ -20,6 +20,7 @@ use crate::seek::{Going, Now, Room};
 use crate::skeleton::Pose;
 use crate::spring_damper;
 use crate::warp::Warping;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Cross-fades that can be in flight in one machine. A further transition waits
@@ -153,6 +154,16 @@ pub struct Animator {
     pose: Pose,
     root: RootMotion,
     events: Vec<AnimEvent>,
+}
+
+/// Where the machines of an [`Animator`] are, for one that goes on from there later. It names
+/// everything, so that a graph that was changed since then takes what it still knows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Moment {
+    /// By machine: its state, and how far that is in its cycle.
+    pub states: BTreeMap<String, (String, f64)>,
+    /// By parameter that follows a spring: where it is and how fast it changes.
+    pub values: BTreeMap<String, (f64, f64)>,
 }
 
 /// What an [`Animator`] said after an update, for a game that plays a step again later.
@@ -941,8 +952,62 @@ impl Animator {
             .map_or(0.0, |v| v.0)
     }
 
+    /// Where it is now. Of states that fade into each other it has the new one.
+    pub fn moment(&self) -> Moment {
+        let machines = self.graph.machines.iter().zip(&self.runs);
+        let states = machines.map(|(machine, run)| {
+            let entry = &run.entries[run.len - 1];
+            let state = machine.states[entry.state].name.clone();
+            (machine.name.clone(), (state, run.heads[entry.head].to))
+        });
+        let values = self.graph.parameters.iter().zip(&self.params.smooth);
+        let values = values.filter(|(p, _)| p.spring.is_some());
+        Moment {
+            states: states.collect(),
+            values: values.map(|(p, now)| (p.name.clone(), *now)).collect(),
+        }
+    }
+
+    /// Goes on from a moment, with the parameters as they are set. Nothing fades into it, and no
+    /// event of what lies before it happens again.
+    pub fn go_on_from(&mut self, moment: &Moment) -> Result<(), AnimError> {
+        let graph = self.graph.clone();
+        for (machine, run) in graph.machines.iter().zip(&mut self.runs) {
+            let Some((state, phase)) = moment.states.get(&machine.name) else {
+                continue;
+            };
+            if let Some(state) = machine.states.iter().position(|s| s.name == *state)
+                && phase.is_finite()
+            {
+                run.entries[0] = Entry::new(state, 0);
+                run.len = 1;
+                run.heads[0].start_at(*phase);
+                run.heads[0].fresh = false;
+            }
+        }
+        for (parameter, smooth) in graph.parameters.iter().zip(&mut self.params.smooth) {
+            if let Some((value, speed)) = moment.values.get(&parameter.name)
+                && parameter.spring.is_some()
+                && value.is_finite()
+                && speed.is_finite()
+            {
+                *smooth = (*value, *speed);
+            }
+        }
+        for layer in &mut self.layers {
+            layer.inertia = Inertia::new(graph.joints);
+        }
+        self.params.prior.copy_from_slice(&self.params.set);
+        self.go(0.0, false)
+    }
+
     /// Moves the character on by `dt` seconds.
     pub fn update(&mut self, dt: f64) -> Result<(), AnimError> {
+        self.go(dt, true)
+    }
+
+    /// `changes` says whether machines may go to another state.
+    fn go(&mut self, dt: f64, changes: bool) -> Result<(), AnimError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(AnimError::InvalidInput(format!(
                 "time step must be zero or more, got {dt}"
@@ -969,15 +1034,12 @@ impl Animator {
                 LayerMode::Additive(reference) => Some(reference),
             };
             let seen = (&run.inertia, &mut self.room);
-            let request = control(
-                graph,
-                &mut self.runs,
-                &mut self.params,
-                layer.machine,
-                seen,
-                dt,
-            )
-            .filter(|_| run.inertia.history > 0);
+            let machine = layer.machine;
+            let request = match changes {
+                true => control(graph, &mut self.runs, &mut self.params, machine, seen, dt),
+                false => None,
+            };
+            let request = request.filter(|_| run.inertia.history > 0);
             if request.is_some() {
                 // Playheads have not moved yet: this is the new motion's start.
                 Evaluator {

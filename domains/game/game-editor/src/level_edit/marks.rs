@@ -12,8 +12,8 @@ use foundation::quat::DQuat;
 use foundation::transform::DTransform;
 use foundation::vec::DVec3;
 use live_link::level_document::{
-    Body, Camera, Collider, ComponentKind, Light, LightKind, Ragdoll, ReverbShape, ReverbZone,
-    Shape,
+    Body, Camera, Collider, ComponentKind, FinishZone, Light, LightKind, Ragdoll, ReverbZone,
+    Shape, ZoneShape,
 };
 
 use super::{LevelEditor, Shapes, times};
@@ -170,7 +170,11 @@ impl LevelEditor {
                 line(Role::Sound, ball(at.translation, sound.range.into()));
             }
             if let Some(reverb) = self.reverb(id) {
-                line(Role::Sound, reverb_bounds(reverb, at));
+                let upright = DTransform::new(at.translation, DQuat::IDENTITY, at.scale);
+                line(Role::Sound, zone_bounds(reverb.shape, upright));
+            }
+            if let Some(zone) = self.finish_zone(id) {
+                line(Role::Camera, zone_bounds(zone.shape, at));
             }
             if let Some(camera) = self.camera(id) {
                 line(Role::Camera, seen(camera, options.aspect, at));
@@ -201,7 +205,7 @@ impl LevelEditor {
                 LightKind::Point { .. } => Icon::Lamp,
             };
         }
-        if self.camera(id).is_some() {
+        if self.camera(id).is_some() || self.finish_zone(id).is_some() {
             Icon::Camera
         } else if self.effect(id).is_some() {
             Icon::Effect
@@ -268,6 +272,11 @@ impl LevelEditor {
 
     pub fn reverb(&self, id: u64) -> Option<&ReverbZone> {
         self.component(id, ComponentKind::Reverb, |c| c.reverb.as_ref())
+    }
+
+    /// Where pictures are finished in a way of their own.
+    pub fn finish_zone(&self, id: u64) -> Option<&FinishZone> {
+        self.component(id, ComponentKind::Finish, |c| c.finish.as_ref())
     }
 
     pub fn ragdoll(&self, id: u64) -> Option<&Ragdoll> {
@@ -365,16 +374,17 @@ fn capsule(middle: DVec3, turn: DQuat, radius: f64, straight: f64) -> Vec<[DVec3
     lines
 }
 
-fn reverb_bounds(reverb: &ReverbZone, at: DTransform) -> Vec<[DVec3; 2]> {
+/// `at` is without a rotation for zones that stay upright.
+fn zone_bounds(shape: ZoneShape, at: DTransform) -> Vec<[DVec3; 2]> {
     let scale = DVec3::from_array(at.scale.to_array().map(f64::abs));
-    match reverb.shape {
-        ReverbShape::Sphere { radius } => ball(
+    match shape {
+        ZoneShape::Sphere { radius } => ball(
             at.translation,
             f64::from(radius) * scale.x.max(scale.y).max(scale.z),
         ),
-        ReverbShape::Box(size) => {
+        ZoneShape::Box(size) => {
             let half = times(DVec3::from_array(size.map(f64::from)), scale) * 0.5;
-            let place = DTransform::new(at.translation, DQuat::IDENTITY, DVec3::splat(1.0));
+            let place = DTransform::new(at.translation, at.rotation, DVec3::splat(1.0));
             cuboid(DAabb3::new(-half, half), place.to_mat4())
         }
     }

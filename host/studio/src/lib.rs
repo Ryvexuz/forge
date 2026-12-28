@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_editor::session::Session;
@@ -16,11 +17,15 @@ use studio_ui::egui::ViewportCommand;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::{Context, Ui};
 
+pub mod agents;
+pub mod door;
 pub mod files;
+pub mod headless;
 pub mod settings;
 mod start;
 pub mod template;
 
+use door::Door;
 use files::{Asker, Files, Question};
 use settings::{Settings, Store};
 use start::Pick;
@@ -46,6 +51,14 @@ pub struct Studio {
     /// The window goes away once the level is saved or given up.
     quitting: bool,
     title: String,
+    /// Where the doors for agents and scripts are. Without it there is none.
+    doors: Option<PathBuf>,
+    /// Wakes the thread of the window.
+    wake: Arc<dyn Fn() + Send + Sync>,
+    door: Option<Door>,
+    /// The level whose door could not be opened.
+    stuck: Option<PathBuf>,
+    ctx: Option<Context>,
 }
 
 impl Studio {
@@ -66,6 +79,73 @@ impl Studio {
             stops: 0,
             quitting: false,
             title: String::new(),
+            doors: None,
+            wake: Arc::new(|| {}),
+            door: None,
+            stuck: None,
+            ctx: None,
+        }
+    }
+
+    /// Lets agents and scripts of this user work on the open level, over sockets in this folder.
+    /// Usually it is [`door::folder`]. Call [`Self::serve`] between frames then, and at once after
+    /// `wake`, which other threads call. A window that is covered shows no frames, so asking for
+    /// one would not wake it.
+    pub fn share(&mut self, folder: PathBuf, wake: impl Fn() + Send + Sync + 'static) {
+        self.doors = Some(folder);
+        self.wake = Arc::new(wake);
+    }
+
+    /// Does what agents and scripts want, also while the window is hidden.
+    pub fn serve(&mut self) {
+        let (Some(screen), Some(ctx)) = (&mut self.level, &self.ctx) else {
+            self.door = None;
+            return;
+        };
+        if self.settings.alone == screen.shares {
+            self.settings.alone = !screen.shares;
+            self.stuck = None;
+            self.save_settings();
+            return self.serve();
+        }
+        let level = screen.session().path().to_owned();
+        let level = level.as_path();
+        if !screen.shares || self.door.as_ref().is_some_and(|door| door.level() != level) {
+            self.door = None;
+            screen.guests = 0;
+        }
+        if self.door.is_none()
+            && screen.shares
+            && let Some(folder) = &self.doors
+            && self.stuck.as_deref() != Some(level)
+        {
+            let wake = Arc::clone(&self.wake);
+            match Door::open(folder, level, move || wake()) {
+                Ok(Some(door)) => self.door = Some(door),
+                // Another window has it, or it does not work. Either stays so.
+                Ok(None) => self.stuck = Some(level.to_owned()),
+                Err(problem) => {
+                    self.stuck = Some(level.to_owned());
+                    let problem = format!("Agents cannot work in this window: {problem}");
+                    self.toasts.push(ToastKind::Warning, problem);
+                }
+            }
+        }
+        if let Some(door) = &mut self.door {
+            let (new, waits) = door.serve(screen);
+            for who in new {
+                let words = match who.as_str() {
+                    "script" => "A script from outside has worked on this level.",
+                    _ => {
+                        "An agent works on this level now. You can undo its steps, or turn it off \
+                         under Tools."
+                    }
+                };
+                self.toasts.push(ToastKind::Info, words);
+            }
+            if waits {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
     }
 
@@ -118,12 +198,15 @@ impl Studio {
             self.toasts.push(ToastKind::Warning, problem);
         }
         self.stops = screen.breakpoints_revision();
+        screen.shares = !self.settings.alone;
+        self.stuck = None;
         self.level = Some(screen);
         self.save_settings();
     }
 
     /// Back to the start page.
     fn leave(&mut self) {
+        self.door = None;
         if let Some(screen) = self.level.take() {
             self.settings.arrangement = Some(screen.arrangement());
             self.save_settings();
@@ -160,6 +243,7 @@ impl Studio {
     /// Show Studio in the whole window.
     pub fn show(&mut self, ui: &mut Ui, output: Option<&Output>) {
         let ctx = ui.ctx().clone();
+        self.ctx.get_or_insert_with(|| ctx.clone());
         self.closing(&ctx);
         if let Some((question, paths)) = self.files.answer() {
             self.answered(question, paths);

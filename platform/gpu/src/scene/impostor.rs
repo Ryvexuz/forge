@@ -301,6 +301,7 @@ impl Model {
                     reach: Vec::new(),
                     joints: Vec::new(),
                     tangents: true,
+                    ends: false,
                 },
                 material: 0,
                 transform: IDENTITY,

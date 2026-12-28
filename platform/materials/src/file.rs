@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
-use foundation::json_form::{Fields, Form, Record};
+use foundation::json_form::{Fields, Form, Record, Types};
 use foundation::{json_record, json_words};
 
 use crate::def::{
@@ -48,6 +48,11 @@ impl Form for Value {
             Self::Text(text) => text.write(),
         }
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("Two to four numbers are a list.", |_| {
+            "number | { number } | string".to_owned()
+        })
+    }
 }
 
 /// `"5"` is the first output of node 5, and `"5.alpha"` another one.
@@ -67,6 +72,12 @@ impl Form for Wire {
             true => node.to_string(),
             false => format!("{node}.{output}"),
         })
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "A node and its output, such as \"5\" or \"5.alpha\".",
+            |_| "string".to_owned(),
+        )
     }
 }
 
@@ -89,6 +100,9 @@ impl<T: Form> Form for Named<T> {
             all.map(|(name, value)| (name.clone(), value.write()))
                 .collect(),
         )
+    }
+    fn describe(types: &mut Types) -> String {
+        format!("{{ [string]: {} }}", T::describe(types))
     }
 }
 
@@ -164,6 +178,11 @@ impl Form for Paint {
     fn write(&self) -> JsonValue {
         self.0.write()
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("{ red, green, blue, opacity }.", |_| {
+            "{ number }".to_owned()
+        })
+    }
 }
 
 impl Record for Parameter {
@@ -192,32 +211,49 @@ impl Record for Parameter {
     }
 }
 
+/// Each kind with its usual value.
+fn usual_parameters() -> [ParameterKind; 4] {
+    [
+        ParameterKind::Number {
+            value: 0.0,
+            range: None,
+        },
+        ParameterKind::Color { value: [1.0; 4] },
+        ParameterKind::Vector { value: [0.0; 3] },
+        ParameterKind::Picture(PictureOf {
+            file: None,
+            shows: As::Color,
+            wrap: Wrap::Repeat,
+        }),
+    ]
+}
+
+const fn unnamed(kind: ParameterKind) -> Parameter {
+    Parameter {
+        name: String::new(),
+        about: String::new(),
+        kind,
+    }
+}
+
 impl Form for Parameter {
     fn read(value: &JsonValue) -> Result<Self, String> {
         let word = value.as_object().ok_or("needs { }")?.get("type");
-        let kind = match word.and_then(JsonValue::as_str) {
-            Some("number") => ParameterKind::Number {
-                value: 0.0,
-                range: None,
-            },
-            Some("color") => ParameterKind::Color { value: [1.0; 4] },
-            Some("vector") => ParameterKind::Vector { value: [0.0; 3] },
-            Some("picture") => ParameterKind::Picture(PictureOf {
-                file: None,
-                shows: As::Color,
-                wrap: Wrap::Repeat,
-            }),
-            _ => return Err("`type`: needs one of number color vector picture".into()),
-        };
-        let new = Self {
-            name: String::new(),
-            about: String::new(),
-            kind,
-        };
-        foundation::json_form::read_record(value, new)
+        let word = word.and_then(JsonValue::as_str);
+        let kind = usual_parameters()
+            .into_iter()
+            .find(|kind| word == Some(kind.word()));
+        let kind = kind.ok_or("`type`: needs one of number color vector picture")?;
+        foundation::json_form::read_record(value, unnamed(kind))
     }
     fn write(&self) -> JsonValue {
         foundation::json_form::write_record(self)
+    }
+    fn describe(types: &mut Types) -> String {
+        types.kinds(
+            "type",
+            usual_parameters().map(|kind| (kind.word(), unnamed(kind))),
+        )
     }
 }
 
@@ -293,6 +329,15 @@ impl MaterialFile {
             Self::Instance(def) => def.write(),
         };
         to_json_pretty(&value).map_err(|error| error.0)
+    }
+
+    /// What such a file can say, for scripts and for people: either nodes, or another material with
+    /// other values. After that the kinds of nodes.
+    pub fn describe() -> String {
+        let mut types = Types::default();
+        types.record(MaterialDef::default());
+        types.record(InstanceDef::default());
+        types.text() + &crate::kinds::describe()
     }
 }
 

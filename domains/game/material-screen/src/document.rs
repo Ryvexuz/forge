@@ -30,6 +30,10 @@ impl Format for MaterialFormat {
     fn words(error: &String) -> String {
         error.clone()
     }
+
+    fn describe() -> String {
+        MaterialFile::describe()
+    }
 }
 
 /// A change of the nodes, for [`Document::edit`] and the like.

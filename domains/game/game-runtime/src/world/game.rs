@@ -19,7 +19,7 @@ use super::costs::{CostReport, Costs, Lap};
 use super::crew::Task;
 use super::input::{ActionState, Input};
 use super::languages::{LanguageChoice, Spoken, engine_text};
-use super::looks;
+use super::looks::{self, Blurs};
 use super::meet::{Company, Doors, Meet};
 use super::models::GraphEvent;
 use super::net::client::{Client, Wish};
@@ -924,11 +924,14 @@ impl Game {
         self.world.set_language(code)
     }
 
-    /// How much work a picture is, as `game.set_quality` and `game.set_smoothing` in a script say.
+    /// How much work a picture is, as `game.set_quality`, `game.set_smoothing` and `game.set_blur` in
+    /// a script say.
     pub fn quality(&self) -> Quality {
         let quality = self.world.quality;
         Quality {
             smoothing: self.world.smoothing.unwrap_or(quality.smoothing),
+            shutter: self.world.blurs.motion.unwrap_or(quality.shutter),
+            focus: self.world.blurs.focus.unwrap_or(quality.focus),
             ..quality
         }
     }
@@ -940,6 +943,10 @@ impl Game {
     /// Without one the quality says how edges get smooth.
     pub fn set_smoothing(&mut self, way: Option<Smoothing>) {
         self.world.smoothing = way;
+    }
+
+    pub fn set_blurs(&mut self, blurs: Blurs) {
+        self.world.blurs = blurs;
     }
 
     /// How long the GPU may take for one picture in a window, as `game.set_gpu_time` in a script

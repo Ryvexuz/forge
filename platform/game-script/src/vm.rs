@@ -122,35 +122,48 @@ fn new_env(lua: &Lua, meta: &Table) -> mlua::Result<Table> {
     Ok(env)
 }
 
+/// An interpreter with its limits, that knows nothing of the engine yet.
+pub(crate) fn interpreter(shared: &Rc<Shared>) -> mlua::Result<Lua> {
+    let libraries = StdLib::COROUTINE
+        | StdLib::TABLE
+        | StdLib::STRING
+        | StdLib::UTF8
+        | StdLib::BIT
+        | StdLib::MATH
+        | StdLib::BUFFER
+        | StdLib::VECTOR;
+    let lua = Lua::new_with(libraries, LuaOptions::default())?;
+    lua.set_memory_limit(shared.limits.memory_per_script)?;
+    // Level 1 keeps every line and function in tracebacks.
+    lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(1));
+    #[cfg(feature = "debugger")]
+    if crate::debug::listen(&lua, shared)? {
+        // Level 2 also keeps the names of locals. The code is the same, except in files that
+        // have breakpoints.
+        lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(2));
+    }
+    let watch = shared.clone();
+    lua.set_interrupt(move |lua| watch.safepoint(lua));
+
+    let globals = lua.globals();
+    // Each file gets a `require` of ours in place of the one that comes with the interpreter.
+    for name in REMOVED.into_iter().chain(["require"]) {
+        globals.raw_set(name, Value::Nil)?;
+    }
+    Ok(lua)
+}
+
 impl ScriptVm {
     pub fn new(path: &str, sources: &Sources, shared: &Rc<Shared>) -> mlua::Result<Self> {
-        let libraries = StdLib::COROUTINE
-            | StdLib::TABLE
-            | StdLib::STRING
-            | StdLib::UTF8
-            | StdLib::BIT
-            | StdLib::MATH
-            | StdLib::BUFFER
-            | StdLib::VECTOR;
-        let lua = Lua::new_with(libraries, LuaOptions::default())?;
-        lua.set_memory_limit(shared.limits.memory_per_script)?;
-        // Level 1 keeps every line and function in tracebacks.
-        lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(1));
-        #[cfg(feature = "debugger")]
-        if crate::debug::listen(&lua, shared)? {
-            // Level 2 also keeps the names of locals. The code is the same, except in files that
-            // have breakpoints.
-            lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(2));
-        }
-        let watch = shared.clone();
-        lua.set_interrupt(move |lua| watch.safepoint(lua));
-
-        let globals = lua.globals();
-        // Each file gets a `require` of ours in place of the one that comes with the interpreter.
-        for name in REMOVED.into_iter().chain(["require"]) {
-            globals.raw_set(name, Value::Nil)?;
-        }
+        let lua = interpreter(shared)?;
         api::install(&lua, shared)?;
+        Self::finish(lua, path, sources)
+    }
+
+    /// Loads a script into an interpreter that has everything else already. Nothing that it has
+    /// can be changed any more.
+    pub fn finish(lua: Lua, path: &str, sources: &Sources) -> mlua::Result<Self> {
+        let globals = lua.globals();
         let env_meta = lua.create_table()?;
         env_meta.raw_set("__index", &globals)?;
         let asked = Asked::default();
@@ -193,6 +206,16 @@ impl ScriptVm {
         body.set_environment(env.clone())?;
         invoke::<()>(&self.lua, &body, ())?;
         Ok(env)
+    }
+
+    /// Runs the script once, without an entity, and gives what it returns.
+    pub fn run(&self) -> mlua::Result<Value> {
+        let env = new_env(&self.lua, &self.env_meta)?;
+        env.raw_set("require", &self.require)?;
+        env.set_safeenv(true);
+        let body = self.main.deep_clone()?;
+        body.set_environment(env)?;
+        invoke(&self.lua, &body, ())
     }
 
     /// Whether the script has asked for `path` with `require`.

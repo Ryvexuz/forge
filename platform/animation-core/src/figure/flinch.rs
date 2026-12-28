@@ -141,6 +141,33 @@ impl Flinch {
         }
     }
 
+    /// All of it as numbers, for [`Self::from_numbers`].
+    pub fn numbers(&self) -> Vec<f64> {
+        let all = self.all.iter().flat_map(|s| [s.before, s.now, s.speed]);
+        let all = all.flat_map(|v| [v.x, v.y, v.z]);
+        std::iter::once(self.hertz).chain(all).collect()
+    }
+
+    /// `None` if they are not of a figure with these limbs.
+    pub fn from_numbers(limbs: &Limbs, numbers: &[f64]) -> Option<Self> {
+        let (hertz, all) = numbers.split_first()?;
+        let all = all
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|v| Vec3::new(v[0], v[1], v[2]));
+        let all: Vec<Vec3> = all.collect();
+        let sways = all.as_chunks::<3>().0.iter();
+        let sways = sways.map(|&[before, now, speed]| Sway { before, now, speed });
+        let right = numbers.len() == 1 + 9 * limbs.all.len()
+            && numbers.iter().all(|v| v.is_finite())
+            && (HERTZ[0]..=HERTZ[1]).contains(hertz);
+        right.then(|| Self {
+            all: sways.collect(),
+            hertz: *hertz,
+        })
+    }
+
     /// Whether nothing is left of any blow.
     pub fn is_over(&self) -> bool {
         self.all.iter().all(|sway| {

@@ -8,6 +8,7 @@ struct Bare {
     face: vec3<f32>,        // the normal without relief
     open: f32,              // share of the surroundings that reaches it
     sun: f32,               // share of the sun that what stands on it leaves
+    even: f32,              // and of the light from all around
     thin: f32,              // share of sunlight that passes through
 };
 
@@ -65,13 +66,17 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let shown = shown_in(pos, b.face, lobe, s.view, roughness, once);
     let near = nearby(gaps, pos, b.face, s.view);
     let indirect = baked(pos, b.face);
-    let open = b.open * gaps.open;
-    let mirror = reflected_near(shown, near, lobe, roughness, indirect,
+    // Corners of its own colour pass light on. What stands on it, such as grass, has another one.
+    let own = b.open * gaps.open;
+    let open = own * b.even;
+    let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,
         narrowed(s.n_dot_v, open, roughness));
-    let around = surrounding_near(near, s.normal, indirect) * open;
+    let around = surrounding_near(near, s.normal, indirect);
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
-    return color + mirror * once + around * (again + s.albedo * (1.0 - plain))
+    color = color + mirror * once + around * (again * open + s.albedo * (1.0 - plain) * b.even * kept_in(own, s.albedo))
         + nearby_shine(near, s, once, gain(s)) * open;
+    // Last, where little else is held.
+    return glow_lamps(color, s, pos, gaps);
 }

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use foundation::json::{JsonValue, parse_json, to_json_canonical};
-use foundation::json_form::Form;
+use foundation::json_form::{Form, Types};
 
 use crate::def::{Goal, Value};
 
@@ -275,6 +275,9 @@ impl Form for Test {
     fn write(&self) -> JsonValue {
         JsonValue::String(self.to_string())
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("Such as `health < 20`, `not sees target`, `mode = \"angry\"` or `distance target < 5`.", |_| "string".to_owned())
+    }
 }
 
 impl Form for Measure {
@@ -283,6 +286,12 @@ impl Form for Measure {
     }
     fn write(&self) -> JsonValue {
         JsonValue::String(self.to_string())
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "A name of what the mind knows, or something like `distance target`.",
+            |_| "string".to_owned(),
+        )
     }
 }
 

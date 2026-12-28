@@ -240,6 +240,41 @@ fn change_points(
     Ok(())
 }
 
+/// The indices of a rectangle of points, row by row.
+fn rectangle(
+    first: [u64; 2],
+    columns: Option<u64>,
+    count: usize,
+    sides: [usize; 2],
+) -> Result<impl Iterator<Item = usize>, EditError> {
+    let sides = sides.map(|side| side as u64);
+    let columns = columns.unwrap_or(sides[0]);
+    let inside = |from: u64, count: u64, side: u64| {
+        let end = from.checked_add(count);
+        from >= 1 && count >= 1 && end.is_some_and(|end| end <= side + 1)
+    };
+    if !inside(first[0], columns, sides[0]) {
+        let [side, from] = [sides[0], first[0]];
+        return refused(format!(
+            "{columns} points from {from} on do not fit into the {side} along x"
+        ));
+    }
+    let count = count as u64;
+    if !count.is_multiple_of(columns) || count == 0 {
+        return refused(format!("{count} points are no whole rows of {columns}"));
+    }
+    let rows = count / columns;
+    if !inside(first[1], rows, sides[1]) {
+        let [side, from] = [sides[1], first[1]];
+        return refused(format!(
+            "{rows} rows from {from} on do not fit into the {side} along z"
+        ));
+    }
+    let start = (first[1] - 1) * sides[0] + first[0] - 1;
+    let all = (0..count).map(move |i| start + i / columns * sides[0] + i % columns);
+    Ok(all.map(|at| at as usize))
+}
+
 impl LevelEditor {
     /// Change the ground's layers or mix in one undo step.
     fn edit_ground<R>(
@@ -432,6 +467,61 @@ impl LevelEditor {
                 nrows: side,
                 shares,
             };
+            Ok(())
+        })
+    }
+
+    /// Set the heights of a rectangle of points, from `first` on, which counts from 1.
+    pub fn set_heights(
+        &mut self,
+        first: [u64; 2],
+        columns: Option<u64>,
+        heights: &[f64],
+    ) -> Result<(), EditError> {
+        self.edit_ground("Set Heights", |terrain| {
+            if terrain.file.is_some() {
+                return refused(FIXED);
+            }
+            let field = terrain.settle();
+            let counts = [field.ncols, field.nrows];
+            let places = rectangle(first, columns, heights.len(), counts)?;
+            for (at, &height) in places.zip(heights) {
+                field.heights[at] = height as f32;
+            }
+            Ok(())
+        })
+    }
+
+    /// As [`Self::set_heights`], with a number for every layer at each point.
+    pub fn set_shares(
+        &mut self,
+        first: [u64; 2],
+        columns: Option<u64>,
+        shares: &[f64],
+    ) -> Result<(), EditError> {
+        self.edit_ground("Set Layer Shares", |terrain| {
+            let layers = terrain.layers.len();
+            if terrain.file.is_some() {
+                return refused(FIXED);
+            }
+            if layers == 0 {
+                return refused("the ground has no layers");
+            }
+            if !shares.len().is_multiple_of(layers) {
+                return refused(format!(
+                    "each point needs {layers} numbers, one for each layer"
+                ));
+            }
+            let mix = mix_of(terrain);
+            let counts = [mix.ncols, mix.nrows];
+            let places = rectangle(first, columns, shares.len() / layers, counts)?;
+            for (at, new) in places.zip(shares.chunks_exact(layers)) {
+                let new: Vec<f32> = new.iter().map(|&share| share as f32).collect();
+                if new.iter().sum::<f32>() <= 0.0 {
+                    return refused("a point has nothing of any layer");
+                }
+                to_bytes(&new, &mut mix.shares[at * layers..][..layers]);
+            }
             Ok(())
         })
     }

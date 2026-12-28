@@ -67,9 +67,9 @@ all players see, and saved games keep it.
 ## On the ground
 
 A `layer` of the ground can wear a material with a node `surface`: `layer Path material gravel`. The ground has a shader of
-its own for up to eight layers, so it takes only the first of these nodes with its pictures, `size`, `cells`, `scale`, `turn`
-and `strength`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, and `touch`
-counts. The nodes behind it, such as those for dirt, do not.
+its own for up to eight layers, so it takes only the first of these nodes with its pictures, `size`, `cells`, `scale`, `turn`,
+`strength` and `depth`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, `dirt` and
+`dirt_color` put dirt into its hollows and in patches, and `touch` counts. The nodes behind it do not.
 
 ## Surfaces from pictures
 
@@ -91,6 +91,46 @@ from one thing to the next, as on walls that stand side by side.
 `piece` is another number from 0 to 1 for each of them and `broad` one for patches of some metres, to make some brighter than
 others. `height` is for dirt, which lies low, and wear, which does not. Where the relief is too small to be seen it makes the
 surface rougher instead, so that it does not sparkle.
+
+A plain picture repeats, unless `repeats` of its node is `no`. `picture`, `relief`, `triplanar` and `triplanar_relief` then lay it as
+`loose` does. That is for large surfaces with pictures that have no joints, and [costs more](../../gpu/README.md#materials-of-nodes),
+because where patches meet it takes two or three looks at the picture instead of one.
+
+`along` at 1 lays the surface by the second coordinates of the model, which then are metres: across, and back from the
+beginning. Stones turn with a road like that. The roads of a level have such coordinates, and set a parameter `along` to 1
+in the material that they wear. A road without beginning and end has one place where its rows do not meet evenly.
+
+### Real depth
+
+`depth` is how many metres lie between the lowest and the highest that the third picture knows. The view then goes on into
+the surface until it meets something, so stones hide the joints behind them, and they shade them from the sun. All outputs
+are those of the place where the view ends. At 0, as without the word, the surface is flat and costs what it always did. A
+joint is about two thirds of the depth in most pictures: 0.016 is right for bricks, 0.035 for rough stones.
+
+It is for what is seen from close by. Where the depth is less than three pixels it fades, and with the quality `low` it is off.
+The model itself stays as it is: its outline is straight, things stand on the plane of the highest stones, and lamps do not
+throw the shade of a stone. Where a layer of the ground goes over into another it gets flat.
+
+## Edges, corners and the foot
+
+The node `edges` knows where the flat sides of a model end, without a picture and without anything painted on it. A side is
+flat if its triangles and its normals are, so it needs corners of its own, as programs export them for hard edges. It has an
+edge where the model turns away by more than 30 degrees, and a corner where it turns up. Where it goes over into a
+curve, or into the next side at a smaller angle, there is neither. Three things to know:
+
+- It takes the rectangle around each side. The slanted ends of a gable only have edges near its corners.
+- Boxes that are pushed into each other make no corner, since their triangles do not meet. Models that bend, and those with
+  a second set of coordinates, have no edges.
+- `foot` counts from the lowest point of the model, before the thing is made larger. In a file whose parts
+  are turned differently it counts from where the thing has its zero.
+
+## Things that are not alike
+
+The node `chance` gives three numbers that are others for each thing. They come from the number of the entity in the level, so
+a thing keeps its look when it moves, in saved games and for everybody who plays together. All pieces of a laid road or a fence count as one
+thing. Mixed into a colour with `hue` and `multiply`, twenty crates of one model are twenty crates. `other` of a `surface` takes
+other pieces of its pictures for each number and leaves the joints where they are, so that walls beside each other still
+meet. What is not a thing, such as the far pictures of a large world, gets 0.5 for all three.
 
 ## Nodes
 
@@ -114,6 +154,8 @@ colour that goes into a number is its red.
 | `coordinates` | Coordinates | Where on its pictures a point is: larger or smaller, turned, moved, and moving with time |
 | `position` | Place | Where a point is: in the world, next to the thing it is on, or in its model |
 | `thing` | Place of the Thing | Where the thing itself is. The same for all of its points |
+| `edges` | Edges and Corners | How many metres it is to the next edge of a flat side, to the next corner that dirt gets stuck in, and up from the lowest point of the model |
+| `chance` | Chance of the Thing | Three numbers from 0 to 1 that are others for each thing and stay with it, so that equal things differ |
 | `normal` | Normal | The direction that the surface faces, in the world |
 | `view` | View | The direction to the eye, and how far away it is |
 | `vertex_color` | Vertex Color | What was painted onto the points of the model |
@@ -185,6 +227,7 @@ colour that goes into a number is its red.
 | `on_top` | On Top | Where a surface faces some way in the world, such as up for snow or dust |
 | `add_relief` | Add Reliefs | Two normals of the same surface as one |
 | `bump` | Relief from Height | A normal from how high a pattern is, in metres |
+| `hue` | Hue | Turns a color around the wheel of colors and keeps how bright it is. 1 is all the way around |
 | `saturation` | Saturation | How colorful a color is: 0 is gray and 1 as it was |
 
 ### Own code
@@ -262,14 +305,26 @@ Everything in them is made by scripts in [ready/](../ready): [make_pictures.py](
 | `tint` | What the colour is multiplied with. For `metal` the colour of the paint |
 | `scale` | How much larger everything on it is |
 | `relief` | How deep it looks |
-| `dirt`, `dirt_color` | Dirt in hollows and in patches, and most where the model is painted less **red** |
-| `wear` | Lighter edges, where the model is painted less **green** |
+| `dirt`, `dirt_color` | Dirt in hollows and in patches, and most in corners and where the model is painted less **red** |
+| `wear` | Lighter edges, where flat sides end and where the model is painted less **green** |
 | `moves` | 1 for things that move |
 | `turn` | 1 for a quarter turn: boards that stand. Only for those with pieces |
-| `foot`, `floor` | So many metres of dirt above a floor at this height, for what stands |
+| `foot` | So many metres of dirt above the lowest point of the model, for what stands |
+| `edge` | So many metres of worn edge around flat sides. Not 0 only for `planks`, `metal` and `concrete` |
+| `along` | 1 for pieces that turn with a road |
 
-A material does not know what stands beside it. Where things meet and where they stick out is painted on the points of the
-model: white is neither, red 0 is a corner full of dirt, and green 0 an edge that everybody touches. For levels that are written by a script,
+Things made of `planks`, `bricks`, `concrete` and `metal` are not all alike, and have parameters for that:
+
+| Parameter | Meaning |
+|---|---|
+| `each_hue` | How far the hue of one thing can be from the usual one. 1 is all the way around |
+| `each_light`, `each_rough` | How much brighter or darker, and rougher or smoother |
+| `each_place` | 1 for other pieces of the pictures on each thing, 0 for the same |
+
+With all of them at 0 they look the same.
+
+A material does not know what stands beside it. Where things meet, and where something round sticks out, is painted on the points
+of the model: white is neither, red 0 is a corner full of dirt, and green 0 an edge that everybody touches. For levels that are written by a script,
 [building.py](../ready/building.py) makes boxes with round, worn edges that are painted like this, and copies materials with their
 files into a project. The examples [key_and_door](../../game-script/examples/key_and_door/make_models.py) and
 [night_watch](../../../domains/game/game-runtime/examples/night_watch/make_yard.py) are built with it.

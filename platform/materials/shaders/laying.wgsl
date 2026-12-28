@@ -54,3 +54,60 @@ fn graph_ahead(normal: vec3<f32>, lay: i32) -> vec3<f32> {
     }
     return vec3<f32>(0.0, 0.0, -1.0);
 }
+// Where in the picture a place is that is laid loosely. Where pictures go over into each other, the one that counts
+// most says how high it is there.
+fn graph_whole(spots: GraphSpots) -> vec2<f32> {
+    let most = max(spots.shares.x, max(spots.shares.y, spots.shares.z));
+    return select(select(spots.third, spots.second, spots.shares.y >= most), spots.first, spots.shares.x >= most);
+}
+// How a surface with a depth in metres is walked through.
+struct GraphDeep {
+    // How far the view and the light of the sun go along the surface on their way from its top to its bottom.
+    view: vec3<f32>,
+    sun: vec3<f32>,
+    // The same in pixels.
+    view_pixels: vec2<f32>,
+    sun_pixels: vec2<f32>,
+    steps: f32,
+    shaded: bool,
+    // Less than 1 where pixels are almost as large as the depth, and 0 where there is nothing to walk through.
+    share: f32,
+};
+// How often a ray to the sun looks whether something is in its way.
+const SUNWARD: f32 = 4.0;
+// A direction along a surface in pixels to the right and down.
+fn graph_pixels(dx: vec3<f32>, dy: vec3<f32>, way: vec3<f32>) -> vec2<f32> {
+    let xx = dot(dx, dx);
+    let xy = dot(dx, dy);
+    let yy = dot(dy, dy);
+    let x = dot(way, dx);
+    let y = dot(way, dy);
+    return vec2<f32>(x * yy - y * xy, y * xx - x * xy) / max(xx * yy - xy * xy, 1e-20 * xx * yy + 1e-30);
+}
+fn graph_deep(dx: vec3<f32>, dy: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, sun: vec3<f32>,
+    depth: f32) -> GraphDeep {
+    var out: GraphDeep;
+    out.share = 0.0;
+    if (depth <= 0.0) {
+        return out;
+    }
+    let steep = dot(view, normal);
+    // Metres of a pixel, seen straight on.
+    let pixel = sqrt(length(cross(dx, dy)) * max(steep, 0.01));
+    out.share = smoothstep(1.2, 3.0, depth / max(pixel, 1e-9));
+    if (out.share <= 0.0) {
+        return out;
+    }
+    let real = depth * out.share;
+    // Where the view only grazes the surface it goes no farther than this.
+    out.view = (view - normal * steep) * (real / max(steep, 0.15));
+    out.view_pixels = graph_pixels(dx, dy, out.view);
+    // Nothing that is wider than two pixels is stepped over, but from very close by.
+    let far = length(out.view_pixels);
+    out.steps = select(0.0, clamp(ceil(far * 0.5), 2.0, 16.0), far > 0.25);
+    let high = dot(sun, normal);
+    out.shaded = high > 0.0;
+    out.sun = (sun - normal * high) * (real / max(high, 0.15));
+    out.sun_pixels = graph_pixels(dx, dy, out.sun);
+    return out;
+}

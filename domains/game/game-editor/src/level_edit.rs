@@ -42,12 +42,14 @@ mod water;
 pub use acting::{Act, Acted, ByHand, Look, Posed};
 pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
-pub use navigation::{NavKind, NavShape, WALKER_SIZE};
+pub use navigation::{NavKind, NavShape, WALKER_SIZE, new_link, new_volume};
 pub use paint::ShapeRule;
 pub use paths::NewPath;
 pub use shapes::{Limb, ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
-pub use viewport::{Button, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport};
+pub use viewport::{
+    BrushStroke, Button, Deed, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport,
+};
 
 /// Undo steps kept, and roughly how much memory they may hold.
 const MAX_STEPS: usize = 1000;
@@ -84,7 +86,7 @@ fn refused<T>(why: impl Into<String>) -> Result<T, EditError> {
 
 /// The parts of the level an edit touched, as they were on the other side of
 /// it. `None` means the part did not exist.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Parts {
     name: Option<String>,
     world: Option<WorldSettings>,
@@ -141,6 +143,49 @@ impl Parts {
             && self.assets.is_empty()
             && self.prefabs.is_empty()
             && self.entities.is_empty()
+    }
+
+    /// The objects, if these are only objects that nothing else depends on. Then only they have to
+    /// be checked again, which matters where a script makes thousands of them.
+    fn on_their_own(&self, level: &LevelDocument) -> Option<Vec<u64>> {
+        let others = self.name.is_some()
+            || self.world.is_some()
+            || self.terrain.is_some()
+            || !self.assets.is_empty()
+            || !self.prefabs.is_empty();
+        let alike = |(id, old): (&u64, &Option<Entity>)| {
+            let new = level.entities.get(id)?;
+            // A new one is known to nobody yet.
+            let Some(old) = old else {
+                return Some(*id);
+            };
+            let (Content::Own(before), Content::Own(after)) = (&old.content, &new.content) else {
+                return None;
+            };
+            let same =
+                old.parent == new.parent && before.vehicle.is_some() == after.vehicle.is_some();
+            same.then_some(*id)
+        };
+        if others {
+            return None;
+        }
+        self.entities.iter().map(alike).collect()
+    }
+
+    /// Put what came after these to them, making the two one step.
+    fn follow(&mut self, later: Self) {
+        self.name = self.name.take().or(later.name);
+        self.world = self.world.take().or(later.world);
+        self.terrain = self.terrain.take().or(later.terrain);
+        for (key, old) in later.assets {
+            self.assets.entry(key).or_insert(old);
+        }
+        for (key, old) in later.prefabs {
+            self.prefabs.entry(key).or_insert(old);
+        }
+        for (key, old) in later.entities {
+            self.entities.entry(key).or_insert(old);
+        }
     }
 
     /// Take over the older state of `earlier`, making the two one step.
@@ -377,6 +422,15 @@ struct Step {
     token: Option<u64>,
 }
 
+/// Edits that are still being collected to become one step.
+struct Group {
+    parts: Parts,
+    /// What was selected before them.
+    selection: BTreeSet<u64>,
+    /// The revision that was saved in between, if any.
+    saved: Option<u64>,
+}
+
 /// One selected object during a drag.
 struct Dragged {
     id: u64,
@@ -397,6 +451,8 @@ pub struct LevelEditor {
     selection: BTreeSet<u64>,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// Those that were begun and not finished, the innermost last.
+    groups: Vec<Group>,
     next_step: u64,
     /// The step before the oldest one kept.
     base: u64,
@@ -425,6 +481,7 @@ impl LevelEditor {
             selection: BTreeSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            groups: Vec::new(),
             next_step: 1,
             base: 0,
             saved: Some(0),
@@ -716,6 +773,12 @@ impl LevelEditor {
         true
     }
 
+    /// What is being dragged and where it was, without what a cutscene leads.
+    pub fn dragged(&self) -> Vec<(u64, Transform)> {
+        let own = self.drag.iter().flatten().filter(|item| !item.led);
+        own.map(|item| (item.id, item.local)).collect()
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -820,7 +883,10 @@ impl LevelEditor {
             selection: None,
         };
         let result = change(&mut tx).and_then(|value| {
-            tx.level.validate()?;
+            match tx.old.on_their_own(tx.level) {
+                Some(ids) => tx.level.validate_entities(&ids)?,
+                None => tx.level.validate()?,
+            }
             Ok(value)
         });
         let Tx {
@@ -839,8 +905,17 @@ impl LevelEditor {
         if old.is_empty() {
             return Ok(value);
         }
-        self.redo.clear();
         self.revision += 1;
+        if let Some(group) = self.groups.last_mut() {
+            group.parts.follow(old);
+            return Ok(value);
+        }
+        self.push_step(label, token, old, before);
+        Ok(value)
+    }
+
+    fn push_step(&mut self, label: &str, token: Option<u64>, old: Parts, before: BTreeSet<u64>) {
+        self.redo.clear();
         let id = self.next_step;
         self.next_step += 1;
         let mut step = Step {
@@ -860,7 +935,71 @@ impl LevelEditor {
         step.bytes = step.parts.bytes(&self.level);
         self.undo.push(step);
         self.trim();
-        Ok(value)
+    }
+
+    /// Collect all edits from here on as one step. Groups can be in each other: the outermost one
+    /// becomes the step. Ends a drag in progress without keeping it.
+    pub fn begin_group(&mut self) {
+        self.cancel_live();
+        self.groups.push(Group {
+            parts: Parts::default(),
+            selection: self.selection.clone(),
+            saved: None,
+        });
+    }
+
+    /// Whether edits are being collected. Nothing can be undone until that is over.
+    pub fn grouping(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    /// Make the edits since [`Self::begin_group`] one step, which joins the step before if it has
+    /// the same `token`. `true` if they changed anything.
+    pub fn finish_group(&mut self, label: &str, token: Option<u64>) -> bool {
+        self.cancel_live();
+        let Some(mut group) = self.groups.pop() else {
+            return false;
+        };
+        group.parts.drop_unchanged(&self.level);
+        let changed = !group.parts.is_empty();
+        if let Some(outer) = self.groups.last_mut() {
+            outer.parts.follow(group.parts);
+            outer.saved = group.saved.or(outer.saved);
+            return changed;
+        }
+        if changed {
+            self.push_step(label, token, group.parts, group.selection);
+        } else {
+            self.next_step += 1;
+        }
+        if let Some(saved) = group.saved {
+            // What is on the disk is either how it is now, or something in the middle of the step.
+            self.saved = (saved == self.revision).then(|| self.current_step());
+        }
+        changed
+    }
+
+    /// Put everything back as it was at [`Self::begin_group`].
+    pub fn abort_group(&mut self) {
+        self.cancel_live();
+        let Some(mut group) = self.groups.pop() else {
+            return;
+        };
+        group.parts.swap(&mut self.level);
+        self.selection = group.selection;
+        self.moment += 1;
+        if !group.parts.is_empty() {
+            self.revision += 1;
+        }
+        if let Some(outer) = self.groups.last_mut() {
+            outer.saved = group.saved.or(outer.saved);
+            return;
+        }
+        // Somebody may have remembered the number of the step that this would have been.
+        self.next_step += 1;
+        if group.saved.is_some() {
+            self.saved = None;
+        }
     }
 
     fn trim(&mut self) {
@@ -888,6 +1027,9 @@ impl LevelEditor {
             self.cancel_live();
             return true;
         }
+        if self.grouping() {
+            return false;
+        }
         let Some(step) = self.undo.pop() else {
             return false;
         };
@@ -898,6 +1040,9 @@ impl LevelEditor {
 
     pub fn redo(&mut self) -> bool {
         self.cancel_live();
+        if self.grouping() {
+            return false;
+        }
         let Some(step) = self.redo.pop() else {
             return false;
         };
@@ -911,6 +1056,9 @@ impl LevelEditor {
     /// another token.
     pub fn take_back(&mut self, token: u64) -> bool {
         let led = self.cancel_by_hand(token);
+        if self.grouping() {
+            return led;
+        }
         let Some(step) = self.undo.pop_if(|last| last.token == Some(token)) else {
             return led;
         };
@@ -932,13 +1080,62 @@ impl LevelEditor {
         self.undo.last().map_or(self.base, |step| step.id)
     }
 
+    /// The number of the last step, which no other has.
+    pub fn last_step(&self) -> u64 {
+        self.current_step()
+    }
+
+    /// The number of the step that [`Self::redo`] does again.
+    pub fn undone_step(&self) -> Option<u64> {
+        self.redo.last().map(|step| step.id)
+    }
+
+    /// The step that what is done now belongs to.
+    pub fn coming_step(&self) -> u64 {
+        match self.grouping() {
+            true => self.next_step,
+            false => self.current_step(),
+        }
+    }
+
+    /// The steps since this one that count, and can still be undone.
+    pub fn steps_after(&self, id: u64) -> Vec<u64> {
+        let steps = self.undo.iter().map(|step| step.id);
+        steps.filter(|step| *step > id).collect()
+    }
+
+    /// The level right before and right after a step that can still be undone.
+    pub fn around(&self, id: u64) -> Option<[LevelDocument; 2]> {
+        let at = self.undo.iter().position(|step| step.id == id)?;
+        let mut before = self.level.clone();
+        let mut after = None;
+        for (i, step) in self.undo.iter().enumerate().skip(at).rev() {
+            if i == at {
+                after = Some(before.clone());
+            }
+            step.parts.clone().swap(&mut before);
+        }
+        Some([before, after?])
+    }
+
+    /// Whether a step counts, so that it was not undone.
+    pub fn has_step(&self, id: u64) -> bool {
+        id <= self.base || self.undo.iter().any(|step| step.id == id)
+    }
+
     /// Whether the level differs from what was last saved.
     pub fn is_dirty(&self) -> bool {
+        let mut groups = self.groups.iter().rev();
+        if let Some(saved) = groups.find_map(|group| group.saved) {
+            return saved != self.revision;
+        }
         self.saved != Some(self.current_step())
+            || self.groups.iter().any(|group| !group.parts.is_empty())
     }
 
     /// Count the level as changed until it is saved, as when it is new.
     pub fn mark_unsaved(&mut self) {
+        self.groups.iter_mut().for_each(|group| group.saved = None);
         self.saved = None;
     }
 
@@ -970,7 +1167,7 @@ impl LevelEditor {
         now: &LevelDocument,
         new_path: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        if self.drag.is_some() || self.stroke.is_some() {
+        if self.drag.is_some() || self.stroke.is_some() || self.grouping() {
             return false;
         }
         // The file at this path, if it changed because it names one that was moved.
@@ -1015,6 +1212,10 @@ impl LevelEditor {
     }
 
     pub fn mark_saved(&mut self) {
+        if let Some(group) = self.groups.last_mut() {
+            group.saved = Some(self.revision);
+            return;
+        }
         self.saved = Some(self.current_step());
     }
 }

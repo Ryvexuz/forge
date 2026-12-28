@@ -18,6 +18,8 @@ pub enum Kind {
         name: String,
         variants: Vec<String>,
     },
+    /// Anything that JSON can say, as [`Value::Text`] with that JSON.
+    Any,
 }
 
 impl Kind {
@@ -33,7 +35,17 @@ impl Kind {
             Self::Struct(_) => "struct",
             Self::Option(_) => "option",
             Self::Enum { .. } => "enum",
+            Self::Any => "any",
         }
+    }
+
+    /// What a list, an array or an option holds in the end.
+    pub fn innermost(&self) -> &Kind {
+        let mut kind = self;
+        while let Self::List(inner) | Self::Array(inner, _) | Self::Option(inner) = kind {
+            kind = inner;
+        }
+        kind
     }
 
     /// Checks shape recursively, without numeric conversion or range checks.
@@ -43,7 +55,7 @@ impl Kind {
             | (Self::I64, Value::I64(_))
             | (Self::U64, Value::U64(_))
             | (Self::F64, Value::F64(_))
-            | (Self::Text, Value::Text(_)) => true,
+            | (Self::Text | Self::Any, Value::Text(_)) => true,
             (Self::List(kind), Value::List(values)) => values.iter().all(|v| kind.accepts(v)),
             (Self::Array(kind, n), Value::List(values)) => {
                 values.len() == *n && values.iter().all(|v| kind.accepts(v))
@@ -69,13 +81,20 @@ pub struct FieldDesc {
     pub name: String,
     pub kind: Kind,
     pub label: Option<String>,
+    /// A sentence for people about what it does.
+    pub help: Option<String>,
     pub unit: Option<String>,
+    /// The least and the most that a number may be. On a list, an array or an option of numbers
+    /// they count for each of them.
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub readonly: bool,
     pub hidden: bool,
     /// Checked for shape only; checking the default's range belongs to set_path.
     pub default: Option<Value>,
+    /// What a new one has. Unlike the default it says nothing about what is left out. For an
+    /// option it is what the option holds.
+    pub usual: Option<Value>,
     pub renamed_from: Option<String>,
     /// Type version in which this field first appeared.
     pub since: u32,
@@ -87,12 +106,14 @@ impl FieldDesc {
             name: name.to_string(),
             kind,
             label: None,
+            help: None,
             unit: None,
             min: None,
             max: None,
             readonly: false,
             hidden: false,
             default: None,
+            usual: None,
             renamed_from: None,
             since: 1,
         }
@@ -169,7 +190,7 @@ impl TypeDesc {
                 });
             }
             if (field.min.is_some() || field.max.is_some())
-                && (!matches!(field.kind, Kind::I64 | Kind::U64 | Kind::F64)
+                && (!matches!(field.kind.innermost(), Kind::I64 | Kind::U64 | Kind::F64)
                     || field.min.is_some_and(|v| !v.is_finite())
                     || field.max.is_some_and(|v| !v.is_finite())
                     || matches!((field.min, field.max), (Some(a), Some(b)) if a > b))
@@ -183,6 +204,17 @@ impl TypeDesc {
                     field: field.name.clone(),
                 });
             }
+            if let Some(usual) = &field.usual {
+                let mut kinds = std::iter::successors(Some(&field.kind), |kind| match kind {
+                    Kind::Option(inner) => Some(inner),
+                    _ => None,
+                });
+                if !kinds.any(|kind| kind.accepts(usual)) {
+                    return Err(DescError::BadDefault {
+                        field: field.name.clone(),
+                    });
+                }
+            }
             if let Some(old) = &field.renamed_from {
                 identifier(old)?;
                 if fields.iter().any(|f| &f.name == old) {
@@ -191,7 +223,7 @@ impl TypeDesc {
                     });
                 }
             }
-            for text in [&field.label, &field.unit].into_iter().flatten() {
+            for text in [&field.label, &field.help, &field.unit].into_iter().flatten() {
                 if text.is_empty() || text.chars().any(char::is_control) {
                     return Err(DescError::BadText {
                         field: field.name.clone(),

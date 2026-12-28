@@ -1,7 +1,7 @@
 //! What a mark looks like, and its file.
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
-use foundation::json_form::{Fields, Form, Record};
+use foundation::json_form::{Fields, Form, Record, Types};
 use foundation::json_record;
 
 /// Value of `format` in a saved decal.
@@ -143,6 +143,11 @@ impl Form for On {
         let words = words.into_iter().filter(|(on, _)| *on);
         JsonValue::Array(words.map(|(_, w)| JsonValue::String(w.into())).collect())
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("What it can lie on.", |_| {
+            "{ \"world\" | \"characters\" | \"vehicles\" }".to_owned()
+        })
+    }
 }
 
 impl Record for DecalDef {
@@ -253,6 +258,11 @@ impl DecalDef {
             return Err("`on`: needs some of world characters vehicles".into());
         }
         Ok(())
+    }
+
+    /// What such a file can say, for scripts and for people.
+    pub fn describe() -> String {
+        foundation::json_form::describe(Self::default())
     }
 }
 

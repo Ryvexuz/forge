@@ -12,7 +12,7 @@ use std::time::Duration;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::NewPath;
 use game_editor::session::Session;
-use gpu::{GpuContext, pollster, shared_context, wgpu};
+use gpu::{pollster, shared_context, wgpu};
 use level_screen::{Editor, LevelScreen, ScreenOutput, Stage};
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::{
@@ -101,7 +101,7 @@ impl Window {
         };
         let mut out = ctx.run_ui(raw, |ui| app(ui));
         let frame = Tessellated::from_output(ctx, &mut out);
-        let image = draw(&mut output.borrow_mut(), frame);
+        let image = output.borrow_mut().image(frame, SIZE).unwrap();
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
         assert_eq!(stage.take_problems(), Vec::<String>::new());
@@ -136,67 +136,6 @@ fn keys(pressed: &mut Vec<Key>) -> Vec<Event> {
     };
     let all = std::mem::take(pressed).into_iter();
     all.flat_map(|key| [event(key, true), event(key, false)])
-        .collect()
-}
-
-fn draw(output: &mut GpuOutput, frame: Tessellated) -> Image {
-    let ctx = output.context().clone();
-    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("window"),
-        size: wgpu::Extent3d {
-            width: SIZE[0],
-            height: SIZE[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let mut encoder = ctx.device.create_command_encoder(&Default::default());
-    let view = target.create_view(&Default::default());
-    let first = output.draw(frame, &mut encoder, &view, SIZE, Some(Color32::BLACK));
-    (ctx.queue).submit(first.into_iter().chain([encoder.finish()]));
-    let [width, height] = SIZE.map(|side| side as usize);
-    Image {
-        width,
-        height,
-        pixels: read(&ctx, &target),
-    }
-}
-
-fn read(ctx: &GpuContext, texture: &wgpu::Texture) -> Vec<Color32> {
-    let row = (SIZE[0] * 4).next_multiple_of(256);
-    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(row * SIZE[1]),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx.device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: None,
-            },
-        },
-        texture.size(),
-    );
-    ctx.queue.submit([encoder.finish()]);
-    buffer.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
-    (ctx.device)
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    let data = buffer.get_mapped_range(..).unwrap();
-    data.chunks(row as usize)
-        .flat_map(|line| line[..SIZE[0] as usize * 4].as_chunks::<4>().0)
-        .map(|&[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
         .collect()
 }
 
@@ -959,6 +898,7 @@ fn a_cutscene_looks_as_it_does_in_the_game() {
                 near: 0.1,
                 far: 500.0,
                 active: false,
+                ..Camera::default()
             }),
             ..Components::default()
         };

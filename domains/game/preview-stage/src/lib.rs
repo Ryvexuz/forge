@@ -225,6 +225,7 @@ impl PreviewStage {
                     fov_y: fov_y as f32,
                     near: 0.02,
                     far: 1e4,
+                    focus: None,
                 },
                 lenses: Default::default(),
                 sky: &scene.sky,
@@ -240,7 +241,7 @@ impl PreviewStage {
                 decals: scene.decals.clone(),
                 tracks: scene.tracks.clone(),
                 waters: Vec::new(),
-                finishing: world::Finishing::default(),
+                finish: Default::default(),
                 presses: Vec::new(),
             };
             let target = self.target.view(output, size, "Preview");

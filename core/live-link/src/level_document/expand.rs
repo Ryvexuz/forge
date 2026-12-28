@@ -210,6 +210,7 @@ impl Override {
             sound: _,
             reverb: _,
             camera: _,
+            finish: _,
             walker: _,
             nav_link: _,
             nav_volume: _,
@@ -241,6 +242,7 @@ impl Override {
             sound Sound,
             reverb Reverb,
             camera Camera,
+            finish Finish,
             walker Walker,
             nav_link NavLink,
             nav_volume NavVolume,
@@ -320,6 +322,7 @@ impl Override {
         replace(&mut components.sound, &set.sound);
         replace(&mut components.reverb, &set.reverb);
         replace(&mut components.camera, &set.camera);
+        replace(&mut components.finish, &set.finish);
         replace(&mut components.walker, &set.walker);
         replace(&mut components.nav_link, &set.nav_link);
         replace(&mut components.nav_volume, &set.nav_volume);
@@ -358,6 +361,7 @@ impl Components {
             ComponentKind::Sound => self.sound = None,
             ComponentKind::Reverb => self.reverb = None,
             ComponentKind::Camera => self.camera = None,
+            ComponentKind::Finish => self.finish = None,
             ComponentKind::Walker => self.walker = None,
             ComponentKind::NavLink => self.nav_link = None,
             ComponentKind::NavVolume => self.nav_volume = None,

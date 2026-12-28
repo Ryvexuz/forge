@@ -1,11 +1,13 @@
 //! What grows on the ground: the kinds of plants of a level and where each likes to be.
 
+use game_editor::commands::{Step, changes};
 use game_editor::level_edit::EditError;
 use game_editor::session::Session;
 use live_link::level_document::{
     AssetKind, GroundLayer, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_PLANT_ROWS, MAX_PLANTS, Plant,
     Trunk,
 };
+use reflect::command::Loose;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
@@ -33,37 +35,6 @@ fn keep(to: &mut [f32; 2], before: [f64; 2], after: [f64; 2]) {
     }
 }
 
-/// Moves the other values of a plant to where its spacing allows them.
-fn fit(plant: &mut Plant) {
-    let least = match plant.solid {
-        Some(_) => LEAST_SOLID_SPACING,
-        None => LEAST_SPACING,
-    };
-    plant.every = plant.every.max(least);
-    plant.reach = plant.reach.min(plant.every * MAX_PLANT_ROWS);
-}
-
-/// The same kind as something else: a model, or blades of grass.
-fn become_of(plant: &Plant, model: Option<String>) -> Plant {
-    if plant.model.is_some() == model.is_some() {
-        return Plant {
-            model,
-            ..plant.clone()
-        };
-    }
-    let new = match model {
-        Some(model) => Plant::of(plant.name.as_str(), model),
-        None => Plant::blades(plant.name.as_str()),
-    };
-    Plant {
-        on: plant.on.clone(),
-        heights: plant.heights,
-        groups: plant.groups,
-        gaps: plant.gaps,
-        ..new
-    }
-}
-
 impl Growth {
     /// `layer` is the one that the brush paints. New plants grow on it.
     pub fn rows(
@@ -86,15 +57,10 @@ impl Growth {
             });
         }
         if new {
-            let free = (plants.len() + 1..)
-                .map(|n| format!("Plant{n}"))
-                .find(|name| plants.iter().all(|plant| plant.name != *name));
-            let on = layers.get(layer).map(|layer| layer.name.clone());
-            let plant = Plant {
-                on,
-                ..Plant::blades(free.unwrap_or_default())
-            };
-            self.chosen = session.editor.add_plant(plant)?;
+            let on = layers.get(layer).map(|layer| layer.name.as_str());
+            let inputs = [("on", on.map_or(Loose::None, Loose::from))];
+            changes::ask(session, "plant.add", inputs, Step::default())?;
+            self.chosen = plants.len();
             return Ok(());
         }
         let Some(plant) = plants.get(self.chosen) else {
@@ -116,7 +82,8 @@ impl Growth {
             gone = ui.add(remove).clicked();
         });
         if gone {
-            session.editor.remove_plant(index)?;
+            let inputs = [("name", plants[index].name.as_str().into())];
+            changes::ask(session, "plant.remove", inputs, Step::default())?;
         }
         Ok(())
     }
@@ -130,14 +97,7 @@ impl Growth {
     ) {
         let index = self.chosen;
         steps.apply(session, edit, |session, token| {
-            session.editor.edit_live(label, token, |tx| {
-                let ground = tx.terrain().as_mut();
-                if let Some(plant) = ground.and_then(|ground| ground.plants.get_mut(index)) {
-                    to(plant);
-                    fit(plant);
-                }
-                Ok(())
-            })
+            changes::change_plant(session, Step::live(label, token), index, &to)
         });
     }
 
@@ -157,11 +117,9 @@ impl Growth {
         let edit = rows.whole_text("Plant name", &mut name);
         let index = self.chosen;
         steps.apply(session, edit, |session, token| {
-            session.editor.edit_live("Rename Plants", token, |tx| {
-                if let Some(ground) = tx.terrain() {
-                    ground.rename_plant(index, name[0].trim());
-                }
-                Ok(())
+            let step = Step::live("Rename Plants", token);
+            changes::change_plant(session, step, index, |plant| {
+                name[0].trim().clone_into(&mut plant.name);
             })
         });
 
@@ -169,18 +127,9 @@ impl Growth {
         let mut path = [plant.model.as_ref().map(|name| asset_path(level, name))];
         let edit = file_row(rows, "Model", AssetKind::Model, files, &mut path);
         steps.apply(session, edit, |session, token| {
-            let model = match &path[0] {
-                Some(path) => Some(session.use_file(path, "Plant Model", token)?),
-                None => None,
-            };
-            session.editor.edit_live("Plant Model", token, |tx| {
-                let ground = tx.terrain().as_mut();
-                if let Some(plant) = ground.and_then(|ground| ground.plants.get_mut(index)) {
-                    *plant = become_of(plant, model);
-                    fit(plant);
-                }
-                Ok(())
-            })
+            let step = Step::live("Plant Model", token);
+            let [path] = path;
+            changes::change_plant(session, step, index, |plant| plant.model = path)
         });
 
         let before = plant.size.map(tidy);

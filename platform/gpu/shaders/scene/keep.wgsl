@@ -1,8 +1,9 @@
 // Mixes what the rays of a probe have found into what it knows.
 @group(0) @binding(0) var<uniform> spacings: vec4<f32>;
 @group(0) @binding(1) var<storage, read> turns: array<Turn>;
-@group(0) @binding(2) var<storage, read> found: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> light_known: array<vec2<u32>>;  // 36 for each probe, half floats
+@group(0) @binding(2) var<storage, read> found: array<vec4<f32>>;  // FOUND for each turn
+@group(0) @binding(3) var<storage, read_write> light_known: array<vec2<u32>>;  // 36 for each probe, half floats; w: 0
+                                                                // for nothing, else 1 and how much of the sky it is
 @group(0) @binding(4) var<storage, read_write> reach_known: array<u32>;        // 196 for each
 @group(0) @binding(5) var light_shown: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(6) var reach_shown: texture_storage_2d_array<rgba16float, write>;
@@ -11,7 +12,6 @@
 @group(0) @binding(9) var sight_shown: texture_storage_2d_array<rgba16float, write>;
 
 const CELLS = vec3<i32>(16, 8, 16);
-const LIGHT_SIDE: i32 = 6;
 const REACH_SIDE: i32 = 14;
 // Further than any place that asks a probe, in cells.
 const REACH_MOST: f32 = 2.6;
@@ -21,14 +21,10 @@ var<workgroup> lights: array<vec4<f32>, 36>;
 var<workgroup> reaches: array<vec2<f32>, 196>;
 var<workgroup> colors: array<vec3<f32>, 64>;   // of what the rays have met
 var<workgroup> sights: array<vec4<f32>, 196>;
+var<workgroup> lean: vec4<f32>;
 
-fn folded(at: vec2<f32>) -> vec3<f32> {
-    let e = at * 2.0 - 1.0;
-    var v = vec3<f32>(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
-    let t = max(-v.y, 0.0);
-    v.x = v.x - select(-t, t, v.x >= 0.0);
-    v.z = v.z - select(-t, t, v.z >= 0.0);
-    return normalize(v);
+fn bright_of(light: vec3<f32>) -> f32 {
+    return dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 // How the brightness of what a probe knows grows along each axis, and what it is on average.
@@ -41,11 +37,16 @@ fn leaning_of() -> vec4<f32> {
         // Texels at the corners of the octahedron cover more directions than those between them.
         let size = abs(dir.x) + abs(dir.y) + abs(dir.z);
         let share = size * size * size;
-        let bright = dot(lights[i].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * share;
+        let bright = bright_of(lights[i].rgb) * share;
         sum = sum + bright * vec4<f32>(3.0 * dir, 1.0);
         total = total + share;
     }
     return sum / total;
+}
+
+// As in probes.wgsl.
+fn sloped(dir: vec3<f32>) -> f32 {
+    return max(1.0 + dot(lean.xyz, dir) / max(lean.w, 1e-9), 0.25);
 }
 
 // The texel that a texel of the border repeats, so that blending goes on over the fold.
@@ -68,7 +69,7 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     let square = vec2<i32>(slot.y * CELLS.x + slot.x, slot.z);
     let probe = u32((turn.grid * CELLS.z + square.y) * CELLS.x * CELLS.y + square.x);
     if (index < RAYS) {
-        let end = found[group.x * RAYS + index];
+        let end = found[group.x * FOUND + index];
         ways[index] = vec4<f32>(ray_way(index, turn.seed), end.w);
         colors[index] = end.rgb;
     }
@@ -81,7 +82,10 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     if (all(p >= vec2<i32>(0)) && all(p < vec2<i32>(LIGHT_SIDE))) {
         let place = p.y * LIGHT_SIDE + p.x;
         let dir = folded((vec2<f32>(p) + 0.5) / f32(LIGHT_SIDE));
+        // From things, from the sky, and what there would be of the sky without things.
         var sum = vec3<f32>(0.0);
+        var open = vec3<f32>(0.0);
+        var all = vec3<f32>(0.0);
         var total = 0.0;
         var inside = 0.0;
         for (var i = 0u; i < RAYS; i = i + 1u) {
@@ -91,10 +95,22 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
             }
             let weight = dot(dir, ways[i].xyz);
             if (weight > 0.0) {
-                sum = sum + found[group.x * RAYS + i].rgb * weight;
+                let light = found[group.x * FOUND + i].rgb * weight;
+                if (ways[i].w < FAR) {
+                    sum = sum + light;
+                } else {
+                    open = open + light;
+                }
+                all = all + found[group.x * FOUND + RAYS + i].rgb * weight;
                 total = total + weight;
             }
         }
+        // What the whole sky gives is known. So the rays only say which part of it is open.
+        let sky = found[group.x * FOUND + 2u * RAYS + u32(place)].rgb;
+        let above = sky * open / max(all, vec3<f32>(1e-6));
+        let now = sum / max(total, 1e-6) + above;
+        // It is the light of the open sky as far as most of that arrives, and little else.
+        let clear = min(bright_of(open) / max(bright_of(all), 1e-9), bright_of(above) / max(bright_of(now), 1e-9));
         let known = light_known[probe * 36u + u32(place)];
         var light = vec4<f32>(unpack2x16float(known.x), unpack2x16float(known.y));
         if (forgets) {
@@ -103,9 +119,9 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
             // It stands in something, and what it sees there is of no use.
             light = vec4<f32>(select(light.rgb, vec3<f32>(0.0), first), 0.0);
         } else if (first || light.a <= 0.0) {
-            light = vec4<f32>(sum / total, 1.0);
+            light = vec4<f32>(now, 1.0 + clear);
         } else {
-            light = vec4<f32>(mix(light.rgb, sum / total, turn.weight), 1.0);
+            light = mix(light, vec4<f32>(now, 1.0 + clear), turn.weight);
         }
         lights[place] = light;
         light_known[probe * 36u + u32(place)] = vec2<u32>(pack2x16float(light.xy), pack2x16float(light.zw));
@@ -155,12 +171,15 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     workgroupBarrier();
 
     if (index == 0u) {
-        textureStore(lean_shown, square, turn.grid, leaning_of());
+        lean = leaning_of();
+        textureStore(lean_shown, square, turn.grid, lean);
     }
+    workgroupBarrier();
     if (all(at < vec2<i32>(LIGHT_SIDE + 2))) {
         let inside = inner(at, LIGHT_SIDE);
+        let dir = folded((vec2<f32>(inside) + 0.5) / f32(LIGHT_SIDE));
         textureStore(light_shown, square * (LIGHT_SIDE + 2) + at, turn.grid,
-            lights[inside.y * LIGHT_SIDE + inside.x]);
+            lights[inside.y * LIGHT_SIDE + inside.x] / vec4<f32>(vec3<f32>(sloped(dir)), 1.0));
     }
     let inside = inner(at, REACH_SIDE);
     let texel = square * (REACH_SIDE + 2) + at;

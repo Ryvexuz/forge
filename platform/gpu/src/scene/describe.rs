@@ -290,6 +290,9 @@ pub struct Placed<'a> {
     /// [`Smoothing::Temporal`] keeps it sharp on its way. No two in a frame may have the same. Zero is
     /// for what never moves.
     pub key: u64,
+    /// By this number materials of nodes tell it from others like it, so that not all of them look the
+    /// same. It should stay with the thing for good. With zero it looks like the average.
+    pub chance: u32,
 }
 
 impl Placed<'_> {
@@ -308,6 +311,7 @@ impl Placed<'_> {
             visible: true,
             takes: u8::MAX,
             key: 0,
+            chance: 0,
         }
     }
 }
@@ -612,15 +616,41 @@ impl Default for Adapt {
     }
 }
 
+/// What a lens does to things that are nearer or further than it focuses: they blur, the more the wider it is
+/// open and the narrower the view. Light and motion stay as they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Focus {
+    /// How far away things are sharp, in metres along the view.
+    pub distance: f32,
+    /// The f-number of the opening on a camera with a full frame: 1.4 is wide open, and at 16 nearly
+    /// everything is sharp.
+    pub stop: f32,
+    /// How many straight edges the opening has, which small bright things show. Below 3 it is round.
+    pub blades: u32,
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        Self {
+            distance: 5.0,
+            stop: 2.8,
+            blades: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub exposure: f32,
+    /// The temperature in kelvin of light that looks white, as on a camera. 6500, daylight, changes nothing.
+    pub white: f32,
     /// Changes exposure by how bright the picture is. Without it stays as it is.
     pub adapt: Option<Adapt>,
     /// How far dark and bright parts of the picture go on the way to middle grey, from 0 to 1. What
     /// surfaces look like and edges stay.
     pub even: [f32; 2],
     pub tone: Tone,
+    /// The share of all light that glare spreads around where it comes from, from 0 to 1.
     pub bloom: f32,
     pub saturation: f32,
     pub contrast: f32,
@@ -628,6 +658,47 @@ pub struct Post {
     pub vignette: f32,
     /// Strength of screen-space ambient occlusion, 0 to 1.
     pub occlusion: f32,
+    /// Without it everything is sharp, as in a parallel view.
+    pub focus: Option<Focus>,
+    /// For how much of the time between two pictures the shutter is open, from 0 to 1. What moves in that
+    /// time is smeared, as on film: half is what most films do. Only pictures that add up over time know
+    /// how things move, see [`Smoothing::Temporal`].
+    pub shutter: f32,
+    pub grade: Grade,
+    /// Grain as on film, from 0 to 1.
+    pub grain: f32,
+    /// How far colours come apart towards the corners as in a simple lens, from 0 to 1.
+    pub fringe: f32,
+}
+
+/// How the colours of a picture are bent when it is finished.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grade {
+    /// From -1 for cold to 1 for warm.
+    pub warmth: f32,
+    /// From -1 for green to 1 for pink.
+    pub tint: f32,
+    /// What the light of dark parts, of those in the middle and of bright ones is multiplied by.
+    pub dark: [f32; 3],
+    pub middle: [f32; 3],
+    pub bright: [f32; 3],
+    /// How far colours go from what they are to what the table of
+    /// [`super::SceneRenderer::set_lookup`] says, from 0 to 1.
+    pub lookup: f32,
+}
+
+impl Default for Grade {
+    /// All stays as it is, but for what a table says if there is one.
+    fn default() -> Self {
+        Self {
+            warmth: 0.0,
+            tint: 0.0,
+            dark: [1.0; 3],
+            middle: [1.0; 3],
+            bright: [1.0; 3],
+            lookup: 1.0,
+        }
+    }
 }
 
 /// Light, air and finishing.
@@ -689,6 +760,7 @@ impl Default for Environment {
             },
             post: Post {
                 exposure: 1.0,
+                white: 6500.0,
                 adapt: None,
                 even: [0.0; 2],
                 tone: Tone::Neutral,
@@ -697,6 +769,11 @@ impl Default for Environment {
                 contrast: 1.0,
                 vignette: 0.0,
                 occlusion: 1.0,
+                focus: None,
+                shutter: 0.0,
+                grade: Grade::default(),
+                grain: 0.0,
+                fringe: 0.0,
             },
             wind: [0.8, 0.5],
             bounce: 0.0,
@@ -741,6 +818,8 @@ pub struct PointLight {
     /// are drawn again. There is room for 256 small ones, or fewer for lights that are large in
     /// the picture. When there are more, the least important lights go without.
     pub shadow: bool,
+    /// What is nearer to it than this casts no shadow, such as the glass of the lantern that it is in.
+    pub clear: f32,
 }
 
 impl Default for PointLight {
@@ -753,6 +832,7 @@ impl Default for PointLight {
             cone: None,
             panel: None,
             shadow: false,
+            clear: 0.0,
         }
     }
 }
@@ -1065,14 +1145,22 @@ pub struct Quality {
     /// ones. With zero every one has all.
     pub models: u32,
     /// How many probes look around in each frame where light bounces, see [`Environment::bounce`].
-    /// Each sends 64 rays. More of them follow changes sooner. With zero light does not bounce.
+    /// Each sends 64 rays. More of them follow changes sooner. With a budget there are fewer where they take
+    /// long. With zero light does not bounce.
     pub bounce: u32,
     /// How many steps a smooth surface may take to find what it mirrors, see [`Environment::mirrors`].
     /// With fewer it finds less of what is far from it. With zero it does not look.
     pub mirrors: u32,
+    /// For smooth surfaces what is not in the picture is found from places around the eye, where light bounces too.
+    /// This is how many times 64 rays that takes in each frame at least, while there is something to find. With zero
+    /// they show it softly.
+    pub outlooks: u32,
     /// How many small things that glow light what is around them as lamps do, where light bounces. The
     /// others give no light, those that matter least in the picture first.
     pub glows: u32,
+    /// How many of those that are round and cast shadows light each pixel for itself, relief and highlights
+    /// included. The light of the others is found for one pixel in four.
+    pub sharp_glows: u32,
     /// Cells across the picture in which light in the air is worked out, see [`Environment::mist`]. With
     /// zero none is seen.
     pub mist: u32,
@@ -1086,6 +1174,15 @@ pub struct Quality {
     /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
     /// of it is worked out in each frame. With zero they are painted on the sky.
     pub clouds: u32,
+    /// Surfaces from pictures have the depth that their material or the ground says, see [`GroundLaying::depth`].
+    /// Otherwise they are flat.
+    pub depth: bool,
+    /// Models that stand wholly behind other things are not drawn, where that is quicker. The picture stays the same.
+    pub hiding: bool,
+    /// What a lens does not see sharply is blurred, see [`Post::focus`].
+    pub focus: bool,
+    /// What moves is blurred, see [`Post::shutter`].
+    pub shutter: bool,
 }
 
 impl Quality {
@@ -1101,11 +1198,17 @@ impl Quality {
         models: 250,
         bounce: 0,
         mirrors: 0,
+        outlooks: 0,
         glows: 0,
+        sharp_glows: 0,
         mist: 64,
         pictures: 1024,
         picture_room: 256 << 20,
         clouds: 0,
+        depth: false,
+        hiding: true,
+        focus: false,
+        shutter: false,
     };
     pub const MEDIUM: Self = Self {
         smoothing: Smoothing::Samples,
@@ -1119,11 +1222,17 @@ impl Quality {
         models: 150,
         bounce: 96,
         mirrors: 0,
+        outlooks: 0,
         glows: 12,
+        sharp_glows: 8,
         mist: 96,
         pictures: 2048,
         picture_room: 512 << 20,
         clouds: 512,
+        depth: true,
+        hiding: true,
+        focus: true,
+        shutter: true,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -1134,11 +1243,14 @@ impl Quality {
         models: 100,
         bounce: 192,
         mirrors: 64,
+        outlooks: 48,
         glows: 32,
+        sharp_glows: 16,
         mist: 128,
         pictures: u32::MAX,
         picture_room: 1 << 30,
         clouds: 1024,
+        hiding: true,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
@@ -1147,7 +1259,9 @@ impl Quality {
         picture_room: 2 << 30,
         bounce: 512,
         mirrors: 128,
+        outlooks: 128,
         glows: 96,
+        sharp_glows: 48,
         mist: 160,
         ..Self::HIGH
     };

@@ -10,12 +10,13 @@ struct Finish {
     core: vec4<f32>,        // metalness, roughness, relief, strength of baked occlusion
     specular: vec4<f32>,    // colour at normal incidence before the factor; w: factor
     through: vec4<f32>,     // light absorbed per metre; w: share that passes through
-    body: vec4<f32>,        // thickness, index of refraction
+    body: vec4<f32>,        // thickness, index of refraction, 1 when uv.zw are the ends of flat sides
     coat: vec4<f32>,        // strength, roughness, relief
     sheen: vec4<f32>,       // w: roughness
     grain: vec4<f32>,       // strength, cosine and sine of its turn, 1 with a map
     film: vec4<f32>,        // strength, index of refraction, least and most nanometres
     leaf: vec4<f32>,        // colour of light that comes out of the other side; w: share
+    stand: vec4<f32>,       // makes a place in the part metres above the lowest point of the model
     maps: array<Map, 19>,
 };
 

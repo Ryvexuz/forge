@@ -12,7 +12,7 @@ use std::sync::Arc;
 use game_audio::{EventBank, EventDef, VirtualizeMode};
 use game_runtime::world::{BankPart, MusicBank, SoundBank};
 use studio_ui::controls::sides::{Side, Sides};
-use studio_ui::document::Format as _;
+use studio_ui::document::{Contents, Format as _};
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Key, Margin, Modifiers, Palette,
     RichText, Shortcut, Ui, theme,
@@ -239,6 +239,16 @@ impl SoundScreen {
     pub fn refresh(&mut self) {
         self.library.refresh();
         self.document.look_again();
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {

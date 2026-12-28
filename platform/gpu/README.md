@@ -16,7 +16,8 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - What bends keeps the rings it bends at. The way joints and morph targets move a vertex counts like a place it
   is at, so an elbow stays round although the arm was straight when it was made simpler.
 - Pictures move no further on the surface than the surface itself, and light may fall a little differently only
-  as far as the shape changes.
+  as far as the shape changes. A flat face next to a round one stays flat: meshoptimizer weighs how much a direction
+  turns by the area that turns, so a large face that tips a little counts as much as a small one that tips far.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
 - No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
@@ -109,9 +110,32 @@ much memory as the triangles again.
 |---|---|---|
 | Chosen for each | Piece of up to 128 triangles | Cluster of up to 128 triangles |
 | Drawn by | The usual pipelines, from one list for each part | A visibility buffer, small triangles by a compute shader |
-| What is hidden behind other things | Drawn | Left out, by the depth of the picture before |
+| What is hidden behind other things | Left out, by the depth of the picture before | The same |
 | Loaded | As a whole | In pages, as they are needed |
 | Models that bend | Whole versions | Pieces as well |
+
+## What stands behind other things
+
+With `Quality::hiding` models that stand wholly behind something are not drawn, and neither are such pieces of
+large ones (`src/scene/hiding.rs`, `shaders/scene/behind.wgsl`). The card does it in two steps, after
+[Haar and Aaltonen 2015](https://advances.realtimerendering.com/s2015/aaltonenhaar_siggraph2015_combined_final_footer_220dpi.pdf):
+
+1. It keeps how far away the furthest thing is in each square of the last picture, for squares of 4 by 4 pixels
+   and for ever larger ones. What is nearer than that somewhere goes to the pass for depth.
+2. The squares are made anew from the depth that gives. What was left out is held against them once more, and
+   added where it was wrong. So nothing is missing when the eye turns or a door opens.
+
+- It counts for models and pieces, not yet for plants, ground, grass, `World`s and shadows.
+- Only one pixel of four is looked at, and its neighbours always count as well. Something that shows through gaps
+  that are all narrower than two pixels may be left out.
+- It takes about 0.7 ms on a Radeon 740M in 1920 × 1080, as much as 100,000 triangles. So it only runs where the
+  picture has 200,000 or more, and rests for two seconds when it found less than half of that to leave out.
+- `SceneStats::triangles` are those that were drawn, as far as the card has told.
+
+`cargo test -p gpu --test scene hiding::time -- --ignored --nocapture` measures it: in a street with walls on both
+sides and 40 boulders of 28,000 triangles behind them, 0.17 of 1.15 million triangles are left, and the picture takes
+20.6 instead of 23.8 ms. Pictures with and without it are the same to the last bit
+(`pictures_are_the_same_without_what_is_hidden`). Scenes in which pixels cost more than triangles gain nothing.
 
 ## Light that bounces
 
@@ -150,10 +174,26 @@ street that is one model, are in the upper tree with several of their branches, 
 - Metal and other smooth surfaces show the room around them, also what is not in the picture. Probes keep the
   colour of what they see in 14 × 14 directions, from the same rays, and how far away it is, so that it stands
   in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
-  around them, and from 0.65 on they take only that. [Mirrors](#mirrors) add what is sharp.
+  around them, and from 0.65 on they take only that. [Mirrors](#mirrors) and [outlooks](#outlooks) add what is
+  sharp.
+- What the sky gives without anything in front of it is known exactly, and 64 rays are a poor measure of it. So rays
+  say which part of it is open, and that part is taken of the exact light. Probes keep for each direction how much of
+  the light is that of the open sky. On surfaces where it is nearly all, how it changes with the direction and what is
+  mirrored come from the sky itself.
+  The pass for one pixel in four finds that out, as it knows how the triangle faces. Doing it in the scene pass costs
+  1 ms more in the Foundry (740M, 1080p), as so large a shader then runs for a fifth fewer pixels at once.
+- A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
+  only hold how much each differs from an even slope, which is put back after blending.
+- Corners and gaps in bright things are less dark than in dark ones, as light goes on from side to side there
+  (Jimenez et al. 2016, "Practical Realtime Strategies for Accurate Indirect Occlusion").
+  At the foot of a step it is within 0.04 of the sum for dark and for bright material.
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
+- With a budget (`SceneRenderer::set_budget`) the rays, those for outlooks too, take a quarter of it at most.
+  They may take more while a picture of full size leaves the time for that. So in a street full of models fewer
+  probes have a turn, down to an eighth, and the picture ends up the same but later. A smaller picture does
+  not make rays faster, and the budget counts on that when it chooses a size.
 
 `tests/scene/bounce.rs` compares a room of ten metres by eight, with two windows and coloured walls, with a
 path tracer that it brings along. On the whole a picture is 3.9 of 255 off, and 121 without bounced light.
@@ -177,7 +217,7 @@ Foundry from 3.2 to 2.5 and in a wood from 3.3 to 2.2.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Probes that trace triangles | Things with joints, grass, traced reflections |
+| Here | Probes that trace triangles | Things with joints, grass, reflections traced for each pixel |
 | [Godot's SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) | Probes that trace a field of distances | Things that move do not block light, and what glows must not change |
 | [Unity's probe volumes](https://docs.unity3d.com/Manual/urp/probevolumes.html) | Probes that are baked in the editor | Whatever is not baked, except for the colour of the sky |
 | [Unreal's Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | Rays from the picture and its surroundings, against fields of distances or triangles | Things with joints without ray tracing hardware |
@@ -303,18 +343,31 @@ it, and a bar on the ground lights them from below, which the ground gets nothin
 small things that glow become lamps by themselves. When a model is loaded its glowing triangles are put together
 to flat rectangles, by the way they face and where they are, at most twelve in each place of 2.5 metres, each with the light that its picture
 has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
-does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
+does, exactly for its shape. From a range of three metres on both cast shadows, and what is inside of a ball or
+touches it, such as the bulb of a lantern, does not stand in its light. The light of most of them is worked out
 together with the bounced light, for one pixel in four, and so is where it comes from and how wide it is. From
 that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the thing itself.
+
+Bars and frames are often thinner than two pixels, and face another way than what is next to them. So the
+strongest balls light each pixel for itself. Only their shadows still come from the pass for one pixel in four,
+in a picture with four channels. Lamps next to each other have different ones, and at each place the lamp that
+gives the most there leads its channel. So every place has its own four, however many there are in the picture.
+What the others give, and that of a lamp that is about to be overtaken, comes the other way.
 
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
   beside it.
 - What is larger than 2.5 metres both ways, and solid things thicker than 0.9 metres that glow as a whole, stay
   with the probes.
+- What is small and gives less than a hundredth of a lamp of strength one lights nothing, though it glows in the
+  picture. Left to the probes, a blue bulb of a string of lights once made a whole front blue when a ray met it.
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
-- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
-  goes it fades.
+- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`, and
+  `Quality::sharp_glows` how many of them may light each pixel for itself: 8, 16 and 48. Before one goes it fades.
+- What gives less than a hundredth of the light that a place has already is left out there, for its shadow would
+  cost as much as that of the strongest.
+- Rays of the probes do not look whether something is in the way of a ball. In a street with 35 lanterns that
+  takes 4 ms more.
 - What bends on its joints does not light anything yet. A part that hangs on one joint does.
 
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
@@ -351,6 +404,29 @@ A lit plane that fills the picture takes 5 to 6 ms with four samples:
 bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut out. Ground with four painted layers
 mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
 picture.
+
+## Against published pictures
+
+Khronos publishes [44 scenes](https://github.com/KhronosGroup/glTF-Render-Fidelity) with pictures from path tracers and
+from the renderers that people use in browsers. `cargo run --release --example khronos_fidelity SET OUT` draws them as
+those do. Measured is the mean difference in colour (CIE76) from Blender Cycles, and compared with the median of
+Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
+
+| | As close to Cycles as that median, or closer |
+|---|---|
+| Light of the surroundings goes through everything, as in those five | 34 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
+
+- The hall of Sponza is where it matters most: 1.9 off with bounced light, and 50 without, as in the other five.
+  A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
+  half of the light that they should. Above the hall that studio is dark, and its lamps are as narrow as 5 degrees and
+  low at the sides. Less than one of the 64 rays of a probe meets them through the roof, and what a probe seldom sees
+  it holds as noise. Finer grids and more time change nothing about that. In a game the sun and lamps are found
+  directly.
+- With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
+  renderers light with the exact picture of that studio, and probes with 64 rays of it.
+- What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
+  highlight that ended in a hard line, and shaded sides that were 15 % too bright.
 
 ## What `high` costs, part by part
 
@@ -406,13 +482,16 @@ Three maps of 2,048 texels hold the shadows of the sun: up to a tenth, a third a
 (`src/scene/keep.rs`), as in the cached shadow maps of Unreal and of Unity's HDRP. The world, ground, plants and
 models with `Placed::still` count as still.
 
-- The middle map without what moves is kept in a texture of its own. Each frame puts it together again only
+- The middle map without what moves is kept in a texture of its own, as is the nearest. Each frame puts it together again only
   where something moved in this frame or the last one, and draws what moves on top.
 - When the eye moves on, what a map holds moves along by whole texels, and only the strips that come in are
   drawn. When something comes, goes or moves that stood still, only the places around it are.
 - Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
   by less than a texel in eight frames. The far map shows them at rest.
-- The nearest map is drawn anew in every frame.
+- The nearest map is kept in the same way where still models of 50,000 triangles or more are in it. With fewer it
+  takes less time to draw all of it. Plants near the eye are drawn in each frame, as one sees them sway. Still
+  models are drawn with more detail from close by, so while the eye moves on, a sixteenth of the map is drawn again
+  in each frame.
 - Without light of the sun, as when it is off or below the horizon, there are no maps at all. Those that are kept
   stay for when it comes back. In [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at night they
   took 5.1 of 39.2 ms.
@@ -426,6 +505,12 @@ differed by up to 7 %:
 |---|---|---|
 | Foundry at night | 0.95 to 1.0 ms | 0.17 ms |
 | Wood | 1.8 to 1.9 ms | 0.29 ms |
+
+| Nearest map | Drawn anew | Kept |
+|---|---|---|
+| Bistro by day, standing | 4.1 ms | below 0.05 ms |
+| Bistro by day, walking and looking around | 2.8 ms | 0.5 ms |
+| Foundry by day, standing | 1.1 ms | 0.7 ms |
 
 `tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
 renderer that has just started: at most 0.05 % of their pixels may differ.
@@ -490,9 +575,9 @@ parts in large steps and stops at the exact pixel where it meets something, as i
 [AMD's FidelityFX SSSR](https://gpuopen.com/fidelityfx-sssr/), and takes the colour from the picture before
 this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
 
-- What is outside of the picture, or hidden behind something in it, is not in the mirror. There the surface
-  shows what [probes](#light-that-bounces) see from there, softly, or the sky, as it does without mirrors, and
-  towards the edges of the picture one blends into the other.
+- What is outside of the picture, or hidden behind something in it, comes from [outlooks](#outlooks) where light
+  bounces. Without them the surface shows what [probes](#light-that-bounces) see from there, softly, or the sky.
+  Towards the edges of the picture one blends into the other.
 - Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
@@ -519,6 +604,38 @@ rays. Surfaces that are too rough send none.
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
 world where the picture ends. Here the soft view of the probes takes over.
 
+### Outlooks
+
+A shop window seen from the front mirrors the street behind the camera, which is nowhere in the picture. For that
+there are up to 64 places around the eye from which rays have looked at everything, as cubes of 96 texels a side
+(`src/scene/bounce/outlook.rs`). They stand on two grids, 4 and 14 metres apart, wherever the eye has a free line to:
+one in the next room is of no use. The rays are those of the [bounced light](#light-that-bounces), so what they see is
+lit by the sun, the lamps and all that light sends back, and small things that glow are there as well.
+
+A smooth surface follows its ray through the distances in the two cubes that suit it best, until the ray is where
+those say that something is. So the picture in it moves as it should when the eye does. Rougher surfaces take a softer
+level, and from a roughness of 0.5 on they do without.
+
+- The nearest come first, those of the wide grid before those of the fine one, and each starts with a quick look, a
+  ray for four texels. So a second after the start there is something to see everywhere. Then each looks around twelve
+  times, which takes the noise out, and then rests until something changes near it. Until its turn comes it is as much
+  darker or brighter as the probes say that the place has become, so a lamp that goes out is gone from windows as soon
+  as from walls.
+- Each triangle has one colour there, as for all rays, so a mirrored wall has no bricks. Figures with joints and grass
+  are missing, and a texel is a degree wide: right for windows, paint and wet stone, and too little for a large clean
+  mirror, which wants a picture of its own.
+- `Quality::outlooks` says how many times 64 rays they get in each frame at least: 48 at `high`, 128 at `best`. They
+  also take what probes leave.
+
+`tests/scene/outlooks.rs` has a room with bright boards on its walls, none of them in the picture. What a floor of
+polished metal shows is 9 % off, and 49 % with probes alone. A black polished floor is 14 % off. Light from the next
+room is less than a hundredth of what the same lamp gives here.
+
+In a street of 2.8 million triangles at 1920 × 1080 on a Radeon 740M they take 0.8 to 1.6 ms while there is something
+to look for, and 44 MB. What surfaces take longer is too little to measure. Unreal has traced reflections in Lumen,
+which start at each pixel, so they are sharper; Unity and Godot have reflection probes, which somebody has to place, and
+which do not follow a lamp unless they are drawn again.
+
 ## Computed sky
 
 With `Sky::air` nobody has to choose the colours of the sky. They follow from where the sun stands and what the
@@ -532,7 +649,8 @@ the top of the air, and what gets through to the ground is worked out.
 - `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
   lights what faces down.
 - A moon is a sun with less light, and there is only one of both at a time.
-- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky. A bright sky hides
+- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky,
+  as many of each magnitude as there. A bright sky hides
   them, clouds are before them, and in a larger picture each stays as bright.
 - The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
 
@@ -646,14 +764,84 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
   32 × 18 tiles, each of which knows how bright it is at each of the 32 steps (a bilateral grid, Chen et al.
   2007). A pixel is moved by what is around it at a similar brightness, not by its own, so that bricks keep
   their joints and edges have no shine.
+- `Post::white` is the temperature in kelvin of light that looks white. Street lamps have about 2000, and to a
+  camera that is set to daylight everything under them is orange. Each kind of cone in the eye gets a factor
+  (von Kries, in the space of Bradford), so that light of this temperature is grey and nothing gets brighter.
 - `Tone::Natural` leaves middle grey as it is, makes the dark darker, as film does (light of 0.025 to about
-  half), and bends what is brighter than half of what a screen can show towards white. Half of that is done for
-  each colour by itself, which turns bright fire yellow and then white, and half for the brightness alone,
-  which keeps the colour of a lamp. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 %
-  away from everything, which leaves nights black, and turns fire pink.
+  half), and bends what is brighter than half of what a screen can show towards white, which it comes close to
+  six stops above middle grey. Half of that is done for each colour by itself, which turns bright fire yellow and
+  then white, and half for the brightness alone, which keeps the colour of a lamp. A strong colour cannot be as
+  bright as white on a screen. It gets darker first and then paler, slowly: red cloth next to a lamp is red and
+  not pink. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 % away from everything, which
+  leaves nights black, and turns fire pink.
 
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
-steps between surfaces stay when dark parts come up by two stops.
+steps between surfaces stay when dark parts come up by two stops, and that no strong colour turns white in a jump.
+
+## Glare
+
+A lens and an eye spread a little of the light of bright things around them. `Post::bloom` is the share, 0.05 unless
+said, and the rest stays where it is, so no picture gets brighter by it, and there is no threshold from which on a
+thing glows. Half of what is spread stays within some pixels, and each ring twice as wide gets 0.7 times as much as
+the one before, up to a third of the picture, as [Jimenez 2014](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
+does with other shares. What is brighter than 12 counts as 12, with its colour. `tests/scene/glare.rs` looks at
+an orange lamp in the dark: its glare has the same orange everywhere and no rim, 20 times as far away as it is large.
+
+## A lens and its shutter
+
+`Post::focus` is where the lens of a camera is sharp. A `Focus` has a distance, a stop as on real lenses, such as
+2.8, and a number of blades for the shape that spots of light get. What is out of focus becomes as large as with
+the lens that shows as much on full frame film.
+
+- What lies before the focus and what lies behind it are gathered on their own at half the size and joined at the
+  full one ([Jimenez 2014](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)).
+  So what is blurred behind something sharp does not spill over it, and what is blurred before it does.
+- A disc is never wider than 8 % of the height of the picture.
+- With `Smoothing::Temporal` it comes before pictures add up, at the size that the scene is drawn with. Adding up then
+  smooths the edges of what is sharp before something blurred. With four samples it comes after they are joined.
+- Glass and particles are blurred like what is behind them, as they have no depth.
+
+`Post::shutter` says for how much of the time between two pictures the shutter is open. What moves in it is smeared
+along its way, whether it moves itself or the camera does.
+
+- Each pixel is looked at in ten moments. What passes in front of it counts for as much of the time as it takes to
+  pass, then what the pixel belongs to, then what lies behind that. How far to look says the longest way nearby
+  ([McGuire et al. 2012](https://casual-effects.com/research/McGuire2012Blur/McGuire12Blur.pdf)).
+- Ways are straight and at most 3 % of the height of the picture to each side. Something that turns fast has an
+  edge that is a bit off.
+- Only `Smoothing::Temporal` knows how things move. With four samples a shutter does nothing.
+
+`tests/scene/focus.rs` and `tests/scene/shutter.rs` compare with the truth: the average of many pictures, from
+points all over the opening of the lens or from many moments. This is how far pictures are off there, of 255:
+
+| | Without | With |
+|---|---|---|
+| Lens at f/2.8, round and with blades | 7.1 | 2.8, 2.7 |
+| Lens at f/1.4, round and with blades | 10.4 | 4.2, 4.1 |
+| A ball passes | 2.9 | 1.2 |
+| A pointer turns | 4.1 | 1.1 |
+| The camera turns | 3.1 | 1.5 |
+| Ball and camera | 5.0 | 1.7 |
+
+What they take in [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at 1920 × 1080 on a Radeon
+740M, all pixels drawn, two rounds each while another game used the card as well:
+
+| | |
+|---|---|
+| A lens at f/1.4 focused at 4 m and then at 25 m | 2.7 and 3.0 ms |
+| A camera that turns by 126° in a second, shutter open for half of the time | 2.9 and 3.3 ms |
+
+Where everything around a pixel goes the same way, within 15 % of its length, one look at each moment is enough. A
+camera that turns took 4.8 ms before that. Nothing is looked at where nothing moves or everything is sharp.
+
+## Colours of the finished picture
+
+`Post::grade` bends colours after exposure: warmer or colder as the light of another lamp would
+(`Grade::warmth`, `Grade::tint`), and other factors for dark, middle and bright parts. Then comes a table with a new
+colour for each, if `SceneRenderer::set_lookup` has one. `Lookup::from_cube` reads the `.cube` files of programs for
+colours, made for pictures as a screen shows them. A colour between those of the table is mixed from the four around
+it, so greys stay grey. `Post::grain` puts grain over it that is new in each picture, and `Post::fringe` moves red
+and blue apart towards the corners. All of it happens in the last pass.
 
 ## Water
 
@@ -675,6 +863,8 @@ along shores, on the crests of high waves and where a river is steep.
   ground of a lake where it cannot find the picture of its surface.
 - How far it is to the ground comes from a picture of half the size, so the edge of a bank below the surface
   has small steps where deep water begins behind it.
+- Where light bounces, water takes from [outlooks](#outlooks) what is not in the picture, such as a wall above its
+  upper edge.
 - What a mirror cannot find is the sky, never the ground below the horizon, as beyond open water is more water.
 - From close above the surface, what lies on the ground jumps to the side where a post stands before it, as what
   is in front of the water is not looked through, and edges of what the water mirrors have small steps.
@@ -768,6 +958,12 @@ smaller copies. Two levels, 1920 × 1080, `high`, before and after they were bui
 | The gate of `key_and_door`: walls, pillars, roofs, floor | 7.9 ms | 10.0 to 10.2 ms | 42, now 73 |
 | The yard of `night_watch`: the same, and ground of four layers with grass | 15.4 ms | 20.4 to 20.6 ms | 97, now 197 |
 
+A plain picture for colour, one for relief and one for roughness, each from three sides, take 4.4 to 4.8 ms more, and 8.5 to 9.0
+ms with `repeats` at `no`, because each of them finds its own patches on each side. A node `surface` does all of that at
+once for 3.0 to 4.0 ms (two runs, in the same table), so take that for large surfaces if the picture has a relief.
+`repeats` is for a single picture. That things of one material differ takes about 0.1 ms of 13 in the Foundry, and with
+worn edges, dirty feet and corners it is 0.2 to 0.3 ms there and in the yard of Night Watch.
+
 A difference of half a millisecond is the clock of the card, not the material. `hologram` is see-through and draws no
 depth, so it cannot be compared. Noise is what costs, and a picture of it is cheaper where one will do. Turning the
 nodes into text takes less than half a millisecond, and checking it 9 to 29 ms on another thread. The times until it
@@ -786,11 +982,36 @@ A hundred balls. Those of one material in the last column are from a single run:
 Pictures go on meanwhile, and each thing changes as soon as its own shaders are there. Things that wear the same with the
 same numbers are drawn together, and others one by one.
 
+### Real depth
+
+With [`depth`](../materials/docs/MATERIALS.md#real-depth) the view walks into a surface until it meets something. Solid
+surfaces on the same card in 1920 × 1080, with and without it in turn (medians of six rounds of 150 pictures, while
+other programs were compiling):
+
+| Level | Flat | With depth |
+|---|---|---|
+| The Foundry by day: setts, bricks, gravel | 13.4 ms | 14.0 to 14.3 ms |
+| The yard of Night Watch: gravel and slabs on the ground, bricks and stones | 10.7 ms | 11.7 ms |
+
+A surface without depth has none of that in its shader and takes as long as before. What costs is how often the height
+is looked up: 2 to 16 steps, by how many pixels the way is long, one more look at where the view ends, and four on the way to
+the sun, or two on what is laid loosely. A third fewer steps save as much as leaving out the last look would, 0.3 ms in the Foundry, but
+without that look the sides of stones show lines. Cones that say how far a step may go (Dummer 2006, Policarpo and Oliveira
+2007) need another channel and are wrong at the edges of pieces that come from elsewhere in the picture, and the way is only a few
+steps long here, so they were not tried. The pictures of heights are kept on the card with the others and take no more
+memory.
+
 ## Compressed pictures
 
 Graphics cards read pictures that are compressed in blocks of 4 × 4 pixels as fast as others, and they take a quarter of
 the memory. `SceneRenderer::compress_pictures` gives the renderer a folder for them (`picture_blocks::Store`). Games and
 Studio use `.broadsword/pictures` in the project, or the cache folder of the user where the project is read-only.
+
+The folder also has what a start would otherwise make anew from a picture, under a name that sums the file it comes
+from and, for a sky, the shader: the blurred cubes that a sky picture lights the scene with (17 MB at 512 texels a side)
+and the levels of decal pictures. With all of it there, neither file is unpacked. A damaged file is made again. Who
+changes how these are made has to raise `MADE` in `surroundings.rs` or `decals.rs`; the shader of the sky counts by
+itself.
 
 | Picture | Kept as |
 |---|---|

@@ -4,7 +4,9 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use foundation::json::JsonValue;
 use studio_ui::Context;
+use studio_ui::document::Contents;
 
 use crate::text::{Edit, Text, follow};
 
@@ -89,6 +91,8 @@ pub struct Document {
     main: usize,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// What could be done again before the step that led to this state.
+    before: (u64, Vec<Step>),
     /// What the last step may still take in, and when that was.
     open: Option<(Kind, f64)>,
     /// Every text has a number, and gets it back when steps are undone.
@@ -133,6 +137,7 @@ impl Document {
             main: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            before: (0, Vec::new()),
             open: None,
             state: 0,
             states: 0,
@@ -296,7 +301,10 @@ impl Document {
         self.put_carets(carets, main);
         self.states += 1;
         self.state = self.states;
-        self.redo.clear();
+        let undone = std::mem::take(&mut self.redo);
+        if !undone.is_empty() {
+            self.before = (self.state, undone);
+        }
         let after = (self.state, self.carets.clone());
         let goes_on = self
             .open
@@ -355,6 +363,24 @@ impl Document {
         self.undo.push(step);
     }
 
+    /// Lets it say something else, as one step. Only what differs changes, so that the carets stay
+    /// where they are.
+    pub fn put(&mut self, label: &'static str, text: &str) {
+        let (old, new) = (self.text.as_str().as_bytes(), text.as_bytes());
+        let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let start = self.text.floor(same).min(text.floor_char_boundary(same));
+        let rest = old[start..].iter().rev().zip(new[start..].iter().rev());
+        let mut end = rest.take_while(|(a, b)| a == b).count();
+        while !self.text.as_str().is_char_boundary(old.len() - end) {
+            end -= 1;
+        }
+        let range = start..old.len() - end;
+        let edit = Edit::new(range, &text[start..new.len() - end]);
+        if !edit.range.is_empty() || !edit.text.is_empty() {
+            self.change(label, (Kind::Whole, 0.0), vec![edit], None);
+        }
+    }
+
     // --- The file ----------------------------------------------------------
 
     /// Writes the script, in place of what is in the file now.
@@ -379,20 +405,7 @@ impl Document {
         let there = read(&self.file, &self.path)?;
         let text = plain(&there);
         self.returns = there.contains("\r\n");
-        // Only what differs, so that the carets stay where they are.
-        let (old, new) = (self.text.as_str().as_bytes(), text.as_bytes());
-        let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-        let start = self.text.floor(same).min(text.floor_char_boundary(same));
-        let rest = old[start..].iter().rev().zip(new[start..].iter().rev());
-        let mut end = rest.take_while(|(a, b)| a == b).count();
-        while !self.text.as_str().is_char_boundary(old.len() - end) {
-            end -= 1;
-        }
-        let range = start..old.len() - end;
-        let edit = Edit::new(range, &text[start..new.len() - end]);
-        if !edit.range.is_empty() || !edit.text.is_empty() {
-            self.change("Read Again", (Kind::Whole, 0.0), vec![edit], None);
-        }
+        self.put("Read Again", &text);
         self.there = there;
         self.saved = self.state;
         self.changed = false;
@@ -432,6 +445,52 @@ pub(crate) fn written(text: &str) -> Document {
     let document = Document::open(&folder, &name);
     fs::remove_file(folder.join(name)).unwrap();
     document.unwrap()
+}
+
+impl Contents for Document {
+    fn values(&self) -> Result<JsonValue, String> {
+        Ok(JsonValue::String(self.text.as_str().to_owned()))
+    }
+
+    fn set_values(&mut self, _: &str, _: u64, values: &JsonValue) -> Result<(), String> {
+        let text = values.as_str().ok_or("a script is a text")?;
+        if text.len() as u64 > MOST_BYTES {
+            return Err("a script may not be larger than a megabyte".to_owned());
+        }
+        self.put("Change Script", &plain(text));
+        Ok(())
+    }
+
+    fn new_step(&mut self) -> u64 {
+        0
+    }
+
+    fn mark(&self) -> u64 {
+        self.states
+    }
+
+    fn back_to(&mut self, mark: u64) {
+        while self.undo.last().is_some_and(|step| step.after.0 > mark) {
+            self.undo();
+        }
+        self.redo.retain(|step| step.after.0 <= mark);
+        if self.before.0 > mark {
+            self.redo = std::mem::take(&mut self.before.1);
+        }
+    }
+
+    fn follow(&mut self) -> Result<(), String> {
+        let differs = |now: Vec<u8>| now != self.there.as_bytes();
+        match !self.is_dirty() && fs::read(&self.file).is_ok_and(differs) {
+            true => self.reload(),
+            false => Ok(()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        "A script is one text, in Luau. `content.read` gives it and `content.put` replaces it."
+            .to_owned()
+    }
 }
 
 #[cfg(test)]

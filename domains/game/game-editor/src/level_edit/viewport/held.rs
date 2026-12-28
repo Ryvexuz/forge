@@ -12,7 +12,7 @@ use viewport_tools::{Drag, Handle, Snap, View};
 use super::super::navigation::TOKENS;
 use super::super::paths::NewPath;
 use super::super::{EditError, LevelEditor};
-use super::{Action, ICON, Keys, SLIP, Shapes, Viewport, apart};
+use super::{Action, Deed, ICON, Keys, SLIP, Shapes, Viewport, apart};
 
 /// Points of a path have to be so many pixels apart to show a mark between them.
 const ROOM: f64 = 48.0;
@@ -58,6 +58,8 @@ pub(super) struct Hold {
     before: Option<Path>,
     /// Makes one step of all of the drag.
     token: u64,
+    /// What it has done so far.
+    deed: Option<Deed>,
 }
 
 /// A path that is being drawn.
@@ -121,6 +123,10 @@ impl Hold {
         self.drag.as_ref().map(Drag::handle)
     }
 
+    pub fn into_deed(self) -> Option<Deed> {
+        self.deed
+    }
+
     pub fn take_back(&self, editor: &mut LevelEditor) {
         editor.take_back(self.token);
     }
@@ -174,17 +180,39 @@ impl Hold {
             return;
         };
         let token = self.token;
-        // A refused place leaves it where it was.
-        let _ = match held {
-            Held::LinkEnd(id) => editor.set_link_end(*id, to, token),
-            Held::Points { id, points, .. } => match &self.before {
-                Some(before) => editor.move_path_points(*id, points, before, to - self.from, token),
-                None => Ok(()),
-            },
+        let done = match held {
+            Held::LinkEnd(id) => {
+                let done = editor.set_link_end(*id, to, token);
+                done.map(|()| Deed::LedLinkTo { id: *id })
+            }
+            Held::Points { id, points, .. } => {
+                let Some(before) = &self.before else {
+                    return;
+                };
+                let by = to - self.from;
+                let done = editor.move_path_points(*id, points, before, by, token);
+                let (id, points) = (*id, points.clone());
+                done.map(|()| Deed::MovedPoints { id, points, by })
+            }
             Held::Bend { id, point, after } => {
-                editor.set_path_handle(*id, (*point, *after), to, !keys.shift, token)
+                let Some(before) = &self.before else {
+                    return;
+                };
+                let (id, point, after, both) = (*id, *point, *after, !keys.shift);
+                let done = editor.set_path_handle(id, (point, after), before, to, both, token);
+                done.map(|()| Deed::MovedBend {
+                    id,
+                    point,
+                    after,
+                    to,
+                    both,
+                })
             }
         };
+        // A refused place leaves it where it was.
+        if let Ok(deed) = done {
+            self.deed = Some(deed);
+        }
     }
 }
 
@@ -228,6 +256,7 @@ impl Viewport {
         let points = points.clone();
         editor.remove_path_points(id, &points)?;
         self.held = None;
+        self.deeds.push(Deed::RemovedPoints { id, points });
         Ok(true)
     }
 
@@ -291,7 +320,7 @@ impl Viewport {
         let above = ground.first().map(|ground| from.y - ground.y);
         let above = above.filter(|above| above.abs() <= ON_GROUND);
         let before = match &self.held {
-            Some(Held::Points { id, .. }) => editor.path(*id).cloned(),
+            Some(Held::Points { id, .. } | Held::Bend { id, .. }) => editor.path(*id).cloned(),
             _ => None,
         };
         Action::Hold(Box::new(Hold {
@@ -303,6 +332,7 @@ impl Viewport {
             before,
             // Apart from the tokens of the drags before, as the revision counts up.
             token: TOKENS | editor.revision(),
+            deed: None,
         }))
     }
 
@@ -349,6 +379,7 @@ impl Viewport {
             Grip::Bend(point, after) => Held::Bend { id, point, after },
             Grip::Between(along) => {
                 let point = editor.insert_path_point(id, along)?;
+                self.deeds.push(Deed::InsertedPoint { id, along });
                 Held::Points {
                     id,
                     points: [point].into(),
@@ -505,16 +536,23 @@ impl Viewport {
             let first = points.first().and_then(|&first| view?.project(first));
             if points.len() > 2 && first.is_some_and(|first| apart(first, cursor) <= ICON) {
                 self.drawing = None;
-                return editor.close_path(id, true);
+                editor.close_path(id, true)?;
+                self.deeds.push(Deed::Closed { id });
+                return Ok(());
             }
-            return editor.lengthen_path(id, to);
+            editor.lengthen_path(id, to)?;
+            self.deeds.push(Deed::Lengthened { id, to });
+            return Ok(());
         }
         match drawing.first {
             // A second click on the same place is no path.
             Some(first) if (to - first).length() < 0.01 => {}
             Some(first) => {
-                drawing.path = Some(editor.add_path(drawing.kind, &[first, to])?);
+                let (kind, through) = (drawing.kind, [first, to]);
+                let id = editor.add_path(kind, &through)?;
+                drawing.path = Some(id);
                 drawing.first = None;
+                self.deeds.push(Deed::DrewPath { id, kind, through });
             }
             None => {
                 drawing.path = None;

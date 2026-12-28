@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod change;
+pub mod command;
 pub mod crc32;
 pub mod desc;
 pub mod diff;

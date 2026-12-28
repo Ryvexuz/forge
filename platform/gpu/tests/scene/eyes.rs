@@ -17,7 +17,8 @@ fn curve(light: f32) -> f32 {
     if light > 0.5 {
         let start = curve(0.5);
         let slope = GAIN * (0.25 + TOE) / (0.5 + TOE).powi(2);
-        1.0 - (1.0 - start) * (slope * (0.5 - light) / (1.0 - start)).exp()
+        let over = 1.0 + slope * (light - 0.5) / (1.0 - start) / 1.5;
+        1.0 - (1.0 - start) * over.powf(-1.5)
     } else {
         GAIN * light * light / (light + TOE)
     }
@@ -27,7 +28,7 @@ const TOE: f32 = 0.025;
 const GAIN: f32 = 1.0 + TOE / 0.18;
 
 /// The light that reached the curve, for a value of a grey picture.
-fn light_of(value: f32) -> f32 {
+pub(super) fn light_of(value: f32) -> f32 {
     let shown = shown_by(value);
     let (mut low, mut high) = (0.0, 4.0);
     for _ in 0..30 {
@@ -42,7 +43,7 @@ fn light_of(value: f32) -> f32 {
 }
 
 /// Boards side by side that glow with these colours and fill the view.
-fn boards(colors: &[[f32; 3]]) -> World {
+pub(super) fn boards(colors: &[[f32; 3]]) -> World {
     let wide = 8.0 / colors.len() as f32;
     let board = |(i, color): (usize, &[f32; 3])| {
         let mut material = grey(0.0, 1.0);
@@ -59,7 +60,7 @@ fn boards(colors: &[[f32; 3]]) -> World {
     }
 }
 
-fn looking(post: impl Fn(&mut gpu::scene::Post), time: f32) -> Frame<'static> {
+pub(super) fn looking(post: impl Fn(&mut gpu::scene::Post), time: f32) -> Frame<'static> {
     let mut env = dark();
     env.post.tone = Tone::Natural;
     post(&mut env.post);
@@ -255,4 +256,41 @@ fn the_natural_curve_keeps_colours() {
     // At four times white it is still a colour.
     let [r, _, b] = of(&image, 3, strengths.len());
     assert!(b < 0.75 * r, "{r} {b}");
+}
+
+#[test]
+fn strong_colours_turn_white_slowly() {
+    let _gpu = serial();
+    // Red cloth close to a lamp, a street lamp, a blue and a green bulb, from dim to a thousand times white.
+    for color in [
+        [1.0, 0.03, 0.02],
+        [1.0, 0.28, 0.063],
+        [0.02, 0.05, 1.0],
+        [0.08, 0.45, 0.1],
+    ] {
+        let mut scene = capture(&boards(&[color]));
+        let (mut pale, mut bright) = (Vec::new(), 0.0);
+        for step in 0..=48 {
+            let exposure = (0.25 * step as f32 - 2.0).exp2();
+            let frame = looking(|post| post.exposure = exposure, 0.0);
+            let image = scene.capture(&frame, 32, 18).expect("render");
+            let shown = mean(&image, 14..18, 7..11);
+            let light = dot(shown.map(shown_by), [0.2126, 0.7152, 0.0722]);
+            assert!(
+                light > bright - 0.004,
+                "{color:?} gets darker at {exposure}"
+            );
+            bright = light;
+            let most = shown.into_iter().fold(0.0, f32::max);
+            pale.push(shown.into_iter().fold(f32::INFINITY, f32::min) / most);
+        }
+        let jump = pale.windows(2).map(|p| p[1] - p[0]).fold(0.0, f32::max);
+        let (at_two, at_end) = (pale[12], pale[48]);
+        println!(
+            "{color:?}: {at_two:.2} white at twice the screen, {at_end:.2} in the end, by {jump:.3} at most"
+        );
+        assert!(jump < 0.052, "{jump}");
+        assert!(at_two < 0.55, "{at_two}");
+        assert!(at_end > 0.95, "{at_end}");
+    }
 }

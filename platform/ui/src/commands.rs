@@ -4,6 +4,7 @@
 //! its shortcut or finds it in the palette, Studio gets the same id back.
 
 use egui::{Context, Event, Key, Modifiers};
+use reflect::command::Loose;
 
 use crate::Icon;
 
@@ -134,6 +135,9 @@ pub struct Command {
     pub enabled: bool,
     /// `Some` for commands that switch something on and off.
     pub checked: Option<bool>,
+    /// What it does: a command of the program's own table and the inputs for it, so that buttons,
+    /// scripts and agents all do the same. See [`reflect::command`].
+    pub call: Option<(String, Loose)>,
 }
 
 impl Command {
@@ -146,7 +150,13 @@ impl Command {
             shortcut: None,
             enabled: true,
             checked: None,
+            call: None,
         }
+    }
+
+    pub fn calls(mut self, name: impl Into<String>, inputs: impl Into<Loose>) -> Self {
+        self.call = Some((name.into(), inputs.into()));
+        self
     }
 
     pub fn icon(mut self, icon: Icon) -> Self {

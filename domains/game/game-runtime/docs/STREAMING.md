@@ -96,15 +96,14 @@ are there, and what played before goes on until then.
 ### What is remembered
 
 What differs from the level file when a group is put away is kept and comes back with it: places,
-speeds, properties, the clip that is played, values of animation graphs, values that scripts `persist`, children that were destroyed, copies of prefabs
+speeds, properties, the clip that is played, animation graphs with their values and states, values that scripts `persist`, children that were destroyed, copies of prefabs
 that were spawned. What was destroyed stays so.
 
 For scripts, something that sleeps has `entity.valid` false and `entity.asleep` true. Time stands
-still for it: its timers and tasks end, and `on_return` runs when it is back. Its animation graph
-begins anew with the values it had. Its screens close. Particles and sounds that hang on it end, and those that the level gives it
-start again; what a script started, the script starts again. Up to 16 events
-wait for it. Destroying it works, without `on_destroy`. How fast something was turning is not
-kept, and what only one computer shows, such as sparks, does not sleep.
+still for it: its timers and tasks end, and `on_return` runs when it is back. Its screens close.
+Particles and sounds that hang on it end, and those that the level gives it start again; what a script
+started, the script starts again. Up to 16 events wait for it. Destroying it works, without `on_destroy`.
+What only one computer shows, such as sparks, does not sleep.
 
 A copy of a prefab whose model nobody has read yet is read on the spot, with a pause. `world.preload`
 avoids that.

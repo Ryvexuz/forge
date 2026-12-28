@@ -48,6 +48,10 @@ impl Format for SequenceFormat {
     fn words(error: &String) -> String {
         error.clone()
     }
+
+    fn describe() -> String {
+        SequenceDef::describe()
+    }
 }
 
 /// A curve of the film.
