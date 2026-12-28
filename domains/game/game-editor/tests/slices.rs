@@ -84,6 +84,78 @@ fn a_script_in_slices_does_the_same_as_in_one_go() {
     assert!(session.editor.level().entities.is_empty());
 }
 
+/// The finest small ground that there is, point by point.
+#[test]
+fn a_long_calculation_rests_and_can_be_stopped() {
+    let folder = Folder::new("long");
+    let mut session = folder.session();
+    let level = session.editor.level().clone();
+    let text = "
+        ground.create({ size = 1024 })
+        ground.resample({ points = 1025 })
+        local side = ground.read().points
+        local heights = table.create(side * side, 0)
+        for z = 0, side - 1 do
+            for x = 0, side - 1 do
+                heights[z * side + x + 1] = math.sin(x / 50) * math.cos(z / 40) * 9
+            end
+        end
+        ground.set_heights({ heights = heights })
+        return side";
+    let slice = Duration::from_millis(4);
+    let mut script = Script::start(&mut session, &inputs(text), "Hills").unwrap();
+    let (mut slices, mut longest) = (0, Duration::ZERO);
+    let done = loop {
+        let commands = script.commands();
+        let begin = Instant::now();
+        let done = script.go_on(&mut session, begin + slice);
+        // What one command does is not cut up.
+        if commands == script.commands() && done.is_none() {
+            longest = longest.max(begin.elapsed());
+        }
+        slices += 1;
+        if let Some(done) = done {
+            break done;
+        }
+    };
+    let returned = done.unwrap();
+    assert_eq!(returned.get("returned"), Some(&"1025".into()));
+    assert!(slices > 4, "{slices}");
+    assert!(longest < slice * 25, "{longest:?} in a slice of {slice:?}");
+    let ground = session.editor.level().terrain.as_ref().unwrap();
+    let heights = &ground.heightfield.as_ref().unwrap().heights;
+    let wanted = (300.0_f64 / 50.0).sin() * (700.0_f64 / 40.0).cos() * 9.0;
+    assert!((f64::from(heights[700 * 1025 + 300]) - wanted).abs() < 1e-4);
+    assert!(session.editor.undo());
+    assert_eq!(*session.editor.level(), level);
+
+    // Half way through the heights, whatever it catches.
+    let text = text.replace("for z = 0,", "pcall(print, 'here') for z = 0,");
+    let mut script = Script::start(&mut session, &inputs(&text), "Hills").unwrap();
+    while script.commands() < 3 {
+        assert!(script.go_on(&mut session, Instant::now()).is_none());
+    }
+    for _ in 0..500 {
+        assert!(script.go_on(&mut session, Instant::now()).is_none());
+    }
+    assert_ne!(*session.editor.level(), level);
+    script.stop();
+    let begin = Instant::now();
+    let done = script.go_on(&mut session, begin).unwrap();
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    assert!(done.unwrap_err().to_string().contains("was stopped"));
+    assert_eq!(*session.editor.level(), level);
+
+    // One that calls nothing and catches everything.
+    let text = "while true do pcall(function() while true do end end) end";
+    let mut script = Script::start(&mut session, &inputs(text), "Endless").unwrap();
+    for _ in 0..20 {
+        assert!(script.go_on(&mut session, Instant::now()).is_none());
+    }
+    script.stop();
+    assert!(script.go_on(&mut session, Instant::now()).unwrap().is_err());
+}
+
 #[test]
 fn a_script_in_slices_that_fails_or_is_stopped_has_done_nothing() {
     let folder = Folder::new("fails");

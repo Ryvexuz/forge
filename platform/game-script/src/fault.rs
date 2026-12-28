@@ -22,6 +22,8 @@ pub enum FaultKind {
     /// One call ran longer than [`crate::ScriptLimits::max_call_time`]. The only fault that
     /// depends on the speed of the computer.
     Stalled,
+    /// Whoever runs a script for tools wants it to end, see [`crate::ToolHost::rest`].
+    Stopped,
 }
 
 /// Why a script was stopped, or why it could not be loaded.

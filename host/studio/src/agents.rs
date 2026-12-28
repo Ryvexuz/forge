@@ -129,7 +129,7 @@ impl Agent {
             self.level.run("view.look", &place).map_err(|e| shown(&e))?;
         } else if given.get("whole") == Some(&Loose::Bool(true)) {
             let place = |at: [f64; 3]| Loose::List(at.map(Loose::Number).to_vec());
-            let above = Loose::from([("from", place([5.0, 6.0, 10.0])), ("at", place([0.0; 3]))]);
+            let above = Loose::from([("from", place([4.0, 8.0, 9.0])), ("at", place([0.0; 3]))]);
             self.level.run("view.look", &above).map_err(|e| shown(&e))?;
             // Without anything chosen it is all of it.
             let chosen = self.level.screen.session().editor.selection().clone();

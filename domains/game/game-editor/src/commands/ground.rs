@@ -649,7 +649,11 @@ fn look<D: Desk>(desk: &mut D, _: Nothing) -> Result<Ground, String> {
         size: ground.size.into(),
         large: ground.file.is_some(),
         surface: ground.surface.clone(),
-        points: side(ground.heightfield.as_ref().map(|field| field.ncols)),
+        points: match ground.file {
+            Some(_) => 0,
+            // Flat ground keeps none, but these are what others would be given for.
+            None => ground.clone().settle().ncols as u64,
+        },
         paint_points: side(ground.mix.as_ref().map(|mix| mix.ncols)),
         layers: layers.collect(),
         plants: plants.collect(),

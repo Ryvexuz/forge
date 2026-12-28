@@ -40,6 +40,8 @@ pub struct ViewPanel {
     pub all_colliders: bool,
     /// Icons of what has no look of its own, and lines around it.
     pub marks: bool,
+    /// What can be taken hold of with the mouse.
+    pub handles: bool,
     pub navigation: Overlay,
     pub cuts: breaking::Overlay,
     /// Flying, in metres a second.
@@ -61,6 +63,7 @@ impl Default for ViewPanel {
             grid: true,
             all_colliders: false,
             marks: true,
+            handles: true,
             navigation: Overlay::default(),
             cuts: breaking::Overlay::default(),
             speed: SPEED,
@@ -399,9 +402,11 @@ impl ViewPanel {
             pen.lines(&lines, Stroke::new(3.0, Color32::from_black_alpha(140)));
             pen.lines(&lines, Stroke::new(1.5, p.warning));
         }
-        self.handles(&pen, session, viewport, p);
-        navigation::end_handle(ui, painter, rect, viewport, &session.editor);
-        pen.path(session, viewport, p);
+        if self.handles {
+            self.handles(&pen, session, viewport, p);
+            navigation::end_handle(ui, painter, rect, viewport, &session.editor);
+            pen.path(session, viewport, p);
+        }
         if let Some(region) = viewport.rectangle() {
             let [least, most] = region.ends().map(|at| outside(rect, at));
             let area = Rect::from_min_max(least, most);

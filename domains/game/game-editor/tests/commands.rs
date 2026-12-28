@@ -489,6 +489,12 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     let mut bench = Bench::new(folder.session());
     bench.run("level.rename", [("name", "Meadow".into())]);
     bench.run("ground.create", [("size", 120.0.into())]);
+    // Heights for all of these can be given at once, also while it is flat.
+    let points = bench.run("ground.read", NONE);
+    let points = points.get("points").and_then(Loose::number).unwrap();
+    let flat = vec![Loose::Number(0.0); (points * points) as usize];
+    bench.run("ground.set_heights", [("heights", Loose::List(flat))]);
+    bench.run("level.undo", NONE);
     let shape = [
         ("tool", "raise".into()),
         (

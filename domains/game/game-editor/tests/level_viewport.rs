@@ -261,6 +261,22 @@ fn the_other_buttons_move_the_camera() {
     assert!(editor.selection().is_empty());
 }
 
+fn ground(size: f32) -> Terrain {
+    Terrain {
+        size,
+        height_scale: 1.0,
+        surface: "grass".into(),
+        heightfield: None,
+        stamps: Vec::new(),
+        layers: Vec::new(),
+        plants: Vec::new(),
+        clearings: Vec::new(),
+        mix: None,
+        file: None,
+        land: None,
+    }
+}
+
 #[test]
 fn framing_shows_the_selection_with_its_children() {
     let (mut editor, mut viewport) = row();
@@ -278,8 +294,20 @@ fn framing_shows_the_selection_with_its_children() {
     editor.select([1]);
     viewport.frame(&editor, &cubes);
     assert!(viewport.camera.distance() < whole / 2.0);
-    let empty = LevelEditor::new(LevelDocument::new("empty")).unwrap();
+    let empty = LevelDocument::new("empty");
+    let ground = LevelEditor::new(LevelDocument {
+        terrain: Some(ground(300.0)),
+        ..empty.clone()
+    });
+    let ground = ground.unwrap();
+    let empty = LevelEditor::new(empty).unwrap();
     assert!(!viewport.frame(&empty, &cubes));
+    // The ground and lakes take room as well.
+    assert!(viewport.frame(&ground, &cubes));
+    for corner in [[-150.0, 0.0, -150.0], [150.0, 0.0, 150.0]] {
+        let at = pixel(&viewport, corner);
+        assert!((0.0..1000.0).contains(&at[0]) && (0.0..800.0).contains(&at[1]));
+    }
 }
 
 #[test]
@@ -300,19 +328,7 @@ fn a_brush_shapes_the_ground_under_the_mouse() {
     assert_eq!(viewport.tick(&mut editor, 0.1), None);
     editor
         .edit("Terrain", |tx| {
-            *tx.terrain() = Some(Terrain {
-                size: 40.0,
-                height_scale: 1.0,
-                surface: "grass".into(),
-                heightfield: None,
-                stamps: Vec::new(),
-                layers: Vec::new(),
-                plants: Vec::new(),
-                clearings: Vec::new(),
-                mix: None,
-                file: None,
-                land: None,
-            });
+            *tx.terrain() = Some(ground(40.0));
             Ok(())
         })
         .unwrap();

@@ -81,8 +81,8 @@ fn call_for_script<D: Desk>(desk: &mut D, name: &str, inputs: &Loose) -> Result<
 }
 
 impl<D: Desk> ToolHost for Host<'_, D> {
-    fn call(&mut self, name: &str, inputs: &Loose) -> Result<Loose, String> {
-        call_for_script(self.desk, name, inputs)
+    fn call(&mut self, name: &str, inputs: Loose) -> Result<Loose, String> {
+        call_for_script(self.desk, name, &inputs)
     }
 
     fn print(&mut self, line: &str) {
@@ -158,7 +158,7 @@ impl Ready {
             sources: &self.sources,
             arguments: &self.arguments,
             seed: self.seed,
-            limits: ScriptLimits::default(),
+            limits: ScriptLimits::tools(),
         };
         let commands: Vec<&CommandDesc> = for_scripts(D::table()).collect();
         run_tool(tool, &commands, host)
@@ -233,22 +233,27 @@ struct Asks {
     waits: Option<Instant>,
 }
 
-type Fiber = Coroutine<Result<Loose, String>, Asks, Result<Loose, Box<Fault>>>;
+/// It waits for the answer to what it asks, or only lets others go first.
+type Fiber = Coroutine<Result<Loose, String>, Option<Asks>, Result<Loose, Box<Fault>>>;
 type Printed = Rc<RefCell<Vec<String>>>;
 
 /// What the script talks to on its stack. It waits there until somebody has done what it asks.
 struct Away<'a> {
-    yielder: &'a Yielder<Result<Loose, String>, Asks>,
+    yielder: &'a Yielder<Result<Loose, String>, Option<Asks>>,
     printed: Printed,
 }
 
 impl ToolHost for Away<'_> {
-    fn call(&mut self, name: &str, inputs: &Loose) -> Result<Loose, String> {
-        self.yielder.suspend(Asks {
+    fn call(&mut self, name: &str, inputs: Loose) -> Result<Loose, String> {
+        self.yielder.suspend(Some(Asks {
             name: name.to_owned(),
-            inputs: inputs.clone(),
+            inputs,
             waits: None,
-        })
+        }))
+    }
+
+    fn rest(&mut self) -> bool {
+        self.yielder.suspend(None).is_ok()
     }
 
     fn print(&mut self, line: &str) {
@@ -316,7 +321,7 @@ impl Script {
         self.commands
     }
 
-    /// Goes on until that time, but at least by one command. Gives what `script.run` gives when it
+    /// Goes on until that time, but at least by one command or a little work. Gives what `script.run` gives when it
     /// is over.
     pub fn go_on<D: Desk>(
         &mut self,
@@ -351,10 +356,10 @@ impl Script {
     ) -> Option<Result<Loose, Box<Fault>>> {
         loop {
             let answer = match self.asks.take() {
-                // It begins with its first line.
+                // One that goes on in spite of that ends when it rests.
+                _ if self.stopped => Err(STOPPED.to_owned()),
+                // It begins with its first line, or has rested.
                 None => Ok(Loose::None),
-                // The limits of scripts end one that goes on in spite of that.
-                Some(_) if self.stopped => Err(STOPPED.to_owned()),
                 Some(mut asks) => {
                     if !ready(desk.session_mut(), &mut asks, until) {
                         self.asks = Some(asks);
@@ -372,8 +377,8 @@ impl Script {
             match self.fiber.resume(answer) {
                 CoroutineResult::Return(done) => return Some(done),
                 CoroutineResult::Yield(asks) => {
-                    self.commands += 1;
-                    self.asks = Some(asks);
+                    self.commands += u64::from(asks.is_some());
+                    self.asks = asks;
                 }
             }
             if Instant::now() >= until && !self.stopped {
@@ -488,8 +493,8 @@ impl Session {
 
 pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     let help = "Runs a script that uses the commands. All that it does is one step to undo, and if \
-                it ends with an error, nothing has changed. It has the limits of the scripts of a \
-                game.";
+                it ends with an error, nothing has changed. It can do about a hundred times as much \
+                as a script of a game in one step.";
     all.add(super::command(
         ("script.run", "Run Script", help),
         Effect::Changes,

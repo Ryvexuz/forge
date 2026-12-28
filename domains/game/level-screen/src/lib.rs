@@ -733,9 +733,10 @@ impl LevelScreen {
         self.next(Next::Leave(request));
     }
 
-    /// Whether icons stand for what has no look of its own.
+    /// Whether icons stand for what has no look of its own, and what is chosen has handles.
     pub fn show_marks(&mut self, on: bool) {
         self.view.marks = on;
+        self.view.handles = on;
     }
 
     /// Bring files and folders from anywhere on the disk into the folder that
