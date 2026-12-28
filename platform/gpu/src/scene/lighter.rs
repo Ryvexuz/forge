@@ -40,7 +40,9 @@ fn pieces(indices: &[u32], at: impl Fn(u32) -> Vec3) -> Vec<Piece> {
             let same = *first.entry(place).or_insert(corner);
             let roots = [corner, same].map(|corner| root(&mut over, corner));
             let least = roots[0].min(roots[1]);
-            roots.map(|corner| over.insert(corner, least));
+            for corner in roots {
+                over.insert(corner, least);
+            }
             least
         });
         let least = roots.into_iter().min().unwrap_or(0);
