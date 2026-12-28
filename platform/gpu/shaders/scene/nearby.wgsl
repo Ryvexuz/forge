@@ -39,7 +39,7 @@ fn off_line(pixel: vec2<i32>, step: vec2<i32>, limit: vec2<i32>) -> f32 {
 fn way_along(pixel: vec2<i32>, p: vec4<f32>, step: vec2<i32>, limit: vec2<i32>) -> vec3<f32> {
     let first = any(pixel - step < vec2<i32>(0));
     let last = any(pixel + step > limit);
-    if (!last && (first || off_line(pixel, step, limit) < off_line(pixel, -step, limit))) {
+    if (!last && (first || off_line(pixel, step, limit) < 0.9 * off_line(pixel, -step, limit))) {
         return place(pixel + step, limit).xyz - p.xyz;
     }
     return p.xyz - place(pixel - step, limit).xyz;
@@ -167,7 +167,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     if (dot(gap, gap) > last * last) {
         textureStore(light_out, pixel, vec4<f32>(0.0));
         textureStore(part_out, pixel, vec4<f32>(0.0));
-        textureStore(lean_out, pixel, vec4<f32>(0.0, 0.0, 0.0, p.w));
+        textureStore(lean_out, pixel, halved(vec4<f32>(0.0, 0.0, 0.0, p.w)));
         textureStore(open_out, pixel, vec4<f32>(0.0));
         textureStore(lamps_out, pixel, vec4<f32>(0.0));
         return;
@@ -225,5 +225,5 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(light_out, pixel, vec4<f32>(even, light.w));
     // Already times whether it is the sky, as the share says nothing where it is not, and texels are blended.
     textureStore(part_out, pixel, vec4<f32>(part, 1.0) * sky);
-    textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away));
+    textureStore(lean_out, pixel, halved(vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away)));
 }

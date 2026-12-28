@@ -473,6 +473,23 @@ def crate():
     return m
 
 
+def rubble():
+    """What fell off a wall of bricks and was never swept up, with some coal."""
+    m = Model()
+    m.node("rubble")
+    dice = np.random.default_rng(8)
+    for k in range(34):
+        x, z = dice.uniform(-1, 1), 0.42 * abs(dice.normal())
+        size = 0.012 + 0.05 * dice.uniform() ** 3
+        if k % 5 == 0:
+            lump(m, (x, size * 0.3, z), size, COAL, k)
+            continue
+        around = turn(dice.uniform(-20, 20), dice.uniform(0, 360), dice.uniform(-20, 20))
+        with m.at((x, size * 0.35, z), around):
+            m.box((0, 0, 0), size * dice.uniform((0.8, 0.5, 0.7), (1.9, 0.9, 1.2)), SOOTED if k % 3 else CAST, 0.0)
+    return m
+
+
 def barrel():
     """Lamp oil. It is a bad idea to stand beside one."""
     m = Model()
@@ -1141,7 +1158,7 @@ MODELS = {
     "ground": ground,
     "furnace": furnace, "column": column, "solid_wall": solid_wall, "soft_wall": soft_wall, "barricade": barricade,
     "gateway": gateway, "yard_wall_a": lambda: yard_wall(0), "yard_wall_b": lambda: yard_wall(1),
-    "yard_wall_c": lambda: yard_wall(2), "yard_gate": yard_gate, "crate": crate, "barrel": barrel, "coal_heap": coal_heap,
+    "yard_wall_c": lambda: yard_wall(2), "yard_gate": yard_gate, "crate": crate, "rubble": rubble, "barrel": barrel, "coal_heap": coal_heap,
     "bell": bell, "lamp_post": lamp_post, "crane": crane, "cart": cart, "ingots": ingots, "stack": stack, "hall": hall,
     "tank": tank, "tower": tower, "turret_base": lambda: turret_base(True), "turret_site": lambda: turret_base(False),
     "turret_gun": turret_gun,

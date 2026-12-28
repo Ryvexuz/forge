@@ -236,6 +236,14 @@ terrain
   mix-row 159 030000fc040000fb000000ff000001fe000005fa000000ff010000fe7a0000851f0000e0040000fb050000fa110000ee060000f9060000f9000000ff0000c03f1100b935160004e5060000f9080000f7010000fe040000fb060000f9060000f9060000f9040000fb000000ff000000ff000000ff000000ff000000ff000000ff000000ff060000f9060000f9110000eee8000017c200300d180001e6000000ff000000ff000000ff000004fb000002fd020000fd7a000085120000ed060000f9050000fa050000fa060000f9060000f9000000ff000000ff000003fc000000ff030000fc060000f9050000fa040000fb060000f9060000f9160000e9240000db08000ceb0a00b2434000bf005c002f74000000ff000000ff000000ff020000fd060000f9060000f9060000f9000000ff000000ff000000ff000000ff000000ff000000ff000001fe000000ff060000f90b0000f4060000f9080000f73a0000c5020000fd050000fa020000fd000008f70000817e00003ac52f0000d09d00006279000086060000f9050000fa060000f9060000f9060000f9000000ff000003fc000004fb000000ff000000ff000000ff000000ff000000ff060000f9060000f9130000ecc400003b3a004184000015ea1f0018c83b0009bb000000ff000000ff000000ff330000cc410000be060000f9060000f9040000fb000000ff020000fd020000fd000000ff000001fe000002fd000000ff060000f9080000f7060000f9000000ff040000fb060000f9060000f9000000ff00000df20000fa052300dc004f000ea20a0000f50d0000f2020000fd050000fa060000f9060000f9070000f8000000ff000000ff000000ff000000ff000000ff000000ff000000ff020000fd060000f9
   mix-row 160 060000f9060000f9000000ff000000ff000000ff000000ff060000f90b0000f4010000fe1b0000e4510000ae000000ff000000ff050000fa000000ff000013ec000000ff000000ff2d003c96000038c7000000ff020000fd060000f9060000f9060000f9000000ff000000ff000000ff000000ff000000ff000003fc000002fd000000ff060000f9060000f91b0000e4ab000054590000a61d0000e2470000b82b0000d4000000ff000003fc000000ff040000fb070000f8050000fa030000fc080000f7060000f9060000f9060000f9000000ff000003fc000001fe000000ff000000ff09000ee8000000ff000000ff060000f9060000f9060000f9030000fc000000ff7d004e34af00242c180000e7000000ff000000ff000000ff060000f9060000f9060000f9060000f9050000fa060000f9060000f9040000fb000000ff000004fb000002fd000000ff060000f9060000f9040000fb7200008d68000097020000fd060000f9000000ff000003fc000005fa000000ff300006c9aa001f36260004d5000000ff060000f9060000f9060000f9060000f9000000ff000000ff000000ff000000ff000000ff000000ff000000ff040000fb060000f9060000f9070000f8100000ef050000fa5f0000a0be00093816000adf000002fd000005fa000000ff040000fb060000f9060000f92a0000d52a0000d5060000f9060000f9010000fe000000ff000005fa000001fe000000ff050000fa050000fa000000ff000000ff050000fa060000f9060000f9010000fe000000ff2900597d36000dbc270000d8570018902e001fb2000000ff060000f9060000f9060000f9050000fa000000ff000000ff000000ff000000ff000000ff000004fb000000ff000000ff060000f9
   plant grass on Moss every 0.07 size 0.05 0.17 groups 0.7 0.5 color 0.15 0.20 0.07 reach 25
+  plant pebbles model pebbles on Gravel every 1.4 size 0.7 1.5 groups 4 0.35 leans 1 varied 0.25 reach 16 no-shadows
+  plant sticks model sticks on Soil every 1.7 size 0.6 1.1 groups 5 0.4 leans 1 varied 0.25 reach 17 no-shadows
+  plant leaves model litter on Soil every 1.3 size 0.6 1.1 groups 4 0.35 leans 1 color 0.8 0.8 0.85 varied 0.35 reach 17 no-shadows
+  plant cushion model cushion on Moss every 1.5 size 0.5 1.1 groups 5 0.5 leans 1 varied 0.2 reach 20 no-shadows
+
+asset axe model "props/axe.glb"
+  sha256 7b11334c8425a39b60918c2878f0322da684cdf3ec9e2b929cf615f4f9a16218
+  bytes 201404
 
 asset bricks material "materials/bricks.bsmat"
   sha256 c19f768399bf23d219af72ceb94d0e9da5beea3a250e90db1caba7fae921733b
@@ -297,6 +305,10 @@ asset crates material "materials/crates.bsmat"
   sha256 6f2180c5e4665d4aaf601c989dc3d8e682d41b41791ada331f4ab5b9f1426002
   bytes 193
 
+asset cushion model "models/cushion.glb"
+  sha256 92824553b8632d8ed49b5a3c4c829827a65459ccc058dbe362c021570aeaf66f
+  bytes 247368
+
 asset dust_earth effect "materials/effects/dust_earth.bsfx"
   sha256 a5ecea2e734b3a54cbb312a6d2a29ce51b0ac429f16bee6cb87aa436d04fbb82
   bytes 542
@@ -349,6 +361,10 @@ asset iron material "materials/iron.bsmat"
   sha256 d41e66e2791da521168453189fe1cfcfaff939d0262ab3bd265406554e0a97ac
   bytes 176
 
+asset litter model "models/litter.glb"
+  sha256 260aba9f1684d75c74649a549c253bad51ec5ebdef69b381895606c155866d25
+  bytes 844672
+
 asset metal material "materials/metal.bsmat"
   sha256 b5ed006cef0051deff442536bedc1267ae36d33bbf3106b9028f9ad86f28f197
   bytes 8675
@@ -360,6 +376,10 @@ asset metal_color_texture texture "materials/pictures/metal_color.jpg"
 asset metal_data_texture texture "materials/pictures/metal_data.jpg"
   sha256 90e48d84fe09310b83e3a90fd4454fa48093a29fd833a9ef4b38411e37a2bcdb
   bytes 299730
+
+asset metal_jug model "props/metal_jug.glb"
+  sha256 8829000e73b74740f589bd4eb36778d3d2da010a95ec18948cc638085abd6bcf
+  bytes 195912
 
 asset metal_relief_texture texture "materials/pictures/metal_relief.jpg"
   sha256 0e25cec495e3539bd8913dc08d7cca6fb94ce27238b3279d1e585f526a508ca0
@@ -404,6 +424,10 @@ asset pebble model "models/pebble.glb"
 asset pebble_script script "scripts/pebble.luau"
   sha256 0e43c2b1e622938d820e8c6179b5ee5e96a1db8a602131056c455ba014f403b0
   bytes 309
+
+asset pebbles model "models/pebbles.glb"
+  sha256 3a68f0ca575cd2d5803527685bad55e560bda34010dcb62651cd6798123e0ebf
+  bytes 86232
 
 asset pier model "models/pier.glb"
   sha256 eb2c5c04f6a7487b6c050b0b0d1b372ba90844b6753ba40ac60db2de502da51b
@@ -465,6 +489,10 @@ asset step_wood sound "materials/sounds/step_wood.wav"
   sha256 4b8608cd6524fc5e055e65efba085d52d54b8a68b749d13bbcc81819b2943fff
   bytes 15404
 
+asset sticks model "models/sticks.glb"
+  sha256 3f6440ee1c40bdd5c9ecc552797bccde30cbba5511fae4475ad1c929a9ba6a46
+  bytes 192680
+
 asset stones material "materials/stones.bsmat"
   sha256 54c940866f0d3c0a8381500244442b14dc8a2acba719f1c15e1ed8ed6e97b8bb
   bytes 7069
@@ -496,6 +524,34 @@ asset watchman mind "minds/watchman.bsmind"
 asset watchman_script script "scripts/watchman.luau"
   sha256 9b34013c8b025c125da973d58a00010295dc4d5cdc81e554068030d683c887b0
   bytes 1403
+
+asset wicker_basket model "props/wicker_basket.glb"
+  sha256 c788215d8d8804b67bcbbe8397a7b9adc17ee88da3dd0ba96b2487cfec467568
+  bytes 929108
+
+asset wine_barrel model "props/wine_barrel.glb"
+  sha256 5969fee5341f196e2eba221b67f517b4c7cd97f2cb76223277a3adbfc492dc21
+  bytes 750132
+
+asset wooden_broom model "props/wooden_broom.glb"
+  sha256 739f09802635b7e48daa22286e802d40d6d76918a10582254357a77f5835657f
+  bytes 817012
+
+asset wooden_bucket model "props/wooden_bucket.glb"
+  sha256 d7b24adba285d72af7bd01c22ae03d45f35c1ec4a338b73856c4caea5f2080b9
+  bytes 652628
+
+asset wooden_crate model "props/wooden_crate.glb"
+  sha256 dd8cde801f8a6167babc067ae4ff4f45756db72b5e7578b9b79e15c48d4fb56e
+  bytes 634600
+
+asset wooden_ladder model "props/wooden_ladder.glb"
+  sha256 ab94f98ec07532f23db78927d2f5969b5bc67deedfdd52b98859a076abdc1331
+  bytes 807172
+
+asset wooden_stool model "props/wooden_stool.glb"
+  sha256 e727a69cab2e095fee2b834b5f522c098b1a723827f3af3d38c4e9fdb7167cef
+  bytes 347264
 
 prefab wall
   node 1 "Wall"
@@ -766,3 +822,121 @@ entity 49 "Pier"
 entity 50 "Pier"
   position 6 0 -8.75
   model pier material stones on "stone" material coping on "coping"
+
+entity 51 "Wine barrel"
+  position -18.1 0 5.2
+  rotation-degrees 0 20 0
+  model wine_barrel
+  collider box 0.7 0.87 0.7 static offset 0 0.435 0
+
+entity 52 "Wine barrel"
+  position -18 0 6.1
+  rotation-degrees 0 130 0
+  model wine_barrel
+  collider box 0.7 0.87 0.7 static offset 0 0.435 0
+
+entity 53 "Wine barrel"
+  position -17.3 0.37 5.3
+  rotation-degrees 90 35 0
+  model wine_barrel
+
+entity 54 "Wooden bucket"
+  position -17.5 0 7.1
+  rotation-degrees 0 60 0
+  model wooden_bucket
+
+entity 55 "Wooden broom"
+  position -18.38 0 4.2
+  rotation-degrees -14 90 0
+  model wooden_broom
+
+entity 56 "Wooden crate"
+  position -5.4 0 18.1
+  rotation-degrees 0 95 0
+  model wooden_crate
+  collider box 0.53 0.46 1.17 static offset 0 0.23 0
+
+entity 57 "Wooden crate"
+  position -5.6 0.46 18.15
+  rotation-degrees 0 84 0
+  model wooden_crate
+
+entity 58 "Metal jug"
+  position -5.1 0.92 18.1
+  rotation-degrees 0 40 0
+  model metal_jug
+
+entity 59 "Wicker basket"
+  position -6.75 0 17.8
+  rotation-degrees 0 25 0
+  model wicker_basket
+
+entity 60 "Wooden bucket"
+  position -7.4 0 18.2
+  rotation-degrees 0 150 0
+  model wooden_bucket
+
+entity 61 "Wooden ladder"
+  position 17.9 0 -5.2
+  rotation-degrees 0 75 0
+  model wooden_ladder
+  collider box 0.5 1.33 0.96 static offset 0 0.665 0
+
+entity 62 "Axe"
+  position 18.42 0 -3.9
+  rotation-degrees 17 90 0
+  model axe
+
+entity 63 "Wooden crate"
+  position 18.1 0 -7.2
+  rotation-degrees 0 4 0
+  model wooden_crate
+  collider box 0.53 0.46 1.17 static offset 0 0.23 0
+
+entity 64 "Wine barrel"
+  position 18 0 -8.6
+  rotation-degrees 0 200 0
+  model wine_barrel
+  collider box 0.7 0.87 0.7 static offset 0 0.435 0
+
+entity 65 "Wooden bucket"
+  position 17.3 0 -8
+  rotation-degrees 0 10 0
+  model wooden_bucket
+
+entity 66 "Wooden stool"
+  position 9.7 0 2.9
+  rotation-degrees 0 30 0
+  model wooden_stool
+
+entity 67 "Metal jug"
+  position 9.25 0 3.1
+  rotation-degrees 0 200 0
+  model metal_jug
+
+entity 68 "Wicker basket"
+  position 10.1 0 2.2
+  rotation-degrees 0 70 0
+  model wicker_basket
+
+entity 69 "Wooden stool"
+  position -1.9 0 -7.6
+  rotation-degrees 0 10 0
+  model wooden_stool
+
+entity 70 "Wooden crate"
+  position 1.2 0 -17.9
+  rotation-degrees 0 88 0
+  model wooden_crate
+  collider box 0.53 0.46 1.17 static offset 0 0.23 0
+
+entity 71 "Wine barrel"
+  position 2.6 0 -18.1
+  rotation-degrees 0 70 0
+  model wine_barrel
+  collider box 0.7 0.87 0.7 static offset 0 0.435 0
+
+entity 72 "Wooden broom"
+  position 3.3 0 -18.38
+  rotation-degrees -13 0 0
+  model wooden_broom

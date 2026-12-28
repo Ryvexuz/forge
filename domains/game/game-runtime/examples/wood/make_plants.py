@@ -599,6 +599,134 @@ def litter(seed):
     return plant
 
 
+def round_shell(rows, sides, radius_at, height_at):
+    """Points of a shape around the axis up, with their normals and triangles. Both functions take how far down it is
+    from the top, 0 to 1, and an angle."""
+    at = np.array([[[np.cos(a) * radius_at(t, a), height_at(t, a), np.sin(a) * radius_at(t, a)]
+                    for a in np.linspace(0, 2 * np.pi, sides + 1)] for t in np.linspace(0, 1, rows + 1)])
+    at[:, -1] = at[:, 0]
+    ring = at[:, :-1]
+    along = np.gradient(ring, axis=0)
+    around = np.roll(ring, -1, 1) - np.roll(ring, 1, 1)
+    normal = np.cross(around, along)
+    normal[0] = UP
+    normal /= np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1e-12)
+    normal = np.concatenate([normal, normal[:, :1]], 1)
+    index = []
+    for i in range(rows):
+        for k in range(sides):
+            a, b = i * (sides + 1) + k, (i + 1) * (sides + 1) + k
+            index += ([a, a + 1, b] if i else []) + [a + 1, b + 1, b]
+    return at.reshape(-1, 3), normal.reshape(-1, 3), index
+
+
+def cones(seed):
+    """Two open cones of a pine that lie on their sides, scale by scale."""
+    rng = np.random.default_rng(seed)
+    plant = Plant()
+    grain = np.clip(0.5 + 0.35 * smooth_noise(rng, (128, 128), (9, 26)) + 0.2 * smooth_noise(rng, (128, 128), (30, 60)), 0, 1)
+    look = plant.look("cone", painted(grain, (92, 62, 40), (176, 132, 92)), relief(grain, 1.4), rough=0.85)
+    for foot, way, length in ((np.array([-0.035, 0, 0.01]), 0.5, 0.062), (np.array([0.05, 0, -0.045]), 2.6, 0.05)):
+        ahead = unit([np.cos(way), 0.12, np.sin(way)])
+        side, other = across(ahead)
+        wide = length * 0.34
+        middle = foot + UP * wide * 0.95
+        plant.tube(look, [middle + ahead * length * t for t in (-0.45, 0, 0.45)], [wide * 0.4, wide * 0.45, wide * 0.12], 5, 0.1)
+        count = 46
+        for i in range(count):
+            t = (i + 0.5) / count
+            angle = i * 2.39996
+            out = side * np.cos(angle) + other * np.sin(angle)
+            round_ = np.cross(ahead, out)
+            size = wide * (0.35 + 0.95 * np.sin(np.pi * (0.12 + 0.8 * t)) ** 0.7)
+            root = middle + ahead * length * (t - 0.5) + out * wide * 0.2
+            tip = root + unit(out + ahead * (0.25 + 0.9 * t)) * size * rng.uniform(0.9, 1.05)
+            broad = size * 0.42
+            thick = ahead * size * 0.13
+            # A leaf of wood with a thick end, open below.
+            points = [root - round_ * broad * 0.4, root + round_ * broad * 0.4, tip - round_ * broad, tip + round_ * broad,
+                      tip + unit(tip - root) * broad * 0.4 + thick * 0.3, tip - round_ * broad - thick, tip + round_ * broad - thick]
+            face = unit(np.cross(round_, tip - root))
+            face = face if np.dot(face, ahead) > 0 else -face
+            end = unit(tip - root)
+            index = [0, 1, 2, 1, 3, 2, 2, 3, 4, 2, 4, 5, 4, 3, 6, 4, 6, 5, 0, 5, 1, 1, 5, 6]
+            corners = np.array(points)
+            # All of them to the outside, whichever way round they were written.
+            inside = corners.mean(0)
+            triangles = np.array(index).reshape(-1, 3)
+            turns = np.cross(corners[triangles[:, 1]] - corners[triangles[:, 0]], corners[triangles[:, 2]] - corners[triangles[:, 0]])
+            wrong = np.einsum("ij,ij->i", turns, corners[triangles].mean(1) - inside) < 0
+            triangles[wrong] = triangles[wrong][:, ::-1]
+            normal = [face, face, unit(face + end), unit(face + end), end, unit(end - face), unit(end - face)]
+            u, v = rng.uniform(0, 1, 2)
+            uv = [(u, v), (u + 0.1, v), (u - 0.05, v + 0.3), (u + 0.15, v + 0.3), (u + 0.05, v + 0.36), (u, v + 0.4), (u + 0.1, v + 0.4)]
+            plant.add(look, points, normal, uv, [0.3, 0.3, 0.95, 0.95, 1.15, 0.6, 0.6], triangles.ravel())
+    return plant
+
+
+def sticks(seed):
+    """Broken ends of dry branches, no longer than a hand or two."""
+    rng = np.random.default_rng(seed)
+    plant = Plant()
+    wood = plant.look("sticks", *(im.resize((512, 512), Image.LANCZOS) for im in scan("pine_bark")), tint=(0.85, 0.76, 0.66))
+    for i in range(13):
+        angle, out = i * 2.4, 0.62 * np.sqrt((i + 0.5) / 13)
+        way = rng.uniform(0, 2 * np.pi)
+        foot = np.array([np.cos(angle) * out, 0, np.sin(angle) * out])
+        twig(plant, wood, rng, foot, np.array([np.cos(way), 0, np.sin(way)]), rng.uniform(0.09, 0.34), rng.uniform(0.0025, 0.007))
+    return plant
+
+
+def pebbles(seed):
+    """Small stones that lie loose, half in the ground."""
+    rng = np.random.default_rng(seed)
+    plant = Plant()
+    grain = np.clip(0.5 + 0.25 * smooth_noise(rng, (256, 256), (7, 7)) + 0.2 * smooth_noise(rng, (256, 256), (40, 40))
+                    + 0.18 * rng.normal(0, 1, (256, 256)), 0, 1)
+    look = plant.look("pebbles", painted(grain, (138, 130, 118), (206, 198, 184)), relief(grain, 0.8), rough=0.85)
+    for i in range(12):
+        angle, out = i * 2.4 + rng.normal(0, 0.4), 0.5 * np.sqrt((i + 0.5) / 12)
+        size = 0.01 + 0.028 * rng.uniform(0, 1) ** 2.2
+        flat, long, turn = rng.uniform(0.5, 0.8), rng.uniform(1, 1.5), rng.uniform(0, 7)
+        # Broken stone: a few flat sides cut off a ball.
+        ways = rng.normal(0, 1, (9, 3))
+        ways /= np.linalg.norm(ways, axis=1, keepdims=True)
+        ways[:, 1] = np.abs(ways[:, 1])
+        cuts = rng.uniform(0.62, 0.95, 9)
+
+        def reach(t, a):
+            down = np.pi * 0.68 * t
+            way = np.array([np.sin(down) * np.cos(a), np.cos(down), np.sin(down) * np.sin(a)])
+            return size * min(1.0, *(c / max(way @ w, 1e-3) for w, c in zip(ways, cuts))), way
+        at, normal, index = round_shell(4, 7, lambda t, a: reach(t, a)[0] * np.sin(np.pi * 0.68 * t), lambda t, a: reach(t, a)[0] * reach(t, a)[1][1] * flat)
+        s, c = np.sin(turn), np.cos(turn)
+        round_ = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        at = at * [long, 1, 1] @ round_.T + [np.cos(angle) * out, size * 0.1, np.sin(angle) * out]
+        normal = normal / [long, 1, 1]
+        normal = normal / np.linalg.norm(normal, axis=1, keepdims=True) @ round_.T
+        shade = rng.uniform(0.6, 1.1) * np.clip(0.75 + 12 * at[:, 1], 0.6, 1)
+        plant.add(look, at, normal, at[:, [0, 2]] * 8 + rng.uniform(0, 1, 2) + at[:, 1:2] * 5, shade, index)
+    return plant
+
+
+def cushion(seed):
+    """Moss that has grown into low domes over what lay there."""
+    rng = np.random.default_rng(seed)
+    plant = Plant()
+    ready = HERE.parents[4] / "platform/materials/ready/pictures"
+    pictures = [Image.open(ready / f"moss_{k}.jpg").convert("RGB").resize((512, 512), Image.LANCZOS) for k in ("color", "relief")]
+    look = plant.look("moss", *pictures, rough=0.95, tint=(1, 1.02, 0.8))
+    for x, z, size, high in ((0, 0, 0.27, 0.05), (0.27, 0.13, 0.2, 0.034), (-0.17, 0.25, 0.17, 0.03), (0.08, -0.3, 0.14, 0.024), (-0.3, -0.1, 0.12, 0.02)):
+        waves = rng.uniform(0, 7, 4)
+        edge = lambda a: 1 + 0.2 * np.sin(2 * a + waves[0]) + 0.14 * np.sin(3 * a + waves[1]) + 0.08 * np.sin(5 * a + waves[2])
+        lift = lambda t, a: high * ((1 - t * t) ** 0.8 * (1 + 0.12 * np.sin(3 * a + waves[3]) * t) - 0.12)
+        at, normal, index = round_shell(5, 14, lambda t, a: size * t * edge(a), lift)
+        at = at + [x, 0, z]
+        shade = np.clip(0.75 + 0.4 * at[:, 1] / high, 0.6, 1.1)
+        plant.add(look, at, normal, at[:, [0, 2]] * 1.8, shade, index)
+    return plant
+
+
 def main():
     folder = HERE / "models"
     folder.mkdir(exist_ok=True)
@@ -609,6 +737,10 @@ def main():
         bush=bush(6, 1.3),
         flower=flower(9),
         litter=litter(5),
+        cones=cones(2),
+        sticks=sticks(7),
+        pebbles=pebbles(4),
+        cushion=cushion(3),
     )
     for name, plant in grown.items():
         path = folder / f"{name}.glb"

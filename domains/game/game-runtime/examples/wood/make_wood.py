@@ -10,8 +10,11 @@ import numpy as np
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / "foundry"))
+sys.path.insert(0, str(HERE.parents[4] / "platform/materials/ready"))
 
 import levelfile  # noqa: E402
+import make_materials  # noqa: E402
+from building import bring, bring_touch  # noqa: E402
 from shapes import Look, Model  # noqa: E402
 
 levelfile.HERE = HERE
@@ -38,6 +41,9 @@ def noise(seed, cells):
 HILLS = [(noise(1, 4), 11.0), (noise(2, 10), 3.5), (noise(3, 34), 0.5)]
 BANKS = noise(4, 60)
 GLADES = noise(5, 9)
+DAMP = noise(6, 110)
+# Somebody sat here not long ago.
+CAMP = 13.4, 38.0
 
 
 def path_x(z):
@@ -57,11 +63,15 @@ def height(x, z):
 
 
 def shares(x, z):
-    """Of the forest floor, grass and the path, in bytes."""
+    """Of the forest floor, grass, the path and moss, in bytes."""
     path = np.clip(1.6 - off_path(x, z) / 1.6 + 0.4 * BANKS(x, z), 0, 1)
+    # Feet have worn the grass off around the fire.
+    path = np.maximum(path, np.clip(1.5 - np.hypot(x - CAMP[0], z - CAMP[1]) / 2 + 0.5 * BANKS(x, z), 0, 0.9))
     glade = np.clip(0.5 + 2.2 * (GLADES(x, z) + 0.35 * BANKS(x, z)) + 0.9 * np.exp(-(off_path(x, z) / 9) ** 2), 0, 1)
     grass = (1 - path) * glade
-    out = np.stack([1 - path - grass, grass, path], -1)
+    floor = 1 - path - grass
+    moss = floor * np.clip(2.2 * (DAMP(x, z) + 0.4 * BANKS(x, z)) - 0.5, 0, 0.6)
+    out = np.stack([floor - moss, grass, path, moss], -1)
     whole = np.floor(out * 255).astype(int)
     whole[..., 0] += 255 - whole.sum(-1)
     return whole
@@ -74,6 +84,28 @@ def mushroom():
     m.lathe([(0.0, -0.05), (0.035, -0.05), (0.045, 0.02), (0.028, 0.07), (0.026, 0.13), (0.0, 0.13)], stem, 14)
     m.lathe([(0.0, 0.115), (0.075, 0.105), (0.1, 0.115), (0.098, 0.14), (0.07, 0.175), (0.035, 0.192), (0.0, 0.197)], cap, 20)
     return m
+
+
+# Metres of the pictures of each ground, metres from its lowest to its highest, and its colour. Moss is ready-made and
+# flat. The turf is as green as the grass on it, so that a meadow stays one where its blades end.
+GROUND = {"litter": (1.6, 0.013, "0.68 0.8 1"), "turf": (2.4, 0.01, "0.6 0.72 0.4"), "path": (2.0, 0.012, "0.9 0.9 0.9"),
+          "moss": (1.0, 0, "0.75 0.8 0.7")}
+
+
+def materials():
+    folder = HERE / "materials"
+    bring(folder, "moss")
+    bring_touch(folder, *make_materials.EARTH, *make_materials.SOFT)
+    for name, (wide, deep, _) in GROUND.items():
+        if name != "moss":
+            touch = make_materials.EARTH if name == "path" else make_materials.SOFT
+            make_materials.material(f"{name}_ground", ([wide, wide], [1, 1], "loose", 0.0, 0.14, [1, 1, 1], 0.0, [0.05, 0.035, 0.022], 0.0, 0.6, touch),
+                                    deep, folder)
+
+
+# What is where around the middle of the camp, how high and how turned.
+PROPS = [("stone_fire_pit", 0, 0, -0.05, 0), ("wooden_stool", 1.35, 0.7, 0, 40), ("wooden_stool", -1.2, 0.95, 0, 200), ("wicker_basket", 1.75, -0.35, 0, 15),
+         ("wooden_bucket", -1.6, -0.5, 0, 80), ("metal_jug", 1.1, -0.95, 0, 120), ("axe", -0.45, -1.5, 0.03, (0, 0, 90))]
 
 
 PLANTS = """
@@ -95,6 +127,13 @@ plant trunk model @models/trunk.glb on Litter every 21 size 0.9 2.2 slope 0 28 l
 plant roots model @models/roots.glb on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
 plant litter model @models/litter.glb on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
 plant twigs model @models/twigs.glb on Litter every 3.2 size 0.5 1.1 slope 0 38 leans 1 varied 0.3 reach 60
+plant cones model @models/cones.glb on Litter every 1.6 size 0.8 1.3 slope 0 38 groups 8 0.5 leans 1 varied 0.25 reach 18 no-shadows
+plant sticks model @models/sticks.glb on Litter every 1.7 size 0.6 1.2 slope 0 42 groups 6 0.35 leans 1 varied 0.3 reach 18 no-shadows
+plant cushion model @models/cushion.glb on Moss every 1.4 size 0.6 1.7 slope 0 48 groups 4 0.3 leans 1 varied 0.2 reach 25 no-shadows
+plant pebbles model @models/pebbles.glb on Path every 0.9 size 0.6 1.5 slope 0 45 groups 5 0.3 leans 1 varied 0.25 reach 18 no-shadows
+plant path_leaves model @models/litter.glb on Path every 1.5 size 0.6 1.1 slope 0 45 groups 6 0.45 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 18 no-shadows
+plant path_sticks model @models/sticks.glb on Path every 2.2 size 0.5 1 slope 0 45 groups 7 0.4 leans 1 varied 0.3 reach 18 no-shadows
+plant turf_stones model @models/stone_small.glb on Turf every 3 size 0.1 0.4 slope 0 50 groups 9 0.6 leans 0.8 varied 0.3 reach 30 no-shadows
 plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
 """
 
@@ -110,12 +149,11 @@ def level():
     ground = [f"size {SIZE}", "height-scale 1", "surface Grass", f"heights {HEIGHTS} {HEIGHTS}"]
     for i, z in enumerate(points):
         ground.append(f"row {i} " + " ".join(levelfile.num(round(h, 2)) for h in height(points, np.full(HEIGHTS, z))))
-    # The turf is as green as the grass on it, so that a meadow stays one where its blades end.
-    for name, file, tile, color in (("Litter", "litter", 1.6, "0.68 0.8 1"), ("Turf", "turf", 2.4, "0.6 0.72 0.4"),
-                                    ("Path", "earth", 2.0, "0.9 0.9 0.9")):
-        ground.append(f"layer {name} tile {tile} color {color} roughness 0.95 texture @textures/{file}.jpg "
-                      f"normal @textures/{file}_normal.jpg")
+    for name, (_, _, color) in GROUND.items():
+        file = name if name == "moss" else f"{name}_ground"
+        ground.append(f"layer {name.capitalize()} color {color} material @materials/{file}.bsmat")
     ground += PLANTS.strip().splitlines()
+    ground.append(f"clear {CAMP[0]} {CAMP[1]} radius 1.7")
     points = np.linspace(-SIZE / 2, SIZE / 2, MIX)
     ground.append(f"mix {MIX} {MIX}")
     for i, z in enumerate(points):
@@ -134,9 +172,13 @@ def level():
     level.entity("Eyes", at(path_x(begin), begin, 1.7), 0, "camera fov 65 near 0.08 far 1200 active")
     for z, side in ((42, 2.2), (14, -2.6), (-19, 2.4), (-47, -2.3), (-80, 2.5)):
         level.entity("Mushroom", at(path_x(z) + side, z), 40, "model @models/mushroom.glb", "tags mushroom")
+    for prop, x, z, up, turn in PROPS:
+        solid = ["collider box 1.4 0.35 1.4 static offset 0 0.17 0"] if prop == "stone_fire_pit" else []
+        level.entity(prop.replace("_", " ").capitalize(), at(CAMP[0] + x, CAMP[1] + z, up), turn, f"model @props/{prop}.glb", *solid)
     level.write("wood")
 
 
 if __name__ == "__main__":
+    materials()
     print(f"mushroom: {mushroom().save(HERE / 'models' / 'mushroom.glb')} triangles")
     level()
