@@ -1,7 +1,10 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
 use super::bounce::{Body, Shape};
+use super::figures::{Figures, Rods, Standing};
 use super::graphs::{Graphs, Tone, Worn, dress_of};
+use super::hiding::{Gate, LIST_BYTES, Lists};
 use super::levels::{Level, Sight, choose};
+use super::light::View;
 use super::loading::{Coming, ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
@@ -53,6 +56,11 @@ pub(super) mod feature {
     pub const LEAF: u32 = 512;
     pub const FLAT: u32 = 1024;
     pub const GRAPH: u32 = 2048;
+    pub const METAL_ROUGH: u32 = 4096;
+    pub const OCCLUSION: u32 = 8192;
+    pub const EMISSIVE: u32 = 16384;
+    pub const SPECULAR: u32 = 32768;
+    pub const SPECULAR_COLOR: u32 = 65536;
 }
 
 /// Models further away than so many times their radius are as fine everywhere, and so are those with
@@ -60,8 +68,11 @@ pub(super) mod feature {
 const NEARBY: f32 = 1.0;
 const FEW_LEFT: usize = 50_000;
 
-/// As in material.wgsl: eleven rows, then two for each of the maps.
-pub(super) type PackedFinish = [Vec4; 49];
+/// As in material.wgsl: twelve rows, then two for each of the maps.
+pub(super) type PackedFinish = [Vec4; 50];
+/// The row of `stand`, and the one of which the third number says whether there are `ends`.
+pub(super) const STANDS: usize = 11;
+pub(super) const ENDS: usize = 5;
 
 /// As in pose.wgsl.
 #[repr(C)]
@@ -129,6 +140,8 @@ pub(super) struct Shelved {
     pub laid: Laid,
     /// What bounced light meets. Without it light goes through.
     pub traced: Option<Arc<Body>>,
+    /// The same of a figure, roughly.
+    pub rods: Rods,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -228,7 +241,7 @@ impl Shelved {
             placement: Placement {
                 transform,
                 tint: halves(tint, f32::from(p.takes)),
-                glow: halves(glow, 0.0),
+                glow: told(halves(glow, 0.0), p.chance),
             },
             center,
             radius: radius + reach,
@@ -303,6 +316,17 @@ struct Posed {
     version: u64,
 }
 
+/// Which version of a model is wanted.
+#[derive(Clone, Copy)]
+enum Fineness<'a> {
+    /// The model itself.
+    Whole,
+    /// What is good enough for that.
+    Seen(&'a Sight<'a>),
+    /// One of the simpler ones.
+    Version(usize),
+}
+
 /// What a model part has for each place it is drawn at.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -310,15 +334,16 @@ pub(super) struct Placement {
     transform: Rows,
     /// In half floats. The last of `tint` has the layers of decals that it takes.
     tint: [u16; 4],
-    /// The last is how far wind bends it. When that is not zero it gives off no light, and the others
-    /// are how high it is, how far above its foot the rows put it, and what tells it from others.
+    /// The last is how far wind bends it. When that is above zero it gives off no light, and the others
+    /// are how high it is, how far above its foot the rows put it, and what tells it from others. Below
+    /// zero it is what tells a thing without wind from others.
     glow: [u16; 4],
 }
 
 impl Placement {
     /// Whether wind moves it.
     pub(super) const fn bends(&self) -> bool {
-        self.glow[3] != 0
+        0 < self.glow[3] && self.glow[3] < 0x8000
     }
 
     pub(super) const fn new(transform: Rows, tint: [u16; 4], glow: [u16; 4]) -> Self {
@@ -333,7 +358,7 @@ impl Placement {
     pub(super) fn within(&self, place: &Rows) -> Self {
         let transform = after(&self.transform, place);
         let mut glow = self.glow;
-        if glow[3] != 0 {
+        if self.bends() {
             glow[1] = half((transform[1][3] - self.transform[1][3]).max(0.0));
         }
         Self {
@@ -432,9 +457,40 @@ impl Order {
 
 pub(super) struct ModelBatch {
     drawn: u32,
+    /// Those that are drawn with it, in order.
+    others: Vec<u32>,
     /// Which list has its triangles, if one does.
     list: Option<u32>,
+    /// Where [`Hiding`](super::hiding::Hiding) says which of its copies are drawn.
+    pub gate: Option<Gate>,
     pub instances: Range<u32>,
+}
+
+impl ModelBatch {
+    pub(super) const fn is_listed(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// The parts that it draws.
+    pub(super) fn each(&self) -> impl Iterator<Item = u32> {
+        std::iter::once(self.drawn).chain(self.others.iter().copied())
+    }
+
+    /// Its first index and how many it has.
+    pub(super) fn range(&self, all: &[Drawn]) -> (u32, u32) {
+        let drawn = &all[self.drawn as usize];
+        (drawn.first_index, drawn.indices)
+    }
+}
+
+/// What batches are drawn from.
+#[derive(Clone, Copy)]
+pub(super) struct From<'a> {
+    pub placements: &'a wgpu::Buffer,
+    /// For batches with a gate.
+    pub lists: Option<Lists<'a>>,
+    /// Only what was wrongly left out of the pass before.
+    pub revealed: bool,
 }
 
 pub(super) struct Models {
@@ -537,18 +593,33 @@ pub(super) fn halves([r, g, b]: Vec3, w: f32) -> [u16; 4] {
     [r, g, b, w].map(|v| half(v.max(0.0)))
 }
 
+/// Puts what tells a thing from others like it where the wind would be: a whole number below zero, as far
+/// as half floats have all of them.
+fn told(mut glow: [u16; 4], chance: u32) -> [u16; 4] {
+    if chance != 0 {
+        glow[3] = half(-((chance.wrapping_mul(0x9e37_79b1) >> 21) as f32) - 1.0);
+    }
+    glow
+}
+
 impl ModelBatch {
     /// Copies of one of the parts in a list.
     pub(super) const fn new(drawn: u32, instances: Range<u32>) -> Self {
         Self {
             drawn,
+            others: Vec::new(),
             list: None,
+            gate: None,
             instances,
         }
     }
 }
 
 impl Drawn {
+    pub(super) fn triangles(&self) -> u64 {
+        u64::from(self.indices / 3)
+    }
+
     pub(super) const fn slot(&self) -> u32 {
         self.slot
     }
@@ -883,6 +954,23 @@ impl Models {
         out
     }
 
+    /// The placed models that bend, for what they keep bounced light from.
+    pub(super) fn figures(&self, view: &View, placed: &[Placed]) -> Figures {
+        let standing = placed.iter().filter(|p| p.visible).filter_map(|p| {
+            let model = self.get(p.model)?;
+            let joints = match p.joints.is_empty() {
+                true => &model.rest,
+                false => p.joints,
+            };
+            Some(Standing {
+                rods: &model.rods,
+                transform: &p.transform,
+                joints,
+            })
+        });
+        Figures::around(view, standing)
+    }
+
     /// What bounced light meets of a model.
     pub(super) fn traced(&self, model: ModelId) -> impl Iterator<Item = &Arc<Shape>> {
         let body = self.get(model).and_then(|model| model.traced.as_ref());
@@ -926,7 +1014,7 @@ impl Models {
                 };
                 known.insert(p.key, now);
             }
-            let into = (Some(sight), &mut parts, &mut solids);
+            let into = (Fineness::Seen(sight), &mut parts, &mut solids);
             self.shape(ctx, (of, p), (posed, moved), into);
         }
         if let Some(last) = &mut self.known {
@@ -962,21 +1050,28 @@ impl Models {
     pub(super) fn plain_shape(
         &mut self,
         ctx: &GpuContext,
-        p: &Placed,
+        (p, version): (&Placed, Option<usize>),
         parts: &mut Vec<Drawn>,
         solids: &mut Vec<Drawn>,
     ) {
         let posed = self.pose(ctx, p);
-        self.shape(ctx, (0, p), (posed, None), (None, parts, solids));
+        let fineness = version.map_or(Fineness::Whole, Fineness::Version);
+        self.shape(ctx, (0, p), (posed, None), (fineness, parts, solids));
     }
 
-    /// Adds what one of them is made of. It is as fine as it can be without `sight`.
+    /// How far each simpler version of a model strays from it, in its own units.
+    pub(super) fn strays(&self, id: ModelId) -> Vec<f32> {
+        let model = self.get(id);
+        model.map_or(Vec::new(), |m| m.levels.iter().map(|l| l.error).collect())
+    }
+
+    /// Adds what one of them is made of.
     fn shape(
         &mut self,
         ctx: &GpuContext,
         (of, p): (u32, &Placed),
         (posed, moved): (Option<u32>, Option<Moved>),
-        (sight, parts, solids): (Option<&Sight>, &mut Vec<Drawn>, &mut Vec<Drawn>),
+        (fineness, parts, solids): (Fineness, &mut Vec<Drawn>, &mut Vec<Drawn>),
     ) {
         let version = posed.map_or(0, |i| self.posed[i as usize].version);
         let slot = self.slots.get(p.model.slot as usize);
@@ -1003,8 +1098,15 @@ impl Models {
         });
         parts.extend(all.flatten());
         // Nodes that move points count on having all of them.
+        let sight = match fineness {
+            Fineness::Seen(sight) => Some(sight),
+            _ => None,
+        };
         let sight = sight.filter(|_| worn.iter().flatten().all(|worn| worn.reach == 0.0));
-        let level = model.level(p, &parts[first..], sight);
+        let level = match fineness {
+            Fineness::Version(i) => model.levels.get(i),
+            _ => model.level(p, &parts[first..], sight),
+        };
         let fine = sight.is_some_and(|sight| model.varies(p, &parts[first..], level, sight));
         for part in &mut parts[first..] {
             part.simplify(level, 1);
@@ -1219,6 +1321,7 @@ impl Models {
                         && same(&all[last.drawn as usize]) == same(drawn) =>
                 {
                     last.instances.end = at + 1;
+                    last.others.push(i);
                 }
                 _ => {
                     self.loader
@@ -1226,7 +1329,9 @@ impl Models {
                         .need(device, layouts, stage, drawn.key);
                     out.push(ModelBatch {
                         drawn: i,
+                        others: Vec::new(),
                         list,
+                        gate: None,
                         instances: at..at + 1,
                     });
                 }
@@ -1285,11 +1390,19 @@ impl Models {
         stage: Stage,
         all: &[Drawn],
         batches: &[ModelBatch],
-        placements: &wgpu::Buffer,
+        from: From,
     ) {
+        let From {
+            placements,
+            lists,
+            revealed,
+        } = from;
         pass.set_vertex_buffer(3, placements.slice(..));
         let mut last = None;
         for b in batches {
+            if revealed && b.list.is_none() && b.gate.is_none() {
+                continue;
+            }
             let d = &all[b.drawn as usize];
             let Some(model) = &self.slots[d.slot as usize].model else {
                 continue;
@@ -1335,9 +1448,21 @@ impl Models {
                 // Not every card can begin with another instance than the first here.
                 let own = u64::from(b.instances.start) * size_of::<Placement>() as u64;
                 pass.set_vertex_buffer(3, placements.slice(own..));
-                self.pieces.draw(pass, list);
+                self.pieces.draw(pass, list, revealed);
                 pass.set_vertex_buffer(3, placements.slice(..));
                 last = None;
+                continue;
+            }
+            if let (Some(gate), Some(lists)) = (b.gate, lists) {
+                let (mut list, mut first) = (gate.list, gate.first);
+                if revealed {
+                    list += lists.revealed.list;
+                    first += lists.revealed.first;
+                }
+                let first = u64::from(first) * size_of::<Placement>() as u64;
+                pass.set_vertex_buffer(3, lists.shown.slice(first..));
+                pass.draw_indexed_indirect(lists.lists, u64::from(list) * LIST_BYTES);
+                pass.set_vertex_buffer(3, placements.slice(..));
                 continue;
             }
             let indices = d.first_index..d.first_index + d.indices;
@@ -1448,7 +1573,7 @@ impl Models {
                 self.graphs.set(pass, Stage::Moved, dress);
             }
             if let Some(list) = b.list {
-                self.pieces.draw(pass, list);
+                self.pieces.draw(pass, list, false);
                 continue;
             }
             pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1464,10 +1589,11 @@ impl Models {
         sight: &Sight,
         parts: &[Drawn],
         views: &[Sought],
+        hiding: (&wgpu::Buffer, bool),
     ) {
         let slots = &self.slots;
         let find = |slot: u32| slots[slot as usize].model.as_ref()?.fine.as_ref();
-        self.pieces.plan(ctx, sight, parts, views, find);
+        self.pieces.plan(ctx, sight, parts, views, hiding, find);
     }
 
     /// Has the lists written.
@@ -1476,8 +1602,19 @@ impl Models {
         self.pieces.run(encoder, stamps, find);
     }
 
+    /// Has what the last picture hides and this one does not added to them.
+    pub(super) fn reveal(&self, encoder: &mut wgpu::CommandEncoder, stamps: Stamps) {
+        let find = |slot: u32| self.slots[slot as usize].model.as_ref()?.fine.as_ref();
+        self.pieces.reveal(encoder, stamps, find);
+    }
+
     pub(super) fn submitted(&self) {
         self.pieces.submitted();
+    }
+
+    /// How many of the last picture were hidden, as far as is known.
+    pub(super) const fn hidden(&self) -> u64 {
+        self.pieces.hidden
     }
 
     /// How many triangles the last picture had from the lists, as far as is known.
@@ -1574,6 +1711,15 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
 
     let leaf = m.diffuse_transmission.filter(|l| l.factor > 0.0);
     need(feature::LEAF, leaf.is_some());
+    let maps = maps_of(m);
+    // What light does to it makes no difference to one without any.
+    let lit = |map: usize| maps[map].is_some() && !m.unlit;
+    need(feature::METAL_ROUGH, lit(1));
+    need(feature::OCCLUSION, lit(3) && m.occlusion_strength > 0.0);
+    let glows = m.emissive_strength > 0.0 && m.emissive_factor.iter().any(|c| *c > 0.0);
+    need(feature::EMISSIVE, maps[4].is_some() && glows);
+    need(feature::SPECULAR, lit(5));
+    need(feature::SPECULAR_COLOR, lit(6));
 
     // An index of zero stands for a mirror, whatever the angle.
     let head_on = if m.ior == 0.0 {
@@ -1592,7 +1738,7 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
     } else {
         0.0
     };
-    let mut out: PackedFinish = [[0.0; 4]; 49];
+    let mut out: PackedFinish = [[0.0; 4]; 50];
     out[..11].copy_from_slice(&[
         m.base_color_factor,
         with(
@@ -1636,12 +1782,12 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
             leaf.map_or(0.0, |l| l.factor),
         ),
     ]);
-    for (i, map) in maps_of(m).iter().enumerate() {
+    for (i, map) in maps.iter().enumerate() {
         let t = map.map(|m| m.transform).unwrap_or_default();
         let (s, c) = t.rotation.sin_cos();
         let second = f32::from(u8::from(map.is_some_and(|m| m.tex_coord == 1)));
-        out[11 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
-        out[12 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
+        out[12 + i * 2] = [c * t.scale[0], s * t.scale[1], t.offset[0], second];
+        out[13 + i * 2] = [-s * t.scale[0], c * t.scale[1], t.offset[1], 0.0];
     }
     (out, features)
 }
@@ -1649,6 +1795,7 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scene::gltf::{GlbTextureInfo, GlbTextureTransform};
 
     #[test]
     fn joined_spheres_hold_both() {
@@ -1673,5 +1820,25 @@ mod tests {
             ..GlbMaterial::default()
         };
         assert_eq!(pack_finish(&glass, false).1, feature::THROUGH);
+        // Only maps that make a difference have to be read.
+        let map = Some(GlbTextureInfo {
+            index: 0,
+            tex_coord: 0,
+            transform: GlbTextureTransform::default(),
+        });
+        let mapped = GlbMaterial {
+            metallic_roughness_texture: map,
+            emissive_texture: map,
+            emissive_factor: [0.0; 3],
+            ..GlbMaterial::default()
+        };
+        assert_eq!(pack_finish(&mapped, false).1, feature::METAL_ROUGH);
+        let lit = GlbMaterial {
+            emissive_factor: [0.5; 3],
+            unlit: true,
+            ..mapped
+        };
+        let features = pack_finish(&lit, false).1;
+        assert_eq!(features, feature::UNLIT | feature::EMISSIVE);
     }
 }

@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
+use live_link::level_document::Camera;
 use mlua::{Error, Table, UserDataFields, UserDataMethods, UserDataRegistry, Value, Vector};
 
 use crate::api::{EntityRef, Library, Options, fail, finite, vec3, vector};
@@ -28,6 +29,16 @@ pub struct LightNow {
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: Option<f32>,
+}
+
+/// What to change about a camera. What is `None` stays as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraChange {
+    /// Upright field of view in degrees.
+    pub fov: Option<f32>,
+    /// How many metres away things are sharp. All are at zero.
+    pub focus: Option<f32>,
+    pub stop: Option<f32>,
 }
 
 /// What to change about an effect. What is `None` stays as it is.
@@ -71,6 +82,7 @@ pub enum Look {
     /// Whether it is seen, with all that hangs on it.
     Visible(bool),
     Light(Option<LightChange>),
+    Camera(Option<CameraChange>),
     /// The colours of its model are multiplied by this.
     Tint(Coloring),
     /// Light that the surface of its model gives off, besides what its materials do.
@@ -97,6 +109,8 @@ pub trait LookHost {
     fn is_visible(&self, entity: EntityId) -> Result<bool, String>;
     /// `None` if it has no light.
     fn light(&self, entity: EntityId) -> Result<Option<LightNow>, String>;
+    /// Its camera as it is now. `None` if it has none.
+    fn camera(&self, entity: EntityId) -> Result<Option<Camera>, String>;
     /// Changes an effect that [`crate::GameHost::play_effect`] started. One that is over is no
     /// mistake.
     fn change_effect(&mut self, handle: u64, change: EffectChange, everyone: bool);
@@ -218,6 +232,36 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         table.raw_set("color", vector(Vec3::from_array(light.color)))?;
         table.raw_set("intensity", light.intensity)?;
         table.raw_set("range", light.range)?;
+        Ok(Some(table))
+    });
+    let s = shared.clone();
+    r.add_method("set_camera", move |_, this, change: Option<Table>| {
+        let change = match change {
+            None => None,
+            Some(table) => {
+                let options = Options::new(Some(table), &["fov", "focus", "stop"])?;
+                let within = |key: &str, least: f32, most: f32| {
+                    let value = positive(&options, key)?;
+                    Ok::<_, Error>(value.map(|value| value.clamp(least, most)))
+                };
+                Some(CameraChange {
+                    fov: within("fov", 1.0, 179.0)?,
+                    focus: positive(&options, "focus")?,
+                    stop: within("stop", *Camera::STOPS.start(), *Camera::STOPS.end())?,
+                })
+            }
+        };
+        set(&s, "entity:set_camera", this.0, Look::Camera(change))
+    });
+    let s = shared.clone();
+    r.add_method("camera", move |lua, this, ()| {
+        let Some(camera) = looks(&s, |looks| looks.camera(this.0))? else {
+            return Ok(None);
+        };
+        let table = lua.create_table()?;
+        table.raw_set("fov", camera.fov)?;
+        table.raw_set("focus", camera.focus.unwrap_or(0.0))?;
+        table.raw_set("stop", camera.stop)?;
         Ok(Some(table))
     });
     let s = shared.clone();

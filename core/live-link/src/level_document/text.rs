@@ -14,12 +14,12 @@ use super::paths::part;
 use super::scene::role;
 use super::{
     Air, Animation, Asset, AssetKind, Body, BreakPattern, Breakable, Camera, Clearing, Collider,
-    ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Fog, GroundLayer,
-    Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind, Look,
-    MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Mist,
-    Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab, PrefabInstance,
-    PrefabNode, Ragdoll, ReverbShape, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
-    Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings,
+    ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Finish, FinishZone,
+    Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
+    LightKind, Look, MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE,
+    MAX_PLANTS, Mist, Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab,
+    PrefabInstance, PrefabNode, Ragdoll, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
+    Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings, ZoneShape,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -139,6 +139,9 @@ impl Writer {
                 numbers(&light.color),
                 number(light.intensity)
             );
+            if light.size != Light::SIZE {
+                let _ = write!(line, " size {}", number(light.size));
+            }
             line.push_str(if light.shadows { " shadows" } else { "" });
             self.line(&line);
         }
@@ -188,10 +191,7 @@ impl Writer {
             self.line(&line);
         }
         if let Some(reverb) = &c.reverb {
-            let mut line = match reverb.shape {
-                ReverbShape::Sphere { radius } => format!("reverb sphere {}", number(radius)),
-                ReverbShape::Box(size) => format!("reverb box {}", numbers(&size)),
-            };
+            let mut line = format!("reverb {}", zone_words(reverb.shape));
             let _ = write!(
                 line,
                 " decay {} damping {} wet {} send {} fade {} priority {}",
@@ -204,6 +204,17 @@ impl Writer {
             );
             self.line(&line);
         }
+        if let Some(zone) = &c.finish {
+            let mut line = format!("finish {}", zone_words(zone.shape));
+            let _ = write!(
+                line,
+                " fade {} priority {}",
+                number(zone.fade),
+                zone.priority
+            );
+            finish_words(zone.finish, &mut line);
+            self.line(&line);
+        }
         if let Some(camera) = &c.camera {
             let mut line = format!(
                 "camera fov {} near {} far {}",
@@ -211,6 +222,16 @@ impl Writer {
                 number(camera.near),
                 number(camera.far)
             );
+            let usual = Camera::default();
+            if let Some(focus) = camera.focus {
+                line += &format!(" focus {}", number(focus));
+            }
+            if camera.stop != usual.stop {
+                line += &format!(" stop {}", number(camera.stop));
+            }
+            if camera.blades != usual.blades {
+                line += &format!(" blades {}", camera.blades);
+            }
             line.push_str(if camera.active { " active" } else { "" });
             self.line(&line);
         }
@@ -402,6 +423,15 @@ impl Writer {
         self.line(&line);
     }
 
+    fn finish(&mut self, world: &WorldSettings) {
+        let mut line = "finish".to_owned();
+        if let Some(name) = &world.color_table {
+            line += &format!(" colors {name}");
+        }
+        finish_words(world.finish, &mut line);
+        self.line(&line);
+    }
+
     fn world(&mut self, world: &WorldSettings) {
         self.start("world");
         self.line(&format!("size {}", numbers(&world.size)));
@@ -460,6 +490,9 @@ impl Writer {
         }
         if world.look != Look::default() {
             self.look(&world.look);
+        }
+        if world.finish != Finish::default() || world.color_table.is_some() {
+            self.finish(world);
         }
         if let Some(parts) = &world.parts {
             let far = match parts.far > 0.0 {
@@ -991,6 +1024,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                 kind,
                 color: [1.0; 3],
                 intensity: 1.0,
+                size: Light::SIZE,
                 shadows: false,
             };
             if line.take("color") {
@@ -998,6 +1032,9 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
             if line.take("intensity") {
                 light.intensity = line.parse("an intensity")?;
+            }
+            if light.kind != LightKind::Directional && line.take("size") {
+                light.size = line.parse("a size")?;
             }
             light.shadows = line.take("shadows");
             c.light = Some(light);
@@ -1058,18 +1095,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             c.sound = Some(sound);
         }
         "reverb" => {
-            let shape = match line.word("a reverb shape")? {
-                "sphere" => ReverbShape::Sphere {
-                    radius: line.parse("a radius")?,
-                },
-                "box" => ReverbShape::Box(line.floats("a box size")?),
-                other => {
-                    return Err(line.error(format!(
-                        "`{}` is not a reverb shape (sphere or box)",
-                        other.escape_debug()
-                    )));
-                }
-            };
+            let shape = zone_shape(line)?;
             let mut reverb = ReverbZone {
                 shape,
                 ..ReverbZone::default()
@@ -1090,13 +1116,22 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
             c.reverb = Some(reverb);
         }
-        "camera" => {
-            let mut camera = Camera {
-                fov: 60.0,
-                near: 0.1,
-                far: 1000.0,
-                active: false,
+        "finish" => {
+            let mut zone = FinishZone {
+                shape: zone_shape(line)?,
+                ..FinishZone::default()
             };
+            if line.take("fade") {
+                zone.fade = line.parse("a fade")?;
+            }
+            if line.take("priority") {
+                zone.priority = line.parse("a priority")?;
+            }
+            take_finish(line, &mut zone.finish)?;
+            c.finish = Some(zone);
+        }
+        "camera" => {
+            let mut camera = Camera::default();
             for (word, slot) in [
                 ("fov", &mut camera.fov),
                 ("near", &mut camera.near),
@@ -1105,6 +1140,15 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                 if line.take(word) {
                     *slot = line.parse(word)?;
                 }
+            }
+            if line.take("focus") {
+                camera.focus = Some(line.parse("a distance")?);
+            }
+            if line.take("stop") {
+                camera.stop = line.parse("a stop")?;
+            }
+            if line.take("blades") {
+                camera.blades = line.parse("a number of blades")?;
             }
             camera.active = line.take("active");
             c.camera = Some(camera);
@@ -1619,6 +1663,14 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             }
             world.look = look;
         }
+        "finish" => {
+            let mut finish = Finish::default();
+            if line.take("colors") {
+                world.color_table = Some(line.name("a color table")?);
+            }
+            take_finish(line, &mut finish)?;
+            world.finish = finish;
+        }
         "mist" => {
             let mut mist = Mist {
                 density: line.parse("a density")?,
@@ -2061,4 +2113,56 @@ impl LevelDocument {
         reader.doc.validate()?;
         Ok(reader.doc)
     }
+}
+
+/// The shape of a zone as it stands in a level.
+fn zone_words(shape: ZoneShape) -> String {
+    match shape {
+        ZoneShape::Sphere { radius } => format!("sphere {}", number(radius)),
+        ZoneShape::Box(size) => format!("box {}", numbers(&size)),
+    }
+}
+
+fn zone_shape(line: &mut Line<'_>) -> Read<ZoneShape> {
+    Ok(match line.word("the shape of a zone")? {
+        "sphere" => ZoneShape::Sphere {
+            radius: line.parse("a radius")?,
+        },
+        "box" => ZoneShape::Box(line.floats("a box size")?),
+        other => {
+            return Err(line.error(format!(
+                "`{}` is not the shape of a zone (sphere or box)",
+                other.escape_debug()
+            )));
+        }
+    })
+}
+
+/// Adds what is not as usual.
+fn finish_words(mut finish: Finish, line: &mut String) {
+    let mut usual = Finish::default();
+    for ((name, value, _), (_, usual, _)) in finish.numbers().into_iter().zip(usual.numbers()) {
+        if value != usual {
+            *line += &format!(" {name} {}", number(*value));
+        }
+    }
+    for ((name, color), (_, usual)) in finish.colors().into_iter().zip(usual.colors()) {
+        if color != usual {
+            *line += &format!(" {name} {}", numbers(color));
+        }
+    }
+}
+
+fn take_finish(line: &mut Line<'_>, finish: &mut Finish) -> Read<()> {
+    for (name, slot, _) in finish.numbers() {
+        if line.take(name) {
+            *slot = line.parse("a number")?;
+        }
+    }
+    for (name, slot) in finish.colors() {
+        if line.take(name) {
+            *slot = line.floats("a colour")?;
+        }
+    }
+    Ok(())
 }

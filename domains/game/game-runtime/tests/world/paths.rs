@@ -96,6 +96,38 @@ fn a_road_shapes_the_ground_and_lies_on_it() {
     assert_eq!(mix.shares[..2], [255, 0]);
 }
 
+/// The second coordinates of a road are metres, and go on from one piece to the next, so that stones do too.
+#[test]
+fn roads_have_coordinates_in_metres() {
+    let folder = Folder::new("paths-metres");
+    let path = level(&folder, &[], &format!("{HIGHWAY}  road free\n"));
+    let loaded = loaded(&path);
+    let mut spans = Vec::new();
+    // Models that no file has. The level also has one from a file.
+    for (name, model) in loaded
+        .models
+        .iter()
+        .filter(|(name, _)| name.starts_with('('))
+    {
+        let parts = model.document.meshes.iter().flat_map(|m| &m.primitives);
+        let at: Vec<[f32; 2]> = parts.flat_map(|p| p.texcoords_1.clone()).collect();
+        assert!(!at.is_empty(), "{name}");
+        // Six metres wide, and as thick as roads are on both sides of that.
+        let wide = at.iter().map(|[u, _]| u.abs()).fold(0.0, f32::max);
+        assert!((3.0..4.0).contains(&wide), "{wide}");
+        let far = at.iter().map(|[_, v]| -v);
+        let ends = far.fold([f32::MAX, f32::MIN], |[l, h], v| [l.min(v), h.max(v)]);
+        spans.push(ends);
+    }
+    spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert!(spans.len() > 1, "{spans:?}");
+    for pair in spans.windows(2) {
+        assert!((pair[0][1] - pair[1][0]).abs() < 0.01, "{spans:?}");
+    }
+    let (first, last) = (spans[0][0], spans[spans.len() - 1][1]);
+    assert!(first.abs() < 1.0 && (last - 90.0).abs() < 1.0, "{spans:?}");
+}
+
 /// Nowhere does the ground look out of a road that follows it, and nowhere is that far above.
 #[test]
 fn a_road_that_follows_the_ground_covers_it() {

@@ -160,7 +160,7 @@ pub(super) fn layout(
 
 impl Layouts {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        use wgpu::TextureViewDimension::{Cube, D2, D2Array, D3};
+        use wgpu::TextureViewDimension::{Cube, CubeArray, D2, D2Array, D3};
         let uniform = wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -253,6 +253,9 @@ impl Layouts {
                     image(D2Array),
                     image(D2Array),
                     image(D2),
+                    image(CubeArray),
+                    texture(float(false), D2, false),
+                    image(D2),
                     image(D2),
                     image(D2),
                 ],
@@ -277,8 +280,11 @@ impl Layouts {
                 self::layout(device, "nearest", wgpu::ShaderStages::COMPUTE, &types)
             },
             occlusion: {
-                let types = [uniform, texture(float(false), D2, false), storage, storage];
-                layout("occlusion", &types)
+                let distances = texture(float(false), D2, false);
+                layout(
+                    "occlusion",
+                    &[uniform, distances, storage, storage, uniform],
+                )
             },
             blur: layout("blur", &[image(D2)]),
             resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
@@ -294,6 +300,7 @@ impl Layouts {
                     filtering,
                     storage,
                     image(D3),
+                    texture(float(false), D3, false),
                 ],
             ),
             finish: layout("finish", &finish),
@@ -499,7 +506,25 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 41] = [
+pub(super) const SHADERS: [(&str, &str); 46] = [
+    (
+        "shutter",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "fullscreen.wgsl",
+            "shutter.wgsl"
+        ),
+    ),
+    (
+        "focus",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "fullscreen.wgsl",
+            "focus.wgsl"
+        ),
+    ),
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -518,6 +543,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -533,6 +559,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -551,6 +578,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -598,6 +626,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -619,6 +648,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -640,6 +670,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -655,6 +686,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -711,6 +743,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "globals.wgsl",
             "land.wgsl",
             "depth_grid.wgsl",
+            "cast.wgsl",
             "land_depth.wgsl"
         ),
     ),
@@ -719,11 +752,12 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
         wgsl!(
             "globals.wgsl",
             "wide.wgsl",
+            "cast.wgsl",
             "land_depth.wgsl",
             "depth_wide.wgsl"
         ),
     ),
-    ("shadow", wgsl!("shadow.wgsl")),
+    ("shadow", wgsl!("cast.wgsl", "shadow.wgsl")),
     (
         "distance",
         wgsl!(
@@ -740,6 +774,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "lens.wgsl",
             "fullscreen.wgsl",
             "lamps.wgsl",
+            "figures.wgsl",
             "occlusion.wgsl"
         ),
     ),
@@ -784,6 +819,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -805,10 +841,12 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "lens.wgsl",
             "material.wgsl",
             "sway.wgsl",
+            "cast.wgsl",
             "cutout.wgsl"
         ),
     ),
-    ("pieces", wgsl!("pieces.wgsl")),
+    ("pieces", wgsl!("behind.wgsl", "pieces.wgsl")),
+    ("hidden", wgsl!("behind.wgsl", "hidden.wgsl")),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
         "surroundings",
@@ -826,6 +864,7 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -834,6 +873,24 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "trace.wgsl"
         ),
     ),
+    (
+        "outlook find",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "outlooks.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "rays.wgsl",
+            "trace.wgsl",
+            "outlook_find.wgsl"
+        ),
+    ),
+    ("outlook keep", wgsl!("outlook_keep.wgsl")),
     ("sky", wgsl!("sky.wgsl")),
     (
         "clouds",
@@ -847,10 +904,12 @@ pub(super) const SHADERS: [(&str, &str); 41] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
             "mirrors.wgsl",
+            "figures.wgsl",
             "nearby.wgsl"
         ),
     ),
@@ -871,7 +930,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                     "relief.wgsl",
                     "graph.wgsl"
                 ),
-                wgsl!("way.wgsl", "graph_depth.wgsl"),
+                wgsl!("way.wgsl", "cast.wgsl", "graph_depth.wgsl"),
             ]
         };
     }
@@ -883,6 +942,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                 "air.wgsl",
                 "lens.wgsl",
                 "probes.wgsl",
+                "outlooks.wgsl",
                 "cloud_map.wgsl",
                 "lamps.wgsl",
                 "light.wgsl",
@@ -902,7 +962,8 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
 }
 
 /// The modules that read or draw to what the scene pass does.
-const SAMPLED: [&str; 9] = [
+const SAMPLED: [&str; 10] = [
+    "focus",
     "water",
     "scene",
     "cutout",
@@ -914,7 +975,7 @@ const SAMPLED: [&str; 9] = [
     "resolve",
 ];
 
-fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
+pub(super) fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(name),
         source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
@@ -930,7 +991,12 @@ pub(super) fn source(sampling: Sampling, name: &str) -> String {
         Sampling::Four => wgsl!("samples.wgsl"),
         Sampling::One => wgsl!("single.wgsl"),
     };
-    [first, text].concat()
+    // The ground walks through its surfaces as materials of nodes do.
+    let walk = match name {
+        "ground" | "wide ground" => materials::walk("layer", "i: i32, ", "i, ", "layer_high"),
+        _ => String::new(),
+    };
+    [first, text, &walk].concat()
 }
 
 // Depth is reversed: one at the near plane, zero at infinity.

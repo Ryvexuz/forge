@@ -9,6 +9,7 @@
 pub mod character;
 pub mod format;
 pub mod gltf;
+pub mod gltf_packed;
 pub mod gltf_write;
 pub mod hierarchy;
 pub mod instance;

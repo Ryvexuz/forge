@@ -257,6 +257,46 @@ fn water_mirrors_the_sky_and_what_stands_in_it() {
 }
 
 #[test]
+fn water_mirrors_what_is_above_the_picture() {
+    let _gpu = serial();
+    // A wall behind the lake that the picture is too low to show. What it should look like is in a picture that
+    // goes further up.
+    let mut world = beach();
+    let wall = Instance::at(1, 1, [0.0, 8.0, -14.0]).scaled([9.0, 9.0, 0.5]);
+    world.instances.push(wall);
+    let mut scene = capture(&world);
+    let lakes = [lake(12.0, 0.0)];
+    let env = Environment {
+        bounce: 1.0,
+        mirrors: 1.0,
+        ..uniform(0.2)
+    };
+    let eye = [0.0, 2.0, 6.0];
+    let low = Camera::look_at(eye, [0.0, -1.2, -4.0], 0.5);
+    let high = Camera { fov_y: 1.9, ..low };
+    let mut red = |camera: Camera, outlooks: u32, rows: std::ops::Range<u32>| {
+        scene.renderer_mut().set_quality(Quality {
+            outlooks,
+            ..Quality::HIGH
+        });
+        let frame = with(&lakes, camera, env);
+        for _ in 0..200 {
+            shot(&mut scene, &frame);
+        }
+        let [r, g, _] = mean(&shot(&mut scene, &frame), 310..330, rows);
+        r - g
+    };
+    // The same part of the water in both: a little above the middle of the picture.
+    let at = 180.0 - 100.0 * 0.25_f32.tan() / 0.95_f32.tan();
+    let without = red(low, 0, 75..85);
+    let with = red(low, 48, 75..85);
+    let truth = red(high, 0, at as u32 - 1..at as u32 + 1);
+    println!("{without} without outlooks, {with} with, {truth} where the picture shows the wall");
+    assert!(truth > 20.0 && without < 0.4 * truth, "{without} {truth}");
+    assert!((with - truth).abs() < 0.3 * truth, "{with} {truth}");
+}
+
+#[test]
 fn what_stands_in_front_of_water_is_not_smeared_into_it() {
     let _gpu = serial();
     let mut world = beach();

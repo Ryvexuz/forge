@@ -1,7 +1,7 @@
 // Bounced light: probes on three grids around the eye, each three times as wide as the one before.
 // Needs the globals as `g` and the sampler `clamped`. bounce/mod.rs has the same sizes.
-@group(0) @binding(18) var probe_light: texture_2d_array<f32>;  // as a white surface reflects it; w: 1 for a probe
-                                                                // that knows its surroundings
+@group(0) @binding(18) var probe_light: texture_2d_array<f32>;  // as a white surface reflects it, over `sloped`; w: 1
+                                                                // for a probe that knows its surroundings
 @group(0) @binding(19) var probe_reach: texture_2d_array<f32>;  // how far things are, and its square, in cells
 
 @group(0) @binding(20) var probe_lean: texture_2d_array<f32>;   // a texel for each: how its brightness grows along
@@ -27,6 +27,12 @@ fn unfolded(dir: vec3<f32>) -> vec2<f32> {
 fn probe_square(cell: vec3<i32>) -> vec2<f32> {
     let slot = cell & (PROBE_CELLS - 1);
     return vec2<f32>(f32(slot.y * PROBE_CELLS.x + slot.x), f32(slot.z));
+}
+
+// How bright a probe is toward `dir` for how it leans. Its texels are far apart, and blending them would level what
+// is brightest and darkest between them. So they only say how much each differs from this. keep.wgsl has the same.
+fn sloped(lean: vec4<f32>, dir: vec3<f32>) -> f32 {
+    return max(1.0 + dot(lean.xyz, dir) / max(lean.w, 1e-9), 0.25);
 }
 
 struct Probed {
@@ -80,9 +86,10 @@ fn probe_grid(i: i32, at: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, lift: vec3
             weight = weight * weight * weight * 25.0;
         }
         weight = weight * (share + 1e-4) * light.a;
+        let grows = textureLoad(probe_lean, vec2<i32>(square), i, 0);
         // Roots blend as evenly as the eye sees.
-        sum = sum + sqrt(light.rgb) * weight;
-        lean = lean + weight * textureLoad(probe_lean, vec2<i32>(square), i, 0);
+        sum = sum + sqrt(light.rgb * sloped(grows, dir)) * weight;
+        lean = lean + weight * grows;
         total = total + weight;
     }
     let root = sum / max(total, 1e-9);

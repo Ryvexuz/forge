@@ -25,6 +25,7 @@ use egui_wgpu::{Renderer, RendererOptions};
 use gpu::{GpuContext, wgpu};
 
 use crate::output::{FrameData, Output, Tessellated};
+use crate::software::Image;
 
 pub use egui_wgpu::{
     Callback as PaintCallback, CallbackResources, CallbackTrait, ScreenDescriptor,
@@ -191,6 +192,75 @@ impl GpuOutput {
         };
         let Ok(()) = frame.draw(&mut pass, size);
         pass.buffers
+    }
+
+    /// For pictures without a window, on the device that the rest of the program uses.
+    pub fn without_window() -> Result<Self, String> {
+        let ctx = gpu::shared_context().map_err(|e| e.to_string())?;
+        Ok(Self::new(ctx, wgpu::TextureFormat::Rgba8Unorm))
+    }
+
+    /// Draws a frame into an image, and waits until it is there. Only for [`Self::without_window`],
+    /// or another output with that format.
+    pub fn image(&mut self, frame: Tessellated, size: [u32; 2]) -> Result<Image, String> {
+        let ctx = self.ctx.clone();
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image of the interface"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        let view = target.create_view(&Default::default());
+        let first = self.draw(frame, &mut encoder, &view, size, Some(Color32::BLACK));
+        let row = (size[0] * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("image of the interface"),
+            size: u64::from(row) * u64::from(size[1]),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        (ctx.queue).submit(first.into_iter().chain([encoder.finish()]));
+        let (say, said) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+            // It is only gone if waiting below failed.
+            let _ = say.send(result);
+        });
+        let waited = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+        waited.map_err(|e| e.to_string())?;
+        let mapped = said.recv().map_err(|e| e.to_string())?;
+        mapped.map_err(|e| e.to_string())?;
+        let data = buffer.get_mapped_range(..).map_err(|e| e.to_string())?;
+        let pixels = data
+            .chunks(row as usize)
+            .flat_map(|line| line[..size[0] as usize * 4].as_chunks::<4>().0)
+            .map(|&[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a))
+            .collect();
+        Ok(Image {
+            width: size[0] as usize,
+            height: size[1] as usize,
+            pixels,
+        })
     }
 
     /// Takes over a frame's textures when there is nothing to draw it into.

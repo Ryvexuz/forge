@@ -145,6 +145,9 @@ pub struct WorldSettings {
     pub fog: Option<Fog>,
     pub mist: Option<Mist>,
     pub look: Look,
+    pub finish: Finish,
+    /// The asset with the colours of [`Finish::table`].
+    pub color_table: Option<String>,
     /// `None` keeps the whole level loaded.
     pub parts: Option<Parts>,
     /// Groups of entities that scripts switch on and off, and whether they are on at the start.
@@ -199,6 +202,8 @@ impl Default for WorldSettings {
             fog: None,
             mist: None,
             look: Look::default(),
+            finish: Finish::default(),
+            color_table: None,
             parts: None,
             layers: BTreeMap::new(),
             remember: false,
@@ -345,6 +350,99 @@ impl Default for Look {
             stops: [-3.0, 2.0],
             even: [0.0; 2],
         }
+    }
+}
+
+/// What is done to a picture at the end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Finish {
+    pub exposure: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    /// How far bright light spills over what is beside it.
+    pub bloom: f32,
+    /// How much darker corners are.
+    pub vignette: f32,
+    /// From -1 for cold to 1 for warm.
+    pub warmth: f32,
+    /// From -1 for green to 1 for pink.
+    pub tint: f32,
+    /// How far colours go to those that the color table of the level has for them.
+    pub table: f32,
+    /// As on film.
+    pub grain: f32,
+    /// How far colours come apart towards the corners, as in a simple lens.
+    pub fringe: f32,
+    /// For how much of the time between two pictures the shutter of the camera is open. What moves in that
+    /// time is blurred.
+    pub shutter: f32,
+    /// What the light of dark parts of the picture, of those in the middle and of bright ones is multiplied by.
+    pub dark: [f32; 3],
+    pub middle: [f32; 3],
+    pub bright: [f32; 3],
+}
+
+impl Default for Finish {
+    fn default() -> Self {
+        Self {
+            exposure: 1.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            bloom: 0.05,
+            vignette: 0.0,
+            warmth: 0.0,
+            tint: 0.0,
+            table: 1.0,
+            grain: 0.0,
+            fringe: 0.0,
+            shutter: 0.0,
+            dark: [1.0; 3],
+            middle: [1.0; 3],
+            bright: [1.0; 3],
+        }
+    }
+}
+
+impl Finish {
+    /// All single numbers with their names and the least and most that they can be.
+    pub fn numbers(&mut self) -> [(&'static str, &mut f32, [f32; 2]); 11] {
+        [
+            ("exposure", &mut self.exposure, [0.0, 16.0]),
+            ("saturation", &mut self.saturation, [0.0, 4.0]),
+            ("contrast", &mut self.contrast, [0.0, 4.0]),
+            ("bloom", &mut self.bloom, [0.0, 1.0]),
+            ("vignette", &mut self.vignette, [0.0, 1.0]),
+            ("warmth", &mut self.warmth, [-1.0, 1.0]),
+            ("tint", &mut self.tint, [-1.0, 1.0]),
+            ("table", &mut self.table, [0.0, 1.0]),
+            ("grain", &mut self.grain, [0.0, 1.0]),
+            ("fringe", &mut self.fringe, [0.0, 1.0]),
+            ("shutter", &mut self.shutter, [0.0, 1.0]),
+        ]
+    }
+
+    /// The same for colours. No part of them is above [`Self::MOST_COLOR`].
+    pub fn colors(&mut self) -> [(&'static str, &mut [f32; 3]); 3] {
+        [
+            ("dark", &mut self.dark),
+            ("middle", &mut self.middle),
+            ("bright", &mut self.bright),
+        ]
+    }
+
+    pub const MOST_COLOR: f32 = 8.0;
+
+    /// This part of the way to another one.
+    #[must_use]
+    pub fn mixed(mut self, mut to: Self, part: f32) -> Self {
+        let between = |a: &mut f32, b: f32| *a += (b - *a) * part;
+        for ((_, a, _), (_, b, _)) in self.numbers().into_iter().zip(to.numbers()) {
+            between(a, *b);
+        }
+        for ((_, a), (_, b)) in self.colors().into_iter().zip(to.colors()) {
+            a.iter_mut().zip(b).for_each(|(a, b)| between(a, *b));
+        }
+        self
     }
 }
 
@@ -643,6 +741,7 @@ pub enum ComponentKind {
     Sound,
     Reverb,
     Camera,
+    Finish,
     Walker,
     NavLink,
     NavVolume,
@@ -665,7 +764,7 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Model,
         Self::Collider,
         Self::Falling,
@@ -676,6 +775,7 @@ impl ComponentKind {
         Self::Sound,
         Self::Reverb,
         Self::Camera,
+        Self::Finish,
         Self::Walker,
         Self::NavLink,
         Self::NavVolume,
@@ -709,6 +809,7 @@ impl ComponentKind {
             Self::Sound => "sound",
             Self::Reverb => "reverb",
             Self::Camera => "camera",
+            Self::Finish => "finish",
             Self::Walker => "walker",
             Self::NavLink => "nav-link",
             Self::NavVolume => "nav-volume",
@@ -744,6 +845,7 @@ pub struct Components {
     pub sound: Option<Sound>,
     pub reverb: Option<ReverbZone>,
     pub camera: Option<Camera>,
+    pub finish: Option<FinishZone>,
     pub walker: Option<Walker>,
     pub nav_link: Option<NavLink>,
     pub nav_volume: Option<NavVolume>,
@@ -953,7 +1055,14 @@ pub struct Light {
     pub kind: LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
+    /// How wide what glows is, in metres: small lamps throw sharp shadows and wide ones soft ones.
+    pub size: f32,
     pub shadows: bool,
+}
+
+impl Light {
+    /// A bulb.
+    pub const SIZE: f32 = 0.1;
 }
 
 /// Lights shine along the entity's -Z axis, as in glTF.
@@ -1033,7 +1142,7 @@ pub struct Sound {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ReverbShape {
+pub enum ZoneShape {
     Sphere {
         radius: f32,
     },
@@ -1041,10 +1150,55 @@ pub enum ReverbShape {
     Box([f32; 3]),
 }
 
+/// Pictures taken from within are finished in a way of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinishZone {
+    pub shape: ZoneShape,
+    /// Those with higher ones come on top of others.
+    pub priority: i32,
+    /// Metres outside over which it fades.
+    pub fade: f32,
+    /// In place of that of the level.
+    pub finish: Finish,
+}
+
+impl Default for FinishZone {
+    fn default() -> Self {
+        Self {
+            shape: ZoneShape::Box([10.0, 4.0, 10.0]),
+            priority: 0,
+            fade: 2.0,
+            finish: Finish::default(),
+        }
+    }
+}
+
+impl FinishZone {
+    /// How much of it there is at a place, from 0 to 1. The place is seen from the middle of the zone and
+    /// turned with it, but in metres of the world. `scale` is that of the entity.
+    pub fn share(&self, at: [f32; 3], scale: [f32; 3]) -> f32 {
+        let scale = scale.map(f32::abs);
+        let long = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let outside = match self.shape {
+            ZoneShape::Sphere { radius } => {
+                long(at) - radius * scale[0].max(scale[1]).max(scale[2])
+            }
+            ZoneShape::Box(sides) => long(std::array::from_fn(|i| {
+                (at[i].abs() - 0.5 * sides[i] * scale[i]).max(0.0)
+            })),
+        };
+        if outside <= 0.0 {
+            1.0
+        } else {
+            (1.0 - outside / self.fade.max(1e-6)).max(0.0)
+        }
+    }
+}
+
 /// Environmental reverb room/zone picked up by the listener.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReverbZone {
-    pub shape: ReverbShape,
+    pub shape: ZoneShape,
     /// Higher priority wins when zones overlap.
     pub priority: i32,
     /// Fade distance in metres outside the zone boundary.
@@ -1062,7 +1216,7 @@ pub struct ReverbZone {
 impl Default for ReverbZone {
     fn default() -> Self {
         Self {
-            shape: ReverbShape::Box([10.0, 4.0, 10.0]),
+            shape: ZoneShape::Box([10.0, 4.0, 10.0]),
             priority: 0,
             fade: 2.0,
             decay: 2.0,
@@ -1080,8 +1234,35 @@ pub struct Camera {
     pub fov: f32,
     pub near: f32,
     pub far: f32,
+    /// How many metres away things are sharp. Without it all are.
+    pub focus: Option<f32>,
+    /// The stop of the lens. The smaller it is, the more is blurred before and behind the focus.
+    pub stop: f32,
+    /// How many edges spots out of focus have. They are round with less than three.
+    pub blades: u32,
     /// The camera the level starts with.
     pub active: bool,
+}
+
+impl Camera {
+    pub const STOPS: std::ops::RangeInclusive<f32> = 0.7..=64.0;
+    pub const BLADES: std::ops::RangeInclusive<u32> = 0..=12;
+    /// One as a level has it that says nothing else.
+    pub const USUAL: Self = Self {
+        fov: 60.0,
+        near: 0.1,
+        far: 1000.0,
+        focus: None,
+        stop: 2.8,
+        blades: 0,
+        active: false,
+    };
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self::USUAL
+    }
 }
 
 /// A size of walker, and how its surface is built.

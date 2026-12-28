@@ -4,6 +4,18 @@
 
 // What pictures are read with, as in `g.shift.w`. A shadow has no use for that.
 var<private> sharper: f32 = 0.0;
+// What tells the thing from others like it, from 1 to 2048. Zero for one that is like the average.
+var<private> thing: u32 = 0u;
+// How much of its depth a surface may have, the way to the sun, and how much of its light gets to where the view
+// ends in a surface with depth. Only the picture itself says so, everything else sees surfaces flat.
+var<private> depths: f32 = 0.0;
+var<private> sunward: vec3<f32> = vec3<f32>(0.0);
+var<private> sunlit: f32 = 1.0;
+
+// Out of what a placement has for the wind, see models.rs. Plants have a number of their own.
+fn thing_of(plant: vec4<f32>) -> u32 {
+    return select(u32(max(-plant.w, 0.0)), 1u + u32(fract(plant.z) * 2047.0), plant.w > 0.0);
+}
 
 // A point of a surface.
 struct At {
@@ -65,6 +77,41 @@ fn own_material(at: At) -> Own {
         mix(1.0, textureSampleBias(occlusion_map, occlusion_way, map_at(finish.maps[3], uv), sharper).r,
             finish.core.w),
     );
+}
+
+// The second set of texture coordinates of the model, if it has one.
+fn second_uv(at: At) -> vec2<f32> {
+    return select(at.uv2, vec2<f32>(0.0), finish.body.z > 0.5);
+}
+
+// Metres to the next edge of a flat side, metres to the next corner that dirt gets stuck in, and
+// metres above the lowest point of the model. edges.rs says what the coordinates are.
+fn edges_at(at: At) -> vec3<f32> {
+    let stands = any(finish.stand != vec4<f32>(0.0));
+    let high = select(at.world.y - at.origin.y, dot(finish.stand, vec4<f32>(at.local, 1.0)), stands);
+    if (finish.body.z < 0.5) {
+        return vec3<f32>(1e3, 1e3, high);
+    }
+    let corners = round(at.uv2 * 0.25);
+    let place = at.uv2 - 4.0 * corners;
+    // How much of the coordinates a metre is.
+    let dx = dpdx(at.world);
+    let dy = dpdy(at.world);
+    let across = cross(dy, at.normal);
+    let along = cross(at.normal, dx);
+    let size = max(abs(dot(dx, across)), 1e-20);
+    let ways_x = dpdx(at.uv2);
+    let ways_y = dpdy(at.uv2);
+    let fast = vec2<f32>(length(across * ways_x.x + along * ways_y.x),
+        length(across * ways_x.y + along * ways_y.y)) / size;
+    // Low and high ends of both coordinates.
+    let far = max(vec4<f32>(1.0 + place, 1.0 - place), vec4<f32>(0.0)) / max(fast.xyxy, vec4<f32>(1e-3));
+    let bits = vec2<u32>(max(corners, vec2<f32>(0.0)));
+    let filled = vec4<bool>((bits.x & 1u) != 0u, (bits.y & 1u) != 0u, (bits.x & 2u) != 0u, (bits.y & 2u) != 0u);
+    let edge = select(far, vec4<f32>(1e3), filled);
+    let corner = select(vec4<f32>(1e3), far, filled);
+    return vec3<f32>(min(min(edge.x, edge.y), min(edge.z, edge.w)),
+        min(min(corner.x, corner.y), min(corner.z, corner.w)), high);
 }
 
 // The normal that a texel of a normal map says, whichever way its coordinates were turned.

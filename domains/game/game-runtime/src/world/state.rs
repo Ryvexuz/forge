@@ -44,7 +44,7 @@ use super::laid::MovedPaths;
 use super::languages::Spoken;
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
-use super::looks;
+use super::looks::{self, Blurs};
 use super::meet::Meet;
 use super::memory::Memory;
 use super::minds::Minds;
@@ -115,6 +115,7 @@ pub struct World {
     pub(super) quality: Quality,
     /// When a player has chosen one. Otherwise the quality says it.
     pub(super) smoothing: Option<Smoothing>,
+    pub(super) blurs: Blurs,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
@@ -227,6 +228,7 @@ impl World {
             sounds: Sounds::new(seed),
             quality: Quality::default(),
             smoothing: None,
+            blurs: Blurs::default(),
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
@@ -252,8 +254,7 @@ impl World {
         };
         world.speak(world.spoken.first())?;
         world.screen.enter(&world.level)?;
-        world.recall();
-        let scripts = world.fill()?;
+        let scripts = world.recall_and_fill()?;
         world.walk_begin()?;
         Ok((world, scripts))
     }
@@ -312,9 +313,21 @@ impl World {
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
         self.next_local = FIRST_LOCAL_ID;
+        let scripts = self.recall_and_fill()?;
+        self.walk_begin()?;
+        Ok(scripts)
+    }
+
+    /// Makes the level, as the saved game knows it.
+    fn recall_and_fill(&mut self) -> Result<Scripts, String> {
         self.recall();
         let scripts = self.fill()?;
-        self.walk_begin()?;
+        if self.remembers()
+            && let Some(memory) = self.saves.level(&self.level.name)
+        {
+            let marks = memory.marks.clone();
+            self.put_back_marks(&marks);
+        }
         Ok(scripts)
     }
 
@@ -340,8 +353,10 @@ impl World {
                 groups.insert(root, Arc::new(kept));
             }
         }
+        let marks = self.kept_marks();
         let memory = Memory {
             next: self.next_id,
+            marks,
             layers: self.stream.layers.clone(),
             gone: self.stream.gone.clone(),
             felled: self.planted.felled.clone(),
@@ -1671,6 +1686,15 @@ impl GameHost for World {
 
     fn set_smoothing(&mut self, way: Option<&str>) -> Result<(), String> {
         self.smoothing = way.map(looks::smoothing).transpose()?;
+        Ok(())
+    }
+
+    fn set_blur(&mut self, what: &str, on: Option<bool>) -> Result<(), String> {
+        match what {
+            "motion" => self.blurs.motion = on,
+            "focus" => self.blurs.focus = on,
+            _ => return Err(format!("unknown blur `{what}` (expected motion or focus)")),
+        }
         Ok(())
     }
 

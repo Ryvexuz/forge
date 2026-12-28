@@ -28,7 +28,7 @@ const TOE: f32 = 0.025;
 const GAIN: f32 = 1.0 + TOE / 0.18;
 
 /// The light that reached the curve, for a value of a grey picture.
-fn light_of(value: f32) -> f32 {
+pub(super) fn light_of(value: f32) -> f32 {
     let shown = shown_by(value);
     let (mut low, mut high) = (0.0, 4.0);
     for _ in 0..30 {
@@ -43,7 +43,7 @@ fn light_of(value: f32) -> f32 {
 }
 
 /// Boards side by side that glow with these colours and fill the view.
-fn boards(colors: &[[f32; 3]]) -> World {
+pub(super) fn boards(colors: &[[f32; 3]]) -> World {
     let wide = 8.0 / colors.len() as f32;
     let board = |(i, color): (usize, &[f32; 3])| {
         let mut material = grey(0.0, 1.0);
@@ -60,7 +60,7 @@ fn boards(colors: &[[f32; 3]]) -> World {
     }
 }
 
-fn looking(post: impl Fn(&mut gpu::scene::Post), time: f32) -> Frame<'static> {
+pub(super) fn looking(post: impl Fn(&mut gpu::scene::Post), time: f32) -> Frame<'static> {
     let mut env = dark();
     env.post.tone = Tone::Natural;
     post(&mut env.post);

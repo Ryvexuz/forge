@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
+use game_editor::commands::{Step, changes};
 use game_editor::session::Session;
-use live_link::level_document::{Air, AssetKind, Curve, Fog, Mist, Sun, WorldSettings};
+use live_link::level_document::{Air, AssetKind, Curve, Finish, Fog, Mist, Sun, WorldSettings};
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
@@ -24,10 +25,7 @@ impl World<'_> {
 
     fn apply(&mut self, label: &str, edit: Edit, change: impl FnOnce(&mut WorldSettings)) {
         self.steps.apply(self.session, edit, |session, token| {
-            session.editor.edit_live(label, token, |tx| {
-                change(tx.world());
-                Ok(())
-            })
+            changes::change_world(session, Step::live(label, token), change)
         });
     }
 
@@ -98,10 +96,9 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
             let mut name = [world.session.editor.level().name.clone()];
             let edit = rows.whole_text("Name", &mut name);
             world.steps.apply(world.session, edit, |session, token| {
-                session.editor.edit_live("Rename Level", token, |tx| {
-                    name[0].trim().clone_into(tx.name());
-                    Ok(())
-                })
+                let step = Step::live("Rename Level", token);
+                let inputs = [("name", name[0].trim().into())];
+                changes::ask(session, "level.rename", inputs, step).map(drop)
             });
             let size = NumberSpec::length().range(1.0, 1e6);
             let now = world.now().size;
@@ -118,6 +115,7 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
         rows.section("Fog", |rows| fog(rows, &mut world));
         rows.section("Mist", |rows| mist(rows, &mut world));
         rows.section("Look", |rows| look(rows, &mut world));
+        rows.section("Finish", |rows| finish(rows, &mut world, files));
         super::navigation::settings(rows, world.session, world.steps);
         rows.section("Files for Scripts", |rows| others(rows, &mut world, files));
     });
@@ -142,11 +140,18 @@ fn others(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
         let mut name = file.name.clone();
         let (edit, gone) = rows.removable_text(label, &mut name);
         world.steps.apply(world.session, edit, |session, token| {
-            session.rename_file(&file.name, name.trim(), token)
+            let step = Step::live("Rename File", token);
+            let inputs = [
+                ("name", file.name.as_str().into()),
+                ("to", name.trim().into()),
+            ];
+            changes::ask(session, "file.rename", inputs, step).map(drop)
         });
         let edit = Edit::instant_if(gone);
         world.steps.apply(world.session, edit, |session, token| {
-            session.remove_file(&file.name, token)
+            let step = Step::live("Remove File", token);
+            let inputs = [("name", file.name.as_str().into())];
+            changes::ask(session, "file.remove", inputs, step).map(drop)
         });
     }
     let table = &world.session.editor.level().assets;
@@ -166,7 +171,8 @@ fn others(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
         return;
     };
     world.steps.apply(world.session, edit, |session, token| {
-        session.use_file(&path, "Add File", token).map(drop)
+        let step = Step::live("Add File", token);
+        changes::ask(session, "file.add", [("path", path.as_str().into())], step).map(drop)
     });
 }
 
@@ -210,13 +216,9 @@ fn sky(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
     let mut picture = [sky.texture.as_ref().map(|name| asset_path(level, name))];
     let edit = file_row(rows, "Panorama", AssetKind::Texture, files, &mut picture);
     world.steps.apply(world.session, edit, |session, token| {
-        let name = match &picture[0] {
-            Some(path) => Some(session.use_file(path, "Panorama", token)?),
-            None => None,
-        };
-        session.editor.edit_live("Panorama", token, |tx| {
-            tx.world().sky.texture = name;
-            Ok(())
+        let [picture] = picture;
+        changes::change_world(session, Step::live("Panorama", token), |world| {
+            world.sky.texture = picture;
         })
     });
 }
@@ -393,6 +395,66 @@ fn look(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
     });
     world.number(rows, "Even Out Bright", share, look.even[1], |world, to| {
         world.look.even[1] = to;
+    });
+}
+
+pub(super) fn finish_label(name: &str) -> &'static str {
+    match name {
+        "table" => "Colors of the Table",
+        "fringe" => "Color Fringes",
+        "shutter" => "Motion Blur",
+        "dark" => "Dark Parts",
+        "middle" => "Middle Parts",
+        "bright" => "Bright Parts",
+        "exposure" => "Exposure",
+        "saturation" => "Saturation",
+        "contrast" => "Contrast",
+        "bloom" => "Bloom",
+        "vignette" => "Dark Corners",
+        "warmth" => "Warmth",
+        "tint" => "Tint",
+        _ => "Grain",
+    }
+}
+
+/// What is done to the picture at the end.
+fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
+    let mut now = world.now().finish;
+    let has_table = world.now().color_table.is_some();
+    let numbers = now
+        .numbers()
+        .map(|(name, value, range)| (name, *value, range));
+    for (at, (name, value, [least, most])) in numbers.into_iter().enumerate() {
+        if name == "table" && !has_table {
+            continue;
+        }
+        let spec = NumberSpec::default()
+            .range(least.into(), most.into())
+            .speed(0.01);
+        world.number(rows, finish_label(name), spec, value, |world, to| {
+            *world.finish.numbers()[at].1 = to;
+        });
+    }
+    let colors = now.colors().map(|(name, color)| (name, *color));
+    for (at, (name, color)) in colors.into_iter().enumerate() {
+        world.color(rows, finish_label(name), color, |world, to| {
+            *world.finish.colors()[at].1 = to.map(|part| part.min(Finish::MOST_COLOR));
+        });
+    }
+    let level = world.session.editor.level();
+    let mut table = [(level.world.color_table.as_ref()).map(|name| asset_path(level, name))];
+    let edit = file_row(
+        rows,
+        "Color Table",
+        AssetKind::ColorTable,
+        files,
+        &mut table,
+    );
+    world.steps.apply(world.session, edit, |session, token| {
+        let [table] = table;
+        changes::change_world(session, Step::live("Color Table", token), |world| {
+            world.color_table = table;
+        })
     });
 }
 

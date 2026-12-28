@@ -7,9 +7,9 @@ pub(super) const MAP_SIZE: u32 = 2048;
 pub(super) const CASCADES: usize = 3;
 /// Where each cascade ends, as a share of the shadow distance.
 const ENDS: [f32; CASCADES] = [0.10, 0.32, 1.0];
-/// What stands still is kept in all but the first. They are this much larger than they have to be, and
-/// move in steps of the same size, so most frames find all of it there.
-const SLACK: [f32; CASCADES] = [0.0, 0.0625, 0.125];
+/// What stands still is kept in them. They are this much larger than they have to be, and move in steps
+/// of the same size, so most frames find all of it there.
+const SLACK: [f32; CASCADES] = [0.03, 0.0625, 0.125];
 
 /// Camera values the renderer works with.
 #[derive(Clone, Copy, Debug)]
@@ -235,14 +235,21 @@ pub(super) struct Tile {
     pub eye: Vec3,
     axes: [Vec3; 3],
     tan: f32,
-    range: f32,
     near: f32,
+    range: f32,
 }
 
-/// What is nearer to a light than this is not in its shadow maps.
+/// What is nearer to a light than this is not in its shadow maps. What is closer to a lamp than half as much again as
+/// what glows is a part of it, such as the bars of a lantern: they hide little of what glows, while a map would take
+/// them for walls. A lamp can also say how much around it that is.
 pub(super) fn near_of(light: &super::PointLight) -> f32 {
+    let glows = if light.panel.is_none() {
+        1.5 * light.radius.max(0.01)
+    } else {
+        0.0
+    };
     let far = light.range.max(0.01);
-    light.clear.clamp(far * 0.01, far * 0.5)
+    light.clear.max(glows).clamp(far * 0.01, far * 0.5)
 }
 
 impl Tile {
@@ -271,14 +278,9 @@ impl Tile {
             eye: light.position,
             axes: [right, up, forward],
             tan,
-            range: far,
             near,
+            range: far,
         }
-    }
-
-    /// Whether what is nearer than this map begins casts no shadow.
-    pub(super) fn clears(&self) -> bool {
-        self.near > self.range * 0.0101
     }
 
     /// How many maps a light needs: one for each side it shines to.

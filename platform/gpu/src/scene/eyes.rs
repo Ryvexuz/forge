@@ -233,9 +233,13 @@ impl Works {
         }
     }
 }
+
+/// The temperature of light that is white without a change, in kelvin.
+pub(super) const DAYLIGHT: f32 = 6500.0;
+
 /// What makes light of a temperature in kelvin look as daylight does, for linear red, green and blue: rows of a matrix
 /// that changes how strongly each kind of cone in the eye answers (Bradford). Brightness stays.
-pub(super) fn white(kelvin: f32) -> [[f32; 4]; 3] {
+pub(super) fn white(kelvin: f32) -> [[f32; 3]; 3] {
     type Rows = [[f64; 3]; 3];
     const TO_CONES: Rows = [
         [0.8951, 0.2664, -0.1614],
@@ -257,7 +261,6 @@ pub(super) fn white(kelvin: f32) -> [[f32; 4]; 3] {
         [-0.969_266, 1.876_010_8, 0.041_556],
         [0.055_643_4, -0.204_025_9, 1.057_225_2],
     ];
-    const DAY: f64 = 6500.0;
     let times = |a: &Rows, b: &Rows| -> Rows {
         std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
     };
@@ -281,17 +284,21 @@ pub(super) fn white(kelvin: f32) -> [[f32; 4]; 3] {
         let light = [x / y, 1.0, (1.0 - x - y) / y];
         TO_CONES.map(|row| (0..3).map(|k| row[k] * light[k]).sum())
     };
-    let [from, to] = [f64::from(kelvin.clamp(1700.0, 20_000.0)), DAY].map(cones);
+    let [from, to] = [
+        f64::from(kelvin.clamp(1700.0, 20_000.0)),
+        f64::from(DAYLIGHT),
+    ]
+    .map(cones);
     let scaled: Rows = std::array::from_fn(|i| TO_CONES[i].map(|v| v * to[i] / from[i]));
     let all = times(&times(&FROM_XYZ, &times(&FROM_CONES, &scaled)), &TO_XYZ);
-    all.map(|[r, g, b]| [r as f32, g as f32, b as f32, 0.0])
+    all.map(|row| row.map(|v| v as f32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::white;
 
-    fn through(rows: [[f32; 4]; 3], light: [f32; 3]) -> [f32; 3] {
+    fn through(rows: [[f32; 3]; 3], light: [f32; 3]) -> [f32; 3] {
         rows.map(|row| (0..3).map(|k| row[k] * light[k]).sum())
     }
 

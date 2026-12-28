@@ -642,6 +642,48 @@ fn a_frame_need_not_wait_for_the_fastest_shaders() {
     assert_eq!(furthest(&last, &shot(true, Quality::LOW).0), 0);
 }
 
+/// Four thin posts around a wide lamp, as of a lantern, hide a tenth of it, and a small lamp behind one of them whole.
+#[test]
+fn the_bars_of_a_lantern_belong_to_the_lamp() {
+    let _gpu = serial();
+    let mut world = World {
+        meshes: vec![plane(20.0), Mesh::cuboid([0.02, 0.25, 0.02])],
+        materials: vec![grey(0.6, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    };
+    let mut floor = |bars: bool, radius: f32| {
+        world.instances.truncate(1);
+        for [x, z] in [[0.2, 0.2], [-0.2, 0.2], [0.2, -0.2], [-0.2, -0.2]] {
+            if bars {
+                world.instances.push(Instance::at(1, 0, [x, 2.0, z]));
+            }
+        }
+        let mut scene = capture(&world);
+        let lights = [PointLight {
+            position: [0.0, 2.0, 0.0],
+            color: [20.0; 3],
+            range: 12.0,
+            radius,
+            shadow: true,
+            ..PointLight::default()
+        }];
+        let frame = Frame {
+            lights: &lights,
+            ..Frame::new(overhead(2.0, 2.0, 2.0), super::dark())
+        };
+        mean(
+            &scene.capture(&frame, 160, 160).expect("render"),
+            76..84,
+            76..84,
+        )[1]
+    };
+    let (open, wide) = (floor(false, 0.2), floor(true, 0.2));
+    let small = floor(true, 0.02);
+    println!("{open} without bars, {wide} with them, {small} from a small lamp");
+    assert!((open - wide).abs() < 0.05 * open && small < 0.05 * open);
+}
+
 #[test]
 fn the_glass_of_a_lamp_lets_its_light_out() {
     let _gpu = serial();

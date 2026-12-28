@@ -54,9 +54,27 @@ pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
     positions.iter().map(one).collect()
 }
 
-/// How far a normal may turn where the surface moves as far as it may, as the length between the
-/// two.
-const TURN: f32 = 0.1;
+/// How much it counts when normals turn. The simplifier takes the difference between two for a distance and
+/// multiplies it by how long the place is where that happens. So the wrong light on something small counts for
+/// little, and on a large plate for much.
+const TURN: f32 = 0.5;
+/// What else a vertex has is a distance already, and must not be multiplied by the length of the place. That
+/// is about as long as this many times what may stray, or as an edge if that is longer.
+const PLACE: f32 = 16.0;
+
+/// Twice the area of a triangle.
+fn double_area([a, b, c]: [[f32; 3]; 3]) -> f64 {
+    let (e, f): ([f32; 3], [f32; 3]) = (
+        std::array::from_fn(|k| b[k] - a[k]),
+        std::array::from_fn(|k| c[k] - a[k]),
+    );
+    let across = [
+        e[1] * f[2] - e[2] * f[1],
+        e[2] * f[0] - e[0] * f[2],
+        e[0] * f[1] - e[1] * f[0],
+    ];
+    f64::from(across.iter().map(|v| v * v).sum::<f32>().sqrt())
+}
 
 impl Surface<'_> {
     /// Triangles that are nowhere further than about `error` from these, in the units of the
@@ -73,11 +91,10 @@ impl Surface<'_> {
         if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
             return self.indices.to_vec();
         }
-        // Weights turn a difference into a distance, as a part of the extent.
-        let turned = error / (TURN * extent);
-        let slid = self.length_of_uv() / extent;
-        let mut weights = vec![turned, turned, turned, slid, slid];
-        weights.resize(5 + self.more(), 1.0 / extent);
+        let place = self.edge().max(PLACE * error);
+        let slid = self.length_of_uv() / place;
+        let mut weights = vec![TURN, TURN, TURN, slid, slid];
+        weights.resize(5 + self.more(), 1.0 / place);
         let attributes = self.attributes();
         let none;
         let held = if self.held.is_empty() {
@@ -113,6 +130,26 @@ impl Surface<'_> {
         assert!(self.more.len() == more * count && more <= 16);
         assert!(self.held.is_empty() || self.held.len() == count);
         assert!(self.indices.iter().all(|i| (*i as usize) < count));
+    }
+
+    /// What part of the surface is left with these triangles, by area. Leaves and needles vanish one by one
+    /// although nothing strays far, and a tree that has lost all of them is another thing.
+    ///
+    /// # Panics
+    /// If an index has no vertex.
+    #[must_use]
+    pub fn left(&self, coarser: &[u32]) -> f32 {
+        let area = |indices: &[u32]| {
+            let triangles = indices.as_chunks::<3>().0.iter();
+            let areas = triangles.map(|t| double_area(t.map(|i| self.positions[i as usize])));
+            areas.sum::<f64>()
+        };
+        let whole = area(self.indices);
+        if whole > 0.0 {
+            (area(coarser) / whole) as f32
+        } else {
+            1.0
+        }
     }
 
     /// How many numbers more each vertex has.
@@ -162,17 +199,7 @@ impl Surface<'_> {
     fn areas(&self) -> (f64, f64) {
         let (mut area, mut painted) = (0.0_f64, 0.0_f64);
         for corners in self.indices.as_chunks::<3>().0 {
-            let [a, b, c] = corners.map(|i| self.positions[i as usize]);
-            let (e, f): ([f32; 3], [f32; 3]) = (
-                std::array::from_fn(|k| b[k] - a[k]),
-                std::array::from_fn(|k| c[k] - a[k]),
-            );
-            let across = [
-                e[1] * f[2] - e[2] * f[1],
-                e[2] * f[0] - e[0] * f[2],
-                e[0] * f[1] - e[1] * f[0],
-            ];
-            area += f64::from(across.iter().map(|v| v * v).sum::<f32>().sqrt());
+            area += double_area(corners.map(|i| self.positions[i as usize]));
             let [a, b, c] = corners.map(|i| self.uvs[i as usize]);
             let turned = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
             painted += f64::from(turned.abs());

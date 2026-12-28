@@ -3,7 +3,6 @@ struct Caster {
     light: mat4x4<f32>,
     air: vec4<f32>,         // seconds and wind, as `swayed` wants them
     eye: vec4<f32>,
-    cut: vec4<f32>,         // see shadow.wgsl
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -46,9 +45,7 @@ fn weather() -> vec3<f32> {
 }
 
 fn cast_to(world: vec3<f32>) -> vec4<f32> {
-    let at = caster.light * vec4<f32>(world, 1.0);
-    // As in shadow.wgsl.
-    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, caster.cut.x), at.w);
+    return on_map(caster.light, world);
 }
 
 @vertex

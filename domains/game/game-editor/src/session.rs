@@ -53,6 +53,10 @@ pub struct Session {
     others: Others,
     laid: laid::Laid,
     rehearsing: moment::Rehearsing,
+    /// Whether commands wait for files.
+    pub(crate) patient: bool,
+    /// Whether a script of [`crate::commands`] runs.
+    pub(crate) scripting: bool,
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -190,6 +194,8 @@ impl Session {
             others: Others::default(),
             laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
+            patient: true,
+            scripting: false,
         })
     }
 
@@ -216,7 +222,7 @@ impl Session {
         let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
         let pictures = layers
             .flat_map(|layer| [&layer.texture, &layer.normal])
-            .chain([&level.world.sky.texture])
+            .chain([&level.world.sky.texture, &level.world.color_table])
             .flatten()
             .chain(&self.laid.pictures)
             .filter_map(|name| Some(assets.get(name)?.path.as_str()));
@@ -313,6 +319,11 @@ impl Session {
     /// read.
     pub fn sky(&self) -> Option<&FileBytes> {
         self.picture(self.editor.level().world.sky.texture.as_ref()?)
+    }
+
+    /// The same for the color table of the level.
+    pub fn colors(&self) -> Option<&FileBytes> {
+        self.picture(self.editor.level().world.color_table.as_ref()?)
     }
 
     /// The file of a picture that the sky or the ground uses, by its asset name, once it is read.

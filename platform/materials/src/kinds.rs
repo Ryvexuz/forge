@@ -189,6 +189,13 @@ const READ_AS: Opt = words(
     &[("color", "color"), ("data", "data")],
 );
 
+const REPEATS: Opt = words(
+    "repeats",
+    "Repeats",
+    "yes",
+    &[("yes", "picture"), ("no", "graph_untiled")],
+);
+
 const fn words(
     name: &'static str,
     title: &'static str,
@@ -391,7 +398,7 @@ pub const KINDS: &[Kind] = &[
             "set",
             "Set",
             "first",
-            &[("first", "at.uv"), ("second", "at.uv2")],
+            &[("first", "at.uv"), ("second", "second_uv(at)")],
         )],
         outputs: &[
             port("out", "Coordinates", Width::Two, ""),
@@ -433,6 +440,35 @@ pub const KINDS: &[Kind] = &[
         outputs: PLACE,
         width: Width::Three,
         code: "at.origin",
+        ..PLAIN
+    },
+    Kind {
+        word: "chance",
+        title: "Chance of the Thing",
+        group: "Surface",
+        about: "Three numbers from 0 to 1 that are others for each thing and stay with it, so that equal things differ",
+        also: "per object instance random variation seed id",
+        outputs: PLACE,
+        width: Width::Three,
+        code: "graph_of_thing()",
+        needs: &["of_thing"],
+        ..PLAIN
+    },
+    Kind {
+        word: "edges",
+        title: "Edges and Corners",
+        group: "Surface",
+        about: "How many metres it is to the next edge of a flat side, to the next corner that dirt gets \
+                stuck in, and up from the lowest point of the model",
+        also: "curvature wear dirt mask bevel ground height contact",
+        outputs: &[
+            port("edge", "To an Edge", Width::One, ".x"),
+            port("corner", "To a Corner", Width::One, ".y"),
+            port("foot", "Above Its Foot", Width::One, ".z"),
+        ],
+        width: Width::Three,
+        code: "edges_at(at)",
+        points: false,
         ..PLAIN
     },
     Kind {
@@ -526,10 +562,10 @@ pub const KINDS: &[Kind] = &[
         about: "What a picture has at some coordinates",
         also: "texture sample image map",
         inputs: &[UV],
-        options: &[PICTURE, READ_AS],
+        options: &[PICTURE, READ_AS, REPEATS],
         outputs: COLOR,
         width: Width::Four,
-        code: "picture{level}_{picture}({uv}{sharp})",
+        code: "{repeats}{level}_{picture}({uv}{sharp})",
         ..PLAIN
     },
     Kind {
@@ -539,9 +575,9 @@ pub const KINDS: &[Kind] = &[
         about: "A normal from a normal map",
         also: "normal map texture bump",
         inputs: &[UV, number("strength", "Strength", &[1.0])],
-        options: &[PICTURE],
+        options: &[PICTURE, REPEATS],
         width: Width::Three,
-        code: "relief(at, {uv}, picture_{picture}({uv}).xyz, {strength})",
+        code: "relief(at, {uv}, {repeats}_{picture}({uv}).xyz, {strength})",
         points: false,
         ..PLAIN
     },
@@ -557,12 +593,12 @@ pub const KINDS: &[Kind] = &[
             number("scale", "How Often per Metre", &[1.0]),
             number("sharpness", "Sharpness", &[4.0]),
         ],
-        options: &[PICTURE, READ_AS],
+        options: &[PICTURE, READ_AS, REPEATS],
         outputs: COLOR,
         width: Width::Four,
-        code: "graph_three_sides(picture{level}_{picture}({position}.zy * {scale}{sharp}), \
-               picture{level}_{picture}({position}.xz * {scale}{sharp}), \
-               picture{level}_{picture}({position}.xy * {scale}{sharp}), {normal}, {sharpness})",
+        code: "graph_three_sides({repeats}{level}_{picture}({position}.zy * {scale}{sharp}), \
+               {repeats}{level}_{picture}({position}.xz * {scale}{sharp}), \
+               {repeats}{level}_{picture}({position}.xy * {scale}{sharp}), {normal}, {sharpness})",
         needs: &["three_sides"],
         ..PLAIN
     },
@@ -579,11 +615,11 @@ pub const KINDS: &[Kind] = &[
             number("sharpness", "Sharpness", &[4.0]),
             number("strength", "Strength", &[1.0]),
         ],
-        options: &[PICTURE],
+        options: &[PICTURE, REPEATS],
         width: Width::Three,
-        code: "graph_relief_of_three(picture_{picture}({position}.zy * {scale}).xyz, \
-               picture_{picture}({position}.xz * {scale}).xyz, \
-               picture_{picture}({position}.xy * {scale}).xyz, {normal}, {sharpness}, {strength})",
+        code: "graph_relief_of_three({repeats}_{picture}({position}.zy * {scale}).xyz, \
+               {repeats}_{picture}({position}.xz * {scale}).xyz, \
+               {repeats}_{picture}({position}.xy * {scale}).xyz, {normal}, {sharpness}, {strength})",
         needs: &["three_sides"],
         points: false,
         ..PLAIN
@@ -613,6 +649,12 @@ pub const KINDS: &[Kind] = &[
             number("strength", "Relief", &[1.0]),
             number("scale", "Larger", &[1.0]),
             share("moves", "Goes along with the Thing", &[0.0]),
+            number("other", "Other Pieces for Each Number", &[0.0]),
+            share("along", "Turns with a Road", &[0.0]),
+            Input {
+                range: Some([0.0, 0.2]),
+                ..number("depth", "Metres Deep", &[0.0])
+            },
         ],
         options: &[
             Opt {
@@ -653,7 +695,7 @@ pub const KINDS: &[Kind] = &[
             port("broad", "Broad Patches", Width::One, ".broad"),
         ],
         width: Width::Three,
-        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local)",
+        code: "graph_laid_deep_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local, {other}, {along}, second_uv(at), at.view, {depth})",
         needs: &["laid"],
         points: false,
     },
@@ -1168,6 +1210,21 @@ pub const KINDS: &[Kind] = &[
         code: "graph_bump(at.world, {normal}, {height} * {strength})",
         needs: &["unit", "bump"],
         points: false,
+        ..PLAIN
+    },
+    Kind {
+        word: "hue",
+        title: "Hue",
+        group: "Layers",
+        about: "Turns a color around the wheel of colors and keeps how bright it is. 1 is all the way around",
+        also: "shift rotate color tint variation",
+        inputs: &[
+            color("color", "Color", &[0.8, 0.8, 0.8]),
+            number("turn", "Turned", &[0.0]),
+        ],
+        width: Width::Three,
+        code: "graph_hue({color}, {turn})",
+        needs: &["hue"],
         ..PLAIN
     },
     Kind {

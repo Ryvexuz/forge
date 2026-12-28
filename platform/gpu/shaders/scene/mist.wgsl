@@ -76,33 +76,6 @@ fn lamp_in_air(light: Light, pos: vec3<f32>, way: Within) -> f32 {
     return power * window * window * thrown(dir, toward) / (4.0 * PI);
 }
 
-// One texel is enough, as several frames and the cells around it come on top.
-fn lamp_open(light: Light, pos: vec3<f32>) -> f32 {
-    if (light.size.y < 0.0) {
-        return 1.0;
-    }
-    var tile = i32(light.size.y);
-    let ray = pos - light.position.xyz;
-    if (light.size.z > 0.5) {
-        let a = abs(ray);
-        if (a.x >= a.y && a.x >= a.z) {
-            tile = tile + select(0, 1, ray.x < 0.0);
-        } else if (a.y >= a.z) {
-            tile = tile + select(2, 3, ray.y < 0.0);
-        } else {
-            tile = tile + select(4, 5, ray.z < 0.0);
-        }
-    }
-    let place = tiles[tile].place;
-    let at = tiles[tile].matrix * vec4<f32>(pos, 1.0);
-    if (at.w <= 0.0 || at.z >= at.w) {
-        return 1.0;
-    }
-    let edge = g.texels.w;
-    let uv = clamp(place.xy + at.xy / at.w * place.z, place.xy + edge, place.xy + place.z - edge);
-    return textureSampleCompareLevel(shadows, shadow_cmp, uv, 3 + i32(place.w), at.z / at.w);
-}
-
 // Light from all around, as a mean over all directions: what one of the eight probes around the place knows
 // that nothing hides from it, the nearer ones more often. Frames average them.
 fn from_around(pos: vec3<f32>, dice: vec3<f32>) -> vec3<f32> {
@@ -128,7 +101,8 @@ fn from_around(pos: vec3<f32>, dice: vec3<f32>) -> vec3<f32> {
             }
             let below = textureSampleLevel(probe_light, clamped,
                 (square * 8.0 + unfolded(-up) * 6.0 + 1.0) / (squares * 8.0), i, 0.0);
-            found = 0.5 * (above.rgb + below.rgb);
+            let lean = textureLoad(probe_lean, vec2<i32>(square), i, 0);
+            found = 0.5 * (above.rgb * sloped(lean, up) + below.rgb * sloped(lean, -up));
             let gap = at - probe;
             let seen = textureSampleLevel(probe_reach, clamped,
                 (square * 16.0 + unfolded(gap) * 14.0 + 1.0) / (squares * 16.0), i, 0.0).r;
@@ -151,7 +125,7 @@ fn light_in(pos: vec3<f32>, dice: vec3<f32>, way: Within) -> vec3<f32> {
     for (var i = next_light(&walk); i >= 0; i = next_light(&walk)) {
         let lamp = lamp_in_air(lights[i], pos, way);
         if (lamp > 0.0) {
-            light = light + lights[i].color.rgb * (lamp * lamp_open(lights[i], pos));
+            light = light + lights[i].color.rgb * (lamp * lamplight_at(lights[i], pos));
         }
     }
     return light;

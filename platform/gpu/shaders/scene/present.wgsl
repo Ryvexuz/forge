@@ -5,6 +5,7 @@
 @group(0) @binding(4) var linear_clamp: sampler;
 @group(0) @binding(5) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
 @group(0) @binding(6) var around: texture_3d<f32>;          // from eyes_soften.wgsl
+@group(0) @binding(7) var table: texture_3d<f32>;           // a colour for each colour, or a single texel
 
 // Khronos PBR Neutral, as in domains/render/render/shaders/pbr.wgsl. Base colours survive it.
 fn neutral(light: vec3<f32>) -> vec3<f32> {
@@ -122,6 +123,53 @@ fn enlarged(uv: vec2<f32>) -> vec3<f32> {
     return light / (1.0 - max(light.r, max(light.g, light.b)));
 }
 
+// White as it is under warmer or cooler light, then dark, middle and bright parts each with their own colour.
+fn balanced(light: vec3<f32>) -> vec3<f32> {
+    let even = max(vec3<f32>(dot(g.grade[0].xyz, light), dot(g.grade[1].xyz, light),
+        dot(g.grade[2].xyz, light)), vec3<f32>(0.0));
+    // In stops from middle grey.
+    let stops = log2(max(light_in(even), 1e-6) / 0.18);
+    let dark = 1.0 - smoothstep(-3.5, -0.5, stops);
+    let bright = smoothstep(0.0, 2.5, stops);
+    return even * (g.grade[3].xyz * dark + g.grade[4].xyz * (1.0 - dark - bright) + g.grade[5].xyz * bright);
+}
+
+// The colour that the table has in place of this one, between the four closest ones, so that grey stays without
+// colour if it has none in the table.
+fn looked_up(color: vec3<f32>) -> vec3<f32> {
+    let last = i32(textureDimensions(table).x) - 1;
+    let place = color * f32(last);
+    let low = min(vec3<i32>(place), vec3<i32>(last - 1));
+    let part = place - vec3<f32>(low);
+    // Along the largest part first, and along the smallest last.
+    let r = part.r >= part.g;
+    let g = part.g >= part.b;
+    let b = part.b > part.r;
+    let first = vec3<i32>(i32(r && !b), i32(g && !r), i32(b && !g));
+    let last_step = vec3<i32>(i32(!r && b), i32(!g && r), i32(!b && g));
+    let high = max(part.r, max(part.g, part.b));
+    let least = min(part.r, min(part.g, part.b));
+    let middle = part.r + part.g + part.b - high - least;
+    return textureLoad(table, low, 0).rgb * (1.0 - high)
+        + textureLoad(table, low + first, 0).rgb * (high - middle)
+        + textureLoad(table, low + 1 - last_step, 0).rgb * (middle - least)
+        + textureLoad(table, low + 1, 0).rgb * least;
+}
+
+// Between -1 and 1 and mostly near 0, another one for each place and each picture of a film.
+fn grain_at(at: vec2<f32>) -> f32 {
+    // As large as a pixel of a screen that is 1080 pixels high.
+    let cell = vec2<u32>(at / max(f32(textureDimensions(overlay).y) / 1080.0, 1.0));
+    var v = vec3<u32>(cell, u32(fract(g.eye.w / 60.0) * 1440.0)) * 1664525u + 1013904223u;
+    v.x = v.x + v.y * v.z;
+    v.y = v.y + v.z * v.x;
+    v.z = v.z + v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x = v.x + v.y * v.z;
+    v.y = v.y + v.z * v.x;
+    return (f32(v.x >> 8u) + f32(v.y >> 8u)) / 16777216.0 - 1.0;
+}
+
 @fragment
 fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     let at = vec2<i32>(in.clip.xy);
@@ -135,6 +183,13 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
         color = texel.rgb;
         alpha = select(texel.a, 1.0, g.finish.w < -0.5);
     }
+    let off = in.uv - 0.5;
+    if (g.grade[1].w > 0.0 && alpha >= 1.0) {
+        // Glass bends red less than blue, and the more the farther from the middle.
+        let apart = off * dot(off, off) * 0.02 * g.grade[1].w;
+        color.r = textureSampleLevel(scene, linear_clamp, in.uv - apart, 0.0).r;
+        color.b = textureSampleLevel(scene, linear_clamp, in.uv + apart, 0.0).b;
+    }
     if (alpha < 1.0) {
         color = color / max(alpha, 1e-3);
     }
@@ -144,14 +199,14 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     }
     // The lens or the eye spreads a share of the light. It is no more light than before.
     color = mix(color, textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb, g.post.y) * exp2(stops);
-    let off = in.uv - 0.5;
     if (g.eyes.x > 0.5) {
         color = color * exp2(eyes.x);
     }
     color = color * g.post.x * (1.0 - g.finish.x * dot(off, off));
 
-    color = max(vec3<f32>(dot(g.white[0].rgb, color), dot(g.white[1].rgb, color), dot(g.white[2].rgb, color)),
-        vec3<f32>(0.0));
+    if (g.grade[3].w > 0.5) {
+        color = balanced(color);
+    }
     let grey = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     color = max(mix(vec3<f32>(grey), color, g.post.z), vec3<f32>(0.0));
     if (g.post.w != 1.0) {
@@ -166,6 +221,15 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
         shown = encode(film(color));
     } else {
         shown = encode(neutral(color));
+    }
+
+    if (g.grade[2].w > 0.0) {
+        shown = mix(shown, looked_up(clamp(shown, vec3<f32>(0.0), vec3<f32>(1.0))), g.grade[2].w);
+    }
+    if (g.grade[0].w > 0.0) {
+        // Film has the least of it where it is black or white.
+        let bright = clamp(dot(shown, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        shown = shown + grain_at(in.clip.xy) * g.grade[0].w * 0.12 * sqrt(4.0 * bright * (1.0 - bright) + 0.05);
     }
 
     // One level of ordered noise hides banding in smooth skies.

@@ -4,6 +4,7 @@
 //! world "island" {"layers":{"night":false},"next":{"$entity":"1125899906842700"}}
 //! gone 12 57 103
 //! clear 14.5 -3 0.1 "Pine"
+//! mark 7 {"decal":"hole","everyone":true,"fade":1,"on":{"$entity":"21"},"since":2.5,…}
 //! group 20 {"at":{"$vec3":[4,0,1]}}
 //! missing 22
 //! entity 21 {"place":[4,0,1,1,0,0,0,1,1,1],"properties":true}
@@ -12,6 +13,8 @@
 //! state 21 "visits" 3
 //! broken 21 90af31bc 4253…
 //! limp 22 4253…
+//! blows 23 3ff6…
+//! balance 24 3fec…
 //! ```
 //!
 //! Lines after `world` belong to that level, those after `group` to that group. Numbers are ids of
@@ -21,6 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use animation_core::animator::Moment;
+use decals::Mark;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
@@ -32,11 +37,13 @@ use game_script::{
 use live_link::level_document::{AtEnd, Clearing, Joint, MAX_CLEARING, RideTurn, Rides};
 
 use super::breaking::BrokenState;
+use super::decals::{KeptMark, KeptMarks, Stuck};
 use super::entities::Tie;
 use super::goals;
 use super::joints::KeptJoint;
 use super::kept::{Kept, Member};
 use super::limp::{KeptLimp, LimpState};
+use super::models::{KeptGraph, Mark as Target};
 use super::rides::KeptRide;
 use super::saves::{line, read_line};
 use super::sequences::{KeptPlay, KeptSequence};
@@ -50,6 +57,7 @@ pub struct Memory {
     /// The id of what is spawned next.
     pub next: EntityId,
     pub layers: BTreeMap<String, bool>,
+    pub marks: KeptMarks,
     /// Groups of the level that were destroyed.
     pub gone: BTreeSet<EntityId>,
     /// Where plants were taken away.
@@ -61,9 +69,14 @@ impl Memory {
     pub fn write(&self, level: &str, out: &mut String) -> Result<(), String> {
         let layers = self.layers.iter();
         let layers = layers.map(|(name, on)| (name.clone(), ScriptValue::Bool(*on)));
+        let times = [self.marks.last as f64, self.marks.now].map(ScriptValue::Number);
         let head = map([
             ("next", Some(ScriptValue::Entity(self.next))),
             ("layers", Some(ScriptValue::Map(layers.collect()))),
+            (
+                "marks",
+                (self.marks.last > 0).then(|| ScriptValue::List(times.to_vec())),
+            ),
         ]);
         let level = ScriptValue::Text(level.to_owned()).to_json()?;
         *out += &format!("world {level} {}\n", head.to_json()?);
@@ -74,6 +87,9 @@ impl Memory {
                 *out += &format!(" {}", ScriptValue::Text(of.clone()).to_json()?);
             }
             *out += "\n";
+        }
+        for kept in &self.marks.all {
+            *out += &format!("mark {} {}\n", kept.handle, mark(kept).to_json()?);
         }
         for (id, kept) in &self.groups {
             let head = map([
@@ -103,6 +119,12 @@ impl Memory {
                     }
                     None => {}
                 }
+                for (word, numbers) in [("blows", &one.blows), ("balance", &one.balance)] {
+                    if let Some(numbers) = numbers {
+                        let all: Vec<u8> = numbers.iter().flat_map(|v| v.to_be_bytes()).collect();
+                        *out += &format!("{word} {id} {}\n", hex(&all));
+                    }
+                }
             }
         }
         Ok(())
@@ -113,6 +135,22 @@ impl Memory {
         let next = match head.take("next") {
             Some(ScriptValue::Entity(id)) => id,
             _ => return Err("it does not say `next`".to_owned()),
+        };
+        let marks = match head.take("marks") {
+            Some(ScriptValue::List(times)) => match times[..] {
+                [ScriptValue::Number(last), ScriptValue::Number(now)]
+                    if (0.0..9e15).contains(&last) && now.is_finite() =>
+                {
+                    KeptMarks {
+                        last: last as u64,
+                        now,
+                        all: Vec::new(),
+                    }
+                }
+                _ => return Err("`marks` is no handle and a time".to_owned()),
+            },
+            None => KeptMarks::default(),
+            Some(_) => return Err("`marks` is no handle and a time".to_owned()),
         };
         let layers = match head.take("layers") {
             Some(ScriptValue::Map(layers)) => layers,
@@ -125,6 +163,7 @@ impl Memory {
         Ok(Self {
             next,
             layers: layers.collect::<Result<_, String>>()?,
+            marks,
             gone: BTreeSet::new(),
             felled: Vec::new(),
             groups: BTreeMap::new(),
@@ -176,6 +215,11 @@ impl Reader {
         }
         let (number, text) = rest.split_once(' ').unwrap_or((rest, ""));
         let number = id(number)?;
+        if word == "mark" {
+            let mark = read_mark(number, ScriptValue::from_json(text)?);
+            self.memory.marks.all.push(mark.ok_or("it is damaged")?);
+            return Ok(());
+        }
         if word == "group" {
             self.close();
             let mut fields = Fields::new(ScriptValue::from_json(text)?)?;
@@ -194,7 +238,7 @@ impl Reader {
                 let one = read_member(ScriptValue::from_json(text)?)?;
                 kept.members.insert(number, one);
             }
-            "property" | "state" | "script" | "broken" | "limp" => {
+            "property" | "state" | "script" | "broken" | "limp" | "blows" | "balance" => {
                 let one = kept.members.get_mut(&number);
                 let one = one.ok_or("it belongs to no entity")?;
                 if word == "script" {
@@ -209,6 +253,14 @@ impl Reader {
                         recipe: recipe.to_owned(),
                         parts: bytes(parts).ok_or("its parts are damaged")?.into(),
                     });
+                    return Ok(());
+                }
+                if let "blows" | "balance" = word {
+                    let numbers = doubles(text).ok_or("its numbers are damaged")?;
+                    match word {
+                        "blows" => one.blows = Some(numbers),
+                        _ => one.balance = Some(numbers),
+                    }
                     return Ok(());
                 }
                 if word == "limp" {
@@ -232,6 +284,72 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+fn mark(kept: &KeptMark) -> ScriptValue {
+    let KeptMark {
+        stuck,
+        since,
+        until,
+        fade,
+        everyone,
+        ..
+    } = kept;
+    let number = |value: f64| ScriptValue::Number(value);
+    let Mark {
+        at,
+        rotation,
+        size,
+        picture,
+    } = stuck.mark;
+    let place = Transform::new(at, rotation, Vec3::ONE * size);
+    map([
+        ("decal", Some(ScriptValue::Text(stuck.decal.clone()))),
+        ("on", stuck.entity.map(ScriptValue::Entity)),
+        ("place", Some(numbers(&of_place(place)))),
+        ("picture", Some(number(picture.into()))),
+        ("tint", Some(numbers(&stuck.tint))),
+        (
+            "seconds",
+            stuck.seconds.map(|seconds| number(seconds.into())),
+        ),
+        ("since", Some(number(*since))),
+        ("until", until.map(number)),
+        ("fade", Some(number((*fade).into()))),
+        ("everyone", Some(ScriptValue::Bool(*everyone))),
+    ])
+}
+
+fn read_mark(handle: u64, value: ScriptValue) -> Option<KeptMark> {
+    let mut fields = Fields(table(value)?);
+    let number = |value| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(number),
+        _ => None,
+    };
+    let entity = |value| match value {
+        ScriptValue::Entity(id) => Some(id),
+        _ => None,
+    };
+    let at = place(fields.take("place")?)?;
+    Some(KeptMark {
+        handle,
+        stuck: Stuck {
+            decal: text_of(fields.take("decal")?)?,
+            entity: fields.read("on", entity).ok()?,
+            mark: Mark {
+                at: at.translation,
+                rotation: at.rotation,
+                size: at.scale.x,
+                picture: number(fields.take("picture")?)? as u32,
+            },
+            tint: floats(fields.take("tint")?)?,
+            seconds: fields.read("seconds", number).ok()?.map(|v| v as f32),
+        },
+        since: number(fields.take("since")?)?,
+        until: fields.read("until", number).ok()?,
+        fade: number(fields.take("fade")?)? as f32,
+        everyone: fields.take("everyone")? == ScriptValue::Bool(true),
+    })
 }
 
 fn clearing(text: &str) -> Option<Clearing> {
@@ -272,6 +390,13 @@ fn bytes(hex: &str) -> Option<Vec<u8>> {
         _ => None,
     });
     bytes.collect()
+}
+
+fn doubles(hex: &str) -> Option<Vec<f64>> {
+    let bytes = bytes(hex)?;
+    let (all, rest) = bytes.as_chunks::<8>();
+    let all = all.iter().map(|v| f64::from_be_bytes(*v));
+    rest.is_empty().then(|| all.collect())
 }
 
 fn id(text: &str) -> Result<EntityId, String> {
@@ -331,9 +456,17 @@ fn member(one: &Member) -> ScriptValue {
         ("pedals", one.pedals.as_ref().map(pedals)),
         ("clip", clip),
         (
+            "clip_time",
+            one.clip_time.as_ref().map(|(clip, time)| {
+                let clip = ScriptValue::Text(clip.clone());
+                ScriptValue::List(vec![clip, ScriptValue::Number(*time)])
+            }),
+        ),
+        (
             "graph",
             (!values.is_empty()).then_some(ScriptValue::Map(values)),
         ),
+        ("moment", one.graph.as_ref().map(moment)),
         (
             "life",
             one.life.map(|steps| ScriptValue::Number(f64::from(steps))),
@@ -350,6 +483,79 @@ fn member(one: &Member) -> ScriptValue {
         ("sequence", one.sequence.as_ref().map(sequence)),
         ("ride", one.ride.as_ref().map(ride)),
     ])
+}
+
+fn moment(kept: &KeptGraph) -> ScriptValue {
+    let number = ScriptValue::Number;
+    let states = kept.moment.states.iter().map(|(machine, (state, phase))| {
+        let now = vec![ScriptValue::Text(state.clone()), number(*phase)];
+        (machine.clone(), ScriptValue::List(now))
+    });
+    let values = kept.moment.values.iter();
+    let values = values.map(|(name, (value, speed))| {
+        (
+            name.clone(),
+            ScriptValue::List([*value, *speed].map(number).to_vec()),
+        )
+    });
+    let values: BTreeMap<_, _> = values.collect();
+    let marks = kept.marks.iter().map(|(name, Target { place, facing })| {
+        let mut all = place.to_array().to_vec();
+        all.extend(*facing);
+        (name.clone(), numbers(&all))
+    });
+    let marks: BTreeMap<_, _> = marks.collect();
+    map([
+        ("states", Some(ScriptValue::Map(states.collect()))),
+        (
+            "values",
+            (!values.is_empty()).then_some(ScriptValue::Map(values)),
+        ),
+        (
+            "marks",
+            (!marks.is_empty()).then_some(ScriptValue::Map(marks)),
+        ),
+    ])
+}
+
+fn read_moment(value: ScriptValue) -> Option<KeptGraph> {
+    let mut fields = Fields(table(value)?);
+    let number = |value: &ScriptValue| match value {
+        ScriptValue::Number(number) if number.is_finite() => Some(*number),
+        _ => None,
+    };
+    let states = table(fields.take("states")?)?.into_iter();
+    let states = states.map(|(machine, now)| match now {
+        ScriptValue::List(now) => match &now[..] {
+            [ScriptValue::Text(state), phase] => Some((machine, (state.clone(), number(phase)?))),
+            _ => None,
+        },
+        _ => None,
+    });
+    let values = fields.read("values", table).ok()?.into_iter().flatten();
+    let values = values.map(|(name, now)| match now {
+        ScriptValue::List(now) => match &now[..] {
+            [value, speed] => Some((name, (number(value)?, number(speed)?))),
+            _ => None,
+        },
+        _ => None,
+    });
+    let marks = fields.read("marks", table).ok()?.into_iter().flatten();
+    let marks = marks.map(|(name, at)| {
+        let (at, facing) = match floats::<4>(at.clone()) {
+            Some([x, y, z, facing]) => ([x, y, z], Some(facing)),
+            None => (floats::<3>(at)?, None),
+        };
+        let place = Vec3::from_array(at);
+        Some((name, Target { place, facing }))
+    });
+    Some(KeptGraph {
+        moment: Moment {
+            states: states.collect::<Option<_>>()?,
+            values: values.collect::<Option<_>>()?,
+        },
+        marks: marks.collect::<Option<_>>()?,
+    })
 }
 
 /// The gear is the last one, if the driver has it.
@@ -722,7 +928,19 @@ fn read_member(value: ScriptValue) -> Result<Member, String> {
         properties: fields.take("properties").map(|_| BTreeMap::new()),
         script: None,
         clip,
+        clip_time: fields.read("clip_time", |value| match value {
+            ScriptValue::List(all) => match &all[..] {
+                [ScriptValue::Text(clip), ScriptValue::Number(time)] if time.is_finite() => {
+                    Some((clip.clone(), *time))
+                }
+                _ => None,
+            },
+            _ => None,
+        })?,
         graph_values: values.unwrap_or_default(),
+        graph: fields.read("moment", read_moment)?,
+        blows: None,
+        balance: None,
         goals: fields.read("goals", read_goals)?.unwrap_or_default(),
         owner: None,
         rules: None,
@@ -802,6 +1020,24 @@ mod tests {
                 blend: 0.0,
                 everyone: true,
             }),
+            clip_time: Some(("idle".to_owned(), 1.0 / 3.0)),
+            graph: Some(KeptGraph {
+                moment: Moment {
+                    states: BTreeMap::from([(
+                        "legs".to_owned(),
+                        ("walk \"on\"".to_owned(), 7.375),
+                    )]),
+                    values: BTreeMap::from([("speed".to_owned(), (0.1, -2.5e-9))]),
+                },
+                marks: [("ledge", None), ("handle", Some(-1.5))]
+                    .map(|(name, facing)| {
+                        let place = Vec3::new(1.0, 2.5, -0.1);
+                        (name.to_owned(), Target { place, facing })
+                    })
+                    .into(),
+            }),
+            blows: Some(vec![1.0 / 3.0, -0.0, 5e-324]),
+            balance: Some(vec![std::f64::consts::PI]),
             graph_values: BTreeMap::from([
                 ("speed".to_owned(), GraphValue::Number(0.1)),
                 ("sits".to_owned(), GraphValue::Switch(true)),
@@ -891,6 +1127,31 @@ mod tests {
         let memory = Memory {
             next: (1 << 50) + 9,
             layers: BTreeMap::from([("night".to_owned(), true)]),
+            marks: KeptMarks {
+                last: 12,
+                now: 0.1 + 0.2,
+                all: [(3, None, None), (11, Some(1 << 50), Some(-0.25))]
+                    .map(|(handle, entity, until)| KeptMark {
+                        handle,
+                        stuck: Stuck {
+                            decal: "hole".to_owned(),
+                            entity,
+                            mark: decals::Mark {
+                                at: Vec3::new(0.1, 0.2, 1e6),
+                                rotation: Quat::new(0.5, -0.5, 0.5, 0.5),
+                                size: 1.1,
+                                picture: 3,
+                            },
+                            tint: [1.0, 0.3, 0.0, 0.7],
+                            seconds: entity.map(|_| 0.3),
+                        },
+                        since: 1.0 / 7.0,
+                        until,
+                        fade: 0.5,
+                        everyone: entity.is_none(),
+                    })
+                    .to_vec(),
+            },
             gone: (1..2_500).collect(),
             felled: [(0.1, Some("Dead \"Pine\"")), (4.0, None)]
                 .map(|(radius, of)| Clearing {
@@ -933,6 +1194,9 @@ mod tests {
             "broken 3 90af 4x",
             "limp 3 4",
             "limp 3 down",
+            "blows 3 3ff0",
+            "balance 3 3ff000000000000x",
+            "mark 3 {}",
             "other 3",
         ] {
             let fine = ["group 3 {}", "entity 3 {}"].contains(&line);

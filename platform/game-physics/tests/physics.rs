@@ -899,6 +899,53 @@ fn busy(threads: usize) -> u64 {
     w.state_hash()
 }
 
+/// Six hundred boxes that all land in the same steps, on ground of triangles:
+/// enough for the work on them to be handed out to the threads. Gives back
+/// every event as told, the most that began in one step, and the state.
+fn crowd(threads: usize) -> (String, usize, u64) {
+    let mut w = World::new(Config {
+        pool: Pool::new(threads),
+        ..Config::default()
+    })
+    .unwrap();
+    let mesh = Shape::TriMesh {
+        vertices: vec![
+            v(-40.0, 0.0, -40.0),
+            v(40.0, 0.0, -40.0),
+            v(40.0, 0.0, 40.0),
+            v(-40.0, 0.0, 40.0),
+        ],
+        indices: vec![[0, 2, 1], [0, 3, 2]],
+    };
+    w.add(1, &fixed(mesh, Vec3::ZERO)).unwrap();
+    for i in 0..600u64 {
+        let (x, y, z) = (i % 20, i / 300, i / 20 % 15);
+        let place = v(x as f32 - 10.0, 0.45 + y as f32 * 0.7, z as f32 - 7.0);
+        let shape = cube(v(0.5, 0.5, 0.5));
+        w.add(100 + i, &dynamic(shape, 1.0, place)).unwrap();
+    }
+    let (mut told, mut most) = (String::new(), 0);
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+        let begun = w.events().iter();
+        let begun = begun.filter(|e| matches!(e, ContactEvent::Begin { .. }));
+        most = most.max(begun.count());
+        told += &format!("{:?}\n", w.events());
+    }
+    (told, most, w.state_hash())
+}
+
+#[test]
+fn many_contacts_at_once_are_told_the_same_on_any_thread_count() {
+    let first = crowd(1);
+    assert!(first.1 > 256, "{} began at once", first.1);
+    for threads in [4, 6] {
+        let (told, most, state) = crowd(threads);
+        assert_eq!((most, state), (first.1, first.2), "{threads} threads");
+        assert!(told == first.0, "events differ on {threads} threads");
+    }
+}
+
 #[test]
 fn the_same_calls_give_the_same_state_on_any_thread_count() {
     let first = busy(1);

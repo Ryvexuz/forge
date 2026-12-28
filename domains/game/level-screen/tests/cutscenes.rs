@@ -81,6 +81,7 @@ fn open_with(folder: &Folder, intro: &str, guard: Components) -> Screen {
             near: 0.1,
             far: 1000.0,
             active: false,
+            ..Camera::default()
         }),
         ..Components::default()
     };
@@ -341,6 +342,7 @@ fn a_role_offers_what_the_game_can_change_of_it() {
         kind: LightKind::Point { range: 9.0 },
         color: [1.0; 3],
         intensity: 2.0,
+        size: Light::SIZE,
         shadows: false,
     };
     let guard = Components {
@@ -387,7 +389,10 @@ fn a_role_offers_what_the_game_can_change_of_it() {
     );
     h.click(Role::Button, "Close Guard");
     h.settle();
-    assert_eq!(offered(&mut h, "Eye"), ["visible", "camera.fov"]);
+    assert_eq!(
+        offered(&mut h, "Eye"),
+        ["visible", "camera.fov", "camera.focus", "camera.stop"]
+    );
     h.click(Role::Button, "Open Guard");
     h.settle();
 
@@ -532,7 +537,8 @@ const FILM: &str = r#"{
     "roles": [
         {"name": "Guard", "position": [[[0, 0], [4, 3]], 0, 0], "turn": [0, [[0, 0], [4, 90]], 0]},
         {"name": "Eye", "position": [[[0, 0], [4, 5]], 1, 6], "turn": [0, [[0, 0], [4, 50]], 8],
-         "values": [{"of": "camera.fov", "parts": [[[0, 40], [4, 20]]]}]}
+         "values": [{"of": "camera.fov", "parts": [[[0, 40], [4, 20]]]},
+                    {"of": "camera.focus", "parts": [[[0, 2], [4, 9]]]}]}
     ],
     "cuts": [{"at": 0.4, "camera": "Eye"}, {"at": 1.5, "blend": 1}, {"at": 3, "camera": "Eye", "blend": 0.7}],
     "lines": [{"at": 0.5, "length": 2, "who": "Guard", "text": "Who is there?"},
@@ -550,7 +556,9 @@ fn the_editor_shows_what_the_game_shows() {
         fov: 70.0,
         near: 0.2,
         far: 500.0,
+        focus: Some(4.0),
         active: true,
+        ..Camera::default()
     };
     let guard = Components {
         camera: Some(own),
@@ -583,7 +591,8 @@ fn the_editor_shows_what_the_game_shows() {
         let apart = |a: &View, b: &View| {
             let places = far(a.eye, b.eye) + far(a.forward, b.forward) + far(a.up, b.up);
             let lens = (a.fov_y - b.fov_y).abs() + (a.near - b.near).abs() + (a.far - b.far).abs();
-            places + lens
+            let [x, y] = [a, b].map(|view| view.focus.expect("it is sharp somewhere"));
+            places + lens + (x.distance - y.distance).abs() + (x.stop - y.stop).abs()
         };
         assert!(
             apart(&mine, &theirs) < 1e-3,

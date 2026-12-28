@@ -13,7 +13,6 @@ struct Caster {
     light: mat4x4<f32>,
     air: vec4<f32>,         // seconds and wind, as `swayed` wants them; w: seconds in every map
     eye: vec4<f32>,         // of the picture that the shadow is for, as `seen_from` wants it
-    cut: vec4<f32>,         // see shadow.wgsl
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -76,6 +75,7 @@ struct GraphOut {
     @location(4) color: vec4<f32>,
     @location(5) local: vec3<f32>,
     @location(6) @interpolate(flat) origin: vec3<f32>,
+    @location(7) @interpolate(flat) thing: u32,
 };
 
 // Word for word what `vs_model` does, or the passes would not land on the same depth.
@@ -99,6 +99,8 @@ fn placed(in: GraphIn, eye: vec4<f32>, air: vec3<f32>, seconds: f32) -> GraphOut
     out.color = vec4<f32>(in.color.rgb * in.color.rgb, in.color.a);
     out.local = in.pos;
     out.origin = base;
+    thing = thing_of(in.plant);
+    out.thing = thing;
     world = world + moved_by(in.uv, out.color, world, in.pos, base, out.normal, out.tangent, eye,
         seconds);
     out.world = world;
@@ -114,9 +116,7 @@ fn vs_cut_depth(in: GraphIn) -> GraphOut {
 
 fn placed_in_shadow(in: GraphIn) -> GraphOut {
     var out = placed(in, caster.eye, caster.air.xyz, caster.air.w);
-    let at = caster.light * vec4<f32>(out.world, 1.0);
-    // As in shadow.wgsl.
-    out.clip = vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, caster.cut.x), at.w);
+    out.clip = on_map(caster.light, out.world);
     return out;
 }
 
@@ -151,8 +151,9 @@ fn vs_shadow(in: GraphIn) -> @builtin(position) vec4<f32> {
 
 fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {
     let seen = seen_from(eye, in.world);
+    thing = in.thing;
     return graph_alpha(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
-        normalize(in.normal) * select(-1.0, 1.0, front), in.tangent, seen.xyz, seen.w, seconds,
+        normalize(in.normal) * on_this_side(in.normal, seen.xyz, front), in.tangent, seen.xyz, seen.w, seconds,
         select(0.0, 1.0, front)));
 }
 

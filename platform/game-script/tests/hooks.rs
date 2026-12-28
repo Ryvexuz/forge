@@ -5,8 +5,8 @@ mod common;
 use common::{build, cube, fault, no_faults, printed, script, single, steps, warnings};
 use foundation::vec::Vec3;
 use game_script::{
-    Coloring, EffectChange, LightChange, Look, MaterialChange, PlantFound, ScriptBinding,
-    ScriptValue, TaskState,
+    CameraChange, Coloring, EffectChange, LightChange, Look, MaterialChange, PlantFound,
+    ScriptBinding, ScriptValue, TaskState,
 };
 use live_link::level_document::{Asset, AssetKind, Body, Components, Value};
 
@@ -382,6 +382,8 @@ function start()
     print(entity.visible, entity:light())
     entity:set_light({ on = false, color = vector.create(1, -1, 0), range = 4 })
     entity:set_light()
+    entity:set_camera({ fov = 200, focus = 3 })
+    entity:set_camera()
     entity:set_tint(vector.create(0.5, 1, 1))
     entity:set_effect({ on = true, amount = 3, opacity = 2 })
     effects.change(7, { size = 2 })
@@ -412,6 +414,11 @@ function frame_update() if not shown then shown = true entity.visible = true end
         color: Some([1.0, 0.0, 0.0]),
         intensity: None,
         range: Some(4.0),
+    };
+    let camera = CameraChange {
+        fov: Some(179.0),
+        focus: Some(3.0),
+        stop: None,
     };
     let effect = EffectChange {
         amount: Some(3.0),
@@ -446,6 +453,8 @@ function frame_update() if not shown then shown = true entity.visible = true end
             (1, Look::Visible(false), true),
             (1, Look::Light(Some(light)), true),
             (1, Look::Light(None), true),
+            (1, Look::Camera(Some(camera)), true),
+            (1, Look::Camera(None), true),
             (1, Look::Tint(tint), true),
             (1, Look::Effect(Some((Some(true), effect))), true),
             (1, Look::Glow(Coloring::default()), true),

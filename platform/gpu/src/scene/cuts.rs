@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// Raise this when the same model gets other versions than before, or when the files change.
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
 /// Numbers for each piece.
 const PIECE: usize = 16;
 

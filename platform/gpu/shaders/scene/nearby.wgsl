@@ -5,11 +5,16 @@
 @group(1) @binding(1) var light_out: texture_storage_2d<rgba16float, write>;
 // How much more or less a surface gets for facing each axis, as a share. In w how far away it is, see `away`.
 @group(1) @binding(2) var lean_out: texture_storage_2d<rgba16float, write>;
+// What occlusion.wgsl has found, or a single texel.
+@group(1) @binding(3) var openness: texture_2d<f32>;
+@group(1) @binding(4) var<uniform> figures: Figures;
+// See `from_sky`. It needs to know how the triangle itself faces, which costs the scene pass more than one more look.
+@group(1) @binding(5) var part_out: texture_storage_2d<rgba16float, write>;
 
 // For each channel how much of the light of the lamp that leads it arrives and is left to each pixel, and one more
 // than the place of that lamp among those that can lead, over 255.
-@group(1) @binding(3) var open_out: texture_storage_2d<rgba8unorm, write>;
-@group(1) @binding(4) var lamps_out: texture_storage_2d<rgba8unorm, write>;
+@group(1) @binding(6) var open_out: texture_storage_2d<rgba8unorm, write>;
+@group(1) @binding(7) var lamps_out: texture_storage_2d<rgba8unorm, write>;
 
 // What was found in the frame before, where that was another one of each two pixels next to each other.
 struct Past {
@@ -18,11 +23,12 @@ struct Past {
     every: u32,                     // 1 when each pixel has to be found, else 2
     names: array<vec4<u32>, 16>,    // for each name of a lamp the one it has now, or 0, in 8 bits each
 };
-@group(1) @binding(5) var old_light: texture_2d<f32>;
-@group(1) @binding(6) var old_lean: texture_2d<f32>;
-@group(1) @binding(7) var old_open: texture_2d<f32>;
-@group(1) @binding(8) var old_lamps: texture_2d<f32>;
-@group(1) @binding(9) var<uniform> past: Past;
+@group(1) @binding(8) var old_light: texture_2d<f32>;
+@group(1) @binding(9) var old_lean: texture_2d<f32>;
+@group(1) @binding(10) var old_part: texture_2d<f32>;
+@group(1) @binding(11) var old_open: texture_2d<f32>;
+@group(1) @binding(12) var old_lamps: texture_2d<f32>;
+@group(1) @binding(13) var<uniform> past: Past;
 
 const FURTHEST: f32 = 60000.0;
 
@@ -195,7 +201,8 @@ fn cs_again(@builtin(global_invocation_id) id: vec3<u32>) {
 // itself does not count, so nothing gets older than that.
 fn kept(pixel: vec2<i32>, limit: vec2<i32>) -> bool {
     let p = place(pixel, limit);
-    if (beyond(p)) {
+    // What figures keep away moves along with them.
+    if (beyond(p) || figures_at(p.xyz) != 0u) {
         return false;
     }
     let then = past.before * vec4<f32>(p.xyz - g.eye.xyz, 1.0);
@@ -235,6 +242,7 @@ fn kept(pixel: vec2<i32>, limit: vec2<i32>) -> bool {
     }
     textureStore(light_out, pixel, textureLoad(old_light, cell, 0));
     textureStore(lean_out, pixel, lean);
+    textureStore(part_out, pixel, textureLoad(old_part, cell, 0));
     textureStore(open_out, pixel, textureLoad(old_open, cell, 0));
     textureStore(lamps_out, pixel, vec4<f32>(names) / 255.0);
     return true;
@@ -247,6 +255,7 @@ fn find(pixel: vec2<i32>, limit: vec2<i32>) {
     let p = place(pixel, limit);
     if (beyond(p)) {
         textureStore(light_out, pixel, vec4<f32>(0.0));
+        textureStore(part_out, pixel, vec4<f32>(0.0));
         textureStore(lean_out, pixel, vec4<f32>(0.0, 0.0, 0.0, p.w));
         textureStore(open_out, pixel, vec4<f32>(0.0));
         textureStore(lamps_out, pixel, vec4<f32>(0.0));
@@ -283,6 +292,24 @@ fn find(pixel: vec2<i32>, limit: vec2<i32>) {
         // Only where all of the light comes from one side is there room for how wide that is.
         narrow = (1.0 - glows.wide / max(length(glows.way), 1e-9)) * smoothstep(0.85, 1.0, length(lean));
     }
-    textureStore(light_out, pixel, vec4<f32>(light.rgb / max(1.0 + dot(lean, face), 0.1), light.w));
+    let around = figures_at(p.xyz);
+    if (around != 0u) {
+        // Light from one direction makes probes lean by two, and one times its way is a quarter of what it gives.
+        let share = 1.0 / max(light.w, 1e-3);
+        let even = brightness(found.light.rgb) / max(1.0 + dot(found.lean / max(length(found.lean), 1.0), face), 0.1);
+        let single = 0.25 * share * glows.way;
+        let all = max(even + length(single), 1e-9);
+        let mean = (0.5 * even * found.lean + single) / all;
+        var open = past_figures(around, p.xyz, face, mean, all / max(brightness(light.rgb), 1e-9));
+        // Of what the picture shows of them, the gaps between things know already.
+        if (g.finish.y > 0.0 && textureDimensions(openness).x > 1u) {
+            open = min(open / clamp(mix(1.0, textureLoad(openness, pixel, 0).r, g.finish.y), 0.05, 1.0), 1.0);
+        }
+        light = vec4<f32>(light.rgb * open, light.w);
+    }
+    let even = light.rgb / max(1.0 + dot(lean, face), 0.1);
+    let part = from_sky(even, lean, face);
+    textureStore(light_out, pixel, vec4<f32>(even, light.w));
+    textureStore(part_out, pixel, vec4<f32>(min(part.rgb, vec3<f32>(100.0)), light.w * part.w));
     textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away));
 }

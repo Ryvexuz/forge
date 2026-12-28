@@ -18,7 +18,7 @@ fn room(materials: [u32; 6]) -> Vec<Instance> {
         .collect()
 }
 
-fn bouncing(environment: Environment) -> Environment {
+pub(super) fn bouncing(environment: Environment) -> Environment {
     Environment {
         bounce: 1.0,
         ..environment
@@ -26,7 +26,7 @@ fn bouncing(environment: Environment) -> Environment {
 }
 
 /// The picture after so many frames.
-fn after(scene: &mut SceneCapture, frame: &Frame, frames: usize) -> CapturedImage {
+pub(super) fn after(scene: &mut SceneCapture, frame: &Frame, frames: usize) -> CapturedImage {
     for _ in 1..frames {
         scene.capture(frame, 64, 64).expect("capture");
     }
@@ -190,10 +190,10 @@ fn light_without_probes_is_as_it_was() {
 }
 
 /// A box from one corner to the other and how much of each colour it sends back.
-type Block = ([Vec3; 2], Vec3);
+pub(super) type Block = ([Vec3; 2], Vec3);
 
 /// What a ray meets first: how far away, the normal, and the colour.
-fn first_hit(blocks: &[Block], start: Vec3, dir: Vec3) -> Option<(f32, Vec3, Vec3)> {
+pub(super) fn first_hit(blocks: &[Block], start: Vec3, dir: Vec3) -> Option<(f32, Vec3, Vec3)> {
     let mut found: Option<(f32, Vec3, Vec3)> = None;
     for ([low, high], color) in blocks {
         let (mut near, mut far, mut axis) = (f32::MIN, f32::MAX, 0);

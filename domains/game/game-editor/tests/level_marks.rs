@@ -148,6 +148,7 @@ fn light(kind: LightKind) -> Components {
             kind,
             color: [1.0; 3],
             intensity: 1.0,
+            size: Light::SIZE,
             shadows: false,
         });
     })
@@ -187,6 +188,7 @@ fn things() -> LevelEditor {
                 near: 0.5,
                 far: 30.0,
                 active: true,
+                ..Camera::default()
             });
         }),
         sound(6.0),

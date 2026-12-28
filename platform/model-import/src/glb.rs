@@ -33,12 +33,23 @@ pub struct File {
 }
 
 impl File {
+    /// One that has something already.
+    pub fn of(lists: Map<String, Value>, bin: Vec<u8>) -> Self {
+        Self { lists, bin }
+    }
+
     /// Adds something to one of the lists of the file, and says where it is.
     pub fn push(&mut self, list: &str, value: Value) -> usize {
         let list = self.lists.entry(list).or_insert_with(|| json!([]));
         let list = list.as_array_mut().expect("all of them are lists");
         list.push(value);
         list.len() - 1
+    }
+
+    /// What is in one of the lists so far.
+    pub fn list(&mut self, name: &str) -> &mut [Value] {
+        let list = self.lists.get_mut(name).and_then(Value::as_array_mut);
+        list.map_or(&mut [], |list| &mut list[..])
     }
 
     pub fn count(&self, list: &str) -> usize {
@@ -125,18 +136,26 @@ impl File {
                 .filter_map(|it| it.get("extensions")?.as_object())
                 .flat_map(|it| it.keys().cloned())
                 .collect();
-        self.bin.resize(self.bin.len().next_multiple_of(4), 0);
         self.lists.insert(
             "asset".to_owned(),
             json!({"version": "2.0", "generator": format!("Broadsword, from {name}")}),
         );
-        self.lists.insert(
-            "buffers".to_owned(),
-            json!([{"byteLength": self.bin.len()}]),
-        );
         self.lists.insert("scene".to_owned(), json!(0));
         if !used.is_empty() {
             self.lists.insert("extensionsUsed".to_owned(), json!(used));
+        }
+        self.write()
+    }
+
+    /// The file with what it has and nothing more. Its first buffer is what was added.
+    pub fn write(mut self) -> Result<Vec<u8>, String> {
+        self.bin.resize(self.bin.len().next_multiple_of(4), 0);
+        let own = json!({"byteLength": self.bin.len()});
+        match self.lists.get_mut("buffers").and_then(Value::as_array_mut) {
+            Some(buffers) if !buffers.is_empty() => buffers[0] = own,
+            _ => {
+                self.lists.insert("buffers".to_owned(), json!([own]));
+            }
         }
         let mut text = Value::Object(self.lists).to_string().into_bytes();
         text.resize(text.len().next_multiple_of(4), b' ');

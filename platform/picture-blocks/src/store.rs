@@ -35,6 +35,13 @@ const FRESH: Duration = Duration::from_secs(24 * 3600);
 pub struct Sum([u64; 2]);
 
 impl Sum {
+    /// Its bytes, to make another sum of it with [`Self::of_all`].
+    #[must_use]
+    pub fn bytes(self) -> [u8; 16] {
+        let [a, b] = self.0.map(u64::to_le_bytes);
+        std::array::from_fn(|i| if i < 8 { a[i] } else { b[i - 8] })
+    }
+
     /// For a picture of this size with these bytes, compressed as this kind.
     #[must_use]
     pub fn of(width: u32, height: u32, kind: Kind, bytes: &[u8]) -> Self {
@@ -330,6 +337,7 @@ impl Store {
     }
 
     fn go_through(&self) {
+        let mut made = false;
         while let Some(Waiting { job, bytes }) = self.next() {
             match job {
                 Job::Keep(sum, packed) => {
@@ -340,6 +348,7 @@ impl Store {
                     let _ = self.put_file(&other_name(sum), &[&bytes, &check]);
                 }
                 Job::Make(sum, work, done) => {
+                    made = true;
                     if let Some(packed) = work() {
                         let _ = self.put(sum, &packed);
                         done(packed);
@@ -352,6 +361,10 @@ impl Store {
                 }
             }
             lock(&self.later).bytes -= bytes;
+        }
+        if made {
+            // Unpacked pictures leave large gaps, and so do those that a level was just loaded with.
+            foundation::heap::give_back();
         }
     }
 

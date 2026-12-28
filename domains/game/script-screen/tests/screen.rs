@@ -48,7 +48,7 @@ type Screen = Harness<State>;
 fn open(folder: &Folder, files: &[(&str, &str)]) -> Screen {
     let state = State {
         screen: ScriptScreen::open(&folder.0, files[0].0).unwrap(),
-        scripts: Scripts::new(&folder.0),
+        scripts: Scripts::new(&folder.0, String::new),
         paths: files.iter().map(|(path, _)| (*path).to_owned()).collect(),
     };
     let mut h = Harness::new([1100.0, 600.0], state, |ui, state| {
@@ -451,7 +451,7 @@ fn a_very_long_script_stays_fluid() {
     let folder = Folder::new("long", &files);
     let state = State {
         screen: ScriptScreen::open(&folder.0, "long.luau").unwrap(),
-        scripts: Scripts::new(&folder.0),
+        scripts: Scripts::new(&folder.0, String::new),
         paths: vec!["long.luau".to_owned()],
     };
     let mut h = Harness::new([1100.0, 600.0], state, |ui, state| {

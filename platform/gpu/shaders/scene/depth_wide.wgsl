@@ -21,8 +21,7 @@ fn vs_holed_depth(@builtin(vertex_index) index: u32, @location(0) node: vec3<u32
 @vertex
 fn vs_holed_shadow(@builtin(vertex_index) index: u32, @location(0) node: vec3<u32>) -> HoledOut {
     let world = corner_of(node, index);
-    let at = caster.light * vec4<f32>(world, 1.0);
-    return HoledOut(vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, caster.cut.x), at.w), world.xz);
+    return HoledOut(on_map(caster.light, world), world.xz);
 }
 
 @fragment

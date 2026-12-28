@@ -14,8 +14,8 @@ mod water;
 mod wide;
 
 pub use preview::NavPreview;
-pub(super) use tiles::of_all_levels;
 pub use tiles::Tiles;
+pub(super) use tiles::of_all_levels;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -401,6 +401,7 @@ fn whole(
     changes: Vec<Change>,
     terrain: Option<Ground>,
     kept: Option<&Arc<Tiles>>,
+    filter: &Filter,
 ) -> Result<Vec<NavMesh>, String> {
     let mut meshes = meshes(sizes, &pool)?;
     keep_in(&mut meshes, kept);
@@ -413,6 +414,8 @@ fn whole(
     }
     for mesh in &mut meshes {
         mesh.rebuild();
+        // Or the first step would, when the first walker asks for a place to go.
+        mesh.connect(filter);
     }
     Ok(meshes)
 }
@@ -626,12 +629,12 @@ impl World {
                 changes.push(planted(lot, &area, grove)?);
             }
         }
-        let kept = self.walk.kept.clone();
+        let (kept, filter) = (self.walk.kept.clone(), self.walk.filter.clone());
         self.walk.surfaces = if self.stream.is_smooth() {
-            let work = move || whole(&sizes, pool, changes, terrain, kept.as_ref());
+            let work = move || whole(&sizes, pool, changes, terrain, kept.as_ref(), &filter);
             Surfaces::Building(self.crew.run(work), Vec::new())
         } else {
-            let meshes = whole(&sizes, pool, changes, terrain, kept.as_ref())?;
+            let meshes = whole(&sizes, pool, changes, terrain, kept.as_ref(), &filter)?;
             Surfaces::Ready(meshes, None)
         };
         Ok(())

@@ -40,6 +40,7 @@ fn some(rng: &mut Rng, ids: &[u64]) -> Components {
             },
             color: [1.0; 3],
             intensity: 2.0,
+            size: Light::SIZE,
             shadows: false,
         });
     }

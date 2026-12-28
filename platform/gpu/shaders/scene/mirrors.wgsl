@@ -102,7 +102,8 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
     }
     // Rays that leave the picture say nothing, nor do those that end at the eye.
     let endless = t >= end && end < border && pace.z < 0.0;
-    if (!met && !endless) {
+    // Without a backdrop there is nothing in the picture where the sky would be.
+    if (!met && (!endless || g.mirrors.w > 0.0)) {
         return out;
     }
     // Half a texel further on, where it is not half something else at an edge.

@@ -127,12 +127,9 @@ fn value_rows(
                 let edit = file_row(rows, key, kind, work.files, &mut paths);
                 let ids = work.ids;
                 work.steps.apply(work.session, edit, |session, token| {
-                    let wanted = match paths.first() {
-                        Some(Some(path)) => Some(session.use_file(path, key, token)?),
-                        _ => None,
-                    };
-                    let editor = &mut session.editor;
-                    editor.change_components(key, Some(token), ids, |_, parts| {
+                    let wanted = paths.first().cloned().flatten();
+                    let step = Step::live(key, token);
+                    changes::change_components(session, step, ids, |_, parts| {
                         if let Some(map) = map(parts) {
                             match &wanted {
                                 Some(name) => {

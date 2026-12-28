@@ -14,16 +14,26 @@ mod bounce;
 mod clouds;
 #[path = "scene/decals.rs"]
 mod decals;
+#[path = "scene/deep.rs"]
+mod deep;
 #[path = "scene/eyes.rs"]
 mod eyes;
+#[path = "scene/figures.rs"]
+mod figures;
+#[path = "scene/focus.rs"]
+mod focus;
 #[path = "scene/glare.rs"]
 mod glare;
 #[path = "scene/glows.rs"]
 mod glows;
+#[path = "scene/grade.rs"]
+mod grade;
 #[path = "scene/graphs.rs"]
 mod graphs;
 #[path = "scene/ground.rs"]
 mod ground;
+#[path = "scene/hiding.rs"]
+mod hiding;
 #[path = "scene/kept.rs"]
 mod kept;
 #[path = "scene/levels.rs"]
@@ -38,6 +48,8 @@ mod mirrors;
 mod mist;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/outlooks.rs"]
+mod outlooks;
 #[path = "scene/packed.rs"]
 mod packed;
 #[path = "scene/particles.rs"]
@@ -46,8 +58,12 @@ mod particles;
 mod pieces;
 #[path = "scene/plants.rs"]
 mod plants;
+#[path = "scene/shutter.rs"]
+mod shutter;
 #[path = "scene/sky.rs"]
 mod sky;
+#[path = "scene/started.rs"]
+mod started;
 #[path = "scene/temporal.rs"]
 mod temporal;
 #[path = "scene/views.rs"]

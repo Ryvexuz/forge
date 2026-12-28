@@ -20,6 +20,8 @@ const PIXELS: u64 = 1 << 26;
 /// Where the list of levels begins, and how long each of its entries is.
 const LEVELS: usize = 80;
 const ENTRY: usize = 24;
+/// Enough for that list with all levels that a picture can have.
+const START: usize = LEVELS + 32 * ENTRY;
 
 const DAMAGED: &str = "is a damaged KTX2 file";
 
@@ -80,7 +82,20 @@ fn long(bytes: &[u8], at: usize) -> Result<usize, String> {
 }
 
 fn held(file: &FileBytes) -> Result<Arc<Vec<u8>>, String> {
-    file.read().map_err(|e| format!("cannot be read: {e}"))
+    file.read().map_err(unread)
+}
+
+fn unread(error: std::io::Error) -> String {
+    format!("cannot be read: {error}")
+}
+
+/// Which kind of Basis Universal a file is, by the description of its format.
+fn kind_of_basis(file: &FileBytes, description: usize) -> Result<Option<u8>, String> {
+    let Some(at) = description.checked_add(12).filter(|at| *at < file.len()) else {
+        return Ok(None);
+    };
+    let one = file.read_part(at..at + 1).map_err(unread)?;
+    Ok(one.first().copied())
 }
 
 /// Where a level is in a file, and its length without zstd as the file says.
@@ -101,11 +116,11 @@ impl File {
     /// Looks at what the file says about itself. Its pixels are not read yet.
     pub fn open(file: impl Into<FileBytes>) -> Result<Self, String> {
         let file = file.into();
-        let bytes = held(&file)?;
-        if !Self::is_one(&bytes) {
+        let start = file.start(START).map_err(unread)?;
+        if !Self::is_one(&start) {
             return Err("is not a KTX2 file".to_owned());
         }
-        let at = |place| number(&bytes, place);
+        let at = |place| number(&start, place);
         let (width, height) = (at(20)?, at(24)?);
         if width == 0 || height == 0 || at(28)? > 0 || at(32)? > 1 || at(36)? != 1 {
             return Err("is not a flat picture".to_owned());
@@ -120,10 +135,7 @@ impl File {
         let scheme = at(44)?;
         let inside = match at(12)? {
             // The description of the format says which kind it is.
-            0 => match (at(48)? as usize)
-                .checked_add(12)
-                .and_then(|at| bytes.get(at))
-            {
+            0 => match kind_of_basis(&file, at(48)? as usize)? {
                 Some(163) if scheme == 1 => Inside::Etc1s,
                 Some(166) if scheme != 1 => Inside::Uastc,
                 _ => return Err("has an unknown format".to_owned()),
@@ -139,11 +151,14 @@ impl File {
             levels: Vec::with_capacity(levels as usize),
             inside,
             zstd: scheme == 2,
-            bytes: file,
+            bytes: file.clone(),
         };
         for level in 0..levels {
-            let (range, whole) = place(&bytes, level)?;
-            let held = bytes.get(range.clone()).ok_or(DAMAGED)?.len();
+            let (range, whole) = place(&start, level)?;
+            if range.end > file.len() {
+                return Err(DAMAGED.to_owned());
+            }
+            let held = range.len();
             // What a level takes follows from its size. ETC1S leaves the number out.
             let right = match inside {
                 Inside::Etc1s => true,
@@ -156,7 +171,7 @@ impl File {
             out.levels.push(range);
         }
         if let Inside::Etc1s | Inside::Uastc = inside {
-            out.transcoder(&bytes)?;
+            out.transcoder(&held(&file)?)?;
         }
         Ok(out)
     }
@@ -202,10 +217,8 @@ impl File {
         Ok(out)
     }
 
-    /// A level as it was before zstd.
-    fn plain<'a>(&self, bytes: &'a [u8], level: u32) -> Result<Cow<'a, [u8]>, String> {
-        let range = self.levels[level as usize].clone();
-        let held = bytes.get(range).ok_or(DAMAGED)?;
+    /// A level as it was before zstd. `held` is what the file has of it.
+    fn plain<'a>(&self, held: &'a [u8], level: u32) -> Result<Cow<'a, [u8]>, String> {
         if !self.zstd {
             return Ok(Cow::Borrowed(held));
         }
@@ -254,12 +267,19 @@ impl File {
             Inside::Ready(Layout::Blocks(blocks)) => blocks,
             Inside::Ready(_) => return Ok(None),
         };
-        let bytes = held(&self.bytes)?;
         let levels = if let Inside::Ready(_) = self.inside {
-            let all =
-                (first..self.count()).map(|level| Ok(self.plain(&bytes, level)?.into_owned()));
+            // They lie beside each other, and the largest ones are not among them.
+            let ranges = &self.levels[first as usize..];
+            let from = ranges.iter().map(|range| range.start).min().unwrap_or(0);
+            let to = ranges.iter().map(|range| range.end).max().unwrap_or(0);
+            let bytes = self.bytes.read_part(from..to).map_err(unread)?;
+            let all = (first..).zip(ranges).map(|(level, range)| {
+                let held = &bytes[range.start - from..range.end - from];
+                Ok(self.plain(held, level)?.into_owned())
+            });
             all.collect::<Result<_, String>>()?
         } else {
+            let bytes = held(&self.bytes)?;
             let from = self.transcoder(&bytes)?;
             let all = (first..self.count()).map(|level| {
                 let made = from.transcode(level, TargetFormat::Bc7Rgba, DecodeFlags::NONE);
@@ -280,15 +300,17 @@ impl File {
     pub fn pixels(&self, most: u32, kind: Kind) -> Result<(u32, u32, Vec<u8>), String> {
         let level = self.first(most);
         let (width, height) = self.size_of(level);
-        let bytes = held(&self.bytes)?;
         let rgba = match self.inside {
             Inside::Uastc | Inside::Etc1s => {
+                let bytes = held(&self.bytes)?;
                 let from = self.transcoder(&bytes)?;
                 let made = from.transcode(level, TargetFormat::Rgba32, DecodeFlags::NONE);
                 made.map_err(|e| format!("{DAMAGED}: {e:?}"))?
             }
             Inside::Ready(layout) => {
-                bytes_of(&self.plain(&bytes, level)?, layout, (width, height))?
+                let range = self.levels[level as usize].clone();
+                let held = self.bytes.read_part(range).map_err(unread)?;
+                bytes_of(&self.plain(&held, level)?, layout, (width, height))?
             }
         };
         if let Some(less) = smaller((width, height), &rgba, most, kind) {

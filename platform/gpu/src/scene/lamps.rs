@@ -273,6 +273,7 @@ impl Place {
 struct Source {
     position: Vec3,
     range: f32,
+    radius: f32,
     cone: Option<Cone>,
     panel: Option<Panel>,
     clear: f32,
@@ -283,6 +284,7 @@ impl Source {
         Self {
             position: light.position,
             range: light.range,
+            radius: light.radius,
             cone: light.cone,
             panel: light.panel,
             clear: light.clear,
@@ -746,7 +748,10 @@ mod tests {
             }
             let all = shadows.kept.iter().flat_map(|k| &k.maps);
             let used: u32 = all.map(|m| m.place.mask().count_ones()).sum();
-            assert_eq!(used, shadows.masks.iter().map(|m| m.count_ones()).sum());
+            assert_eq!(
+                used,
+                shadows.masks.iter().map(|m| m.count_ones()).sum::<u32>()
+            );
         }
     }
 

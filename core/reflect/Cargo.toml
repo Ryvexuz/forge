@@ -11,5 +11,8 @@ crate-type = ["rlib", "cdylib"]
 name = "reflect_bench"
 path = "examples/bench.rs"
 
+[dependencies]
+foundation = { path = "../foundation" }
+
 [lints]
 workspace = true

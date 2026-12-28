@@ -11,10 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use game_script::{
-    Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost, MaterialChange,
+    CameraChange, Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost,
+    MaterialChange,
 };
-use gpu::scene::Paint;
-use live_link::level_document::{self as level, Effect, GroundLayer, Light, LightKind};
+use gpu::scene::{self, Paint};
+use live_link::level_document::{self as level, Camera, Effect, GroundLayer, Light, LightKind};
 use vfx::Tuning;
 
 use super::effects::tuning_of;
@@ -26,7 +27,7 @@ use super::state::{STEP, World};
 /// Names of looks begin with this, and no graph has such names.
 pub(super) const LOOK: &str = "\u{3}";
 
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 24] = [
     "visible",
     "light",
     "light r",
@@ -48,7 +49,13 @@ const NAMES: [&str; 21] = [
     "effect g",
     "effect b",
     "effect opacity",
+    "camera fov",
+    "camera focus",
+    "camera stop",
 ];
+/// The parameter of materials that lays them along a road.
+const ALONG: &str = "along";
+
 const VISIBLE: usize = 0;
 const LIGHT: usize = 1;
 const LIGHT_COLOR: usize = 2;
@@ -60,10 +67,13 @@ const EFFECT: usize = 13;
 const AMOUNT: usize = 14;
 const EFFECT_COLOR: usize = 17;
 const OPACITY: usize = 20;
+const CAMERA: usize = 21;
+const FOCUS: usize = 22;
+const STOP: usize = 23;
 
 /// What cutscenes change by keys: the name in their files, the place in [`NAMES`], and how many
 /// numbers it has.
-const SCENE_NAMES: [(&str, usize, usize); 13] = [
+const SCENE_NAMES: [(&str, usize, usize); 16] = [
     ("visible", VISIBLE, 1),
     ("light", LIGHT, 1),
     ("light.color", LIGHT_COLOR, 3),
@@ -77,6 +87,9 @@ const SCENE_NAMES: [(&str, usize, usize); 13] = [
     ("effect.speed", AMOUNT + 2, 1),
     ("effect.color", EFFECT_COLOR, 3),
     ("effect.opacity", OPACITY, 1),
+    ("camera.fov", CAMERA, 1),
+    ("camera.focus", FOCUS, 1),
+    ("camera.stop", STOP, 1),
 ];
 
 /// Values of cutscenes begin with this if they are a parameter of what a model wears.
@@ -103,6 +116,7 @@ pub struct SceneDress {
     pub visible: bool,
     /// `None` while it is off, and without one.
     pub light: Option<Light>,
+    pub camera: Option<Camera>,
     pub tint: [f32; 3],
     pub glow: [f32; 3],
     pub effect: Option<Tuning>,
@@ -111,10 +125,11 @@ pub struct SceneDress {
 }
 
 impl SceneDress {
-    /// `light` and `effect` are those of the level. Values that are no looks change nothing here.
+    /// `light`, `effect` and `camera` are those of the level. Values that are no looks change nothing here.
     pub fn new<'a>(
         light: Option<&Light>,
         effect: Option<&Effect>,
+        camera: Option<&Camera>,
         values: impl IntoIterator<Item = (&'a str, &'a [f32])>,
     ) -> Self {
         let mut worn = Worn::default();
@@ -133,6 +148,7 @@ impl SceneDress {
         Self {
             visible: worn.is_on(VISIBLE),
             light: light.and_then(|light| lit(Some(worn), light)),
+            camera: camera.map(|camera| worn.camera(camera)),
             tint: worn.color(TINT, [1.0; 3]),
             glow: worn.color(GLOW, [0.0; 3]),
             effect: effect.map(|effect| worn.tune(tuning_of(effect))),
@@ -157,15 +173,6 @@ const CHANNELS: [&str; 8] = [
 ];
 const SECONDS: usize = 6;
 const SINCE: usize = 7;
-
-/// Whether a name with [`LOOK`] says how a colour gets to where it goes. Nothing keeps that.
-pub(super) fn is_on_the_way(name: &str) -> bool {
-    let Some(look) = name.strip_prefix(LOOK) else {
-        return false;
-    };
-    let color = channel_of(look).is_some_and(|(_, channel, _)| channel >= 3);
-    color || value_of(look).is_some_and(|(channel, ..)| channel >= DYE_FROM)
-}
 
 /// Tint or glow, the place in [`CHANNELS`], and the material or nothing.
 fn channel_of(name: &str) -> Option<(usize, usize, &str)> {
@@ -204,20 +211,29 @@ impl Coat {
         std::array::from_fn(|i| self.0[i].map(|value| value as f32))
     }
 
-    /// `clock` is in steps.
+    /// The part of the way that it has come, unless it is there. `clock` is in steps.
+    fn way(&self, clock: f64) -> Option<f32> {
+        part_of(self.0[SINCE], self.seconds(), clock)
+    }
+
     fn now(&self, usual: [f32; 3], clock: f64) -> [f32; 3] {
         let goal = self.goal();
         let goal: [f32; 3] = std::array::from_fn(|i| goal[i].unwrap_or(usual[i]));
-        let passed = (clock - self.0[SINCE].unwrap_or(f64::MIN)) * STEP;
-        if self.seconds() <= 0.0 || passed >= self.seconds() {
+        let Some(part) = self.way(clock) else {
             return goal;
-        }
-        let part = (passed / self.seconds()).max(0.0) as f32;
+        };
         std::array::from_fn(|i| {
             let from = self.0[3 + i].map_or(usual[i], |value| value as f32);
             from + (goal[i] - from) * part
         })
     }
+}
+
+/// How far something has come that began at a step and takes some seconds, from 0 to 1. `None` once
+/// it is over.
+fn part_of(since: Option<f64>, seconds: f64, clock: f64) -> Option<f32> {
+    let passed = (clock - since.unwrap_or(f64::MIN)) * STEP;
+    (seconds > 0.0 && passed < seconds).then(|| (passed / seconds).max(0.0) as f32)
 }
 
 /// Names of values are `value `, the place in [`Dye`], a space, the parameter, a colon and the
@@ -240,20 +256,21 @@ impl Dye {
         self.0[DYE_SECONDS].unwrap_or(0.0)
     }
 
-    /// `clock` is in steps. Nothing if it is as usual.
+    /// See [`Coat::way`].
+    fn way(&self, clock: f64) -> Option<f32> {
+        part_of(self.0[DYE_SINCE], self.seconds(), clock)
+    }
+
+    /// Nothing if it is as usual.
     fn now(&self, usual: [f32; 4], clock: f64) -> Option<[f32; 4]> {
         let of = |first: usize| -> [f32; 4] {
             std::array::from_fn(|i| self.0[first + i].map_or(usual[i], |value| value as f32))
         };
         let goal = of(0);
-        let passed = (clock - self.0[DYE_SINCE].unwrap_or(f64::MIN)) * STEP;
-        if self.seconds() <= 0.0 || passed >= self.seconds() {
-            return self.0[..DYE_FROM]
-                .iter()
-                .any(Option::is_some)
-                .then_some(goal);
-        }
-        let part = (passed / self.seconds()).max(0.0) as f32;
+        let Some(part) = self.way(clock) else {
+            let given = self.0[..DYE_FROM].iter().any(Option::is_some);
+            return given.then_some(goal);
+        };
         let from = of(DYE_FROM);
         Some(std::array::from_fn(|i| {
             from[i] + (goal[i] - from[i]) * part
@@ -316,6 +333,18 @@ impl Worn {
         }
     }
 
+    /// Focused at nothing, everything is sharp.
+    pub fn camera(&self, camera: &Camera) -> Camera {
+        let stop = self.0[STOP].unwrap_or(camera.stop);
+        let focus = self.0[FOCUS].or(camera.focus);
+        Camera {
+            fov: self.0[CAMERA].unwrap_or(camera.fov).clamp(1.0, 179.0),
+            focus: focus.filter(|focus| *focus > 0.0),
+            stop: stop.clamp(*Camera::STOPS.start(), *Camera::STOPS.end()),
+            ..*camera
+        }
+    }
+
     fn tune(&self, usual: Tuning) -> Tuning {
         let [r, g, b, a] = usual.tint;
         let [r, g, b] = self.color(EFFECT_COLOR, [r, g, b]);
@@ -347,6 +376,7 @@ pub(super) fn lit(worn: Option<Worn>, light: &Light) -> Option<Light> {
         kind,
         color: now.color,
         intensity: now.intensity,
+        size: light.size,
         shadows: light.shadows,
     })
 }
@@ -399,6 +429,12 @@ impl Looks {
         coat.copied().unwrap_or_default()
     }
 
+    fn dye(&self, entity: EntityId, part: &str, parameter: &str) -> Dye {
+        let dyes = self.dyes.get(&entity);
+        let dye = dyes.and_then(|dyes| dyes.get(&(part.to_owned(), parameter.to_owned())));
+        dye.copied().unwrap_or_default()
+    }
+
     pub fn is_hidden(&self, entity: EntityId) -> bool {
         self.get(entity).is_some_and(|worn| !worn.is_on(VISIBLE))
     }
@@ -410,6 +446,54 @@ impl World {
             true => self.party.step.into(),
             false => self.looks.clock,
         }
+    }
+
+    /// The camera of an entity with what scripts and cutscenes say of it.
+    pub(super) fn camera_now(&self, entity: EntityId, camera: &Camera) -> Camera {
+        let worn = self.looks.get(entity);
+        worn.map_or(*camera, |worn| worn.camera(camera))
+    }
+
+    /// A value of an entity for later, with a name that may begin with [`LOOK`]. How a colour gets
+    /// to where it goes only counts until it is there, and the step in which it began is said as
+    /// how many have passed since.
+    pub(super) fn kept_look(
+        &self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+    ) -> Option<GraphValue> {
+        let Some((goes_on, began)) = self.on_the_way(entity, name) else {
+            return Some(value);
+        };
+        goes_on.then_some(match value {
+            GraphValue::Number(at) if began => GraphValue::Number(self.look_clock() - at),
+            value => value,
+        })
+    }
+
+    /// What [`Self::kept_look`] said, for an entity that is back.
+    pub(super) fn look_again(&self, entity: EntityId, name: &str, value: GraphValue) -> GraphValue {
+        match (self.on_the_way(entity, name), value) {
+            (Some((_, true)), GraphValue::Number(passed)) => {
+                GraphValue::Number(self.look_clock() - passed)
+            }
+            (_, value) => value,
+        }
+    }
+
+    /// For a name that says how a colour gets to where it goes: whether it is not there yet, and
+    /// whether this is the step in which it began.
+    fn on_the_way(&self, entity: EntityId, name: &str) -> Option<(bool, bool)> {
+        let look = name.strip_prefix(LOOK)?;
+        let clock = self.look_clock();
+        if let Some((what, channel, material)) = channel_of(look) {
+            let coat = self.looks.coat(entity, what, material);
+            return (channel >= 3).then(|| (coat.way(clock).is_some(), channel == SINCE));
+        }
+        let (channel, parameter, part) = value_of(look)?;
+        let dye = self.looks.dye(entity, part, parameter);
+        (channel >= DYE_FROM).then(|| (dye.way(clock).is_some(), channel == DYE_SINCE))
     }
 
     /// Factors for the colours of a model, and what it glows with.
@@ -523,7 +607,7 @@ impl World {
 
     /// The effect of an entity is as its looks say, if one at this place changed that.
     fn retune(&mut self, entity: EntityId, place: usize) -> Result<(), String> {
-        if place >= EFFECT
+        if (EFFECT..=OPACITY).contains(&place)
             && let Some(effect) = self.known(entity)?.components.effect.as_ref()
         {
             let worn = self.looks.get(entity).unwrap_or_default();
@@ -561,6 +645,7 @@ impl World {
                 VISIBLE => None,
                 LIGHT..=RANGE => parts.light.is_none().then_some("light"),
                 TINT..EFFECT => parts.model.is_none().then_some("model"),
+                CAMERA.. => parts.camera.is_none().then_some("camera"),
                 _ => parts.effect.is_none().then_some("effect of its own"),
             };
             if let Some(missing) = missing {
@@ -683,6 +768,18 @@ impl LookHost for World {
                         .flat_map(|c| numbers(LIGHT_COLOR, Some(*c))),
                 );
             }
+            Look::Camera(camera) => {
+                if parts.camera.is_none() {
+                    return Err(lacks("camera"));
+                }
+                let Some(CameraChange { fov, focus, stop }) = camera else {
+                    changes.extend((CAMERA..=STOP).map(|place| (place, None)));
+                    return self.dress(entity, changes, everyone);
+                };
+                for (place, value) in (CAMERA..).zip([fov, focus, stop]) {
+                    changes.extend(said(place, value));
+                }
+            }
             // These are done.
             Look::Tint(_) | Look::Glow(_) | Look::Material { .. } | Look::Parameter(_) => {}
             Look::Effect(effect) => {
@@ -720,6 +817,11 @@ impl LookHost for World {
         let light = self.known(entity)?.components.light.as_ref();
         let worn = self.looks.get(entity).unwrap_or_default();
         Ok(light.map(|light| worn.light(light)))
+    }
+
+    fn camera(&self, entity: EntityId) -> Result<Option<Camera>, String> {
+        let camera = self.known(entity)?.components.camera.as_ref();
+        Ok(camera.map(|camera| self.camera_now(entity, camera)))
     }
 
     fn change_effect(&mut self, handle: u64, change: EffectChange, everyone: bool) {
@@ -885,6 +987,7 @@ impl World {
                 }
             }
         }
+        let road = super::laid::is_road(&model.asset);
         let rest = (!all.is_empty() && !one_by_one).then_some((None, (all, "")));
         let parts = parts.into_iter().map(|(index, worn)| (Some(index), worn));
         (rest.into_iter().chain(parts))
@@ -893,7 +996,14 @@ impl World {
                 part: index,
                 material,
                 values: match self.level.materials.get(material) {
-                    Some(loaded) => self.dyed(entity, part, loaded),
+                    Some(loaded) => {
+                        let mut values = self.dyed(entity, part, loaded);
+                        let told = |value: &scene::GraphValue| &*value.name == ALONG;
+                        if road && !values.iter().any(told) && loaded.takes(ALONG, &[1.0]).is_ok() {
+                            values.push(scene::GraphValue::new(ALONG, &[1.0]));
+                        }
+                        values
+                    }
                     None => Vec::new(),
                 },
             })
@@ -1067,10 +1177,7 @@ impl World {
             }
             None => {}
         }
-        let dyes = self.looks.dyes.get(&entity);
-        let key = (part.to_owned(), parameter.to_owned());
-        let old = dyes.and_then(|dyes| dyes.get(&key)).copied();
-        let old = old.unwrap_or_default();
+        let old = self.looks.dye(entity, part, parameter);
         let name = |channel: usize| format!("{VALUE}{channel} {parameter}:{part}");
         if seconds > 0.0 {
             // Whoever says it in every step does not begin anew each time.

@@ -593,7 +593,9 @@ impl Loader {
                 Loaded::Sequence(sequence)
             }
             AssetKind::Model => Loaded::Model(Arc::new(self.files.model(&self.document, name)?)),
-            AssetKind::Texture => Loaded::Texture(self.files.held(&self.document, name)?),
+            AssetKind::Texture | AssetKind::ColorTable => {
+                Loaded::Texture(self.files.held(&self.document, name)?)
+            }
             AssetKind::Sound => Loaded::Sound(bytes()?),
             AssetKind::Font => Loaded::Font(bytes()?),
             AssetKind::SoundBank => {
@@ -669,6 +671,7 @@ impl LoadedLevel {
     /// The assets that have to be there at the start of a level in parts, besides what is small.
     fn used(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.document.world.sky.texture.iter().cloned().collect();
+        out.extend(self.document.world.color_table.clone());
         let terrain = self.document.terrain.iter();
         for layer in terrain.clone().flat_map(|terrain| &terrain.layers) {
             out.extend(layer.texture.iter().chain(&layer.normal).cloned());

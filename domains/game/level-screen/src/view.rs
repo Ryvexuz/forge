@@ -4,6 +4,7 @@
 use foundation::aabb::DAabb3;
 use foundation::mat::DMat4;
 use foundation::vec::DVec3;
+use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{
     Button, EditError, Keys, MarkOptions, PathMarkKind, Role, Shapes, Viewport,
 };
@@ -154,7 +155,12 @@ impl ViewPanel {
             .unwrap_or_default()
         {
             let at = seen.under.unwrap_or(viewport.camera.pivot);
-            if let Err(error) = session.place(&file.path, at) {
+            let inputs = [
+                ("path", file.path.as_str().into()),
+                ("at", at.to_array().into()),
+            ];
+            let step = Step::default();
+            if let Err(error) = changes::ask(session, "object.from_file", inputs, step) {
                 seen.problems.push(error);
             }
         }

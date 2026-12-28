@@ -42,6 +42,22 @@ commit `cf16769bb0ede9c45d57d06068ff0689e9702f5c`, from
 sha256 `4a6b3fed152fd0fa3d9a855f0e8ed06e74ecd5fa1021ae2e1fc3249c30d769bd`.
 Leave out its `Assets` folder, which the benchmark does not use.
 
+## Box3D
+
+A third column, on the same scenes. Not part of the repository either. MIT, commit
+`804557eb957ae77454c33f09b34a23bd4ffb0708` of `https://github.com/erincatto/box3d` (still alpha).
+Configure with `-DBOX3D_DIR=<box3d>` and run it with 4 sub-steps, its default:
+
+    box3d_bench <scenes>/<scene>.scene <threads> 4 <poses-file>
+
+It has no ray-cast vehicle, so it leaves out that scene.
+
+## The game's own scenes
+
+`scene_bench <scene> <threads>` (`destruction-kit`) runs walls blown into piles, ragdolls, cars,
+walkers and rolling balls through `game-physics`, and prints every step's time and a fingerprint
+of where things ended up.
+
 ## Running
 
     cargo build --release -p game-physics --example parity_bench

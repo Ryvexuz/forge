@@ -190,6 +190,7 @@ pub(crate) fn kind(value: &Value) -> &'static str {
 /// The message of an error without the traceback.
 pub(crate) fn plain(error: &Error) -> String {
     match error {
+        Error::CallbackError { cause, .. } => plain(cause),
         Error::RuntimeError(text) => text.lines().next().unwrap_or("").to_owned(),
         other => other.to_string(),
     }
@@ -209,6 +210,8 @@ pub(crate) fn show(value: &Value) -> Result<String> {
             }
         }
         Value::Vector(v) => format!("{}, {}, {}", v.x(), v.y(), v.z()),
+        // What `pcall` caught.
+        Value::Error(error) => plain(error),
         Value::Function(_) | Value::Thread(_) | Value::Buffer(_) => value.type_name().to_owned(),
         other => other.to_string()?,
     })
@@ -1307,6 +1310,14 @@ fn game(lib: &Library<'_>) -> Result<()> {
         s.host(|host| host.set_smoothing(way.as_deref()))?
             .map_err(Error::runtime)
     })?;
+    lib.add("set_blur", |_, s, (what, on): (String, Option<bool>)| {
+        s.need_running("game.set_blur")?;
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.set_blur(&what, on))?
+            .map_err(Error::runtime)
+    })?;
     lib.add("set_gpu_time", |_, s, ms: Option<f64>| {
         s.need_running("game.set_gpu_time")?;
         if s.is_replay() {
@@ -1392,10 +1403,7 @@ fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         })?;
         globals.raw_set(name, log)?;
     }
-    globals.raw_set(
-        "tostring",
-        lua.create_function(|_, value: Value| show(&value))?,
-    )?;
+    basics(lua, shared)?;
 
     let s = shared.clone();
     let parameters = lua.create_function(move |lua, defaults: Table| {
@@ -1462,8 +1470,16 @@ fn globals(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         only_while_loading(&s, "calls")?;
         net::calls(&s, &table)
     })?;
-    globals.raw_set("calls", calls)?;
+    globals.raw_set("calls", calls)
+}
 
+/// Parts of Luau that would differ from run to run.
+pub(crate) fn basics(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
+    let globals = lua.globals();
+    globals.raw_set(
+        "tostring",
+        lua.create_function(|_, value: Value| show(&value))?,
+    )?;
     // Random numbers come from the engine, one stream per entity, so that replays repeat them.
     let math: Table = globals.raw_get("math")?;
     math.raw_set("randomseed", Value::Nil)?;

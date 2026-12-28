@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use game_editor::commands::{Step, changes};
 use game_editor::session::Session;
 use live_link::level_document::Animation;
 
@@ -56,20 +57,14 @@ pub fn figure_of_selection(session: &Session) -> Option<(String, Vec<String>)> {
 pub fn create(session: &mut Session, path: &str) -> Result<(), String> {
     let (_, clips) = figure_of_selection(session).ok_or("the object has no clips")?;
     graph_screen::create(session.root(), path, &clips)?;
-    let label = "Make Animation Graph";
-    // One step, whose number no control uses.
-    let token = u64::MAX;
-    let shown = |e: game_editor::level_edit::EditError| e.to_string();
-    let asset = session.use_file(path, label, token).map_err(shown)?;
     let ids: Vec<u64> = session.editor.selection().iter().copied().collect();
-    let done = session
-        .editor
-        .change_components(label, Some(token), &ids, |_, parts| {
-            if let Some(model) = &mut parts.model {
-                model.animation = Some(Animation::Graph(asset.clone()));
-            }
-        });
-    done.map(|_| ()).map_err(shown)
+    let step = Step::once("Make Animation Graph");
+    let done = changes::change_components(session, step, &ids, |_, parts| {
+        if let Some(model) = &mut parts.model {
+            model.animation = Some(Animation::Graph(path.to_owned()));
+        }
+    });
+    done.map_err(|e| e.to_string())
 }
 
 /// A name for a new graph beside the model: `models/hero.glb` gives

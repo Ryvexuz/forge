@@ -7,6 +7,7 @@ use super::bounce;
 use super::describe::is_finite;
 use super::impostor::{SIDES, facing, side_for};
 use super::keep::{Ball, Patch};
+use super::levels::Sight;
 use super::light::{Cascade, Tile, View};
 use super::model::{IDENTITY, moved, sphere, stretch};
 use super::models::{Drawn, ModelBatch, Models, Placement, halves};
@@ -240,9 +241,28 @@ impl Heap {
 /// All shapes that the stands of a frame need.
 pub(super) struct Shapes {
     pub list: Vec<Drawn>,
-    /// What copies are collected by. A model has one, and a flat one has one for each side.
+    /// What copies are collected by. A model has one for each of its versions, and a flat one has one
+    /// for each side.
     slots: Vec<Vec<Group>>,
-    first: Vec<(ModelId, usize)>,
+    known: Vec<Known>,
+}
+
+/// Where a model is among the slots.
+struct Known {
+    model: ModelId,
+    slot: usize,
+    /// How far each simpler version of it strays, in its own units. They have the slots after its own.
+    strays: Vec<f32>,
+}
+
+impl Known {
+    /// The slot of the version that is good enough for a copy. Shadows ask for the same one: what strays further
+    /// than what is seen, or less far, throws a shadow on it.
+    fn fit(&self, copy: &Copy, sight: &Sight) -> usize {
+        let allowed = sight.allows((copy.center, copy.radius));
+        let fits = |stray: &f32| stray * copy.scale < allowed;
+        self.slot + self.strays.iter().rposition(fits).map_or(0, |i| i + 1)
+    }
 }
 
 impl Shapes {
@@ -250,7 +270,7 @@ impl Shapes {
         let mut shapes = Self {
             list: Vec::new(),
             slots: Vec::new(),
-            first: Vec::new(),
+            known: Vec::new(),
         };
         for stand in stands {
             for level in stand.levels {
@@ -264,12 +284,32 @@ impl Shapes {
     }
 
     fn add(&mut self, models: &mut Models, ctx: &GpuContext, model: ModelId, flat: bool) {
-        if self.first.iter().any(|(known, _)| *known == model) {
+        if self.known.iter().any(|known| known.model == model) {
             return;
         }
-        self.first.push((model, self.slots.len()));
+        let slot = self.slots.len();
+        let strays = models.strays(model);
+        self.add_version(models, ctx, (model, None), flat);
+        for version in 0..strays.len() {
+            self.add_version(models, ctx, (model, Some(version)), false);
+        }
+        self.known.push(Known {
+            model,
+            slot,
+            strays,
+        });
+    }
+
+    fn add_version(
+        &mut self,
+        models: &mut Models,
+        ctx: &GpuContext,
+        (model, version): (ModelId, Option<usize>),
+        flat: bool,
+    ) {
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
-        models.plain_shape(ctx, &Placed::new(model, IDENTITY), &mut parts, &mut solids);
+        let placed = Placed::new(model, IDENTITY);
+        models.plain_shape(ctx, (&placed, version), &mut parts, &mut solids);
         // What is seen through would have to be sorted among everything else.
         parts.retain(|part: &Drawn| !part.blended && !part.through);
         let mut groups: Vec<Group> = Vec::new();
@@ -307,9 +347,9 @@ impl Shapes {
         }
     }
 
-    fn slot(&self, model: ModelId) -> usize {
-        let known = self.first.iter().find(|(known, _)| *known == model);
-        known.map_or(0, |(_, slot)| *slot)
+    /// `new` got to know all models of its stands.
+    fn known(&self, model: ModelId) -> Option<&Known> {
+        self.known.iter().find(|known| known.model == model)
     }
 
     fn heap(&self) -> Heap {
@@ -399,6 +439,7 @@ pub(super) fn traced<'a>(
                     lamps: None,
                     tint: copy.color,
                     glow: [0.0; 3],
+                    has_lamps: false,
                 };
                 (placed, (copy.center, [copy.radius; 3]))
             })
@@ -421,7 +462,7 @@ impl Shapes {
     pub(super) fn seen(
         &self,
         stands: &[Stand],
-        view: &View,
+        (view, sight): (&View, &Sight),
         (height, sways): (f32, f32),
         (sun, near): (Vec3, Option<&Cascade>),
         trodden: &Trodden,
@@ -453,10 +494,11 @@ impl Shapes {
             if !in_view && near.is_none() {
                 continue;
             }
-            let levels: Vec<usize> = (stand.levels.iter())
-                .map(|level| self.slot(level.model))
+            let levels: Vec<&Known> = (stand.levels.iter())
+                .filter_map(|level| self.known(level.model))
                 .collect();
-            let flat = stand.flat.map(|model| self.slot(model));
+            let flat = stand.flat.and_then(|model| self.known(model));
+            let flat = flat.map(|known| known.slot);
             for copy in &patch.copies {
                 let away = view.looks_away(copy.center);
                 let grow = grown(stand, copy, view);
@@ -480,7 +522,7 @@ impl Shapes {
                 if visible {
                     if let Some(level) = level {
                         lit.put(
-                            levels[level],
+                            levels[level].fit(copy, sight),
                             away,
                             copy.placement(copy.standing(grow, trodden)),
                         );
@@ -507,7 +549,8 @@ impl Shapes {
                     }
                     _ => {
                         let place = copy.standing(grow, trodden);
-                        dark.put(levels[levels.len() - 1], deep, copy.placement(place));
+                        let slot = levels[levels.len() - 1].fit(copy, sight);
+                        dark.put(slot, deep, copy.placement(place));
                     }
                 }
             }
@@ -531,15 +574,16 @@ impl Shapes {
     pub(super) fn middle(
         &self,
         stands: &[Stand],
-        view: &View,
+        (view, sight): (&View, &Sight),
         (sun, map): (Vec3, &Cascade),
         rows: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let mut heap = self.heap();
         let stands = (stands.iter()).filter(|stand| shades(stand, map) && in_reach(stand, view));
         for stand in stands {
-            let flat = stand.flat.map(|model| self.slot(model));
-            let Some(last) = stand.levels.last().map(|level| self.slot(level.model)) else {
+            let flat = stand.flat.and_then(|model| self.known(model));
+            let last = stand.levels.last();
+            let Some(last) = last.and_then(|level| self.known(level.model)) else {
                 continue;
             };
             let copies = stand.patch.copies.iter();
@@ -551,9 +595,13 @@ impl Shapes {
                 let deep = -dot(copy.center, sun);
                 if let Some(flat) = flat {
                     let (side, rows) = copy.flat(sun, grow, PUSHED);
-                    heap.put(flat + side, deep, copy.placement(rows));
+                    heap.put(flat.slot + side, deep, copy.placement(rows));
                 } else {
-                    heap.put(last, deep, copy.placement(copy.grown(grow)));
+                    heap.put(
+                        last.fit(copy, sight),
+                        deep,
+                        copy.placement(copy.grown(grow)),
+                    );
                 }
             }
         }
@@ -562,11 +610,12 @@ impl Shapes {
         solids
     }
 
-    /// Shadows in a part of a map that outlives the frame, so they are the same wherever the eye is. `reach`
-    /// is that of the whole map.
+    /// Shadows in a part of a map that outlives the frame, so they are of the same size wherever the eye is.
+    /// `reach` is that of the whole map.
     pub(super) fn far(
         &self,
         stands: &[Stand],
+        sight: &Sight,
         (sun, map, reach): (Vec3, &Cascade, f32),
         rows: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
@@ -574,14 +623,15 @@ impl Shapes {
         for stand in (stands.iter()).filter(|stand| falls_in(stand, map, reach)) {
             let copies = stand.patch.copies.iter();
             let copies = copies.filter(|copy| map.holds(copy.center, copy.radius));
-            if let Some(flat) = stand.flat.map(|model| self.slot(model)) {
+            if let Some(flat) = stand.flat.and_then(|model| self.known(model)) {
                 for copy in copies {
                     let (side, rows) = copy.flat(sun, 1.0, PUSHED);
-                    heap.put(flat + side, 0.0, copy.placement(rows));
+                    heap.put(flat.slot + side, 0.0, copy.placement(rows));
                 }
-            } else if let Some(level) = stand.levels.last() {
-                let slot = self.slot(level.model);
-                heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
+            } else if let Some(last) = stand.levels.last().and_then(|l| self.known(l.model)) {
+                for copy in copies {
+                    heap.put(last.fit(copy, sight), 0.0, copy.placement(copy.place));
+                }
             }
         }
         let [_, solids, _] = self.batch(&heap, 0.0, rows);
@@ -592,15 +642,19 @@ impl Shapes {
     pub(super) fn lamp(
         &self,
         stands: &[Stand],
+        sight: &Sight,
         tile: &Tile,
         rows: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let mut heap = self.heap();
         for (stand, level) in by_lamp(stands, tile) {
-            let slot = self.slot(level);
+            let Some(known) = self.known(level) else {
+                continue;
+            };
             let copies = stand.patch.copies.iter();
-            let copies = copies.filter(|copy| tile.holds(copy.center, copy.radius));
-            heap.0[slot].extend(copies.map(|copy| (0.0, copy.placement(copy.place))));
+            for copy in copies.filter(|copy| tile.holds(copy.center, copy.radius)) {
+                heap.put(known.fit(copy, sight), 0.0, copy.placement(copy.place));
+            }
         }
         let [_, solids, _] = self.batch(&heap, 0.0, rows);
         solids

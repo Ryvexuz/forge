@@ -2,13 +2,13 @@
 //! gives the renderer, too.
 
 use foundation::mat::DMat4;
-use foundation::transform::DTransform;
+use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Finishing, Picture, Rows, ShownLight, ShownModel, View as GameView};
-use live_link::level_document::{Light, WorldSettings};
+use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView, finish_at};
+use live_link::level_document::{Finish, Light, WorldSettings};
 use viewport_tools::{Lens, View};
 
-use super::{LevelEditor, wide};
+use super::{LevelEditor, narrow, wide};
 
 /// Metres. Nearer than a player's camera, because editors look at small things
 /// from close up.
@@ -28,12 +28,20 @@ impl LevelEditor {
             fog,
             mist,
             look,
+            finish,
             wind,
             ..
         } = &self.level.world;
         let mut models = Vec::new();
         let mut lights = Vec::new();
+        let mut zones = Vec::new();
         for entity in self.objects() {
+            if let Some(zone) = self.finish_zone(entity).filter(|_| !self.is_unseen(entity)) {
+                let at = self.world(entity);
+                let at =
+                    Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into());
+                zones.push((entity, zone, at));
+            }
             let (model, light) = (self.model(entity), self.light(entity));
             if (model.is_none() && light.is_none()) || self.is_unseen(entity) {
                 continue;
@@ -76,6 +84,7 @@ impl LevelEditor {
                 fov_y: fov_y as f32,
                 near: NEAR,
                 far: FAR,
+                focus: None,
             },
             lenses: Default::default(),
             sky,
@@ -91,7 +100,11 @@ impl LevelEditor {
             decals: Vec::new(),
             tracks: Vec::new(),
             waters: self.waters(),
-            finishing: Finishing::default(),
+            // Nobody would see what they do if it was blurred while the view turns.
+            finish: Finish {
+                shutter: 0.0,
+                ..finish_at(*finish, zones, view.eye().into())
+            },
             presses: Vec::new(),
         })
     }
@@ -104,6 +117,7 @@ fn shown_light(entity: u64, light: &Light, at: DTransform) -> ShownLight {
         position: at.translation.into(),
         direction: at.rotation.rotate_vec(-DVec3::Z).into(),
         color: Vec3::from_array(light.color) * light.intensity,
+        size: light.size,
         shadows: light.shadows,
     }
 }

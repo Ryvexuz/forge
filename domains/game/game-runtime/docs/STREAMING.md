@@ -96,15 +96,14 @@ are there, and what played before goes on until then.
 ### What is remembered
 
 What differs from the level file when a group is put away is kept and comes back with it: places,
-speeds, properties, the clip that is played, values of animation graphs, values that scripts `persist`, children that were destroyed, copies of prefabs
+speeds, properties, the clip that is played, animation graphs with their values and states, values that scripts `persist`, children that were destroyed, copies of prefabs
 that were spawned. What was destroyed stays so.
 
 For scripts, something that sleeps has `entity.valid` false and `entity.asleep` true. Time stands
-still for it: its timers and tasks end, and `on_return` runs when it is back. Its animation graph
-begins anew with the values it had. Its screens close. Particles and sounds that hang on it end, and those that the level gives it
-start again; what a script started, the script starts again. Up to 16 events
-wait for it. Destroying it works, without `on_destroy`. How fast something was turning is not
-kept, and what only one computer shows, such as sparks, does not sleep.
+still for it: its timers and tasks end, and `on_return` runs when it is back. Its screens close.
+Particles and sounds that hang on it end, and those that the level gives it start again; what a script
+started, the script starts again. Up to 16 events wait for it. Destroying it works, without `on_destroy`.
+What only one computer shows, such as sparks, does not sleep.
 
 A copy of a prefab whose model nobody has read yet is read on the spot, with a pause. `world.preload`
 avoids that.
@@ -214,9 +213,10 @@ Reading and writing go on beside the editor, and reading can be undone.
 grass are worked out in squares around the eye, beside the game, from the shape of the ground and its layers. They
 come and go as somebody walks, on ground of any size, and nothing about them is in a file, in a saved game
 or on the line. The part of them that is in the way is there for physics and for ways wherever the ground is.
-Models are drawn as they are up close, with about a quarter of their triangles farther off, and as flat pictures
-from the direction they are seen from beyond that. The game makes both by itself in up to half a second for a
-kind, beside the game. Changing the ground in the editor grows only the squares under the brush again.
+Models are drawn as they are up close, with a third of their leaves or needles farther off, with a ninth if that is
+still much, and as flat pictures from the direction they are seen from beyond that. The game makes all of them by
+itself, beside the game. Stones and trunks also use the [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models)
+that every model has. Changing the ground in the editor grows only the squares under the brush again.
 
 Compared with the documentation of Unreal 5.9, Unity 6.7 and Godot 4.8, read in December 2026:
 
@@ -244,7 +244,7 @@ Unity [Grass](https://docs.unity3d.com/Manual/terrain-Grass.html),
 Godot [MultiMeshInstance3D](https://docs.godotengine.org/en/stable/tutorials/3d/using_multi_mesh_instance.html).
 How Unreal's materials move leaves is from general knowledge.
 
-The example [wood](../examples/wood/README.md) has eight kinds on 512 by 512 metres. On an AMD 740M, the small
+The example [wood](../examples/wood/README.md) has twelve kinds on 512 by 512 metres. On an AMD 740M, the small
 graphics unit in a processor, a picture of 1920 by 1080 with four samples takes 41 to 46 ms at `high`, measured with
 other programs running. The resolution control brings that down to what the player allows.
 

@@ -2,7 +2,7 @@
 //! coordination, streaming large-blob ingestion, and journaled atomic crash recovery.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -349,62 +349,28 @@ impl DerivedCache {
         provenance: ProvenanceRecord,
     ) -> Result<DerivedPutOutcome, AssetDbError> {
         key.validate()?;
+        validate_parents(&provenance)?;
+        // Others go on with the cache while this one is written, however large it is.
+        let staged = StagedBlob::write(&self.root.join(BLOBS_DIR), reader)?;
         let _lock = AdvisoryFileLock::acquire(
             self.root.join(CACHE_LOCK_FILE),
             "derived-cache-put",
             self.lock_policy,
         )?;
         self.refresh_from_disk_locked()?;
-        self.put_streaming_locked(key, reader, provenance)
+        self.publish_locked(key, staged, provenance)
     }
 
-    fn put_streaming_locked<R: Read>(
+    fn publish_locked(
         &mut self,
         key: DerivedKey,
-        reader: &mut R,
+        mut staged: StagedBlob,
         provenance: ProvenanceRecord,
     ) -> Result<DerivedPutOutcome, AssetDbError> {
-        for parent in &provenance.parent_hashes {
-            validate_sha256_hex(parent, "ProvenanceRecord.parent_hashes")?;
-        }
-
         let blobs_dir = self.root.join(BLOBS_DIR);
-        let tx_seq = CACHE_TX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tx_id = format!("{}-{tx_seq}", std::process::id());
-        let tmp_name = format!(".tmp.derived.{tx_id}");
-        let tmp_path = blobs_dir.join(&tmp_name);
-
-        let stream_res = (|| -> Result<(u64, String), AssetDbError> {
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| io_err(&tmp_path, e))?;
-            let mut hasher = Sha256Hasher::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut total = 0u64;
-            loop {
-                let n = reader.read(&mut buf).map_err(|e| io_err(&tmp_path, e))?;
-                if n == 0 {
-                    break;
-                }
-                tmp_file
-                    .write_all(&buf[..n])
-                    .map_err(|e| io_err(&tmp_path, e))?;
-                hasher.update(&buf[..n]);
-                total += n as u64;
-            }
-            tmp_file.sync_all().map_err(|e| io_err(&tmp_path, e))?;
-            Ok((total, hasher.finalize_hex()))
-        })();
-
-        let (size_bytes, artifact_sha256) = match stream_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        };
+        let tx_id = staged.id.clone();
+        let tmp_name = staged.name.clone();
+        let (size_bytes, artifact_sha256) = (staged.size, staged.sha256.clone());
 
         let cache_id = key.cache_id();
         let entry = DerivedEntry {
@@ -424,9 +390,12 @@ impl DerivedCache {
         let tx_sha = sha256_hex(tx_body.as_bytes());
         let full_wal = format!("{tx_body}COMMIT tx={tx_id} tx_sha256={tx_sha}\n");
         atomic_write_file(&journal_path, full_wal.as_bytes())?;
+        // From here on the journal answers for the file, also when something fails.
+        staged.hand_over();
 
         // Promote staged blob (deduplicating if valid target blob already exists).
-        let blob_deduplicated = promote_staged_blob(&blobs_dir, &tmp_name, &artifact_sha256, size_bytes)?;
+        let blob_deduplicated =
+            promote_staged_blob(&blobs_dir, &tmp_name, &artifact_sha256, size_bytes)?;
 
         let entry_replaced = self.entries.insert(cache_id, entry.clone()).is_some();
         self.write_index_locked()?;
@@ -459,6 +428,8 @@ impl DerivedCache {
             PendingCompute::begin(&self.root, &key.source_sha256)?
         };
         let computed = compute()?;
+        validate_parents(&provenance)?;
+        let staged = StagedBlob::write(&self.root.join(BLOBS_DIR), &mut computed.as_slice())?;
         let _lock = self.lock_for_read()?;
         if self.entries.contains_key(&key.cache_id())
             && let Some(bytes) = self.get_bytes_locked(&key)?
@@ -470,7 +441,7 @@ impl DerivedCache {
                 "source invalidated during computation".into(),
             ));
         }
-        self.put_streaming_locked(key, &mut computed.as_slice(), provenance)?;
+        self.publish_locked(key, staged, provenance)?;
         Ok((computed, CacheHitStatus::MissComputed))
     }
 
@@ -518,7 +489,8 @@ impl DerivedCache {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with(".tmp.") || !referenced.contains(name) {
+            let staged = name.starts_with(".tmp.");
+            if (staged && is_abandoned(&path)?) || (!staged && !referenced.contains(name)) {
                 let len = item.metadata().map(|m| m.len()).unwrap_or(0);
                 if path.is_file() {
                     fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
@@ -628,14 +600,17 @@ impl DerivedCache {
 
     fn load_index_if_present(&mut self) -> Result<(), AssetDbError> {
         let index_path = self.root.join(INDEX_FILE);
-        if !index_path.try_exists().map_err(|e| io_err(&index_path, e))? {
+        if !index_path
+            .try_exists()
+            .map_err(|e| io_err(&index_path, e))?
+        {
             return Ok(());
         }
         ensure_not_symlink(&index_path)?;
         let text = fs::read_to_string(&index_path).map_err(|e| io_err(&index_path, e))?;
-        let trimmed_end = text
-            .strip_suffix('\n')
-            .ok_or_else(|| AssetDbError::CorruptStore("derived index missing trailing newline".into()))?;
+        let trimmed_end = text.strip_suffix('\n').ok_or_else(|| {
+            AssetDbError::CorruptStore("derived index missing trailing newline".into())
+        })?;
         let split_idx = trimmed_end.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
         let body = &text[..split_idx];
         let trailer = &trimmed_end[split_idx..];
@@ -652,9 +627,9 @@ impl DerivedCache {
             });
         }
 
-        let trimmed_body = body
-            .strip_suffix('\n')
-            .ok_or_else(|| AssetDbError::CorruptStore("derived index body missing newline".into()))?;
+        let trimmed_body = body.strip_suffix('\n').ok_or_else(|| {
+            AssetDbError::CorruptStore("derived index body missing newline".into())
+        })?;
         let mut lines = trimmed_body.split('\n');
         let schema_line = lines
             .next()
@@ -692,7 +667,10 @@ impl DerivedCache {
     fn recover_journal(&mut self) -> Result<(), AssetDbError> {
         let journal_path = self.root.join(JOURNAL_FILE);
         let blobs_dir = self.root.join(BLOBS_DIR);
-        if !journal_path.try_exists().map_err(|e| io_err(&journal_path, e))? {
+        if !journal_path
+            .try_exists()
+            .map_err(|e| io_err(&journal_path, e))?
+        {
             cleanup_temp_blobs(&blobs_dir)?;
             return Ok(());
         }
@@ -834,19 +812,122 @@ fn cleanup_temp_blobs(blobs_dir: &Path) -> Result<(), AssetDbError> {
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && name.starts_with(".tmp.")
             && path.is_file()
+            && is_abandoned(&path)?
         {
-            fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
+            remove_if_there(&path)?;
         }
     }
     Ok(())
 }
 
-fn clear_journal(journal_path: &Path) -> Result<(), AssetDbError> {
-    match fs::remove_file(journal_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_err(journal_path, e)),
+fn validate_parents(provenance: &ProvenanceRecord) -> Result<(), AssetDbError> {
+    for parent in &provenance.parent_hashes {
+        validate_sha256_hex(parent, "ProvenanceRecord.parent_hashes")?;
     }
+    Ok(())
+}
+
+/// A file that is being written, before the cache is locked to take it in. Its writer keeps it locked, so that
+/// those who clean up can tell it from what a crash left behind.
+struct StagedBlob {
+    id: String,
+    name: String,
+    path: PathBuf,
+    size: u64,
+    sha256: String,
+    /// Until the journal answers for it.
+    held: Option<File>,
+}
+
+impl StagedBlob {
+    fn write<R: Read>(blobs_dir: &Path, reader: &mut R) -> Result<Self, AssetDbError> {
+        let mut staged = Self::begin(blobs_dir)?;
+        let Self { path, held, .. } = &mut staged;
+        let file = held.as_mut().expect("held since it began");
+        let mut hasher = Sha256Hasher::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| io_err(path, e))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| io_err(path, e))?;
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        file.sync_all().map_err(|e| io_err(path, e))?;
+        staged.size = size;
+        staged.sha256 = hasher.finalize_hex();
+        Ok(staged)
+    }
+
+    fn begin(blobs_dir: &Path) -> Result<Self, AssetDbError> {
+        loop {
+            let seq = CACHE_TX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let id = format!("{}-{seq}", std::process::id());
+            let name = format!(".tmp.derived.{id}");
+            let path = blobs_dir.join(&name);
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| io_err(&path, e))?;
+            // Somebody who cleans up can take it for abandoned between these two steps.
+            let locked = match file.try_lock() {
+                Ok(()) => true,
+                Err(TryLockError::WouldBlock) => false,
+                Err(TryLockError::Error(e)) => return Err(io_err(&path, e)),
+            };
+            if locked && path.try_exists().map_err(|e| io_err(&path, e))? {
+                return Ok(Self {
+                    id,
+                    name,
+                    path,
+                    size: 0,
+                    sha256: String::new(),
+                    held: Some(file),
+                });
+            }
+        }
+    }
+
+    fn hand_over(&mut self) {
+        self.held = None;
+    }
+}
+
+impl Drop for StagedBlob {
+    fn drop(&mut self) {
+        if self.held.take().is_some() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Nobody is writing it any more.
+fn is_abandoned(path: &Path) -> Result<bool, AssetDbError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(path, e)),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(io_err(path, e)),
+    }
+}
+
+fn remove_if_there(path: &Path) -> Result<(), AssetDbError> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(path, e)),
+        _ => Ok(()),
+    }
+}
+
+fn clear_journal(journal_path: &Path) -> Result<(), AssetDbError> {
+    remove_if_there(journal_path)
 }
 
 fn encode_entry_line(entry: &DerivedEntry) -> String {

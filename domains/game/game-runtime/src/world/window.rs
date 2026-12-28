@@ -68,6 +68,7 @@ pub fn play(
         game.set_quality(quality);
     }
     game.set_smoothing(looks.smoothing);
+    game.set_blurs(looks.blurs);
     if let Some(ms) = looks.gpu_ms {
         game.set_gpu_ms(ms)?;
     }
