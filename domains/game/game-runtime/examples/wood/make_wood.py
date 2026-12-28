@@ -88,7 +88,7 @@ def mushroom():
 
 # Metres of the pictures of each ground, metres from its lowest to its highest, and its colour. Moss is ready-made and
 # flat. The turf is as green as the grass on it, so that a meadow stays one where its blades end.
-GROUND = {"litter": (1.6, 0.02, "0.68 0.8 1"), "turf": (2.4, 0.016, "0.6 0.72 0.4"), "path": (2.0, 0.014, "0.9 0.9 0.9"),
+GROUND = {"litter": (1.6, 0.013, "0.68 0.8 1"), "turf": (2.4, 0.01, "0.6 0.72 0.4"), "path": (2.0, 0.012, "0.9 0.9 0.9"),
           "moss": (1.0, 0, "0.75 0.8 0.7")}
 
 
@@ -127,13 +127,13 @@ plant trunk model @models/trunk.glb on Litter every 21 size 0.9 2.2 slope 0 28 l
 plant roots model @models/roots.glb on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
 plant litter model @models/litter.glb on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
 plant twigs model @models/twigs.glb on Litter every 3.2 size 0.5 1.1 slope 0 38 leans 1 varied 0.3 reach 60
-plant cones model @models/cones.glb on Litter every 1.5 size 0.8 1.3 slope 0 38 groups 8 0.5 leans 1 varied 0.25 reach 24 no-shadows
-plant sticks model @models/sticks.glb on Litter every 1.2 size 0.6 1.2 slope 0 42 groups 6 0.35 leans 1 varied 0.3 reach 24 no-shadows
-plant cushion model @models/cushion.glb on Moss every 1.1 size 0.6 1.7 slope 0 48 groups 4 0.3 leans 1 varied 0.2 reach 40
-plant pebbles model @models/pebbles.glb on Path every 0.9 size 0.6 1.5 slope 0 45 groups 5 0.3 leans 1 varied 0.25 reach 24 no-shadows
-plant path_leaves model @models/litter.glb on Path every 1.5 size 0.6 1.1 slope 0 45 groups 6 0.45 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
-plant path_sticks model @models/sticks.glb on Path every 2.2 size 0.5 1 slope 0 45 groups 7 0.4 leans 1 varied 0.3 reach 24 no-shadows
-plant turf_stones model @models/stone_small.glb on Turf every 3 size 0.1 0.4 slope 0 50 groups 9 0.6 leans 0.8 varied 0.3 reach 50
+plant cones model @models/cones.glb on Litter every 1.6 size 0.8 1.3 slope 0 38 groups 8 0.5 leans 1 varied 0.25 reach 18 no-shadows
+plant sticks model @models/sticks.glb on Litter every 1.7 size 0.6 1.2 slope 0 42 groups 6 0.35 leans 1 varied 0.3 reach 18 no-shadows
+plant cushion model @models/cushion.glb on Moss every 1.4 size 0.6 1.7 slope 0 48 groups 4 0.3 leans 1 varied 0.2 reach 25 no-shadows
+plant pebbles model @models/pebbles.glb on Path every 0.9 size 0.6 1.5 slope 0 45 groups 5 0.3 leans 1 varied 0.25 reach 18 no-shadows
+plant path_leaves model @models/litter.glb on Path every 1.5 size 0.6 1.1 slope 0 45 groups 6 0.45 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 18 no-shadows
+plant path_sticks model @models/sticks.glb on Path every 2.2 size 0.5 1 slope 0 45 groups 7 0.4 leans 1 varied 0.3 reach 18 no-shadows
+plant turf_stones model @models/stone_small.glb on Turf every 3 size 0.1 0.4 slope 0 50 groups 9 0.6 leans 0.8 varied 0.3 reach 30 no-shadows
 plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
 """
 

@@ -172,13 +172,13 @@ terrain
   plant roots model roots on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
   plant litter model litter on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
   plant twigs model twigs on Litter every 3.2 size 0.5 1.1 slope 0 38 leans 1 varied 0.3 reach 60
-  plant cones model cones on Litter every 1.5 size 0.8 1.3 slope 0 38 groups 8 0.5 leans 1 varied 0.25 reach 24 no-shadows
-  plant sticks model sticks on Litter every 1.2 size 0.6 1.2 slope 0 42 groups 6 0.35 leans 1 varied 0.3 reach 24 no-shadows
-  plant cushion model cushion on Moss every 1.1 size 0.6 1.7 slope 0 48 groups 4 0.3 leans 1 varied 0.2 reach 40
-  plant pebbles model pebbles on Path every 0.9 size 0.6 1.5 slope 0 45 groups 5 0.3 leans 1 varied 0.25 reach 24 no-shadows
-  plant path_leaves model litter on Path every 1.5 size 0.6 1.1 slope 0 45 groups 6 0.45 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
-  plant path_sticks model sticks on Path every 2.2 size 0.5 1 slope 0 45 groups 7 0.4 leans 1 varied 0.3 reach 24 no-shadows
-  plant turf_stones model stone_small on Turf every 3 size 0.1 0.4 slope 0 50 groups 9 0.6 leans 0.8 varied 0.3 reach 50
+  plant cones model cones on Litter every 1.6 size 0.8 1.3 slope 0 38 groups 8 0.5 leans 1 varied 0.25 reach 18 no-shadows
+  plant sticks model sticks on Litter every 1.7 size 0.6 1.2 slope 0 42 groups 6 0.35 leans 1 varied 0.3 reach 18 no-shadows
+  plant cushion model cushion on Moss every 1.4 size 0.6 1.7 slope 0 48 groups 4 0.3 leans 1 varied 0.2 reach 25 no-shadows
+  plant pebbles model pebbles on Path every 0.9 size 0.6 1.5 slope 0 45 groups 5 0.3 leans 1 varied 0.25 reach 18 no-shadows
+  plant path_leaves model litter on Path every 1.5 size 0.6 1.1 slope 0 45 groups 6 0.45 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 18 no-shadows
+  plant path_sticks model sticks on Path every 2.2 size 0.5 1 slope 0 45 groups 7 0.4 leans 1 varied 0.3 reach 18 no-shadows
+  plant turf_stones model stone_small on Turf every 3 size 0.1 0.4 slope 0 50 groups 9 0.6 leans 0.8 varied 0.3 reach 30 no-shadows
   plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
   clear 13.4 38.0 radius 1.7
   mix 257 257
@@ -489,8 +489,8 @@ asset litter model "models/litter.glb"
   bytes 844672
 
 asset litter_ground material "materials/litter_ground.bsmat"
-  sha256 18fc1c95ee9e96f7cfd15d4cef8a0c6bdd643c742ada3227a458562a840b9124
-  bytes 4296
+  sha256 a7baa086109daab9765ae904dd2df12cc1f29ab66f8f2aec14267a91d636128c
+  bytes 4297
 
 asset litter_ground_color_texture texture "materials/pictures/litter_ground_color.jpg"
   sha256 05842352d8f9f77afd9320f1e079dbc174ee7e20b61174d791b9366994eb32f3
@@ -537,7 +537,7 @@ asset oak model "models/oak.glb"
   bytes 2593940
 
 asset path_ground material "materials/path_ground.bsmat"
-  sha256 42ab0ba107e571ca0fc633c6364bea2c03b9a17470a64691634b5b2576111800
+  sha256 2b76ebf50a34405afdede4748562618bb1289587a9e188e5e29ab2e815d57804
   bytes 4293
 
 asset path_ground_color_texture texture "materials/pictures/path_ground_color.jpg"
@@ -601,8 +601,8 @@ asset trunk model "models/trunk.glb"
   bytes 2162760
 
 asset turf_ground material "materials/turf_ground.bsmat"
-  sha256 36b7bf7c8813126e2ed550bfa03b78b018cea1301d068ad84c5748c3190e1a4a
-  bytes 4291
+  sha256 e42195da80a28c2aa79c81a44492bd37f73bad80571720c1ddb84d739de4d70e
+  bytes 4290
 
 asset turf_ground_color_texture texture "materials/pictures/turf_ground_color.jpg"
   sha256 0c5f233ef1763e21aded56a779bcd185ee3480e8886aa6d3cff57e5cffc58251

@@ -10,7 +10,7 @@
     {"name": "along", "type": "number", "value": 0, "range": [0, 1], "about": "1 for pieces that turn with a road. Roads of a level have that by themselves"},
     {"name": "dirt", "type": "number", "value": 0.0, "range": [0, 1], "about": "Dirt in hollows, in patches, and where the model is painted less red"},
     {"name": "dirt_color", "type": "color", "value": [0.05, 0.035, 0.022, 1], "about": "The colour of the dirt"},
-    {"name": "depth", "type": "number", "value": 0.014, "range": [0, 0.1], "about": "Metres from its highest places to its lowest. 0 is flat"}
+    {"name": "depth", "type": "number", "value": 0.012, "range": [0, 0.1], "about": "Metres from its highest places to its lowest. 0 is flat"}
   ],
   "nodes": [
     {"id": 1, "kind": "parameter", "at": [-2600, 0], "set": {"name": "tint"}},
