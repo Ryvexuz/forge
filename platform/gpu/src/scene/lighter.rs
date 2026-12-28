@@ -2,7 +2,7 @@
 use super::model::{Geometry, Model, Part, half_box, sphere};
 use super::{Vec3, cross, dot, sub};
 use scene::gltf::GlbAlphaMode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// One of so many pieces that are cut out stays, and is this much larger.
 const KEEPS: usize = 3;
@@ -17,8 +17,9 @@ const NEEDLES: f32 = 0.25;
 
 type Piece = Vec<[u32; 3]>;
 
-/// Triangles that hang together, by the least of their corners.
-fn pieces(indices: &[u32]) -> Vec<Piece> {
+/// Triangles that hang together, by the least of their corners. Corners at the same place are one: where the picture on
+/// a trunk has a seam, there are two of them, and yet the trunk is one piece.
+fn pieces(indices: &[u32], at: impl Fn(u32) -> Vec3) -> Vec<Piece> {
     fn root(over: &mut BTreeMap<u32, u32>, mut at: u32) -> u32 {
         loop {
             let up = *over.entry(at).or_insert(at);
@@ -31,9 +32,17 @@ fn pieces(indices: &[u32]) -> Vec<Piece> {
         }
     }
     let triangles = indices.as_chunks::<3>().0;
+    let mut first = HashMap::new();
     let mut over = BTreeMap::new();
     for triangle in triangles {
-        let roots = triangle.map(|corner| root(&mut over, corner));
+        let roots = triangle.map(|corner| {
+            let place = at(corner).map(|v| (v + 0.0).to_bits());
+            let same = *first.entry(place).or_insert(corner);
+            let roots = [corner, same].map(|corner| root(&mut over, corner));
+            let least = roots[0].min(roots[1]);
+            roots.map(|corner| over.insert(corner, least));
+            least
+        });
         let least = roots.into_iter().min().unwrap_or(0);
         for corner in roots {
             over.insert(corner, least);
@@ -71,7 +80,11 @@ impl Model {
             let shape = &part.geometry;
             let range = shape.first_index as usize..(shape.first_index + shape.indices) as usize;
             let cut = self.materials[part.material].alpha_mode == GlbAlphaMode::Mask;
-            let all = self.fewer(pieces(&self.indices[range]), cut, whole);
+            let all = self.fewer(
+                pieces(&self.indices[range], |i| self.positions[i as usize]),
+                cut,
+                whole,
+            );
             if all.is_empty() {
                 continue;
             }
@@ -167,11 +180,18 @@ mod tests {
 
     #[test]
     fn triangles_that_share_corners_are_one_piece() {
-        let found = pieces(&[
+        let indices = [
             0, 1, 2, 10, 11, 12, 2, 3, 0, 12, 13, 10, 20, 21, 22, 3, 4, 5,
-        ]);
+        ];
+        let found = pieces(&indices, |i| [i as f32, 0.0, 0.0]);
         let sizes: Vec<usize> = found.iter().map(Vec::len).collect();
         assert_eq!(sizes, [3, 2, 1]);
         assert_eq!(found[0], [[0, 1, 2], [2, 3, 0], [3, 4, 5]]);
+        // 22 is where 11 is, with another place in the picture.
+        let found = pieces(&indices, |i| {
+            [if i == 22 { 11.0 } else { i as f32 }, 0.0, 0.0]
+        });
+        let sizes: Vec<usize> = found.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [3, 3]);
     }
 }

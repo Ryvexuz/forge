@@ -1,7 +1,7 @@
 //! A wood as it looks and what it costs. Usage:
 //! `wood_view FOLDER [picture.png] [eye x y z] [ahead x y z]`.
 //!
-//! FOLDER has the plants that `make_plants.py` of the example "wood" writes. Without a picture it flies
+//! FOLDER has the plants of the example "wood", its `models`. Without a picture it flies
 //! through the wood and prints times; with one it draws a single view at full detail.
 use gpu::scene::{
     Blade, Camera, Detail, Environment, Fog, Frame, GpuTimes, Instance, Material, Meadow, Mesh,
@@ -32,7 +32,7 @@ struct Kind {
 
 const KINDS: [Kind; 7] = [
     Kind {
-        name: "oak",
+        name: "ash_a",
         every: 9.0,
         reach: 1000.0,
         patch: 64.0,
@@ -43,7 +43,7 @@ const KINDS: [Kind; 7] = [
         share: 0.45,
     },
     Kind {
-        name: "birch",
+        name: "fir_a",
         every: 8.0,
         reach: 1000.0,
         patch: 64.0,
@@ -54,7 +54,7 @@ const KINDS: [Kind; 7] = [
         share: 0.35,
     },
     Kind {
-        name: "pine",
+        name: "pine_a",
         every: 8.0,
         reach: 1000.0,
         patch: 64.0,
@@ -65,7 +65,7 @@ const KINDS: [Kind; 7] = [
         share: 0.4,
     },
     Kind {
-        name: "bush",
+        name: "shrub_a",
         every: 6.0,
         reach: 220.0,
         patch: 32.0,
@@ -76,7 +76,7 @@ const KINDS: [Kind; 7] = [
         share: 0.4,
     },
     Kind {
-        name: "fern",
+        name: "fern_wide",
         every: 2.2,
         reach: 70.0,
         patch: 16.0,
@@ -98,7 +98,7 @@ const KINDS: [Kind; 7] = [
         share: 0.35,
     },
     Kind {
-        name: "boulder",
+        name: "stone_low",
         every: 21.0,
         reach: 300.0,
         patch: 64.0,

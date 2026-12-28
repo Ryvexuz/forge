@@ -332,6 +332,19 @@ impl Model {
 
     /// Takes the nodes that [`GlbDocument::shown`] marks.
     pub fn from_document(document: &GlbDocument) -> Result<Self, String> {
+        Self::from_nodes(document, &document.shown)
+    }
+
+    /// The simpler versions of a model that come along in its file (`MSFT_lod`), from the finest to the simplest.
+    pub fn simpler_from_document(document: &GlbDocument) -> Result<Vec<Self>, String> {
+        let versions = document.simpler();
+        let versions = versions.iter();
+        versions
+            .map(|shown| Self::from_nodes(document, shown))
+            .collect()
+    }
+
+    fn from_nodes(document: &GlbDocument, shown: &[bool]) -> Result<Self, String> {
         let mut model = Self {
             positions: Vec::new(),
             frames: Vec::new(),
@@ -367,7 +380,7 @@ impl Model {
             }
         }
         let mut known = BTreeMap::new();
-        let nodes = document.nodes.iter().zip(&document.shown);
+        let nodes = document.nodes.iter().zip(shown);
         for (at_node, (node, _)) in nodes.enumerate().filter(|(_, (_, shown))| **shown) {
             let Some(index) = node.mesh else { continue };
             let mesh = &document.meshes[index];

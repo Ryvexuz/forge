@@ -696,6 +696,7 @@ fn one_mesh(primitives: Vec<GlbPrimitive>, materials: Vec<GlbMaterial>) -> GlbDo
             mesh: Some(0),
             skin: None,
             morph_weights: None,
+            simpler: Vec::new(),
             place: GlbPlace {
                 translation: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],

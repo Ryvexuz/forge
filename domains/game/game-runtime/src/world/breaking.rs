@@ -9,8 +9,8 @@ mod burst;
 mod preview;
 mod shared;
 
-use foundation::file_bytes::FileBytes;
 use burst::Burst;
+use foundation::file_bytes::FileBytes;
 pub use preview::{CutLine, CutPreview, Cuts};
 pub use shared::{Blast, News, Outline};
 
@@ -660,6 +660,7 @@ impl<'a> Drawing<'a> {
             mesh,
             skin,
             morph_weights: None,
+            simpler: Vec::new(),
             place: GlbPlace {
                 translation: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],
@@ -946,9 +947,7 @@ impl Breaking {
         // What waited for its turn comes apart in a later step than it broke.
         let apart = !self.destruction.came_apart().is_empty();
         self.fresh.extend(self.destruction.came_apart());
-        if apart
-            || !self.destruction.breaks().is_empty()
-            || !self.destruction.removed().is_empty()
+        if apart || !self.destruction.breaks().is_empty() || !self.destruction.removed().is_empty()
         {
             self.choose_main(physics);
         }

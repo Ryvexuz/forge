@@ -1007,6 +1007,34 @@ fn lamp_files(name: &str) -> Result<Vec<u8>, String> {
 }
 
 #[test]
+fn simpler_nodes_take_the_place_of_those_they_stand_for() {
+    let text = r#"{ "asset": { "version": "2.0" }, "scenes": [{ "nodes": [0, 5, 6] }], "nodes": [
+        { "children": [1], "extensions": { "MSFT_lod": { "ids": [2, 4] } } },
+        {}, { "children": [3] }, {}, {},
+        { "extensions": { "MSFT_lod": { "ids": [7] } } },
+        {}, {} ] }"#;
+    let read = |text: &str| {
+        scene::gltf::import_gltf_file(text.as_bytes(), |_| Err::<Vec<u8>, _>("none".into()))
+    };
+    let doc = read(text).unwrap();
+    assert_eq!(doc.nodes[0].simpler, [2, 4]);
+    let which = |shown: &[bool]| -> Vec<usize> { (0..8).filter(|&i| shown[i]).collect() };
+    assert_eq!(which(&doc.shown), [0, 1, 5, 6]);
+    // What has fewer versions keeps its last, and what has none stays.
+    let versions: Vec<_> = doc.simpler().iter().map(|shown| which(shown)).collect();
+    assert_eq!(versions, [vec![2, 3, 6, 7], vec![4, 6, 7]]);
+
+    assert!(read(&edit(text, r#""ids": [7]"#, r#""ids": []"#)).is_ok());
+    let missing = GltfError::BadIndex {
+        kind: "node",
+        index: 8,
+    };
+    assert_eq!(read(&edit(text, "[7]", "[8]")).unwrap_err(), missing);
+    let odd = GltfError::Invalid("nodes[5].extensions.MSFT_lod.ids".into());
+    assert_eq!(read(&edit(text, "[7]", r#"["7"]"#)).unwrap_err(), odd);
+}
+
+#[test]
 fn textures_prefer_their_ktx2_picture() {
     let ktx2 = r#""extensions": { "KHR_texture_basisu": { "source": 1 } }"#;
     for (texture, source) in [
