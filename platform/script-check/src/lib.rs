@@ -8,6 +8,7 @@ mod docs;
 mod raw;
 mod service;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub use raw::Token;
@@ -57,7 +58,7 @@ pub struct Problem {
 /// Where something is made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    /// The script, or `None` for the script API: a place in [`game_script::TYPE_DEFINITIONS`].
+    /// The script, or `None` for the script API: a place in [`Checker::api`].
     pub script: Option<String>,
     pub range: Range,
 }
@@ -138,6 +139,9 @@ const NEVER_THERE: &str = "os debug math.randomseed coroutine.finally";
 /// The scripts of a project and what is known about them.
 pub struct Checker {
     raw: Raw,
+    /// What scripts can use, and the functions that the game calls.
+    api: Cow<'static, str>,
+    hooks: bool,
     /// The scripts as they are now, by their paths in the project.
     texts: BTreeMap<String, String>,
     /// What was found by the way, while a question was answered.
@@ -147,16 +151,37 @@ pub struct Checker {
 impl Checker {
     /// Without scripts yet. Fails only if the script API itself is wrong.
     pub fn new() -> Result<Self, String> {
-        Self::with_api(game_script::TYPE_DEFINITIONS)
+        Self::with_api(game_script::TYPE_DEFINITIONS.into(), true)
     }
 
-    fn with_api(api: &str) -> Result<Self, String> {
+    /// For scripts that use the commands of a program instead of a game. `api` is what
+    /// [`game_script::tool_definitions`] says about them.
+    pub fn for_tools(api: String) -> Result<Self, String> {
+        Self::with_api(api.into(), false)
+    }
+
+    fn with_api(api: Cow<'static, str>, hooks: bool) -> Result<Self, String> {
         let removed = format!("{} {NEVER_THERE}", game_script::REMOVED.join(" "));
         Ok(Self {
-            raw: Raw::new(api, &removed, &game_script::HOOKS.join(" "))?,
+            raw: Raw::new(
+                &api,
+                &removed,
+                &if hooks {
+                    game_script::HOOKS.join(" ")
+                } else {
+                    String::new()
+                },
+            )?,
+            api,
+            hooks,
             texts: BTreeMap::new(),
             aside: BTreeMap::new(),
         })
+    }
+
+    /// What scripts can use, as type definitions.
+    pub fn api(&self) -> &str {
+        &self.api
     }
 
     /// Stops [`Self::check`] from another thread. Its scripts stay to be checked.
@@ -269,7 +294,7 @@ impl Checker {
         let written = target.and_then(|target| {
             let text = match &target.script {
                 Some(script) => self.text(script)?,
-                None => game_script::TYPE_DEFINITIONS,
+                None => &self.api,
             };
             // A target at the very start is a whole module.
             let whole = target.range == Range::default();
@@ -303,7 +328,10 @@ impl Checker {
                 list,
             };
         }
-        if before[..start].trim_end() == "function" && !before.starts_with([' ', '\t']) {
+        if self.hooks
+            && before[..start].trim_end() == "function"
+            && !before.starts_with([' ', '\t'])
+        {
             let list = docs::hooks(text);
             return Completions { range, list };
         }

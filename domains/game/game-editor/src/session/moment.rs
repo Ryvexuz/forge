@@ -19,6 +19,7 @@ use live_link::level_document::{
 use sequence::{PartNow, Sequence};
 
 use super::Session;
+use crate::commands::{Step, changes};
 use crate::level_edit::{Act, Acted, EditError, LevelEditor, Look, Posed};
 
 /// Seconds before something changes hands at which everything still is as before.
@@ -124,21 +125,26 @@ impl Session {
             (None, None) => return Ok(()),
             (None, Some(_)) => {
                 let chosen = self.editor.selection().clone();
-                let owner = self.place(file, foundation::vec::DVec3::ZERO)?;
+                let inputs = [("path", file.into()), ("at", [0.0; 3].into())];
+                let step = Step::once("Place File");
+                changes::ask(self, "object.from_file", inputs, step)?;
+                let owner = self.editor.selection().first().copied();
                 self.editor.select(chosen);
-                owner
+                match owner {
+                    Some(owner) => owner,
+                    None => return Ok(()),
+                }
             }
         };
         let label = format!("Role {role}");
-        self.editor
-            .change_components(&label, None, &[owner], |_, parts| {
-                if let Some(scene) = &mut parts.sequence {
-                    match object {
-                        Some(id) => scene.roles.insert(role.to_owned(), id),
-                        None => scene.roles.remove(role),
-                    };
-                }
-            })
+        changes::change_components(self, Step::once(&label), &[owner], |_, parts| {
+            if let Some(scene) = &mut parts.sequence {
+                match object {
+                    Some(id) => scene.roles.insert(role.to_owned(), id),
+                    None => scene.roles.remove(role),
+                };
+            }
+        })
     }
 
     /// Shows the level as a cutscene has it, or with `None` as it is. The level does not change.

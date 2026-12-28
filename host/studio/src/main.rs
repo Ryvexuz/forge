@@ -1,14 +1,26 @@
 //! ```text
 //! forge-studio [level or project folder]
+//! forge-studio --script SCRIPT LEVEL [words for the script…]
+//! forge-studio --agent [--look-only] LEVEL
 //! ```
+//!
+//! The last two open no window. The first of them runs a script that works on the level with the
+//! commands of the editor; it has to save the level itself, with `level.save()`. The second offers
+//! the commands to an agent over the Model Context Protocol, on standard input and output. For both
+//! a level that is not there yet is a new one.
 
 // A program with a window has no console on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use agent_api::mcp_server::Server;
+use reflect::command::Loose;
+use studio::agents::Agent;
 use studio::files::system_dialogs;
+use studio::headless::Headless;
 use studio::settings::Store;
 use studio::{Output, Studio};
 use studio_ui::Ui;
@@ -22,13 +34,18 @@ profiler::follow_memory!();
 fn main() -> ExitCode {
     // Levels are edited and played in here.
     threads::for_frames();
-    let mut arguments = std::env::args_os().skip(1);
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    match arguments.peek().and_then(|first| first.to_str()) {
+        Some("--script") => return without_window(script(arguments.skip(1).collect())),
+        Some("--agent") => return without_window(agent(arguments.skip(1).collect())),
+        _ => {}
+    }
     let level = arguments.next().map(PathBuf::from);
     let unknown = level
         .as_ref()
         .is_some_and(|path| path.to_string_lossy().starts_with('-'));
     if unknown || arguments.next().is_some() {
-        eprintln!("usage: forge-studio [level or project folder]");
+        eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
     match start(level) {
@@ -38,6 +55,80 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+const USAGE: &str = "usage: forge-studio [level or project folder]
+       forge-studio --script SCRIPT LEVEL [words for the script…]
+       forge-studio --agent [--look-only] LEVEL";
+
+fn without_window(done: Result<(), String>) -> ExitCode {
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => {
+            eprintln!("{problem}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs a script on a level. What it prints goes to standard output, and what it returns after
+/// that, as one line of JSON.
+fn script(arguments: Vec<OsString>) -> Result<(), String> {
+    let [script, level, words @ ..] = &arguments[..] else {
+        return Err(USAGE.to_owned());
+    };
+    let mut level = Headless::open(Path::new(level))?;
+    let root = level.screen.session().root().to_owned();
+    let file = Path::new(script);
+    // One of the project has its own folder, from where it finds others.
+    let whole = file.canonicalize();
+    let whole = whole.map_err(|e| format!("{}: {e}", file.display()))?;
+    let inside = whole.strip_prefix(&root).ok().and_then(Path::to_str);
+    let inside = inside.map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"));
+    let source = match inside.filter(|path| game_script::is_tool(path)) {
+        Some(path) => ("path", path.as_str().into()),
+        None => {
+            let text = std::fs::read_to_string(&whole);
+            let text = text.map_err(|e| format!("{}: {e}", file.display()))?;
+            ("text", text.as_str().into())
+        }
+    };
+    let words = words
+        .iter()
+        .map(|word| Loose::from(&*word.to_string_lossy()));
+    let inputs = Loose::from([source, ("arguments", Loose::List(words.collect()))]);
+    let answer = level
+        .run("script.run", &inputs)
+        .map_err(|e| e.to_string())?;
+    let printed = answer.get("printed").and_then(Loose::list);
+    for line in printed
+        .unwrap_or_default()
+        .iter()
+        .chain(answer.get("returned"))
+    {
+        println!("{}", line.text().unwrap_or_default());
+    }
+    if level.unsaved() {
+        eprintln!("The level was changed and not saved. A script saves it with level.save().");
+    }
+    Ok(())
+}
+
+fn agent(mut arguments: Vec<OsString>) -> Result<(), String> {
+    let looks_only = arguments
+        .first()
+        .is_some_and(|first| first == "--look-only");
+    if looks_only {
+        arguments.remove(0);
+    }
+    let [level] = &arguments[..] else {
+        return Err(USAGE.to_owned());
+    };
+    let agent = Agent::new(Headless::open(Path::new(level))?, looks_only);
+    let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
+    Server::new(agent)
+        .serve(input, output)
+        .map_err(|e| e.to_string())
 }
 
 fn start(level: Option<PathBuf>) -> Result<(), String> {

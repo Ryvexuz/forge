@@ -16,7 +16,9 @@ use studio_ui::egui::ViewportCommand;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::{Context, Ui};
 
+pub mod agents;
 pub mod files;
+pub mod headless;
 pub mod settings;
 mod start;
 pub mod template;

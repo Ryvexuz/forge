@@ -1,9 +1,11 @@
 //! Brushes that shape and paint the ground, and the layers it is made of.
 
+use game_editor::commands::{Step, changes};
 use game_editor::heights::{self, UNREAL};
-use game_editor::level_edit::{Brush, EditError, Falloff, LevelEditor, Tool};
+use game_editor::level_edit::{Brush, EditError, Falloff, Tool};
 use game_editor::session::Session;
-use live_link::level_document::{AssetKind, GroundLayer, MAX_GROUND_LAYERS, Terrain};
+use live_link::level_document::{AssetKind, GroundLayer, MAX_GROUND_LAYERS};
+use reflect::command::Loose;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
@@ -14,8 +16,7 @@ use crate::Request;
 use crate::growth::Growth;
 use crate::inspector::{Files, Steps, asset_path, file_icon, file_row, tidy};
 
-/// Side of new ground in metres, unless the level is larger.
-const SIDE: f32 = 200.0;
+const NOTHING: Loose = Loose::None;
 
 const TOOLS: [&str; 13] = [
     "Raise",
@@ -37,8 +38,13 @@ const PLANTS: usize = 9;
 /// The last ones are only for large ground.
 const HOLES: usize = 11;
 
-/// Kilometres along a side of large ground, and its tiles. One is 128 metres wide.
-const LARGE: [(&str, usize); 4] = [("1 km", 8), ("2 km", 16), ("4 km", 32), ("8 km", 64)];
+/// Kilometres along a side of large ground, and its metres.
+const LARGE: [(&str, f64); 4] = [
+    ("1 km", 1024.0),
+    ("2 km", 2048.0),
+    ("4 km", 4096.0),
+    ("8 km", 8192.0),
+];
 
 pub struct Ground {
     tool: usize,
@@ -174,7 +180,7 @@ impl Ground {
             ui.label("This level has no ground yet.");
             let create_it = Button::new("Create Ground").icon(Icon::Plus);
             if ui.add(create_it).clicked() {
-                create(&mut session.editor)?;
+                changes::ask(session, "ground.create", NOTHING, Step::default())?;
             }
             let mut make = false;
             PropertyGrid::new("Large Ground").show(ui, |rows| {
@@ -194,7 +200,8 @@ impl Ground {
                 });
             });
             if make {
-                session.create_land(LARGE[self.large].1)?;
+                let inputs = [("size", LARGE[self.large].1.into()), ("large", true.into())];
+                changes::ask(session, "ground.create", inputs, Step::default())?;
             }
             return Ok(false);
         };
@@ -299,12 +306,8 @@ impl Ground {
             });
         }
         if new {
-            let taken = |name: &String| layers.iter().any(|layer| layer.name == *name);
-            let free = (layers.len() + 1..)
-                .map(|n| format!("Layer{n}"))
-                .find(|name| !taken(name));
-            let layer = GroundLayer::new(free.unwrap_or_default());
-            self.layer = session.editor.add_ground_layer(layer)?;
+            changes::ask(session, "ground.add_layer", NOTHING, Step::default())?;
+            self.layer = layers.len();
             return Ok(());
         }
         let Some(layer) = layers.get(self.layer) else {
@@ -322,22 +325,13 @@ impl Ground {
         let mut name = [layer.name.clone()];
         let edit = rows.whole_text("Name", &mut name);
         steps.apply(session, edit, |session, token| {
-            session.editor.edit_live("Rename Layer", token, |tx| {
-                if let Some(ground) = tx.terrain() {
-                    ground.rename_layer(index, name[0].trim());
-                }
-                Ok(())
+            changes::change_layer(session, Step::live("Rename Layer", token), index, |layer| {
+                name[0].trim().clone_into(&mut layer.name);
             })
         });
         let mut change = |edit: Edit, label: &str, to: &dyn Fn(&mut GroundLayer)| {
             steps.apply(session, edit, |session, token| {
-                session.editor.edit_live(label, token, |tx| {
-                    let ground = tx.terrain().as_mut();
-                    if let Some(layer) = ground.and_then(|g| g.layers.get_mut(index)) {
-                        to(layer);
-                    }
-                    Ok(())
-                })
+                changes::change_layer(session, Step::live(label, token), index, to)
             });
         };
         let [r, g, b] = layer.color;
@@ -389,20 +383,14 @@ impl Ground {
             let mut path = [asset.as_ref().map(|name| asset_path(level, name))];
             let edit = file_row(rows, label, AssetKind::Texture, files, &mut path);
             steps.apply(session, edit, |session, token| {
-                let name = match &path[0] {
-                    Some(path) => Some(session.use_file(path, label, token)?),
-                    None => None,
-                };
-                session.editor.edit_live(label, token, |tx| {
-                    let ground = tx.terrain().as_mut();
-                    if let Some(layer) = ground.and_then(|g| g.layers.get_mut(index)) {
-                        *(if normal {
-                            &mut layer.normal
-                        } else {
-                            &mut layer.texture
-                        }) = name;
-                    }
-                    Ok(())
+                let [path] = path;
+                let step = Step::live(label, token);
+                changes::change_layer(session, step, index, |layer| {
+                    *(if normal {
+                        &mut layer.normal
+                    } else {
+                        &mut layer.texture
+                    }) = path;
                 })
             });
         }
@@ -410,17 +398,9 @@ impl Ground {
         let mut path = [now.map(|name| asset_path(session.editor.level(), name))];
         let edit = file_row(rows, "Material", AssetKind::Material, files, &mut path);
         steps.apply(session, edit, |session, token| {
-            let name = match &path[0] {
-                Some(path) => Some(session.use_file(path, "Material", token)?),
-                None => None,
-            };
-            session.editor.edit_live("Layer Material", token, |tx| {
-                let ground = tx.terrain().as_mut();
-                if let Some(layer) = ground.and_then(|g| g.layers.get_mut(index)) {
-                    layer.material = name;
-                }
-                Ok(())
-            })
+            let [path] = path;
+            let step = Step::live("Layer Material", token);
+            changes::change_layer(session, step, index, |layer| layer.material = path)
         });
         self.touch_rows(rows, session, steps, files, layer)?;
         let mut gone = false;
@@ -429,7 +409,8 @@ impl Ground {
             gone = ui.add(remove).clicked();
         });
         if gone {
-            session.editor.remove_ground_layer(index)?;
+            let inputs = [("name", layer.name.as_str().into())];
+            changes::ask(session, "ground.remove_layer", inputs, Step::default())?;
         }
         Ok(())
     }
@@ -470,34 +451,12 @@ impl Ground {
                 available: &available,
             };
             let edit = rows.asset(label, &mut path, spec);
-            let events = &self.events.1;
             steps.apply(session, edit, |session, token| {
-                let name = match &path[0] {
-                    Some(event) if events.contains(event) => Some(event.clone()),
-                    Some(path) => Some(session.use_file(path, label, token)?),
-                    None => None,
-                };
-                session.editor.edit_live(label, token, |tx| {
-                    let ground = tx.terrain().as_mut();
-                    if let Some(layer) = ground.and_then(|g| g.layers.get_mut(index)) {
-                        *slot(layer) = name;
-                    }
-                    Ok(())
-                })
+                let [path] = path;
+                let step = Step::live(label, token);
+                changes::change_layer(session, step, index, |layer| *slot(layer) = path)
             });
         }
         Ok(())
     }
-}
-
-/// Flat ground as wide as the level, or at least as wide as [`SIDE`].
-pub fn create(editor: &mut LevelEditor) -> Result<(), EditError> {
-    editor.edit("Create Ground", |tx| {
-        let [x, _, z] = tx.level().world.size;
-        let ground = tx.terrain();
-        if ground.is_none() {
-            *ground = Some(Terrain::flat(x.max(z).max(SIDE)));
-        }
-        Ok(())
-    })
 }

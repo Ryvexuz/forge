@@ -331,7 +331,6 @@ impl Shared {
     }
 
     /// The script stood still for so long, which does not count.
-    #[cfg(feature = "debugger")]
     pub fn forget_time(&self, time: Duration) {
         self.call_started.set(self.call_started.get() + time);
     }

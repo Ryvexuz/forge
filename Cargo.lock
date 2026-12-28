@@ -1579,6 +1579,7 @@ dependencies = [
  "materials",
  "mediaio",
  "minds",
+ "reflect",
  "sequence",
  "threads",
  "vfx",
@@ -1648,6 +1649,7 @@ dependencies = [
  "game-ui",
  "live-link",
  "mlua",
+ "reflect",
  "words",
 ]
 
@@ -2284,6 +2286,7 @@ dependencies = [
  "minds",
  "preview-stage",
  "project-screen",
+ "reflect",
  "script-screen",
  "sequence",
  "sequence-screen",
@@ -3755,6 +3758,9 @@ dependencies = [
 [[package]]
 name = "reflect"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "regex"
@@ -4442,12 +4448,15 @@ dependencies = [
 name = "studio"
 version = "0.1.0"
 dependencies = [
+ "agent-api",
  "foundation",
  "game-editor",
  "game-runtime",
  "game-script",
  "level-screen",
+ "live-link",
  "profiler",
+ "reflect",
  "rfd",
  "studio-ui",
  "threads",
@@ -4481,6 +4490,7 @@ dependencies = [
  "gpu",
  "png",
  "profiler",
+ "reflect",
  "serde",
  "serde_json",
  "threads",

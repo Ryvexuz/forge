@@ -1,6 +1,7 @@
 //! Properties of navigation: walkers, links and volumes, and for the level its walker sizes and
 //! area types.
 
+use game_editor::commands::{Step, changes};
 use game_editor::level_edit::WALKER_SIZE;
 use game_editor::session::Session;
 use live_link::level_document::{MAX_NAV_SIZES, NAV_GROUND, NavSize, WorldSettings};
@@ -145,10 +146,7 @@ impl Level<'_> {
 
     fn apply(&mut self, label: &str, edit: Edit, change: impl FnOnce(&mut WorldSettings)) {
         self.steps.apply(self.session, edit, |session, token| {
-            session.editor.edit_live(label, token, |tx| {
-                change(tx.world());
-                Ok(())
-            })
+            changes::change_world(session, Step::live(label, token), change)
         });
     }
 

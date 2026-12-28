@@ -3,11 +3,13 @@
 
 use std::collections::BTreeSet;
 
-use game_editor::level_edit::{Drawing, EditError, LevelEditor};
+use game_editor::commands::{Step, changes};
+use game_editor::level_edit::Drawing;
 use live_link::level_document::{
-    AssetKind, AtEnd, Bend, Body, Components, InRow, Lies, MAX_PATH_ROWS, Path, PathPoint, PathRow,
-    RideTurn, Rides, Road, RoadSurface, Solid,
+    AssetKind, AtEnd, Bend, Components, InRow, Lies, MAX_PATH_ROWS, PathPoint, PathRow, RideTurn,
+    Road, RoadSurface, Solid,
 };
+use reflect::command::Loose;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::Rows;
@@ -20,35 +22,13 @@ use super::{Work, degrees, from_zero, keep, size, tidy};
 const FADE: f32 = 4.0;
 /// Metres between new things along a path.
 const EVERY: f32 = 4.0;
-/// Metres a second of something new that goes along a path.
-const SPEED: f32 = 3.0;
 
-/// A path of ten metres.
-pub(super) fn new_path() -> Path {
-    Path {
-        points: vec![PathPoint::new([0.0; 3]), PathPoint::new([0.0, 0.0, -10.0])],
-        ..Path::default()
-    }
-}
-
-/// Lets objects go along the first path of the level.
-pub(super) fn add_ride(editor: &mut LevelEditor) -> Result<(), EditError> {
-    let ids: Vec<u64> = editor.selection().iter().copied().collect();
-    let mut paths = editor.objects().filter(|&id| editor.path(id).is_some());
-    let Some(path) = paths.find(|id| !ids.contains(id)) else {
-        let why = "the level has no path to go along yet";
-        return Err(EditError::Refused(why.to_owned()));
-    };
-    drop(paths);
-    editor.change_components("Add Part", None, &ids, |_, parts| {
-        parts.rides.get_or_insert_with(|| Rides::new(path, SPEED));
-        // Physics must not push it off its way.
-        if let Some(collider) = &mut parts.collider
-            && matches!(collider.body, Body::Static | Body::Dynamic { .. })
-        {
-            collider.body = Body::Kinematic;
-        }
-    })
+/// Points as commands count them.
+fn numbered(points: &BTreeSet<usize>) -> Loose {
+    let points = points
+        .iter()
+        .map(|&point| Loose::Number(point as f64 + 1.0));
+    Loose::List(points.collect())
 }
 
 fn buttons<const N: usize>(rows: &mut Rows<'_, '_>, titles: [(&str, Icon, bool); N]) -> [bool; N] {
@@ -164,13 +144,20 @@ fn points(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, id: u64) {
         work.viewport.drawing = Some(Drawing::onwards(id));
     }
     if around {
-        done = work.session.editor.turn_path_around(id);
+        let inputs = [("id", (id as f64).into())];
+        let step = Step::default();
+        done = changes::ask(work.session, "path.turn_around", inputs, step).map(drop);
         work.viewport.hold_points(id, BTreeSet::new());
     }
     if down {
-        let all = (0..count).collect();
-        let chosen = if held.is_empty() { &all } else { &held };
-        done = work.session.editor.drop_path_points(id, chosen);
+        let points = if held.is_empty() {
+            Loose::None
+        } else {
+            numbered(&held)
+        };
+        let inputs = [("id", (id as f64).into()), ("points", points)];
+        let step = Step::default();
+        done = changes::ask(work.session, "path.drop_points", inputs, step).map(drop);
     }
     let title = match held.first() {
         None => {
@@ -213,15 +200,14 @@ fn points(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, id: u64) {
     let edit = rows.choice("Goes through", &mut after, &names, None);
     let (chosen, session) = (held.clone(), &mut *work.session);
     work.steps.apply(session, edit, |session, token| {
-        let bend = match after[0] {
-            0 => Bend::Smooth,
-            1 => Bend::Corner,
-            _ => Bend::Handles {
-                before: [0.0; 3],
-                after: [0.0; 3],
-            },
-        };
-        session.editor.bend_path(id, &chosen, bend, Some(token))
+        let how = ["smooth", "corner", "handles"][after[0]];
+        let inputs = [
+            ("id", (id as f64).into()),
+            ("points", numbered(&chosen)),
+            ("how", how.into()),
+        ];
+        let step = Step::live("Bend Path", token);
+        changes::ask(session, "path.bend", inputs, step).map(drop)
     });
     if let (Bend::Handles { before, after }, 1) = (point.bend, held.len()) {
         for (name, value, last) in [
@@ -269,8 +255,10 @@ fn points(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, id: u64) {
     let left = count - held.len();
     let [remove] = buttons(rows, [("Remove Point", Icon::Trash, left >= least)]);
     if remove {
-        let removed = work.viewport.remove_held_points(&mut work.session.editor);
-        done = removed.map(|_| ());
+        let inputs = [("id", (id as f64).into()), ("points", numbered(&held))];
+        let step = Step::default();
+        done = changes::ask(work.session, "path.remove_points", inputs, step).map(drop);
+        work.viewport.hold_points(id, BTreeSet::new());
     }
     if let Err(error) = done {
         work.steps.problem = Some(error.to_string());

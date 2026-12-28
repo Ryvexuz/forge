@@ -3,8 +3,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
+use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{EditError, Icon as Mark, LevelEditor};
+use game_editor::session::Session;
 use live_link::level_document::MAX_AUTHORED_ENTITY_ID;
+use reflect::command::Loose;
 use studio_ui::controls::menu::context_menu;
 use studio_ui::controls::tree::{Tree, TreeChange, TreeSource, TreeState};
 use studio_ui::{CommandSet, Icon, Id, Ui};
@@ -134,9 +137,10 @@ impl Outline {
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        editor: &mut LevelEditor,
+        session: &mut Session,
         commands: &mut CommandSet,
     ) -> Result<Option<&'static str>, EditError> {
+        let editor = &mut session.editor;
         self.nodes.update(editor);
         let source = Source {
             nodes: &self.nodes,
@@ -159,14 +163,19 @@ impl Outline {
             picked = Some("frame");
         }
         match out.change {
-            Some(TreeChange::Rename { key, name }) => editor.rename(key, &name)?,
+            Some(TreeChange::Rename { key, name }) => {
+                let inputs = [("id", (key as f64).into()), ("name", name.as_str().into())];
+                changes::ask(session, "object.rename", inputs, Step::default())?;
+            }
             Some(TreeChange::Move { keys, parent, .. }) => {
                 editor.select(keys);
-                editor.reparent_selected(parent)?;
+                let parent = parent.map_or(Loose::None, |id| Loose::Number(id as f64));
+                let inputs = [("parent", parent)];
+                changes::ask(session, "object.set_parent", inputs, Step::default())?;
             }
             Some(TreeChange::Delete { keys }) => {
                 editor.select(keys);
-                editor.delete_selected()?;
+                changes::ask(session, "object.remove", Loose::None, Step::default())?;
             }
             None => {}
         }

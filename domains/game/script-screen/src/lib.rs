@@ -49,8 +49,34 @@ function fixed_update(dt)
 end
 ";
 
+/// What a new script for tools says.
+const START_TOOL: &str = "\
+-- A tool: it works on the level that is open, with the commands of the editor. All that it does is
+-- one step to undo, and if it ends with an error, nothing has changed.
+
+-- Ten lamps in a circle.
+for i = 1, 10 do
+    local turn = math.rad(36 * i)
+    object.create({
+        name = `Lamp {i}`,
+        at = vector.create(math.cos(turn), 0, math.sin(turn)) * 8 + vector.create(0, 2, 0),
+        light = { range = 6 },
+    })
+end
+print(object.list({ name = \"Lamp\" }).count, \"lamps are there\")
+";
+
+/// Writes a new script for tools. An existing file is not replaced.
+pub fn create_tool(root: &Path, path: &str) -> Result<(), String> {
+    write_new(root, path, START_TOOL)
+}
+
 /// Writes a new script with a few words about how to begin. An existing file is not replaced.
 pub fn create(root: &Path, path: &str) -> Result<(), String> {
+    write_new(root, path, START)
+}
+
+fn write_new(root: &Path, path: &str, text: &str) -> Result<(), String> {
     let file = root.join(path);
     if file.symlink_metadata().is_ok() {
         return Err(format!("`{path}` is already there"));
@@ -58,5 +84,5 @@ pub fn create(root: &Path, path: &str) -> Result<(), String> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder).map_err(|e| format!("`{path}` cannot be made: {e}"))?;
     }
-    studio_ui::document::write(&file, START)
+    studio_ui::document::write(&file, text)
 }

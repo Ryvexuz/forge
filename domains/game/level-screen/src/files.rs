@@ -1,6 +1,7 @@
 //! The files of the project, and what follows for the level and the other open files when they are moved.
 
 use asset_db::catalog::resolve_uri;
+use game_editor::commands::Step;
 use live_link::level_document::AssetKind;
 use project_screen::{Notice, OpenFile, Pick};
 use sound_screen::Sounds;
@@ -9,6 +10,7 @@ use studio_ui::controls::toast::ToastKind;
 use words_screen::FOLDER;
 
 use crate::beside::Editor;
+use crate::commands::FILES_UNDO;
 use crate::texts::opened_as;
 use crate::{LevelScreen, Next, Request, beside};
 
@@ -30,7 +32,7 @@ impl LevelScreen {
                 Notice::Done(text) => {
                     let kind = ToastKind::Success;
                     let toasts = &mut self.toasts;
-                    toasts.push_with_action(kind, text, "Undo", "files_undo");
+                    toasts.push_with_action(kind, text, "Undo", FILES_UNDO);
                 }
                 Notice::Told(text) => self.toasts.push(ToastKind::Success, text),
                 Notice::Failed(text) => self.toasts.push(ToastKind::Error, text),
@@ -46,9 +48,9 @@ impl LevelScreen {
             Pick::Edit(path) => self.open_file(&path),
             Pick::BringIn => self.request = Some(Request::Files),
             Pick::Place(path) => {
-                let at = self.viewport.camera.pivot;
-                let done = self.session.place(&path, at).map(|_| ());
-                self.report(done);
+                let inputs = [("path", path.as_str().into())];
+                let done = self.act("object.from_file", inputs, Step::default());
+                self.report(done.map(drop));
                 // Undo is meant for the level now, and not for the files.
                 if let Some(view) = self.view.id {
                     ctx.memory_mut(|memory| memory.request_focus(view));
