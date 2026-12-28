@@ -531,8 +531,9 @@ fn beside(normal: vec3<f32>, face: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
 // `mirrors` of the same light, `light`, and scatters `matte` of the light around it.
 fn over(light: vec3<f32>, mirrors: vec3<f32>, matte: vec3<f32>, s: Lit, face: vec3<f32>, roughness: f32) -> vec3<f32> {
     let high = dot(reflect(-s.view, s.normal), face);
-    let wide = 0.02 + 0.5 * roughness * roughness;
-    return mix(light * mirrors + matte, light, smoothstep(-wide, wide, high));
+    // What is flat never mirrors itself, from however low it is seen.
+    let wide = 0.04 + roughness * roughness;
+    return mix(light * mirrors + matte, light, smoothstep(-wide, 0.0, high));
 }
 
 // The surroundings as a mirror of the given roughness would show them.
