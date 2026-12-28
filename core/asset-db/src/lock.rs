@@ -127,10 +127,9 @@ impl AdvisoryFileLock {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    if let Err(err) = file
-                        .write_all(contents.as_bytes())
-                        .and_then(|_| file.sync_all())
-                    {
+                    // Only the guard keeps others out. The marker says who holds it, and is of no use after a
+                    // loss of power, so nobody waits here until a busy disk has written it.
+                    if let Err(err) = file.write_all(contents.as_bytes()) {
                         drop(file);
                         let _ = fs::remove_file(&lock_path);
                         return Err(AssetDbError::Io {
