@@ -19,8 +19,14 @@ one is drawn for depth and shadows, so that a surface never shades itself.
   as far as the shape changes.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
+- No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
+  pixel, but the tree would be bare without all of them. Parts that are mostly such small pieces keep all of their
+  triangles, which `Model::lighter` is for.
 - Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
-  the one before. Plants have [their own](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-the-ground).
+  the one before.
+- Copies of plants and stones (`Stand`) take them too, each by its own distance and size. Plants also have [versions with
+  fewer leaves](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-it) (`Model::lighter`): needles and leaves
+  are small pieces beside each other, which cannot be joined into larger ones without changing the plant.
 
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
@@ -135,8 +141,8 @@ street that is one model, are in the upper tree with several of their branches, 
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
-- What bends on its joints, such as a character, gets bounced light, and neither blocks it nor passes it on. A part
-  that hangs on one joint, such as a door or a lantern in the wind, does both where it is now, and so does the rest
+- What bends on its joints, such as a character, gets bounced light and does not pass it on. What it keeps from
+  its surroundings comes from [rods](#figures). A part that hangs on one joint, such as a door or a lantern in the wind, does both where it is now, and so does the rest
   of its model. Trees, bushes and stones do, unlike grass and flowers.
 - A level may be one large model. For rays it comes apart into pieces of up to 40,000 triangles that are close
   together, and those that are nearest have room first. `SceneStats::left_out` says how many have none; games
@@ -454,6 +460,27 @@ Unity for up to 24 lights that do
 On a Radeon 740M at 1920 × 1080 it takes 1.9 ms in the yard of the Foundry and 2.7 ms in the wood, where the
 method before took 1.1 and 1.8 ms. That includes 1.0 ms for the distances that bounced light needs as well. Following
 the light of lamps takes another 0.8 ms in the Foundry, which has dozens of them, and 0.2 ms in the wood, which has none.
+
+## Figures
+
+The light around and that of lamps without shadow maps pass a figure as if it were a handful of rods with round ends.
+They come from the skin of the model: for each joint the area that hangs on it says where a rod lies and how thick it
+is, small ones such as fingers join what is next to them, and in each picture the joints move them. Nobody has to draw
+them. The nearest 32 figures count, up to 40 metres away.
+
+- Light from around: each rod takes the light that would come from behind it, more of it on the side that light comes
+  from (`past_figures`). Under an even sky, 0.4 to 2 metres next to a post, it takes 0.71 to 0.77 of what geometry says;
+  15 of 100 are left out on purpose, as figures send back light themselves. For this the trunk and the limbs are enough.
+- Lamps without shadow maps: up to 16 rods throw soft shadows, for every lamp that gives more than a little at a place
+  (`lamp_past_figures`). Half in the shadow of a post 0.46 of the light is left, and 0.52 with a shadow map.
+- Coats, hair and what a figure carries are only as thick as the skin of the joint that they hang on.
+
+On a Radeon 740M at 1920 × 1080 and `high`, with a figure close to the camera in the yard of the Foundry, the light
+around takes 0.6 ms longer and that of its many lamps 0.5 ms.
+
+Unreal has this as
+[Capsule Shadows](https://dev.epicgames.com/documentation/en-us/unreal-engine/capsule-shadows-in-unreal-engine),
+with capsules from the physics asset of a figure.
 
 ## Mirrors
 
@@ -836,6 +863,13 @@ The Bistro street at 1920 × 1080 with `high`, on a Radeon 740M:
 Pictures that stand alone, as in tests and in Studio, have all sizes. So have those of ground, decals, particles and
 materials of nodes, and those that are not compressed yet.
 
+### Packed models
+
+glTF files may have their vertices, triangles and movements packed with `EXT_meshopt_compression` or
+`KHR_meshopt_compression`, as `gltfpack` writes them, with all filters, and as small numbers with
+`KHR_mesh_quantization`. They are unpacked while the file is read, 350 MB a second on one core. `KHR_draco_mesh_compression` is
+not read, and a file that needs it says so.
+
 ### KTX2 files
 
 Models may bring `.ktx2` pictures, named by `KHR_texture_basisu` in their glTF, and so may everything else that reads a
@@ -880,6 +914,12 @@ pictures of plants, while other programs were compiling):
 
 The street of the Bistro takes 5.0 s and 10 s of processor time, on a quiet computer (three starts within 0.3 s), and
 3.4 GB at most.
+
+The flat pictures that stand in for plants far away (`Model::impostor`) keep three things for each of 48 sides: colours,
+directions, and how much of the light from each way a spot sends on. The last is worked out from the depth of all 48:
+what falls on the leaves there from a way, on their front or through them, and only if that spot was seen from there. Four
+numbers keep it, the mean and how it grows along each axis, so it stays right when the picture gets smaller. Without it a
+crown was up to four times as bright as its leaves, which shade each other and face any way (`a_flat_crown_is_as_bright_as_its_leaves`).
 
 The flat pictures that stand in for plants far away (`Model::impostor`) are named after the model that they show, so
 they are only drawn if their compressed form is not there. In the same way the ground names the pictures that it puts

@@ -44,9 +44,7 @@ fn weather() -> vec3<f32> {
 }
 
 fn cast_to(world: vec3<f32>) -> vec4<f32> {
-    let at = caster.light * vec4<f32>(world, 1.0);
-    // As in shadow.wgsl.
-    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
+    return on_map(caster.light, world);
 }
 
 @vertex

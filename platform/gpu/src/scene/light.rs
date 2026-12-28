@@ -235,16 +235,29 @@ pub(super) struct Tile {
     pub eye: Vec3,
     axes: [Vec3; 3],
     tan: f32,
+    near: f32,
     range: f32,
 }
 
 impl Tile {
+    /// Where the map begins. What is closer to a lamp than half as much again as what glows is a part of it,
+    /// such as the bars of a lantern: they hide little of what glows, while a map would take them for walls.
+    /// lamplight in light.wgsl has the same rule.
+    fn near(light: &super::PointLight) -> f32 {
+        let glows = if light.panel.is_none() {
+            1.5 * light.radius.max(0.01)
+        } else {
+            0.0
+        };
+        let far = light.range.max(0.01);
+        glows.clamp(far * 0.01, far * 0.5)
+    }
+
     fn new(light: &super::PointLight, [forward, up]: [Vec3; 2], tan: f32, size: u32) -> Self {
         let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
         let up = cross(right, forward);
         let far = light.range.max(0.01);
-        // light.wgsl knows this one too.
-        let near = far * 0.01;
+        let near = Self::near(light);
         let (a, b) = (far / (far - near), far * near / (far - near));
         let mut m = [0.0; 16];
         for k in 0..3 {
@@ -265,6 +278,7 @@ impl Tile {
             eye: light.position,
             axes: [right, up, forward],
             tan,
+            near,
             range: far,
         }
     }
@@ -328,7 +342,7 @@ impl Tile {
         let rel = super::sub(center, self.eye);
         let [x, y, z] = self.axes.map(|axis| dot(rel, axis));
         // What is nearer than this is not in the map, see `new`.
-        let (from, to) = ((z - radius).max(self.range * 0.01), z + radius);
+        let (from, to) = ((z - radius).max(self.near), z + radius);
         if to <= from {
             return None;
         }

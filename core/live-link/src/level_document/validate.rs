@@ -387,6 +387,7 @@ impl LevelDocument {
         if let Some(light) = &c.light {
             at_least_zero(format_args!("{at} light colour"), &light.color)?;
             at_least_zero(format_args!("{at} light intensity"), &[light.intensity])?;
+            positive(format_args!("{at} light size"), &[light.size])?;
             match light.kind {
                 LightKind::Directional => {}
                 LightKind::Point { range } => positive(format_args!("{at} light range"), &[range])?,

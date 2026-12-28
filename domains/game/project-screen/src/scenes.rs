@@ -416,6 +416,7 @@ impl Painter {
                     position: at.translation,
                     direction: at.rotation.rotate_vec(Vec3::Z * -1.0),
                     color: Vec3::from_array(light.color) * light.intensity,
+                    size: light.size,
                     shadows: light.shadows,
                 });
             }

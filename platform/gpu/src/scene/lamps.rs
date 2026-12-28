@@ -246,6 +246,7 @@ impl Place {
 struct Source {
     position: Vec3,
     range: f32,
+    radius: f32,
     cone: Option<Cone>,
     panel: Option<Panel>,
 }
@@ -255,6 +256,7 @@ impl Source {
         Self {
             position: light.position,
             range: light.range,
+            radius: light.radius,
             cone: light.cone,
             panel: light.panel,
         }

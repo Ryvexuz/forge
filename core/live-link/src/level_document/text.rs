@@ -139,6 +139,9 @@ impl Writer {
                 numbers(&light.color),
                 number(light.intensity)
             );
+            if light.size != Light::SIZE {
+                let _ = write!(line, " size {}", number(light.size));
+            }
             line.push_str(if light.shadows { " shadows" } else { "" });
             self.line(&line);
         }
@@ -985,6 +988,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                 kind,
                 color: [1.0; 3],
                 intensity: 1.0,
+                size: Light::SIZE,
                 shadows: false,
             };
             if line.take("color") {
@@ -992,6 +996,9 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
             }
             if line.take("intensity") {
                 light.intensity = line.parse("an intensity")?;
+            }
+            if light.kind != LightKind::Directional && line.take("size") {
+                light.size = line.parse("a size")?;
             }
             light.shadows = line.take("shadows");
             c.light = Some(light);

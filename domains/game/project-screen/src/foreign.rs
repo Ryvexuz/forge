@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use asset_db::catalog::{Additions, NewVersion, Origin, plain_path};
-use model_import::{Options, convert, reads};
+use model_import::{Options, convert, is_gltf, one_file, reads, turned};
 
 /// Folders within folders that are looked into. No real one goes this deep.
 const DEEP: u32 = 32;
@@ -54,6 +54,9 @@ impl Translated {
             } else if reads(path) {
                 let room = out.room(path);
                 room.and_then(|room| out.model(path, &room.with_extension("glb")))
+            } else if let Some(glb) = faced(path) {
+                let room = out.room(path);
+                room.and_then(|room| out.figure(path, &room.with_extension("glb"), &glb))
             } else {
                 Ok(path.clone())
             };
@@ -93,14 +96,30 @@ impl Translated {
     fn model(&mut self, from: &Path, to: &Path) -> Result<PathBuf, String> {
         let origin = Origin::of(from).map_err(|error| error.to_string())?;
         let made = convert(from, &Options::default())?;
-        std::fs::write(to, made.glb).map_err(|error| error.to_string())?;
+        self.put(to, &made.glb, origin, made.notes)
+    }
+
+    /// A glTF file that was turned.
+    fn figure(&mut self, from: &Path, to: &Path, glb: &[u8]) -> Result<PathBuf, String> {
+        let origin = Origin::of(from).map_err(|error| error.to_string())?;
+        self.put(to, glb, origin, vec![TURNED.to_owned()])
+    }
+
+    fn put(
+        &mut self,
+        to: &Path,
+        glb: &[u8],
+        origin: Origin,
+        notes: Vec<String>,
+    ) -> Result<PathBuf, String> {
+        std::fs::write(to, glb).map_err(|error| error.to_string())?;
         self.origins.insert(to.to_owned(), origin);
         let name = to
             .file_name()
             .map(|it| it.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.notes
-            .extend(made.notes.into_iter().map(|note| (name.clone(), note)));
+            .extend(notes.into_iter().map(|note| (name.clone(), note)));
         Ok(to.to_owned())
     }
 
@@ -116,7 +135,7 @@ impl Translated {
                 if deep < DEEP {
                     self.folder(&path, &new, deep + 1)?;
                 }
-            } else if reads(&path) {
+            } else if let Some(way) = Way::of(&path) {
                 let mut free = new.with_extension("glb");
                 let stem = path
                     .file_stem()
@@ -124,15 +143,19 @@ impl Translated {
                     .unwrap_or_default();
                 let mut number = 2;
                 // The folder may have the same model as a GLB, too.
-                while free.exists()
-                    || path
-                        .with_file_name(free.file_name().unwrap_or_default())
-                        .exists()
-                {
+                let taken = |free: &Path| {
+                    let there = path.with_file_name(free.file_name().unwrap_or_default());
+                    free.exists() || there != path && there.exists()
+                };
+                while taken(&free) {
                     free = to.join(format!("{stem} {number}.glb"));
                     number += 1;
                 }
-                if let Err(reason) = self.model(&path, &free) {
+                let made = match way {
+                    Way::Turned(glb) => self.figure(&path, &free, &glb),
+                    Way::Converted => self.model(&path, &free),
+                };
+                if let Err(reason) = made {
                     self.refused.push((path.display().to_string(), reason));
                 }
             } else {
@@ -167,12 +190,46 @@ impl Translated {
     }
 }
 
+/// What people read about a glTF file that is not what it was.
+const TURNED: &str = "the figure was turned to look towards -Z, as those of the engine do";
+
+/// A glTF file with its figure turned, if it has one that looks another way. What is wrong with a file is told by
+/// those who look at all of them.
+fn faced(path: &Path) -> Option<Vec<u8>> {
+    is_gltf(path).then(|| turned(path).ok().flatten()).flatten()
+}
+
+/// How a model of a folder becomes another file. Most stay as they are.
+enum Way {
+    Converted,
+    Turned(Vec<u8>),
+}
+
+impl Way {
+    fn of(path: &Path) -> Option<Self> {
+        if reads(path) {
+            return Some(Self::Converted);
+        }
+        faced(path).map(Self::Turned)
+    }
+}
+
+fn is_glb(path: &Path) -> bool {
+    let ending = path.extension();
+    ending.is_some_and(|it| it.eq_ignore_ascii_case("glb"))
+}
+
 /// What a file of the project would be if it came now, and what is different from the original.
 pub fn again(path: &str, origin: &Origin) -> Result<(NewVersion, Vec<String>), String> {
     let new = Origin::of(&origin.path).map_err(|error| error.to_string())?;
     let (data, notes) = if reads(&origin.path) {
         let made = convert(&origin.path, &Options::default())?;
         (made.glb, made.notes)
+    } else if let Some(glb) = faced(&origin.path) {
+        (glb, vec![TURNED.to_owned()])
+    } else if is_gltf(&origin.path) && !is_glb(&origin.path) && is_glb(Path::new(path)) {
+        // It was turned before.
+        (one_file(&origin.path)?, Vec::new())
     } else {
         let data = std::fs::read(&origin.path).map_err(|error| error.to_string())?;
         (data, Vec::new())
@@ -197,6 +254,6 @@ fn inside(folder: &Path) -> Vec<PathBuf> {
 fn has_models(folder: &Path, deep: u32) -> bool {
     inside(folder).iter().any(|path| match path.is_dir() {
         true => deep < DEEP && has_models(path, deep + 1),
-        false => reads(path),
+        false => reads(path) || is_gltf(path),
     })
 }

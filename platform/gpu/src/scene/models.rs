@@ -1,7 +1,9 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
 use super::bounce::{Body, Shape};
+use super::figures::{Figures, Rods, Standing};
 use super::graphs::{Graphs, Tone, Worn, dress_of};
 use super::levels::{Level, Sight, choose};
+use super::light::View;
 use super::loading::{Coming, ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
@@ -134,6 +136,8 @@ pub(super) struct Shelved {
     pub laid: Laid,
     /// What bounced light meets. Without it light goes through.
     pub traced: Option<Arc<Body>>,
+    /// The same of a figure, roughly.
+    pub rods: Rods,
     pub solids: Vec<Range<usize>>,
     pub materials: Vec<Option<Look>>,
     /// Keeps the textures of the materials for other models to find.
@@ -306,6 +310,17 @@ struct Posed {
     changed: bool,
     /// Never the same for two poses.
     version: u64,
+}
+
+/// Which version of a model is wanted.
+#[derive(Clone, Copy)]
+enum Fineness<'a> {
+    /// The model itself.
+    Whole,
+    /// What is good enough for that.
+    Seen(&'a Sight<'a>),
+    /// One of the simpler ones.
+    Version(usize),
 }
 
 /// What a model part has for each place it is drawn at.
@@ -888,6 +903,23 @@ impl Models {
         out
     }
 
+    /// The placed models that bend, for what they keep bounced light from.
+    pub(super) fn figures(&self, view: &View, placed: &[Placed]) -> Figures {
+        let standing = placed.iter().filter(|p| p.visible).filter_map(|p| {
+            let model = self.get(p.model)?;
+            let joints = match p.joints.is_empty() {
+                true => &model.rest,
+                false => p.joints,
+            };
+            Some(Standing {
+                rods: &model.rods,
+                transform: &p.transform,
+                joints,
+            })
+        });
+        Figures::around(view, standing)
+    }
+
     /// What bounced light meets of a model.
     pub(super) fn traced(&self, model: ModelId) -> impl Iterator<Item = &Arc<Shape>> {
         let body = self.get(model).and_then(|model| model.traced.as_ref());
@@ -931,7 +963,7 @@ impl Models {
                 };
                 known.insert(p.key, now);
             }
-            let into = (Some(sight), &mut parts, &mut solids);
+            let into = (Fineness::Seen(sight), &mut parts, &mut solids);
             self.shape(ctx, (of, p), (posed, moved), into);
         }
         if let Some(last) = &mut self.known {
@@ -967,21 +999,28 @@ impl Models {
     pub(super) fn plain_shape(
         &mut self,
         ctx: &GpuContext,
-        p: &Placed,
+        (p, version): (&Placed, Option<usize>),
         parts: &mut Vec<Drawn>,
         solids: &mut Vec<Drawn>,
     ) {
         let posed = self.pose(ctx, p);
-        self.shape(ctx, (0, p), (posed, None), (None, parts, solids));
+        let fineness = version.map_or(Fineness::Whole, Fineness::Version);
+        self.shape(ctx, (0, p), (posed, None), (fineness, parts, solids));
     }
 
-    /// Adds what one of them is made of. It is as fine as it can be without `sight`.
+    /// How far each simpler version of a model strays from it, in its own units.
+    pub(super) fn strays(&self, id: ModelId) -> Vec<f32> {
+        let model = self.get(id);
+        model.map_or(Vec::new(), |m| m.levels.iter().map(|l| l.error).collect())
+    }
+
+    /// Adds what one of them is made of.
     fn shape(
         &mut self,
         ctx: &GpuContext,
         (of, p): (u32, &Placed),
         (posed, moved): (Option<u32>, Option<Moved>),
-        (sight, parts, solids): (Option<&Sight>, &mut Vec<Drawn>, &mut Vec<Drawn>),
+        (fineness, parts, solids): (Fineness, &mut Vec<Drawn>, &mut Vec<Drawn>),
     ) {
         let version = posed.map_or(0, |i| self.posed[i as usize].version);
         let slot = self.slots.get(p.model.slot as usize);
@@ -1008,8 +1047,15 @@ impl Models {
         });
         parts.extend(all.flatten());
         // Nodes that move points count on having all of them.
+        let sight = match fineness {
+            Fineness::Seen(sight) => Some(sight),
+            _ => None,
+        };
         let sight = sight.filter(|_| worn.iter().flatten().all(|worn| worn.reach == 0.0));
-        let level = model.level(p, &parts[first..], sight);
+        let level = match fineness {
+            Fineness::Version(i) => model.levels.get(i),
+            _ => model.level(p, &parts[first..], sight),
+        };
         let fine = sight.is_some_and(|sight| model.varies(p, &parts[first..], level, sight));
         for part in &mut parts[first..] {
             part.simplify(level, 1);

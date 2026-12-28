@@ -644,7 +644,7 @@ mod tests {
                 a: [x, 0.0, z],
                 color: pack_color([0.5, 0.25, 0.125], 1.0),
                 b: [x, 0.0, z + 0.2],
-                glow: if i % 4000 == 0 {
+                glow: if i.is_multiple_of(4000) {
                     pack_light([8.0; 3])
                 } else {
                     0

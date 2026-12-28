@@ -1048,6 +1048,11 @@ fn light(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             LightKind::Directional => None,
         }
     });
+    let bulb = Some(f64::from(Light::SIZE));
+    work.number(rows, "Lamp size", size(), bulb, |c| {
+        let light = c.light.as_mut()?;
+        (light.kind != LightKind::Directional).then_some(&mut light.size)
+    });
     // The bright middle never gets wider than the whole.
     let narrow = |c: &Components| match c.light.as_ref().map(|l| l.kind) {
         Some(LightKind::Spot { inner, outer, .. }) => [inner.into(), outer.into()],
@@ -1551,6 +1556,7 @@ pub fn lamp() -> Light {
         kind: LightKind::Point { range: 10.0 },
         color: [1.0; 3],
         intensity: 5.0,
+        size: Light::SIZE,
         shadows: false,
     }
 }

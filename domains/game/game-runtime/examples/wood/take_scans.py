@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes `scans/` from the pictures that ASSETS.md lists: leaves cut out one by one, bark, stone and ground at the size
+"""Makes `scans/` from the pictures that ASSETS.md lists: leaves cut out one by one, bark and ground at the size
 that this example needs. Give it the folder with the unpacked downloads. Needs numpy and Pillow.
 """
 
@@ -14,7 +14,7 @@ TO = HERE / "scans"
 # How many leaves there are down and across, and how long one is in the result.
 LEAVES = dict(oak=("LeafSet016", (2, 3), 220), birch=("LeafSet014", (2, 3), 200), hazel=("LeafSet024", (3, 3), 200),
               fir=("LeafSet019", (3, 1), 620))
-WHOLE = dict(oak_bark="Bark012", birch_bark="Bark007", pine_bark="Bark014", stone="Rock034")
+WHOLE = dict(oak_bark="Bark012", birch_bark="Bark007", pine_bark="Bark014")
 GROUND = dict(turf="Ground037", litter="ScatteredLeaves009", earth="Ground071")
 
 

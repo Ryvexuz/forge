@@ -387,6 +387,28 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     s.albedo = s.albedo * (1.0 - share_through);
 
+    // How much of the sun a crown sends on as a share of what its colour says, with leaves that face any way and
+    // shade each other. See impostor.rs.
+    var crown = 0.0;
+    if (has(FLAT)) {
+        let seen = textureSampleBias(occlusion_map, occlusion_way, map_at(finish.maps[3], in.uv), g.shift.w);
+        let e = seen.gba * 4.0 - 2.0;
+        let lean = grid.t * e.x + grid.b * e.y + smooth_normal * e.z;
+        // It falls off faster the further the sun is from where it shines best, and never below nothing.
+        let steep = clamp(lean / max(seen.r, 1e-3), vec3<f32>(-3.0), vec3<f32>(3.0));
+        let spread = vec3<f32>(1.0, 0.25, 1.0) / 3.0;
+        let nearer = max(1.0 + 0.5 * dot(steep, g.sun_dir.xyz - vec3<f32>(0.0, 0.4828, 0.0)), 0.0);
+        crown = clamp(seen.r * nearer * nearer / (1.0 + 0.25 * dot(steep * steep, spread)), 0.0, 1.0);
+        // The mean is for the upper half of all ways, of which one that faces up sends on half of the light.
+        let other = brightness(leaf) / max(brightness(s.albedo), 1e-6);
+        let once = min(4.0 * seen.r / max(1.0 + s.normal.y + other * (1.0 - s.normal.y), 0.1), 1.0);
+        // Leaves pass on to each other what they do not keep, as in "Practical realtime strategies for accurate
+        // indirect occlusion" (Jimenez et al. 2016).
+        let passed = clamp(brightness(s.albedo + leaf), 0.0, 1.0);
+        let again = ((2.0404 * passed - 0.3324) * once + 0.6417 - 4.7951 * passed) * once + 2.7552 * passed + 0.6903;
+        baked_open = clamp(max(once, once * again), 0.0, 1.0);
+    }
+
     var coat = 0.0;
     var c = s;
     if (has(COAT)) {
@@ -491,7 +513,21 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             light = lights[i].color.rgb
                 * (ray.power * lamplight(lights[i], in.world, smooth_normal, turn, gaps.lamps));
         }
-        if (has(GRAIN)) {
+        if (has(FLAT) && i < 0) {
+            // The colour is more that of what comes through the more the sun is behind it.
+            let through = leaf * (brightness(s.albedo) / max(brightness(leaf), 1e-6));
+            let front = select(1.0, 0.5 + 0.5 * dot(s.normal, ray.matte), has(LEAF));
+            color = color + light * mix(through, s.albedo, front) * (crown / PI);
+            // What is glossy has as much of the sun as what is not.
+            let straight = dot(s.normal, ray.matte);
+            if (faces(s.normal, ray)) {
+                let same = select(1.0, 0.5 + 0.5 * dot(s.view, ray.shine), has(LEAF));
+                var gloss = s;
+                gloss.albedo = vec3<f32>(0.0);
+                ray.focus = ray.focus * same * same;
+                color = color + light * reflect_light(gloss, ray) * min(crown / max(straight, 0.05), 1.0);
+            }
+        } else if (has(GRAIN)) {
             let h = normalize(ray.shine + s.view);
             let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
             color = color + light * (1.0 - f) * s.albedo * (max(dot(s.normal, ray.matte), 0.0) / PI);
@@ -510,7 +546,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             few.focus = ray.focus * same * same;
             color = color + light * reflect_light(s, few);
         }
-        if (has(LEAF)) {
+        if (has(LEAF) && !(has(FLAT) && i < 0)) {
             color = color + light * leaf * (max(-dot(s.normal, ray.matte), 0.0) / PI);
         }
         if (has(SHEEN)) {
