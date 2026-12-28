@@ -81,13 +81,20 @@ plant oak model @models/oak.glb on Turf every 11 size 0.8 1.35 slope 0 32 groups
 plant birch model @models/birch.glb every 10 size 0.7 1.25 slope 0 34 groups 45 0.6 sink 0.1 color 0.72 0.76 0.6 varied 0.15 sway 1.2 reach 900 solid 0.2 5
 plant pine model @models/pine.glb on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 color 0.62 0.56 0.56 varied 0.2 sway 0.8 reach 900 solid 0.24 6
 plant bush model @models/bush.glb on Turf every 5 size 0.7 1.5 slope 0 35 groups 14 0.6 sink 0.05 color 0.72 0.76 0.6 varied 0.25 sway 0.8 reach 200
-plant fern model @models/fern.glb on Litter every 1.5 size 0.7 1.3 slope 0 40 groups 9 0.55 leans 0.7 varied 0.25 sway 0.6 reach 70 no-shadows
+plant fern model @models/fern_wide.glb on Litter every 2 size 0.7 1.4 slope 0 40 groups 9 0.5 leans 0.7 varied 0.25 sway 0.5 reach 90
+plant fern_low model @models/fern_low.glb on Litter every 1.6 size 0.6 1.2 slope 0 40 groups 7 0.6 leans 0.8 varied 0.25 sway 0.4 reach 60
+plant nettles model @models/nettles.glb on Turf every 4 size 0.8 1.5 slope 0 34 groups 10 0.75 leans 0.3 varied 0.2 sway 0.7 reach 90
 plant flower model @models/flower.glb on Turf every 0.7 size 0.8 1.4 slope 0 30 groups 6 0.65 leans 0.3 varied 0.1 sway 0.6 reach 45 no-shadows
-plant boulder model @models/boulder.glb every 24 size 0.35 2 slope 0 50 leans 0.8 sink 0.2 varied 0.2 reach 300 solid 0.7 0.9
-plant pebble model @models/boulder.glb on Litter every 1.7 size 0.03 0.16 slope 0 50 groups 7 0.5 leans 0.8 sink 0.2 color 0.8 0.78 0.72 varied 0.3 reach 40
-plant sapling model @models/pine.glb on Litter every 5 size 0.05 0.16 slope 0 38 groups 12 0.6 sink 0.12 color 0.72 0.7 0.6 varied 0.2 sway 0.5 reach 90
+plant stone_low model @models/stone_low.glb every 27 size 0.35 1.3 slope 0 50 leans 0.8 varied 0.2 reach 400 solid 0.8 0.7
+plant stone_high model @models/stone_high.glb every 34 size 0.3 1.2 slope 0 50 leans 0.6 varied 0.2 reach 400 solid 0.8 1
+plant stone_small model @models/stone_small.glb every 11 size 0.4 1.5 slope 0 50 groups 18 0.4 leans 0.8 varied 0.2 reach 120
+plant pebble model @models/stone_small.glb on Litter every 1.7 size 0.07 0.28 slope 0 50 groups 7 0.5 leans 0.8 varied 0.3 reach 40
+plant fir_young model @models/fir_young.glb on Litter every 4.5 size 0.5 2 slope 0 38 groups 12 0.55 varied 0.2 sway 0.4 reach 160
+plant stump model @models/stump.glb on Litter every 19 size 0.7 1.2 slope 0 32 leans 0.8 varied 0.2 reach 200 solid 0.4 0.4
+plant trunk model @models/trunk.glb on Litter every 21 size 0.9 2.2 slope 0 28 leans 1 varied 0.25 reach 200
+plant roots model @models/roots.glb on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
 plant litter model @models/litter.glb on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
-plant branch model @models/branch.glb on Litter every 7 size 0.4 1.2 slope 0 35 leans 1 varied 0.3 reach 70
+plant twigs model @models/twigs.glb on Litter every 3.2 size 0.5 1.1 slope 0 38 leans 1 varied 0.3 reach 60
 plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
 """
 
