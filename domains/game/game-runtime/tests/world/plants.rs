@@ -387,9 +387,17 @@ fn a_brush_moves_only_the_plants_under_it() {
             .unwrap()
     };
     let same = set(&mut seen, &terrain);
-    // The same ground in finer steps, so that light may be rounded differently on it.
-    let gap = (same.rgba.iter().zip(&first.rgba)).map(|(a, b)| a.abs_diff(*b));
-    assert!(gap.max() <= Some(1));
+    // The same ground in finer steps, so that light may be rounded the other way in a pixel. The renderer keeps blue
+    // in steps of five bits, one of which is 2.5 of 255 here, and red and green in six. On average nothing changes.
+    let gaps: [Vec<i32>; 3] = std::array::from_fn(|k| {
+        let pairs = same.rgba.iter().zip(&first.rgba).skip(k).step_by(4);
+        pairs.map(|(a, b)| i32::from(*a) - i32::from(*b)).collect()
+    });
+    for (gaps, step) in gaps.iter().zip([1, 1, 3]) {
+        assert!(gaps.iter().all(|gap| gap.abs() <= step));
+        let mean = gaps.iter().sum::<i32>() as f32 / gaps.len() as f32;
+        assert!(mean.abs() < 0.02, "{mean}");
+    }
     // A hill in one corner.
     for i in 0..8 {
         for k in 0..8 {
