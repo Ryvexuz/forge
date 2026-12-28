@@ -167,11 +167,11 @@ def leaves(name, seed, count, length, size=1024):
         side = 0.0 if t > 0.96 else rng.choice([-1, 1]) * rng.uniform(0.35, 1.25)
         # Of a leaf that points up, against the clock.
         turn = -(ahead + side) - np.pi / 2
-        # Those below lie in the shade of the others.
-        shade = (0.4 + 0.6 * i / count) * rng.uniform(0.8, 1.1)
+        # Those below lie in the shade of the others. The rest is for the lights to do.
+        shade = (0.65 + 0.55 * i / count) * rng.uniform(0.85, 1.15)
         age = rng.normal(0, 0.06)
         twigs.lay(rng.integers(99), at, turn, size * length * rng.uniform(0.75, 1.1),
-                  shade * np.array([1 + age, 1, 1 - age]), rng.normal(0, 0.32, 2))
+                  shade * np.array([1 + age, 1, 1 - age]), rng.normal(0, 0.5, 2))
     return twigs.done()
 
 
@@ -182,12 +182,13 @@ def needles(seed, width=1024):
     twigs = Twigs("fir", width, height)
     middle = height / 2
     twigs.limb([(0, middle), (width * 0.9, middle)], width // 110, (84, 64, 44))
-    parts = [(t, side) for t in np.linspace(0.05, 0.8, 11) for side in (-1, 1)]
+    # They stand apart, as what lies close together looks like one large leaf from some way off.
+    parts = [(t + 0.05 * (side > 0), side) for t in np.linspace(0.08, 0.72, 5) for side in (-1, 1)]
     for i, (t, side) in enumerate(parts):
-        length = min(width * (0.36 * (1 - t) ** 0.6 + 0.08), middle * 1.25)
+        length = min(width * (0.32 * (1 - t) ** 0.6 + 0.1), middle * 1.2)
         # The scans point left, with their feet at the right.
-        turn = np.pi - side * rng.uniform(0.55, 0.8)
-        shade = rng.uniform(0.75, 1.1) * (0.8 + 0.25 * i / len(parts))
+        turn = np.pi - side * rng.uniform(0.7, 0.95)
+        shade = rng.uniform(0.85, 1.2) * (0.9 + 0.25 * i / len(parts))
         twigs.lay(rng.integers(99), (width * t, middle), turn, length, shade, rng.normal(0, 0.2, 2))
     twigs.lay(2, (width * 0.68, middle), np.pi, width * 0.31, 1.05, (0, 0))
     return twigs.done()
@@ -364,12 +365,12 @@ class Plant:
         return triangles
 
 
-def broadleaf(seed, tall, name, leaf, count, spread_out=1.0, cards=2):
+def broadleaf(seed, tall, name, leaf, count, spread_out=1.0, cards=2, twig=0.6):
     """A tree that forks again and again, with leaves at the ends."""
     rng = np.random.default_rng(seed)
     plant = Plant()
     wood = plant.look("bark", *scan(f"{name}_bark"))
-    green = plant.look("leaves", *leaves(name, seed, count, leaf), cut=True, rough=0.65, through=0.4)
+    green = plant.look("leaves", *leaves(name, seed, count, leaf), cut=True, rough=0.65, through=0.5)
     middle = np.array([0, tall * 0.66, 0])
     size = np.array([tall * 0.4 * spread_out, tall * 0.36, tall * 0.4 * spread_out])
     ends = []
@@ -412,13 +413,13 @@ def broadleaf(seed, tall, name, leaf, count, spread_out=1.0, cards=2):
     limb(np.zeros(3), UP, tall * 0.42, tall * 0.026, 0)
     # As if the crown were one round thing. That is how light falls on a tree from some way off.
     outward = lambda p: unit((np.asarray(p) - middle) / size + UP * 0.25)
-    shade = lambda p: np.clip(0.6 + 0.45 * np.linalg.norm((np.asarray(p) - middle) / size), 0.6, 1.0)
+    shade = lambda p: np.clip(0.8 + 0.25 * np.linalg.norm((np.asarray(p) - middle) / size), 0.8, 1.0)
     for at, ahead in ends:
         for i in range(cards):
             way = unit(ahead + rng.normal(0, 0.7, 3))
             # The first shows its face to who looks at the tree, the second fills the outline where that is thin.
             side = faced(way, outward(at) * (1 - i % 2) + rng.normal(0, 0.45, 3))
-            length = rng.uniform(0.085, 0.115) * tall
+            length = rng.uniform(0.085, 0.115) * tall * twig
             plant.card(green, at - way * length * 0.2, way, side, length, length, outward, shade)
     return plant
 
@@ -427,27 +428,38 @@ def pine(seed, tall):
     rng = np.random.default_rng(seed)
     plant = Plant()
     wood = plant.look("bark", *scan("pine_bark"))
-    green = plant.look("needles", *needles(seed), cut=True, rough=0.8, through=0.25)
+    green = plant.look("needles", *needles(seed), cut=True, rough=0.8, through=0.15)
     lean = rng.normal(0, 0.015, 3) * [1, 0, 1]
     stem = lambda t: np.array([0, tall * t, 0]) + lean * tall * t * t
     plant.tube(wood, [stem(t) - UP * 0.3 * (t == 0) for t in np.linspace(0, 1, 9)],
                [tall * 0.016 * (1 - t) ** 0.8 * (1.4 if t == 0 else 1) + 0.01 for t in np.linspace(0, 1, 9)], 9)
-    t = 0.16
-    while t < 0.985:
-        reach = tall * 0.21 * (1 - t) ** 0.75 + 0.25
+    t = 0.14
+    while t < 0.975:
+        reach = tall * 0.2 * (1 - t) ** 0.75 + 0.25
         count = 7 if t < 0.8 else 5
         around = rng.uniform(0, 7)
+        normals = lambda p: unit((np.asarray(p) - stem(t)) * [1, 0.4, 1] + UP * 0.55 * reach)
+        shade = lambda p: np.clip(0.65 + 0.4 * np.linalg.norm((np.asarray(p) - stem(t)) * [1, 0, 1]) / reach, 0.6, 1)
         for i in range(count):
             angle = around + i * 2 * np.pi / count + rng.normal(0, 0.12)
-            rise = -0.1 + 0.75 * t + rng.normal(0, 0.06)
+            rise = -0.05 + 0.75 * t + rng.normal(0, 0.06)
             ahead = unit([np.cos(angle), rise, np.sin(angle)])
             level = unit(np.cross(ahead, UP))
             own = reach * rng.uniform(0.8, 1.08)
-            foot = stem(t + rng.normal(0, 0.006))
-            normals = lambda p: unit((np.asarray(p) - stem(t)) * [1, 0.4, 1] + UP * 0.55 * reach)
-            shade = lambda p: np.clip(0.45 + 0.6 * np.linalg.norm((np.asarray(p) - stem(t)) * [1, 0, 1]) / reach, 0.4, 1)
-            for roll in (0.3, -0.75):
-                plant.card(green, foot, ahead, turned(level, ahead, roll), own, own * 0.52, normals, shade, 2, 0.16, True)
+            foot = stem(t + rng.normal(0, 0.01))
+            # The limb hangs under what it carries, and its end looks up again.
+            on = lambda f: foot + ahead * own * f - UP * own * 0.22 * np.sin(np.pi * f * 0.8)
+            thick = 0.008 + 0.009 * own
+            plant.tube(wood, [on(f) for f in (0, 0.35, 0.7, 0.95)], [thick, thick * 0.7, thick * 0.4, 0.004], 4)
+            pairs = max(2, round(own / 0.42))
+            sprays = [(0.8, 0)] + [((k + 0.6) / pairs * 0.85, side) for k in range(pairs) for side in (-1, 1)]
+            for f, side in sprays:
+                # The nearer to the stem, the fewer needles are left.
+                size = min(0.95, own * 0.7) * rng.uniform(0.8, 1.1) * (0.75 + 0.25 * min(f * 2, 1))
+                way = ahead if side == 0 else turned(ahead, UP, side * rng.uniform(0.75, 1.05))
+                way = unit(way - UP * rng.uniform(0.0, 0.35))
+                flat = turned(unit(np.cross(way, UP)), way, rng.normal(0, 0.3))
+                plant.card(green, on(f), way, flat, size, size * 0.5, normals, shade, 1, 0, True)
         t += 0.034 + 0.018 * (1 - t)
     return plant
 
@@ -456,10 +468,10 @@ def bush(seed, tall):
     rng = np.random.default_rng(seed)
     plant = Plant()
     wood = plant.look("bark", *scan("pine_bark"))
-    green = plant.look("leaves", *leaves("hazel", seed, 95, 0.12), cut=True, rough=0.6, through=0.4)
+    green = plant.look("leaves", *leaves("hazel", seed, 60, 0.15), cut=True, rough=0.6, through=0.5)
     middle = np.array([0, tall * 0.35, 0])
     outward = lambda p: unit(np.asarray(p) - middle + UP * tall * 0.2)
-    shade = lambda p: np.clip(0.35 + 0.75 * np.linalg.norm(np.asarray(p) - middle) / tall / 0.7, 0.35, 1)
+    shade = lambda p: np.clip(0.6 + 0.5 * np.linalg.norm(np.asarray(p) - middle) / tall / 0.7, 0.6, 1)
     for i in range(9):
         angle, out = i * 2.4, rng.uniform(0.25, 0.9)
         ahead = unit([np.cos(angle) * out, 1, np.sin(angle) * out])
@@ -549,8 +561,8 @@ def main():
     folder = HERE / "models"
     folder.mkdir(exist_ok=True)
     grown = dict(
-        oak=broadleaf(3, 9.0, "oak", 0.1, 130, 1.15),
-        birch=broadleaf(8, 11.0, "birch", 0.08, 160, 0.62),
+        oak=broadleaf(3, 9.0, "oak", 0.17, 42, 1.15),
+        birch=broadleaf(8, 11.0, "birch", 0.13, 60, 0.62),
         pine=pine(4, 15.0),
         bush=bush(6, 1.3),
         fern=fern(2),
