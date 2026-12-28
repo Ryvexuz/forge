@@ -2,8 +2,8 @@
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Placed, Press, Quality, Rows, Smoothing,
-    Stand, StandCopy, StandLevel, StandPatch,
+    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Particle, ParticleBatch, ParticleLook,
+    Placed, Press, Quality, Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
 };
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
@@ -614,6 +614,77 @@ fn lamps_throw_shadows_of_plants() {
     let shaded = dark(&[stand(&patch, &levels, None)]);
     assert!(shaded < bare * 0.6, "{shaded} of {bare}");
     assert_eq!(dark(&[]), bare);
+}
+
+/// What stands in the shadow of a roof gets nothing from the lamp above it, and what stands beside it all.
+#[test]
+fn grass_and_smoke_lie_in_the_shadow_of_lamps() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![Mesh::cuboid([4.0, 0.2, 10.0])],
+        materials: vec![grey(0.0, 1.0)],
+        instances: vec![Instance::at(0, 0, [4.0, 4.0, 0.0])],
+        ..World::default()
+    });
+    let blades: Vec<Blade> = (0..80 * 80)
+        .map(|i| Blade {
+            root: [
+                (i % 80) as f32 * 0.1 - 4.0,
+                0.0,
+                (i / 80) as f32 * 0.1 - 4.0,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.1,
+            color: [0.6; 3],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 1.0).unwrap();
+    let puffs = [-2.5, 3.0].map(|x| Particle {
+        position: [x, 1.0, 0.0],
+        size: 2.0,
+        ..Particle::default()
+    });
+    let smoke = ParticleBatch {
+        look: ParticleLook {
+            lit: 1.0,
+            ..ParticleLook::default()
+        },
+        particles: &puffs,
+        bounds: ([0.0; 3], 8.0),
+    };
+    let camera = looking([0.0, 3.0, 9.0], [0.0, 0.5, 0.0]);
+    for (meadows, particles) in [(&[&meadow][..], &[][..]), (&[][..], &[smoke][..])] {
+        let mut sides = |shadow| {
+            let lights = [PointLight {
+                position: [0.0, 8.0, 0.0],
+                color: [60.0; 3],
+                range: 30.0,
+                shadow,
+                ..PointLight::default()
+            }];
+            let frame = Frame {
+                meadows,
+                particles,
+                lights: &lights,
+                backdrop: Backdrop::Clear,
+                ..Frame::new(camera, dark_sky())
+            };
+            // The maps of lamps take turns.
+            shot(&mut scene, &frame);
+            let image = shot(&mut scene, &frame);
+            // Left and right of the middle, without a strip where the shadow begins.
+            [8..64, 96..152].map(|x| mean(&image, x, 60..110)[1])
+        };
+        let (free, kept) = (sides(false), sides(true));
+        println!("without shadows {free:?}, with them {kept:?}");
+        assert!(free[0] > 20.0 && free[1] > 20.0, "{free:?}");
+        assert!(
+            (kept[0] - free[0]).abs() < 0.02 * free[0],
+            "{free:?} {kept:?}"
+        );
+        assert!(kept[1] < 1.0, "{free:?} {kept:?}");
+    }
 }
 
 fn dark_sky() -> Environment {

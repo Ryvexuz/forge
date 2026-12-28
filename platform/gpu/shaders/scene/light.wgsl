@@ -315,24 +315,25 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>, turn: f32) -> f32 {
     return (lit + open) * under_clouds(pos);
 }
 
+// Which of six tiles something lies in, seen from the lamp: +X, -X, +Y, -Y, +Z, -Z.
+fn way_out(ray: vec3<f32>) -> i32 {
+    let a = abs(ray);
+    if (a.x >= a.y && a.x >= a.z) {
+        return select(0, 1, ray.x < 0.0);
+    }
+    if (a.y >= a.z) {
+        return select(2, 3, ray.y < 0.0);
+    }
+    return select(4, 5, ray.z < 0.0);
+}
+
 // Share of a local light that reaches a point. `small` is what a lamp without shadow maps has left.
 fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: f32) -> f32 {
     if (lacks(SPECIAL_LAMPS) || light.size.y < 0.0) {
         return small;
     }
-    var tile = i32(light.size.y);
     let ray = pos - light.position.xyz;
-    if (light.size.z > 0.5) {
-        // One tile for each way out: +X, -X, +Y, -Y, +Z, -Z.
-        let a = abs(ray);
-        if (a.x >= a.y && a.x >= a.z) {
-            tile = tile + select(0, 1, ray.x < 0.0);
-        } else if (a.y >= a.z) {
-            tile = tile + select(2, 3, ray.y < 0.0);
-        } else {
-            tile = tile + select(4, 5, ray.z < 0.0);
-        }
-    }
+    let tile = i32(light.size.y) + select(0, way_out(ray), light.size.z > 0.5);
     let m = tiles[tile].matrix;
     let place = tiles[tile].place;
     let away = length(ray);
@@ -388,6 +389,23 @@ fn sunlight_at(pos: vec3<f32>) -> f32 {
         }
     }
     return under_clouds(pos);
+}
+
+// The same for a local light, one texel of its map. A lamp without one shines through everything.
+fn lamplight_at(light: Light, pos: vec3<f32>) -> f32 {
+    if (light.size.y < 0.0) {
+        return 1.0;
+    }
+    let ray = pos - light.position.xyz;
+    let tile = i32(light.size.y) + select(0, way_out(ray), light.size.z > 0.5);
+    let place = tiles[tile].place;
+    let at = tiles[tile].matrix * vec4<f32>(pos - ray * (1.5 * light.size.w), 1.0);
+    if (at.w <= 0.0 || at.z >= at.w) {
+        return 1.0;
+    }
+    let edge = g.texels.w;
+    let uv = clamp(place.xy + at.xy / at.w * place.z, place.xy + edge, place.xy + place.z - edge);
+    return textureSampleCompareLevel(shadows, shadow_cmp, uv, 3 + i32(place.w), at.z / at.w);
 }
 
 // ---- Ambient ------------------------------------------------------------------------------------
