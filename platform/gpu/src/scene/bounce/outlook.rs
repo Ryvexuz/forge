@@ -630,6 +630,11 @@ impl Works {
         true
     }
 
+    /// How many groups of rays the next frame sends.
+    pub(super) fn groups(&self) -> u32 {
+        self.order.map_or(0, |order| order.groups)
+    }
+
     /// Whether there is anything to do when probes `learn`.
     pub(super) const fn is_busy(&self, learn: bool) -> bool {
         self.pipelines.is_some() && self.rays.is_some() && (learn || self.order.is_some())

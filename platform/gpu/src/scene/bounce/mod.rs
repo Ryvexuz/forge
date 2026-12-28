@@ -880,6 +880,14 @@ impl Bounce {
         })
     }
 
+    /// How many groups of rays the next frame sends.
+    pub(super) fn groups(&self) -> u32 {
+        self.works.as_ref().map_or(0, |works| {
+            let looks = works.outlooks.as_ref().map_or(0, outlook::Works::groups);
+            works.now[0] + looks
+        })
+    }
+
     pub(super) fn run(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -933,7 +941,7 @@ impl Bounce {
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("bounced light nearby"),
-            timestamp_writes: stamps.compute(Part::Bounce),
+            timestamp_writes: stamps.compute(Part::Bounced),
         });
         pass.set_pipeline(&pipelines.nearby);
         pass.set_bind_group(0, frame, &[]);

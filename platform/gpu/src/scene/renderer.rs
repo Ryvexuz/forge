@@ -13,7 +13,7 @@ use super::eyes::{self, Eyes};
 use super::figures::Figures;
 use super::focus::{Lens, Sharp, focused};
 use super::glows;
-use super::governor::Governor;
+use super::governor::{Governor, Rays};
 use super::grade::{self, Lookup};
 use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
@@ -682,6 +682,7 @@ pub struct SceneRenderer {
     shifts: [wgpu::Buffer; CASCADES + 1],
     timer: Option<Timer>,
     governor: Governor,
+    rays: Rays,
     rest: Rest,
     /// How many there were.
     frames: u64,
@@ -887,6 +888,7 @@ impl SceneRenderer {
             shifts,
             timer: Timer::new(&ctx),
             governor: Governor::default(),
+            rays: Rays::default(),
             rest: Rest::default(),
             frames: 0,
             stats: SceneStats::default(),
@@ -947,8 +949,10 @@ impl SceneRenderer {
         self.waits = wait;
     }
 
-    /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Without
-    /// timestamp queries the scale stays where it is.
+    /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Looking for bounced
+    /// light takes a quarter of that at most, or more while a picture of full size leaves the time for it:
+    /// where rays cost much there are fewer, and light gets everywhere later. Without timestamp queries all
+    /// stays as it is.
     pub fn set_budget(&mut self, gpu_ms: f64) {
         self.governor = Governor::budget(gpu_ms);
     }
@@ -1476,11 +1480,12 @@ impl SceneRenderer {
             || frame.backdrop == Backdrop::Clear;
         let sampling = sampling_of(self.quality, self.stills || alone);
         let adds = sampling == Sampling::One;
-        if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
+        if let Some((times, groups)) = self.timer.as_mut().and_then(Timer::fresh) {
             let at_full = [Part::Resolve, Part::Bloom, Part::Present];
             let steady = at_full.map(|part| times.part_ms[part as usize]);
             let steady = if adds { steady.iter().sum() } else { 0.0 };
             self.governor.observe(times, steady);
+            self.rays.observe(times, groups, &self.governor);
         }
         self.set_sampling(sampling);
         self.frames += 1;
@@ -1763,6 +1768,9 @@ impl SceneRenderer {
             let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
             let all = glows::gather(&mut things, frame.lights);
             glowing = glows::chosen(&all, &view, self.quality.glows as usize);
+            let outlooks = if mirrored { self.quality.outlooks } else { 0 };
+            let part = self.rays.part(self.quality.bounce + outlooks);
+            let some = |all: u32| (f64::from(all) * part).ceil() as u32;
             let setting = bounce::Setting {
                 eye: view.eye,
                 environment: &frame.environment,
@@ -1770,8 +1778,8 @@ impl SceneRenderer {
                 glows: &all,
                 things,
                 boxes: boxes.collect(),
-                turns: self.quality.bounce as usize,
-                outlooks: if mirrored { self.quality.outlooks } else { 0 },
+                turns: some(self.quality.bounce) as usize,
+                outlooks: some(outlooks),
             };
             self.bounce.prepare(&ctx, setting, self.waits)
         } else {
@@ -2407,7 +2415,7 @@ impl SceneRenderer {
                 label: Some("scene"),
             });
         if let Some(timer) = &mut self.timer {
-            timer.begin(&ctx);
+            timer.begin(&ctx, self.bounce.groups());
         }
         self.models.bend(&mut encoder);
         let loader = self.models.loader();
