@@ -1057,7 +1057,7 @@ impl Works {
             .filter(|(away, ..)| *away < far)
             .collect();
         near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
-        let mut left_out = near.len().saturating_sub(THINGS);
+        let mut unmet = near.len().saturating_sub(THINGS);
         near.truncate(THINGS);
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
@@ -1067,7 +1067,7 @@ impl Works {
         let mut rows = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
-            left_out += usize::from(kept.is_none());
+            unmet += usize::from(kept.is_none());
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
                 continue;
             };
@@ -1097,14 +1097,14 @@ impl Works {
             bright / (1.0 + gap(light).max(0.0) / SPACING[0]).powi(2)
         };
         let mut lamps: Vec<PointLight> = Vec::new();
-        let mut left_out = Vec::new();
+        let mut no_room = Vec::new();
         for some in [lights, glows] {
             let first = lamps.len();
             let shining =
                 |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
             lamps.extend(some.iter().filter(shining));
             lamps[first..].sort_by(|a, b| gives(b).total_cmp(&gives(a)));
-            left_out.extend(lamps.drain(LAMPS.min(lamps.len())..));
+            no_room.extend(lamps.drain(LAMPS.min(lamps.len())..));
         }
         let packed: Vec<PackedLight> = lamps
             .iter()
@@ -1119,7 +1119,7 @@ impl Works {
         }
         let same = self.before.things == names;
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
-        let lamps = [lamps, left_out];
+        let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
         let (turns, sending) = grids.turns(turns);
         self.now = [sending as u32, turns.len() as u32];
@@ -1196,7 +1196,7 @@ impl Works {
                 [x, y, z, SPACING[i]]
             }),
             bounced: [environment.bounce.max(1e-3), 0.0, 0.0, 0.0],
-            left_out: left_out as u32,
+            left_out: unmet as u32,
         }
     }
 
