@@ -24,6 +24,9 @@ mod write;
 pub use edit::BankPart;
 pub use play::{BUSES, MusicStart};
 
+/// What such a file can say, for scripts and for people.
+pub const BANK_DESCRIPTION: &str = include_str!("../../docs/SOUND_BANKS.md");
+
 /// Hard limits guarding untrusted `.bsbank` JSON files.
 const MAX_EVENTS: usize = 1_024;
 /// Also for what one sound that plays has of its own.

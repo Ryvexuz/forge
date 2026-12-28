@@ -480,6 +480,11 @@ impl LevelScreen {
         self.view_only = only;
     }
 
+    /// Files beside the level with changes that are not saved.
+    pub fn unsaved(&self) -> Vec<String> {
+        self.beside.unsaved().map(str::to_owned).collect()
+    }
+
     /// The scripts of the project, and what is wrong with them.
     pub fn scripts(&self) -> &Scripts {
         &self.scripts
@@ -1398,32 +1403,37 @@ impl LevelScreen {
         self.changes += 1;
     }
 
-    /// Write the file of a panel, and the level if only its table changes with
-    /// that: it says what is in the file, and the game would refuse another.
     fn save_file(&mut self, path: &str) {
+        match self.store_files(&[path.to_owned()]) {
+            Ok(()) => self.toasts.push(ToastKind::Success, "Saved"),
+            Err(error) => self.toasts.push(ToastKind::Error, error),
+        }
+    }
+
+    /// Writes files of panels, and the level if only its table changes with that: it says what is in
+    /// the files, and the game would refuse others.
+    fn store_files(&mut self, paths: &[String]) -> Result<(), String> {
         let clean = !self.session.editor.is_dirty() && !self.session.changed_outside();
-        let Some(file) = self.beside.get_mut(path) else {
-            return;
-        };
-        if let Err(error) = file.save() {
-            self.toasts.push(ToastKind::Error, error);
-            return;
-        }
-        if path == words_screen::FOLDER {
-            self.texts.refresh();
-        }
-        if let Editor::Script(script) = file {
-            // Before the game has the new lines.
-            script.keep_stops(&mut self.scripts);
+        for path in paths {
+            let file = self.beside.get_mut(path);
+            let file = file.ok_or_else(|| format!("`{path}` is not open, so it has no changes"))?;
+            file.save()?;
+            if path == words_screen::FOLDER {
+                self.texts.refresh();
+            }
+            if let Editor::Script(script) = file {
+                // Before the game has the new lines.
+                script.keep_stops(&mut self.scripts);
+            }
         }
         // The game that runs takes a script over in the next frame.
         self.scripts.look_again();
         let assets = &self.session.editor.level().assets;
-        if clean && assets.values().any(|asset| asset.path == path) {
-            self.write(false, None);
-        } else {
-            self.toasts.push(ToastKind::Success, "Saved");
+        if clean && assets.values().any(|asset| paths.contains(&asset.path)) {
+            self.act("level.save", Loose::None, Step::default())
+                .map_err(|e| e.to_string())?;
         }
+        Ok(())
     }
 
     /// Replaces what was found, in one script or in all, or takes that back.
@@ -1931,6 +1941,16 @@ const NEW_MENU: NewFile = NewFile {
     stem: "menu",
     near: &[AssetKind::Screen],
     create: menu_screen::create,
+};
+
+const NEW_GRAPH: NewFile = NewFile {
+    title: "New Animation Graph",
+    button: "Make Graph",
+    about: "Which movements a figure has, how they blend, and when it goes from one to the next.",
+    ending: graph_screen::ENDING,
+    stem: "graph",
+    near: &[AssetKind::Animation],
+    create: graph_screen::create_empty,
 };
 
 const NEW_SEQUENCE: NewFile = NewFile {

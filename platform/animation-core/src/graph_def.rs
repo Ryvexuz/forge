@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 pub const GRAPH_FORMAT: &str = "animation-graph";
 /// Version written by [`GraphDef::to_json`] and accepted by [`GraphDef::from_json`].
 pub const GRAPH_VERSION: u32 = 1;
+/// What such a file can say, for scripts and for people.
+pub const DESCRIPTION: &str = include_str!("../docs/GRAPHS.md");
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GraphDef {
@@ -1178,5 +1180,55 @@ impl GraphDef {
             }
         }
         to_json_pretty(&JsonValue::Object(o)).map_err(|e| AnimError::MalformedFormat(e.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(value: &JsonValue, into: &mut Vec<String>) {
+        match value {
+            JsonValue::Object(map) => {
+                for (key, value) in map {
+                    into.push(key.clone());
+                    keys(value, into);
+                }
+            }
+            JsonValue::Array(items) => items.iter().for_each(|item| keys(item, into)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_example_in_the_document_has_every_field() {
+        let example = DESCRIPTION.split("```json").nth(1).unwrap();
+        let example = example.split("```").next().unwrap();
+        let graph = GraphDef::from_json(example).unwrap();
+        let mut used = Vec::new();
+        keys(&foundation::json::parse_json(example).unwrap(), &mut used);
+        // The lists of names that the reader knows are all in this file.
+        let code = include_str!("graph_def.rs");
+        let code = code.split("#[cfg(test)]").next().unwrap();
+        let reader =
+            &code[code.find("fn parse_parameter").unwrap()..code.find("fn object<").unwrap()];
+        let mut lists = reader
+            .split("&[")
+            .skip(1)
+            .map(|rest| rest.split(']').next().unwrap());
+        let mut known = 0;
+        while let Some(list) = lists.next() {
+            for name in list.split('"').skip(1).step_by(2) {
+                assert!(
+                    used.iter().any(|key| key == name),
+                    "the example has no `{name}`"
+                );
+                known += 1;
+            }
+        }
+        assert!(known > 50, "{known}");
+        // All of it is more than words: what is written again says the same.
+        let again = GraphDef::from_json(&graph.to_json().unwrap()).unwrap();
+        assert_eq!(again, graph);
     }
 }

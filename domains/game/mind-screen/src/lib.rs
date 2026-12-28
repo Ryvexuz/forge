@@ -11,7 +11,7 @@ use studio_ui::controls::button::Button;
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::property::section_heading;
 use studio_ui::controls::sides::{Side, Sides};
-use studio_ui::document::Format;
+use studio_ui::document::{Contents, Format};
 use studio_ui::egui::{Id, Label};
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Key, Margin, Palette, RichText,
@@ -195,6 +195,16 @@ impl MindScreen {
     /// Whether a node goes on in the character that is shown.
     pub fn is_running(&self, id: u32) -> bool {
         (self.watched.as_ref()).is_some_and(|watched| watched.is_running(id))
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {

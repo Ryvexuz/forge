@@ -12,7 +12,7 @@ use crate::desc::{FieldDesc, Kind, Reflect, TypeDesc};
 use crate::ident_case::{Case, convert};
 use crate::macros::Field;
 use crate::value::Value;
-use foundation::json::{JsonValue, to_json_compact};
+use foundation::json::{JsonValue, parse_json, to_json_compact};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -209,6 +209,29 @@ impl<const N: usize> From<[f64; N]> for Loose {
 impl<const N: usize> From<[(&str, Loose); N]> for Loose {
     fn from(values: [(&str, Loose); N]) -> Self {
         Self::Map(values.map(|(name, value)| (name.to_owned(), value)).into())
+    }
+}
+
+/// An input or an answer that can be anything, such as a piece of a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Anything(pub Loose);
+
+impl Field for Anything {
+    fn kind() -> Kind {
+        Kind::Any
+    }
+
+    fn to_value(&self) -> Value {
+        Value::Text(self.0.to_json())
+    }
+
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Text(text) => parse_json(&text)
+                .ok()
+                .map(|json| Self(Loose::from_json(&json))),
+            _ => None,
+        }
     }
 }
 
@@ -424,12 +447,14 @@ fn read_kind(kind: &Kind, given: &Loose, field: &FieldDesc, at: &str) -> Result<
             Ok(Value::List(values.collect::<Result<_, _>>()?))
         }
         Kind::Struct(desc) => read_struct(desc, given, at),
+        Kind::Any => Ok(Anything(given.clone()).to_value()),
     }
 }
 
 /// The opposite of [`read`]. What is not there is left out.
 pub fn write(kind: &Kind, value: &Value) -> Loose {
     match (kind, value) {
+        (Kind::Any, value) => Anything::from_value(value.clone()).unwrap_or_default().0,
         (_, Value::Bool(value)) => Loose::Bool(*value),
         (_, Value::I64(value)) => Loose::Number(*value as f64),
         (_, Value::U64(value)) => Loose::Number(*value as f64),

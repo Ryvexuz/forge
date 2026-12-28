@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
 use foundation::quat::{DQuat, Quat};
 use foundation::vec::Vec3;
 use live_link::level_document::{AssetKind, LevelDocument};
-use reflect::command::{Command, Commands, Effect, Loose, Record, Refusal};
+use reflect::command::{Call, Command, Commands, Effect, Loose, Record, Refusal};
 use reflect::desc::{FieldDesc, Kind, Reflect, SetError, TypeDesc};
 use reflect::macros::Field;
 use reflect::value::Value;
@@ -27,6 +28,7 @@ use crate::level_edit::{EditError, LevelEditor, Shapes};
 use crate::session::{Session, kind_of};
 
 pub mod changes;
+pub mod contents;
 pub mod fields;
 mod ground;
 mod levels;
@@ -60,6 +62,28 @@ pub trait Desk: 'static {
     fn reloaded(&mut self) {}
     /// A command has put a new file into the project.
     fn made_file(&mut self, _path: &str) {}
+    /// What a file with an editor of its own says now, saved or not.
+    fn content(&mut self, path: &str) -> Result<JsonValue, String> {
+        Err(format!("`{path}` cannot be opened here"))
+    }
+    /// Lets it say something else, if its editor finds nothing wrong with that.
+    fn set_content(&mut self, path: &str, _label: &str, _to: &JsonValue) -> Result<(), String> {
+        Err(format!("`{path}` cannot be opened here"))
+    }
+    /// What such a file can say.
+    fn describe_content(&mut self, path: &str) -> Result<String, String> {
+        Err(format!("`{path}` cannot be opened here"))
+    }
+    /// A command begins to change things. Another one can begin inside of it.
+    fn begins(&mut self) {}
+    /// It is over. If it failed, files are again as they were when the outermost one began.
+    fn ends(&mut self, _failed: bool) {}
+    /// Somebody wants what is done from now on as a script, or has enough of that. Then these are
+    /// the calls for what has changed in files.
+    fn note_files(&mut self, _on: bool) {}
+    fn noted_files(&mut self) -> Vec<Call> {
+        Vec::new()
+    }
 }
 
 impl Desk for Session {
@@ -86,6 +110,7 @@ pub fn level_commands<D: Desk + 'static>() -> Commands<D> {
     levels::add(&mut all);
     scripts::add(&mut all);
     recording::add(&mut all);
+    contents::add(&mut all);
     all
 }
 
@@ -127,6 +152,7 @@ pub fn call<D: Desk>(
         return command.run(desk, inputs);
     }
     desk.session_mut().editor.begin_group();
+    desk.begins();
     let done = command.run(desk, inputs);
     let editor = &mut desk.session_mut().editor;
     match &done {
@@ -136,6 +162,7 @@ pub fn call<D: Desk>(
         }
         Err(_) => editor.abort_group(),
     }
+    desk.ends(done.is_err());
     recording::end(desk.session_mut(), begun, done.as_ref().ok(), step.token);
     done
 }

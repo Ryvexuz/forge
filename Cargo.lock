@@ -4487,6 +4487,7 @@ dependencies = [
  "egui-wgpu",
  "egui_extras",
  "egui_tiles",
+ "foundation",
  "gpu",
  "png",
  "profiler",
@@ -5737,6 +5738,7 @@ dependencies = [
 name = "words-screen"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-runtime",
  "studio-ui",
  "words",

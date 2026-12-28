@@ -6,13 +6,17 @@
 //! `` `emitters.number 2: size`: needs a number ``.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 pub use crate::json::JsonValue;
+use crate::json::to_json_compact;
 
 /// A value of a field.
 pub trait Form: Sized + PartialEq {
     fn read(value: &JsonValue) -> Result<Self, String>;
     fn write(&self) -> JsonValue;
+    /// What can be written there, as a type of Luau. See [`describe`].
+    fn describe(types: &mut Types) -> String;
 }
 
 /// Something with fields.
@@ -26,6 +30,14 @@ pub enum Fields<'a> {
         known: BTreeSet<&'static str>,
     },
     Writing(BTreeMap<String, JsonValue>),
+    /// Says what the fields are. The values stay as they are.
+    Describing {
+        types: &'a mut Types,
+        /// A line for each field.
+        lines: Vec<String>,
+        /// The field that says which of several records this is, and its word here.
+        tag: Option<(&'static str, &'static str)>,
+    },
 }
 
 impl Fields<'_> {
@@ -48,6 +60,18 @@ impl Fields<'_> {
                     into.insert(key.into(), value.write());
                 }
             }
+            Self::Describing { types, lines, .. } => {
+                let kind = T::describe(types);
+                let kind = match kind.ends_with('?') {
+                    true => kind,
+                    false => format!("{}?", grouped(&kind)),
+                };
+                lines.push(format!(
+                    "{}: {kind},{}",
+                    quoted(key),
+                    usually(&usual.write())
+                ));
+            }
         }
         Ok(())
     }
@@ -62,9 +86,161 @@ impl Fields<'_> {
             Self::Writing(into) => {
                 into.insert(key.into(), value.write());
             }
+            Self::Describing { types, lines, tag } => {
+                let kind = match (tag, value.write()) {
+                    (Some((own, word)), _) if *own == key => format!("{word:?}"),
+                    (_, JsonValue::String(format)) if key == "format" => format!("{format:?}"),
+                    _ => T::describe(types),
+                };
+                lines.push(format!("{}: {kind},", quoted(key)));
+            }
         }
         Ok(())
     }
+}
+
+/// What is left out has this value, if that is short enough to say.
+fn usually(value: &JsonValue) -> String {
+    let empty = match value {
+        JsonValue::Null => true,
+        JsonValue::String(text) => text.is_empty(),
+        JsonValue::Array(items) => items.is_empty(),
+        JsonValue::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    match to_json_compact(value) {
+        Ok(text) if !empty && text.len() <= 40 => format!(" -- Usually {text}."),
+        _ => String::new(),
+    }
+}
+
+/// A name as Luau takes it in a table.
+fn quoted(key: &str) -> String {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    match key.chars().all(word) && !matches!(key, "do" | "in" | "end" | "for" | "not" | "repeat") {
+        true => key.to_owned(),
+        false => format!("[{key:?}]"),
+    }
+}
+
+/// Puts a choice between brackets, so that something can follow.
+pub fn grouped(kind: &str) -> String {
+    match kind.contains([' ']) && !kind.starts_with(['(', '{']) {
+        true => format!("({kind})"),
+        false => kind.to_owned(),
+    }
+}
+
+/// The types with names that a description needs, in the order in which they came up.
+#[derive(Default)]
+pub struct Types {
+    named: Vec<(String, String)>,
+}
+
+impl Types {
+    fn name_of<T>() -> String {
+        let name = std::any::type_name::<T>();
+        // What comes after the last `::` in front of any `<`.
+        let name = name.split('<').next().unwrap_or(name);
+        name.rsplit("::").next().unwrap_or(name).to_owned()
+    }
+
+    /// Gives a value a name of its own, that of its type in the code. `about` says what it means.
+    pub fn alias<T>(&mut self, about: &str, kind: impl FnOnce(&mut Self) -> String) -> String {
+        let name = Self::name_of::<T>();
+        if !self.named.iter().any(|(known, _)| *known == name) {
+            let at = self.named.len();
+            // It may be needed again inside of itself.
+            self.named.push((name.clone(), String::new()));
+            let kind = kind(self);
+            let about = match about {
+                "" => String::new(),
+                about => format!("-- {about}\n"),
+            };
+            self.named[at].1 = format!("{about}export type {name} = {kind}\n");
+        }
+        name
+    }
+
+    fn lines<T: Record>(
+        &mut self,
+        mut new: T,
+        tag: Option<(&'static str, &'static str)>,
+    ) -> Vec<String> {
+        let mut fields = Fields::Describing {
+            types: self,
+            lines: Vec::new(),
+            tag,
+        };
+        let told = new.fields(&mut fields);
+        debug_assert!(told.is_ok(), "describing does not fail");
+        match fields {
+            Fields::Describing { lines, .. } => lines,
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn record<T: Record>(&mut self, new: T) -> String {
+        self.alias::<T>("", |types| types.fields(new))
+    }
+
+    /// A record without a name.
+    pub fn fields<T: Record>(&mut self, new: T) -> String {
+        table(&self.lines(new, None))
+    }
+
+    /// Records that a field `tag` tells apart, by its words. What all of them have is said once.
+    pub fn kinds<T: Record>(
+        &mut self,
+        tag: &'static str,
+        kinds: impl IntoIterator<Item = (&'static str, T)>,
+    ) -> String {
+        self.alias::<T>("", |types| {
+            let kinds: Vec<_> = kinds.into_iter().collect();
+            let mut all: Vec<Vec<String>> = Vec::new();
+            for (word, new) in kinds {
+                all.push(types.lines(new, Some((tag, word))));
+            }
+            let first = all.first().cloned().unwrap_or_default();
+            let (shared, _): (Vec<_>, Vec<_>) = first
+                .into_iter()
+                .partition(|line| all.iter().all(|lines| lines.contains(line)));
+            let own = all.iter().map(|lines| {
+                let own = lines.iter().filter(|line| !shared.contains(line));
+                table(&own.cloned().collect::<Vec<_>>())
+            });
+            let own = own.collect::<Vec<_>>().join(" | ");
+            match shared.is_empty() {
+                true => own,
+                false => format!("{} & ({own})", table(&shared)),
+            }
+        })
+    }
+
+    /// All of them, one after the other.
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for (_, own) in &self.named {
+            let _ = writeln!(text, "{own}");
+        }
+        text
+    }
+}
+
+fn table(lines: &[String]) -> String {
+    let mut text = "{\n".to_owned();
+    for line in lines {
+        let _ = writeln!(text, "\t{line}");
+    }
+    text + "}"
+}
+
+/// Everything that a file of this kind can say, as types of Luau: the file first, and after it what
+/// is in it.
+pub fn describe<T: Record>(new: T) -> String {
+    let mut types = Types::default();
+    types.record(new);
+    types.text()
 }
 
 /// `a: b: what is wrong` reads worse than `a.b: what is wrong`.
@@ -76,7 +252,12 @@ fn below(key: &str, error: &str) -> String {
 }
 
 pub fn read_record<T: Record>(value: &JsonValue, mut new: T) -> Result<T, String> {
-    let from = value.as_object().ok_or("needs { }")?;
+    let nothing = BTreeMap::new();
+    let from = match value {
+        // A script cannot say which of the two its empty table is.
+        JsonValue::Array(items) if items.is_empty() => &nothing,
+        value => value.as_object().ok_or("needs { }")?,
+    };
     let mut fields = Fields::Reading {
         from,
         known: BTreeSet::new(),
@@ -96,7 +277,7 @@ pub fn write_record<T: Record + Clone>(record: &T) -> JsonValue {
     debug_assert!(written.is_ok(), "writing does not fail");
     match fields {
         Fields::Writing(map) => JsonValue::Object(map),
-        Fields::Reading { .. } => JsonValue::Null,
+        Fields::Reading { .. } | Fields::Describing { .. } => JsonValue::Null,
     }
 }
 
@@ -115,6 +296,9 @@ impl Form for f32 {
         // The shortest text for the number, not all the digits of its nearest f64.
         JsonValue::Float(self.to_string().parse().unwrap_or(f64::from(*self)))
     }
+    fn describe(_: &mut Types) -> String {
+        "number".to_owned()
+    }
 }
 
 impl Form for bool {
@@ -124,6 +308,9 @@ impl Form for bool {
     fn write(&self) -> JsonValue {
         JsonValue::Bool(*self)
     }
+    fn describe(_: &mut Types) -> String {
+        "boolean".to_owned()
+    }
 }
 
 impl Form for u32 {
@@ -132,6 +319,9 @@ impl Form for u32 {
     }
     fn write(&self) -> JsonValue {
         JsonValue::Int(i64::from(*self))
+    }
+    fn describe(_: &mut Types) -> String {
+        "number".to_owned()
     }
 }
 
@@ -143,6 +333,9 @@ impl Form for i32 {
     fn write(&self) -> JsonValue {
         JsonValue::Int(i64::from(*self))
     }
+    fn describe(_: &mut Types) -> String {
+        "number".to_owned()
+    }
 }
 
 impl Form for u8 {
@@ -153,6 +346,9 @@ impl Form for u8 {
     fn write(&self) -> JsonValue {
         JsonValue::Int(i64::from(*self))
     }
+    fn describe(_: &mut Types) -> String {
+        "number".to_owned()
+    }
 }
 
 impl Form for String {
@@ -161,6 +357,9 @@ impl Form for String {
     }
     fn write(&self) -> JsonValue {
         JsonValue::String(self.clone())
+    }
+    fn describe(_: &mut Types) -> String {
+        "string".to_owned()
     }
 }
 
@@ -173,6 +372,9 @@ impl<T: Form> Form for Option<T> {
     }
     fn write(&self) -> JsonValue {
         self.as_ref().map_or(JsonValue::Null, T::write)
+    }
+    fn describe(types: &mut Types) -> String {
+        format!("{}?", grouped(&T::describe(types)))
     }
 }
 
@@ -190,6 +392,9 @@ impl<T: Form> Form for Vec<T> {
     fn write(&self) -> JsonValue {
         JsonValue::Array(self.iter().map(T::write).collect())
     }
+    fn describe(types: &mut Types) -> String {
+        format!("{{ {} }}", T::describe(types))
+    }
 }
 
 impl<T: Form, const N: usize> Form for [T; N] {
@@ -200,6 +405,9 @@ impl<T: Form, const N: usize> Form for [T; N] {
     }
     fn write(&self) -> JsonValue {
         JsonValue::Array(self.iter().map(T::write).collect())
+    }
+    fn describe(types: &mut Types) -> String {
+        format!("{{ {} }}", T::describe(types))
     }
 }
 
@@ -220,6 +428,9 @@ macro_rules! json_record {
             fn write(&self) -> $crate::json_form::JsonValue {
                 $crate::json_form::write_record(self)
             }
+            fn describe(types: &mut $crate::json_form::Types) -> String {
+                types.record::<$type>($new)
+            }
         }
     };
 }
@@ -237,6 +448,10 @@ macro_rules! json_words {
             }
             fn write(&self) -> $crate::json_form::JsonValue {
                 $crate::json_form::JsonValue::String(match self { $($value => $word,)+ }.into())
+            }
+            fn describe(_: &mut $crate::json_form::Types) -> String {
+                let words: &[&str] = &[$(concat!("\"", $word, "\"")),+];
+                words.join(" | ")
             }
         }
     };
@@ -268,6 +483,11 @@ macro_rules! json_kinds {
             }
             fn write(&self) -> $crate::json_form::JsonValue {
                 $crate::json_form::write_record(self)
+            }
+            fn describe(types: &mut $crate::json_form::Types) -> String {
+                types.kinds::<$type>("kind", [
+                    $(($word, $type::$variant { $($key: $usual),* })),+
+                ])
             }
         }
     };

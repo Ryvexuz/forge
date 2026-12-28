@@ -30,4 +30,8 @@ impl Format for ScreenFormat {
     fn words(error: &String) -> String {
         error.clone()
     }
+
+    fn describe() -> String {
+        game_ui::DESCRIPTION.to_owned()
+    }
 }

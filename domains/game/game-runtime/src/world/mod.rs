@@ -79,8 +79,9 @@ mod water;
 mod window;
 
 pub use bank::{
-    BUSES, BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef, MusicPlaylistDef,
-    MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef, SoundBank,
+    BANK_DESCRIPTION, BUSES, BankPart, BusSnapshot, LevelSoundBanks, MusicBank, MusicLayerDef,
+    MusicPlaylistDef, MusicSegmentDef, MusicStart, MusicStateDef, MusicTransitionDef, SnapshotDef,
+    SoundBank,
 };
 pub use breaking::{CutLine, CutPreview, Cuts};
 pub use costs::{CostReport, LongStep};

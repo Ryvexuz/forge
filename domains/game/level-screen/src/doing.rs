@@ -6,13 +6,14 @@
 
 use std::sync::LazyLock;
 
+use foundation::json::JsonValue;
 use game_editor::commands::changes::ask;
 use game_editor::commands::{Desk, Step, call, in_project, level_commands};
 use game_editor::level_edit::{Drawing, EditError, NewPath};
 use game_editor::session::Session;
 use game_script::debug::Go;
 use game_script::{TOOL_FOLDER, is_tool};
-use reflect::command::{Command, Commands, Effect, Loose, Nothing, Record, Refusal};
+use reflect::command::{Call, Command, Commands, Effect, Loose, Nothing, Record, Refusal};
 use reflect::reflect;
 use viewport_tools::{Camera, Mode, Side, Space};
 
@@ -55,6 +56,45 @@ impl Desk for LevelScreen {
         let ctx = self.ctx.clone();
         self.files.rescan(&ctx, self.session.root());
         self.open_file(path);
+    }
+
+    fn content(&mut self, path: &str) -> Result<JsonValue, String> {
+        let path = self.file_at(path)?;
+        let values = self.beside.contents(&self.session, &path)?.values();
+        self.close_unused();
+        values
+    }
+
+    fn set_content(&mut self, path: &str, label: &str, to: &JsonValue) -> Result<(), String> {
+        let path = self.file_at(path)?;
+        let (step, editor) = self.beside.change(&self.session, &path)?;
+        editor.contents().set_values(label, step, to)?;
+        self.show_changed(&path);
+        Ok(())
+    }
+
+    fn describe_content(&mut self, path: &str) -> Result<String, String> {
+        let path = self.file_at(path)?;
+        let text = self.beside.contents(&self.session, &path)?.describe();
+        self.close_unused();
+        Ok(text)
+    }
+
+    fn begins(&mut self) {
+        self.beside.begins();
+    }
+
+    fn ends(&mut self, failed: bool) {
+        self.beside.ends(failed);
+        self.close_unused();
+    }
+
+    fn note_files(&mut self, on: bool) {
+        self.beside.note(on);
+    }
+
+    fn noted_files(&mut self) -> Vec<Call> {
+        self.beside.noted()
     }
 
     fn reloaded(&mut self) {
@@ -161,7 +201,9 @@ reflect! {
 }
 
 reflect! {
-    pub enum Kind { SoundBank, Effect, Script, Decal, Material, Mind, Menu, Cutscene, Tool }
+    pub enum Kind {
+        SoundBank, Effect, Script, Decal, Material, Mind, Menu, Cutscene, Tool, AnimationGraph
+    }
 }
 
 reflect! {
@@ -185,6 +227,47 @@ reflect! {
     pub struct Path {
         #[reflect(help = "In the project.")]
         path: String
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Save {
+        #[reflect(help = "In the project. Without it, every file that was changed and not saved.")]
+        path: Option<String>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct SavedFiles {
+        paths: Vec<String>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Do {
+        #[reflect(help = "A file of the project that has a panel.")]
+        path: String,
+        #[reflect(help = "What the panel is asked to do, such as `undo` or `duplicate`. \
+                          `panel.commands` lists it.")]
+        command: String
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Ability {
+        command: String,
+        title: String
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Abilities {
+        commands: Vec<Ability>
     }
 }
 
@@ -224,6 +307,7 @@ impl Kind {
             Self::Menu => crate::NEW_MENU,
             Self::Cutscene => crate::NEW_SEQUENCE,
             Self::Tool => crate::NEW_TOOL,
+            Self::AnimationGraph => crate::NEW_GRAPH,
         }
     }
 
@@ -238,6 +322,7 @@ impl Kind {
             material_screen::ENDING => "material",
             mind_screen::ENDING => "mind",
             menu_screen::ENDING => "menu",
+            graph_screen::ENDING => "animation_graph",
             _ => "cutscene",
         }
     }
@@ -258,6 +343,19 @@ pub fn beside_of(session: &Session, kind: &Beside) -> Option<String> {
 }
 
 const NOTHING: Nothing = Nothing {};
+
+/// What panels of files know beside their own commands.
+const ALL_PANELS: [(&str, &str); 9] = [
+    ("undo", "Undo"),
+    ("redo", "Redo"),
+    ("save", "Save"),
+    ("duplicate", "Duplicate"),
+    ("delete", "Delete"),
+    ("select_all", "Select All"),
+    ("select_none", "Select Nothing"),
+    ("group", "Group"),
+    ("to_top", "To the Top"),
+];
 
 /// A command that cannot go wrong.
 fn new<I: Record>(
@@ -311,6 +409,13 @@ fn new_path(session: &Session, path: &str, ending: &str) -> Result<String, Strin
         Ok(_) => Err(format!("`{path}` is there already")),
         Err(_) => Ok(path),
     }
+}
+
+/// The folder for a new file, if it is not there yet.
+fn make_folder(session: &Session, path: &str) -> Result<(), String> {
+    let file = in_project(session, path)?;
+    let folder = file.parent().unwrap_or(&file);
+    std::fs::create_dir_all(folder).map_err(|e| format!("`{path}` cannot be made: {e}"))
 }
 
 fn add(all: &mut Commands<LevelScreen>) {
@@ -538,6 +643,65 @@ fn files(all: &mut Commands<LevelScreen>) {
         Ok(what)
     };
     all.add(Command::new("file.open", "Open File", help, Shows, open));
+    let help = "Writes changed files with an editor of their own: cutscenes, materials, effects, \
+                menus, minds, animation graphs, sound banks, decals, texts and scripts. `level.save` \
+                writes the level.";
+    let save = |screen: &mut LevelScreen, what: Save| {
+        let paths = match what.path {
+            Some(path) => vec![screen.file_at(&path)?],
+            None => screen.beside.unsaved().map(str::to_owned).collect(),
+        };
+        screen.store_files(&paths)?;
+        Ok(SavedFiles { paths })
+    };
+    all.add(Command::new("file.save", "Save Files", help, Files, save));
+    let help = "Lists what the panel of a file can be asked to do.";
+    let list = |screen: &mut LevelScreen, what: Path| {
+        let path = screen.file_at(&what.path)?;
+        screen.beside.contents(&screen.session, &path)?;
+        let editor = screen.beside.get(&path).ok_or("the file is closed")?;
+        let own = editor.commands().iter().map(|command| Ability {
+            command: command.id.to_owned(),
+            title: command.title.clone(),
+        });
+        let own: Vec<Ability> = own.collect();
+        let more = ALL_PANELS
+            .iter()
+            .filter(|(id, _)| editor.takes(id) && !own.iter().any(|known| known.command == *id));
+        let more: Vec<Ability> = more
+            .map(|(id, title)| Ability {
+                command: (*id).to_owned(),
+                title: (*title).to_owned(),
+            })
+            .collect();
+        let commands = more.into_iter().chain(own).collect();
+        screen.close_unused();
+        Ok(Abilities { commands })
+    };
+    let words = ("panel.commands", "List Commands of Panel");
+    all.add(Command::new(words.0, words.1, help, Effect::Looks, list));
+    let help = "Lets the panel of a file do what its buttons, menus and keys do, to what is chosen \
+                there. `content.change` and the like say themselves what they are for.";
+    let act = |screen: &mut LevelScreen, what: Do| {
+        let path = screen.file_at(&what.path)?;
+        let id = what.command.as_str();
+        let steps = matches!(id, "undo" | "redo");
+        if steps && !screen.beside.is_alone() {
+            return Err(format!("a script cannot {id} what others did"));
+        }
+        let (_, editor) = screen.beside.change(&screen.session, &path)?;
+        if !editor.takes(id) {
+            return Err(format!("the panel of `{path}` knows no `{id}`"));
+        }
+        if id == "save" {
+            screen.store_files(std::slice::from_ref(&path))?;
+        } else {
+            editor.command(id);
+            screen.show_changed(&path);
+        }
+        Ok(NOTHING)
+    };
+    all.add(Command::new("panel.do", "Do in Panel", help, Changes, act));
     let help = "Opens a file of the chosen object in a panel.";
     let edit = |screen: &mut LevelScreen, what: Edit| {
         let path = beside_of(&screen.session, &what.kind);
@@ -553,7 +717,9 @@ fn files(all: &mut Commands<LevelScreen>) {
         if what.kind == Kind::Tool && !is_tool(&path) {
             return Err(format!("a tool script is in the folder `{TOOL_FOLDER}`"));
         }
+        make_folder(&screen.session, &path)?;
         (new.create)(screen.session.root(), &path)?;
+        screen.beside.made(Kind::of(&new), &path);
         let ctx = screen.ctx.clone();
         screen.files.rescan(&ctx, screen.session.root());
         Ok(Path { path })
@@ -569,7 +735,9 @@ fn files(all: &mut Commands<LevelScreen>) {
                 it from then on.";
     let graph = |screen: &mut LevelScreen, what: Path| {
         let path = new_path(&screen.session, &what.path, graph_screen::ENDING)?;
+        make_folder(&screen.session, &path)?;
         graphs::create(&mut screen.session, &path)?;
+        screen.beside.made(Kind::of(&crate::NEW_GRAPH), &path);
         let ctx = screen.ctx.clone();
         screen.files.rescan(&ctx, screen.session.root());
         Ok(Path { path })
@@ -762,6 +930,43 @@ fn questions(all: &mut Commands<LevelScreen>) {
 }
 
 impl LevelScreen {
+    /// The path of a file with an editor of its own. The texts are one file.
+    fn file_at(&self, path: &str) -> Result<String, String> {
+        in_project(&self.session, path)?;
+        Ok(crate::texts::opened_as(path).to_owned())
+    }
+
+    /// Lets the person see what a command has changed, without taking them away from their work.
+    fn show_changed(&mut self, path: &str) {
+        let panel = beside::panel_of(path);
+        let dirty = self.beside.get(path).is_some_and(Editor::is_dirty);
+        if self.view_only || !dirty || self.dock.is_open(&panel) {
+            return;
+        }
+        let active = self.dock.active_panel().map(str::to_owned);
+        self.dock.open(crate::VIEW);
+        self.dock.open(&panel);
+        self.dock.open(crate::VIEW);
+        if let Some(active) = active {
+            self.dock.open(&active);
+        }
+    }
+
+    /// Closes files that a command has only looked at.
+    fn close_unused(&mut self) {
+        if !self.beside.is_idle() {
+            return;
+        }
+        let unused = self.beside.all().filter(|(path, editor)| {
+            let changed = editor.undo_label().is_some() || editor.redo_label().is_some();
+            !changed && !editor.is_dirty() && !self.dock.is_open(&beside::panel_of(path))
+        });
+        let unused: Vec<String> = unused.map(|(path, _)| path.to_owned()).collect();
+        for path in unused {
+            self.beside.close(&path);
+        }
+    }
+
     /// Does what a command says, as a button would. What it changes is one step to undo.
     pub fn run_command(
         &mut self,

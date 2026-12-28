@@ -15,6 +15,8 @@ pub const SCREEN_FORMAT: &str = "game-screen";
 /// Version that [`ScreenDef::to_json`] writes and [`ScreenDef::from_json`] reads.
 pub const SCREEN_VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 1 << 20;
+/// What parts and looks there are, for scripts and for people.
+pub const DESCRIPTION: &str = include_str!("../docs/SCREENS.md");
 
 type Object = BTreeMap<String, JsonValue>;
 

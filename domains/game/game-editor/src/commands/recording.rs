@@ -284,7 +284,9 @@ pub(super) fn begin<D: Desk>(desk: &mut D, desc: &CommandDesc, inputs: &Loose) -
         desk.session_mut().recorder.as_mut()?.chosen = true;
         return None;
     }
-    if desc.effect != Effect::Changes {
+    // What happens in a file is described by what is different in it in the end.
+    let in_file = desc.name.starts_with("content.");
+    if desc.effect != Effect::Changes || in_file {
         return None;
     }
     let inputs = in_full(desk, desc, inputs);
@@ -572,12 +574,20 @@ fn record<D: Desk>(desk: &mut D, what: Record) -> Result<Recorded, String> {
     if on {
         if !session.records() {
             session.record(true);
+            desk.note_files(true);
         }
         return Ok(nothing);
     }
-    let Some(text) = session.recorded() else {
+    let Some(level) = session.recorded() else {
         return Ok(nothing);
     };
+    // Files first, because the level uses them.
+    let mut text = String::new();
+    for call in desk.noted_files() {
+        text += &format!("{call}\n");
+    }
+    text += &level;
+    let session = desk.session_mut();
     let path = what.path.unwrap_or_else(|| free_path(session));
     if !game_script::is_tool(&path) {
         let folder = game_script::TOOL_FOLDER;
@@ -593,6 +603,7 @@ fn record<D: Desk>(desk: &mut D, what: Record) -> Result<Recorded, String> {
     }
     std::fs::write(&file, &text).map_err(wrong)?;
     session.record(false);
+    desk.note_files(false);
     desk.made_file(&path);
     Ok(Recorded {
         path: Some(path),
