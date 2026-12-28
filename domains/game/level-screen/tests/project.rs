@@ -134,6 +134,47 @@ fn files_come_only_from_folders_that_were_named() {
 }
 
 #[test]
+fn only_what_nothing_needs_is_deleted() {
+    let folder = Folder::new("project-delete");
+    let mut screen = open(&folder);
+    let planks = r#"{ "kind": "material", "path": "looks/deck", "ready": "planks" }"#;
+    done(&mut screen, "file.create", planks);
+    // The material on the disk needs them, and the level, which nobody has saved, the sound.
+    let pictures = r#"{ "paths": ["looks/pictures"] }"#;
+    fails(
+        &mut screen,
+        "file.delete",
+        pictures,
+        "is needed by looks/deck.bsmat",
+    );
+    let sound = r#"{ "kind": "sound_bank", "path": "banks/steps" }"#;
+    done(&mut screen, "file.create", sound);
+    done(
+        &mut screen,
+        "file.add",
+        r#"{ "path": "banks/steps.bsbank" }"#,
+    );
+    let bank = r#"{ "paths": ["banks/steps.bsbank"] }"#;
+    fails(&mut screen, "file.delete", bank, "is needed by");
+    fails(
+        &mut screen,
+        "file.delete",
+        r#"{ "paths": ["../else"] }"#,
+        "..",
+    );
+    assert!(folder.0.join("banks/steps.bsbank").is_file());
+
+    let gone = done(&mut screen, "file.delete", r#"{ "paths": ["looks"] }"#);
+    assert!(
+        gone.get("files").and_then(Loose::number).unwrap() > 1.0,
+        "{gone}"
+    );
+    assert!(!folder.0.join("looks").exists());
+    let found = done(&mut screen, "file.find", r#"{ "words": "deck" }"#);
+    assert!(paths(&found).is_empty(), "{found}");
+}
+
+#[test]
 fn ready_made_materials_come_with_their_pictures() {
     let folder = Folder::new("project-ready");
     let mut screen = open(&folder);

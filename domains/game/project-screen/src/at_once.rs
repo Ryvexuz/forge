@@ -1,14 +1,18 @@
 //! The files of a project for commands, which wait for the answer. The screen asks its librarian
 //! instead, so that it never stands still.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use asset_db::catalog::{Catalog, Entry, Fact, Query, Sort};
 
+use crate::OpenFile;
+use crate::dialogs::blocked;
 use crate::foreign::Translated;
 use crate::formats::formats;
 use crate::kinds::FileKind;
-use crate::librarian::now;
+use crate::librarian::{is_in, now};
+use crate::sources::counted;
 
 /// A file, and what is known about it without opening it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +63,44 @@ pub fn find(root: &Path, words: &str) -> Result<Vec<Found>, String> {
     };
     let found = catalog.search(&query, &sort, now());
     Ok(found.iter().map(|entry| Found::of(entry)).collect())
+}
+
+/// Deletes files and whole folders that nothing else needs, neither on the disk nor in what is `open`.
+/// They go to the deleted files of the project, which the screen can bring back. Returns how many
+/// files that were.
+pub fn delete(root: &Path, paths: &[String], open: &[OpenFile]) -> Result<u64, String> {
+    let shown = |e: asset_db::AssetDbError| e.to_string();
+    let mut catalog = Catalog::open(root, formats(root)).map_err(shown)?;
+    catalog.refresh().map_err(shown)?;
+    let mut why = blocked(open, &[], paths);
+    let mut files = BTreeSet::new();
+    for path in paths {
+        match catalog.get(path) {
+            Some(entry) => _ = files.insert(entry.path.clone()),
+            None => files.extend(catalog.inside(path).iter().map(|entry| entry.path.clone())),
+        }
+    }
+    for file in &files {
+        let users = catalog.used_by(file).into_iter().map(|user| &user.path);
+        let open = open.iter().filter(|open| open.uses.contains(file));
+        let mut users: Vec<&String> = users.chain(open.map(|open| &open.path)).collect();
+        users.retain(|user| !is_in(user, paths));
+        users.sort_unstable();
+        users.dedup();
+        if let Some(first) = users.first() {
+            let more = match users.len() {
+                1 => String::new(),
+                all => format!(" and {}", counted(all - 1, "other file", "other files")),
+            };
+            why.push(format!("{file} is needed by {first}{more}"));
+        }
+    }
+    if !why.is_empty() {
+        return Err(why.join("\n"));
+    }
+    let list: Vec<&str> = paths.iter().map(String::as_str).collect();
+    catalog.remove(&list).map_err(shown)?;
+    Ok(files.len() as u64)
 }
 
 /// What came into a project.

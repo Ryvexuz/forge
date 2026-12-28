@@ -155,6 +155,22 @@ reflect! {
 }
 
 reflect! {
+    #[reflect(version = 1)]
+    pub struct Delete {
+        #[reflect(help = "Files and whole folders of the project.")]
+        paths: Vec<String>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Deleted {
+        #[reflect(help = "How many files that were.")]
+        files: u64
+    }
+}
+
+reflect! {
     pub enum Form { Box, Cylinder, Outline }
 }
 
@@ -276,6 +292,15 @@ pub(crate) fn add(all: &mut Commands<LevelScreen>) {
                 started for with `--from`. Models of other programs become GLB files.";
     let title = "Bring In Files";
     all.add(Command::new("file.bring_in", title, help, Files, bring_in));
+    let help = "Deletes files of the project that no other file and no open level needs. The Files \
+                panel can bring them back under Deleted Files.";
+    all.add(Command::new(
+        "file.delete",
+        "Delete Files",
+        help,
+        Files,
+        delete,
+    ));
     let help = "Makes a model out of simple shapes: a wall with a door, a roof, a post, stairs. \
                 Undoing a script leaves it there.";
     all.add(Command::new("model.make", "Make Model", help, Files, make));
@@ -402,6 +427,16 @@ fn bring_in(screen: &mut LevelScreen, what: BringIn) -> Result<BroughtIn, String
         files: done.files,
         notes: done.notes,
     })
+}
+
+fn delete(screen: &mut LevelScreen, what: Delete) -> Result<Deleted, String> {
+    for path in &what.paths {
+        in_project(&screen.session, path)?;
+    }
+    let open = screen.open_files();
+    let files = at_once::delete(screen.session.root(), &what.paths, &open)?;
+    screen.files_changed();
+    Ok(Deleted { files })
 }
 
 /// `values` as they are written, but as the numbers that shapes have.
