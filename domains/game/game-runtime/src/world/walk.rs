@@ -9,6 +9,7 @@
 
 mod ground;
 mod preview;
+mod route;
 mod tiles;
 mod water;
 mod wide;
@@ -38,6 +39,7 @@ use navigation::{
 };
 
 use self::ground::Bounds;
+use self::route::{Aim, Routes};
 use self::wide::{Wide, Work};
 use super::crew::Task;
 use super::entities::Entity;
@@ -55,8 +57,12 @@ const MOST_ASKED: usize = 1024;
 /// A goal that moves less than this from one time to the next is the same walk, in metres.
 const A_LITTLE_WAY: f32 = 1.0;
 
-/// Tiles of each size built per step for what changes while the game runs.
+/// Tiles of each size built per step for what changes while the game runs, where the game waits
+/// for them.
 const TILES_PER_STEP: usize = 8;
+/// The same where they are built beside it, on all threads. Walkers that are fast on large ground
+/// stop at its edge with fewer.
+const TILES_BESIDE: usize = 32;
 /// Pieces of large ground that go into the surfaces of a played game per step.
 const PIECES_PER_STEP: usize = 2;
 /// How far beside the straight way a walker expects a way that it cannot see yet, in metres.
@@ -290,6 +296,8 @@ pub(super) struct Walk {
     terrain: Option<Arc<Ground>>,
     cutting: Option<(Cell, Task<Result<Laid, String>>)>,
     wide: Option<Wide>,
+    /// Long ways over large ground.
+    routes: Option<Routes>,
     events: Vec<(EntityId, WalkEvent)>,
     asked: Asked,
     steps: u32,
@@ -471,6 +479,7 @@ impl Walk {
     }
 
     fn change(&mut self, change: Change, of_play: bool) -> Result<(), String> {
+        self.map_changed(&change);
         match &mut self.surfaces {
             Surfaces::None => Ok(()),
             Surfaces::Collecting(later) => {
@@ -482,6 +491,34 @@ impl Walk {
                 Ok(())
             }
             Surfaces::Ready(meshes, _) => apply_in_game(meshes, &change, of_play),
+        }
+    }
+
+    /// Forgets what the map of long ways knows of where a change is.
+    fn map_changed(&mut self, change: &Change) {
+        let Some(routes) = &mut self.routes else {
+            return;
+        };
+        let around = |points: &mut dyn Iterator<Item = Vec3>| {
+            let first = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            let (low, high) = points.fold(first, |(low, high), at| (low.min(at), high.max(at)));
+            (low.x <= high.x).then_some((low, high))
+        };
+        match change {
+            // The ground itself and what grows on it the map reads for itself.
+            Change::Source(id, _) if id & (SQUARES | POSTS) != 0 => {}
+            Change::Source(id, geometry) => {
+                let points = geometry.as_ref().map(|geometry| &geometry.vertices);
+                let bounds = points.and_then(|points| around(&mut points.iter().copied()));
+                routes.changed(*id, bounds);
+            }
+            Change::Volume(id, volume) => {
+                let bounds = volume.as_ref().and_then(|volume| {
+                    around(&mut volume.outline.iter().map(|&[x, z]| Vec3::new(x, 0.0, z)))
+                });
+                routes.changed(*id, bounds);
+            }
+            Change::Link(id, link) => routes.linked(*id, link.is_some()),
         }
     }
 
@@ -611,6 +648,11 @@ impl World {
         };
         if let (Some(land), Some(terrain)) = (&self.level.land, &self.level.document.terrain) {
             self.walk.wide = Some(Wide::new(land.clone(), terrain.size));
+            let grove = self.planted.grove.clone();
+            self.walk.routes = Some(Routes::new(land.clone(), terrain.size, grove));
+            for change in &changes {
+                self.walk.map_changed(change);
+            }
         }
         let (sizes, pool) = (self.walk.sizes.clone(), self.pool.clone());
         if self.walk.cell.is_some() {
@@ -753,6 +795,9 @@ impl World {
         }
         self.walk.settling.remove(&id);
         self.walk.broken.remove(&id);
+        if let Some(routes) = &mut self.walk.routes {
+            routes.forget_walker(id);
+        }
         if let Some(walker) = self.walk.walkers.remove(&id)
             && let Some(crowd) = &mut self.walk.crowd
         {
@@ -894,6 +939,10 @@ impl World {
         let ids: Vec<EntityId> = self.walk.walkers.keys().copied().collect();
         for &id in &ids {
             self.walk_prepare(id);
+        }
+        if let Err(error) = self.walk_routes() {
+            let text = format!("navigation: {error}");
+            self.log(game_script::LogLevel::Error, &text);
         }
         if let (Surfaces::Ready(meshes, _), Some(crowd)) =
             (&self.walk.surfaces, &mut self.walk.crowd)
@@ -1094,6 +1143,10 @@ impl World {
         if self.walk.off() {
             return Ok(());
         }
+        if let Some(routes) = &mut self.walk.routes {
+            let [x, z] = [area.x, area.z].map(|ends| ends.map(|v| v as f32));
+            routes.forget([x[0], z[0]], [x[1], z[1]]);
+        }
         let squares: Vec<Cell> = match (&self.walk.wide, self.walk.cell) {
             (Some(wide), _) => wide.pieces().collect(),
             (None, Some(_)) => self.walk.squares.iter().copied().collect(),
@@ -1177,19 +1230,17 @@ impl World {
                 }
                 let mut batch = Vec::new();
                 for (index, mesh) in meshes.iter_mut().enumerate() {
-                    let (jobs, _) = mesh.take_jobs(TILES_PER_STEP, &near);
+                    let (jobs, _) = mesh.take_jobs(TILES_BESIDE, &near);
                     if !jobs.is_empty() {
                         batch.push((index, jobs));
                     }
                 }
                 if !batch.is_empty() {
+                    let pool = self.pool.clone();
                     *task = Some(self.crew.run(move || {
                         batch
                             .into_iter()
-                            .map(|(index, jobs)| {
-                                let built = jobs.into_iter().map(|job| job.build()).collect();
-                                (index, built)
-                            })
+                            .map(|(index, jobs)| (index, pool.map(jobs, |job| job.build())))
                             .collect()
                     }));
                 }
@@ -1343,6 +1394,36 @@ impl World {
         (ground.map_or(last, |found| found.position), true)
     }
 
+    /// What the map of long ways says about where a walker should head.
+    fn walk_route(&mut self, id: EntityId, size: usize, feet: Vec3, to: Vec3) -> Aim {
+        let walk = &mut self.walk;
+        let Some(routes) = &mut walk.routes else {
+            return Aim::Own;
+        };
+        let state = walk.crowd.as_ref().and_then(|crowd| crowd.state(id));
+        let lost = state.is_some_and(|state| state.status == Status::Unreachable);
+        let wide = walk.wide.as_ref();
+        let loaded = |at: Vec3| wide.is_none_or(|wide| wide.holds(at));
+        routes.aim(id, size, feet, to, lost, loaded)
+    }
+
+    /// Looks for the long ways that walkers asked for.
+    fn walk_routes(&mut self) -> Result<(), String> {
+        let walk = &mut self.walk;
+        let (Some(routes), Surfaces::Ready(meshes, _)) = (&mut walk.routes, &walk.surfaces) else {
+            return Ok(());
+        };
+        let crew = self.stream.is_smooth().then_some(&*self.crew);
+        let takes = |source: u64| source & (SQUARES | POSTS) == 0;
+        let surveyor = |size: usize| {
+            let mesh = meshes.get(size)?;
+            let cell = 2.0 * mesh.settings().cell_size;
+            let climb = mesh.shape().max_climb;
+            Some((mesh.surveyor(takes, walk.filter.clone()), cell, climb))
+        };
+        routes.step(crew, surveyor)
+    }
+
     /// Tells the crowd about a walker: what it is like, where it is and where it should go.
     fn walk_prepare(&mut self, id: EntityId) {
         let Some(entity) = self.entities.get(id) else {
@@ -1458,7 +1539,23 @@ impl World {
             GoalTo::Target(WalkTarget::Point(_)) => target,
             _ => self.ground_beside(size, target, wide),
         };
-        let (mut spot, partial) = self.towards(size, feet, spot);
+        let (mut spot, partial) = match self.walk_route(id, size, feet, spot) {
+            Aim::Own => self.towards(size, feet, spot),
+            Aim::Way { spot: way, partial } => {
+                let ground = partial.then(|| self.walk.meshes().get(size)).flatten();
+                let reach = Vec3::new(2.0, 4.0, 2.0);
+                let found = ground.and_then(|mesh| mesh.nearest(way, reach, &self.walk.filter));
+                (found.map_or(way, |found| found.position), partial)
+            }
+            Aim::None => {
+                self.walk.halt(id);
+                if let Some(walker) = self.walk.walkers.get_mut(&id) {
+                    walker.goal = None;
+                }
+                self.walk.set_state(id, Walking::Unreachable);
+                return;
+            }
+        };
         if let Some(walker) = self.walk.walkers.get_mut(&id) {
             walker.partial = partial;
             // The end of the ground is only roughly known, and looks a little different from
@@ -1804,6 +1901,11 @@ impl World {
     /// The number of a navigation size. Without a name, the first.
     pub(super) fn navigation_size(&self, name: Option<&str>) -> Result<usize, String> {
         self.walk.size_index(name)
+    }
+
+    /// The squares of large ground that the map of long ways keeps, and their bytes.
+    pub fn navigation_map(&self) -> Option<(usize, usize)> {
+        self.walk.routes.as_ref().map(Routes::kept)
     }
 
     /// The surfaces of one navigation size, their links, and the ways of the walkers on them.

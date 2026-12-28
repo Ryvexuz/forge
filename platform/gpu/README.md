@@ -28,6 +28,9 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - Copies of plants and stones (`Stand`) take them too, each by its own distance and size. Plants also have [versions with
   fewer leaves](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-it) (`Model::lighter`): needles and leaves
   are small pieces beside each other, which cannot be joined into larger ones without changing the plant.
+- What leaves cost is the pixels their cards cover, painted or not. Below the firs of `examples/wood` the depth of
+  all takes 17 ms at 1920 × 1080 on a Radeon 740M: 3.5 for the vertices, 13 for pixels of which the pines leave 72 %
+  empty. A simpler shader saves one, and sorting the cards of a tree nothing.
 
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
@@ -151,7 +154,7 @@ it, so that it does not light what is behind a wall
 then ever more slowly, and stops when nothing around it changes. The picture then asks the probes for one pixel
 in four.
 
-Most turns go to probes that have much to learn. Those that have had 32 rounds share a quarter of them, and those
+Most turns go to probes that have much to learn. Those that have had 18 rounds share a quarter of them, and those
 next to things that keep moving three eighths. A lamp that changes makes the probes it reaches start again when
 what changes there is more than a fifth of the light of all lamps. So a flame may flicker and sparks may fly, and
 one that dies down is noticed all the same. Rays find the 64 lamps that give the most near the eye, and lamps
@@ -165,6 +168,9 @@ street that is one model, are in the upper tree with several of their branches, 
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
+- Leaves with a diffuse transmission pass on what falls on their other side, in its own colour. Rays see a crown of
+  256 triangles or more as only as many whole leaves as its alpha says are there on average, and plants less than two
+  metres wide only within 12 metres. Probes that the eye sees something around have four times as many turns.
 - What bends on its joints, such as a character, gets bounced light and does not pass it on. What it keeps from
   its surroundings comes from [rods](#figures). A part that hangs on one joint, such as a door or a lantern in the wind, does both where it is now, and so does the rest
   of its model. Trees, bushes and stones do, unlike grass and flowers.

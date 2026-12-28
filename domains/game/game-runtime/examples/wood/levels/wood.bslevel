@@ -12,7 +12,7 @@ world
   sky-air 1.5 clouds 0.15
   bounce 1
   sun -0.55 -0.62 0.42 color 1 1 1 intensity 3 shadows
-  mist 0.001 height 6
+  mist 0.003 height 6
   look natural adapt 0.6 even 0.1 0.15
   navigation radius 0.4 height 1.8 climb 0.4 slope 45
 
