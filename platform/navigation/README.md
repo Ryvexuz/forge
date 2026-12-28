@@ -8,6 +8,7 @@ example.
 |---|---|
 | `NavMesh` | The surface for one size of agent, in tiles. `set_source`, `set_volume` and `set_link` change it, `rebuild` builds the tiles a change touched, `to_bytes` saves it |
 | `NavMesh` queries | `nearest`, `find_path`, `raycast`, `random_point`, `random_reachable_point`, `random_reachable_points` |
+| `Surveyor` | A rough look at a square of ground: which parts hang together, and where its sides are open |
 | `Crowd` | Agents with a goal or a leader. `set_state` takes where each body is, `step` works out the velocity it wants |
 
 A game calls, in every fixed step: move the sources that changed, `rebuild_some`, `set_state` for
@@ -22,6 +23,13 @@ A level need not build its surfaces on every start: with `keep_in`, a mesh looks
 `TileStore` before building it, under a name worked out from all that the tile is made from,
 including the source of this crate. What is found is what building would give, bit for bit; a damaged
 file is built anew. `keep_changes(false)` looks up without keeping, for what only happens in play.
+
+For ways longer than the surface that is built, `surveyor` takes what a survey needs from a mesh, to
+any thread. `survey` voxelizes one square of the mesh's geometry and of ground that is handed in, by
+the rules of the tiles but with voxels of any length, and stops before polygons: what is left is which
+parts hang together and the stretches of its four sides that are open. Ways of neighbouring squares
+that overlap on the side they share are one way through, so a search over them plans across ground
+that no tile has been built for.
 
 `waits_between` says whether tiles of one part of the surface are still to come. On a surface that
 moves along with somebody some always are, so whoever finds no way asks around that way only.
