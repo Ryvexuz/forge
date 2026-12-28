@@ -178,6 +178,10 @@ street that is one model, are in the upper tree with several of their branches, 
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
+- With a budget (`SceneRenderer::set_budget`) the rays, those for outlooks too, take a quarter of it at most.
+  They may take more while a picture of full size leaves the time for that. So in a street full of models fewer
+  probes have a turn, down to an eighth, and the picture ends up the same but later. A smaller picture does
+  not make rays faster, and the budget counts on that when it chooses a size.
 
 `tests/scene/bounce.rs` compares a room of ten metres by eight, with two windows and coloured walls, with a
 path tracer that it brings along. On the whole a picture is 3.9 of 255 off, and 121 without bounced light.
@@ -336,6 +340,8 @@ that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the
   beside it.
 - What is larger than 2.5 metres both ways, and solid things thicker than 0.9 metres that glow as a whole, stay
   with the probes.
+- What is small and gives less than a hundredth of a lamp of strength one lights nothing, though it glows in the
+  picture. Left to the probes, a blue bulb of a string of lights once made a whole front blue when a ray met it.
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
 - `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
   goes it fades.

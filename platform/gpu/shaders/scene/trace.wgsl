@@ -299,10 +299,12 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     light = vec4<f32>(min(light.rgb, vec3<f32>(5000.0)), light.w);
     if (turn.weight < 1.0) {
         // Something small and bright that hardly any ray meets would light up one probe and not the
-        // next. A single ray may at most double what the probe has.
+        // next. A single ray may at most double what the probe has, in its strongest colour as blue counts
+        // for little in how bright something is.
         let known = textureLoad(probe_lean, vec2<i32>(probe_square(turn.cell)), turn.grid, 0).w;
         let most = f32(RAYS) * known + 1e-3;
-        light = vec4<f32>(light.rgb * min(most / max(brightness(light.rgb), 1e-9), 1.0), light.w);
+        let strongest = max(light.r, max(light.g, light.b));
+        light = vec4<f32>(light.rgb * min(most / max(strongest, 1e-9), 1.0), light.w);
     }
     found[group.x * RAYS + i] = light;
 }
