@@ -135,7 +135,8 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     if (any(g.eyes.yz != vec2<f32>(0.0))) {
         stops = evened(light_in(color), in.uv);
     }
-    color = (color + textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb * g.post.y) * exp2(stops);
+    // The lens or the eye spreads a share of the light. It is no more light than before.
+    color = mix(color, textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb, g.post.y) * exp2(stops);
     let off = in.uv - 0.5;
     if (g.eyes.x > 0.5) {
         color = color * exp2(eyes.x);

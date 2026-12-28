@@ -21,7 +21,8 @@ fn fs_halve(in: Quad) -> @location(0) vec4<f32> {
     return textureSampleLevel(source, linear_clamp, in.uv, 0.0);
 }
 
-// Only what is brighter than sunlit ground feeds the bloom.
+// Glare is a share of all light, so nothing is taken away from the dim parts here. What is far brighter than all
+// else counts as less, and keeps its colour.
 @fragment
 fn fs_bright(in: Quad) -> @location(0) vec4<f32> {
     // Where pictures add up the source is up to four times as wide, and four taps have most of it.
@@ -34,15 +35,17 @@ fn fs_bright(in: Quad) -> @location(0) vec4<f32> {
     } else {
         c = shrink(in.uv);
     }
-    let level = max(c.r, max(c.g, c.b));
-    let kept = max(level - 1.15, 0.0);
-    return vec4<f32>(min(c * (kept / max(level, 0.001)), vec3<f32>(12.0)), 1.0);
+    return vec4<f32>(c * min(12.0 / max(max(c.r, max(c.g, c.b)), 1e-3), 1.0), 1.0);
 }
 
 @fragment
 fn fs_shrink(in: Quad) -> @location(0) vec4<f32> {
     return vec4<f32>(shrink(in.uv), 1.0);
 }
+
+// What the wider levels have of all light. Each is twice as wide as the one before and has a little less, so there
+// is no width at which the glare ends.
+const WIDER: f32 = 0.7;
 
 @fragment
 fn fs_grow(in: Quad) -> @location(0) vec4<f32> {
@@ -52,5 +55,5 @@ fn fs_grow(in: Quad) -> @location(0) vec4<f32> {
         + tap(in.uv + vec2<f32>(0.0, t.y)) + tap(in.uv - vec2<f32>(0.0, t.y)));
     sum = sum + tap(in.uv + t) + tap(in.uv - t)
         + tap(in.uv + vec2<f32>(t.x, -t.y)) + tap(in.uv + vec2<f32>(-t.x, t.y));
-    return vec4<f32>(sum / 16.0, 1.0);
+    return vec4<f32>(sum / 16.0, WIDER);
 }

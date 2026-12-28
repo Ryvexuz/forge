@@ -16,6 +16,8 @@ mod clouds;
 mod decals;
 #[path = "scene/eyes.rs"]
 mod eyes;
+#[path = "scene/glare.rs"]
+mod glare;
 #[path = "scene/glows.rs"]
 mod glows;
 #[path = "scene/graphs.rs"]

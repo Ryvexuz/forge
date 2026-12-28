@@ -621,6 +621,7 @@ pub struct Post {
     /// surfaces look like and edges stay.
     pub even: [f32; 2],
     pub tone: Tone,
+    /// The share of all light that glare spreads around where it comes from, from 0 to 1.
     pub bloom: f32,
     pub saturation: f32,
     pub contrast: f32,

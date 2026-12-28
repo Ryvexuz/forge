@@ -495,7 +495,8 @@ the top of the air, and what gets through to the ground is worked out.
 - `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
   lights what faces down.
 - A moon is a sun with less light, and there is only one of both at a time.
-- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky. A bright sky hides
+- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky,
+  as many of each magnitude as there. A bright sky hides
   them, clouds are before them, and in a larger picture each stays as bright.
 - The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
 
@@ -617,6 +618,15 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
 
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
 steps between surfaces stay when dark parts come up by two stops.
+
+## Glare
+
+A lens and an eye spread a little of the light of bright things around them. `Post::bloom` is the share, 0.05 unless
+said, and the rest stays where it is, so no picture gets brighter by it, and there is no threshold from which on a
+thing glows. Half of what is spread stays within some pixels, and each ring twice as wide gets 0.7 times as much as
+the one before, up to a third of the picture, as [Jimenez 2014](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
+does with other shares. What is brighter than 12 counts as 12, with its colour. `tests/scene/glare.rs` looks at
+an orange lamp in the dark: its glare has the same orange everywhere and no rim, 20 times as far away as it is large.
 
 ## Water
 

@@ -341,6 +341,16 @@ const ADDED: wgpu::BlendState = wgpu::BlendState {
     alpha: wgpu::BlendComponent::REPLACE,
 };
 
+/// The alpha says how much of what was there goes. Nobody reads it later.
+const SHARED: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent::REPLACE,
+};
+
 /// What sets one pipeline apart from the rest.
 #[derive(Clone)]
 struct Recipe<'a> {
@@ -1367,7 +1377,7 @@ impl Pipelines {
                 &bloom,
                 "fs_grow",
                 light,
-                Some(ADDED),
+                Some(SHARED),
             ),
             present: full(
                 "present",

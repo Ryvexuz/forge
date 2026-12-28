@@ -58,7 +58,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
-const BLOOM_LEVELS: u32 = 5;
+/// The widest has a pixel for 128 by 128, so glare fades over a third of the picture.
+const BLOOM_LEVELS: u32 = 7;
 const NOISE_SIZE: usize = 256;
 /// How often in a row a picture stays the same before it is drawn at full size. A hand that turns
 /// the view pauses for less.
@@ -3736,7 +3737,12 @@ fn pack_globals(
         air: [fog.floor, env.wind[0], env.wind[1], 0.0],
         volume_origin: volume[0],
         volume_size: volume[1],
-        post: [post.exposure, post.bloom, post.saturation, post.contrast],
+        post: [
+            post.exposure,
+            post.bloom.clamp(0.0, 1.0),
+            post.saturation,
+            post.contrast,
+        ],
         finish: [post.vignette, post.occlusion.clamp(0.0, 1.0), 0.0, 0.0],
         lens: [
             f32::from(u8::from(view.parallel)),
