@@ -1,0 +1,3 @@
+size 1600 900
+wait 60
+picture "/home/theobeast/Desktop/Broadsword/build/helpers-W36/look/town.png"

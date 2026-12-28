@@ -15,5 +15,5 @@ and get back out through the gate.
 Open `minds/watchman.bsmind` in Studio while the level plays to see what each watchman is at and what they
 know.
 
-[make_yard.py](make_yard.py) writes the models and the level. The people are from
+[make_yard.py](make_yard.py) writes the models and the level, with the buildings of [yard_buildings.py](yard_buildings.py). The people are from
 [make_people.py](make_people.py), see [ASSETS.md](ASSETS.md).

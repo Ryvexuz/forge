@@ -13,6 +13,6 @@ What people left lying about, in `props/`, are scans and models from [Poly Haven
 `wooden_axe`, `wooden_stool_01`, `metal_jug`. `take_props.py` of the Foundry packs the glTF downloads of 1K into one
 file each, with smaller pictures for small things.
 
-The leaves in `models/litter.glb` and the bark in `models/sticks.glb` are scans of the wood beside this example, whose
-ASSETS.md names them. All other models and all textures in this folder are our own, made by `make_yard.py`, by
-`make_plants.py` of the wood and by the scripts in `platform/materials/ready`.
+The leaves in `models/litter.glb` and the bark in `models/sticks.glb` and `models/pine.glb` are scans of the wood beside
+this example, whose ASSETS.md names them; `pine.glb` is a copy of the one there. All other models and all textures in
+this folder are our own, made by `make_yard.py` and `yard_buildings.py`, by `make_plants.py` of the wood and by the scripts in `platform/materials/ready`.
