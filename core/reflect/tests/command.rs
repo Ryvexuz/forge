@@ -287,6 +287,19 @@ fn two_commands_cannot_have_one_name() {
 }
 
 #[test]
+#[should_panic(expected = "a script cannot write the name `thing.do@1`")]
+fn a_command_has_a_name_that_scripts_can_write() {
+    let mut all = table();
+    all.add(Command::new(
+        "thing.do",
+        "Do",
+        "`do` is a word of Luau.",
+        Effect::Looks,
+        |_: &mut World, _: Nothing| Ok(Nothing {}),
+    ));
+}
+
+#[test]
 fn choices_are_written_small() {
     assert_eq!(choice_name("PointedStone"), "pointed_stone");
     assert_eq!(choice_name("box"), "box");

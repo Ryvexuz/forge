@@ -28,6 +28,8 @@ pub struct Settings {
     pub breakpoints: BTreeMap<String, String>,
     /// Size of the window in points.
     pub window: Option<[u32; 2]>,
+    /// Agents and scripts do not work on the level of an open window.
+    pub alone: bool,
 }
 
 impl Settings {
@@ -78,6 +80,9 @@ impl Settings {
             let size = size.map(|side| JsonValue::Int(side.into()));
             fields.push(("window".to_owned(), JsonValue::Array(size.to_vec())));
         }
+        if self.alone {
+            fields.push(("alone".to_owned(), JsonValue::Bool(true)));
+        }
         JsonValue::Object(fields.into_iter().collect())
     }
 
@@ -108,6 +113,7 @@ impl Settings {
             breakpoints: breakpoints.collect(),
             arrangement: arrangement.map(str::to_owned),
             window,
+            alone: json.get("alone") == Some(&JsonValue::Bool(true)),
         })
     }
 }

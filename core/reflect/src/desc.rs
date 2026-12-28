@@ -18,6 +18,8 @@ pub enum Kind {
         name: String,
         variants: Vec<String>,
     },
+    /// Anything that JSON can say, as [`Value::Text`] with that JSON.
+    Any,
 }
 
 impl Kind {
@@ -33,6 +35,7 @@ impl Kind {
             Self::Struct(_) => "struct",
             Self::Option(_) => "option",
             Self::Enum { .. } => "enum",
+            Self::Any => "any",
         }
     }
 
@@ -52,7 +55,7 @@ impl Kind {
             | (Self::I64, Value::I64(_))
             | (Self::U64, Value::U64(_))
             | (Self::F64, Value::F64(_))
-            | (Self::Text, Value::Text(_)) => true,
+            | (Self::Text | Self::Any, Value::Text(_)) => true,
             (Self::List(kind), Value::List(values)) => values.iter().all(|v| kind.accepts(v)),
             (Self::Array(kind, n), Value::List(values)) => {
                 values.len() == *n && values.iter().all(|v| kind.accepts(v))

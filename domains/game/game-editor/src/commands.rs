@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
-use foundation::quat::Quat;
+use foundation::quat::{DQuat, Quat};
 use foundation::vec::Vec3;
 use live_link::level_document::{AssetKind, LevelDocument};
-use reflect::command::{Command, Commands, Effect, Loose, Record, Refusal};
+use reflect::command::{Call, Command, CommandDesc, Commands, Effect, Loose, Record, Refusal};
 use reflect::desc::{FieldDesc, Kind, Reflect, SetError, TypeDesc};
 use reflect::macros::Field;
 use reflect::value::Value;
@@ -27,12 +28,15 @@ use crate::level_edit::{EditError, LevelEditor, Shapes};
 use crate::session::{Session, kind_of};
 
 pub mod changes;
+pub mod contents;
 pub mod fields;
 mod ground;
 mod levels;
+pub mod making;
 mod objects;
 pub mod parts;
 mod paths;
+pub mod recording;
 mod scripts;
 pub mod world;
 
@@ -56,6 +60,34 @@ pub trait Desk: 'static {
     fn saved(&mut self) {}
     /// The level was read from its file again.
     fn reloaded(&mut self) {}
+    /// A command has put a new file into the project.
+    fn made_file(&mut self, _path: &str) {}
+    /// What a file with an editor of its own says now, saved or not.
+    fn content(&mut self, path: &str) -> Result<JsonValue, String> {
+        Err(format!("`{path}` cannot be opened here"))
+    }
+    /// Lets it say something else, if its editor finds nothing wrong with that.
+    fn set_content(&mut self, path: &str, _label: &str, _to: &JsonValue) -> Result<(), String> {
+        Err(format!("`{path}` cannot be opened here"))
+    }
+    /// What such a file can say.
+    fn describe_content(&mut self, path: &str) -> Result<String, String> {
+        Err(format!("`{path}` cannot be opened here"))
+    }
+    /// Whether a command may run now, for whoever calls it.
+    fn may(&self, _command: &CommandDesc, _inputs: &Loose) -> Result<(), Refusal> {
+        Ok(())
+    }
+    /// A command begins to change things. Another one can begin inside of it.
+    fn begins(&mut self) {}
+    /// It is over. If it failed, files are again as they were when the outermost one began.
+    fn ends(&mut self, _failed: bool) {}
+    /// Somebody wants what is done from now on as a script, or has enough of that. Then these are
+    /// the calls for what has changed in files.
+    fn note_files(&mut self, _on: bool) {}
+    fn noted_files(&mut self) -> Vec<Call> {
+        Vec::new()
+    }
 }
 
 impl Desk for Session {
@@ -81,6 +113,8 @@ pub fn level_commands<D: Desk + 'static>() -> Commands<D> {
     ground::add(&mut all);
     levels::add(&mut all);
     scripts::add(&mut all);
+    recording::add(&mut all);
+    contents::add(&mut all);
     all
 }
 
@@ -117,10 +151,13 @@ pub fn call<D: Desk>(
     step: Step<'_>,
 ) -> Result<Loose, Refusal> {
     let command = all.get(name)?;
+    desk.may(command.desc(), inputs)?;
+    let begun = recording::begin(desk, command.desc(), inputs);
     if command.desc().effect != Effect::Changes {
         return command.run(desk, inputs);
     }
     desk.session_mut().editor.begin_group();
+    desk.begins();
     let done = command.run(desk, inputs);
     let editor = &mut desk.session_mut().editor;
     match &done {
@@ -130,6 +167,8 @@ pub fn call<D: Desk>(
         }
         Err(_) => editor.abort_group(),
     }
+    desk.ends(done.is_err());
+    recording::end(desk.session_mut(), begun, done.as_ref().ok(), step.token);
     done
 }
 
@@ -420,16 +459,24 @@ fn with_chosen<R>(
 
 /// Turns in degrees around x, then y, then z.
 fn turned(degrees: [f64; 3]) -> Quat {
-    let [x, y, z] = degrees.map(|angle| angle.to_radians() as f32);
-    Quat::from_euler_xyz(x, y, z).normalize()
+    // Angles that are short enough are the ones that people write, and mean what they mean in the
+    // file of a level.
+    if degrees.iter().all(|&angle| tidy(angle as f32) == angle) {
+        let [x, y, z] = degrees.map(|angle| (angle as f32).to_radians());
+        return Quat::from_euler_xyz(x, y, z);
+    }
+    let [x, y, z] = degrees.map(f64::to_radians);
+    let turn = DQuat::from_euler_xyz(x, y, z);
+    Quat::new(turn.w as f32, turn.x as f32, turn.y as f32, turn.z as f32)
 }
 
-/// Around x, then y, then z.
+/// Around x, then y, then z: the shortest angles that are the same turn again.
 pub fn degrees(turn: Quat) -> [f64; 3] {
-    let (x, y, z) = turn.to_euler_xyz();
-    let one = [x, y, z].map(f32::to_degrees);
+    let wide = DQuat::new(turn.w.into(), turn.x.into(), turn.y.into(), turn.z.into());
+    let (x, y, z) = wide.to_euler_xyz();
+    let one = [x, y, z].map(f64::to_degrees);
     // The same turn in other words. People mean the one with less turning.
-    let around = |angle: f32| {
+    let around = |angle: f64| {
         if angle > 0.0 {
             angle - 180.0
         } else {
@@ -438,9 +485,24 @@ pub fn degrees(turn: Quat) -> [f64; 3] {
     };
     let half = if one[1] < 0.0 { -180.0 } else { 180.0 };
     let other = [around(one[0]), half - one[1], around(one[2])];
-    let much = |angles: [f32; 3]| angles.iter().map(|angle| angle.abs()).sum::<f32>();
-    let least = if much(other) < much(one) { other } else { one };
-    least.map(tidy)
+    let much = |angles: [f64; 3]| angles.iter().map(|angle| angle.abs()).sum::<f64>();
+    let least = if much(other) < much(one) - 1e-4 {
+        other
+    } else {
+        one
+    };
+    let same = |angles: &[f64; 3]| {
+        let again = turned(*angles);
+        again == turn || -again == turn
+    };
+    let mut shorter = (1..13).map(|places| {
+        let whole = 10_f64.powi(places);
+        // Adding zero makes 0 of -0.
+        least.map(|angle| (angle * whole).round() / whole + 0.0)
+    });
+    // A quaternion that is a little longer or shorter than 1 is no turn exactly.
+    let nearly = least.map(|angle| (angle * 1e5).round() / 1e5 + 0.0);
+    shorter.find(same).unwrap_or(nearly)
 }
 
 /// The shortest number that is the same `f32`.

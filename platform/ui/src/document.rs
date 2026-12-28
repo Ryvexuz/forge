@@ -8,6 +8,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use foundation::json::{JsonValue, parse_json, to_json_compact};
+
 use crate::controls::button::Button;
 use crate::controls::number::NumberSpec;
 use crate::controls::property::{AssetSpec, Rows};
@@ -32,6 +34,19 @@ pub trait Format {
     /// What is wrong, for people.
     fn words(error: &Self::Error) -> String;
 
+    /// What such a file can say, for scripts and for people.
+    fn describe() -> String;
+
+    /// What [`Format::write`] gave as plain values, as commands change them.
+    fn values(text: &str) -> Result<JsonValue, String> {
+        parse_json(text).map_err(|e| e.to_string())
+    }
+
+    /// The opposite of [`Format::values`], for [`Format::read`].
+    fn text_of(values: &JsonValue) -> Result<String, String> {
+        to_json_compact(values).map_err(|e| e.to_string())
+    }
+
     /// What is on the disk now, for [`Format::read`]. A document of several files puts them
     /// together here.
     fn load(file: &Path) -> Result<String, String> {
@@ -46,6 +61,83 @@ pub trait Format {
 
 /// Seconds between looks at whether another program changed the file.
 const LOOK: f64 = 1.0;
+
+/// An open file for whoever knows nothing of its kind, such as scripts and agents: what it says as
+/// plain values, with the checks and the steps of its editor.
+pub trait Contents {
+    fn values(&self) -> Result<JsonValue, String>;
+
+    /// Lets it say something else, in the step `token`. An error if no such file can say that, and
+    /// then nothing has changed.
+    fn set_values(&mut self, label: &str, token: u64, values: &JsonValue) -> Result<(), String>;
+
+    /// Begins something that becomes one step.
+    fn new_step(&mut self) -> u64;
+
+    /// A number for now, for [`Contents::back_to`].
+    fn mark(&self) -> u64;
+
+    /// Gives up all steps since then as if they had never been.
+    fn back_to(&mut self, mark: u64);
+
+    /// Reads the file again if another program changed it and nothing here would be lost.
+    fn follow(&mut self) -> Result<(), String>;
+
+    /// What such a file can say.
+    fn describe(&self) -> String;
+}
+
+impl<F: Format> Contents for Document<F> {
+    fn values(&self) -> Result<JsonValue, String> {
+        F::values(&F::write(&self.now).map_err(|e| F::words(&e))?)
+    }
+
+    fn set_values(&mut self, label: &str, token: u64, values: &JsonValue) -> Result<(), String> {
+        let next = F::read(&F::text_of(values)?).map_err(|e| F::words(&e))?;
+        F::check(&next).map_err(|e| F::words(&e))?;
+        // What it says can be the same in other words.
+        if self.values().as_ref() == Ok(values) {
+            return Ok(());
+        }
+        let done = self.change(label, token, |now| {
+            *now = next;
+            Ok(())
+        });
+        match (done, self.problem.take()) {
+            (false, Some(problem)) => Err(problem),
+            _ => Ok(()),
+        }
+    }
+
+    fn new_step(&mut self) -> u64 {
+        self.token()
+    }
+
+    fn mark(&self) -> u64 {
+        self.last
+    }
+
+    fn back_to(&mut self, mark: u64) {
+        while let Some(step) = self.undo.pop_if(|step| step.token > mark) {
+            self.put(step.before);
+        }
+        self.redo.retain(|step| step.token <= mark);
+        if self.before.0 > mark {
+            self.redo = std::mem::take(&mut self.before.1);
+        }
+    }
+
+    fn follow(&mut self) -> Result<(), String> {
+        match !self.is_dirty() && self.changed_outside() {
+            true => self.reload(),
+            false => Ok(()),
+        }
+    }
+
+    fn describe(&self) -> String {
+        F::describe()
+    }
+}
 
 struct Step<T> {
     label: String,
@@ -64,6 +156,8 @@ pub struct Document<F: Format> {
     text: String,
     undo: Vec<Step<F::Content>>,
     redo: Vec<Step<F::Content>>,
+    /// What could be done again before the step with this token.
+    before: (u64, Vec<Step<F::Content>>),
     revision: u64,
     last: u64,
     /// The change under way.
@@ -87,6 +181,7 @@ impl<F: Format> Document<F> {
             text,
             undo: Vec::new(),
             redo: Vec::new(),
+            before: (0, Vec::new()),
             revision: 1,
             last: 0,
             open: None,
@@ -160,8 +255,11 @@ impl<F: Format> Document<F> {
         if next == self.now {
             return true;
         }
-        self.redo.clear();
+        let undone = std::mem::take(&mut self.redo);
         if self.undo.last().is_none_or(|step| step.token != token) {
+            if !undone.is_empty() {
+                self.before = (token, undone);
+            }
             if self.undo.len() == STEPS {
                 self.undo.remove(0);
             }
@@ -221,6 +319,9 @@ impl<F: Format> Document<F> {
             && let Some(step) = self.undo.pop()
         {
             self.put(step.before);
+            if self.before.0 == token {
+                self.redo = std::mem::take(&mut self.before.1);
+            }
         }
     }
 

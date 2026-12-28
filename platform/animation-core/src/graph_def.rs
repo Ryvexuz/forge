@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 pub const GRAPH_FORMAT: &str = "animation-graph";
 /// Version written by [`GraphDef::to_json`] and accepted by [`GraphDef::from_json`].
 pub const GRAPH_VERSION: u32 = 1;
+/// What such a file can say, for scripts and for people.
+pub const DESCRIPTION: &str = include_str!("../docs/GRAPHS.md");
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GraphDef {
@@ -386,7 +388,7 @@ struct Object<'a> {
 impl<'a> Object<'a> {
     fn new(value: &'a JsonValue, path: String, keys: &[&str]) -> Result<Self, AnimError> {
         let map = value
-            .as_object()
+            .as_table()
             .ok_or_else(|| bad(&path, "expected an object"))?;
         if let Some(key) = map.keys().find(|k| !keys.contains(&k.as_str())) {
             return Err(bad(&path, format!("unknown key \"{key}\"")));
@@ -434,7 +436,7 @@ impl<'a> Object<'a> {
             return Ok(Vec::new());
         };
         let items = value
-            .as_array()
+            .as_list()
             .ok_or_else(|| bad(&self.at(key), "expected an array"))?;
         Ok(items
             .iter()
@@ -581,7 +583,7 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
     let mut at = None;
     if let Some(place) = o.map.get("at") {
         let path = o.at("at");
-        let [x, y] = place.as_array().unwrap_or_default() else {
+        let [x, y] = place.as_list().unwrap_or_default() else {
             return Err(bad(&path, "expected [x, y]"));
         };
         at = Some([number(x, &path)?, number(y, &path)?]);
@@ -604,7 +606,7 @@ fn parse_ease(value: &JsonValue, path: &str) -> Result<EaseDef, AnimError> {
             .ok_or_else(|| bad(path, format!("unknown easing \"{name}\"")));
     }
     let points = value
-        .as_array()
+        .as_list()
         .filter(|a| a.len() == 4)
         .ok_or_else(|| bad(path, "expected an easing name or [x1, y1, x2, y2]"))?;
     let mut out = [0.0; 4];
@@ -1039,7 +1041,7 @@ impl GraphDef {
         let root = parse_json_with_options(source, JsonOptions::strict(16 << 20, 16))
             .map_err(|e| AnimError::MalformedFormat(e.0))?;
         let map = root
-            .as_object()
+            .as_table()
             .ok_or_else(|| bad("graph", "expected an object"))?;
         // Check the header first so a newer file is named as such.
         if map.get("format").and_then(JsonValue::as_str) != Some(GRAPH_FORMAT) {
@@ -1088,7 +1090,7 @@ impl GraphDef {
             Some(value) => {
                 let path = o.at(key);
                 let names = value
-                    .as_object()
+                    .as_table()
                     .ok_or_else(|| bad(&path, "expected an object"))?;
                 let names = names
                     .iter()
@@ -1178,5 +1180,52 @@ impl GraphDef {
             }
         }
         to_json_pretty(&JsonValue::Object(o)).map_err(|e| AnimError::MalformedFormat(e.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(value: &JsonValue, into: &mut Vec<String>) {
+        match value {
+            JsonValue::Object(map) => {
+                for (key, value) in map {
+                    into.push(key.clone());
+                    keys(value, into);
+                }
+            }
+            JsonValue::Array(items) => items.iter().for_each(|item| keys(item, into)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_example_in_the_document_has_every_field() {
+        let example = DESCRIPTION.split("```json").nth(1).unwrap();
+        let example = example.split("```").next().unwrap();
+        let graph = GraphDef::from_json(example).unwrap();
+        let mut used = Vec::new();
+        keys(&foundation::json::parse_json(example).unwrap(), &mut used);
+        // The lists of names that the reader knows are all in this file.
+        let code = include_str!("graph_def.rs");
+        let code = code.split("#[cfg(test)]").next().unwrap();
+        let reader =
+            &code[code.find("fn parse_parameter").unwrap()..code.find("fn object<").unwrap()];
+        let lists = reader.split("&[").skip(1);
+        let mut known = 0;
+        for list in lists.map(|rest| rest.split(']').next().unwrap()) {
+            for name in list.split('"').skip(1).step_by(2) {
+                assert!(
+                    used.iter().any(|key| key == name),
+                    "the example has no `{name}`"
+                );
+                known += 1;
+            }
+        }
+        assert!(known > 50, "{known}");
+        // All of it is more than words: what is written again says the same.
+        let again = GraphDef::from_json(&graph.to_json().unwrap()).unwrap();
+        assert_eq!(again, graph);
     }
 }

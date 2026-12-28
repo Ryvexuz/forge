@@ -15,6 +15,8 @@ pub const SCREEN_FORMAT: &str = "game-screen";
 /// Version that [`ScreenDef::to_json`] writes and [`ScreenDef::from_json`] reads.
 pub const SCREEN_VERSION: u32 = 1;
 pub const MAX_FILE_BYTES: usize = 1 << 20;
+/// What parts and looks there are, for scripts and for people.
+pub const DESCRIPTION: &str = include_str!("../docs/SCREENS.md");
 
 type Object = BTreeMap<String, JsonValue>;
 
@@ -84,7 +86,7 @@ fn read_look<'a>(
     let mut look = LookDef::default();
     for (name, value) in from {
         if is_state(name) {
-            let values = value.as_object();
+            let values = value.as_table();
             let values = values.ok_or_else(|| format!("`{name}` needs {{ }}"))?;
             look.states.insert(name.clone(), read_values(values)?);
         } else {
@@ -113,7 +115,7 @@ fn read_piece(value: &JsonValue) -> Result<PieceDef, String> {
         });
     }
     let from = value
-        .as_object()
+        .as_table()
         .ok_or("a piece of text needs a text or { }")?;
     let is_key = |name: &str| matches!(name, "key" | "values");
     let text = match from.get("text") {
@@ -158,7 +160,7 @@ fn read_part(value: &JsonValue, depth: usize) -> Result<PartDef, String> {
     if depth > MAX_DEPTH {
         return Err(format!("the parts lie in more than {MAX_DEPTH} levels"));
     }
-    let from = value.as_object().ok_or("a part needs { }")?;
+    let from = value.as_table().ok_or("a part needs { }")?;
     let kind = read_text("kind", from.get("kind").ok_or("a part has no `kind`")?)?;
     let part = Part::named(&kind).ok_or_else(|| {
         let known: Vec<_> = Part::ALL.iter().map(|(word, _)| *word).collect();
@@ -175,7 +177,7 @@ fn read_part(value: &JsonValue, depth: usize) -> Result<PartDef, String> {
         out.look = read_text("look", look).map_err(inside)?;
     }
     if let Some(children) = from.get("children") {
-        let children = children.as_array().ok_or("`children` needs [ ]".to_owned());
+        let children = children.as_list().ok_or("`children` needs [ ]".to_owned());
         for child in children.map_err(inside)? {
             out.children
                 .push(read_part(child, depth + 1).map_err(inside)?);
@@ -229,7 +231,7 @@ impl ScreenDef {
             ..JsonOptions::default()
         };
         let json = parse_json_with_options(json, options).map_err(|e| e.to_string())?;
-        let from = json.as_object().ok_or("the file needs { }")?;
+        let from = json.as_table().ok_or("the file needs { }")?;
         if from.get("format").and_then(JsonValue::as_str) != Some(SCREEN_FORMAT) {
             return Err(format!("`format` is not `{SCREEN_FORMAT}`"));
         }
@@ -251,9 +253,9 @@ impl ScreenDef {
                 }
                 "modal" => out.modal = value.as_bool().ok_or("`modal` needs true or false")?,
                 "looks" => {
-                    for (name, look) in value.as_object().ok_or("`looks` needs { }")? {
+                    for (name, look) in value.as_table().ok_or("`looks` needs { }")? {
                         let inside = |e: String| format!("in the look `{name}`: {e}");
-                        let look = look.as_object().ok_or_else(|| inside("needs { }".into()))?;
+                        let look = look.as_table().ok_or_else(|| inside("needs { }".into()))?;
                         let look = read_look(look).map_err(inside)?;
                         out.looks.insert(name.clone(), look);
                     }

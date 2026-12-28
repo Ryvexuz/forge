@@ -27,4 +27,8 @@ impl Format for GraphFormat {
             other => other.to_string(),
         }
     }
+
+    fn describe() -> String {
+        animation_core::graph_def::DESCRIPTION.to_owned()
+    }
 }

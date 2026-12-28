@@ -16,7 +16,7 @@ use studio_ui::controls::button::Button;
 use studio_ui::controls::drag;
 use studio_ui::controls::property::AssetDrag;
 use studio_ui::controls::sides::{Side, Sides};
-use studio_ui::document::Format as _;
+use studio_ui::document::{Contents, Format as _};
 use studio_ui::{
     CentralPanel, Command, CommandSet, Frame, Icon, Key, Margin, Palette, Pos2, Response, RichText,
     Shortcut, TextureId, Ui, vec2,
@@ -264,6 +264,16 @@ impl MaterialScreen {
     pub fn refresh(&mut self) {
         self.libraries.refresh();
         self.document.look_again();
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {

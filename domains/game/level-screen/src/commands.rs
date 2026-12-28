@@ -100,6 +100,12 @@ pub fn all() -> CommandSet {
             .shortcut(ctrl_shift(Key::R)),
         new("new_tool", "Tools", "New Tool Script…")
             .calls("ask.new_file", [("kind", "tool".into())]),
+        new("record", "Tools", "Record Script")
+            .calls("script.record", NONE)
+            .checked(false),
+        new("share", "Tools", "Let Agents Work Here")
+            .calls("ask.share", NONE)
+            .checked(true),
         new("prefab_make", "Prefab", "Make Prefab…").calls("ask.prefab", NONE),
         new("prefab_reset", "Prefab", "Undo Changes of This Copy").calls("prefab.reset", NONE),
         new("prefab_unpack", "Prefab", "Unpack Copy").calls("prefab.unpack", NONE),
@@ -532,6 +538,9 @@ pub fn menus() -> Vec<Menu> {
                 Separator,
                 Command("run_tool"),
                 Command("new_tool"),
+                Command("record"),
+                Separator,
+                Command("share"),
             ],
         ),
         Menu::new(

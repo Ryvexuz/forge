@@ -26,4 +26,8 @@ impl Format for EffectFormat {
     fn words(error: &String) -> String {
         error.clone()
     }
+
+    fn describe() -> String {
+        EffectDef::describe()
+    }
 }

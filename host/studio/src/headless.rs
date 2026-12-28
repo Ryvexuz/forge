@@ -1,19 +1,20 @@
 //! The level editor without a window: for scripts from the command line, and for agents.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use game_editor::commands::{Desk, Step};
 use game_editor::session::Session;
 use level_screen::{LevelScreen, Stage};
 use live_link::level_document::LevelDocument;
-use reflect::command::{Loose, Refusal};
+use reflect::command::{Effect, Loose, Refusal};
 use studio_ui::egui::RawInput;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::output::Tessellated;
 use studio_ui::software::{Image, SoftwareRenderer};
 use studio_ui::{Color32, Context, Rect, Theme, pos2, vec2};
 
+use crate::door::{Link, Trouble};
 use crate::files::level_in;
 
 /// How long a picture may wait for models, ground and shaders.
@@ -34,7 +35,16 @@ pub struct Headless {
     /// Made for the first picture. Without one no graphics card is touched.
     pictures: Option<Pictures>,
     time: f64,
+    /// The level is a new one, in which nothing has been done yet after this step.
+    empty: Option<u64>,
+    /// Where to look for a window that has the level open, and who asks.
+    doors: Option<(PathBuf, &'static str)>,
+    window: Option<Link>,
 }
+
+/// Commands that only look, but take long or have to do with the camera, so that a window does not
+/// have to stand still for them.
+const HERE: [&str; 2] = ["level.play", "level.check"];
 
 impl Headless {
     /// Opens a level, or the first one of a project folder. A level that is not there yet is a new
@@ -42,7 +52,8 @@ impl Headless {
     pub fn open(path: &Path) -> Result<Self, String> {
         let path = level_in(path)?;
         let is_level = path.extension().is_some_and(|ending| ending == "bslevel");
-        let session = if !path.exists() && is_level {
+        let new = !path.exists() && is_level;
+        let session = if new {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             Session::create(&path, LevelDocument::new(name))
         } else {
@@ -55,7 +66,11 @@ impl Headless {
         screen.show_view_only(true);
         let ctx = Context::default();
         studio_ui::install(&ctx, Theme::Dark);
+        let step = screen.session().editor.last_step();
         Ok(Self {
+            empty: new.then_some(step),
+            doors: None,
+            window: None,
             screen,
             ctx,
             pictures: None,
@@ -66,17 +81,84 @@ impl Headless {
     /// Runs a command, or a script with `script.run`.
     pub fn run(&mut self, name: &str, inputs: &Loose) -> Result<Loose, Refusal> {
         let known = LevelScreen::table().get(name)?.desc();
-        if known.effect == reflect::command::Effect::Asks {
+        if known.effect == Effect::Asks {
             return Err(Refusal::NotNow(format!(
                 "`{name}` asks somebody at the screen, and nobody is there"
             )));
         }
-        self.screen.run_command(name, inputs, Step::default())
+        let here = known.effect == Effect::Shows
+            || HERE.contains(&known.name.as_str())
+            || known.name.starts_with("view.");
+        self.join();
+        let Some(window) = &mut self.window else {
+            return self.screen.run_command(name, inputs, Step::default());
+        };
+        let done = match here {
+            true => window.follow(&mut self.screen).map(|()| None),
+            false => {
+                let chosen = self.screen.session().editor.selection();
+                let mut chosen = chosen.iter().copied().collect();
+                let done = window.run(name, inputs, &mut chosen);
+                // It may be something that is not known here yet.
+                if done.is_ok()
+                    && !chosen.iter().eq(self.screen.session().editor.selection())
+                    && let Err(Trouble::Gone) = window.follow(&mut self.screen)
+                {
+                    self.window = None;
+                }
+                self.screen.session_mut().editor.select(chosen);
+                done.map(Some)
+            }
+        };
+        match done {
+            Ok(Some(answer)) => Ok(answer),
+            Ok(None) => self.screen.run_command(name, inputs, Step::default()),
+            Err(Trouble::Refused(problem)) => Err(problem),
+            Err(Trouble::Gone) => {
+                self.window = None;
+                self.screen.read_again().map_err(Refusal::Failed)?;
+                self.empty = None;
+                Err(Refusal::NotNow(
+                    "the window with the level was closed; from now on this works on the level as \
+                     it was saved"
+                        .to_owned(),
+                ))
+            }
+        }
     }
 
-    /// Whether there are changes that no file has.
+    /// Works on the level in the window that has it open, now or later, instead of a copy. `who`
+    /// is `agent` or `script`.
+    pub fn share(&mut self, folder: PathBuf, who: &'static str) {
+        self.doors = Some((folder, who));
+        self.join();
+    }
+
+    fn join(&mut self) {
+        // What was done to the copy here would be lost.
+        if self.window.is_none()
+            && let Some((folder, who)) = &self.doors
+            && !self.unsaved()
+            && self.unsaved_files().is_empty()
+        {
+            self.window = Link::to(folder, self.screen.session().path(), who);
+        }
+    }
+
+    /// Whether the level is the one in a window.
+    pub fn in_window(&self) -> bool {
+        self.window.is_some()
+    }
+
+    /// Whether the level has changes that its file does not have.
     pub fn unsaved(&self) -> bool {
-        self.screen.session().editor.is_dirty()
+        let editor = &self.screen.session().editor;
+        editor.is_dirty() && self.empty != Some(editor.last_step())
+    }
+
+    /// Other files with such changes.
+    pub fn unsaved_files(&self) -> Vec<String> {
+        self.screen.unsaved()
     }
 
     /// The view of the level as a picture, and why it is less than it should be.
@@ -94,6 +176,18 @@ impl Headless {
                     Pictures::Lines(SoftwareRenderer::new(Color32::BLACK))
                 }
             });
+        }
+        self.join();
+        if let Some(window) = &mut self.window {
+            match window.follow(&mut self.screen) {
+                Ok(()) => {}
+                Err(Trouble::Refused(why)) => return Err(why.to_string()),
+                Err(Trouble::Gone) => {
+                    self.window = None;
+                    self.screen.read_again()?;
+                    self.empty = None;
+                }
+            }
         }
         if !self.screen.session_mut().read_all() {
             problem = Some("Some files of the level are still being read.".to_owned());

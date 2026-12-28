@@ -1,7 +1,7 @@
 //! Minds as JSON. Every node says with `do` what it does, and has the fields of that beside its own.
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
-use foundation::json_form::{Fields, Form, Record, read_record, write_record};
+use foundation::json_form::{Fields, Form, Record, Types, read_record, write_record};
 use foundation::vec::Vec3;
 use foundation::{json_record, json_words};
 
@@ -45,6 +45,11 @@ impl Form for Value {
             Self::Entity(_) => JsonValue::Null,
         }
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("A list is a place: { x, y, z }.", |_| {
+            "boolean | number | string | { number }".to_owned()
+        })
+    }
 }
 
 impl Form for Goal {
@@ -60,6 +65,12 @@ impl Form for Goal {
             Self::Key(key) => JsonValue::String(key.clone()),
             Self::Point(at) => at.to_array().write(),
         }
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "A name of what the mind knows, or a place: { x, y, z }.",
+            |_| "string | { number }".to_owned(),
+        )
     }
 }
 
@@ -91,6 +102,11 @@ impl Form for Again {
             Self::UntilItSucceeds => "until it succeeds",
         };
         JsonValue::String(word.into())
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("How often, from 1.", |_| {
+            "number | \"always\" | \"until it fails\" | \"until it succeeds\"".to_owned()
+        })
     }
 }
 
@@ -236,6 +252,13 @@ impl Form for NodeDef {
     fn write(&self) -> JsonValue {
         write_record(self)
     }
+    fn describe(types: &mut Types) -> String {
+        let all = Does::WORDS.into_iter();
+        types.kinds(
+            "do",
+            all.filter_map(|word| Some((word, Self::new(Does::usual(word)?)))),
+        )
+    }
 }
 
 impl Record for MindDef {
@@ -282,5 +305,10 @@ impl MindDef {
     /// Only fails for numbers that are none.
     pub fn to_json(&self) -> Result<String, String> {
         to_json_pretty(&self.write()).map_err(|error| error.0)
+    }
+
+    /// What such a file can say, for scripts and for people.
+    pub fn describe() -> String {
+        foundation::json_form::describe(Self::default())
     }
 }

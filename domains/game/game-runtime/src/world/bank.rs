@@ -24,6 +24,9 @@ mod write;
 pub use edit::BankPart;
 pub use play::{BUSES, MusicStart};
 
+/// What such a file can say, for scripts and for people.
+pub const BANK_DESCRIPTION: &str = include_str!("../../docs/SOUND_BANKS.md");
+
 /// Hard limits guarding untrusted `.bsbank` JSON files.
 const MAX_EVENTS: usize = 1_024;
 /// Also for what one sound that plays has of its own.
@@ -266,7 +269,7 @@ impl SoundBank {
 
     fn from_value(root: &JsonValue) -> Result<Self, String> {
         let obj = root
-            .as_object()
+            .as_table()
             .ok_or_else(|| "sound bank root must be a JSON object".to_owned())?;
         known(
             "sound bank",
@@ -302,7 +305,7 @@ impl SoundBank {
         let mut params = BTreeMap::new();
         if let Some(val) = obj.get("params") {
             let list = val
-                .as_array()
+                .as_list()
                 .ok_or_else(|| "`params` must be an array".to_owned())?;
             if list.len() > MAX_PARAMS {
                 return Err(format!(
@@ -321,7 +324,7 @@ impl SoundBank {
         let mut concurrency_groups = BTreeMap::new();
         if let Some(val) = obj.get("concurrency") {
             let list = val
-                .as_array()
+                .as_list()
                 .ok_or_else(|| "`concurrency` must be an array".to_owned())?;
             if list.len() > MAX_CONCURRENCY {
                 return Err(format!(
@@ -344,7 +347,7 @@ impl SoundBank {
         let mut loop_whole_events = BTreeSet::new();
         if let Some(val) = obj.get("events") {
             let map = val
-                .as_object()
+                .as_table()
                 .ok_or_else(|| "`events` must be a JSON object".to_owned())?;
             if map.len() > MAX_EVENTS {
                 return Err(format!("too many events ({}, max {MAX_EVENTS})", map.len()));
@@ -369,7 +372,7 @@ impl SoundBank {
         let mut snapshots = BTreeMap::new();
         if let Some(val) = obj.get("snapshots") {
             let map = val
-                .as_object()
+                .as_table()
                 .ok_or_else(|| "`snapshots` must be a JSON object".to_owned())?;
             if map.len() > MAX_SNAPSHOTS {
                 return Err(format!(
@@ -491,7 +494,7 @@ fn parse_range(v: &JsonValue, what: &str) -> Result<(f32, f32), String> {
         return Ok((f, f));
     }
     let arr = v
-        .as_array()
+        .as_list()
         .ok_or_else(|| format!("`{what}` must be a number or [min, max]"))?;
     if arr.len() != 2 {
         return Err(format!("`{what}` range must have 2 numbers"));
@@ -506,7 +509,7 @@ fn parse_range(v: &JsonValue, what: &str) -> Result<(f32, f32), String> {
 
 fn parse_curve(v: &JsonValue, what: &str) -> Result<ParamCurve, String> {
     let arr = v
-        .as_array()
+        .as_list()
         .ok_or_else(|| format!("`{what}` curve must be an array of [x, y] points"))?;
     if arr.is_empty() || arr.len() > MAX_CURVE_POINTS {
         return Err(format!(
@@ -516,7 +519,7 @@ fn parse_curve(v: &JsonValue, what: &str) -> Result<ParamCurve, String> {
     let mut points = Vec::with_capacity(arr.len());
     for pt in arr {
         let pair = pt
-            .as_array()
+            .as_list()
             .ok_or_else(|| format!("`{what}` curve point must be [x, y]"))?;
         if pair.len() != 2 {
             return Err(format!("`{what}` curve point must have 2 numbers"));
@@ -535,7 +538,7 @@ fn parse_curve(v: &JsonValue, what: &str) -> Result<ParamCurve, String> {
 
 fn parse_param_def(v: &JsonValue) -> Result<ParamDef, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| "parameter entry must be an object".to_owned())?;
     known("parameter", obj, &["name", "min", "max", "default"])?;
     let name = as_str(
@@ -572,7 +575,7 @@ fn parse_param_def(v: &JsonValue) -> Result<ParamDef, String> {
 
 fn parse_concurrency(v: &JsonValue) -> Result<NamedConcurrencyGroup, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| "concurrency entry must be an object".to_owned())?;
     known("concurrency group", obj, &["name", "max", "rule"])?;
     let name = as_str(
@@ -611,7 +614,7 @@ fn parse_event(
 ) -> Result<(EventDef, bool), String> {
     let who = format!("event `{name}`");
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| format!("{who}: must be a JSON object"))?;
     known(
         &who,
@@ -714,7 +717,7 @@ fn parse_event(
     let mut bindings = Vec::new();
     if let Some(b_val) = obj.get("bindings") {
         let list = b_val
-            .as_array()
+            .as_list()
             .ok_or_else(|| format!("{who}: `bindings` must be an array"))?;
         for item in list {
             bindings.push(parse_binding(&who, item)?);
@@ -759,7 +762,7 @@ fn parse_event(
 
 fn parse_attenuation(who: &str, v: &JsonValue) -> Result<DistanceModel, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| format!("{who}: attenuation must be an object"))?;
     known(who, obj, &["type", "ref", "max", "rolloff", "points"])?;
     let kind = obj
@@ -825,7 +828,7 @@ fn parse_attenuation(who: &str, v: &JsonValue) -> Result<DistanceModel, String> 
 
 fn parse_cone(who: &str, v: &JsonValue) -> Result<SoundCone, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| format!("{who}: cone must be an object"))?;
     known(who, obj, &["inner", "outer", "outer_gain", "outer_lpf"])?;
     let inner_angle_deg = obj
@@ -857,7 +860,7 @@ fn parse_cone(who: &str, v: &JsonValue) -> Result<SoundCone, String> {
 
 fn parse_binding(who: &str, v: &JsonValue) -> Result<ParamBinding, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| format!("{who}: binding must be an object"))?;
     known(who, obj, &["param", "target", "layer", "curve"])?;
     let param = as_str(
@@ -902,7 +905,7 @@ fn parse_container(who: &str, v: &JsonValue, depth: usize) -> Result<ContainerNo
         return Err(format!("{who}: container nesting exceeds {MAX_DEPTH}"));
     }
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| format!("{who}: container must be a JSON object"))?;
     let kind = as_str(
         obj.get("type")
@@ -1008,7 +1011,7 @@ fn parse_container(who: &str, v: &JsonValue, depth: usize) -> Result<ContainerNo
             let mut layers = Vec::with_capacity(arr.len());
             for item in arr {
                 let lobj = item
-                    .as_object()
+                    .as_table()
                     .ok_or_else(|| format!("{who}: layer entry must be an object"))?;
                 known(who, lobj, &["name", "gain_db", "child", "sound"])?;
                 let name = as_str(
@@ -1092,7 +1095,7 @@ fn parse_sync_str(s: &str, grid: Option<u32>, marker: Option<u32>) -> Result<Syn
 
 fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| "`music` must be a JSON object".to_owned())?;
     known(
         "music",
@@ -1103,7 +1106,7 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
 
     if let Some(segs) = obj.get("segments") {
         let map = segs
-            .as_object()
+            .as_table()
             .ok_or_else(|| "`music.segments` must be an object".to_owned())?;
         if map.len() > MAX_SEGMENTS {
             return Err(format!(
@@ -1114,7 +1117,7 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
         for (id, sval) in map {
             let who = format!("music segment `{id}`");
             let sobj = sval
-                .as_object()
+                .as_table()
                 .ok_or_else(|| format!("{who}: must be an object"))?;
             known(
                 &who,
@@ -1139,7 +1142,7 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
             let time_sig = match sobj.get("time_signature") {
                 Some(ts) => {
                     let arr = ts
-                        .as_array()
+                        .as_list()
                         .ok_or_else(|| format!("{who}: time_signature must be [num, den]"))?;
                     if arr.len() != 2 {
                         return Err(format!("{who}: time_signature needs 2 numbers"));
@@ -1158,11 +1161,11 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
             let mut layers = Vec::new();
             if let Some(larr) = sobj.get("layers") {
                 let list = larr
-                    .as_array()
+                    .as_list()
                     .ok_or_else(|| format!("{who}: `layers` must be an array"))?;
                 for litem in list {
                     let lobj = litem
-                        .as_object()
+                        .as_table()
                         .ok_or_else(|| format!("{who}: layer must be an object"))?;
                     known(&who, lobj, &["name", "sound", "gain", "param", "curve"])?;
                     let lname = as_str(
@@ -1215,11 +1218,11 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
             let mut markers = Vec::new();
             if let Some(mval) = sobj.get("markers") {
                 let list = mval
-                    .as_array()
+                    .as_list()
                     .ok_or_else(|| format!("{who}: `markers` must be an array"))?;
                 for m in list {
                     let mobj = m
-                        .as_object()
+                        .as_table()
                         .ok_or_else(|| format!("{who}: marker must be an object"))?;
                     known(&who, mobj, &["id", "frame"])?;
                     let mid = as_u32(
@@ -1251,11 +1254,11 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
 
     if let Some(trans) = obj.get("transitions") {
         let list = trans
-            .as_array()
+            .as_list()
             .ok_or_else(|| "`music.transitions` must be an array".to_owned())?;
         for t in list {
             let tobj = t
-                .as_object()
+                .as_table()
                 .ok_or_else(|| "music transition must be an object".to_owned())?;
             known(
                 "music transition",
@@ -1306,7 +1309,7 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
             let bridge = match tobj.get("bridge") {
                 Some(b) => {
                     let bobj = b
-                        .as_object()
+                        .as_table()
                         .ok_or_else(|| "transition `bridge` must be an object".to_owned())?;
                     known("bridge", bobj, &["sound", "gain"])?;
                     let sound = as_str(
@@ -1341,11 +1344,11 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
 
     if let Some(pls) = obj.get("playlists") {
         let map = pls
-            .as_object()
+            .as_table()
             .ok_or_else(|| "`music.playlists` must be an object".to_owned())?;
         for (name, pval) in map {
             let pobj = pval
-                .as_object()
+                .as_table()
                 .ok_or_else(|| format!("music playlist `{name}` must be an object"))?;
             known("music playlist", pobj, &["mode", "segments"])?;
             let mode = match pobj
@@ -1389,11 +1392,11 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
 
     if let Some(states) = obj.get("states") {
         let map = states
-            .as_object()
+            .as_table()
             .ok_or_else(|| "`music.states` must be an object".to_owned())?;
         for (name, sval) in map {
             let sobj = sval
-                .as_object()
+                .as_table()
                 .ok_or_else(|| format!("music state `{name}` must be an object"))?;
             known("music state", sobj, &["segment", "playlist", "params"])?;
             let segment = sobj
@@ -1421,7 +1424,7 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
             let mut params = BTreeMap::new();
             if let Some(pmap) = sobj.get("params") {
                 let pobj = pmap
-                    .as_object()
+                    .as_table()
                     .ok_or_else(|| format!("music state `{name}` `params` must be an object"))?;
                 for (k, v) in pobj {
                     params.insert(k.clone(), as_f32(v, k)?);
@@ -1443,7 +1446,7 @@ fn parse_music(v: &JsonValue) -> Result<MusicBank, String> {
 
 fn parse_snapshot(name: &str, v: &JsonValue) -> Result<SnapshotDef, String> {
     let obj = v
-        .as_object()
+        .as_table()
         .ok_or_else(|| format!("snapshot `{name}` must be a JSON object"))?;
     known("snapshot", obj, &["fade", "buses"])?;
     let default_fade_secs = obj
@@ -1459,7 +1462,7 @@ fn parse_snapshot(name: &str, v: &JsonValue) -> Result<SnapshotDef, String> {
     let mut buses = BTreeMap::new();
     for (bus_name, bval) in buses_obj {
         let bobj = bval
-            .as_object()
+            .as_table()
             .ok_or_else(|| format!("snapshot `{name}` bus `{bus_name}` must be an object"))?;
         known("bus", bobj, &["volume", "mute", "low_pass", "reverb_send"])?;
         let volume = bobj

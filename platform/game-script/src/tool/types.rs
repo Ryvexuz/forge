@@ -209,6 +209,7 @@ impl Writer {
             Kind::Bool => "boolean".to_owned(),
             Kind::I64 | Kind::U64 | Kind::F64 => "number".to_owned(),
             Kind::Text => "string".to_owned(),
+            Kind::Any => "any".to_owned(),
             Kind::Enum { variants, .. } => {
                 let names = variants
                     .iter()

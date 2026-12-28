@@ -9,6 +9,7 @@ use game_editor::level_edit::{
     Button, EditError, Keys, MarkOptions, PathMarkKind, Role, Shapes, Viewport,
 };
 use game_editor::session::{Session, kind_of};
+use reflect::command::Loose;
 use studio_ui::controls::drag::{self, Carried};
 use studio_ui::controls::menu::context_menu;
 use studio_ui::controls::property::AssetDrag;
@@ -134,9 +135,10 @@ impl ViewPanel {
             if !under.iter().any(chosen)
                 && let Some(&first) = under.first()
             {
-                session
-                    .editor
-                    .select([session.editor.instance_of(first).unwrap_or(first)]);
+                let whole = session.editor.instance_of(first).unwrap_or(first);
+                let ids = Loose::List(vec![(whole as f64).into()]);
+                let done = changes::ask(session, "object.choose", [("ids", ids)], Step::default());
+                seen.problems.extend(done.err());
             }
         }
         seen.picked = context_menu(&response, commands, &commands::on_objects());
@@ -230,6 +232,7 @@ impl ViewPanel {
                     let at = inside(rect, pos);
                     let done = viewport.press(&mut session.editor, pressed, at, keys(modifiers));
                     seen.problems.extend(done.err());
+                    session.note_deeds(viewport.take_deeds());
                 }
                 Event::PointerButton {
                     button: which,
@@ -244,6 +247,7 @@ impl ViewPanel {
                     let shapes = session.shapes().clone();
                     let done = viewport.release(&mut session.editor, &shapes, released);
                     seen.problems.extend(done.err());
+                    session.note_deeds(viewport.take_deeds());
                 }
                 Event::Key {
                     key: Key::Escape,
