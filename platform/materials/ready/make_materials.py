@@ -37,7 +37,7 @@ DIFFER = {"planks": (0.012, 0.10, 0.06), "bricks": (0.008, 0.08, 0.05), "concret
 EDGE = {"planks": 0.03, "metal": 0.03, "concrete": 0.04}
 # Metres between the lowest and the highest that the pictures of heights know, for those that show it from close by.
 # Joints of bricks and slabs are about a centimetre deep in that, and stones stand out by two.
-DEPTH = {"stones": 0.035, "paving": 0.016, "bricks": 0.016, "gravel": 0.018, "soil": 0.015, "moss": 0.02}
+DEPTH = {"stones": 0.035, "paving": 0.016, "bricks": 0.016, "gravel": 0.018}
 # Those that stand on something. The others lie.
 STANDS = ("stones", "concrete", "plaster", "bricks", "planks", "bark", "metal")
 

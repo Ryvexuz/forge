@@ -509,8 +509,8 @@ asset metal_jug model "props/metal_jug.glb"
   bytes 195912
 
 asset moss material "materials/moss.bsmat"
-  sha256 ed863dc091cb2ce631bcbaed998ef502956d85424d52cc68656174e83ff94d56
-  bytes 4255
+  sha256 88cba6094a549c69df269911d3a9b2e5bbf74fa20f1a7d0f4a6e80407ee37f7f
+  bytes 4013
 
 asset moss_color_texture texture "materials/pictures/moss_color.jpg"
   sha256 6d0546902d42f002826060c9ba665bccd043362ba8812d80f0e95c4241213273
@@ -553,8 +553,8 @@ asset path_ground_relief_texture texture "materials/pictures/path_ground_relief.
   bytes 325740
 
 asset pebbles model "models/pebbles.glb"
-  sha256 72b6a40318ffa24f82c279626d0bd87ac89b7aaebffe4e04d3dcaf07fcabdbab
-  bytes 112240
+  sha256 3a68f0ca575cd2d5803527685bad55e560bda34010dcb62651cd6798123e0ebf
+  bytes 86232
 
 asset pine model "models/pine.glb"
   sha256 3427351f4c28c0404553601b245734c79143c3b6187a3bc9ed736fea325c504f

@@ -86,10 +86,10 @@ def mushroom():
     return m
 
 
-# Metres of the pictures of each ground, metres from its lowest to its highest, and its colour. The turf is as green
-# as the grass on it, so that a meadow stays one where its blades end.
+# Metres of the pictures of each ground, metres from its lowest to its highest, and its colour. Moss is ready-made and
+# flat. The turf is as green as the grass on it, so that a meadow stays one where its blades end.
 GROUND = {"litter": (1.6, 0.02, "0.68 0.8 1"), "turf": (2.4, 0.016, "0.6 0.72 0.4"), "path": (2.0, 0.014, "0.9 0.9 0.9"),
-          "moss": (1.0, 0.02, "0.75 0.8 0.7")}
+          "moss": (1.0, 0, "0.75 0.8 0.7")}
 
 
 def materials():

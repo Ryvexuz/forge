@@ -202,10 +202,10 @@ def ground():
         lines.append(f"mix-row {row} " + "".join(line))
     lines.append("plant grass on Moss every 0.07 size 0.05 0.17 groups 0.7 0.5 color 0.15 0.20 0.07 reach 25")
     # What the wind brings and boots leave.
-    lines += ["plant pebbles model @models/pebbles.glb on Gravel every 1.1 size 0.7 1.5 groups 4 0.35 leans 1 varied 0.25 reach 20 no-shadows",
-              "plant sticks model @models/sticks.glb on Soil every 1.3 size 0.6 1.1 groups 5 0.4 leans 1 varied 0.25 reach 24 no-shadows",
-              "plant leaves model @models/litter.glb on Soil every 1 size 0.6 1.1 groups 4 0.35 leans 1 color 0.8 0.8 0.85 varied 0.35 reach 24 no-shadows",
-              "plant cushion model @models/cushion.glb on Moss every 1.5 size 0.5 1.1 groups 5 0.5 leans 1 varied 0.2 reach 30"]
+    lines += ["plant pebbles model @models/pebbles.glb on Gravel every 1.4 size 0.7 1.5 groups 4 0.35 leans 1 varied 0.25 reach 16 no-shadows",
+              "plant sticks model @models/sticks.glb on Soil every 1.7 size 0.6 1.1 groups 5 0.4 leans 1 varied 0.25 reach 17 no-shadows",
+              "plant leaves model @models/litter.glb on Soil every 1.3 size 0.6 1.1 groups 4 0.35 leans 1 color 0.8 0.8 0.85 varied 0.35 reach 17 no-shadows",
+              "plant cushion model @models/cushion.glb on Moss every 1.5 size 0.5 1.1 groups 5 0.5 leans 1 varied 0.2 reach 20 no-shadows"]
     return lines
 
 

@@ -684,8 +684,8 @@ def pebbles(seed):
     grain = np.clip(0.5 + 0.25 * smooth_noise(rng, (256, 256), (7, 7)) + 0.2 * smooth_noise(rng, (256, 256), (40, 40))
                     + 0.18 * rng.normal(0, 1, (256, 256)), 0, 1)
     look = plant.look("pebbles", painted(grain, (138, 130, 118), (206, 198, 184)), relief(grain, 0.8), rough=0.85)
-    for i in range(15):
-        angle, out = i * 2.4 + rng.normal(0, 0.4), 0.5 * np.sqrt((i + 0.5) / 15)
+    for i in range(12):
+        angle, out = i * 2.4 + rng.normal(0, 0.4), 0.5 * np.sqrt((i + 0.5) / 12)
         size = 0.01 + 0.028 * rng.uniform(0, 1) ** 2.2
         flat, long, turn = rng.uniform(0.5, 0.8), rng.uniform(1, 1.5), rng.uniform(0, 7)
         # Broken stone: a few flat sides cut off a ball.
@@ -698,7 +698,7 @@ def pebbles(seed):
             down = np.pi * 0.68 * t
             way = np.array([np.sin(down) * np.cos(a), np.cos(down), np.sin(down) * np.sin(a)])
             return size * min(1.0, *(c / max(way @ w, 1e-3) for w, c in zip(ways, cuts))), way
-        at, normal, index = round_shell(5, 9, lambda t, a: reach(t, a)[0] * np.sin(np.pi * 0.68 * t), lambda t, a: reach(t, a)[0] * reach(t, a)[1][1] * flat)
+        at, normal, index = round_shell(4, 7, lambda t, a: reach(t, a)[0] * np.sin(np.pi * 0.68 * t), lambda t, a: reach(t, a)[0] * reach(t, a)[1][1] * flat)
         s, c = np.sin(turn), np.cos(turn)
         round_ = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
         at = at * [long, 1, 1] @ round_.T + [np.cos(angle) * out, size * 0.1, np.sin(angle) * out]

@@ -155,8 +155,8 @@ asset rules script "scripts/rules.luau"
   bytes 3335
 
 asset soil material "materials/soil.bsmat"
-  sha256 90874ad4aca54e60c7ef021714bb24e801be2ce322fc0ff34e3e5d6d86b5bb45
-  bytes 4256
+  sha256 2c8fcc3a66b233a11d35d6293273992c8c6a2c1a980c51ca45a356045c0d867f
+  bytes 4013
 
 asset soil_color texture "materials/pictures/soil_color.jpg"
   sha256 a6e71eae8704d9cc9ff4be5f2ca8e743d186dbd6332f91ff3d332feb52e1b6f5
