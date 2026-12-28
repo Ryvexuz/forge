@@ -51,6 +51,10 @@ const REACH: (u32, u32) = (16, 14);
 const LAMPS: usize = 64;
 /// Things that rays may meet, the nearest ones.
 const THINGS: usize = 8192;
+/// Metres to where the sky begins for rays, as in rays.wgsl. Beyond the probes only what is as large as this share of
+/// its distance counts, such as hills: a few things, and without them there would be bright sky in their place.
+const SKY: f32 = 400.0;
+const WIDE: f32 = 0.1;
 /// Branches that the tree of things may have more than there are things, see [`branches`].
 const BRANCHES: usize = 1024;
 /// Rounds after which nothing more can be learned while nothing changes.
@@ -1453,6 +1457,10 @@ impl Works {
 
         // What rays may meet, from the nearest on.
         let far = SPACING[GRIDS - 1] * CELLS[0] as f32;
+        let is_met = |away: f32, span: &Span| {
+            let size = sub(span[1], span[0]);
+            away < far || (away < SKY && dot(size, size) > (WIDE * away).powi(2))
+        };
         let mut near: Vec<(f32, Span, Placed)> = things
             .into_iter()
             .map(|thing| {
@@ -1462,7 +1470,7 @@ impl Works {
                 });
                 (dot(gap, gap).sqrt(), span, thing)
             })
-            .filter(|(away, ..)| *away < far)
+            .filter(|(away, span, _)| is_met(*away, span))
             .collect();
         near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
         let mut unmet = near.len().saturating_sub(THINGS);
