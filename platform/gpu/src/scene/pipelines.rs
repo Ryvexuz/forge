@@ -835,6 +835,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "globals.wgsl",
             "fullscreen.wgsl",
             "stops.wgsl",
+            "light_scale.wgsl",
             "present.wgsl"
         ),
     ),

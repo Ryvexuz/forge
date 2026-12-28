@@ -92,6 +92,30 @@ fn decode(c: vec3<f32>) -> vec3<f32> {
     return select(high, c / 12.92, c <= vec3<f32>(0.04045));
 }
 
+// How much of what `crisp` could do it does.
+const CRISPER: f32 = 0.2;
+
+fn told(p: vec2<i32>) -> vec3<f32> {
+    let limit = vec2<i32>(textureDimensions(scene)) - 1;
+    return compressed(textureLoad(scene, clamp(p, vec2<i32>(0), limit), 0).rgb * exposure());
+}
+
+// Pictures that have added up are a little soft, as each is read between the pixels of the last one. This
+// takes away some of the four around, but never so much that a pixel would leave what a screen can show, as
+// the documentation of AMD's RCAS describes it. It comes last, so nothing of it adds up.
+fn crisp(p: vec2<i32>) -> vec3<f32> {
+    let c = told(p);
+    let a = told(p + vec2<i32>(-1, 0));
+    let b = told(p + vec2<i32>(1, 0));
+    let d = told(p + vec2<i32>(0, -1));
+    let e = told(p + vec2<i32>(0, 1));
+    let low = min(min(min(a, b), min(d, e)), c);
+    let high = max(max(max(a, b), max(d, e)), c);
+    let room = max(-low / (4.0 * high + 1e-4), (1.0 - high) / (4.0 * low - 4.0001));
+    let share = CRISPER * clamp(max(room.r, max(room.g, room.b)), -0.1875, 0.0);
+    return expanded((c + (a + b + d + e) * share) / (1.0 + 4.0 * share)) / exposure();
+}
+
 // Catmull-Rom in five fetches. It works on compressed light, so its sharpening does not ring
 // around highlights.
 fn enlarged(uv: vec2<f32>) -> vec3<f32> {
@@ -181,7 +205,11 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     } else {
         let texel = textureLoad(scene, at, 0);
         color = texel.rgb;
-        alpha = select(texel.a, 1.0, g.finish.w < -0.5);
+        alpha = texel.a;
+        if (g.finish.w < -0.5) {
+            color = crisp(at);
+            alpha = 1.0;
+        }
     }
     let off = in.uv - 0.5;
     if (g.grade[1].w > 0.0 && alpha >= 1.0) {

@@ -113,7 +113,9 @@ fn fs_cut_depth(in: CutOut) -> @builtin(sample_mask) u32 {
     let whole = (alpha - finish.emissive.w) / max(fwidth(alpha), 1e-4) + 0.5;
     let crowd = crowded(in.uv, g.shift.w);
     let share = mix(clamp(whole, 0.0, 1.0), clamp(alpha, 0.0, 1.0), crowd) * card_shows(in.card);
-    let any = mix(0.5, luck(in.clip.xy + g.shift.z, in.lot), crowd);
+    // Each picture that adds up takes the next one along the golden section, as `g.shift.z` counts them in steps of
+    // 5.588238. Any few in a row are far apart then, so that no pattern of dots stays.
+    let any = mix(0.5, luck(in.clip.xy, in.lot + g.shift.z * 0.1105955), crowd);
     if (SAMPLES == 1) {
         if (share < max(any, 1e-3)) {
             discard;
