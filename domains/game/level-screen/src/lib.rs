@@ -206,6 +206,7 @@ pub struct LevelScreen {
     request: Option<Request>,
     playing: Option<Playing>,
     messages: Messages,
+    view_only: bool,
     /// What the last tool script was started with.
     arguments: String,
     scripts: Scripts,
@@ -460,6 +461,7 @@ impl LevelScreen {
             request: None,
             playing: None,
             messages: Messages::default(),
+            view_only: false,
             arguments: String::new(),
             beside: Beside::default(),
             sound: true,
@@ -471,6 +473,11 @@ impl LevelScreen {
     /// The files of the project, as their panel shows them.
     pub fn files(&self) -> &ProjectScreen {
         &self.files
+    }
+
+    /// Shows nothing but the view of the level, or of the game while one runs. For pictures.
+    pub fn show_view_only(&mut self, only: bool) {
+        self.view_only = only;
     }
 
     /// The scripts of the project, and what is wrong with them.
@@ -706,36 +713,9 @@ impl LevelScreen {
         let mut picked = self.shortcuts(&ctx);
 
         let p = Palette::of(ui);
-        let bar = |y| {
-            Frame::new()
-                .fill(p.bar)
-                .inner_margin(Margin::symmetric(4, y))
-        };
-        Panel::top("level menu").frame(bar(2)).show(ui, |ui| {
-            picked.extend(menu_bar(ui, &mut self.commands, &self.menus));
-        });
-        Panel::top("level tools").frame(bar(1)).show(ui, |ui| {
-            let items = &commands::TOOLBAR;
-            ui.horizontal(|ui| {
-                let room = (ui.available_width() - self.texts.room()).max(0.0);
-                let size = vec2(room, theme::size::BAR - 2.0);
-                let layout = egui::Layout::left_to_right(egui::Align::Center);
-                ui.allocate_ui_with_layout(size, layout, |ui| {
-                    ui.set_width((room - theme::space::S).max(0.0));
-                    picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
-                });
-                if self.texts.show(ui)
-                    && let (Some(game), Some(language)) = (&mut self.playing, self.texts.language())
-                {
-                    game.set_language(language);
-                }
-            });
-        });
-        Panel::bottom("level status").frame(bar(3)).show(ui, |ui| {
-            let text = self.status();
-            ui.label(RichText::new(text).color(p.text_weak));
-        });
-
+        if !self.view_only {
+            picked.extend(self.bars(ui));
+        }
         let active = self.active_file().map(str::to_owned);
         let mut panels = Panels {
             session: &mut self.session,
@@ -771,7 +751,13 @@ impl LevelScreen {
         panels.beside.showing.clear();
         let closed = CentralPanel::default()
             .frame(Frame::new().fill(p.window))
-            .show(ui, |ui| self.dock.show(ui, &mut panels).closed)
+            .show(ui, |ui| match self.view_only {
+                true => {
+                    panels.show(ui, VIEW);
+                    Vec::new()
+                }
+                false => self.dock.show(ui, &mut panels).closed,
+            })
             .inner;
         let Panels {
             mut picked,
@@ -922,13 +908,51 @@ impl LevelScreen {
         }
 
         picked.extend(self.palette.show(&ctx, &mut self.commands));
-        picked.extend(self.toasts.show(&ctx));
+        if !self.view_only {
+            picked.extend(self.toasts.show(&ctx));
+        }
         for id in picked {
             self.run(id);
         }
         self.ask(&ctx);
         out.request = self.request.take();
         out
+    }
+
+    /// The menus, the tools and the line at the bottom.
+    fn bars(&mut self, ui: &mut Ui) -> Vec<&'static str> {
+        let p = Palette::of(ui);
+        let mut picked = Vec::new();
+        let bar = |y| {
+            Frame::new()
+                .fill(p.bar)
+                .inner_margin(Margin::symmetric(4, y))
+        };
+        Panel::top("level menu").frame(bar(2)).show(ui, |ui| {
+            picked.extend(menu_bar(ui, &mut self.commands, &self.menus));
+        });
+        Panel::top("level tools").frame(bar(1)).show(ui, |ui| {
+            let items = &commands::TOOLBAR;
+            ui.horizontal(|ui| {
+                let room = (ui.available_width() - self.texts.room()).max(0.0);
+                let size = vec2(room, theme::size::BAR - 2.0);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_width((room - theme::space::S).max(0.0));
+                    picked.extend(toolbar(ui, "Tools", &mut self.commands, items));
+                });
+                if self.texts.show(ui)
+                    && let (Some(game), Some(language)) = (&mut self.playing, self.texts.language())
+                {
+                    game.set_language(language);
+                }
+            });
+        });
+        Panel::bottom("level status").frame(bar(3)).show(ui, |ui| {
+            let text = self.status();
+            ui.label(RichText::new(text).color(p.text_weak));
+        });
+        picked
     }
 
     /// Notice what happened outside: files that finished loading, new files

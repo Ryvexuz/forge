@@ -422,6 +422,7 @@ fn views(all: &mut Commands<LevelScreen>) {
         |screen| {
             let shapes = screen.session.shapes();
             screen.viewport.frame(&screen.session.editor, shapes);
+            screen.framed = true;
         },
     ));
     let help = "Lets the camera look along an axis.";
@@ -429,6 +430,7 @@ fn views(all: &mut Commands<LevelScreen>) {
         ("view.stand", "Look Along Axis", help),
         Shows,
         |screen, what: Stand| {
+            screen.framed = true;
             screen.viewport.camera.stand(match what.from {
                 From::Front => Side::Front,
                 From::Back => Side::Back,
