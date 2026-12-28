@@ -4,7 +4,7 @@
 @group(0) @binding(2) var<storage, read> found: array<vec4<f32>>;  // FOUND for each turn
 @group(0) @binding(3) var<storage, read_write> light_known: array<vec2<u32>>;  // 36 for each probe, half floats; w: 0
                                                                 // for nothing, else 1 and how much of the sky it is
-@group(0) @binding(4) var<storage, read_write> reach_known: array<u32>;        // 196 for each
+@group(0) @binding(4) var<storage, read_write> reach_known: array<vec2<u32>>;  // 196 for each, half floats
 @group(0) @binding(5) var light_shown: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(6) var reach_shown: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(7) var lean_shown: texture_storage_2d_array<rgba16float, write>;
@@ -15,11 +15,14 @@ const CELLS = vec3<i32>(16, 8, 16);
 const REACH_SIDE: i32 = 14;
 // Further than any place that asks a probe, in cells.
 const REACH_MOST: f32 = 2.6;
+// As in occlusion.wgsl.
+const NEAR: f32 = 1.5;
+const NEAR_FULL: f32 = 0.6;
 
 var<workgroup> ways: array<vec4<f32>, 64>;     // w: its end as `found` has it
 var<workgroup> worth: array<f32, 64>;          // how much each counts, 1 on average
 var<workgroup> lights: array<vec4<f32>, 36>;
-var<workgroup> reaches: array<vec2<f32>, 196>;
+var<workgroup> reaches: array<vec3<f32>, 196>;
 var<workgroup> colors: array<vec3<f32>, 64>;   // of what the rays have met
 var<workgroup> sights: array<vec4<f32>, 196>;
 var<workgroup> lean: vec4<f32>;
@@ -139,10 +142,18 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         let dir = folded((vec2<f32>(p) + 0.5) / f32(REACH_SIDE));
         var sum = vec2<f32>(0.0);
         var total = 0.0;
+        // How much of what is around a direction lies near, and so in the corners that the picture shows too.
+        var near = 0.0;
+        var around = 0.0;
         // Red, green and blue of what is seen there, and how many rays have seen it.
         var seen = vec4<f32>(0.0);
         for (var i = 0u; i < RAYS; i = i + 1u) {
             let cosine = dot(dir, ways[i].xyz);
+            if (cosine > 0.0) {
+                let share = cosine * worth[i];
+                around = around + share;
+                near = near + share * clamp((NEAR - max(ways[i].w, 0.0)) / (NEAR * (1.0 - NEAR_FULL)), 0.0, 1.0);
+            }
             if (cosine > 0.7) {
                 let end = ways[i].w * select(1.0, -0.2, ways[i].w < 0.0);
                 let away = min(end / spacings[turn.grid], REACH_MOST);
@@ -154,16 +165,20 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
                 }
             }
         }
-        var reach = unpack2x16float(reach_known[probe * 196u + u32(place)]);
+        let known = reach_known[probe * 196u + u32(place)];
+        var reach = vec3<f32>(unpack2x16float(known.x), unpack2x16float(known.y).x);
         if (forgets) {
-            reach = vec2<f32>(0.0);
-        } else if (!fades && total > 1e-6) {
-            reach = select(mix(reach, sum / total, turn.weight), sum / total, first);
-        } else if (first) {
-            reach = vec2<f32>(REACH_MOST, REACH_MOST * REACH_MOST);
+            reach = vec3<f32>(0.0);
+        } else if (!fades) {
+            let free = 1.0 - near / max(around, 1e-6);
+            if (total > 1e-6) {
+                reach = select(mix(reach, vec3<f32>(sum / total, free), turn.weight), vec3<f32>(sum / total, free), first);
+            } else if (first) {
+                reach = vec3<f32>(REACH_MOST, REACH_MOST * REACH_MOST, free);
+            }
         }
         reaches[place] = reach;
-        reach_known[probe * 196u + u32(place)] = pack2x16float(reach);
+        reach_known[probe * 196u + u32(place)] = vec2<u32>(pack2x16float(reach.xy), pack2x16float(vec2<f32>(reach.z, 0.0)));
         // Only every other time a ray goes this way at all, so each counts as much as it is worth.
         let sight = sight_known[probe * 196u + u32(place)];
         let before = vec4<f32>(unpack2x16float(sight.x), unpack2x16float(sight.y));
@@ -193,7 +208,7 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     }
     let inside = inner(at, REACH_SIDE);
     let texel = square * (REACH_SIDE + 2) + at;
-    textureStore(reach_shown, texel, turn.grid, vec4<f32>(reaches[inside.y * REACH_SIDE + inside.x], 0.0, 0.0));
+    textureStore(reach_shown, texel, turn.grid, vec4<f32>(reaches[inside.y * REACH_SIDE + inside.x], 0.0));
     // How well it knows the light tells how well it knows this.
     let sight = sights[inside.y * REACH_SIDE + inside.x];
     textureStore(sight_shown, texel, turn.grid, vec4<f32>(sight.rgb, 1.0) * smoothstep(0.0, 0.02, sight.a));

@@ -7,10 +7,28 @@ use crate::GpuContext;
 
 const LAND_KM: f64 = 6360.0;
 const SPACE_KM: f64 = 6460.0;
-/// Of every colour that air scatters in a kilometre at the sea.
-const AIR: [f64; 3] = [5.802e-3, 13.558e-3, 33.1e-3];
+/// Of every colour that air scatters in a kilometre at the sea. Three numbers cannot say what all wavelengths do. Those
+/// of three single ones, as is usual, make evenings purple, as the red one is where ozone takes hardly anything. These,
+/// [`OZONE`] and [`MIX`] are fitted to the light of 48 wavelengths, see README.md.
+const AIR: [f64; 3] = [7.845e-3, 14.077e-3, 31.625e-3];
 const DUST: f64 = 8.396e-3;
-const OZONE: [f64; 3] = [0.650e-3, 1.881e-3, 0.085e-3];
+const OZONE: [f64; 3] = [2.351e-3, 1.728e-3, 0.0];
+/// How much of each of these there is in the red, green and blue of a screen.
+const MIX: [[f64; 3]; 3] = [
+    [1.11408, -0.09559, -0.01849],
+    [-0.05021, 1.06754, -0.01733],
+    [-0.06928, 0.08560, 0.98368],
+];
+
+fn mixed(light: [f64; 3]) -> Vec3 {
+    MIX.map(|row| {
+        row.iter()
+            .zip(light)
+            .map(|(m, v)| m * v)
+            .sum::<f64>()
+            .max(0.0) as f32
+    })
+}
 
 /// The same as in sky.wgsl.
 #[repr(C)]
@@ -56,14 +74,14 @@ impl Air {
             }
             from = to;
         }
-        lost.map(|lost| (part * (-lost).exp()) as f32)
+        mixed(lost.map(|lost| part * (-lost).exp()))
     }
 
     /// What a metre of air at the sea takes of the light that goes through it, and what the dust in it does.
     pub(super) fn parts(&self) -> [Vec3; 2] {
         let [density, dust, _] = self.scales();
         [
-            AIR.map(|air| (air * density * 1e-3) as f32),
+            mixed(AIR.map(|air| air * density * 1e-3)),
             [(DUST * dust * 1e-3) as f32; 3],
         ]
     }

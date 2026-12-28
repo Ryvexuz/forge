@@ -17,6 +17,23 @@
 @group(1) @binding(6) var open_out: texture_storage_2d<rgba8unorm, write>;
 @group(1) @binding(7) var lamps_out: texture_storage_2d<rgba8unorm, write>;
 
+// What was found in the frame before, where that was another one of each two pixels next to each other.
+struct Past {
+    before: mat4x4<f32>,            // from places as seen from the eye to where they were in the picture
+    turn: u32,                      // counts frames
+    every: u32,                     // 1 when each pixel has to be found, else 2
+    names: array<vec4<u32>, 16>,    // for each name of a lamp the one it has now, or 0, in 8 bits each
+};
+@group(1) @binding(8) var old_light: texture_2d<f32>;
+@group(1) @binding(9) var old_lean: texture_2d<f32>;
+@group(1) @binding(10) var old_part: texture_2d<f32>;
+@group(1) @binding(11) var old_open: texture_2d<f32>;
+@group(1) @binding(12) var old_lamps: texture_2d<f32>;
+@group(1) @binding(13) var<uniform> past: Past;
+// The same as `openness`, but without what the light of the probes knows as well. In y how much that says is open.
+@group(1) @binding(14) var shade_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(15) var old_shade: texture_2d<f32>;
+
 const FURTHEST: f32 = 60000.0;
 
 fn place(pixel: vec2<i32>, limit: vec2<i32>) -> vec4<f32> {
@@ -154,22 +171,113 @@ fn from_glows(pixel: vec2<i32>, pos: vec3<f32>, face: vec3<f32>, known: f32) -> 
     return out;
 }
 
+// Whether no probe is anywhere near.
+fn beyond(p: vec4<f32>) -> bool {
+    let gap = p.xyz - g.eye.xyz;
+    let last = f32(PROBE_CELLS.x) * g.probes[PROBE_GRIDS - 1].w;
+    return dot(gap, gap) > last * last;
+}
+
+// All pixels, or the half of them whose turn it is: like the black fields of a chessboard, and the white ones in the
+// next frame.
 @compute @workgroup_size(8, 8)
 fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     let limit = vec2<i32>(textureDimensions(distances)) - 1;
     let pixel = vec2<i32>(id.xy);
+    if (past.every == 1u) {
+        find(pixel, limit);
+    } else {
+        find(vec2<i32>(pixel.x * 2 + ((pixel.y + i32(past.turn)) & 1), pixel.y), limit);
+    }
+}
+
+// The other half. They keep what the frame before has found for the same surface.
+@compute @workgroup_size(8, 8)
+fn cs_again(@builtin(global_invocation_id) id: vec3<u32>) {
+    let limit = vec2<i32>(textureDimensions(distances)) - 1;
+    let pixel = vec2<i32>(vec2<i32>(id.xy).x * 2 + ((i32(id.y) + i32(past.turn) + 1) & 1), i32(id.y));
+    if (any(pixel > limit) || !kept(pixel, limit)) {
+        find(pixel, limit);
+    }
+}
+
+// Takes what is known of a place from the last frame, if that has found it. What it had taken from the one before
+// itself does not count, so nothing gets older than that.
+fn kept(pixel: vec2<i32>, limit: vec2<i32>) -> bool {
+    let p = place(pixel, limit);
+    // What figures keep away moves along with them.
+    if (beyond(p) || figures_at(p.xyz) != 0u) {
+        return false;
+    }
+    let then = past.before * vec4<f32>(p.xyz - g.eye.xyz, 1.0);
+    if (then.w <= 0.0) {
+        return false;
+    }
+    let at = (then.xy / then.w * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(limit + 1);
+    var cell = vec2<i32>(floor(at));
+    let off = at - floor(at) - 0.5;
+    if (((cell.x + cell.y + i32(past.turn)) & 1) == 0) {
+        if (abs(off.x) > abs(off.y)) {
+            cell.x = cell.x + select(1, -1, off.x < 0.0);
+        } else {
+            cell.y = cell.y + select(1, -1, off.y < 0.0);
+        }
+    }
+    if (any(cell < vec2<i32>(0)) || any(cell > limit)) {
+        return false;
+    }
+    // How far away this surface was there.
+    let step = vec2<f32>(cell) + 0.5 - at;
+    let dx = way_along(pixel, p, vec2<i32>(1, 0), limit);
+    let dy = way_along(pixel, p, vec2<i32>(0, 1), limit);
+    let there = past.before * vec4<f32>(p.xyz - g.eye.xyz + dx * step.x + dy * step.y, 1.0);
+    let lean = textureLoad(old_lean, cell, 0);
+    if (abs(abs(lean.w) - there.w) > 0.01 * there.w + 0.01) {
+        return false;
+    }
+    let old = vec4<u32>(textureLoad(old_lamps, cell, 0) * 255.0 + 0.5);
+    var names = vec4<u32>(0u);
+    for (var k = 0; k < 4; k = k + 1) {
+        let name = old[k];
+        names[k] = extractBits(past.names[name / 16u][(name / 4u) % 4u], 8u * (name % 4u), 8u);
+        if (name > 0u && names[k] == 0u) {
+            return false;
+        }
+    }
+    let light = textureLoad(old_light, cell, 0);
+    textureStore(light_out, pixel, light);
+    shaded(pixel, textureLoad(old_shade, cell, 0).y, light.w);
+    textureStore(lean_out, pixel, lean);
+    textureStore(part_out, pixel, textureLoad(old_part, cell, 0));
+    textureStore(open_out, pixel, textureLoad(old_open, cell, 0));
+    textureStore(lamps_out, pixel, vec4<f32>(names) / 255.0);
+    return true;
+}
+
+// Probes stand next to walls and below tables too, and what those keep away is not in their light. Only what is left of
+// that is for corners and gaps to take. `free` is what probes know to be open, and `known` how much they know at all.
+fn shaded(pixel: vec2<i32>, free: f32, known: f32) -> f32 {
+    var shade = vec4<f32>(1.0);
+    if (g.finish.y > 0.0) {
+        shade = textureLoad(openness, pixel, 0);
+        shade.r = mix(shade.r, min(shade.r / max(free, 0.05), 1.0), known);
+    }
+    textureStore(shade_out, pixel, vec4<f32>(shade.r, free, shade.ba));
+    return shade.r;
+}
+
+fn find(pixel: vec2<i32>, limit: vec2<i32>) {
     if (any(pixel > limit)) {
         return;
     }
     let p = place(pixel, limit);
-    let gap = p.xyz - g.eye.xyz;
-    let last = f32(PROBE_CELLS.x) * g.probes[PROBE_GRIDS - 1].w;
-    if (dot(gap, gap) > last * last) {
+    if (beyond(p)) {
         textureStore(light_out, pixel, vec4<f32>(0.0));
         textureStore(part_out, pixel, vec4<f32>(0.0));
         textureStore(lean_out, pixel, halved(vec4<f32>(0.0, 0.0, 0.0, p.w)));
         textureStore(open_out, pixel, vec4<f32>(0.0));
         textureStore(lamps_out, pixel, vec4<f32>(0.0));
+        shaded(pixel, 1.0, 0.0);
         return;
     }
     let dx = way_along(pixel, p, vec2<i32>(1, 0), limit);
@@ -181,6 +289,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     let found = probed(p.xyz, face, face, view);
     var lean = found.lean / max(length(found.lean), 1.0);
     var light = found.light;
+    let gaps = shaded(pixel, found.free, light.w);
     var narrow = 0.0;
     let glows = from_glows(pixel, p.xyz, face, brightness(light.rgb));
     var away = p.w;
@@ -213,9 +322,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         let mean = (0.5 * even * found.lean + single) / all;
         var open = past_figures(around, p.xyz, face, mean, all / max(brightness(light.rgb), 1e-9));
         // Of what the picture shows of them, the gaps between things know already.
-        if (g.finish.y > 0.0 && textureDimensions(openness).x > 1u) {
-            open = min(open / clamp(mix(1.0, textureLoad(openness, pixel, 0).r, g.finish.y), 0.05, 1.0), 1.0);
-        }
+        open = min(open / clamp(mix(1.0, gaps, g.finish.y), 0.05, 1.0), 1.0);
         light = vec4<f32>(light.rgb * open, light.w);
     }
     let even = light.rgb / max(1.0 + dot(lean, face), 0.1);

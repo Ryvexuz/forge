@@ -217,6 +217,43 @@ fn lanterns_leave_no_streaks_with_ends_in_a_mirror() {
 }
 
 #[test]
+fn a_lamp_that_may_not_be_there_does_not_outshine_what_is() {
+    let _gpu = serial();
+    // Lamps at night are far brighter than a screen. Even a hundredth of one is white.
+    let hang = |side: f32| {
+        (0..7).map(move |i| {
+            let at = i as f32 - 3.0;
+            Instance::at(0, 5, [0.55 * at, side * 1.1, -4.0 - 0.9 * i as f32]).scaled([0.05; 3])
+        })
+    };
+    let scene = |below: Below| {
+        let mut world = world(below);
+        world.instances = match below {
+            Below::Floor(_) => vec![Instance::at(1, 0, [0.0; 3])],
+            Below::Copy => hang(-1.0).collect(),
+            Below::Nothing => Vec::new(),
+        };
+        world.instances.extend(hang(1.0));
+        world.materials.push(glowing([100.0; 3]));
+        capture(&world)
+    };
+    let camera = Camera::look_at([0.0, 1.7, 3.0], [0.0, 0.3, -4.0], 0.8);
+    let frame = Frame::new(camera, mirroring(1.0));
+    let truth = shot(&mut scene(Below::Copy), &frame);
+    let mut mirror = scene(Below::Floor(0.0));
+    shot(&mut mirror, &frame);
+    let image = shot(&mut mirror, &frame);
+    let white = |image: &CapturedImage| {
+        let floor = (0..SIZE.0).flat_map(|x| (SIZE.1 / 2..SIZE.1).map(move |y| (x, y)));
+        floor.filter(|&(x, y)| image.pixel(x, y)[1] > 200).count() as f32
+    };
+    let (right, shown) = (white(&truth), white(&image));
+    println!("{shown} pixels are white, and {right} should be");
+    assert!(right > 200.0, "{right}");
+    assert!((shown / right - 1.0).abs() < 0.25, "{shown} for {right}");
+}
+
+#[test]
 fn mirrors_follow_a_moving_eye() {
     let _gpu = serial();
     let mut scene = capture(&world(Below::Floor(0.0)));

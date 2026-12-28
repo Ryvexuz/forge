@@ -453,6 +453,78 @@ fn a_row_of_bulbs_lights_as_much_whichever_of_them_leads() {
 }
 
 #[test]
+fn light_that_is_kept_for_a_frame_looks_like_light_found_anew() {
+    let _gpu = serial();
+    // Bulbs above posts, and an eye that goes past them and turns.
+    let bulbs = (0..6).map(|i| Instance::at(1, 1, [0.8 * i as f32 - 2.0, 0.6, 0.3]));
+    let posts = (0..9).map(|i| {
+        Instance::at(2, 0, [0.45 * i as f32 - 1.8, 0.2, -0.2]).turned(0.5 + 0.2 * i as f32)
+    });
+    let world = World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::sphere(0.05, 12),
+            Mesh::cuboid([0.03, 0.2, 0.03]),
+        ],
+        materials: vec![grey(0.5, 1.0), glowing(20.0)],
+        instances: std::iter::once(Instance::at(0, 0, [0.0; 3]))
+            .chain(bulbs)
+            .chain(posts)
+            .collect(),
+        ..World::default()
+    };
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    // The one finds the light of every pixel in every frame.
+    let [mut anew, mut keeps] = [true, false].map(|stills| {
+        let mut scene = capture(&world);
+        scene.renderer_mut().set_stills(stills);
+        scene
+    });
+    let mut last: Option<CapturedImage> = None;
+    for step in 0..24 {
+        // First it stands still. Probes learn more all the time, so a pixel shows something from what is found now to
+        // what was found in the frame before.
+        let along = 0.03 * (step - 9_i32).max(0) as f32;
+        let camera = Camera::look_at([along - 0.3, 1.1, 1.8], [0.5 * along, 0.2, -0.2], 1.0);
+        let frame = Frame::new(camera, env);
+        let [right, image] = [&mut anew, &mut keeps].map(|s| {
+            // A game says in each frame what quality it wants.
+            s.renderer_mut().set_quality(Quality::HIGH);
+            s.capture(&frame, 480, 270).expect("render")
+        });
+        assert!(!anew.renderer().stats().light_kept);
+        assert_eq!(keeps.renderer().stats().light_kept, step > 0, "{step}");
+        let apart = right
+            .rgba
+            .iter()
+            .zip(&image.rgba)
+            .map(|(a, b)| a.abs_diff(*b));
+        let (most, sum) = apart.fold((0, 0), |(most, sum), v| (v.max(most), sum + u32::from(v)));
+        let off = sum as f32 / right.rgba.len() as f32;
+        println!("{step}: {most} of 255 off at most, {off:.3} on average");
+        assert!(mean(&right, 100..380, 100..200)[1] > 20.0);
+        if step < 10 {
+            let old = last.as_ref().unwrap_or(&right).rgba.iter();
+            let range = right
+                .rgba
+                .iter()
+                .zip(old)
+                .map(|(a, b)| (a.min(b), a.max(b)));
+            let out = range.zip(&image.rgba);
+            let out =
+                out.map(|((low, high), v)| low.saturating_sub(*v).max(v.saturating_sub(*high)));
+            let out = out.max().unwrap_or(0);
+            assert!(out <= 1, "{step}: {out}");
+        } else {
+            assert!(off < 0.3, "{step}: {off}");
+        }
+        last = Some(right);
+    }
+}
+
+#[test]
 fn window_bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
     let _gpu = serial();
     // Bars right in front of a wall, and something that glows close to them. Light falls on each side of a bar in
