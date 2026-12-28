@@ -58,17 +58,43 @@ class Scan:
         """Its parts by material, where its node stands taken away."""
         [node] = [n for n in self.file["nodes"] if "mesh" in n and n["name"].replace("_LOD0", "").endswith(name)]
         assert "rotation" not in node and "scale" not in node
-        for part in self.file["meshes"][node["mesh"]]["primitives"]:
+        yield from self.parts(node["mesh"])
+
+    def parts(self, mesh):
+        """Material, places, normals, coordinates and triangles of each part of a mesh."""
+        for part in self.file["meshes"][mesh]["primitives"]:
             has = part["attributes"]
             yield part["material"], *(self.read(has[k]) for k in ("POSITION", "NORMAL", "TEXCOORD_0")), self.read(part["indices"])
 
-    def picture(self, info, quality):
+    def placed(self):
+        """How each mesh of the scene is turned, where it is and its number."""
+        def below(index, turned, moved):
+            node = self.file["nodes"][index]
+            assert "matrix" not in node
+            x, y, z, w = node.get("rotation", (0, 0, 0, 1))
+            own = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+            sizes = node.get("scale", (1, 1, 1))
+            assert max(sizes) - min(sizes) < 1e-3
+            moved = turned @ node.get("translation", (0, 0, 0)) + moved
+            turned = turned @ own * sizes[0]
+            if "mesh" in node:
+                yield turned, moved, node["mesh"]
+            for child in node.get("children", []):
+                yield from below(child, turned, moved)
+        for root in self.file["scenes"][self.file.get("scene", 0)]["nodes"]:
+            yield from below(root, np.eye(3), np.zeros(3))
+
+    def picture(self, info, quality, side=None):
         image = self.file["images"][self.file["textures"][info["index"]]["source"]]
         picture = Image.open(self.folder / image["uri"])
         # Their glTF files name a picture with holes and come with one without.
         if image["name"].endswith("_alpha"):
             [holes] = (self.folder / "textures").glob("*_alpha_*")
             picture.putalpha(Image.open(holes).convert("L"))
+        if side and picture.width > side:
+            picture = picture.resize((side, side * picture.height // picture.width), Image.LANCZOS)
         out = io.BytesIO()
         cut = picture.mode == "RGBA"
         picture.save(out, "PNG", optimize=True) if cut else picture.convert("RGB").save(out, "JPEG", quality=quality)
@@ -120,6 +146,13 @@ def make(name, scan_name, pieces, folder):
                 turned = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
                 parts.setdefault(material, []).append(
                     (at @ turned.T * size + [x, 0, z], normal @ turned.T, uv, index.ravel()))
+    write(HERE / "models" / f"{name}.glb", scan, parts, THIN)
+
+
+def write(path, scan, parts, thins={}, metals=False, side=None):
+    """`parts` are places, normals, coordinates and triangles by the number of their material in the scan. `side` is
+    how many pixels its pictures have along theirs at most."""
+    name, scan_name = path.stem, scan.folder.name
     out, primitives, triangles = File(), [], 0
     everything = np.concatenate([p[0] for some in parts.values() for p in some])
     low, high = everything.min(0), everything.max(0)
@@ -141,7 +174,7 @@ def make(name, scan_name, pieces, folder):
     images, materials = [], []
 
     def texture(info, quality):
-        data, mime = scan.picture(info, quality)
+        data, mime = scan.picture(info, quality, side)
         images.append(dict(bufferView=out.view(data), mimeType=mime))
         return dict(index=len(images) - 1)
 
@@ -149,27 +182,31 @@ def make(name, scan_name, pieces, folder):
         old = scan.file["materials"][index]
         pbr = old["pbrMetallicRoughness"]
         color = texture(pbr["baseColorTexture"], 86)
-        new = dict(name=old["name"], doubleSided=old.get("doubleSided", False),
-                   normalTexture=texture(old["normalTexture"], 88),
-                   pbrMetallicRoughness=dict(baseColorTexture=color, metallicFactor=0,
-                                             metallicRoughnessTexture=texture(pbr["metallicRoughnessTexture"], 80)))
+        new = dict(name=old["name"], doubleSided=old.get("doubleSided", False), pbrMetallicRoughness=dict(
+            baseColorTexture=color, metallicFactor=pbr.get("metallicFactor", 1) if metals else 0,
+            roughnessFactor=pbr.get("roughnessFactor", 1)))
+        # The bristles of a broom have neither.
+        if "normalTexture" in old:
+            new["normalTexture"] = texture(old["normalTexture"], 88)
+        if "metallicRoughnessTexture" in pbr:
+            new["pbrMetallicRoughness"]["metallicRoughnessTexture"] = texture(pbr["metallicRoughnessTexture"], 80)
         if "occlusionTexture" in old:
             new["occlusionTexture"] = new["pbrMetallicRoughness"]["metallicRoughnessTexture"]
-        if old.get("alphaMode") == "MASK":
+        if old.get("alphaMode") == "MASK" or old.get("alphaMode") == "BLEND" and metals:
             new |= dict(alphaMode="MASK", alphaCutoff=old.get("alphaCutoff", 0.5))
-        thin = THIN.get(scan_name) or next((v for k, v in THIN.items() if k in old["name"]), None)
+        thin = thins.get(scan_name) or next((v for k, v in thins.items() if k in old["name"]), None)
         if thin:
             new["extensions"] = dict(KHR_materials_diffuse_transmission=dict(
                 diffuseTransmissionFactor=thin, diffuseTransmissionColorTexture=color))
             new["doubleSided"] = True
         materials.append(new)
-    out.save(HERE / "models" / f"{name}.glb", dict(
+    out.save(path, dict(
         extensionsUsed=["KHR_mesh_quantization", "KHR_materials_diffuse_transmission"],
         extensionsRequired=["KHR_mesh_quantization"], scene=0, scenes=[dict(nodes=[0])],
         nodes=[dict(name=name, mesh=0, translation=low.tolist(), scale=[size] * 3)],
         meshes=[dict(name=name, primitives=primitives)], materials=materials, images=images,
         textures=[dict(source=i, sampler=0) for i in range(len(images))], samplers=[dict(magFilter=9729, minFilter=9987)]))
-    length = (HERE / "models" / f"{name}.glb").stat().st_size
+    length = (path).stat().st_size
     print(f"{name}: {triangles} triangles, {length / 1e6:.1f} MB, {np.round(high - low, 2).tolist()} m")
 
 

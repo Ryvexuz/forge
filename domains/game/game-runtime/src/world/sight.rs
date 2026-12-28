@@ -2,28 +2,119 @@
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::{ControlName, Device, SightHost};
-use live_link::level_document::{Finish, FinishZone};
+use game_script::{ControlName, Daylight, Device, SightHost};
+use live_link::level_document::{Finish, FinishZone, WorldSettings};
 
 use super::state::{Moment, World, no_action};
 
-/// How the picture is finished, on the way from one look to another. `None` is as the level has it.
+/// What scripts change about the picture here.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sight {
-    from: Option<Finish>,
-    to: Option<Finish>,
+    pub finish: Way<Finish>,
+    pub daylight: Way<Daylight>,
+}
+
+/// What there is a way between.
+pub trait Mixed: Copy + PartialEq {
+    fn mixed(self, to: Self, part: f32) -> Self;
+}
+
+impl Mixed for Finish {
+    fn mixed(self, to: Self, part: f32) -> Self {
+        self.mixed(to, part)
+    }
+}
+
+impl Mixed for Daylight {
+    fn mixed(self, to: Self, part: f32) -> Self {
+        self.mixed(to, part)
+    }
+}
+
+/// On the way from one look to another. `None` is as the level has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Way<T> {
+    from: Option<T>,
+    to: Option<T>,
     /// Seconds since `from`, and until `to`.
     passed: f32,
     seconds: f32,
 }
 
+impl<T> Default for Way<T> {
+    fn default() -> Self {
+        Self {
+            from: None,
+            to: None,
+            passed: 0.0,
+            seconds: 0.0,
+        }
+    }
+}
+
 impl Sight {
     pub fn go_on(&mut self, seconds: f32) {
+        self.finish.go_on(seconds);
+        self.daylight.go_on(seconds);
+    }
+}
+
+/// The numbers of a daylight.
+const LIGHT: usize = 11;
+
+fn of_light(mut light: Daylight) -> Vec<f32> {
+    let mut all = [light.from.to_array(), light.color.to_array()].concat();
+    all.extend(light.numbers().map(|(_, number, _)| *number));
+    all
+}
+
+fn to_light(all: &[f32]) -> Option<Daylight> {
+    if all.len() != LIGHT || all.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut light = Daylight {
+        from: Vec3::new(all[0], all[1], all[2]),
+        color: Vec3::new(all[3], all[4], all[5]),
+        ..Daylight::default()
+    };
+    for ((_, number, _), value) in light.numbers().into_iter().zip(&all[6..]) {
+        *number = *value;
+    }
+    (light.from.length() > 0.0).then_some(light)
+}
+
+impl Way<Daylight> {
+    /// For the saved game: the seconds that passed and all of them, where it comes from, and where it goes.
+    pub fn kept(&self) -> Option<[Vec<f32>; 3]> {
+        let light = |light: Option<Daylight>| light.map(of_light).unwrap_or_default();
+        let times = vec![self.passed, self.seconds];
+        (*self != Self::default()).then(|| [times, light(self.from), light(self.to)])
+    }
+
+    pub fn of_kept([times, from, to]: &[Vec<f32>; 3]) -> Option<Self> {
+        let light = |all: &Vec<f32>| match all.is_empty() {
+            true => Some(None),
+            false => to_light(all).map(Some),
+        };
+        match times[..] {
+            [passed, seconds] if passed.is_finite() && seconds.is_finite() => Some(Self {
+                from: light(from)?,
+                to: light(to)?,
+                passed,
+                seconds,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Mixed> Way<T> {
+    fn go_on(&mut self, seconds: f32) {
         self.passed = (self.passed + seconds).min(self.seconds);
     }
 
     /// `usual` is that of the level where the picture is taken.
-    pub fn now(&self, usual: Finish) -> Finish {
+    pub fn now(&self, usual: T) -> T {
         let to = self.to.unwrap_or(usual);
         if self.passed >= self.seconds {
             return to;
@@ -32,11 +123,37 @@ impl Sight {
     }
 
     /// Where another change starts.
-    fn goal(&self, usual: Finish) -> Option<Finish> {
+    fn goal(&self, usual: T) -> Option<T> {
         if self.passed >= self.seconds {
             return self.to;
         }
         Some(self.now(usual))
+    }
+
+    fn turn_to(&mut self, to: T, usual: T, seconds: f32) {
+        *self = Self {
+            from: self.goal(usual),
+            // Then the level has its say again, also where it has something else for a place.
+            to: (to != usual).then_some(to),
+            passed: 0.0,
+            seconds,
+        };
+    }
+}
+
+/// The sun and the sky of a level.
+pub(super) fn daylight_of(world: &WorldSettings) -> Daylight {
+    let usual = Daylight::default();
+    let sun = world.sun.as_ref();
+    let air = world.sky.air.as_ref();
+    Daylight {
+        from: sun.map_or(usual.from, |sun| Vec3::from_array(sun.direction) * -1.0),
+        color: sun.map_or(usual.color, |sun| Vec3::from_array(sun.color)),
+        strength: sun.map_or(0.0, |sun| sun.intensity),
+        sky: world.sky.ambient,
+        clouds: air.map_or(0.0, |air| air.clouds),
+        stars: air.map_or(0.0, |air| air.stars),
+        mist: world.mist.as_ref().map_or(0.0, |mist| mist.density),
     }
 }
 
@@ -112,12 +229,15 @@ impl SightHost for World {
 
     fn finish(&mut self, finish: Finish, seconds: f32) {
         let usual = self.usual_finish();
-        self.sight = Sight {
-            from: self.sight.goal(usual),
-            // Then the level has its say again, also where it has something else for a place.
-            to: (finish != usual).then_some(finish),
-            passed: 0.0,
-            seconds,
-        };
+        self.sight.finish.turn_to(finish, usual, seconds);
+    }
+
+    fn usual_daylight(&self) -> Daylight {
+        daylight_of(&self.level.document.world)
+    }
+
+    fn daylight(&mut self, light: Daylight, seconds: f32) {
+        let usual = self.usual_daylight();
+        self.sight.daylight.turn_to(light, usual, seconds);
     }
 }

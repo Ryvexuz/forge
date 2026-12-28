@@ -157,6 +157,42 @@ fn scripts_that_go_too_far_are_stopped() {
     assert_eq!(fault.kind, FaultKind::Stalled, "{fault}");
 }
 
+/// Scripts for tools may do more, but nothing that a script of a game says gets it there.
+#[test]
+fn a_game_has_the_small_limits() {
+    let game = ScriptLimits::default();
+    assert_eq!((game.work_per_step, game.values_at_once), (200_000, 65_536));
+    assert_eq!(game.memory_per_script, 16 * 1024 * 1024);
+    let tools = ScriptLimits::tools();
+    assert_eq!(
+        (tools.work_per_step, tools.values_at_once),
+        (20_000_000, 1_100_000)
+    );
+
+    let long = "function start() for i = 1, 300000 do end end";
+    assert_eq!(stopped(long, game).kind, FaultKind::Budget);
+    let large = "function start() world.broadcast('all', table.create(70000, 1)) end";
+    let refused = stopped(large, game);
+    assert!(
+        refused.message.contains("at most 65536 values"),
+        "{refused}"
+    );
+    // The same in the folder for tools, which a game can `require` like any other.
+    let mut game = build()
+        .script(
+            "tools/long",
+            "return function() for i = 1, 300000 do end end",
+        )
+        .script(
+            "a",
+            "local long = require('./tools/long')\nfunction start() long() end",
+        )
+        .entity(1, "a")
+        .start();
+    steps(&mut game, 1);
+    assert_eq!(fault(&mut game).kind, FaultKind::Budget);
+}
+
 #[test]
 fn modules_find_each_other_from_their_own_folders() {
     let mut game = build()

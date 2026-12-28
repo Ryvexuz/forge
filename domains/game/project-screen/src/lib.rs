@@ -17,6 +17,7 @@ use studio_ui::controls::table::{RowSet, TableState};
 use studio_ui::controls::tree::TreeState;
 use studio_ui::{CommandSet, Context, Id};
 
+pub mod at_once;
 mod commands;
 mod details;
 mod dialogs;

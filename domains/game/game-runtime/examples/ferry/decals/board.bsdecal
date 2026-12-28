@@ -1,0 +1,18 @@
+{
+  "angle_fade": [
+    40,
+    60
+  ],
+  "color": "board.png",
+  "depth": 0.12,
+  "format": "decal",
+  "on": [
+    "world"
+  ],
+  "roughness": 0.9,
+  "size": [
+    1.56,
+    1.17
+  ],
+  "version": 1
+}

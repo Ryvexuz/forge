@@ -1,0 +1,146 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "button": {
+      "background": "#ffffff00",
+      "border": 2,
+      "border_color": "#fff1d666",
+      "color": "#fff1d6",
+      "focused": {
+        "background": "#ffc56a",
+        "border_color": "#ffc56a",
+        "color": "#1b1510"
+      },
+      "font": "../fonts/Limelight-Regular.ttf",
+      "hover": {
+        "background": "#ffc56a",
+        "border_color": "#ffc56a",
+        "color": "#1b1510"
+      },
+      "justify": "start",
+      "padding": [
+        30,
+        12
+      ],
+      "pressed": {
+        "scale": 0.98
+      },
+      "radius": 4,
+      "text_size": 31,
+      "transition": 0.14
+    },
+    "head": {
+      "color": "#fff1d6",
+      "font": "../fonts/Limelight-Regular.ttf",
+      "text_shadow": [
+        "#000000a0",
+        14,
+        0,
+        3
+      ],
+      "text_size": 72
+    },
+    "text": {
+      "color": "#f1ebdc",
+      "text_shadow": [
+        "#00000090",
+        8,
+        0,
+        2
+      ],
+      "text_size": 25
+    }
+  },
+  "modal": true,
+  "root": {
+    "align": "stretch",
+    "children": [
+      {
+        "background": [
+          "#0b131df2",
+          "#0b131d00",
+          0
+        ],
+        "children": [
+          {
+            "fit": "contain",
+            "height": 136,
+            "kind": "image",
+            "name": "motif",
+            "picture": "../pictures/ferry.png",
+            "width": 460
+          },
+          {
+            "kind": "label",
+            "look": "head",
+            "name": "head",
+            "text": "Home at last"
+          },
+          {
+            "kind": "label",
+            "look": "text",
+            "max_width": 470,
+            "name": "text",
+            "text": ""
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Once more"
+                  }
+                ],
+                "kind": "button",
+                "look": "button",
+                "name": "again"
+              },
+              {
+                "children": [
+                  {
+                    "kind": "label",
+                    "text": "Quit"
+                  }
+                ],
+                "kind": "button",
+                "look": "button",
+                "name": "quit"
+              }
+            ],
+            "gap": 12,
+            "kind": "column",
+            "margin": [
+              0,
+              10
+            ],
+            "name": "choices",
+            "width": 320
+          }
+        ],
+        "enter": {
+          "offset": [
+            -30,
+            0
+          ],
+          "opacity": 0
+        },
+        "gap": 20,
+        "justify": "center",
+        "kind": "column",
+        "name": "sheet",
+        "padding": [
+          84,
+          60,
+          110,
+          60
+        ],
+        "transition": 0.4,
+        "width": 860
+      }
+    ],
+    "kind": "row",
+    "name": "screen"
+  },
+  "version": 1
+}

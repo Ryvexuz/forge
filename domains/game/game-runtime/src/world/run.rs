@@ -16,6 +16,8 @@ pub enum Source<'a> {
     Level(&'a Path),
     /// The manifest of an exported game.
     Package(&'a Path),
+    /// One that is open already, as an editor has it.
+    Open(&'a Project),
 }
 
 impl Source<'_> {
@@ -35,6 +37,7 @@ impl Source<'_> {
                 }
                 Ok((package.project()?, package.game))
             }
+            Source::Open(project) => Ok((project.clone(), project.name())),
         }
     }
 }
@@ -133,10 +136,14 @@ pub fn smoke(source: Source<'_>, frames: usize) -> Result<SmokeReport, String> {
 /// each line.
 pub(super) fn print_log(game: &mut Game, who: &str) {
     for (level, text) in game.world_mut().take_log() {
-        match level {
-            LogLevel::Info => println!("{who}{text}"),
-            LogLevel::Warning => eprintln!("{who}warning: {text}"),
-            LogLevel::Error => eprintln!("{who}error: {text}"),
-        }
+        print_line(level, &format!("{who}{text}"));
+    }
+}
+
+pub(super) fn print_line(level: LogLevel, line: &str) {
+    match level {
+        LogLevel::Info => println!("{line}"),
+        LogLevel::Warning => eprintln!("warning: {line}"),
+        LogLevel::Error => eprintln!("error: {line}"),
     }
 }

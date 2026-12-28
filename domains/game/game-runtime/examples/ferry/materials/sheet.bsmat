@@ -1,0 +1,15 @@
+{
+  "format": "material",
+  "of": "roof.bsmat",
+  "values": {
+    "dirt": 0.7,
+    "scale": 0.8,
+    "tint": [
+      0.2,
+      0.21,
+      0.22,
+      1
+    ]
+  },
+  "version": 1
+}

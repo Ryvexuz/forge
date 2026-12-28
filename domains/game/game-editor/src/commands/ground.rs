@@ -6,8 +6,8 @@ use std::f64::consts::FRAC_PI_2;
 use foundation::vec::DVec3;
 use live_link::land::{MAX_LAND_TILES, TILE};
 use live_link::level_document::{
-    GroundLayer, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_HEIGHTFIELD_SIDE, MAX_PLANT_ROWS, Plant,
-    Terrain,
+    Clearing, GroundLayer, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_CLEARING, MAX_HEIGHTFIELD_SIDE,
+    MAX_PLANT_ROWS, Plant, Terrain,
 };
 use reflect::command::{Call, Commands, Effect, Loose, Nothing};
 use reflect::reflect;
@@ -203,7 +203,8 @@ reflect! {
 reflect! {
     #[reflect(version = 1)]
     pub struct NewName {
-        #[reflect(help = "Without it, one that is free.")]
+        #[reflect(help = "Letters, digits, `_`, `-` and `.`, without spaces. Without it, one that is \
+                          free.")]
         name: Option<String>
     }
 }
@@ -310,6 +311,27 @@ reflect! {
 
 reflect! {
     #[reflect(version = 1)]
+    pub struct Clear {
+        places: Vec<ClearPlace>,
+        #[reflect(default = false, help = "These take the place of all that there are.")]
+        replace: bool
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct ClearPlace {
+        #[reflect(unit = "m", help = "Along x and z.")]
+        at: [f64; 2],
+        #[reflect(unit = "m", min = 0.01, max = MAX_CLEARING as f64)]
+        radius: f64,
+        #[reflect(help = "The name of the only plant that it is for.")]
+        plant: Option<String>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
     pub struct Ground {
         #[reflect(unit = "m", help = "Along each side, around the middle of the level.")]
         size: f64,
@@ -322,7 +344,9 @@ reflect! {
         #[reflect(help = "Points for the layers along each side. 0 if nothing is painted yet.")]
         paint_points: u64,
         layers: Vec<With<Named, LayerParts>>,
-        plants: Vec<With<Named, PlantParts>>
+        plants: Vec<With<Named, PlantParts>>,
+        #[reflect(help = "How many round places are kept free of plants. See `plant.clear`.")]
+        clearings: u64
     }
 }
 
@@ -488,7 +512,7 @@ fn shape<D: Desk>(desk: &mut D, what: Shape) -> Result<Nothing, String> {
 }
 
 /// Plants with other values as what they are now, a model or blades of grass, suits them.
-fn become_of(plant: &Plant, model: Option<String>) -> Plant {
+pub(super) fn become_of(plant: &Plant, model: Option<String>) -> Plant {
     if plant.model.is_some() == model.is_some() {
         return Plant {
             model,
@@ -649,11 +673,41 @@ fn look<D: Desk>(desk: &mut D, _: Nothing) -> Result<Ground, String> {
         size: ground.size.into(),
         large: ground.file.is_some(),
         surface: ground.surface.clone(),
-        points: side(ground.heightfield.as_ref().map(|field| field.ncols)),
+        points: match ground.file {
+            Some(_) => 0,
+            // Flat ground keeps none, but these are what others would be given for.
+            None => ground.clone().settle().ncols as u64,
+        },
         paint_points: side(ground.mix.as_ref().map(|mix| mix.ncols)),
         layers: layers.collect(),
         plants: plants.collect(),
+        clearings: ground.clearings.len() as u64,
     })
+}
+
+fn clear<D: Desk>(desk: &mut D, what: Clear) -> Result<Nothing, String> {
+    let editor = &mut desk.session_mut().editor;
+    let mut places = Vec::with_capacity(what.places.len());
+    for place in what.places {
+        if let Some(plant) = &place.plant {
+            plant_of(editor, plant)?;
+        }
+        places.push(Clearing {
+            at: place.at.map(|value| value as f32),
+            radius: place.radius as f32,
+            of: place.plant,
+        });
+    }
+    let done = editor.edit("Clear Plants", |tx| {
+        if let Some(ground) = tx.terrain() {
+            if what.replace {
+                ground.clearings.clear();
+            }
+            ground.clearings.append(&mut places);
+        }
+        Ok(())
+    });
+    done.map(|()| Nothing {}).map_err(shown)
 }
 
 pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
@@ -799,6 +853,26 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
         ("plant.remove", "Remove Plants", help),
         Changes,
         remove,
+    ));
+    let help = "Keeps plants away from round places, exactly as large as they are given. The brush \
+                `clear_plants` of `ground.shape` does that along a way.";
+    with(command(
+        ("plant.clear", "Clear Plants", help),
+        Changes,
+        clear,
+    ));
+    let help = "Takes the ground away, with its layers and all that grows on it. The file of large \
+                ground stays.";
+    with(command(
+        ("ground.remove", "Remove Ground", help),
+        Changes,
+        |desk: &mut D, _: Nothing| {
+            let done = desk.session_mut().editor.edit("Remove Ground", |tx| {
+                *tx.terrain() = None;
+                Ok(())
+            });
+            done.map(|()| Nothing {}).map_err(shown)
+        },
     ));
     let help = "Shapes the ground after a picture. A level without ground gets one metre for each \
                 point.";

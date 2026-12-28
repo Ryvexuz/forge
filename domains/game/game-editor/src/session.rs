@@ -54,6 +54,8 @@ pub struct Session {
     others: Others,
     laid: laid::Laid,
     rehearsing: moment::Rehearsing,
+    /// Something was read since [`Self::update`] was last asked, while a command waited for it.
+    news: bool,
     /// Whether commands wait for files.
     pub(crate) patient: bool,
     /// Whether a script of [`crate::commands`] runs.
@@ -199,6 +201,7 @@ impl Session {
             others: Others::default(),
             laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
+            news: false,
             patient: true,
             scripting: false,
             recorder: None,
@@ -218,6 +221,12 @@ impl Session {
     /// Call this once for each frame. It never waits for a file. `true` if
     /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
+        self.read_on();
+        std::mem::take(&mut self.news)
+    }
+
+    /// The same for commands that wait for files. Whoever draws the level still hears of the change.
+    pub(crate) fn read_on(&mut self) {
         let moment = self.editor.moment();
         let moved = self.laid.moment != Some(moment);
         if moved {
@@ -262,7 +271,7 @@ impl Session {
         if changed {
             self.forget_rehearsed();
         }
-        changed
+        self.news |= changed;
     }
 
     /// The paths of the level that put something into it, with what is known of their files.
@@ -296,6 +305,26 @@ impl Session {
     /// How many models are still being read.
     pub fn loading(&self) -> usize {
         self.files.loading()
+    }
+
+    /// Files of the project were changed just now. Without this it takes up to half a second until
+    /// the session notices.
+    pub fn files_changed(&mut self) {
+        self.files.look_again();
+    }
+
+    /// Whether files may have changed that the session did not look at yet.
+    pub(crate) fn unseen(&self) -> bool {
+        self.files.unseen()
+    }
+
+    /// Begins to read a model of the project that is not in the level yet, so that nobody has to
+    /// wait for it later. [`Self::loading`] counts it.
+    pub fn expect(&mut self, path: &str) {
+        let there = |path| resolve_under_root(&self.root, "level", path).is_ok_and(|p| p.is_file());
+        if kind_of(path) == Some(AssetKind::Model) && there(path) {
+            self.files.expect(path);
+        }
     }
 
     /// What clicks test against.
@@ -661,7 +690,7 @@ impl Session {
     }
 
     /// As [`Self::use_file`], under a name of one's own. A file that came with another one, which
-    /// knows it by its path, can still have it.
+    /// knows it by its path, can still have it, and gives one away that a new file wants.
     pub fn use_file_as(&mut self, path: &str, name: &str, token: u64) -> Result<(), EditError> {
         let now = self.use_file(path, "Add File", token)?;
         if now == name {
@@ -671,12 +700,23 @@ impl Session {
         if level.used_assets().contains(now.as_str()) {
             return refuse(format!("the level uses `{path}` as `{now}` already"));
         }
-        if level.assets.contains_key(name) {
-            return refuse(format!("there is a file `{name}` in the level already"));
-        }
         let asset = level.assets[&now].clone();
+        // A menu that was added first may have brought a picture that got this name.
+        let yields = match level.assets.get(name).cloned() {
+            None => None,
+            Some(_) if level.used_assets().contains(name) || self.is_other(name) => {
+                return refuse(format!("there is a file `{name}` in the level already"));
+            }
+            Some(part) => {
+                let table = &self.editor.level().assets;
+                Some((free_name(&part.path, |name| table.contains_key(name)), part))
+            }
+        };
         self.editor.edit_live("Add File", token, |tx| {
             tx.put_asset(&now, None);
+            if let Some((other, part)) = yields {
+                tx.put_asset(&other, Some(part));
+            }
             tx.put_asset(name, Some(asset));
             Ok(())
         })
@@ -691,6 +731,10 @@ impl Session {
             self.others.revision = Some(revision);
         }
         &self.others.files
+    }
+
+    fn is_other(&mut self, name: &str) -> bool {
+        self.other_files().iter().any(|file| file.name == name)
     }
 
     fn find_others(&mut self) -> Vec<OtherFile> {
@@ -1101,18 +1145,44 @@ impl Session {
         Ok(true)
     }
 
+    /// What large ground has that its file does not have, for somebody who opens that file. `None` if
+    /// it is all there.
+    pub fn tell_ground(&self) -> Option<Result<Vec<u8>, String>> {
+        let terrain = self.editor.level().terrain.as_ref()?;
+        terrain.land.as_ref()?.tell(self.land.as_ref())
+    }
+
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
         let file = Stamp::of(&self.path);
-        self.go_on_with(LevelDocument::load_from_path(&self.path)?)?;
+        self.go_on_with(LevelDocument::load_from_path(&self.path)?, None)?;
         self.file = file;
         Ok(())
     }
 
     /// Goes on with another state of the level, which somebody else works on. Steps are forgotten,
-    /// and files that are read already are kept.
-    pub fn go_on_with(&mut self, mut level: LevelDocument) -> Result<(), EditError> {
-        let land = open_land(&self.root, &mut level);
+    /// and files that are read already are kept. `ground` is what [`Self::tell_ground`] gave there.
+    pub fn go_on_with(
+        &mut self,
+        mut level: LevelDocument,
+        ground: Option<&[u8]>,
+    ) -> Result<(), EditError> {
+        let land = match ground {
+            None => open_land(&self.root, &mut level),
+            Some(told) => {
+                let root = &self.root;
+                let known = level.clone();
+                let file = move || {
+                    let mut known = known;
+                    open_land(root, &mut known)?.ok_or_else(|| "the level has no land".to_owned())
+                };
+                let land = Land::from_told(told, file).map_err(EditError::Refused)?;
+                if let Some(terrain) = &mut level.terrain {
+                    terrain.land = Some(land.clone());
+                }
+                Ok(Some(land))
+            }
+        };
         self.editor = LevelEditor::new(level)?;
         self.land_problem = land.as_ref().err().cloned();
         self.land = land.unwrap_or_default();
@@ -1123,6 +1193,19 @@ impl Session {
     /// as they are, whatever happens in the game.
     pub fn play(&mut self, options: GameOptions) -> Result<Game, String> {
         Game::new(self.to_play()?, options)
+    }
+
+    /// All reasons why the game would not load the level as it is now. It reads every file for that.
+    pub fn refused_by_game(&mut self) -> Vec<String> {
+        let name = self.path.file_stem().and_then(|name| name.to_str());
+        let name = name.unwrap_or_default().to_owned();
+        let checked = self.to_play().and_then(|project| project.check(&name));
+        let said = checked.err().unwrap_or_default();
+        let level = format!("level `{name}`: ");
+        let lines = said.lines().filter(|line| !line.trim().is_empty());
+        lines
+            .map(|line| line.strip_prefix(&level).unwrap_or(line).to_owned())
+            .collect()
     }
 
     /// What [`Self::play`] plays, for somebody who starts the game themselves.

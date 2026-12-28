@@ -84,9 +84,16 @@ impl LevelScreen {
         if now == self.told_files && !now.beside.iter().any(|(_, unsaved)| *unsaved) {
             return;
         }
+        self.files.open = self.open_files();
+        self.told_files = now;
+    }
+
+    /// The level and the files that have a panel of their own.
+    pub(crate) fn open_files(&self) -> Vec<OpenFile> {
+        let editor = &self.session.editor;
         let level = self.level_path().map(|path| OpenFile {
             path,
-            unsaved: now.unsaved,
+            unsaved: editor.is_dirty(),
             uses: (editor.level().assets.values())
                 .map(|asset| asset.path.clone())
                 .collect(),
@@ -96,9 +103,7 @@ impl LevelScreen {
             unsaved: editor.is_dirty(),
             uses: self.used_by(path, editor),
         });
-        let open = level.into_iter().chain(beside).collect();
-        self.files.open = open;
-        self.told_files = now;
+        level.into_iter().chain(beside).collect()
     }
 
     /// The files that an open file names now, by their paths in the project.
@@ -145,6 +150,8 @@ impl LevelScreen {
             Editor::Menu(menu) => (menu.screen().files().into_iter())
                 .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),
+            // Neither of them names a file.
+            Editor::Input(_) | Editor::Network(_) => Vec::new(),
             Editor::Sequence(sequence) => (sequence.def().files().into_iter())
                 .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),

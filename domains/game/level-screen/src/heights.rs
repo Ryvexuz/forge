@@ -20,10 +20,10 @@ pub(crate) enum Work {
     Writing(Receiver<Result<String, String>>),
 }
 
-fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+pub(crate) fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (send, receive) = channel();
     // Without a thread nobody holds the sender, and `done` says that it could not be done.
-    let _ = threads::spawn_beside("heights", move || {
+    let _ = threads::spawn_beside("files", move || {
         // Nobody may be waiting any more.
         let _ = send.send(work());
     });
@@ -31,11 +31,11 @@ fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Recei
 }
 
 /// `None` while it goes on.
-fn done<T>(from: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+pub(crate) fn done<T>(from: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
     match from.try_recv() {
         Ok(done) => Some(done),
         Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err("the heights could not be used".to_owned())),
+        Err(TryRecvError::Disconnected) => Some(Err("it could not be done".to_owned())),
     }
 }
 

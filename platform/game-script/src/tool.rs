@@ -1,6 +1,6 @@
 //! Scripts for tools: Luau that calls the commands of a program, such as those of the level editor.
 //!
-//! They run in the same sandbox as the scripts of a game, with the same [`ScriptLimits`], but
+//! They run in the same sandbox as the scripts of a game, with [`ScriptLimits::tools`], but
 //! instead of the game they see a table for each area of the commands: `object.create({ … })` runs
 //! the command `object.create`. A command that is refused is an error, which `pcall` can catch.
 //!
@@ -43,8 +43,13 @@ const LONGEST: usize = 4_000;
 /// What a tool script talks to.
 pub trait ToolHost {
     /// Runs a command, whose name can end with a version. The error is for the writer of the script.
-    fn call(&mut self, name: &str, inputs: &Loose) -> std::result::Result<Loose, String>;
+    fn call(&mut self, name: &str, inputs: Loose) -> std::result::Result<Loose, String>;
     fn print(&mut self, line: &str);
+    /// The script has worked for a little while, a fraction of a millisecond, and would go on. A
+    /// program can do something else first. With `false` the script ends here.
+    fn rest(&mut self) -> bool {
+        true
+    }
 }
 
 /// What a tool script is.
@@ -105,9 +110,9 @@ fn run(
     let call = |lua: &Lua, name: &str, inputs: &Value| {
         shared.charge(lua, COMMAND)?;
         let inputs = from_lua_or_nil(lua, shared, inputs)?;
-        let inputs = inputs.as_ref().map_or(Loose::None, loose);
+        let inputs = inputs.map_or(Loose::None, loose);
         let began = Instant::now();
-        let answer = host.borrow_mut().call(name, &inputs);
+        let answer = host.borrow_mut().call(name, inputs);
         shared.forget_time(began.elapsed());
         let answer = answer.map_err(Error::runtime)?;
         // Only the newest version is described. An older one answers with plain lists.
@@ -124,56 +129,72 @@ fn run(
         host.borrow_mut().print(&line);
         Ok(())
     };
-    lua.scope(|scope| {
-        let globals = lua.globals();
-        basics(&lua, shared)?;
-        let printed = scope.create_function(|lua, values: Variadic<Value>| print(lua, &values))?;
-        globals.raw_set("print", printed)?;
-        let any = |lua: &Lua, (name, inputs): (String, Value)| call(lua, &name, &inputs);
-        globals.raw_set("command", scope.create_function(any)?)?;
-        let call = &call;
-        for desc in commands {
-            let mut table = globals.clone();
-            let mut words = desc.name.split('.').peekable();
-            while let Some(word) = words.next() {
-                if words.peek().is_none() {
-                    let run = move |lua: &Lua, inputs: Value| call(lua, &desc.name, &inputs);
-                    table.raw_set(word, scope.create_function(run)?)?;
-                    break;
-                }
-                table = match table.raw_get::<Value>(word)? {
-                    Value::Table(inner) => inner,
-                    Value::Nil => {
-                        let inner = lua.create_table()?;
-                        table.raw_set(word, &inner)?;
-                        inner
+    // Nobody rests while the host does something for the script.
+    let rest = || host.try_borrow_mut().map_or(true, |mut host| host.rest());
+    let body = || {
+        lua.scope(|scope| {
+            let globals = lua.globals();
+            basics(&lua, shared)?;
+            let printed =
+                scope.create_function(|lua, values: Variadic<Value>| print(lua, &values))?;
+            globals.raw_set("print", printed)?;
+            let any = |lua: &Lua, (name, inputs): (String, Value)| call(lua, &name, &inputs);
+            globals.raw_set("command", scope.create_function(any)?)?;
+            let call = &call;
+            for desc in commands {
+                let mut table = globals.clone();
+                let mut area = String::new();
+                let mut words = desc.name.split('.').peekable();
+                while let Some(word) = words.next() {
+                    if words.peek().is_none() {
+                        let run = move |lua: &Lua, inputs: Value| call(lua, &desc.name, &inputs);
+                        table.raw_set(word, scope.create_function(run)?)?;
+                        break;
                     }
-                    _ => return Err(Error::runtime(format!("`{word}` is no area of commands"))),
-                };
+                    table = match table.raw_get::<Value>(word)? {
+                        Value::Table(inner) => inner,
+                        Value::Nil => {
+                            let inner = lua.create_table()?;
+                            // Whoever talks to the script knows best what was meant instead.
+                            let area = format!("{area}{word}.");
+                            let other = move |lua: &Lua, (_, name): (Value, Value)| {
+                                call(lua, &format!("{area}{}", name.to_string()?), &Value::Nil)
+                            };
+                            let about = lua.create_table()?;
+                            about.raw_set("__index", scope.create_function(other)?)?;
+                            inner.set_metatable(Some(about))?;
+                            table.raw_set(word, &inner)?;
+                            inner
+                        }
+                        _ => {
+                            return Err(Error::runtime(format!("`{word}` is no area of commands")));
+                        }
+                    };
+                    area = format!("{area}{word}.");
+                }
             }
-        }
-        let arguments = lua.create_sequence_from(tool.arguments.iter().map(String::as_str))?;
-        globals.raw_set("arguments", arguments)?;
-        let vm = ScriptVm::finish(lua.clone(), tool.path, sources)?;
-        let returned = vm.run()?;
-        let returned = from_lua_or_nil(&lua, shared, &returned)?;
-        Ok(returned.as_ref().map_or(Loose::None, loose))
-    })
+            let arguments = lua.create_sequence_from(tool.arguments.iter().map(String::as_str))?;
+            globals.raw_set("arguments", arguments)?;
+            let vm = ScriptVm::finish(lua.clone(), tool.path, sources)?;
+            let returned = vm.run()?;
+            let returned = from_lua_or_nil(&lua, shared, &returned)?;
+            Ok(returned.map_or(Loose::None, loose))
+        })
+    };
+    shared.resting(&rest, body)
 }
 
 /// Plain data as commands take it. A vector is a list of three numbers.
-fn loose(value: &ScriptValue) -> Loose {
+fn loose(value: ScriptValue) -> Loose {
     match value {
-        ScriptValue::Bool(value) => Loose::Bool(*value),
-        ScriptValue::Number(value) => Loose::Number(*value),
-        ScriptValue::Text(value) => Loose::Text(value.clone()),
+        ScriptValue::Bool(value) => Loose::Bool(value),
+        ScriptValue::Number(value) => Loose::Number(value),
+        ScriptValue::Text(value) => Loose::Text(value),
         ScriptValue::Vec3(values) => Loose::List(values.map(|v| Loose::Number(exact(v))).into()),
         // No tool script has one.
         ScriptValue::Entity(_) => Loose::None,
-        ScriptValue::List(items) => Loose::List(items.iter().map(loose).collect()),
-        ScriptValue::Map(map) => {
-            Loose::Map(map.iter().map(|(k, v)| (k.clone(), loose(v))).collect())
-        }
+        ScriptValue::List(items) => Loose::List(items.into_iter().map(loose).collect()),
+        ScriptValue::Map(map) => Loose::Map(map.into_iter().map(|(k, v)| (k, loose(v))).collect()),
     }
 }
 
@@ -240,7 +261,7 @@ fn written(lua: &Lua, shared: &Shared, value: &Value) -> Result<String> {
     let mut text = match value {
         Value::Table(table) if table.metatable().is_none() => {
             match from_lua_or_nil(lua, shared, value) {
-                Ok(Some(data)) => loose(&data).to_string(),
+                Ok(Some(data)) => loose(data).to_string(),
                 _ => show(value)?,
             }
         }

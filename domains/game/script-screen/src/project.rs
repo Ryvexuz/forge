@@ -304,6 +304,34 @@ impl Scripts {
     }
 }
 
+/// What is wrong with these scripts of a project, once all of them are checked. `open` are texts that editors
+/// have and that are not saved.
+pub fn check_all(
+    root: &Path,
+    paths: &[String],
+    open: &BTreeMap<String, String>,
+    tools: impl FnOnce() -> String + Send,
+) -> Result<BTreeMap<String, Vec<Problem>>, String> {
+    let read = |path: &str| {
+        let bytes = std::fs::read(root.join(path)).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let (mut scripts, mut settings) = (BTreeMap::new(), BTreeMap::new());
+    for path in paths {
+        let text = open.get(path).cloned().or_else(|| read(path));
+        scripts.extend(text.map(|text| (path.clone(), text)));
+        let ends = path.match_indices('/').map(|(at, _)| &path[..=at]);
+        for folder in std::iter::once("").chain(ends) {
+            if !settings.contains_key(folder)
+                && let Some(text) = read(&format!("{folder}{SETTINGS}"))
+            {
+                settings.insert(folder.to_owned(), text);
+            }
+        }
+    }
+    script_check::check_once(&scripts, &settings, tools)
+}
+
 /// Whether a script with this problem does not do what its writer meant.
 pub fn is_error(problem: &Problem) -> bool {
     matches!(problem.severity, Severity::Syntax | Severity::Type)

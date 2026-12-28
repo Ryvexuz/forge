@@ -7,7 +7,7 @@
 use agent_api::JsonValue;
 use agent_api::mcp::json_obj;
 use agent_api::mcp_server::{Part, ToolInfo, Tools};
-use game_editor::commands::Desk;
+use game_editor::commands::{Desk, in_project};
 use level_screen::LevelScreen;
 use reflect::command::{Command, CommandDesc, Effect, Loose, Refusal};
 
@@ -119,7 +119,7 @@ impl Agent {
             )),
         };
         let size = [side("width", SIZE[0])?, side("height", SIZE[1])?];
-        let place = ["at", "from"].into_iter().filter_map(|name| {
+        let place = ["at", "from", "fov"].into_iter().filter_map(|name| {
             let value = given.get(name)?.clone();
             Some((name.to_owned(), value))
         });
@@ -129,7 +129,7 @@ impl Agent {
             self.level.run("view.look", &place).map_err(|e| shown(&e))?;
         } else if given.get("whole") == Some(&Loose::Bool(true)) {
             let place = |at: [f64; 3]| Loose::List(at.map(Loose::Number).to_vec());
-            let above = Loose::from([("from", place([5.0, 6.0, 10.0])), ("at", place([0.0; 3]))]);
+            let above = Loose::from([("from", place([4.0, 8.0, 9.0])), ("at", place([0.0; 3]))]);
             self.level.run("view.look", &above).map_err(|e| shown(&e))?;
             // Without anything chosen it is all of it.
             let chosen = self.level.screen.session().editor.selection().clone();
@@ -142,6 +142,62 @@ impl Agent {
         let png = image.encode_png().map_err(|e| e.to_string())?;
         let mut parts = vec![Part::Png(png)];
         parts.extend(problem.map(Part::Text));
+        Ok(parts)
+    }
+}
+
+/// What `play` takes. `docs/WORLD.md` has all of it.
+const DOING: &str = "One instruction on a line, in steps of 1/60 s. `wait 60`; `until 600 CHECK` \
+    waits for a check, `expect CHECK` ends the game if it is not true; `hold w`, `let go w`, `tap \
+    space`, `tap mouse:left`, `look 40 -5` for the mouse, `aim Guard 1.5` turns the camera to an \
+    object; `go Player 3 -4 by camera` walks to x and z; `press \"Start\"` clicks on that part of a \
+    menu; `picture name.png` shows what the player sees, at most 12 times, and after a jump in time \
+    `picture name.png after 240` plays so many steps first with each of them drawn, or light of \
+    before is still there; `size 1280 720`; `show \
+    Player` prints where it is and its properties. A CHECK is `won`, `lost`, `there NAME`, `gone \
+    NAME`, `reads \"words\"`, `open MENU`, `closed MENU`, `heard SOUND` or `NAME property > 3`, and \
+    several with `or` between them. Names with spaces are in quotes. A script that goes wrong ends \
+    the game.";
+
+/// The folder of instructions for games.
+const REHEARSALS: &str = "rehearsals/";
+
+impl Agent {
+    fn play(&mut self, given: &Loose) -> Result<Vec<Part>, String> {
+        let doing = given.get("doing").and_then(Loose::text);
+        let doing = doing.ok_or("inputs: `doing` is missing")?;
+        let keep = given.get("keep").and_then(Loose::text);
+        let file = match keep {
+            Some(path) if path.starts_with(REHEARSALS) && path.ends_with(".txt") => {
+                Some((path, in_project(self.level.screen.session(), path)?))
+            }
+            Some(path) => {
+                return Err(format!(
+                    "inputs: `{path}` should be a .txt file in the folder {REHEARSALS}"
+                ));
+            }
+            None => None,
+        };
+        let (done, watched) = self.level.rehearse(doing);
+        let mut said = watched.lines.join("\n");
+        if !said.is_empty() {
+            said.push('\n');
+        }
+        said += &match &done {
+            Ok(done) => done.to_string(),
+            Err(why) => format!("It ended early: {why}"),
+        };
+        if let (Ok(_), Some((path, file))) = (&done, file) {
+            let folder = file.parent().unwrap_or(&file);
+            std::fs::create_dir_all(folder).map_err(|e| format!("{path}: {e}"))?;
+            let text = format!("{}\n", doing.trim_end());
+            studio_ui::document::write(&file, text)?;
+            said += &format!("\nThe instructions are in `{path}` now.");
+        }
+        let mut parts = vec![Part::Text(said)];
+        for (name, png) in watched.pictures {
+            parts.extend([Part::Text(name), Part::Png(png)]);
+        }
         Ok(parts)
     }
 }
@@ -240,6 +296,14 @@ impl Tools for Agent {
                     ("from", place("Where the camera stands: x, y and z.")),
                     ("at", place("What it looks at: x, y and z.")),
                     (
+                        "fov",
+                        is(
+                            "number",
+                            "How many degrees it sees from top to bottom, such as 20 for something \
+                             far away.",
+                        ),
+                    ),
+                    (
                         "whole",
                         is("boolean", "Instead, all of the level from above."),
                     ),
@@ -248,6 +312,22 @@ impl Tools for Agent {
                 ],
                 &[],
             ),
+            looks_only: true,
+        });
+        let mut fields = vec![("doing", is("string", DOING))];
+        if !self.looks_only {
+            let about = "Keeps the instructions in this file of the project if all went as they \
+                         say, such as `rehearsals/win.txt`. `broadsword-game --rehearse` plays them \
+                         again.";
+            fields.push(("keep", is("string", about)));
+        }
+        all.push(ToolInfo {
+            name: "play",
+            description: "Plays the level as somebody at the keyboard would, by instructions, as \
+                          fast as it goes. Answers with what scripts printed, how it went, and the \
+                          pictures that the instructions take."
+                .to_owned(),
+            input: inputs(fields, &["doing"]),
             looks_only: true,
         });
         all
@@ -277,6 +357,7 @@ impl Tools for Agent {
             }
             "script" => self.command("script.run", &Loose::Map(given))?,
             "look" => self.look(&Loose::Map(given))?,
+            "play" => self.play(&Loose::Map(given))?,
             _ => return Err(format!("there is no tool `{name}`")),
         };
         if picture {

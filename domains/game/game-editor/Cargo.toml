@@ -9,6 +9,8 @@ description = "Undoable game level editor, isolated PIE session, visual scriptin
 [dependencies]
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
+# A stack for a script, on which it can wait while the window goes on.
+corosensei = "0.3"
 decals = { path = "../../../platform/decals" }
 materials = { path = "../../../platform/materials" }
 foundation = { path = "../../../core/foundation" }

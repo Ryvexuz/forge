@@ -1,0 +1,14 @@
+{
+  "format": "material",
+  "of": "bark.bsmat",
+  "values": {
+    "dirt": 0.6,
+    "tint": [
+      0.8,
+      0.74,
+      0.66,
+      1
+    ]
+  },
+  "version": 1
+}

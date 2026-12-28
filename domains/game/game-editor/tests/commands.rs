@@ -3,8 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use foundation::quat::Quat;
 use game_editor::commands::fields::{self, Files};
-use game_editor::commands::{Paths, Step, call, level_commands, parts, world};
+use game_editor::commands::{Paths, Step, call, degrees, level_commands, parts, world};
 use game_editor::session::Session;
 use live_link::level_document::{
     AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape, ZoneShape,
@@ -489,6 +490,12 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     let mut bench = Bench::new(folder.session());
     bench.run("level.rename", [("name", "Meadow".into())]);
     bench.run("ground.create", [("size", 120.0.into())]);
+    // Heights for all of these can be given at once, also while it is flat.
+    let points = bench.run("ground.read", NONE);
+    let points = points.get("points").and_then(Loose::number).unwrap();
+    let flat = vec![Loose::Number(0.0); (points * points) as usize];
+    bench.run("ground.set_heights", [("heights", Loose::List(flat))]);
+    bench.run("level.undo", NONE);
     let shape = [
         ("tool", "raise".into()),
         (
@@ -528,6 +535,24 @@ fn a_level_is_made_from_nothing_and_opened_again() {
         "plant.change",
         [("plant", "Plant1".into()), ("name", "Blades".into())],
     );
+    let place = |radius: f64, plant: &str| {
+        let at = ("at", list([4.0, -8.0]));
+        map([at, ("radius", radius.into()), ("plant", plant.into())])
+    };
+    let two = Loose::List(vec![place(3.0, "Blades"), place(5.0, "Blades")]);
+    bench.run("plant.clear", [("places", two)]);
+    let one = || Loose::List(vec![place(2.5, "Blades")]);
+    bench.run("plant.clear", [("places", one()), ("replace", true.into())]);
+    let read = bench.run("ground.read", NONE);
+    assert_eq!(read.get("clearings").and_then(Loose::number), Some(1.0));
+    let moss = Loose::List(vec![place(1.0, "Moss")]);
+    bench.fails("plant.clear", [("places", moss)], "only Blades");
+    // All of it can go, and comes back with one step.
+    bench.run("ground.remove", NONE);
+    assert!(bench.session.editor.level().terrain.is_none());
+    bench.run("level.undo", NONE);
+    let ground = bench.session.editor.level().terrain.as_ref().unwrap();
+    assert_eq!(ground.clearings[0].radius, 2.5);
     bench.run(
         "world.change",
         [
@@ -601,4 +626,16 @@ fn a_change_is_checked_as_well_as_the_whole_level() {
     let unknown = [("ids", one(car)), ("layer", "night".into())];
     bench.fails("object.change", unknown, "night");
     bench.session.editor.level().validate().unwrap();
+}
+
+/// A broom that leans on a wall to its side: around x and z is about the same then.
+#[test]
+fn what_leans_and_stands_sideways_is_told_in_the_angles_people_wrote() {
+    for x in [-14.0_f32, 0.0, 17.0, 90.0, -120.5] {
+        for y in [90.0_f32, -90.0] {
+            let [a, b] = [x, y].map(f32::to_radians);
+            let told = degrees(Quat::from_euler_xyz(a, b, 0.0));
+            assert_eq!(told, [x.into(), y.into(), 0.0]);
+        }
+    }
 }

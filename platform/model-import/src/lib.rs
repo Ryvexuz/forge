@@ -6,8 +6,11 @@
 //!
 //! [`turned`] does the last of that for glTF files, which games read as they are otherwise.
 //!
+//! [`build`] makes models out of simple shapes instead: walls, roofs, posts.
+//!
 //! [ufbx](https://github.com/ufbx/ufbx) reads the files. It is built in, and has no parts under a licence with conditions.
 
+pub mod build;
 mod facing;
 mod glb;
 mod gltf;

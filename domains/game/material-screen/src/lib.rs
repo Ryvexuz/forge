@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use materials::{
-    Fault, InstanceDef, MaterialDef, MaterialFile, Note, Parameter, ParameterKind, Value, Wire,
-    inputs_of, outputs_of,
+    Fault, InstanceDef, MaterialDef, MaterialFile, Note, Parameter, ParameterKind, READY_MADE,
+    ReadyMade, Value, Wire, inputs_of, outputs_of,
 };
 use studio_ui::controls::button::Button;
 use studio_ui::controls::drag;
@@ -98,6 +98,29 @@ fn write_new(root: &Path, path: &str, material: &MaterialFile) -> Result<(), Str
 /// Writes a new material that is only a colour. An existing file is not replaced.
 pub fn create(root: &Path, path: &str) -> Result<(), String> {
     write_new(root, path, &MaterialFile::Nodes(Box::default()))
+}
+
+/// Writes one of the ready-made materials, and its pictures and sounds beside it.
+pub fn create_ready(root: &Path, path: &str, ready: &str) -> Result<(), String> {
+    let found = ReadyMade::named(ready).ok_or_else(|| {
+        let known = READY_MADE
+            .iter()
+            .map(|it| format!("{}: {}", it.name, it.about));
+        let known: Vec<String> = known.collect();
+        format!(
+            "there is no ready-made material `{ready}`. These are:\n{}",
+            known.join("\n")
+        )
+    })?;
+    // Before anything is written for it.
+    if root.join(path).symlink_metadata().is_ok() {
+        return Err(format!("`{path}` is already there"));
+    }
+    write_new(
+        root,
+        path,
+        &found.bring(&root.join(document::folder_of(path)))?,
+    )
 }
 
 /// Writes a new instance of the material `of`, which starts at the project folder as well.

@@ -312,6 +312,53 @@ fn a_level_says_how_its_picture_is_finished() {
     show.sync(&game, capture.renderer_mut()).unwrap();
 }
 
+/// The sun goes along an arc, and what a script does not say is as the level has it.
+#[test]
+fn a_script_moves_the_sun() {
+    let folder = Folder::new("time-day");
+    folder.write(
+        "day.luau",
+        b"function start() world.daylight({ from = vector.create(0, 0, 5), sky = 0.5, stars = 3 }, 1) end\n\
+          function on_event(name)\n\
+          if name == 'night' then world.daylight({ strength = 0, clouds = 1 }) else world.daylight() end end",
+    );
+    let world = "world\n  sky-ambient 0.25\n  sky-air 1 clouds 0.5\n  sun 0 -2 0 intensity 4\n\
+                 entity 1 \"Hall\"\n  script day\n";
+    let level = folder.level("day", &[("day", "day.luau")], world);
+    let mut game = start(&level);
+    let own = (game.picture().sky, game.picture().sun);
+    wait(&mut game, 31);
+    let half = game.picture();
+    let sun = half.sun.unwrap();
+    // Halfway it is halfway around, as strong as before.
+    let [x, y, z] = sun.direction;
+    let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+    assert!(
+        near(x, 0.0) && near(y, -0.707) && near(z, -0.707),
+        "{:?}",
+        sun.direction
+    );
+    assert!(near(sun.intensity, 4.0));
+    assert!(near(half.sky.ambient, 0.375), "{}", half.sky.ambient);
+    assert!(near(half.sky.air.unwrap().clouds, 0.5));
+    let event = |name: &str| game_script::Event {
+        name: name.to_owned(),
+        data: None,
+        sender: None,
+        everywhere: false,
+    };
+    game.send_event(None, event("night"));
+    wait(&mut game, 2);
+    let night = game.picture();
+    assert_eq!(night.sun.unwrap().intensity, 0.0);
+    assert_eq!(night.sky.ambient, 0.25);
+    assert_eq!(night.sky.air.unwrap().clouds, 1.0);
+    game.send_event(None, event("day"));
+    wait(&mut game, 2);
+    let day = game.picture();
+    assert_eq!((day.sky, day.sun), own);
+}
+
 #[test]
 fn a_place_in_a_level_finishes_pictures_in_its_own_way() {
     let folder = Folder::new("time-zone");

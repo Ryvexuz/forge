@@ -134,6 +134,8 @@ fn what_concerns_one_computer_is_refused_where_nobody_sits_at_it() {
             print(pcall(game.set_speed, 0))
             print(pcall(world.picture, { exposure = -1 }))
             print(pcall(world.picture, { light = 1 }))
+            print(pcall(world.daylight, { clouds = 2 }))
+            print(pcall(world.daylight, { from = vector.zero }))
             print(pcall(input.controls, "jump", "wheel"))
         end
         "#,
@@ -144,6 +146,8 @@ fn what_concerns_one_computer_is_refused_where_nobody_sits_at_it() {
         "the speed must be from 0.05 to 4; use game.pause to stop time",
         "option `exposure` must be from 0 to 16",
         "`light`",
+        "option `clouds` must be from 0 to 1",
+        "option `from` is the way to the sun",
         "a device is \"keyboard\" or \"gamepad\", not \"wheel\"",
     ] {
         assert!(said.contains(part), "{part}\n---\n{said}");
