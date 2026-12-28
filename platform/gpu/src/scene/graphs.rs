@@ -6,7 +6,7 @@
 //! look that it had until all of its shaders are there.
 use super::bounce::whole;
 use super::decoded::PictureFile;
-use super::loading::ModelLoader;
+use super::loading::{Changing, ModelLoader};
 use super::model::{Part, after, mirrors};
 use super::models::{Look, ModelId, Shelved, Tailor, feature, pack_finish};
 use super::pipelines::{Faces, GraphKey, GraphModules, ModelKey, Stage};
@@ -80,7 +80,7 @@ pub enum GraphState {
 /// A picture for a material, on the graphics card. [`ModelLoader::graph_picture`] makes them.
 #[derive(Clone)]
 pub struct GraphPicture {
-    pub(super) view: wgpu::TextureView,
+    pub(super) picture: Changing,
     /// What it has on the whole.
     mean: Vec4,
 }
@@ -194,7 +194,7 @@ struct Module {
 struct Version {
     compiled: Arc<Compiled>,
     module: u32,
-    pictures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    pictures: Vec<(Changing, wgpu::Sampler)>,
     means: Vec<Vec4>,
     /// Another one for other pictures.
     serial: u32,
@@ -595,12 +595,12 @@ impl Graphs {
         let plain = self.plain.get_or_insert_with(|| Plain::new(loader));
         let pictures = compiled.pictures.iter().enumerate().map(|(i, of)| {
             let given = pictures.get(i).and_then(Option::as_ref);
-            let view = given.map_or_else(
+            let picture = given.map_or_else(
                 || match of.shows {
-                    As::Relief => plain.flat.clone(),
-                    As::Color | As::Data => loader.white().clone(),
+                    As::Relief => Changing::of(plain.flat.clone()),
+                    As::Color | As::Data => Changing::of(loader.white().clone()),
                 },
-                |picture| picture.view.clone(),
+                |given| given.picture.clone(),
             );
             let wrap = match of.wrap {
                 Wrap::Repeat => GlbWrap::Repeat,
@@ -611,7 +611,7 @@ impl Graphs {
                 wrap: [wrap; 2],
                 ..GlbSampler::default()
             });
-            (view, way)
+            (picture, way)
         });
         self.serial += 1;
         Version {
@@ -884,9 +884,15 @@ impl Graphs {
         } else {
             &[]
         };
+        // As they are now. When one of them changes, all groups are made anew.
+        let shown = version.pictures.iter().map(|(picture, way)| {
+            let view = picture.view().unwrap_or_else(|| usual.0.clone());
+            (view, way.clone())
+        });
+        let shown: Vec<_> = shown.collect();
         let mut maps: Vec<&(wgpu::TextureView, wgpu::Sampler)> = given.iter().collect();
         maps.resize(OWN_MAPS, &usual);
-        maps.extend(&version.pictures);
+        maps.extend(&shown);
         maps.resize(OWN_MAPS + FREE.len(), &usual);
         let finish = match own {
             Some(_) => &look.finish,
@@ -1020,7 +1026,7 @@ impl ModelLoader {
         let bring = || -> Result<GraphPicture, String> {
             picture.check(limit)?;
             Ok(GraphPicture {
-                view: self.file_now(picture, kind)?,
+                picture: self.file_now(picture, kind)?,
                 mean: whole(picture.few(kind)?, shows == As::Color),
             })
         };

@@ -698,8 +698,8 @@ Studio use `.broadsword/pictures` in the project, or the cache folder of the use
 | Skies | BC6H |
 
 The first start shows every picture as it is. Once nobody has asked for one for two seconds, a single thread compresses
-them with all their smaller sizes and writes them down under a sum of their contents. Models change to them while the
-game runs, 2 MB in each frame. Ground, skies, particles and pictures of node materials have them from the next start on.
+them with all their smaller sizes and writes them down under a sum of their contents. Everything changes to them while
+the game runs, 2 MB in each frame. Only skies have them from the next start on.
 Decals share one texture and are 512 pixels wide, so they are compressed at once, in a quicker way.
 
 These stay as they are: sides that are not multiples of 4, fewer than 64 × 64 pixels, pictures that are to be seen pixel
@@ -793,11 +793,13 @@ A PNG or JPEG file of a model, a material or a particle is only unpacked if its 
 yet (`PictureFile`). That is found by the bytes of the file. What bounced light and glowing parts need of its
 colours comes from the small sizes of the compressed picture. A damaged file is therefore named when it goes to the
 card, not when the model is read. Until the first picture of a level, on a Radeon 740M with all compressed pictures
-there (medians of six starts, in turns with the version before):
+there (medians of six starts, in turns with the version before, which also cut every model anew and drew the flat
+pictures of plants, while other programs were compiling):
 
 | | First picture | Processor time | Most memory |
 |---|---|---|---|
-| Foundry, day | 1.95 s, was 2.7 s | 2.2 s, was 3.9 s | 355 MB, was 507 MB |
-| Wood, whose time goes into plants | 4.0 s, was 4.3 s | 6.0 s, was 6.6 s | 394 MB, was 382 MB |
+| Foundry, day | 1.9 s, was 3.0 s | 1.7 s, was 4.1 s | 352 MB, was 548 MB |
+| Wood | 2.1 s, was 5.0 s | 4.7 s, was 7.5 s | 299 MB, was 463 MB |
 
-Pictures of grounds and decals, which are put together from several, and skies are still unpacked every time.
+The flat pictures that stand in for plants far away (`Model::impostor`) are named after the model that they show, so
+they are only drawn if their compressed form is not there. Pictures of grounds and decals, which are put together from several, and skies are still unpacked every time.

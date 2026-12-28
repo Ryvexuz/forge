@@ -34,7 +34,7 @@ pub(super) fn def(nodes: &[Short]) -> MaterialDef {
     def
 }
 
-fn word(text: &str) -> Value {
+pub(super) fn word(text: &str) -> Value {
     Value::Text(text.to_owned())
 }
 

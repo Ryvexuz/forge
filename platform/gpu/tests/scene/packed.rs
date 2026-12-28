@@ -1,10 +1,15 @@
 //! Compressed pictures: they look like the ones they are made from, and are kept on the disk.
 use super::decals::{floor, on_ground, view};
+use super::graphs::{all, def, word};
 use super::ground::{gap, ground, hills};
 use super::models::{File, HERE, ball, front, shot, surrounded};
 use super::*;
-use gpu::scene::{Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Picture, Placed};
+use gpu::scene::{
+    Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Particle, ParticleBatch,
+    ParticleLook, Picture, Placed,
+};
 use gpu::{GpuContext, GpuContextOptions};
+use materials::{As, Parameter, ParameterKind, PictureOf, Wrap, compile};
 use picture_blocks::{Care, File as Ktx2, Kind, Store, Sum, pack};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +36,12 @@ impl Folder {
     fn files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
         let entries = std::fs::read_dir(&self.0).into_iter().flatten().flatten();
         let mut all: Vec<_> = entries
-            .filter(|entry| entry.file_name() != ".gitignore")
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|kind| kind == "blocks")
+            })
             .map(|entry| {
                 let about = entry.metadata().unwrap();
                 (entry.path(), about.len(), about.modified().unwrap())
@@ -407,6 +417,103 @@ fn ground_and_skies_are_compressed_too() {
     assert_eq!(first.rgba, plain.rgba);
     let (mean, most) = gap(&plain, &next);
     assert!(mean > 0.0 && mean < 0.7 && most < 20, "{mean} {most}");
+}
+
+/// Not only from the next start on, so that both look the same and take as little memory.
+#[test]
+fn ground_materials_and_particles_show_their_compressed_pictures_when_those_are_there() {
+    let _gpu = serial();
+    let picture = Picture {
+        width: 256,
+        height: 256,
+        rgba: painted(256, stone).concat(),
+    };
+    let heights = [0.0; 33 * 33];
+    let layers = [GroundLayer {
+        color: Some(&picture),
+        tile: 4.0,
+        ..GroundLayer::default()
+    }];
+    let mut show = def(&[
+        ("picture", &[], &[("picture", word("stone"))]),
+        ("output", &[("color", "1")], &[]),
+    ]);
+    show.parameters = vec![Parameter {
+        name: "stone".to_owned(),
+        about: String::new(),
+        kind: ParameterKind::Picture(PictureOf {
+            file: None,
+            shows: As::Color,
+            wrap: Wrap::Repeat,
+        }),
+    }];
+    let compiled = Arc::new(compile(&show, false).unwrap());
+    let particle = [Particle {
+        position: [0.0; 3],
+        size: 2.0,
+        ..Particle::default()
+    }];
+    let shape = wearing("{}", 4, &painted(4, stone), 9729);
+    for kind in ["ground", "a material", "particles"] {
+        let folder = Folder::new(kind);
+        let shown = |again: bool| {
+            let mut scene = capture(&World::default());
+            let store = folder.hold(&mut scene);
+            let renderer = scene.renderer_mut();
+            let (mut grounds, mut models, mut particles) = (Vec::new(), Vec::new(), Vec::new());
+            let mut dress = Vec::new();
+            match kind {
+                "ground" => {
+                    let ground = gpu::scene::Ground {
+                        layers: &layers,
+                        ..ground(33, 33, 0.5, &heights)
+                    };
+                    grounds.push(renderer.add_ground(&ground).unwrap());
+                }
+                "particles" => {
+                    let picture = renderer.add_picture(&picture.clone().into()).unwrap();
+                    particles.push(ParticleBatch {
+                        look: ParticleLook {
+                            picture: Some(picture),
+                            ..ParticleLook::default()
+                        },
+                        particles: &particle,
+                        bounds: ([0.0; 3], 3.0),
+                    });
+                }
+                _ => {
+                    let loader = renderer.loader();
+                    let picture = loader.graph_picture(&picture.clone().into(), As::Color);
+                    let graph = renderer.add_graph(compiled.clone(), &[Some(picture.unwrap())]);
+                    dress.push(all(graph, &[]));
+                    models.push(Placed::new(renderer.add_model(&shape).unwrap(), HERE));
+                }
+            }
+            if let Some(model) = models.first_mut() {
+                model.dresses = &dress;
+            }
+            let camera = Camera::look_at([0.0, 2.0, 2.5], [0.0; 3], 1.0);
+            let mut frame = Frame::new(camera, lit());
+            (frame.grounds, frame.models) = (&grounds, &models);
+            frame.particles = &particles;
+            let look = |scene: &mut SceneCapture| scene.capture(&frame, 200, 200).unwrap();
+            let first = look(&mut scene);
+            if !again {
+                return (first.clone(), first);
+            }
+            store.finish();
+            while scene.renderer().has_better_pictures() {
+                look(&mut scene);
+            }
+            (first, look(&mut scene))
+        };
+        let (first, then) = shown(true);
+        assert_ne!(first.rgba, then.rgba, "{kind}: nothing has changed");
+        let (mean, most) = gap(&first, &then);
+        assert!(mean < 0.8 && most < 40, "{kind}: {mean} {most}");
+        let (next, _) = shown(false);
+        assert_eq!(next.rgba, then.rgba, "{kind}: the next start differs");
+    }
 }
 
 #[test]

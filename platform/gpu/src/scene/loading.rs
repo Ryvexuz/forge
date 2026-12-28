@@ -102,6 +102,35 @@ pub(super) struct Shared {
     small: OnceLock<Arc<Picture>>,
 }
 
+/// A picture of something that is not a model, such as a material or the ground. It shows the
+/// compressed one as soon as that is there, so whoever binds it looks at [`Self::changes`].
+#[derive(Clone)]
+pub(super) struct Changing(Arc<Shared>);
+
+impl Changing {
+    /// One that stays as it is.
+    pub(super) fn of(view: wgpu::TextureView) -> Self {
+        let shared = Shared::default();
+        let made = Made {
+            view: Mutex::new(view),
+            pieces: Mutex::default(),
+        };
+        let _ = shared.made.set(made);
+        Self(Arc::new(shared))
+    }
+
+    /// What it shows now, unless the card did not get it.
+    pub(super) fn view(&self) -> Option<wgpu::TextureView> {
+        let made = self.0.made.get()?;
+        Some(lock(&made.view).clone())
+    }
+
+    /// How often it has shown something else.
+    pub(super) fn changes(&self) -> u32 {
+        self.0.changed.load(Ordering::Acquire)
+    }
+}
+
 struct Made {
     view: Mutex<wgpu::TextureView>,
     /// What the card has yet to copy. Whichever model is taken first sends it.
@@ -444,26 +473,22 @@ impl ModelLoader {
     }
 
     /// The same for one that may still be in its file.
-    pub(super) fn file_now(
-        &self,
-        picture: &PictureFile,
-        kind: Kind,
-    ) -> Result<wgpu::TextureView, String> {
+    pub(super) fn file_now(&self, picture: &PictureFile, kind: Kind) -> Result<Changing, String> {
         let shared = self.bring_picture(picture, (kind, false), (self.most(), false))?;
         let made = (shared.made.get()).ok_or("the graphics card did not get it")?;
         self.send(made);
-        Ok(lock(&made.view).clone())
+        Ok(Changing(shared))
     }
 
     /// A texture with this picture, whose bytes are all on their way when this returns.
-    pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> wgpu::TextureView {
+    pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> Changing {
         let size = (picture.width, picture.height);
         let whole = || sum_of(picture, kind);
         if let Some(shared) = self.given(size, whole, (kind, false), self.most())
             && let Some(made) = shared.made.get()
         {
             self.send(made);
-            return lock(&made.view).clone();
+            return Changing(shared);
         }
         let picture = &*picture.within(self.most(), kind);
         let size = (picture.width, picture.height);
@@ -474,7 +499,7 @@ impl ModelLoader {
             Ok::<_, Infallible>(Cow::Borrowed(picture))
         });
         self.send(made);
-        lock(&made.view).clone()
+        Changing(shared)
     }
 
     /// The same for light, one color for each pixel. `None` if it is not to be compressed, or if

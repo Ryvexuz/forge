@@ -15,7 +15,7 @@ const KEPT: usize = 128 << 20;
 /// [`SceneRenderer::compress_pictures`](super::SceneRenderer::compress_pictures).
 #[derive(Debug)]
 pub struct PictureFile {
-    file: Option<Arc<[u8]>>,
+    from: From,
     size: (u32, u32),
     picture: OnceLock<Result<Picture, String>>,
     /// The same with a few pixels, for each [`Kind`].
@@ -24,10 +24,29 @@ pub struct PictureFile {
     sums: [OnceLock<Sum>; 5],
 }
 
-impl From<Picture> for PictureFile {
+/// Where the pixels of a picture come from.
+enum From {
+    /// They are there.
+    Pixels,
+    File(Arc<[u8]>),
+    /// They are drawn when somebody needs them. The first says what of.
+    Drawn(Box<[u8]>, Box<dyn Fn() -> Picture + Send + Sync>),
+}
+
+impl std::fmt::Debug for From {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pixels => "Pixels",
+            Self::File(_) => "File",
+            Self::Drawn(..) => "Drawn",
+        })
+    }
+}
+
+impl std::convert::From<Picture> for PictureFile {
     fn from(picture: Picture) -> Self {
         Self {
-            file: None,
+            from: From::Pixels,
             size: (picture.width, picture.height),
             picture: OnceLock::from(Ok(picture)),
             small: Default::default(),
@@ -40,7 +59,7 @@ impl PictureFile {
     /// Takes a PNG, JPEG or KTX2 file, and only looks at how large it is.
     pub fn open(file: &Arc<[u8]>) -> Result<Self, String> {
         Ok(Self {
-            file: Some(file.clone()),
+            from: From::File(file.clone()),
             size: picture_size(file)?,
             picture: OnceLock::new(),
             small: Default::default(),
@@ -55,6 +74,22 @@ impl PictureFile {
         Ok(new)
     }
 
+    /// One that `draw` makes when somebody needs its pixels, and that has this size then. The same
+    /// `name` always has to stand for the same picture.
+    pub(super) fn drawn(
+        name: &[u8],
+        size: (u32, u32),
+        draw: impl Fn() -> Picture + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            from: From::Drawn(name.into(), Box::new(draw)),
+            size,
+            picture: OnceLock::new(),
+            small: Default::default(),
+            sums: Default::default(),
+        }
+    }
+
     /// Its width and height.
     pub const fn size(&self) -> (u32, u32) {
         self.size
@@ -62,8 +97,11 @@ impl PictureFile {
 
     /// Its pixels, which can take long the first time.
     pub fn pixels(&self) -> Result<&Picture, String> {
-        let read = || decode_picture(self.file.as_deref().unwrap_or_default());
-        let picture = self.picture.get_or_init(read);
+        let picture = self.picture.get_or_init(|| match &self.from {
+            From::Pixels => Err("has no pixels".to_owned()),
+            From::File(file) => decode_picture(file),
+            From::Drawn(_, draw) => Ok(draw()),
+        });
         picture.as_ref().map_err(String::clone)
     }
 
@@ -105,10 +143,15 @@ impl PictureFile {
         if let Some(known) = self.sums[kind as usize].get().filter(|_| whole) {
             return Ok(*known);
         }
-        let sum = match &self.file {
+        let name: Option<&[u8]> = match &self.from {
+            From::Pixels => None,
+            From::File(file) => Some(file),
+            From::Drawn(name, _) => Some(name),
+        };
+        let sum = match name {
             // No picture is so high, so this is never the sum of one.
-            Some(file) if !whole => Sum::of(most, u32::MAX, kind, file),
-            Some(file) => Sum::of(self.size.0, self.size.1, kind, file),
+            Some(name) if !whole => Sum::of(most, u32::MAX, kind, name),
+            Some(name) => Sum::of(self.size.0, self.size.1, kind, name),
             None => sum_of(&self.pixels()?.within(most, kind), kind),
         };
         if whole {
@@ -171,6 +214,30 @@ fn forget(shared: &mut Vec<(Weak<[u8]>, Slot)>, most: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_only_drawn_for_its_pixels() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let count = Arc::new(AtomicU32::new(0));
+        let drawn = |name: &[u8]| {
+            let count = count.clone();
+            PictureFile::drawn(name, (2, 1), move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Picture::new((2, 1, vec![7; 8]))
+            })
+        };
+        let (one, same, other) = (drawn(b"one"), drawn(b"one"), drawn(b"other"));
+        assert_eq!(one.sum(Kind::Color, 9), same.sum(Kind::Color, 9));
+        assert_ne!(one.sum(Kind::Color, 9), other.sum(Kind::Color, 9));
+        let small = Arc::new(Picture::new((1, 1, vec![9; 4])));
+        same.know(Kind::Color, &small);
+        assert_eq!(same.few(Kind::Color).unwrap(), &*small);
+        assert_eq!((one.size(), count.load(Ordering::Relaxed)), ((2, 1), 0));
+        for _ in 0..2 {
+            assert_eq!(one.pixels().unwrap().rgba, [7; 8]);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn a_shared_file_is_decoded_once() {

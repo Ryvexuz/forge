@@ -3,12 +3,18 @@
 //! The model is drawn from many sides into one picture, with its colours and the directions of its
 //! surfaces, so that light falls on the flat picture as on the model. All of it happens on the
 //! processor, away from the renderer.
+use super::decoded::PictureFile;
 use super::model::{
     Geometry, IDENTITY, Image, Model, PackedLook, Part, moved, pack_direction, pack_tangent,
 };
 use super::{Picture, Rows, Vec3, cross, dot, sub, unit};
+use bytemuck::cast_slice;
+use picture_blocks::{Kind, Sum};
 use scene::gltf::{GlbAlphaMode, GlbDiffuseTransmission, GlbMaterial, GlbSampler, GlbTextureInfo};
+use std::sync::{Arc, OnceLock};
 
+/// Raise this when the same model gets other pictures than before.
+const VERSION: u32 = 1;
 /// Sides that a model is drawn from: around it, and from how far up, in degrees.
 pub(super) const AROUND: usize = 16;
 pub(super) const UP: [f32; 3] = [4.0, 34.0, 66.0];
@@ -165,23 +171,11 @@ impl Model {
 
     /// Flat pictures of this model from all sides, as a model of its own: a square for each side
     /// around the origin, seen from +Z, which [`side_for`] chooses among. The whole is as large as
-    /// the sphere from [`Self::bounds`].
+    /// the sphere from [`Self::bounds`]. The pictures are not drawn if their compressed form is known
+    /// already when they go to the graphics card.
     pub fn impostor(&self) -> Self {
-        let (center, radius) = self.bounds();
-        let radius = radius.max(1e-3);
+        let radius = self.bounds().1.max(1e-3);
         let (columns, rows) = (AROUND, UP.len());
-        let (width, height) = (columns * CELL, rows * CELL);
-        let mut canvas = Canvas {
-            color: vec![[0.0; 4]; width * height],
-            normal: vec![[0.0, 0.0, 1.0]; width * height],
-            width,
-        };
-        let pictures: Vec<Option<Shrunk>> = (self.images.iter())
-            .map(|image| Some(Shrunk::new(image.as_ref()?.colors())))
-            .collect();
-        for side in 0..SIDES {
-            self.draw_side(side, (center, radius), &pictures, &mut canvas);
-        }
         let mut rough = (0.0, 0.0);
         let (mut leaf, mut leaf_color) = (0.0, [0.0; 3]);
         for part in &self.parts {
@@ -230,7 +224,7 @@ impl Model {
             materials: vec![material],
             samplers: vec![GlbSampler::default(); 2],
             textures: vec![Some(0), Some(1)],
-            images: canvas.pictures(height),
+            images: self.flat_pictures(),
             rest: Vec::new(),
             weights: 0,
             flat: true,
@@ -279,6 +273,80 @@ impl Model {
             });
         }
         model
+    }
+
+    /// Its colours and directions from all sides.
+    fn flat_pictures(&self) -> Vec<Option<Image>> {
+        let name = self.looks_like();
+        let size = ((AROUND * CELL) as u32, (UP.len() * CELL) as u32);
+        let model = Arc::new(self.clone());
+        let both = Arc::new(OnceLock::new());
+        let picture = |which: usize| {
+            let (model, both) = (model.clone(), both.clone());
+            let draw = move || both.get_or_init(|| model.draw_all())[which].clone();
+            let name = [&name[..], &[which as u8]].concat();
+            let file = PictureFile::drawn(&name, size, draw);
+            Some(Image::Pixels(Arc::new(file)))
+        };
+        [0, 1].map(picture).into()
+    }
+
+    /// Whether an image is the colour of something. Only these are looked at, and the others would
+    /// have to be unpacked for nothing.
+    fn colors_something(&self, image: usize) -> bool {
+        self.parts.iter().any(|part| {
+            let map = self.materials[part.material].base_color_texture;
+            map.is_some_and(|map| self.textures[map.index] == Some(image))
+        })
+    }
+
+    /// A name for all that its flat pictures show.
+    fn looks_like(&self) -> Vec<u8> {
+        let images = self.images.iter().enumerate();
+        let images = images.filter(|(at, _)| self.colors_something(*at));
+        let images: Vec<_> = images
+            .map(|(at, image)| {
+                let sum = image.as_ref().map(|image| match image {
+                    Image::Pixels(picture) => picture.sum(Kind::Color, u32::MAX),
+                    Image::File(image) => Ok(Sum::of_all(&[image.file.bytes()])),
+                });
+                (at, sum)
+            })
+            .collect();
+        let rest = (&self.parts, &self.materials, &self.samplers, &self.textures);
+        let rest = format!("{VERSION} {images:?} {rest:?}");
+        let sum = Sum::of_all(&[
+            rest.as_bytes(),
+            cast_slice(&self.positions),
+            cast_slice(&self.frames),
+            cast_slice(&self.looks),
+            cast_slice(&self.indices),
+            cast_slice(&self.skin),
+            cast_slice(&self.rest),
+        ]);
+        format!("flat pictures {sum:?}").into_bytes()
+    }
+
+    /// Draws it from all sides.
+    fn draw_all(&self) -> [Picture; 2] {
+        let (center, radius) = self.bounds();
+        let radius = radius.max(1e-3);
+        let (width, height) = (AROUND * CELL, UP.len() * CELL);
+        let mut canvas = Canvas {
+            color: vec![[0.0; 4]; width * height],
+            normal: vec![[0.0, 0.0, 1.0]; width * height],
+            width,
+        };
+        let pictures: Vec<Option<Shrunk>> = (self.images.iter().enumerate())
+            .map(|(at, image)| {
+                let image = image.as_ref().filter(|_| self.colors_something(at))?;
+                Some(Shrunk::new(image.colors()))
+            })
+            .collect();
+        for side in 0..SIDES {
+            self.draw_side(side, (center, radius), &pictures, &mut canvas);
+        }
+        canvas.pictures(height)
     }
 
     fn draw_side(
@@ -447,7 +515,7 @@ impl Canvas {
         }
     }
 
-    fn pictures(&self, height: usize) -> Vec<Option<Image>> {
+    fn pictures(&self, height: usize) -> [Picture; 2] {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let srgb = |v: f32| byte(v.max(0.0).sqrt());
         let color = self.color.iter();
@@ -457,21 +525,40 @@ impl Canvas {
             let [x, y, z] = n.map(|v| byte(v * 0.5 + 0.5));
             [x, y, z, 255]
         });
-        [color.collect(), normal.collect()]
-            .map(|rgba| {
-                Some(Image::from(Picture {
-                    width: self.width as u32,
-                    height: height as u32,
-                    rgba,
-                }))
-            })
-            .into()
+        [color.collect(), normal.collect()].map(|rgba| Picture {
+            width: self.width as u32,
+            height: height as u32,
+            rgba,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_pictures_are_named_after_what_they_show() {
+        let model = super::super::cuts::tests::waves(20);
+        let names = |model: &Model| {
+            let sum = |image: Option<Image>| match image {
+                Some(Image::Pixels(picture)) => picture.sum(Kind::Color, u32::MAX).unwrap(),
+                _ => panic!("no picture"),
+            };
+            let all = model.impostor().images.into_iter().map(sum);
+            all.collect::<Vec<_>>()
+        };
+        let first = names(&model);
+        assert_ne!(first[0], first[1]);
+        assert_eq!(first, names(&model.clone()));
+        let mut moved = model.clone();
+        moved.positions[3][1] += 1e-4;
+        let mut painted = model;
+        let last = painted.materials.len() - 1;
+        painted.materials[last].base_color_factor = [0.5, 1.0, 1.0, 1.0];
+        assert_ne!(names(&moved)[0], first[0]);
+        assert_ne!(names(&painted)[0], first[0]);
+    }
 
     #[test]
     fn every_side_is_the_best_for_its_own_direction() {

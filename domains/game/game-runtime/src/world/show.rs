@@ -666,6 +666,10 @@ pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
                     Ok(())
                 }))?;
             }
+            until_all_are_there(Box::new(|| {
+                super::greenery::prepare(&level, &models.loader());
+                Ok(())
+            }))?;
             until_all_are_there(Box::new(|| Show::default().lay_out(&level, &mut fresh()?)))?;
         }
     }

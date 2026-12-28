@@ -1509,6 +1509,7 @@ impl SceneRenderer {
         let lit = frame.display == Display::Lit;
         let wire = frame.display == Display::Wire && p.wire.is_some();
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
+        self.grounds.renew(&ctx.device, &self.layouts);
         let spreads = self.grounds.gather(queue, frame.grounds, &view);
         let shadow_distance = frame.environment.sun.shadow_distance;
         let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);

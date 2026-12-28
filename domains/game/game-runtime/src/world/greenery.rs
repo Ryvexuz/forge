@@ -3,7 +3,7 @@
 //! [`super::plants`] says where everything stands. This works it out beside the game, for squares of
 //! the ground in reach of the eye, and makes simpler versions of each model for the distance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use live_link::level_document::{Plant, Terrain};
 use super::crew::{Crew, Task};
 use super::models::Model;
 use super::plants::{Area, Cleared, Grown, Soil, grow};
+use super::project::LoadedLevel;
 
 /// So many patches of a kind lie between the eye and the end of its reach.
 const ACROSS: f64 = 8.0;
@@ -119,6 +120,16 @@ fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, 
         lighter: lighter.as_ref().map(load).transpose()?,
         flat: load(&whole.impostor())?,
     })
+}
+
+/// Makes the simpler forms of all models that grow in a level, so that `loader` keeps what it needs for
+/// them from now on. What is wrong with one shows when somebody plays.
+pub(super) fn prepare(level: &LoadedLevel, loader: &gpu::scene::ModelLoader) {
+    let plants = level.document.terrain.iter().flat_map(|t| &t.plants);
+    let names: BTreeSet<&String> = plants.filter_map(|plant| plant.model.as_ref()).collect();
+    for model in names.into_iter().filter_map(|name| level.models.get(name)) {
+        let _ = simplify(model, loader);
+    }
 }
 
 /// How a plant stands, from its model to the world.

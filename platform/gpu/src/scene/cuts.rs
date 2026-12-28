@@ -220,12 +220,12 @@ fn read(file: &[u8], model: &Model, indices: &mut Vec<u32>) -> Option<(Vec<Level
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use scene::gltf::{GlbDocument, GlbMesh, GlbNode, GlbPlace, GlbPrimitive};
 
     /// A sheet with waves of so many squares in both directions.
-    fn waves(squares: u32) -> Model {
+    pub fn waves(squares: u32) -> Model {
         let (mut positions, mut normals, mut texcoords) = (Vec::new(), Vec::new(), Vec::new());
         let row = squares + 1;
         for at in 0..row * row {
