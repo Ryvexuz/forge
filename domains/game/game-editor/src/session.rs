@@ -1104,12 +1104,18 @@ impl Session {
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
         let file = Stamp::of(&self.path);
-        let mut level = LevelDocument::load_from_path(&self.path)?;
+        self.go_on_with(LevelDocument::load_from_path(&self.path)?)?;
+        self.file = file;
+        Ok(())
+    }
+
+    /// Goes on with another state of the level, which somebody else works on. Steps are forgotten,
+    /// and files that are read already are kept.
+    pub fn go_on_with(&mut self, mut level: LevelDocument) -> Result<(), EditError> {
         let land = open_land(&self.root, &mut level);
         self.editor = LevelEditor::new(level)?;
         self.land_problem = land.as_ref().err().cloned();
         self.land = land.unwrap_or_default();
-        self.file = file;
         Ok(())
     }
 

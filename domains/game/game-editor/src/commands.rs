@@ -16,7 +16,7 @@ use foundation::native::resolve_under_root;
 use foundation::quat::{DQuat, Quat};
 use foundation::vec::Vec3;
 use live_link::level_document::{AssetKind, LevelDocument};
-use reflect::command::{Call, Command, Commands, Effect, Loose, Record, Refusal};
+use reflect::command::{Call, Command, CommandDesc, Commands, Effect, Loose, Record, Refusal};
 use reflect::desc::{FieldDesc, Kind, Reflect, SetError, TypeDesc};
 use reflect::macros::Field;
 use reflect::value::Value;
@@ -73,6 +73,10 @@ pub trait Desk: 'static {
     /// What such a file can say.
     fn describe_content(&mut self, path: &str) -> Result<String, String> {
         Err(format!("`{path}` cannot be opened here"))
+    }
+    /// Whether a command may run now, for whoever calls it.
+    fn may(&self, _command: &CommandDesc, _inputs: &Loose) -> Result<(), Refusal> {
+        Ok(())
     }
     /// A command begins to change things. Another one can begin inside of it.
     fn begins(&mut self) {}
@@ -147,6 +151,7 @@ pub fn call<D: Desk>(
     step: Step<'_>,
 ) -> Result<Loose, Refusal> {
     let command = all.get(name)?;
+    desk.may(command.desc(), inputs)?;
     let begun = recording::begin(desk, command.desc(), inputs);
     if command.desc().effect != Effect::Changes {
         return command.run(desk, inputs);

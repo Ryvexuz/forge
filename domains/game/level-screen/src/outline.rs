@@ -155,11 +155,7 @@ impl Outline {
             .show(ui, &mut self.tree, &source);
         self.id = Some(out.response.id);
         if out.selection_changed {
-            let ids = self
-                .tree
-                .selected()
-                .into_iter()
-                .map(|id| (id as f64).into());
+            let ids = self.tree.selected().map(|id| (id as f64).into());
             let ids = [("ids", Loose::List(ids.collect()))];
             changes::ask(session, "object.choose", ids, Step::default())?;
             let editor = &session.editor;

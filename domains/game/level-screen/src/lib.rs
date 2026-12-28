@@ -42,6 +42,7 @@ mod files;
 mod graphs;
 mod ground;
 mod growth;
+pub mod guests;
 mod hanging;
 mod heights;
 mod inspector;
@@ -230,6 +231,14 @@ pub struct LevelScreen {
     changes: u64,
     /// Whether the mouse was changing the level in the last frame.
     live: bool,
+    /// Whether what runs now was asked for by somebody outside of this window.
+    guest: bool,
+    /// How often the level was read again, which gives its steps other numbers.
+    readings: u64,
+    /// Whether agents and scripts outside of this window may work on the level in it.
+    pub shares: bool,
+    /// Those that do now.
+    pub guests: usize,
 }
 
 /// The panels, with what they show and change.
@@ -462,6 +471,10 @@ impl LevelScreen {
             playing: None,
             messages: Messages::default(),
             view_only: false,
+            guest: false,
+            readings: 0,
+            shares: true,
+            guests: 0,
             arguments: String::new(),
             beside: Beside::default(),
             sound: true,
@@ -1043,8 +1056,10 @@ impl LevelScreen {
             burning,
             scripts,
             debug,
+            shares,
             ..
         } = self;
+        let shares = *shares;
         let editor = &session.editor;
         let halted = (playing.as_ref()).is_some_and(|playing| playing.halt().is_some());
         let mut set = |id: &str, enabled: bool, checked: Option<bool>| {
@@ -1104,6 +1119,8 @@ impl LevelScreen {
             ("effects", Some(burning.moves)),
             ("navigation", Some(view.navigation.on)),
             ("cuts", Some(view.cuts.on)),
+            ("record", Some(session.records())),
+            ("share", Some(shares)),
         ] {
             set(id, true, checked);
         }
@@ -1233,6 +1250,14 @@ impl LevelScreen {
         }
         if self.files.scanning() {
             parts.push("looking for files".to_owned());
+        }
+        if self.session.records() {
+            parts.push("writes down a script".to_owned());
+        }
+        match self.guests {
+            0 => {}
+            1 => parts.push("an agent works here too".to_owned()),
+            many => parts.push(format!("{many} agents work here too")),
         }
         parts.join("   ·   ")
     }

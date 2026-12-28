@@ -1,0 +1,229 @@
+//! Agents and scripts that work on the level of an open window, from outside of it.
+//!
+//! What they do goes through the same table as what the person does, so there is one level, and
+//! each command of theirs is a step that the person can undo. What is chosen, where the camera
+//! stands and which panels are open stays with the person.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use foundation::json::{JsonValue, parse_json, to_json_compact};
+use game_editor::commands::{Desk as _, Step};
+use live_link::level_document::LevelDocument;
+use reflect::command::{CommandDesc, Effect, Loose, Refusal};
+
+use crate::LevelScreen;
+use crate::beside::Beside;
+
+/// One of them.
+#[derive(Debug, Default)]
+pub struct Guest {
+    /// What it has chosen for itself.
+    pub chosen: Vec<u64>,
+    /// Steps that are its own, so that it can take them back.
+    steps: BTreeSet<u64>,
+    undone: Vec<u64>,
+    readings: u64,
+    changed: bool,
+}
+
+/// What a guest may do although it changes what is shown: it is as before when the guest is done.
+const LENT: [&str; 4] = ["view.look", "view.frame", "view.stand", "file.look_for_new"];
+/// Only the person decides about these.
+const OWN: [&str; 4] = [
+    "level.save_as",
+    "level.reload",
+    "file.undo",
+    "script.record",
+];
+
+impl Guest {
+    /// Whether it has done something that the person may want to know of.
+    pub fn has_changed(&self) -> bool {
+        self.changed
+    }
+}
+
+fn not_now(why: impl Into<String>) -> Refusal {
+    Refusal::NotNow(why.into())
+}
+
+impl LevelScreen {
+    /// Whether the person is in the middle of something, such as a drag.
+    pub fn is_busy(&self) -> bool {
+        let editor = &self.session.editor;
+        editor.dragging() || editor.stroking() || editor.grouping()
+    }
+
+    pub(crate) fn guest_may(&self, command: &CommandDesc, inputs: &Loose) -> Result<(), Refusal> {
+        if !self.guest {
+            return Ok(());
+        }
+        let name = command.name.as_str();
+        let steps = || inputs.get("command").and_then(Loose::text);
+        let own = match command.effect {
+            Effect::Asks => true,
+            Effect::Shows => !LENT.contains(&name) && !name.starts_with("object.choose"),
+            _ if name == "panel.do" => matches!(steps(), Some("undo" | "redo")),
+            _ => OWN.contains(&name),
+        };
+        match own {
+            true => Err(not_now(format!(
+                "the level is open in a window, and `{name}` is up to the person there"
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    /// Runs a command for a guest. `who` is in the name of the step.
+    pub fn run_for_guest(
+        &mut self,
+        guest: &mut Guest,
+        name: &str,
+        inputs: &Loose,
+        who: &str,
+    ) -> Result<Loose, Refusal> {
+        if self.is_busy() {
+            return Err(not_now(
+                "the person at the window is in the middle of a step",
+            ));
+        }
+        let desc = Self::table().get(name)?.desc();
+        if guest.readings != self.readings {
+            guest.steps.clear();
+            guest.undone.clear();
+            guest.readings = self.readings;
+        }
+        let chosen = self.session.editor.selection().clone();
+        let (camera, framed) = (self.viewport.camera, self.framed);
+        (self.session.editor).select(guest.chosen.iter().copied());
+        // Nobody can tell the guest to try again when a model is read.
+        self.session.set_patient(true);
+        self.guest = true;
+        let label = format!("{} ({who})", desc.title);
+        let done = match desc.name.as_str() {
+            "level.undo" | "level.redo" => self.steps_of_guest(guest, desc, inputs),
+            _ => {
+                let before = self.session.editor.last_step();
+                let done = self.run_command(name, inputs, Step::once(&label));
+                let last = self.session.editor.last_step();
+                if last != before && desc.effect == Effect::Changes {
+                    guest.steps.insert(last);
+                }
+                done
+            }
+        };
+        guest.changed |= done.is_ok() && matches!(desc.effect, Effect::Changes | Effect::Files);
+        self.guest = false;
+        self.session.set_patient(false);
+        let editor = &mut self.session.editor;
+        guest.chosen = editor.selection().iter().copied().collect();
+        editor.select(chosen);
+        (self.viewport.camera, self.framed) = (camera, framed);
+        self.ctx.request_repaint();
+        done
+    }
+
+    /// Goes back or forth, as far as the steps are those of the guest.
+    fn steps_of_guest(
+        &mut self,
+        guest: &mut Guest,
+        desc: &CommandDesc,
+        inputs: &Loose,
+    ) -> Result<Loose, Refusal> {
+        let back = desc.name == "level.undo";
+        let count = inputs.get("steps").and_then(Loose::number).unwrap_or(1.0);
+        // With one step at a time, all that is wrong with the inputs is said by the command.
+        let mut one = inputs.clone();
+        if let Loose::Map(map) = &mut one
+            && count > 1.0
+            && count <= 1000.0
+        {
+            map.insert("steps".into(), 1.0.into());
+        }
+        let mut went = Vec::new();
+        for _ in 0..(count.clamp(1.0, 1000.0) as u32) {
+            let editor = &self.session.editor;
+            let step = match back {
+                true => Some(editor.last_step()).filter(|step| guest.steps.contains(step)),
+                false => (guest.undone.last().copied())
+                    .filter(|step| editor.undone_step() == Some(*step)),
+            };
+            let label = match back {
+                true => editor.undo_label(),
+                false => editor.redo_label(),
+            };
+            if step.is_none() && label.is_some() {
+                if went.is_empty() {
+                    return Err(not_now(
+                        "that step was made by the person at the window, who alone can take it \
+                         back or do it again",
+                    ));
+                }
+                break;
+            }
+            let done = match self.run_command(&desc.name, &one, Step::default()) {
+                Ok(done) => done,
+                Err(_) if !went.is_empty() => break,
+                Err(problem) => return Err(problem),
+            };
+            went.extend(
+                done.get("steps")
+                    .and_then(Loose::list)
+                    .unwrap_or_default()
+                    .to_vec(),
+            );
+            match step {
+                Some(step) if back => guest.undone.push(step),
+                _ => _ = guest.undone.pop(),
+            }
+        }
+        Ok([("steps", Loose::List(went))].into())
+    }
+
+    /// The level and all other files as they are here, saved or not, for [`Self::follow`].
+    pub fn state(&mut self) -> Result<String, String> {
+        let level = self.session.editor.level().to_text();
+        let level = level.map_err(|e| e.to_string())?;
+        let mut files = BTreeMap::new();
+        for path in self.unsaved() {
+            files.insert(path.clone(), self.content(&path)?);
+        }
+        let all = [
+            ("level".to_owned(), JsonValue::String(level)),
+            ("files".to_owned(), JsonValue::Object(files)),
+        ];
+        to_json_compact(&JsonValue::Object(all.into())).map_err(|e| e.to_string())
+    }
+
+    /// Shows what [`Self::state`] gave in another window. All that was not saved here is gone.
+    pub fn follow(&mut self, state: &str) -> Result<(), String> {
+        let state = parse_json(state).map_err(|e| e.to_string())?;
+        let level = state.get("level").and_then(JsonValue::as_str);
+        let level = LevelDocument::from_text(level.ok_or("there is no level")?);
+        let level = level.map_err(|e| e.to_string())?;
+        let chosen = self.session.editor.selection().clone();
+        self.session.go_on_with(level).map_err(|e| e.to_string())?;
+        self.session.editor.select(chosen);
+        self.forget_files();
+        let files = state.get("files").and_then(JsonValue::as_object);
+        self.begins();
+        let mut done = Ok(());
+        for (path, values) in files.into_iter().flatten() {
+            done = done.and_then(|()| self.set_content(path, "Follow", values));
+        }
+        self.ends(done.is_err());
+        done
+    }
+
+    /// Goes back to what the files say.
+    pub fn read_again(&mut self) -> Result<(), String> {
+        self.forget_files();
+        let done = self.run_command("level.reload", &Loose::None, Step::default());
+        done.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn forget_files(&mut self) {
+        self.beside = Beside::default();
+        self.reloaded();
+    }
+}

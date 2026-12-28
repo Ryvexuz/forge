@@ -1085,6 +1085,11 @@ impl LevelEditor {
         self.current_step()
     }
 
+    /// The number of the step that [`Self::redo`] does again.
+    pub fn undone_step(&self) -> Option<u64> {
+        self.redo.last().map(|step| step.id)
+    }
+
     /// The step that what is done now belongs to.
     pub fn coming_step(&self) -> u64 {
         match self.grouping() {

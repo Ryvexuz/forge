@@ -13,7 +13,9 @@ use game_editor::level_edit::{Drawing, EditError, NewPath};
 use game_editor::session::Session;
 use game_script::debug::Go;
 use game_script::{TOOL_FOLDER, is_tool};
-use reflect::command::{Call, Command, Commands, Effect, Loose, Nothing, Record, Refusal};
+use reflect::command::{
+    Call, Command, CommandDesc, Commands, Effect, Loose, Nothing, Record, Refusal,
+};
 use reflect::reflect;
 use viewport_tools::{Camera, Mode, Side, Space};
 
@@ -97,7 +99,12 @@ impl Desk for LevelScreen {
         self.beside.noted()
     }
 
+    fn may(&self, command: &CommandDesc, inputs: &Loose) -> Result<(), Refusal> {
+        self.guest_may(command, inputs)
+    }
+
     fn reloaded(&mut self) {
+        self.readings += 1;
         self.told = false;
         self.outline.reset();
         self.inspector.reset();
@@ -860,6 +867,11 @@ fn questions(all: &mut Commands<LevelScreen>) {
     let help = "Ends the program, and asks first if changes would be lost.";
     ask("ask.quit", "Quit", help, |screen| {
         screen.next(Next::Leave(Request::Quit))
+    });
+    let help =
+        "Lets agents and scripts outside of this window work on the level in it, or no longer.";
+    ask("ask.share", "Let Agents Work Here", help, |screen| {
+        screen.shares = !screen.shares;
     });
     let help = "Lists all commands, to be found by typing.";
     ask("ask.command", "Find Command", help, |screen| {

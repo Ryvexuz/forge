@@ -161,7 +161,7 @@ fn merge(old: &mut JsonValue, new: JsonValue) {
     };
     let other =
         |tag: &&str| matches!((into.get(*tag), from.get(*tag)), (Some(a), Some(b)) if a != b);
-    if TAGS.iter().any(|tag| other(&tag)) {
+    if TAGS.iter().any(other) {
         *old = new;
         return;
     }
