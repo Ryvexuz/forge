@@ -55,12 +55,40 @@ fn layer_bump(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> 
     }
 }
 
+fn layer_texels(i: i32) -> vec2<f32> {
+    switch i {
+        case 0: { return vec2<f32>(textureDimensions(color_0)); }
+        case 1: { return vec2<f32>(textureDimensions(color_1)); }
+        case 2: { return vec2<f32>(textureDimensions(color_2)); }
+        case 3: { return vec2<f32>(textureDimensions(color_3)); }
+        case 4: { return vec2<f32>(textureDimensions(color_4)); }
+        case 5: { return vec2<f32>(textureDimensions(color_5)); }
+        case 6: { return vec2<f32>(textureDimensions(color_6)); }
+        default: { return vec2<f32>(textureDimensions(color_7)); }
+    }
+}
+
+// `graph_walk_layer` asks for this. It comes from walk.wgsl in the crate `materials`.
+fn layer_high(i: i32, uv: vec2<f32>, level: f32) -> f32 {
+    switch i {
+        case 0: { return textureSampleLevel(color_0, tiled, uv, level).a; }
+        case 1: { return textureSampleLevel(color_1, tiled, uv, level).a; }
+        case 2: { return textureSampleLevel(color_2, tiled, uv, level).a; }
+        case 3: { return textureSampleLevel(color_3, tiled, uv, level).a; }
+        case 4: { return textureSampleLevel(color_4, tiled, uv, level).a; }
+        case 5: { return textureSampleLevel(color_5, tiled, uv, level).a; }
+        case 6: { return textureSampleLevel(color_6, tiled, uv, level).a; }
+        default: { return textureSampleLevel(color_7, tiled, uv, level).a; }
+    }
+}
+
 struct Cover {
     color: vec3<f32>,
     roughness: f32,
     bend: vec3<f32>,        // what the relief adds to the normal
     soft: f32,
     open: f32,
+    shade: f32,             // of the sun, by what stands higher in the layer
     total: f32,
 };
 
@@ -96,9 +124,14 @@ fn add_layer(sum: ptr<function, Cover>, i: i32, uv: vec2<f32>, dx: vec2<f32>, dy
     }
 }
 
+// Dirt lies in the hollows of a layer and in patches, as in the ready-made materials.
+fn dirt_on(layer: LandLayer, height: f32, broad: f32) -> f32 {
+    return smoothstep(0.16, 0.56, 0.5 * (1.0 - height + broad) * layer.dirt.w);
+}
+
 // The same for a surface from pictures, which never repeats. `side` counts the axes.
 fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
-    right_of: vec3<f32>, up_of: vec3<f32>, side: f32, share: f32, broad: f32) {
+    right_of: vec3<f32>, up_of: vec3<f32>, side: f32, share: f32, broad: f32, upright: vec3<f32>) {
     let layer = land.layers[i];
     var right = right_of;
     var up = up_of;
@@ -110,8 +143,26 @@ fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, d
     let uv = vec2<f32>(dot(pos, right), -dot(pos, up)) * whole;
     let across = vec2<f32>(dot(dx, right), -dot(dx, up)) * whole;
     let down = vec2<f32>(dot(dy, right), -dot(dy, up)) * whole;
-    let spots = graph_spots(uv, max(length(across), length(down)), layer.laid.xy,
-        i32(layer.laid.z), side);
+    let grain = max(length(across), length(down));
+    var spots = graph_spots(uv, grain, layer.laid.xy, i32(layer.laid.z), side);
+    var shade = 0.0;
+    // Where another layer begins it gets flat, so that what both show stays in its place.
+    let deep = graph_deep(dx, dy, upright, toward_eye(pos), g.sun_dir.xyz,
+        layer.more.w * g.sun_dir.w * smoothstep(0.3, 0.7, share));
+    if (deep.share > 0.0) {
+        let walk = graph_walk_layer(i, graph_whole(spots), uv, vec2<f32>(dot(deep.view, right), -dot(deep.view, up)) * whole,
+            vec2<f32>(dot(deep.sun, right), -dot(deep.sun, up)) * whole, deep.steps, deep.shaded, layer_texels(i),
+            vec2<f32>(grain, abs(across.x * down.y - across.y * down.x)), layer.laid.xy, i32(layer.laid.z), side);
+        if (layer.laid.z < 0.5) {
+            // On so short a way loose pictures lie as they did.
+            spots.first = spots.first + walk.xy;
+            spots.second = spots.second + walk.xy;
+            spots.third = spots.third + walk.xy;
+        } else {
+            spots = graph_spots(uv + walk.xy, grain, layer.laid.xy, i32(layer.laid.z), side);
+        }
+        shade = (1.0 - walk.w) * deep.share;
+    }
     let wide = across * g.past.y;
     let long = down * g.past.y;
     var color = layer_color(i, spots.first, wide, long) * spots.shares.x;
@@ -130,10 +181,12 @@ fn lay_layer(sum: ptr<function, Cover>, i: i32, pos: vec3<f32>, dx: vec3<f32>, d
     let piece = select(0.5, spots.piece, layer.laid.z > 0.5);
     let n = bump.rg * 2.0 - 1.0039216;
     (*sum).total = (*sum).total + part;
+    (*sum).shade = (*sum).shade + shade * part;
     (*sum).open = (*sum).open + select(1.0, bump.b, known) * part;
-    (*sum).roughness = (*sum).roughness + select(layer.traits.x, bump.a, known) * part;
-    (*sum).color = (*sum).color + layer.tint.rgb * color.rgb
-        * (part * mix(0.86, 1.14, broad) * mix(0.8, 1.2, piece));
+    let dirt = select(0.0, dirt_on(layer, color.a, broad), known);
+    (*sum).roughness = (*sum).roughness + mix(select(layer.traits.x, bump.a, known), 0.95, dirt) * part;
+    let clean = layer.tint.rgb * color.rgb * (mix(0.86, 1.14, broad) * mix(0.8, 1.2, piece));
+    (*sum).color = (*sum).color + mix(clean, layer.dirt.rgb * mix(0.6, 1.3, color.a), dirt) * part;
     (*sum).bend = (*sum).bend + (right * n.x + up * n.y)
         * (part * layer.traits.y * layer.traits.w / sqrt(max(1.0 - dot(n, n), 0.06)));
 }
@@ -178,6 +231,7 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     sum.bend = vec3<f32>(0.0);
     sum.soft = 0.0;
     sum.open = 0.0;
+    sum.shade = 0.0;
     sum.total = 0.0;
     let x_axis = vec3<f32>(1.0, 0.0, 0.0);
     let y_axis = vec3<f32>(0.0, 1.0, 0.0);
@@ -200,13 +254,13 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
             if (sides.y > 0.0) {
                 let up = graph_ahead(upright, i32(layer.laid.z));
                 lay_layer(&sum, i, pos, dx, dy, vec3<f32>(-up.z, 0.0, up.x), up, 1.0,
-                    share * sides.y, broad);
+                    share * sides.y, broad, upright);
             }
             if (sides.x > 0.0) {
-                lay_layer(&sum, i, pos, dx, dy, z_axis, y_axis, 0.0, share * sides.x, broad);
+                lay_layer(&sum, i, pos, dx, dy, z_axis, y_axis, 0.0, share * sides.x, broad, upright);
             }
             if (sides.z > 0.0) {
-                lay_layer(&sum, i, pos, dx, dy, x_axis, y_axis, 2.0, share * sides.z, broad);
+                lay_layer(&sum, i, pos, dx, dy, x_axis, y_axis, 2.0, share * sides.z, broad, upright);
             }
             continue;
         }
@@ -244,7 +298,7 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     b.soft = min(sum.soft * whole, 0.4);
     let left = grass_over(pos);
     b.open = sum.open * whole * left.y;
-    b.sun = left.x;
+    b.sun = left.x * (1.0 - sum.shade * whole);
     b.thin = 0.0;
     let side = select(-1.0, 1.0, front);
     b.face = upright * side;

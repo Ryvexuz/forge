@@ -258,7 +258,7 @@ def main():
     materials = HERE / "materials"
     bring(materials, "gravel", "paving", "soil", "moss", "bricks", "stones", "concrete", "planks", "metal")
     instance(materials, "coping", "concrete", tint=[1.15, 1.08, 0.92], dirt=0.5)
-    instance(materials, "crates", "planks", moves=1, scale=1.2, tint=[1.15, 0.95, 0.75])
+    instance(materials, "crates", "planks", moves=1, scale=1.2, tint=[1.15, 0.95, 0.75], foot=0.35)
     instance(materials, "iron", "metal", scale=0.6, tint=[0.05, 0.055, 0.06], wear=0.6)
     for make in (wall, pier, crate, post, chest, pebble):
         print(f"{make.__name__}: {make().save(HERE / 'models' / f'{make.__name__}.glb')} triangles")

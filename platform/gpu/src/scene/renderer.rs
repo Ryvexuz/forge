@@ -2275,6 +2275,7 @@ impl SceneRenderer {
         globals.clouds = self.clouds.numbers();
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
         globals.air[3] = map_size as f32 / MAP_SIZE as f32;
+        globals.sun_dir[3] = f32::from(u8::from(self.quality.depth));
         if !self.quality.occlusion {
             globals.finish[1] = 0.0;
         }

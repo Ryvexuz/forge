@@ -73,7 +73,7 @@ struct ModelIn {
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
     @location(7) tint: vec4<f32>,       // w: the layers of decals that it takes
-    @location(8) glow: vec4<f32>,       // light, or a plant when w is not zero, see sway.wgsl
+    @location(8) glow: vec4<f32>,       // light, or a plant when w is above zero, see sway.wgsl
 };
 
 struct ModelOut {
@@ -88,7 +88,7 @@ struct ModelOut {
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
     @location(6) @interpolate(flat) glow: vec3<f32>,
-    @location(7) @interpolate(flat) takes: u32,
+    @location(7) @interpolate(flat) takes: u32,     // and above the first eight bits what tells it from others
     // Only nodes ask for these.
     @location(8) local: vec3<f32>,
     @location(9) @interpolate(flat) origin: vec3<f32>,
@@ -121,7 +121,8 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.tint.rgb, in.color.a);
     out.scale = pow(abs(size), 1.0 / 3.0);
     out.glow = select(in.glow.rgb, vec3<f32>(0.0), in.glow.w > 0.0);
-    out.takes = u32(in.tint.a);
+    thing = thing_of(in.glow);
+    out.takes = u32(in.tint.a) | (thing << 8u);
     out.local = in.pos;
     out.origin = base;
     out.tint = in.tint.rgb;
@@ -258,6 +259,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var made: Graph;
     if (has(GRAPH)) {
         sharper = g.shift.w;
+        thing = in.takes >> 8u;
+        depths = g.sun_dir.w;
+        sunward = g.sun_dir.xyz;
         let seen = seen_from(graph_eye(), in.world);
         made = graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
             normalize(in.normal) * side, in.tangent, seen.xyz, seen.w, g.eye.w,
@@ -280,7 +284,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             m.base = base.rgb;
             m.normal = normalize(in.normal);
             m.glow = glow;
-            mark(&m, in.world, dx, dy, m.normal * side, in.takes);
+            mark(&m, in.world, dx, dy, m.normal * side, in.takes & 255u);
             base = vec4<f32>(m.base, base.a);
             glow = m.glow;
         }
@@ -325,7 +329,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     if (!bare) {
         var m = Marked(base.rgb, metal, rough, s.normal, glow);
-        mark(&m, in.world, dx, dy, smooth_normal, in.takes);
+        mark(&m, in.world, dx, dy, smooth_normal, in.takes & 255u);
         base = vec4<f32>(m.base, base.a);
         metal = clamp(m.metalness, 0.0, 1.0);
         rough = clamp(m.roughness, 0.0, 1.0);
@@ -504,7 +508,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
-                turn) * gaps.sun;
+                turn) * (gaps.sun * sunlit);
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {

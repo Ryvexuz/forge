@@ -616,6 +616,9 @@ fn laid_pictures_do_not_repeat() {
         cells: [4.0; 2],
         kind,
         turned: false,
+        dirt: 0.0,
+        dirt_color: [0.0; 3],
+        depth: 0.0,
     };
     let (_, plain) = repeats(None);
     assert!(plain > 0.9, "{plain}");
@@ -642,6 +645,9 @@ fn the_higher_layer_stands_out_and_has_its_own_roughness() {
         cells: [1.0; 2],
         kind: 2,
         turned: false,
+        dirt: 0.0,
+        dirt_color: [0.0; 3],
+        depth: 0.0,
     });
     let layer = |color, data| GroundLayer {
         color: Some(color),
@@ -672,4 +678,44 @@ fn the_higher_layer_stands_out_and_has_its_own_roughness() {
     let (left, right) = (mean(&image, 20..40, 50..78), mean(&image, 88..108, 50..78));
     assert!(left[0] > left[1] * 1.5, "{left:?}");
     assert!(right[1] > right[0] * 1.5, "{right:?}");
+}
+
+#[test]
+fn dirt_lies_in_the_hollows_of_a_layer() {
+    let _gpu = serial();
+    // White stones that are high on the left half and low on the right one.
+    let white = drawn(|_, _| [230, 230, 230, 255]);
+    let high = drawn(|x, _| [255, 255, if x < 32 { 250 } else { 5 }, 255]);
+    let heights = [0.0; 25];
+    let halves = |dirt: f32| {
+        let layers = [GroundLayer {
+            color: Some(&white),
+            data: Some(&high),
+            tile: 8.0,
+            laying: Some(GroundLaying {
+                up: 8.0,
+                cells: [1.0; 2],
+                kind: 2,
+                turned: false,
+                dirt,
+                dirt_color: [0.05, 0.03, 0.02],
+                depth: 0.0,
+            }),
+            ..GroundLayer::default()
+        }];
+        let mut scene = capture(&World::default());
+        let id = scene.renderer_mut().add_ground(&Ground {
+            layers: &layers,
+            ..ground(5, 5, 4.0, &heights)
+        });
+        let ids = [id.unwrap()];
+        let mut frame = Frame::new(overhead(4.0, 4.0, 8.0), uniform(1.0));
+        frame.grounds = &ids;
+        let image = scene.capture(&frame, 128, 128).unwrap();
+        [mean(&image, 20..40, 50..78), mean(&image, 88..108, 50..78)].map(|c| c[1])
+    };
+    let ([left, right], [high, low]) = (halves(0.0), halves(1.0));
+    assert!((left - right).abs() < 4.0, "{left} {right}");
+    assert!(low < right * 0.6, "{low} of {right}");
+    assert!(high > low * 1.3, "{high} {low}");
 }

@@ -14,6 +14,8 @@ mod bounce;
 mod clouds;
 #[path = "scene/decals.rs"]
 mod decals;
+#[path = "scene/deep.rs"]
+mod deep;
 #[path = "scene/eyes.rs"]
 mod eyes;
 #[path = "scene/figures.rs"]

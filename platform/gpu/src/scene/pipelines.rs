@@ -966,7 +966,12 @@ pub(super) fn source(sampling: Sampling, name: &str) -> String {
         Sampling::Four => wgsl!("samples.wgsl"),
         Sampling::One => wgsl!("single.wgsl"),
     };
-    [first, text].concat()
+    // The ground walks through its surfaces as materials of nodes do.
+    let walk = match name {
+        "ground" | "wide ground" => materials::walk("layer", "i: i32, ", "i, ", "layer_high"),
+        _ => String::new(),
+    };
+    [first, text, &walk].concat()
 }
 
 // Depth is reversed: one at the near plane, zero at infinity.
