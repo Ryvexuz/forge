@@ -286,7 +286,8 @@ fn find(pixel: vec2<i32>, limit: vec2<i32>) {
     var face = cross(dx, dy);
     face = face / max(length(face), 1e-12);
     face = face * select(-1.0, 1.0, dot(face, view) > 0.0);
-    let found = probed(p.xyz, face, face, view);
+    var found = probed(p.xyz, face, face, view);
+    found.light = vec4<f32>(mended(found, face, hemisphere(face, 1.0)), found.light.w);
     var lean = found.lean / max(length(found.lean), 1.0);
     var light = found.light;
     let gaps = shaded(pixel, found.free, light.w);

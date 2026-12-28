@@ -457,7 +457,7 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
 | | As close to Cycles as that median, or closer |
 |---|---|
 | Light of the surroundings goes through everything, as in those five | 34 of 44 |
-| With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 35 of 44 |
 
 - The hall of Sponza is where it matters most: 2.1 off with bounced light, and 50 without, as in the other five.
   A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
@@ -466,8 +466,11 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
   sun and the lamps of a level are found exactly there: a court of about the same size is 4 of 255 off paths of light
   when a sun lights it, and 13 when the picture of the sky does. So the sun of a photographed sky should also be the
   sun of the level. Shading of corners takes about a tenth, on top of what probes know of them.
-- With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
-  renderers light with the exact picture of that studio, and probes with 64 rays of it.
+- A probe keeps the light of 36 directions, and between them it blends. Under a studio with small lamps that is up to
+  a tenth off, and other for each way that a face looks, so smooth things of few triangles showed their edges. As the
+  light of the whole sky is known, so is how far that is off, and `mended` takes it back as far as a place has light of
+  the open sky: a ball with nothing around it is 0.1 of 255 off the exact light of a studio where it was 2.6 (`bounce::a_ball_with_nothing_around_it_is_as_the_sky_lights_it`),
+  and six more of these scenes are as close as the median.
 - What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
   highlight that ended in a hard line, and shaded sides that were 15 % too bright.
 

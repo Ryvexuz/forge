@@ -439,6 +439,41 @@ fn a_small_lamp_in_a_photographed_sky_lights_a_room() {
 
 /// Under a roof of one leaf that sends nothing back, all light is what comes through it.
 #[test]
+fn a_ball_with_nothing_around_it_is_as_the_sky_lights_it() {
+    let _gpu = serial();
+    // Few faces, so that each of them would show if the light changed from one to the next.
+    let mut scene = capture(&World {
+        meshes: vec![Mesh::sphere(1.0, 8)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let lamp = unit([0.4, 0.7, 0.5]);
+    scene
+        .renderer_mut()
+        .set_panorama(Some(&studio(lamp, 1.0, 0.15)))
+        .expect("panorama");
+    let mut env = super::models::surrounded(TURN);
+    env.post.occlusion = 0.0;
+    for eye in [[2.0, 1.5, 2.5], [-2.0, 2.0, 2.0], [1.5, -2.0, 2.0]] {
+        let camera = Camera::look_at(eye, [0.0; 3], 0.6);
+        let size = (64, 64);
+        let want = scene
+            .capture(&Frame::new(camera, env), size.0, size.1)
+            .expect("capture");
+        let got = after(&mut scene, &Frame::new(camera, bouncing(env)), 40);
+        let (mut sum, mut most, mut count) = (0.0, 0.0_f32, 0.0);
+        for (a, b) in got.rgba.iter().zip(&want.rgba) {
+            let off = f32::from(*a) - f32::from(*b);
+            (sum, most, count) = (sum + off.abs(), most.max(off.abs()), count + 1.0);
+        }
+        println!("{} on average, {most} at most", sum / count);
+        // The few texels of a probe alone would make it 1.3 to 2.6 off, and up to 13.
+        assert!(sum / count < 0.2 && most < 5.0, "{} {most}", sum / count);
+    }
+}
+
+#[test]
 fn leaves_in_the_sun_light_what_is_below_them() {
     let _gpu = serial();
     let mut scene = capture(&World {
