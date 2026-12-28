@@ -206,7 +206,7 @@ fn cs_again(@builtin(global_invocation_id) id: vec3<u32>) {
 fn kept(pixel: vec2<i32>, limit: vec2<i32>) -> bool {
     let p = place(pixel, limit);
     // What figures keep away moves along with them.
-    if (beyond(p) || figures_at(p.xyz) != 0u) {
+    if (beyond(p) || by_figures(p.xyz)) {
         return false;
     }
     let then = past.before * vec4<f32>(p.xyz - g.eye.xyz, 1.0);

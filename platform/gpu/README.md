@@ -381,7 +381,7 @@ What the others give, and that of a lamp that is about to be overtaken, comes th
 
 In motion the pass for one pixel in four finds the light of every second one, like the fields of a chessboard, and
 the rest takes what the last frame found there, moved to where it is now. That goes for what is still in view, at
-the same distance and not next to a figure that moves; all else is found at once. A lamp that suddenly gives more
+the same distance and out of the reach of figures, which move; all else is found at once. A lamp that suddenly gives more
 or less than a twentieth of the brightest one starts everything anew, as do a cut and a change of quality. What is kept
 came from the pass itself and never from what was kept before, so nothing trails or fades in. A moving picture is on
 average 0.1 of 255 off one that finds all of it, and stills find all of it (`light_that_is_kept_for_a_frame…` in
@@ -471,8 +471,16 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
   light of the whole sky is known, so is how far that is off, and `mended` takes it back as far as a place has light of
   the open sky: a ball with nothing around it is 0.1 of 255 off the exact light of a studio where it was 2.6 (`bounce::a_ball_with_nothing_around_it_is_as_the_sky_lights_it`),
   and six more of these scenes are as close as the median.
+- Relief in a normal map stands on a surface. What it turns to the side has part of that before it, so it gets some of
+  its light from there (`beside`), and where it mirrors something from below that surface, it shows the surface with
+  the surroundings in it once more (`over`). Buttons and joints get dark edges by it, as in Cycles. Of nine scenes with
+  relief seven get closer, one of them by a tenth; boards of balls that are only painted as normals get up to 0.4
+  further away, as Cycles bends those reflections up to the horizon and leaves it at that.
 - What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
   highlight that ended in a hard line, and shaded sides that were 15 % too bright.
+
+With `FORGE_SHADERS=platform/gpu/shaders/scene` every program that draws takes the shaders from that folder when it
+starts, and not those that it was built with, so a change to them shows without a build.
 
 ## What `high` costs, part by part
 
