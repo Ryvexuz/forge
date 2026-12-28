@@ -534,6 +534,24 @@ fn a_level_is_made_from_nothing_and_opened_again() {
         "plant.change",
         [("plant", "Plant1".into()), ("name", "Blades".into())],
     );
+    let place = |radius: f64, plant: &str| {
+        let at = ("at", list([4.0, -8.0]));
+        map([at, ("radius", radius.into()), ("plant", plant.into())])
+    };
+    let two = Loose::List(vec![place(3.0, "Blades"), place(5.0, "Blades")]);
+    bench.run("plant.clear", [("places", two)]);
+    let one = || Loose::List(vec![place(2.5, "Blades")]);
+    bench.run("plant.clear", [("places", one()), ("replace", true.into())]);
+    let read = bench.run("ground.read", NONE);
+    assert_eq!(read.get("clearings").and_then(Loose::number), Some(1.0));
+    let moss = Loose::List(vec![place(1.0, "Moss")]);
+    bench.fails("plant.clear", [("places", moss)], "only Blades");
+    // All of it can go, and comes back with one step.
+    bench.run("ground.remove", NONE);
+    assert!(bench.session.editor.level().terrain.is_none());
+    bench.run("level.undo", NONE);
+    let ground = bench.session.editor.level().terrain.as_ref().unwrap();
+    assert_eq!(ground.clearings[0].radius, 2.5);
     bench.run(
         "world.change",
         [
