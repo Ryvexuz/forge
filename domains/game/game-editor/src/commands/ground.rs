@@ -488,7 +488,7 @@ fn shape<D: Desk>(desk: &mut D, what: Shape) -> Result<Nothing, String> {
 }
 
 /// Plants with other values as what they are now, a model or blades of grass, suits them.
-fn become_of(plant: &Plant, model: Option<String>) -> Plant {
+pub(super) fn become_of(plant: &Plant, model: Option<String>) -> Plant {
     if plant.model.is_some() == model.is_some() {
         return Plant {
             model,
