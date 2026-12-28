@@ -19,7 +19,7 @@ pub(super) struct File {
     views: String,
     count: usize,
     bin: Vec<u8>,
-    attributes: String,
+    pub(super) attributes: String,
     /// Properties of its node, each after a comma.
     pub(super) place: String,
     targets: String,

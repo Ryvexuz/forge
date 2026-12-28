@@ -465,8 +465,8 @@ asset oak model "models/oak.glb"
   bytes 2575904
 
 asset pine model "models/pine.glb"
-  sha256 c25217e462c8662707222092dedb7edd56476751de96298baf6fc33ecf4f6598
-  bytes 1984152
+  sha256 3eb39cfc3473bab4aef5a3f361061aec88e4ddf0f786a2480fadd4c7b14596ec
+  bytes 2128024
 
 asset turf_normal_texture texture "textures/turf_normal.jpg"
   sha256 3283ddd3cc11a5f7f5371b6d95df5da57fbb1f44617447d092feea9fe9877904

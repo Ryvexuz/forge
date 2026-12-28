@@ -14,7 +14,7 @@ use scene::gltf::{GlbAlphaMode, GlbDiffuseTransmission, GlbMaterial, GlbSampler,
 use std::sync::{Arc, OnceLock};
 
 /// Raise this when the same model gets other pictures than before.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Sides that a model is drawn from: around it, and from how far up, in degrees.
 pub(super) const AROUND: usize = 16;
 pub(super) const UP: [f32; 3] = [4.0, 34.0, 66.0];
@@ -39,6 +39,17 @@ pub(super) fn facing(toward: Vec3) -> [Vec3; 3] {
     [right, cross(toward, right), toward]
 }
 
+/// A number above 0 and below 1 that differs from pixel to pixel and from triangle to triangle.
+fn luck(x: usize, y: usize, triangle: usize) -> f32 {
+    let mixed = [x, y, triangle]
+        .into_iter()
+        .fold(0x9e37_79b9_u32, |mixed, v| {
+            let mixed = (mixed ^ v as u32).wrapping_mul(0x85eb_ca6b);
+            mixed ^ (mixed >> 15)
+        });
+    ((mixed >> 9) as f32 + 0.5) / (1 << 23) as f32
+}
+
 /// The side that shows a model best to somebody in this direction.
 pub(super) fn side_for(toward: Vec3) -> usize {
     let turn = toward[0].atan2(toward[2]) / std::f32::consts::TAU;
@@ -52,6 +63,12 @@ pub(super) fn side_for(toward: Vec3) -> usize {
 struct Shrunk(Vec<(usize, usize, Vec<[f32; 4]>)>);
 
 impl Shrunk {
+    /// Whether its texels are smaller than pixels that are so far apart in it.
+    fn is_crowded(&self, across: f32) -> bool {
+        let (width, height, _) = &self.0[0];
+        across * (*width.max(height) as f32) > 1.0
+    }
+
     fn new(picture: &Picture) -> Self {
         let texels = picture.rgba.as_chunks::<4>().0.iter();
         let first = texels.map(|&[r, g, b, a]| {
@@ -373,7 +390,10 @@ impl Model {
             let range =
                 part.geometry.first_index..part.geometry.first_index + part.geometry.indices;
             let indices = &self.indices[range.start as usize..range.end as usize];
-            for triangle in indices.as_chunks::<3>().0 {
+            let leafy = material
+                .diffuse_transmission
+                .is_some_and(|l| l.factor > 0.0);
+            for (number, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
                 let corners = triangle.map(|index| self.corner(part, index));
                 // Pixels to the right and down, and how near it is.
                 let flat = corners.map(|corner| {
@@ -434,6 +454,13 @@ impl Model {
                             GlbAlphaMode::Opaque => 0.0,
                             GlbAlphaMode::Mask => material.alpha_cutoff,
                             GlbAlphaMode::Blend => 0.5,
+                        };
+                        // As in cutout.wgsl: what is smaller than a pixel covers a share of it, and
+                        // must neither grow together nor vanish.
+                        let least = if leafy && picture.is_some_and(|p| p.is_crowded(across)) {
+                            luck(x, y, number)
+                        } else {
+                            least
                         };
                         if own(3) < least {
                             continue;

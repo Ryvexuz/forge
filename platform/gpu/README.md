@@ -25,7 +25,7 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
 2.8 million triangles, needs 9.2 s of processor time for them the first time: its first picture is there after
-20 s, and on later starts after 11 s. Who changes how they are made has to raise `VERSION` in `cuts.rs`.
+20 s, and on later starts after 5 s. Who changes how they are made has to raise `VERSION` in `cuts.rs`.
 
 `cargo run --release --example model_levels MODEL.glb` draws a model with and without them at the distances
 where they take over, and says what they save and how much the pictures differ.
@@ -553,6 +553,12 @@ eight rings around the eye.
 - Leaves of plants painted on flat cards fade when a card is seen within 9 to 16 degrees of its side, where it would
   be a streak. This is for materials that are cut out and let light through, on plants that sway. It costs about
   0.5 ms in the wood.
+- A picture of leaves that shows smaller than it is (materials that are cut out and let light through) covers the share
+  of each pixel that its alpha says, and lets that share of the light through in shadow maps. With a hard edge the
+  needles of a fir grew together near the eye, and were gone far away. Unity's "Preserve Coverage" and Unreal's "Scale
+  Mips for Alpha Coverage" change the pictures instead, which keeps how much there is but not where. Cards behind each
+  other cover different samples, so they add up. The flat pictures of far plants are drawn by the same rule. It costs
+  about 2 ms in the wood on a Radeon 740M. Other cut-outs, such as fences, end where their material says at any size.
 
 `tests/scene/plants.rs` checks how much light it sends back from near and far, and that the ground below keeps the
 share of the light that theory says, within 0.05, `tests/scene/temporal.rs` that it
@@ -839,6 +845,9 @@ pictures of plants, while other programs were compiling):
 |---|---|---|---|
 | Foundry, day | 1.9 s, was 3.0 s | 1.7 s, was 4.1 s | 352 MB, was 548 MB |
 | Wood | 2.1 s, was 5.0 s | 4.7 s, was 7.5 s | 299 MB, was 463 MB |
+
+The street of the Bistro takes 5.0 s and 10 s of processor time, on a quiet computer (three starts within 0.3 s), and
+3.4 GB at most.
 
 The flat pictures that stand in for plants far away (`Model::impostor`) are named after the model that they show, so
 they are only drawn if their compressed form is not there. In the same way the ground names the pictures that it puts

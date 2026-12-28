@@ -436,7 +436,7 @@ def pine(seed, tall):
     t = 0.14
     while t < 0.975:
         reach = tall * 0.2 * (1 - t) ** 0.75 + 0.25
-        count = 7 if t < 0.8 else 5
+        count = 8 if t < 0.8 else 6
         around = rng.uniform(0, 7)
         normals = lambda p: unit((np.asarray(p) - stem(t)) * [1, 0.4, 1] + UP * 0.55 * reach)
         shade = lambda p: np.clip(0.65 + 0.4 * np.linalg.norm((np.asarray(p) - stem(t)) * [1, 0, 1]) / reach, 0.6, 1)
@@ -455,12 +455,13 @@ def pine(seed, tall):
             sprays = [(0.8, 0)] + [((k + 0.6) / pairs * 0.85, side) for k in range(pairs) for side in (-1, 1)]
             for f, side in sprays:
                 # The nearer to the stem, the fewer needles are left.
-                size = min(0.95, own * 0.7) * rng.uniform(0.8, 1.1) * (0.75 + 0.25 * min(f * 2, 1))
+                size = min(1.05, own * 0.75) * rng.uniform(0.8, 1.1) * (0.75 + 0.25 * min(f * 2, 1))
                 way = ahead if side == 0 else turned(ahead, UP, side * rng.uniform(0.75, 1.05))
                 way = unit(way - UP * rng.uniform(0.0, 0.35))
-                flat = turned(unit(np.cross(way, UP)), way, rng.normal(0, 0.3))
-                plant.card(green, on(f), way, flat, size, size * 0.5, normals, shade, 1, 0, True)
-        t += 0.034 + 0.018 * (1 - t)
+                # Tilted, or who stands beside the tree would see nothing but their edges.
+                flat = turned(unit(np.cross(way, UP)), way, rng.choice([-1, 1]) * rng.uniform(0.35, 1.0))
+                plant.card(green, on(f), way, flat, size, size * 0.55, normals, shade, 1, 0, True)
+        t += 0.03 + 0.014 * (1 - t)
     return plant
 
 
