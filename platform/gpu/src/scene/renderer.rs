@@ -52,6 +52,7 @@ use super::{
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
+use foundation::file_bytes::FileBytes;
 use materials::Compiled;
 use picture_blocks::Store;
 use std::collections::BTreeMap;
@@ -1011,6 +1012,9 @@ impl SceneRenderer {
     /// megabytes in each frame, and everything else has them at the next start. Decals are the
     /// exception: they have to be alike, and are small enough to be compressed right away.
     ///
+    /// The store also has the light of skies ([`Self::set_panorama_file`]) and the sizes of decal
+    /// pictures, which any card can take as they are.
+    ///
     /// Pictures stay as they are if their sides are not multiples of 4, if they are small, if they
     /// are to be seen pixel by pixel, and on cards that cannot read compressed ones.
     pub fn compress_pictures(&mut self, store: Option<Arc<Store>>) {
@@ -1289,6 +1293,25 @@ impl SceneRenderer {
             Some(p) => {
                 let loader = self.models.loader();
                 Some(guarded(&self.ctx, || self.blurrer.unroll(loader, p))?)
+            }
+            None => None,
+        };
+        // They hold on to the old one.
+        self.targets = None;
+        Ok(())
+    }
+
+    /// The same as [`Self::set_panorama`] with the picture as its file, see
+    /// [`Panorama::from_file`]. What an earlier start has made of it is taken from the disk, and
+    /// then the file is not even unpacked, see [`Self::compress_pictures`].
+    pub fn set_panorama_file(&mut self, file: Option<&FileBytes>) -> Result<(), GpuError> {
+        self.check()?;
+        self.panorama = match file {
+            Some(file) => {
+                let loader = self.models.loader();
+                let limit = self.ctx.limits.max_texture_dimension_2d;
+                let made = guarded(&self.ctx, || self.blurrer.surround(loader, file, limit))?;
+                Some(made.map_err(GpuError::InvalidInput)?)
             }
             None => None,
         };

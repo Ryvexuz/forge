@@ -65,6 +65,13 @@ impl Regions {
 pub(crate) struct Cache(Mutex<Option<Arc<Regions>>>);
 
 impl NavMesh {
+    /// Works out which parts of the surface hang together, unless that is known. The first random
+    /// point after a change of the surface waits for this otherwise, which on a large one takes
+    /// some milliseconds.
+    pub fn connect(&self, filter: &Filter) {
+        let _ = self.regions(filter);
+    }
+
     pub(crate) fn regions(&self, filter: &Filter) -> Arc<Regions> {
         let mut kept = self
             .regions

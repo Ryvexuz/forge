@@ -16,17 +16,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-struct Folder(PathBuf);
+pub(super) struct Folder(pub(super) PathBuf);
 
 impl Folder {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!("packed-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         Self(path)
     }
 
     /// Has the scene keep its pictures here.
-    fn hold(&self, scene: &mut SceneCapture) -> Arc<Store> {
+    pub(super) fn hold(&self, scene: &mut SceneCapture) -> Arc<Store> {
         let store = Arc::new(Store::new([self.0.clone()]));
         let renderer = scene.renderer_mut();
         renderer.compress_pictures(Some(store.clone()));
