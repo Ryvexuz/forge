@@ -330,6 +330,7 @@ impl Store {
     }
 
     fn go_through(&self) {
+        let mut made = false;
         while let Some(Waiting { job, bytes }) = self.next() {
             match job {
                 Job::Keep(sum, packed) => {
@@ -340,6 +341,7 @@ impl Store {
                     let _ = self.put_file(&other_name(sum), &[&bytes, &check]);
                 }
                 Job::Make(sum, work, done) => {
+                    made = true;
                     if let Some(packed) = work() {
                         let _ = self.put(sum, &packed);
                         done(packed);
@@ -352,6 +354,10 @@ impl Store {
                 }
             }
             lock(&self.later).bytes -= bytes;
+        }
+        if made {
+            // Unpacked pictures leave large gaps, and so do those that a level was just loaded with.
+            foundation::heap::give_back();
         }
     }
 

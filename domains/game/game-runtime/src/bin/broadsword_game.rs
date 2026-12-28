@@ -17,7 +17,6 @@ use live_link::level::PlayableLevel;
 profiler::follow_memory!();
 
 fn main() -> ExitCode {
-    foundation::heap::give_back_large_blocks();
     threads::for_frames();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut smoke_frames: Option<usize> = None;

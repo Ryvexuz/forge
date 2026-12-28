@@ -1,4 +1,4 @@
-//! Alone in its program, because it changes the allocator and looks at all of the memory.
+//! Alone in its program, because it looks at all of the memory.
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 /// Megabytes that the program has in memory.
@@ -10,8 +10,7 @@ fn resident() -> usize {
 }
 
 #[test]
-fn large_blocks_leave_no_gaps_behind() {
-    foundation::heap::give_back_large_blocks();
+fn gaps_between_blocks_go_back_to_the_system() {
     let before = resident();
     let mut small = Vec::new();
     for _ in 0..3 {
@@ -26,7 +25,9 @@ fn large_blocks_leave_no_gaps_behind() {
         assert!(resident() >= before + 100, "all of it is in use");
         drop(large);
     }
+    foundation::heap::give_back();
     let after = resident();
     assert!(after < before + 10, "{before} MB and then {after} MB");
-    assert_eq!(small.len(), 120);
+    let whole = |(n, small): (usize, &Vec<u8>)| small.iter().all(|v| usize::from(*v) == n % 40);
+    assert!(small.iter().enumerate().all(whole));
 }

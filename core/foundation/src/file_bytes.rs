@@ -341,11 +341,11 @@ mod tests {
         let again = file.read().unwrap();
         assert_eq!(**again, *b"one two three");
         assert!(Arc::ptr_eq(&again, &file.read().unwrap()), "both share it");
-        assert_eq!(file.start(3).unwrap(), b"one");
-        assert_eq!(file.start(50).unwrap(), b"one two three");
+        assert_eq!(*file.start(3).unwrap(), *b"one");
+        assert_eq!(*file.start(50).unwrap(), *b"one two three");
         for file in [&file, &FileBytes::from(b"one two three".to_vec())] {
-            assert_eq!(file.read_part(4..7).unwrap(), b"two");
-            assert_eq!(file.read_part(13..13).unwrap(), b"");
+            assert_eq!(*file.read_part(4..7).unwrap(), *b"two");
+            assert_eq!(*file.read_part(13..13).unwrap(), *b"");
             assert!(file.read_part(8..14).is_err());
         }
         assert!(FileBytes::open(&path, 12).is_err(), "it is too large");
