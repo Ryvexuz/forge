@@ -17,10 +17,10 @@ use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use tree::{Node, Span, grow};
+use tree::{DEEPEST, NAMES, Quad, Span, grow, inside_after, surface};
 
 /// Probes along each side of a grid, powers of two, as in probes.wgsl.
 const CELLS: [i32; 3] = [16, 8, 16];
@@ -38,6 +38,8 @@ const REACH: (u32, u32) = (16, 14);
 const LAMPS: usize = 64;
 /// Things that rays may meet, the nearest ones.
 const THINGS: usize = 8192;
+/// Branches that the tree of things may have more than there are things, see [`branches`].
+const BRANCHES: usize = 1024;
 /// Rounds after which nothing more can be learned while nothing changes.
 const STEADY: u16 = 250;
 /// How much of what they knew probes keep when the light on them changes, when something near them
@@ -67,9 +69,9 @@ struct Turn {
 struct Thing {
     rows: Rows,
     tint: Vec3,
-    nodes: u32,
+    root: u32,
     glow: Vec3,
-    triangles: u32,
+    pad: u32,
 }
 
 /// Something that rays may meet.
@@ -344,22 +346,54 @@ struct Before {
     lights: Vec<PointLight>,
     /// Each of them as it was when probes last forgot its light.
     learned: Vec<PointLight>,
+    /// Others that shone, but gave too little to be among them.
+    left_out: Vec<PointLight>,
+    flashes: Vec<Flash>,
     things: Vec<([u32; 20], Span)>,
+}
+
+/// A lamp that goes on and off again and again. Probes cannot follow it, and would never come to rest. They learn
+/// what it gives on the whole, and once more what is left when it has stopped.
+struct Flash {
+    /// As it was when it last changed.
+    lamp: PointLight,
+    /// It got brighter the last time.
+    brighter: bool,
+    /// How many times it has turned from getting brighter to getting darker, and back.
+    turns: u32,
+    /// The frame of the last change.
+    last: u64,
+}
+
+/// After so many turns, none of them later than so many frames, a lamp is a flash.
+const FLASHES: (u32, u64) = (2, 45);
+
+impl Flash {
+    /// Whether this may be the lamp, or the next shot of the same gun.
+    fn is(&self, light: &PointLight) -> bool {
+        let away = sub(self.lamp.position, light.position);
+        let near = 0.3 * self.lamp.range.max(light.range);
+        dot(away, away) <= near * near && bare(&self.lamp) == bare(light)
+    }
 }
 
 /// The part of the light at a place that has to change for probes to forget what they know of it.
 const LITTLE: f32 = 0.2;
 
-/// Whether one is the other, perhaps brighter or darker and a little further on. Flames never stand still.
-fn same(one: &PointLight, other: &PointLight) -> bool {
-    let away = sub(one.position, other.position);
-    let near = 0.1 * one.range.min(other.range);
-    let bare = |light: &PointLight| PointLight {
+/// What a lamp is wherever it stands and however bright it is.
+fn bare(light: &PointLight) -> PointLight {
+    PointLight {
         position: [0.0; 3],
         color: [0.0; 3],
         range: 0.0,
         ..*light
-    };
+    }
+}
+
+/// Whether one is the other, perhaps brighter or darker and a little further on. Flames never stand still.
+fn same(one: &PointLight, other: &PointLight) -> bool {
+    let away = sub(one.position, other.position);
+    let near = 0.1 * one.range.min(other.range);
     bare(one) == bare(other)
         && dot(away, away) <= near * near
         && (one.range - other.range).abs() <= LITTLE * one.range.max(other.range)
@@ -393,12 +427,31 @@ fn reach_of(light: &PointLight) -> Span {
 }
 
 impl Before {
-    /// Tells probes about what is not as it was.
+    /// Whether a lamp that changes much is a flash by now. Remembers the change.
+    fn flashes(&mut self, light: &PointLight, brighter: bool, frame: u64) -> bool {
+        let Some(flash) = self.flashes.iter_mut().find(|flash| flash.is(light)) else {
+            self.flashes.push(Flash {
+                lamp: *light,
+                brighter,
+                turns: 0,
+                last: frame,
+            });
+            return false;
+        };
+        flash.turns += u32::from(flash.brighter != brighter);
+        flash.brighter = brighter;
+        flash.last = frame;
+        // What shoots may be on its way.
+        flash.lamp = *light;
+        flash.turns >= FLASHES.0
+    }
+
+    /// Tells probes about what is not as it was. `lights` are those that rays find, and others that shine.
     fn compare(
         &mut self,
         grids: &mut Grids,
         environment: &Environment,
-        lights: Vec<PointLight>,
+        [lights, left_out]: [Vec<PointLight>; 2],
         things: Vec<([u32; 20], Span)>,
     ) {
         if let Some(before) = &self.environment
@@ -428,45 +481,67 @@ impl Before {
             grids.unsettle_all(if slow { MOST } else { FEW });
         }
         self.environment = Some(*environment);
+        let frame = grids.frame;
+        self.flashes.retain(|flash| {
+            let goes_on = frame - flash.last <= FLASHES.1;
+            if !goes_on && flash.turns >= FLASHES.0 {
+                grids.relight(&flash.lamp, FEW);
+            }
+            goes_on
+        });
         if self.lights != lights {
             // Those that flicker would keep all around them from ever knowing their light. One that fades
             // is much unlike what it was after a while.
             let mut gone = self.learned.clone();
             let mut changes = Vec::with_capacity(lights.len());
+            // Whether each of them is brighter than it was.
+            let mut brighter = Vec::with_capacity(lights.len());
             let known: Vec<_> = (lights.iter())
                 .map(|light| {
                     let known = gone.iter().position(|known| same(known, light));
                     let known = known.map(|i| gone.swap_remove(i));
                     let before = known.map_or([0.0; 3], |known| known.color);
-                    let color = sub(light.color, before).map(f32::abs);
+                    let more = sub(light.color, before);
+                    let color = more.map(f32::abs);
                     changes.push(PointLight { color, ..*light });
+                    brighter.push(more.iter().sum::<f32>() > 0.0);
                     known
                 })
                 .collect();
             changes.extend(&gone);
+            brighter.resize(changes.len(), false);
             // Many small changes at one place are a large one, for those that have their share of it.
             let count = changes.iter().filter(|c| c.color != [0.0; 3]).count();
-            let rounds: Vec<u16> = (changes.iter())
+            let much: Vec<bool> = (changes.iter())
                 .map(|light| {
                     let there = light_around(light, &self.learned);
                     let there = there.max(light_around(light, &lights));
                     let all = light_around(light, &changes);
                     let own = light_around(light, std::slice::from_ref(light));
-                    let is_much = all > LITTLE * there && own * count as f32 >= 0.99 * all;
-                    if is_much { FEW } else { MOST }
+                    all > LITTLE * there && own * count as f32 >= 0.99 * all
                 })
                 .collect();
-            for (i, (light, rounds)) in changes.iter().zip(&rounds).enumerate() {
+            for (i, (light, is_much)) in changes.iter().zip(&much).enumerate() {
+                // One that others have taken the place of is as bright as it was.
+                let others = match known.get(i) {
+                    Some(None) => &self.left_out[..],
+                    Some(Some(_)) => &[],
+                    None => &left_out[..],
+                };
+                let is_new = *is_much
+                    && !others.iter().any(|other| same(other, light))
+                    && !self.flashes(light, brighter[i], frame);
                 let as_before = lights.get(i).is_some_and(|now| self.lights.contains(now));
-                if *rounds == FEW || !as_before {
-                    grids.relight(light, *rounds);
+                if *is_much || !as_before {
+                    grids.relight(light, if is_new { FEW } else { MOST });
                 }
             }
-            self.learned = (lights.iter().zip(known).zip(&rounds))
-                .map(|((light, known), rounds)| known.filter(|_| *rounds == MOST).unwrap_or(*light))
+            self.learned = (lights.iter().zip(known).zip(&much))
+                .map(|((light, known), is_much)| known.filter(|_| !is_much).unwrap_or(*light))
                 .collect();
             self.lights = lights;
         }
+        self.left_out = left_out;
         if self.things != things {
             let names = |list: &[([u32; 20], Span)]| -> HashSet<[u32; 20]> {
                 list.iter().map(|(name, _)| *name).collect()
@@ -482,16 +557,50 @@ impl Before {
     }
 }
 
-/// Where the triangles of one shape are.
+/// Things in the tree of things, each with where it is placed and its box. A long one is there as several
+/// branches of its own tree: a street has fronts and gutters from one end to the other, and a ray would have to go
+/// into all of them. The largest boxes are divided first. Each branch is one of these things and what is in it, as in [`Quad::parts`].
+fn branches(things: &[(&Shape, &Rows, Span)], more: usize) -> Vec<(usize, u32, Span)> {
+    let mut all: Vec<_> = (things.iter().enumerate())
+        .map(|(thing, (.., span))| (thing, 0, *span))
+        .collect();
+    // Numbers that are not negative have the order of their bits.
+    let size = |span: Span| surface(span).max(0.0).to_bits();
+    let mut largest: BinaryHeap<(u32, usize)> = (all.iter().enumerate())
+        .map(|(at, (.., span))| (size(*span), at))
+        .collect();
+    // Each turn takes one away and adds up to four.
+    while all.len() + 3 <= things.len() + more
+        && let Some((_, at)) = largest.pop()
+    {
+        let (thing, inside, _) = all[at];
+        if inside >> 24 > 0 {
+            continue;
+        }
+        let (shape, rows, _) = things[thing];
+        for (i, (inside, span)) in shape.quads[inside as usize].parts().enumerate() {
+            let part = (thing, inside, shape::placed(span, rows));
+            let at = if i == 0 { at } else { all.len() };
+            if i == 0 {
+                all[at] = part;
+            } else {
+                all.push(part);
+            }
+            largest.push((size(part.2), at));
+        }
+    }
+    all
+}
+
+/// Where the boxes and the triangles of one shape begin.
 struct Kept {
     shape: Arc<Shape>,
-    nodes: u32,
-    triangles: u32,
+    from: [u32; 2],
 }
 
 /// The shapes that rays run through, each once however often it is placed.
 struct Pool {
-    nodes: wgpu::Buffer,
+    quads: wgpu::Buffer,
     triangles: wgpu::Buffer,
     /// Taken and all there is of each.
     used: [u64; 2],
@@ -516,36 +625,37 @@ impl Pool {
     fn new(ctx: &GpuContext) -> Self {
         let device = &ctx.device;
         Self {
-            nodes: storage(device, "nodes of shapes", 0),
+            quads: storage(device, "boxes of shapes", 0),
             triangles: storage(device, "triangles of shapes", 0),
             used: [0; 2],
             kept: BTreeMap::new(),
             limit: ctx
                 .limits
                 .max_storage_buffer_binding_size
-                .min(ctx.limits.max_buffer_size),
+                .min(ctx.limits.max_buffer_size)
+                .min(NAMES * size_of::<Quad>() as u64),
         }
     }
 
     fn bytes(shape: &Shape) -> [u64; 2] {
         [
-            size_of_val(&shape.nodes[..]) as u64,
+            size_of_val(&shape.quads[..]) as u64,
             size_of_val(&shape.triangles[..]) as u64,
         ]
     }
 
     fn put(&mut self, queue: &wgpu::Queue, shape: &Arc<Shape>) {
         let size = Self::bytes(shape);
-        queue.write_buffer(&self.nodes, self.used[0], cast_slice(&shape.nodes));
+        let from = [
+            (self.used[0] / size_of::<Quad>() as u64) as u32,
+            (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
+        ];
+        // Among all others they begin elsewhere.
+        let quads: Vec<Quad> = shape.quads.iter().map(|quad| quad.after(from)).collect();
+        queue.write_buffer(&self.quads, self.used[0], cast_slice(&quads));
         queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
-        self.kept.insert(
-            name_of(shape),
-            Kept {
-                shape: shape.clone(),
-                nodes: (self.used[0] / size_of::<Node>() as u64) as u32,
-                triangles: (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
-            },
-        );
+        let shape = shape.clone();
+        self.kept.insert(name_of(&shape), Kept { shape, from });
         self.used = std::array::from_fn(|k| self.used[k] + size[k]);
     }
 
@@ -567,7 +677,7 @@ impl Pool {
             let size = Self::bytes(shape);
             need = std::array::from_fn(|k| need[k] + size[k]);
         }
-        let room = [self.nodes.size(), self.triangles.size()];
+        let room = [self.quads.size(), self.triangles.size()];
         if (0..2).all(|k| need[k] <= room[k]) {
             for shape in missing.into_values() {
                 self.put(&ctx.queue, shape);
@@ -589,7 +699,7 @@ impl Pool {
             }
         }
         let with_more = |size: u64| (size + size / 2).max(1 << 16).min(self.limit) / 256 * 256;
-        self.nodes = storage(&ctx.device, "nodes of shapes", with_more(size[0]));
+        self.quads = storage(&ctx.device, "boxes of shapes", with_more(size[0]));
         self.triangles = storage(&ctx.device, "triangles of shapes", with_more(size[1]));
         for shape in list {
             self.put(&ctx.queue, shape);
@@ -854,7 +964,11 @@ impl Works {
                         layout: Some(&layout),
                         module: &module,
                         entry_point: Some(entry),
-                        compilation_options: Default::default(),
+                        // They write what they read of it, and to clear it takes time.
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            zero_initialize_workgroup_memory: false,
+                            ..Default::default()
+                        },
                         cache: None,
                     })
                 };
@@ -952,31 +1066,33 @@ impl Works {
             .filter(|(away, ..)| *away < far)
             .collect();
         near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
-        let mut left_out = near.len().saturating_sub(THINGS);
+        let mut unmet = near.len().saturating_sub(THINGS);
         near.truncate(THINGS);
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
         let mut renewed = self.pool.fill(ctx, &placed);
-        let mut spans = Vec::with_capacity(near.len());
+        let mut from = Vec::with_capacity(near.len());
+        let mut solid = Vec::with_capacity(near.len());
         let mut rows = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
-            left_out += usize::from(kept.is_none());
+            unmet += usize::from(kept.is_none());
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
                 continue;
             };
-            spans.push(*span);
+            from.push(kept.from);
+            solid.push((&**thing.shape, &thing.transform, *span));
             rows.push(Thing {
                 rows: back,
                 tint: thing.tint,
-                nodes: kept.nodes,
+                root: name_of(thing.shape) as u32,
                 glow: thing.glow,
-                triangles: kept.triangles,
+                pad: 0,
             });
         }
         let names: Vec<([u32; 20], Span)> = (rows.iter())
             .map(|thing| bytemuck::cast(*thing))
-            .zip(spans.iter().copied())
+            .zip(solid.iter().map(|(.., span)| *span))
             .collect();
 
         // Lamps whose light gets to the grids, those first that give the most of it near the eye. A swarm of
@@ -990,13 +1106,14 @@ impl Works {
             bright / (1.0 + gap(light).max(0.0) / SPACING[0]).powi(2)
         };
         let mut lamps: Vec<PointLight> = Vec::new();
+        let mut no_room = Vec::new();
         for some in [lights, glows] {
             let first = lamps.len();
             let shining =
                 |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
             lamps.extend(some.iter().filter(shining));
             lamps[first..].sort_by(|a, b| gives(b).total_cmp(&gives(a)));
-            lamps.truncate(LAMPS);
+            no_room.extend(lamps.drain(LAMPS.min(lamps.len())..));
         }
         let packed: Vec<PackedLight> = lamps
             .iter()
@@ -1011,6 +1128,7 @@ impl Works {
         }
         let same = self.before.things == names;
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
+        let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
         let (turns, sending) = grids.turns(turns);
         self.now = [sending as u32, turns.len() as u32];
@@ -1025,9 +1143,18 @@ impl Works {
             grown
         };
         if !same || renewed {
-            let (nodes, order) = grow(&spans, 1);
-            let sorted: Vec<Thing> = order.iter().map(|i| rows[*i as usize]).collect();
-            renewed |= write(&mut self.top, "tree of things", cast_slice(&nodes));
+            let all = branches(&solid, BRANCHES);
+            let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
+            let (quads, order) = grow(&spans, 1, DEEPEST[1]);
+            let sorted = order.iter().map(|i| {
+                let (thing, inside, _) = all[*i as usize];
+                Thing {
+                    root: inside_after(inside, from[thing]),
+                    ..rows[thing]
+                }
+            });
+            let sorted: Vec<Thing> = sorted.collect();
+            renewed |= write(&mut self.top, "tree of things", cast_slice(&quads));
             renewed |= write(&mut self.things, "things", cast_slice(&sorted));
         }
         ctx.queue.write_buffer(&self.hunt, 0, bytes_of(&hunt));
@@ -1045,7 +1172,7 @@ impl Works {
                 &self.trace_layout,
                 &[
                     self.hunt.as_entire_binding(),
-                    self.pool.nodes.as_entire_binding(),
+                    self.pool.quads.as_entire_binding(),
                     self.pool.triangles.as_entire_binding(),
                     self.top.as_entire_binding(),
                     self.things.as_entire_binding(),
@@ -1078,7 +1205,7 @@ impl Works {
                 [x, y, z, SPACING[i]]
             }),
             bounced: [environment.bounce.max(1e-3), 0.0, 0.0, 0.0],
-            left_out: left_out as u32,
+            left_out: unmet as u32,
         }
     }
 
@@ -1218,7 +1345,12 @@ mod tests {
             };
             let lights = if power > 0.0 { vec![light] } else { Vec::new() };
             let learned = before.learned.clone();
-            before.compare(grids, &Environment::default(), lights, Vec::new());
+            before.compare(
+                grids,
+                &Environment::default(),
+                [lights, Vec::new()],
+                Vec::new(),
+            );
             let least = grids.known.iter().filter(|k| k.cell != NOWHERE);
             let least = least.map(|k| k.rounds).min().unwrap();
             settled(grids, [0.0, 1.5, 0.0], 4);
@@ -1242,6 +1374,63 @@ mod tests {
     }
 
     #[test]
+    fn probes_come_to_rest_next_to_flashes_and_among_too_many_lamps() {
+        let lamp = |x: f32, power: f32| PointLight {
+            position: [x, 1.0, 0.0],
+            color: [power; 3],
+            range: 6.0,
+            ..PointLight::default()
+        };
+        let mut grids = Grids::new();
+        let mut before = Before::default();
+        let environment = Environment::default();
+        settled(&mut grids, [0.0, 1.5, 0.0], 2000);
+        // One frame with these lamps. How many rounds the probes are left with.
+        let mut step = |lights: &[PointLight], left_out: &[PointLight]| {
+            grids.follow([0.0, 1.5, 0.0]);
+            for known in &mut grids.known {
+                known.rounds = STEADY;
+            }
+            let lamps = [lights.to_vec(), left_out.to_vec()];
+            before.compare(&mut grids, &environment, lamps, Vec::new());
+            grids.known.iter().map(|k| k.rounds).min().unwrap()
+        };
+        let room = lamp(-1.0, 1.0);
+        assert_eq!(step(&[room], &[]), FEW);
+        assert_eq!(step(&[room], &[]), STEADY);
+        // A gun that fires at something that moves. The first shots are new, and the others are not.
+        let shots: Vec<u16> = (0..60)
+            .map(|frame: i32| {
+                let shot = lamp(0.02 * frame as f32, 8.0);
+                match frame % 6 {
+                    0 | 1 => step(&[room, shot], &[]),
+                    _ => step(&[room], &[]),
+                }
+            })
+            .collect();
+        assert_eq!([shots[0], shots[2], shots[6]], [FEW, FEW, MOST]);
+        assert!(shots[3..].iter().all(|rounds| *rounds >= MOST));
+        // When it has stopped they learn once more what is left.
+        let after: Vec<u16> = (0..200).map(|_| step(&[room], &[])).collect();
+        assert_eq!(after.iter().filter(|rounds| **rounds == FEW).count(), 1);
+        assert_eq!(
+            after.iter().filter(|rounds| **rounds == STEADY).count(),
+            199
+        );
+        // The next one is new again.
+        assert_eq!(step(&[room, lamp(1.0, 8.0)], &[]), FEW);
+        assert_eq!(step(&[room], &[]), FEW);
+
+        // A spark takes the place of a lamp for a while, which goes on shining.
+        let (far, spark) = (lamp(3.0, 8.0), lamp(-2.0, 0.01));
+        assert_eq!(step(&[room, far], &[]), FEW);
+        assert_eq!(step(&[room, spark], &[far]), MOST);
+        assert_eq!(step(&[room, far], &[]), MOST);
+        // Now it really goes out.
+        assert_eq!(step(&[room], &[]), FEW);
+    }
+
+    #[test]
     fn small_changes_among_lamps_are_little_until_there_are_many() {
         let lamp = |x: f32, power: f32| PointLight {
             position: [x, 1.0, 0.0],
@@ -1255,12 +1444,22 @@ mod tests {
             let mut before = Before::default();
             let environment = Environment::default();
             grids.follow([0.0, 1.5, 0.0]);
-            before.compare(&mut grids, &environment, from.to_vec(), Vec::new());
+            before.compare(
+                &mut grids,
+                &environment,
+                [from.to_vec(), Vec::new()],
+                Vec::new(),
+            );
             grids.known.fill(Known {
                 rounds: STEADY,
                 ..UNKNOWN
             });
-            before.compare(&mut grids, &environment, to.to_vec(), Vec::new());
+            before.compare(
+                &mut grids,
+                &environment,
+                [to.to_vec(), Vec::new()],
+                Vec::new(),
+            );
             let rounds = grids.known.iter().map(|k| k.rounds);
             let least = rounds.clone().min().unwrap();
             (least, rounds.filter(|r| *r == least).count())
@@ -1330,6 +1529,49 @@ mod tests {
         assert!(gone.clone().all(|t| t.weight == 0.0));
         assert_eq!(gone.count(), known);
         assert!(grids.known.iter().all(|k| k.cell == NOWHERE));
+    }
+
+    #[test]
+    fn long_things_are_divided_where_that_helps_most() {
+        let triangle = |x: f32, size: f32| shape::Triangle {
+            a: [x, 0.0, 0.0],
+            color: u32::MAX,
+            b: [x + size, 0.0, 0.0],
+            glow: 0,
+            c: [x, size, 0.3 * size],
+            both: 1,
+        };
+        let street: Vec<_> = (0..400).map(|i| triangle(i as f32, 1.0)).collect();
+        let street = Shape::new(&street).unwrap();
+        let pebble = Shape::new(&[triangle(0.0, 0.1)]).unwrap();
+        let turned = [
+            [0.0, 0.0, 2.0, 5.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0, 0.0],
+        ];
+        let mut placed = vec![(&street, &turned, street.span(&turned))];
+        placed.resize(9, (&pebble, &turned, pebble.span(&turned)));
+        assert_eq!(branches(&placed, 0).len(), 9);
+        let all = branches(&placed, 30);
+        assert_eq!(all.len(), 39);
+        // Each triangle is in one of the branches of its thing, which hold no more than they have to.
+        let mut held = vec![0; 9];
+        for (thing, inside, span) in &all {
+            let mut open = vec![*inside];
+            while let Some(inside) = open.pop() {
+                held[*thing] += inside >> 24;
+                if inside >> 24 == 0 {
+                    let quad = &placed[*thing].0.quads[inside as usize];
+                    open.extend(quad.parts().map(|(inside, _)| inside));
+                }
+            }
+            let long = span[1][2] - span[0][2];
+            assert!(long < 2.0 * 400.0 / 8.0, "{long}");
+        }
+        assert_eq!(held, [400, 1, 1, 1, 1, 1, 1, 1, 1]);
+        // Nothing is left to divide in the end.
+        let whole = branches(&placed, 10_000);
+        assert!(whole.iter().all(|(_, inside, _)| inside >> 24 > 0));
     }
 
     #[test]

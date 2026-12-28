@@ -56,6 +56,11 @@ pub(super) mod feature {
     pub const LEAF: u32 = 512;
     pub const FLAT: u32 = 1024;
     pub const GRAPH: u32 = 2048;
+    pub const METAL_ROUGH: u32 = 4096;
+    pub const OCCLUSION: u32 = 8192;
+    pub const EMISSIVE: u32 = 16384;
+    pub const SPECULAR: u32 = 32768;
+    pub const SPECULAR_COLOR: u32 = 65536;
 }
 
 /// Models further away than so many times their radius are as fine everywhere, and so are those with
@@ -1693,6 +1698,15 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
 
     let leaf = m.diffuse_transmission.filter(|l| l.factor > 0.0);
     need(feature::LEAF, leaf.is_some());
+    let maps = maps_of(m);
+    // What light does to it makes no difference to one without any.
+    let lit = |map: usize| maps[map].is_some() && !m.unlit;
+    need(feature::METAL_ROUGH, lit(1));
+    need(feature::OCCLUSION, lit(3) && m.occlusion_strength > 0.0);
+    let glows = m.emissive_strength > 0.0 && m.emissive_factor.iter().any(|c| *c > 0.0);
+    need(feature::EMISSIVE, maps[4].is_some() && glows);
+    need(feature::SPECULAR, lit(5));
+    need(feature::SPECULAR_COLOR, lit(6));
 
     // An index of zero stands for a mirror, whatever the angle.
     let head_on = if m.ior == 0.0 {
@@ -1755,7 +1769,7 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
             leaf.map_or(0.0, |l| l.factor),
         ),
     ]);
-    for (i, map) in maps_of(m).iter().enumerate() {
+    for (i, map) in maps.iter().enumerate() {
         let t = map.map(|m| m.transform).unwrap_or_default();
         let (s, c) = t.rotation.sin_cos();
         let second = f32::from(u8::from(map.is_some_and(|m| m.tex_coord == 1)));
@@ -1768,6 +1782,7 @@ pub(super) fn pack_finish(m: &GlbMaterial, flat: bool) -> (PackedFinish, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scene::gltf::{GlbTextureInfo, GlbTextureTransform};
 
     #[test]
     fn joined_spheres_hold_both() {
@@ -1792,5 +1807,25 @@ mod tests {
             ..GlbMaterial::default()
         };
         assert_eq!(pack_finish(&glass, false).1, feature::THROUGH);
+        // Only maps that make a difference have to be read.
+        let map = Some(GlbTextureInfo {
+            index: 0,
+            tex_coord: 0,
+            transform: GlbTextureTransform::default(),
+        });
+        let mapped = GlbMaterial {
+            metallic_roughness_texture: map,
+            emissive_texture: map,
+            emissive_factor: [0.0; 3],
+            ..GlbMaterial::default()
+        };
+        assert_eq!(pack_finish(&mapped, false).1, feature::METAL_ROUGH);
+        let lit = GlbMaterial {
+            emissive_factor: [0.5; 3],
+            unlit: true,
+            ..mapped
+        };
+        let features = pack_finish(&lit, false).1;
+        assert_eq!(features, feature::UNLIT | feature::EMISSIVE);
     }
 }
