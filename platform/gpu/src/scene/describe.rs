@@ -731,7 +731,8 @@ pub struct PointLight {
     pub color: [f32; 3],
     /// Fades to nothing here.
     pub range: f32,
-    /// Size of the ball. It shows in highlights and in how soft shadows are.
+    /// Size of the ball. It shows in highlights and in how soft shadows are, and what is closer to it than half as
+    /// much again belongs to the lamp and throws none.
     pub radius: f32,
     pub cone: Option<Cone>,
     pub panel: Option<Panel>,

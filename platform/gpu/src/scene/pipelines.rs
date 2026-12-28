@@ -696,6 +696,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "globals.wgsl",
             "land.wgsl",
             "depth_grid.wgsl",
+            "cast.wgsl",
             "land_depth.wgsl"
         ),
     ),
@@ -704,11 +705,12 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
         wgsl!(
             "globals.wgsl",
             "wide.wgsl",
+            "cast.wgsl",
             "land_depth.wgsl",
             "depth_wide.wgsl"
         ),
     ),
-    ("shadow", wgsl!("shadow.wgsl")),
+    ("shadow", wgsl!("cast.wgsl", "shadow.wgsl")),
     (
         "distance",
         wgsl!(
@@ -780,6 +782,7 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "lens.wgsl",
             "material.wgsl",
             "sway.wgsl",
+            "cast.wgsl",
             "cutout.wgsl"
         ),
     ),
@@ -846,7 +849,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                     "relief.wgsl",
                     "graph.wgsl"
                 ),
-                wgsl!("way.wgsl", "graph_depth.wgsl"),
+                wgsl!("way.wgsl", "cast.wgsl", "graph_depth.wgsl"),
             ]
         };
     }

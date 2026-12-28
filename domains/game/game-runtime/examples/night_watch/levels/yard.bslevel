@@ -514,7 +514,7 @@ prefab post
   node 2 "Lamp"
     parent 1
     position 0 3.16 0
-    light point 11 color 1 0.72 0.4 intensity 36 size 0.3 shadows
+    light point 11 color 1 0.72 0.4 intensity 36 size 0.45 shadows
 
 prefab watchman
   node 1 "Watchman"

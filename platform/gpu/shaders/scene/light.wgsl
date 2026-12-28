@@ -355,7 +355,9 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: 
     }
     // Depth is a - b / distance.
     let far = light.position.w;
-    let near = far * 0.01;
+    // As in light.rs.
+    let glows = select(1.5 * light.size.x, 0.0, light.across.w > 0.5);
+    let near = clamp(glows, far * 0.01, far * 0.5);
     let b = far * near / (far - near);
     let a = far / (far - near);
     let right = normalize(vec3<f32>(m[0].x, m[1].x, m[2].x)
