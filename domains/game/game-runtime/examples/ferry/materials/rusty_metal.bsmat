@@ -1,0 +1,302 @@
+{
+  "format": "material",
+  "nodes": [
+    {
+      "at": [
+        -1500,
+        0
+      ],
+      "id": 1,
+      "kind": "parameter",
+      "set": {
+        "name": "rust"
+      }
+    },
+    {
+      "at": [
+        -1250,
+        132
+      ],
+      "id": 2,
+      "kind": "parameter",
+      "set": {
+        "name": "scale"
+      }
+    },
+    {
+      "at": [
+        -500,
+        0
+      ],
+      "id": 3,
+      "kind": "parameter",
+      "set": {
+        "name": "metal"
+      }
+    },
+    {
+      "at": [
+        -1000,
+        0
+      ],
+      "id": 4,
+      "kind": "parameter",
+      "set": {
+        "name": "rust color"
+      }
+    },
+    {
+      "at": [
+        -1250,
+        0
+      ],
+      "id": 5,
+      "kind": "position",
+      "set": {
+        "in": "model"
+      }
+    },
+    {
+      "at": [
+        -1000,
+        132
+      ],
+      "id": 6,
+      "in": {
+        "position": "5",
+        "scale": "2"
+      },
+      "kind": "noise",
+      "name": "Patches",
+      "set": {
+        "detail": 5,
+        "rough": 0.6,
+        "style": "gradient"
+      }
+    },
+    {
+      "at": [
+        -750,
+        132
+      ],
+      "id": 7,
+      "in": {
+        "position": "5"
+      },
+      "kind": "noise",
+      "name": "Grain",
+      "set": {
+        "detail": 2,
+        "scale": 60,
+        "style": "value"
+      }
+    },
+    {
+      "at": [
+        -1250,
+        264
+      ],
+      "id": 8,
+      "in": {
+        "x": "1"
+      },
+      "kind": "remap",
+      "name": "How High Rust Begins",
+      "set": {
+        "new_high": 0.2,
+        "new_low": 0.75
+      }
+    },
+    {
+      "at": [
+        -1000,
+        336
+      ],
+      "id": 9,
+      "in": {
+        "a": "8"
+      },
+      "kind": "add",
+      "set": {
+        "b": 0.08
+      }
+    },
+    {
+      "at": [
+        -750,
+        312
+      ],
+      "id": 10,
+      "in": {
+        "high": "9",
+        "low": "8",
+        "x": "6"
+      },
+      "kind": "smoothstep",
+      "name": "Where It Is Rusty"
+    },
+    {
+      "at": [
+        -750,
+        0
+      ],
+      "id": 11,
+      "in": {
+        "a": "4"
+      },
+      "kind": "multiply",
+      "name": "Fresh Rust",
+      "set": {
+        "b": 2.2
+      }
+    },
+    {
+      "at": [
+        -500,
+        132
+      ],
+      "id": 12,
+      "in": {
+        "a": "4",
+        "b": "11",
+        "share": "7"
+      },
+      "kind": "mix",
+      "name": "Rust"
+    },
+    {
+      "at": [
+        -250,
+        0
+      ],
+      "id": 13,
+      "in": {
+        "a": "3",
+        "b": "12",
+        "share": "10"
+      },
+      "kind": "mix"
+    },
+    {
+      "at": [
+        -250,
+        156
+      ],
+      "id": 14,
+      "in": {
+        "x": "10"
+      },
+      "kind": "invert"
+    },
+    {
+      "at": [
+        -500,
+        288
+      ],
+      "id": 15,
+      "in": {
+        "x": "7"
+      },
+      "kind": "remap",
+      "set": {
+        "new_high": 0.4,
+        "new_low": 0.25
+      }
+    },
+    {
+      "at": [
+        -250,
+        288
+      ],
+      "id": 16,
+      "in": {
+        "a": "15",
+        "share": "10"
+      },
+      "kind": "mix",
+      "set": {
+        "b": 0.92
+      }
+    },
+    {
+      "at": [
+        -500,
+        444
+      ],
+      "id": 17,
+      "in": {
+        "a": "10",
+        "b": "7"
+      },
+      "kind": "multiply",
+      "name": "Height of the Rust"
+    },
+    {
+      "at": [
+        -250,
+        444
+      ],
+      "id": 18,
+      "in": {
+        "height": "17"
+      },
+      "kind": "bump",
+      "set": {
+        "strength": 0.004
+      }
+    }
+  ],
+  "output": {
+    "in": {
+      "color": "13",
+      "metallic": "14",
+      "normal": "18",
+      "roughness": "16"
+    }
+  },
+  "parameters": [
+    {
+      "about": "How much of it has rusted",
+      "name": "rust",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number",
+      "value": 0.5
+    },
+    {
+      "about": "How many patches a metre has",
+      "name": "scale",
+      "range": [
+        0.1,
+        20
+      ],
+      "type": "number",
+      "value": 2
+    },
+    {
+      "about": "The bare metal",
+      "name": "metal",
+      "type": "color",
+      "value": [
+        0.56,
+        0.57,
+        0.58,
+        1
+      ]
+    },
+    {
+      "about": "Where the rust is thick",
+      "name": "rust color",
+      "type": "color",
+      "value": [
+        0.28,
+        0.09,
+        0.03,
+        1
+      ]
+    }
+  ],
+  "version": 1
+}

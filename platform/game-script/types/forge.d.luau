@@ -402,6 +402,26 @@ declare world: {
 	screen_ray: (x: number, y: number) -> (vector, vector),
 	-- Where a point of the level is in the picture, which may be outside of it. Nil behind the camera.
 	on_screen: (point: vector) -> (number?, number?),
+	-- The sun, the sky and the air, within some seconds, so that a day can go by. What is left out is
+	-- as in the level, and without anything all is. A new level starts with its own.
+	daylight: (
+		light: {
+			-- The way to the sun. In a sky with air the colours of the sky and the light follow from
+			-- how high it stands, and it is night when it is well below the horizon.
+			from: vector?,
+			color: vector?,
+			-- Leave it alone in a sky with air, where a weaker sun makes the evening black.
+			strength: number?,
+			-- The light that the sky itself gives, as `ambient` in the level.
+			sky: number?,
+			-- These two only show in a sky with air.
+			clouds: number?,
+			stars: number?,
+			-- How dense the mist is, in a level that has some.
+			mist: number?,
+		}?,
+		seconds: number?
+	) -> (),
 	-- How the picture is finished, within some seconds. What is left out is as usual, and without
 	-- anything all is. The usual values are 1, 1, 1, 0.05 and 0. A new level starts with them.
 	picture: (

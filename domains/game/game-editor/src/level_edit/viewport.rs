@@ -10,6 +10,7 @@ use foundation::mat::DMat4;
 use foundation::quat::DQuat;
 use foundation::transform::{DTransform, Transform};
 use foundation::vec::DVec3;
+use live_link::level_document::WaterKind;
 use viewport_tools::{
     Camera, Catch, Drag, Gizmo, Handle, Lens, Mode, Region, Shape, Snap, Up, View, into_object,
 };
@@ -655,9 +656,27 @@ impl Viewport {
                     || DAabb3::from_points(&[to_world.cols[3].truncate()]),
                     |bounds| bounds.transform(to_world),
                 );
-                own.union(DAabb3::from_points(&editor.path_points(id)))
+                let own = own.union(DAabb3::from_points(&editor.path_points(id)));
+                let water = editor.water(id);
+                match water.map(|water| &water.kind) {
+                    Some(WaterKind::Lake(size)) => {
+                        let [x, z] = size.map(|side| f64::from(side) * 0.5);
+                        let lake = DVec3::new(x, 0.0, z);
+                        own.union(DAabb3::from_points(&[-lake, lake]).transform(to_world))
+                    }
+                    _ => own,
+                }
             })
             .fold(DAabb3::EMPTY, DAabb3::union);
+        // The ground goes with the whole level.
+        let all = match &editor.level().terrain {
+            Some(ground) if chosen.is_empty() => {
+                let half = f64::from(ground.size) * 0.5;
+                let corner = DVec3::new(half, 0.0, half);
+                all.union(DAabb3::from_points(&[-corner, corner]))
+            }
+            _ => all,
+        };
         if all.is_empty() || !all.is_finite() {
             return false;
         }

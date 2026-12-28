@@ -26,6 +26,7 @@ material-screen = { path = "../material-screen" }
 materials = { path = "../../../platform/materials" }
 menu-screen = { path = "../menu-screen" }
 mind-screen = { path = "../mind-screen" }
+model-import = { path = "../../../platform/model-import" }
 minds = { path = "../../../platform/minds" }
 preview-stage = { path = "../preview-stage" }
 project-screen = { path = "../project-screen" }

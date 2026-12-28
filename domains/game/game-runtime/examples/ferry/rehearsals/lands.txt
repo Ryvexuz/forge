@@ -1,0 +1,30 @@
+# Lights the five lamps, from the road down to the jetty, and the ferry comes.
+# Whoever knows the way has it done long before it is dark.
+until 60 open title
+expect heard wind
+press "Begin"
+until 60 closed title
+wait 30
+go Walker 6 38.4 by camera
+tap e
+expect heard match
+until 30 Evening lit = 1
+go Walker -3.6 24.4 by camera
+tap e
+until 60 Evening lit = 2
+go Walker 7.2 21.6 by camera
+tap e
+until 60 Evening lit = 3
+go Walker 1.8 14 by camera
+tap e
+until 60 Evening lit = 4
+go Walker 0 6 by camera
+go Walker 0.6 -16.6 by camera
+tap e
+until 60 Evening lit = 5
+expect heard horn
+wait 300
+aim 3 1 -45
+until 4000 Evening phase = over
+until 300 open end
+expect reads landed

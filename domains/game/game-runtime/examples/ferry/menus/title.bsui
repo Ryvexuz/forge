@@ -1,0 +1,135 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "button": {
+      "background": "#ffffff0f",
+      "color": "#fff1d6",
+      "focused": {
+        "background": "#ffc56a3d"
+      },
+      "hover": {
+        "background": "#ffc56a33"
+      },
+      "padding": [
+        26,
+        14
+      ],
+      "pressed": {
+        "scale": 0.98
+      },
+      "radius": 4,
+      "text_size": 27,
+      "transition": 0.14,
+      "weight": 600
+    },
+    "head": {
+      "color": "#fff1d6",
+      "text_size": 58,
+      "weight": 700
+    },
+    "sheet": {
+      "background": "#141a1ee6",
+      "border": 1,
+      "border_color": "#ffe2b01f",
+      "gap": 18,
+      "padding": [
+        56,
+        44
+      ],
+      "radius": 6,
+      "shadow": [
+        "#00000080",
+        40,
+        0,
+        12
+      ]
+    },
+    "text": {
+      "color": "#cfd3cc",
+      "text_size": 25
+    }
+  },
+  "modal": true,
+  "root": {
+    "align": "start",
+    "children": [
+      {
+        "children": [
+          {
+            "kind": "label",
+            "look": "head",
+            "name": "head",
+            "text": "The Last Ferry"
+          },
+          {
+            "kind": "label",
+            "look": "text",
+            "name": "text",
+            "text": "It is getting dark, and one more ferry is due. It only lands where it sees the five lamps of the shore. Light them all."
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "look": "text",
+                "name": "k1",
+                "text": "W A S D  walk        Shift  run"
+              },
+              {
+                "kind": "label",
+                "look": "text",
+                "name": "k2",
+                "text": "E  light a lamp      Esc  pause"
+              }
+            ],
+            "gap": 6,
+            "kind": "column",
+            "name": "keys"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Begin"
+              }
+            ],
+            "kind": "button",
+            "look": "button",
+            "name": "begin"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Quit"
+              }
+            ],
+            "kind": "button",
+            "look": "button",
+            "name": "quit"
+          }
+        ],
+        "enter": {
+          "offset": [
+            0,
+            24
+          ],
+          "opacity": 0
+        },
+        "kind": "column",
+        "look": "sheet",
+        "name": "sheet",
+        "transition": 0.35,
+        "width": 600
+      }
+    ],
+    "justify": "end",
+    "kind": "column",
+    "name": "screen",
+    "padding": [
+      70,
+      70
+    ]
+  },
+  "version": 1
+}

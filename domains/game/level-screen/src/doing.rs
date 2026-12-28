@@ -23,7 +23,7 @@ use crate::{
     DEBUGGER, Editor, FILES, GROUND, LevelScreen, MESSAGES, NewFile, Next, OBJECTS, PROPERTIES,
     Question, Request, SEARCH, arrangement, bank_of_selection, beside, cutscene,
     decal_of_selection, effect_of_selection, graphs, material_of_selection, script_of_selection,
-    thinking,
+    settings, thinking,
 };
 
 impl Desk for LevelScreen {
@@ -55,8 +55,7 @@ impl Desk for LevelScreen {
     }
 
     fn made_file(&mut self, path: &str) {
-        let ctx = self.ctx.clone();
-        self.files.rescan(&ctx, self.session.root());
+        self.files_changed();
         self.open_file(path);
     }
 
@@ -88,6 +87,9 @@ impl Desk for LevelScreen {
 
     fn ends(&mut self, failed: bool) {
         self.beside.ends(failed);
+        if failed {
+            self.files_changed();
+        }
         self.close_unused();
     }
 
@@ -99,8 +101,9 @@ impl Desk for LevelScreen {
         self.beside.noted()
     }
 
-    fn may(&self, command: &CommandDesc, inputs: &Loose) -> Result<(), Refusal> {
-        self.guest_may(command, inputs)
+    fn may(&self, command: &CommandDesc, _: &Loose) -> Result<(), Refusal> {
+        self.waits_for_script(command)?;
+        self.guest_may(command)
     }
 
     fn reloaded(&mut self) {
@@ -161,14 +164,15 @@ reflect! {
 }
 
 reflect! {
-    pub enum Shown { Grid, Colliders, Effects, Navigation, BreakLines, Flat }
+    pub enum Shown { Grid, Marks, Colliders, Effects, Navigation, BreakLines, Flat }
 }
 
 reflect! {
     #[reflect(version = 1)]
     pub struct Show {
-        #[reflect(help = "`colliders` are all shapes for physics, `effects` move, `flat` is \
-                          without perspective.")]
+        #[reflect(help = "`marks` are the icons and lines of lamps, sounds and the like, \
+                          `colliders` all shapes for physics, `effects` move, `flat` is without \
+                          perspective.")]
         what: Shown,
         #[reflect(help = "Without it, the other way around.")]
         on: Option<bool>
@@ -197,7 +201,9 @@ reflect! {
 }
 
 reflect! {
-    pub enum Window { Objects, Files, Properties, Ground, Messages, Debugger, Texts }
+    pub enum Window {
+        Objects, Files, Properties, Ground, Messages, Debugger, Texts, Controls, Network
+    }
 }
 
 reflect! {
@@ -218,7 +224,15 @@ reflect! {
     pub struct Create {
         kind: Kind,
         #[reflect(help = "A new file in the project, with the ending of its kind or without one.")]
-        path: String
+        path: String,
+        #[reflect(help = "Of a material: one of the ready-made ones, such as `planks`, `plaster`, \
+                          `stones` or `roof`. Its pictures and sounds come along. Of a menu: \
+                          `Main Menu`, `Pause Menu`, `Settings`, `Display` or `Conversation`. Any \
+                          other name lists them all.")]
+        ready: Option<String>,
+        #[reflect(help = "Of a material: another one of the project. The new one is like it, but \
+                          with values of its own.")]
+        of: Option<String>
     }
 }
 
@@ -419,7 +433,7 @@ fn new_path(session: &Session, path: &str, ending: &str) -> Result<String, Strin
 }
 
 /// The folder for a new file, if it is not there yet.
-fn make_folder(session: &Session, path: &str) -> Result<(), String> {
+pub(crate) fn make_folder(session: &Session, path: &str) -> Result<(), String> {
     let file = in_project(session, path)?;
     let folder = file.parent().unwrap_or(&file);
     std::fs::create_dir_all(folder).map_err(|e| format!("`{path}` cannot be made: {e}"))
@@ -431,6 +445,7 @@ fn add(all: &mut Commands<LevelScreen>) {
     files(all);
     games(all);
     questions(all);
+    crate::project::add(all);
 }
 
 fn tools(all: &mut Commands<LevelScreen>) {
@@ -528,6 +543,7 @@ fn views(all: &mut Commands<LevelScreen>) {
         |screen, what: Show| {
             let on = match what.what {
                 Shown::Grid => &mut screen.view.grid,
+                Shown::Marks => &mut screen.view.marks,
                 Shown::Colliders => &mut screen.view.all_colliders,
                 Shown::Effects => &mut screen.burning.moves,
                 Shown::Navigation => &mut screen.view.navigation.on,
@@ -594,6 +610,11 @@ fn views(all: &mut Commands<LevelScreen>) {
                 Window::Messages => MESSAGES,
                 Window::Debugger => DEBUGGER,
                 Window::Texts => return screen.open_file(words_screen::FOLDER),
+                Window::Controls | Window::Network => {
+                    let [input, network] = settings::paths(&screen.session);
+                    let controls = what.panel == Window::Controls;
+                    return screen.open_file(if controls { &input } else { &network });
+                }
             });
         },
     ));
@@ -632,10 +653,7 @@ fn files(all: &mut Commands<LevelScreen>) {
     all.add(plain(
         ("file.look_for_new", "Look for New Files", help),
         Shows,
-        |screen| {
-            let ctx = screen.ctx.clone();
-            screen.files.rescan(&ctx, screen.session.root());
-        },
+        LevelScreen::files_changed,
     ));
     let help = "Takes back what was last moved, renamed or removed among the files.";
     all.add(plain(
@@ -651,8 +669,8 @@ fn files(all: &mut Commands<LevelScreen>) {
     };
     all.add(Command::new("file.open", "Open File", help, Shows, open));
     let help = "Writes changed files with an editor of their own: cutscenes, materials, effects, \
-                menus, minds, animation graphs, sound banks, decals, texts and scripts. `level.save` \
-                writes the level.";
+                menus, minds, animation graphs, sound banks, decals, texts, scripts and settings. \
+                `level.save` writes the level.";
     let save = |screen: &mut LevelScreen, what: Save| {
         let paths = match what.path {
             Some(path) => vec![screen.file_at(&path)?],
@@ -731,10 +749,29 @@ fn files(all: &mut Commands<LevelScreen>) {
             return Err(format!("a tool script is in the folder `{TOOL_FOLDER}`"));
         }
         make_folder(&screen.session, &path)?;
-        (new.create)(screen.session.root(), &path)?;
-        screen.beside.made(Kind::of(&new), &path);
-        let ctx = screen.ctx.clone();
-        screen.files.rescan(&ctx, screen.session.root());
+        let root = screen.session.root();
+        match (what.kind, what.ready, what.of) {
+            (_, None, None) => (new.create)(root, &path)?,
+            (Kind::Material, Some(ready), None) => {
+                material_screen::create_ready(root, &path, &ready)?
+            }
+            (Kind::Material, None, Some(of)) => {
+                in_project(&screen.session, &of)?;
+                material_screen::create_instance(root, &path, &of)?;
+            }
+            (Kind::Material, ..) => {
+                return Err("`ready` and `of` do not go together".to_owned());
+            }
+            (Kind::Menu, Some(ready), None) => menu_screen::create_ready(root, &path, &ready)?,
+            _ => {
+                return Err(
+                    "only a material has `of`, and only a material or a menu has `ready`"
+                        .to_owned(),
+                );
+            }
+        }
+        (screen.beside).made(&screen.session, Kind::of(&new), &path);
+        screen.files_changed();
         Ok(Path { path })
     };
     all.add(Command::new(
@@ -750,9 +787,8 @@ fn files(all: &mut Commands<LevelScreen>) {
         let path = new_path(&screen.session, &what.path, graph_screen::ENDING)?;
         make_folder(&screen.session, &path)?;
         graphs::create(&mut screen.session, &path)?;
-        screen.beside.made(Kind::of(&crate::NEW_GRAPH), &path);
-        let ctx = screen.ctx.clone();
-        screen.files.rescan(&ctx, screen.session.root());
+        (screen.beside).made(&screen.session, Kind::of(&crate::NEW_GRAPH), &path);
+        screen.files_changed();
         Ok(Path { path })
     };
     let graph = Command::new(
@@ -866,6 +902,10 @@ fn questions(all: &mut Commands<LevelScreen>) {
     ask("ask.open", "Open", "Asks for another level.", |screen| {
         screen.request = Some(Request::Choose);
     });
+    let help = "Asks for a folder, and writes the game into a new one there.";
+    ask("ask.export", "Export Game", help, |screen| {
+        screen.request = Some(Request::ExportTo);
+    });
     let help = "Closes the level, and asks first if changes would be lost.";
     ask("ask.close", "Close Level", help, |screen| {
         screen.next(Next::Leave(Request::Close));
@@ -949,7 +989,7 @@ fn questions(all: &mut Commands<LevelScreen>) {
 
 impl LevelScreen {
     /// The path of a file with an editor of its own. The texts are one file.
-    fn file_at(&self, path: &str) -> Result<String, String> {
+    pub(crate) fn file_at(&self, path: &str) -> Result<String, String> {
         in_project(&self.session, path)?;
         Ok(crate::texts::opened_as(path).to_owned())
     }

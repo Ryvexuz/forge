@@ -1,0 +1,38 @@
+--!strict
+-- The flame in a lamp. It is dark until somebody lights it.
+local settings = parameters({ intensity = 19 })
+local state = persist({ lit = false, burns = 0, time = 0 })
+local WARM = vector.create(1, 0.6, 0.26)
+
+local function show()
+	-- No two lamps flicker alike.
+	local shake = 0.94 + 0.09 * math.noise(state.time * 2.6, entity.id * 7.3) + 0.05 * math.noise(state.time * 9, entity.id * 3.1)
+	local bright = state.burns * shake
+	entity:set_light({ on = state.lit, intensity = settings.intensity * bright })
+	local lamp = entity.parent
+	if lamp then
+		lamp:set_glow(WARM * (9 * bright), { material = "lamp" })
+	end
+end
+
+function start()
+	show()
+end
+
+function on_event(name: string)
+	if name == "light" and not state.lit then
+		state.lit = true
+		entity:set("lit", true)
+		audio.play("match", { at = entity.position })
+		world.broadcast("lamp_lit")
+		show()
+	end
+end
+
+function fixed_update(dt: number)
+	if state.lit then
+		state.time += dt
+		state.burns = math.min(1, state.burns + dt / 1.4)
+		show()
+	end
+end

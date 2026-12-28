@@ -1,0 +1,31 @@
+# The last ferry
+
+It is getting dark over the lake, and one more ferry is due. It only lands where it sees the five lamps of the shore.
+Somebody has to light them all.
+
+    broadsword-game --level levels/landing.bslevel
+
+W, A, S and D or the left stick walk, Shift runs, the mouse or the right stick turns the view, E lights a lamp, and
+Escape pauses. Whoever comes near the old keeper gets a word of advice.
+
+The level shows [an evening that a script makes](scripts/evening.luau) with `world.daylight`, a keeper who
+[goes round by himself](minds/keeper.bsmind), a ferry that rides along a path, and menus made of parts.
+
+## Made by an agent
+
+Nobody has edited a file of this level by hand, or used a window. A program did all of it through the commands of
+`forge-studio --agent`, and looked at it through its own camera. What it did is kept in [tools](tools), in a tidy form.
+In an empty folder these make the level again, in the order of their numbers:
+
+    forge-studio --agent --from <folders with the scans, plants, people and sounds> levels/landing.bslevel
+
+The first names the folders. The scripts, menus and graphs of the game went in with `content.put`.
+[sources/make_sounds.py](sources/make_sounds.py) makes the sounds that no other example had, outside of Studio.
+
+## Rehearsals
+
+    broadsword-game --level levels/landing.bslevel --rehearse rehearsals/lands.txt
+
+`lands.txt` lights all lamps, `goes_by.txt` only one and begins anew, `keeper.txt` looks at the keeper and the pause.
+
+Where models, pictures and sounds come from is in [ASSETS.md](ASSETS.md).

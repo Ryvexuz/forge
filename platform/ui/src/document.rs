@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 
@@ -17,6 +18,13 @@ use crate::{Context, Edit, Frame, Margin, Palette, RichText, Ui};
 
 /// More steps than this are forgotten, the oldest first.
 const STEPS: usize = 500;
+
+/// A larger number with each call, for steps. No two steps of any files have the same, also if a
+/// file was closed and opened again.
+pub fn next_step() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A kind of file: what an editor works on, and how that is written.
 pub trait Format {
@@ -80,6 +88,12 @@ pub trait Contents {
     /// Gives up all steps since then as if they had never been.
     fn back_to(&mut self, mark: u64);
 
+    /// The number of the step that would be undone now. No other file has a step with it.
+    fn last_step(&self) -> Option<u64>;
+
+    /// The number of the step that would be done again now.
+    fn undone_step(&self) -> Option<u64>;
+
     /// Reads the file again if another program changed it and nothing here would be lost.
     fn follow(&mut self) -> Result<(), String>;
 
@@ -125,6 +139,14 @@ impl<F: Format> Contents for Document<F> {
         if self.before.0 > mark {
             self.redo = std::mem::take(&mut self.before.1);
         }
+    }
+
+    fn last_step(&self) -> Option<u64> {
+        self.undo.last().map(|step| step.token)
+    }
+
+    fn undone_step(&self) -> Option<u64> {
+        self.redo.last().map(|step| step.token)
     }
 
     fn follow(&mut self) -> Result<(), String> {
@@ -235,7 +257,7 @@ impl<F: Format> Document<F> {
 
     /// Begin something that becomes one step, such as a drag.
     pub fn token(&mut self) -> u64 {
-        self.last += 1;
+        self.last = next_step();
         self.last
     }
 
@@ -526,13 +548,13 @@ fn read<F: Format>(file: &Path) -> Result<(String, F::Content), String> {
 }
 
 /// Writes all of the file or nothing.
-pub fn write(file: &Path, text: &str) -> Result<(), String> {
+pub fn write(file: &Path, content: impl AsRef<[u8]>) -> Result<(), String> {
     let mut staged = file.as_os_str().to_owned();
     staged.push(format!(".{}.tmp", std::process::id()));
     let staged = Path::new(&staged);
     let written = fs::File::create(staged)
         .and_then(|mut out| {
-            out.write_all(text.as_bytes())?;
+            out.write_all(content.as_ref())?;
             out.sync_all()
         })
         .and_then(|()| fs::rename(staged, file));

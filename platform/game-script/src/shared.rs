@@ -15,7 +15,7 @@ use crate::host::{EntityId, GameHost, ScriptBinding};
 use crate::interface::Screens;
 use crate::net::{Allowance, Call, NetDeclaration, PlayerId, Side};
 use crate::runtime::Event;
-use crate::value::ScriptValue;
+use crate::value::{MAX_ITEMS, ScriptValue};
 
 /// Due times are compared in microseconds, so that sums of many small steps still hit whole seconds
 /// and timers for the same moment keep the order they were made in.
@@ -26,6 +26,11 @@ fn microseconds(seconds: f64) -> u64 {
 
 /// Reading the clock costs more than a safepoint, so it is read once per this many.
 const CLOCK_INTERVAL: u32 = 64;
+/// Work units, a power of two, between two chances for a program to do something else.
+const REST_INTERVAL: u32 = 1024;
+
+/// Whether the script may go on, see [`crate::ToolHost::rest`].
+type Rest = dyn Fn() -> bool;
 
 /// What one script may use before it is stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +45,23 @@ pub struct ScriptLimits {
     /// Last resort against calls that spend long inside a single unit. It is measured on the
     /// clock, so it must be far above anything a healthy script needs.
     pub max_call_time: Duration,
+    /// Values that leave the interpreter in one piece, such as an event or the inputs of a command,
+    /// with those in tables inside of it.
+    pub values_at_once: usize,
+}
+
+impl ScriptLimits {
+    /// For scripts of tools, which make a whole level in one go while somebody can stop them. The
+    /// heights of the finest small ground, 1025 points along each side, are a little less than what
+    /// they may hand over at once. Scripts of a game never get these.
+    pub fn tools() -> Self {
+        Self {
+            memory_per_script: 96 * 1024 * 1024,
+            work_per_step: 20_000_000,
+            values_at_once: 1_100_000,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ScriptLimits {
@@ -48,6 +70,7 @@ impl Default for ScriptLimits {
             memory_per_script: 16 * 1024 * 1024,
             work_per_step: 200_000,
             max_call_time: Duration::from_secs(2),
+            values_at_once: MAX_ITEMS,
         }
     }
 }
@@ -176,6 +199,7 @@ impl Timers {
 pub(crate) struct Shared {
     pub limits: ScriptLimits,
     host: Cell<Option<NonNull<dyn GameHost>>>,
+    rest: Cell<Option<NonNull<Rest>>>,
     pub phase: Cell<Phase>,
     /// Whose hook is running.
     pub entity: Cell<EntityId>,
@@ -229,6 +253,7 @@ impl Shared {
         Self {
             limits,
             host: Cell::new(None),
+            rest: Cell::new(None),
             phase: Cell::new(Phase::Load),
             entity: Cell::new(0),
             script: RefCell::new(Rc::from("")),
@@ -281,6 +306,26 @@ impl Shared {
         };
         let _take_back = TakeBack(&self.host);
         self.host.set(Some(pointer));
+        run()
+    }
+
+    /// Asks `rest` again and again while `run` runs, also from within long work of the interpreter.
+    pub fn resting<R>(&self, rest: &dyn Fn() -> bool, run: impl FnOnce() -> R) -> R {
+        /// Takes the pointer back even if `run` panics.
+        struct TakeBack<'a>(&'a Cell<Option<NonNull<Rest>>>);
+        impl Drop for TakeBack<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        let pointer: NonNull<dyn Fn() -> bool + '_> = NonNull::from(rest);
+        // SAFETY: Only the lifetime changes. `TakeBack` clears the slot before this function
+        // returns or unwinds, so the pointer is never used after the borrow of `rest` ends.
+        let pointer = unsafe {
+            std::mem::transmute::<NonNull<dyn Fn() -> bool + '_>, NonNull<Rest>>(pointer)
+        };
+        let _take_back = TakeBack(&self.rest);
+        self.rest.set(Some(pointer));
         run()
     }
 
@@ -383,8 +428,22 @@ impl Shared {
 
     /// Counts work and stops the script once it has done too much.
     pub fn charge(&self, lua: &Lua, units: u32) -> mlua::Result<()> {
-        let work = self.work.get().saturating_add(units);
+        let before = self.work.get();
+        let work = before.saturating_add(units);
         self.work.set(work);
+        if work / REST_INTERVAL != before / REST_INTERVAL
+            && let Some(rest) = self.rest.get()
+        {
+            // SAFETY: `resting` stored a pointer to something that is still borrowed there, and
+            // only shared references to it are ever made.
+            if !unsafe { rest.as_ref() }() {
+                // Whatever it catches, nothing works from now on.
+                self.work.set(u32::MAX);
+                return Err(self.stop(lua, FaultKind::Stopped));
+            }
+            // It has just shown that it is not stuck.
+            self.call_started.set(Instant::now());
+        }
         if work > self.limits.work_per_step {
             return Err(self.stop(lua, FaultKind::Budget));
         }
@@ -398,6 +457,7 @@ impl Shared {
                 self.limits.work_per_step
             ),
             FaultKind::Memory => self.memory_message(),
+            FaultKind::Stopped => "the script was stopped".to_owned(),
             _ => format!("one call ran longer than {:?}", self.limits.max_call_time),
         };
         // The traceback says where. Without memory for it the message alone has to do.

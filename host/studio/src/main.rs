@@ -1,7 +1,7 @@
 //! ```text
 //! forge-studio [level or project folder]
-//! forge-studio --script [--apart] SCRIPT LEVEL [words for the script…]
-//! forge-studio --agent [--look-only] [--apart] LEVEL
+//! forge-studio --script [--apart] [--from FOLDER]… [--to FOLDER] SCRIPT LEVEL [words for the script…]
+//! forge-studio --agent [--look-only] [--apart] [--from FOLDER]… [--to FOLDER] LEVEL
 //! ```
 //!
 //! The last two open no window. The first of them runs a script that works on the level with the
@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_api::mcp_server::Server;
+use level_screen::Outside;
 use reflect::command::Loose;
 use studio::agents::Agent;
 use studio::files::system_dialogs;
@@ -59,8 +60,13 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "usage: forge-studio [level or project folder]
-       forge-studio --script [--apart] SCRIPT LEVEL [words for the script…]
-       forge-studio --agent [--look-only] [--apart] LEVEL";
+       forge-studio --script [options] SCRIPT LEVEL [words for the script…]
+       forge-studio --agent [--look-only] [options] LEVEL
+
+options for both:
+  --apart        works on a copy, even if a window has the level open
+  --from FOLDER  files can be brought into the project from there; can be there more than once
+  --to FOLDER    exported games are written there";
 
 fn without_window(done: Result<(), String>) -> ExitCode {
     match done {
@@ -81,22 +87,66 @@ fn option(arguments: &mut Vec<OsString>, name: &str) -> bool {
     there
 }
 
-fn open(level: &OsString, apart: bool, who: &'static str) -> Result<Headless, String> {
-    let mut level = Headless::open(Path::new(level))?;
-    if let Some(folder) = studio::door::folder().filter(|_| !apart) {
-        level.share(folder, who);
+/// What can stand before the level, in any order.
+#[derive(Default)]
+struct Given {
+    looks_only: bool,
+    apart: bool,
+    outside: Outside,
+}
+
+impl Given {
+    /// Takes the options away from the front.
+    fn take(arguments: &mut Vec<OsString>) -> Result<Self, String> {
+        let mut given = Self::default();
+        loop {
+            if option(arguments, "--look-only") {
+                given.looks_only = true;
+            } else if option(arguments, "--apart") {
+                given.apart = true;
+            } else if option(arguments, "--from") {
+                given.outside.from.push(folder(arguments, "--from")?);
+            } else if option(arguments, "--to") {
+                given.outside.to = Some(folder(arguments, "--to")?);
+            } else {
+                return Ok(given);
+            }
+        }
     }
-    Ok(level)
+
+    fn open(self, level: &OsString, who: &'static str) -> Result<Headless, String> {
+        let mut level = Headless::open(Path::new(level))?;
+        level.screen.outside = self.outside;
+        if let Some(folder) = studio::door::folder().filter(|_| !self.apart) {
+            level.share(folder, who);
+        }
+        Ok(level)
+    }
+}
+
+/// The folder after an option.
+fn folder(arguments: &mut Vec<OsString>, option: &str) -> Result<PathBuf, String> {
+    if arguments.is_empty() {
+        return Err(USAGE.to_owned());
+    }
+    let folder = PathBuf::from(arguments.remove(0));
+    let shown = |why: std::io::Error| format!("{option} {}: {why}", folder.display());
+    // Whatever becomes of the folder that the program was started in, this one stays.
+    let whole = folder.canonicalize().map_err(shown)?;
+    match whole.is_dir() {
+        true => Ok(whole),
+        false => Err(format!("{option} {} is no folder", folder.display())),
+    }
 }
 
 /// Runs a script on a level. What it prints goes to standard output, and what it returns after
 /// that, as one line of JSON.
 fn script(mut arguments: Vec<OsString>) -> Result<(), String> {
-    let apart = option(&mut arguments, "--apart");
+    let given = Given::take(&mut arguments)?;
     let [script, level, words @ ..] = &arguments[..] else {
         return Err(USAGE.to_owned());
     };
-    let mut level = open(level, apart, "script")?;
+    let mut level = given.open(level, "script")?;
     let root = level.screen.session().root().to_owned();
     let file = Path::new(script);
     // One of the project has its own folder, from where it finds others.
@@ -143,16 +193,12 @@ fn script(mut arguments: Vec<OsString>) -> Result<(), String> {
 }
 
 fn agent(mut arguments: Vec<OsString>) -> Result<(), String> {
-    let (mut looks_only, mut apart) = (false, false);
-    // In any order.
-    for _ in 0..2 {
-        looks_only |= option(&mut arguments, "--look-only");
-        apart |= option(&mut arguments, "--apart");
-    }
+    let given = Given::take(&mut arguments)?;
     let [level] = &arguments[..] else {
         return Err(USAGE.to_owned());
     };
-    let agent = Agent::new(open(level, apart, "agent")?, looks_only);
+    let looks_only = given.looks_only;
+    let agent = Agent::new(given.open(level, "agent")?, looks_only);
     let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
     Server::new(agent)
         .serve(input, output)

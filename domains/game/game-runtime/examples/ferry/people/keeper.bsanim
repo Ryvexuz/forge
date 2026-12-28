@@ -1,0 +1,167 @@
+{
+  "blend_spaces": [
+    {
+      "axes": [
+        "speed"
+      ],
+      "name": "moves",
+      "samples": [
+        {
+          "at": [
+            0.0
+          ],
+          "clip": "idle"
+        },
+        {
+          "at": [
+            0.69
+          ],
+          "clip": "stroll"
+        },
+        {
+          "at": [
+            1.01
+          ],
+          "clip": "walk"
+        }
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "clip": "m_idle_neutral_01",
+      "events": [],
+      "file": "m_idle_neutral_01.glb",
+      "looping": true,
+      "name": "idle",
+      "sync_markers": []
+    },
+    {
+      "clip": "m_walk_stroll_01",
+      "events": [],
+      "file": "m_walk_stroll_01.glb",
+      "looping": true,
+      "name": "stroll",
+      "sync_markers": []
+    },
+    {
+      "clip": "m_walk_neutral_01",
+      "events": [],
+      "file": "m_walk_neutral_01.glb",
+      "looping": true,
+      "name": "walk",
+      "sync_markers": []
+    },
+    {
+      "clip": "m_idle_look_around_01",
+      "events": [],
+      "file": "m_idle_look_around_01.glb",
+      "looping": false,
+      "name": "look",
+      "sync_markers": []
+    }
+  ],
+  "feet": [
+    {
+      "joint": "Bip01 L Foot",
+      "reach": 0.3
+    },
+    {
+      "joint": "Bip01 R Foot",
+      "reach": 0.3
+    }
+  ],
+  "format": "animation-graph",
+  "layers": [
+    {
+      "machine": "body",
+      "mask": [],
+      "mode": "override",
+      "name": "base",
+      "weight": 1.0
+    }
+  ],
+  "machines": [
+    {
+      "entry": "moves",
+      "name": "body",
+      "states": [
+        {
+          "blend_space": "moves",
+          "name": "moves",
+          "speed": 1.0
+        },
+        {
+          "clip": "look",
+          "name": "look",
+          "speed": 1.0
+        }
+      ],
+      "transitions": [
+        {
+          "blend": "crossfade",
+          "duration": 0.4,
+          "ease": "sine_in_out",
+          "from": "moves",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "look",
+          "when": [
+            {
+              "op": "triggered",
+              "param": "look"
+            },
+            {
+              "op": "<",
+              "param": "speed",
+              "value": 0.15
+            }
+          ]
+        },
+        {
+          "blend": "crossfade",
+          "duration": 0.3,
+          "ease": "sine_in_out",
+          "from": "look",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "moves",
+          "when": [
+            {
+              "op": ">",
+              "param": "speed",
+              "value": 0.2
+            }
+          ]
+        },
+        {
+          "blend": "crossfade",
+          "duration": 0.4,
+          "ease": "sine_in_out",
+          "exit_time": 0.9,
+          "from": "look",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "moves",
+          "when": []
+        }
+      ]
+    }
+  ],
+  "parameters": [
+    {
+      "default": 0.0,
+      "name": "speed",
+      "smoothing_hz": 5.0,
+      "type": "float"
+    },
+    {
+      "name": "look",
+      "type": "trigger"
+    }
+  ],
+  "version": 1
+}

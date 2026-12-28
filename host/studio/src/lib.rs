@@ -25,7 +25,7 @@ pub mod settings;
 mod start;
 pub mod template;
 
-use door::Door;
+use door::{Door, Rest};
 use files::{Asker, Files, Question};
 use settings::{Settings, Store};
 use start::Pick;
@@ -113,6 +113,7 @@ impl Studio {
         if !screen.shares || self.door.as_ref().is_some_and(|door| door.level() != level) {
             self.door = None;
             screen.guests = 0;
+            screen.end_guest_script();
         }
         if self.door.is_none()
             && screen.shares
@@ -132,7 +133,7 @@ impl Studio {
             }
         }
         if let Some(door) = &mut self.door {
-            let (new, waits) = door.serve(screen);
+            let (new, rest) = door.serve(screen);
             for who in new {
                 let words = match who.as_str() {
                     "script" => "A script from outside has worked on this level.",
@@ -143,8 +144,14 @@ impl Studio {
                 };
                 self.toasts.push(ToastKind::Info, words);
             }
-            if waits {
-                ctx.request_repaint_after(Duration::from_millis(50));
+            match rest {
+                Rest::Nothing => {}
+                Rest::Waits => ctx.request_repaint_after(Duration::from_millis(50)),
+                Rest::Works => {
+                    ctx.request_repaint();
+                    // A covered window shows no frames, and the script goes on even so.
+                    (self.wake)();
+                }
             }
         }
     }
@@ -325,6 +332,8 @@ impl Studio {
             }
             Request::HeightsFrom => self.files.ask(ctx, Question::HeightsFrom, self.folder()),
             Request::HeightsTo => self.files.ask(ctx, Question::HeightsTo, self.folder()),
+            // Not into the project, where it would be a part of the next one.
+            Request::ExportTo => self.files.ask(ctx, Question::ExportTo, self.folder()),
             Request::Close => self.leave(),
             Request::Quit => {
                 self.leave();
@@ -376,6 +385,11 @@ impl Studio {
             Question::HeightsTo => {
                 if let Some(screen) = &mut self.level {
                     screen.heights_to(path);
+                }
+            }
+            Question::ExportTo => {
+                if let Some(screen) = &mut self.level {
+                    screen.export_to(path);
                 }
             }
             Question::OpenLevel => match &mut self.level {

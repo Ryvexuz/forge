@@ -1,0 +1,113 @@
+{
+  "format": "game-screen",
+  "looks": {
+    "button": {
+      "background": "#ffffff0f",
+      "color": "#fff1d6",
+      "focused": {
+        "background": "#ffc56a3d"
+      },
+      "hover": {
+        "background": "#ffc56a33"
+      },
+      "padding": [
+        26,
+        14
+      ],
+      "pressed": {
+        "scale": 0.98
+      },
+      "radius": 4,
+      "text_size": 27,
+      "transition": 0.14,
+      "weight": 600
+    },
+    "head": {
+      "color": "#fff1d6",
+      "text_size": 58,
+      "weight": 700
+    },
+    "sheet": {
+      "background": "#141a1ee6",
+      "border": 1,
+      "border_color": "#ffe2b01f",
+      "gap": 18,
+      "padding": [
+        56,
+        44
+      ],
+      "radius": 6,
+      "shadow": [
+        "#00000080",
+        40,
+        0,
+        12
+      ]
+    },
+    "text": {
+      "color": "#cfd3cc",
+      "text_size": 25
+    }
+  },
+  "modal": true,
+  "root": {
+    "align": "center",
+    "background": "#0a0c0f59",
+    "children": [
+      {
+        "children": [
+          {
+            "kind": "label",
+            "look": "head",
+            "name": "head",
+            "text": "The ferry has landed"
+          },
+          {
+            "kind": "label",
+            "look": "text",
+            "name": "text",
+            "text": ""
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Once more"
+              }
+            ],
+            "kind": "button",
+            "look": "button",
+            "name": "again"
+          },
+          {
+            "children": [
+              {
+                "kind": "label",
+                "text": "Quit"
+              }
+            ],
+            "kind": "button",
+            "look": "button",
+            "name": "quit"
+          }
+        ],
+        "enter": {
+          "offset": [
+            0,
+            24
+          ],
+          "opacity": 0
+        },
+        "kind": "column",
+        "look": "sheet",
+        "name": "sheet",
+        "transition": 0.35,
+        "width": 760
+      }
+    ],
+    "justify": "center",
+    "kind": "column",
+    "name": "screen"
+  },
+  "version": 1
+}
