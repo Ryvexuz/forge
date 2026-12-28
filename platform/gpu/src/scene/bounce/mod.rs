@@ -862,7 +862,8 @@ impl Nearby {
             let before = seen_from(&last, view)?;
             Some((before, renamed((&old, led), (lamps, leading))?))
         });
-        self.whole = past.is_none();
+        // Without lamps the light is found almost as fast as what was found is looked up.
+        self.whole = past.is_none() || lamps.is_empty();
         let (before, names) = past.unwrap_or(([0.0; 16], [0; 256]));
         let past = Past {
             before,
