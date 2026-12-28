@@ -959,6 +959,53 @@ fn grass_comes_in_patches_and_thins_with_distance() {
     assert_eq!(poor, [2560, counts[2].min(2560), 0]);
 }
 
+/// The picture of how much grass there is repeats, and a slope far away once was dark where it did.
+#[test]
+fn grass_takes_no_light_from_ground_far_away() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let layers = [GroundLayer {
+        tint: [0.7; 3],
+        roughness: 1.0,
+        ..GroundLayer::default()
+    }];
+    let ground = Ground {
+        center: [100.0, 0.0, 0.0],
+        size: [320.0; 2],
+        columns: 65,
+        rows: 65,
+        heights: &[0.0; 65 * 65],
+        layers: &layers,
+        mix: None,
+    };
+    let ground = scene.renderer_mut().add_ground(&ground).expect("ground");
+    let blades: Vec<Blade> = (0..80 * 80)
+        .map(|i| Blade {
+            root: [
+                0.2 * (i % 80) as f32 - 8.0,
+                0.0,
+                0.2 * (i / 80) as f32 - 8.0,
+            ],
+            yaw: i as f32 * 2.4,
+            height: 0.4,
+            lean: 0.0,
+            color: [0.0; 3],
+        })
+        .collect();
+    let meadow = Meadow::new(&blades, 60.0, 0.0).unwrap();
+    let camera = Camera::look_at([0.0, 30.0, 0.0], [144.0, 0.0, 0.0], 0.3);
+    let mut seen = |meadows: &[&Meadow]| {
+        let frame = Frame {
+            meadows,
+            grounds: &[ground],
+            ..Frame::new(camera, sunny([0.6, 0.7, 0.2], 1.0))
+        };
+        scene.capture(&frame, 256, 144).expect("capture").rgba
+    };
+    let (with, without) = (seen(&[&meadow]), seen(&[]));
+    assert_eq!(with, without);
+}
+
 /// Black grass on white ground, seen from above. Between the blades it is as dark as leaves make it that stand
 /// upright and face all ways.
 #[test]

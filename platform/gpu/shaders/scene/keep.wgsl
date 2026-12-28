@@ -31,6 +31,25 @@ fn bright_of(light: vec3<f32>) -> f32 {
     return dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// The light of the whole sky toward a texel, which is what the rays start from.
+fn whole_sky(group: u32, place: i32) -> vec3<f32> {
+    return found[group * FOUND + 2u * RAYS + u32(place)].rgb;
+}
+
+// As `leaning_of`, for a probe with nothing around it.
+fn sky_leaning_of(group: u32) -> vec4<f32> {
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var i = 0; i < LIGHT_SIDE * LIGHT_SIDE; i = i + 1) {
+        let dir = folded((vec2<f32>(vec2<i32>(i % LIGHT_SIDE, i / LIGHT_SIDE)) + 0.5) / f32(LIGHT_SIDE));
+        let size = abs(dir.x) + abs(dir.y) + abs(dir.z);
+        let share = size * size * size;
+        sum = sum + bright_of(whole_sky(group, i)) * share * vec4<f32>(3.0 * dir, 1.0);
+        total = total + share;
+    }
+    return sum / total;
+}
+
 // How the brightness of what a probe knows grows along each axis, and what it is on average.
 fn leaning_of() -> vec4<f32> {
     var sum = vec4<f32>(0.0);
@@ -115,7 +134,7 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
             }
         }
         // What the whole sky gives is known. So the rays only say which part of it is open.
-        let sky = found[group.x * FOUND + 2u * RAYS + u32(place)].rgb;
+        let sky = whole_sky(group.x, place);
         let above = sky * open / max(all, vec3<f32>(1e-6));
         let now = sum / max(total, 1e-6) + above;
         // It is the light of the open sky as far as most of that arrives, and little else.
@@ -205,6 +224,19 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         let dir = folded((vec2<f32>(inside) + 0.5) / f32(LIGHT_SIDE));
         textureStore(light_shown, square * (LIGHT_SIDE + 2) + at, turn.grid,
             lights[inside.y * LIGHT_SIDE + inside.x] / vec4<f32>(vec3<f32>(sloped(dir)), 1.0));
+    }
+    if (all(at < vec2<i32>(LIGHT_SIDE + 2)) && !forgets && !fades) {
+        // What blending so few texels makes of the whole sky. How far that is off is known, and so surfaces can
+        // take it back, see `mended` in probes.wgsl. All probes of a turn write the same.
+        let inside = inner(at, LIGHT_SIDE);
+        let dir = folded((vec2<f32>(inside) + 0.5) / f32(LIGHT_SIDE));
+        let lean = sky_leaning_of(group.x);
+        let slope = max(1.0 + dot(lean.xyz, dir) / max(lean.w, 1e-9), 0.25);
+        let light = whole_sky(group.x, inside.y * LIGHT_SIDE + inside.x) / slope;
+        textureStore(lean_shown, vec2<i32>(0, CELLS.z) + at, 0, vec4<f32>(light, 1.0));
+        if (index == 0u) {
+            textureStore(lean_shown, vec2<i32>(LIGHT_SIDE + 2, CELLS.z), 0, lean);
+        }
     }
     let inside = inner(at, REACH_SIDE);
     let texel = square * (REACH_SIDE + 2) + at;

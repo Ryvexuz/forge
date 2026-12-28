@@ -3160,9 +3160,6 @@ impl SceneRenderer {
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
         let blurred = blurred.map(|picture| {
-            use wgpu::BindingResource::{Sampler, TextureView};
-            let glows = [TextureView(&picture), Sampler(&self.clamped)];
-            let bright = bind(&ctx.device, "bloom", &self.layouts.bloom, &glows);
             let ending = Ending {
                 ctx: &ctx,
                 layouts: &self.layouts,
@@ -3173,7 +3170,7 @@ impl SceneRenderer {
                 overlay: &targets.overlay.texture,
                 lookup: &self.lookup.0,
             };
-            (bright, ending.of(&picture))
+            (ending.bright(&picture), ending.of(&picture))
         });
         let (bright, present) = match &blurred {
             Some((bright, present)) => (bright, present),
@@ -3454,18 +3451,7 @@ impl SceneRenderer {
                     self.eyes.state.as_entire_binding(),
                 ],
             ),
-            bright_from: finished
-                .iter()
-                .map(|from| {
-                    let what = [
-                        TextureView(from),
-                        Sampler(&self.clamped),
-                        globals.clone(),
-                        self.eyes.state.as_entire_binding(),
-                    ];
-                    bind(device, "glare", &l.glare, &what)
-                })
-                .collect(),
+            bright_from: finished.iter().map(|from| ending.bright(from)).collect(),
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
@@ -3518,6 +3504,18 @@ impl Ending<'_> {
         ];
         let layout = &self.layouts.present;
         bind(&self.ctx.device, "present", layout, &what)
+    }
+
+    /// For what in it is bright enough to spread.
+    fn bright(&self, finished: &wgpu::TextureView) -> wgpu::BindGroup {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let what = [
+            TextureView(finished),
+            Sampler(self.sampler),
+            self.globals.as_entire_binding(),
+            self.eyes.state.as_entire_binding(),
+        ];
+        bind(&self.ctx.device, "glare", &self.layouts.glare, &what)
     }
 }
 

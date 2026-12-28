@@ -487,8 +487,8 @@ fn surrounding(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
     if (!is_bounced()) {
         return far;
     }
-    let near = probed(pos, face, dir, view).light;
-    return mix(far, near.rgb, near.w);
+    let near = probed(pos, face, dir, view);
+    return mix(far, mended(near, dir, hemisphere(dir, 1.0)), near.light.w);
 }
 
 // The same from what `nearby` has found.
@@ -833,7 +833,10 @@ fn relief_seen(normal: vec3<f32>, face: vec3<f32>, view: vec3<f32>) -> f32 {
 // stand upright and face all ways.
 fn grass_over(pos: vec3<f32>) -> vec2<f32> {
     // Square metres of leaf over one of ground.
-    let leaf = textureSampleLevel(grass_cover, tiled, pos.xz / 144.0, 0.0).r * 4.0;
+    // The picture of them repeats 72 metres from the eye, so further away there is nothing to know.
+    let away = abs(pos.xz - g.eye.xz);
+    let known = 1.0 - smoothstep(58.0, 70.0, max(away.x, away.y));
+    let leaf = textureSampleLevel(grass_cover, tiled, pos.xz / 144.0, 0.0).r * 4.0 * known;
     let up = clamp(g.sun_dir.y, 0.1, 1.0);
     return exp(-leaf * vec2<f32>(sqrt(1.0 - up * up) / up * 2.0 / PI, 0.9));
 }
