@@ -40,7 +40,7 @@ use super::plants;
 use super::sizes::Gaze;
 use super::sky::Atmosphere;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
-use super::temporal::{Temporal, Turns};
+use super::temporal::{FINER, Temporal, Turns};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
 use super::water::{Basin, Waters};
@@ -1463,7 +1463,9 @@ impl SceneRenderer {
         let queue = &ctx.queue;
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let sight = Sight::new(&view, size.1 as f32, self.quality.models);
-        let gaze = Gaze::new(&view, size.1 as f32);
+        // Pictures that add up are read finer than one that stands alone.
+        let finer = if adds { FINER.exp2() } else { 1.0 };
+        let gaze = Gaze::new(&view, size.1 as f32 * finer);
         self.models.look_at(frame.models, frame.stands, &gaze);
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
