@@ -677,6 +677,51 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
 steps between surfaces stay when dark parts come up by two stops.
 
+## A lens and its shutter
+
+`Post::focus` is where the lens of a camera is sharp. A `Focus` has a distance, a stop as on real lenses, such as
+2.8, and a number of blades for the shape that spots of light get. What is out of focus becomes as large as with
+the lens that shows as much on full frame film.
+
+- What lies before the focus and what lies behind it are gathered on their own at half the size and joined at the
+  full one ([Jimenez 2014](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)).
+  So what is blurred behind something sharp does not spill over it, and what is blurred before it does.
+- A disc is never wider than 8 % of the height of the picture.
+- With `Smoothing::Temporal` it comes before pictures add up, at the size that the scene is drawn with. Adding up then
+  smooths the edges of what is sharp before something blurred. With four samples it comes after they are joined.
+- Glass and particles are blurred like what is behind them, as they have no depth.
+
+`Post::shutter` says for how much of the time between two pictures the shutter is open. What moves in it is smeared
+along its way, whether it moves itself or the camera does.
+
+- Each pixel is looked at in ten moments. What passes in front of it counts for as much of the time as it takes to
+  pass, then what the pixel belongs to, then what lies behind that. How far to look says the longest way nearby
+  ([McGuire et al. 2012](https://casual-effects.com/research/McGuire2012Blur/McGuire12Blur.pdf)).
+- Ways are straight and at most 3 % of the height of the picture to each side. Something that turns fast has an
+  edge that is a bit off.
+- Only `Smoothing::Temporal` knows how things move. With four samples a shutter does nothing.
+
+`tests/scene/focus.rs` and `tests/scene/shutter.rs` compare with the truth: the average of many pictures, from
+points all over the opening of the lens or from many moments. This is how far pictures are off there, of 255:
+
+| | Without | With |
+|---|---|---|
+| Lens at f/2.8, round and with blades | 7.1 | 2.8, 2.7 |
+| Lens at f/1.4, round and with blades | 10.4 | 4.2, 4.1 |
+| A ball passes | 2.9 | 1.2 |
+| A pointer turns | 4.1 | 1.1 |
+| The camera turns | 3.1 | 1.5 |
+| Ball and camera | 5.0 | 1.7 |
+
+## Colours of the finished picture
+
+`Post::grade` bends colours after exposure: warmer or colder as the light of another lamp would
+(`Grade::warmth`, `Grade::tint`), and other factors for dark, middle and bright parts. Then comes a table with a new
+colour for each, if `SceneRenderer::set_lookup` has one. `Lookup::from_cube` reads the `.cube` files of programs for
+colours, made for pictures as a screen shows them. A colour between those of the table is mixed from the four around
+it, so greys stay grey. `Post::grain` puts grain over it that is new in each picture, and `Post::fringe` moves red
+and blue apart towards the corners. All of it happens in the last pass.
+
 ## Water
 
 `Frame::waters` has the sea, lakes and rivers. A `Water` has a shape, waves, a colour of its own when it is

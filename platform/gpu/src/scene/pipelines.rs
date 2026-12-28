@@ -292,6 +292,7 @@ impl Layouts {
                     filtering,
                     storage,
                     image(D3),
+                    texture(float(false), D3, false),
                 ],
             ),
             finish: layout("finish", &finish),
@@ -487,7 +488,25 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 41] = [
+pub(super) const SHADERS: [(&str, &str); 43] = [
+    (
+        "shutter",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "fullscreen.wgsl",
+            "shutter.wgsl"
+        ),
+    ),
+    (
+        "focus",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "fullscreen.wgsl",
+            "focus.wgsl"
+        ),
+    ),
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -886,7 +905,8 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
 }
 
 /// The modules that read or draw to what the scene pass does.
-const SAMPLED: [&str; 9] = [
+const SAMPLED: [&str; 10] = [
+    "focus",
     "water",
     "scene",
     "cutout",
@@ -898,7 +918,7 @@ const SAMPLED: [&str; 9] = [
     "resolve",
 ];
 
-fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
+pub(super) fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(name),
         source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),

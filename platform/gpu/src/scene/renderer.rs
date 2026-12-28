@@ -6,13 +6,15 @@ use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decal
 use super::decoded::PictureFile;
 use super::describe::Projection;
 use super::describe::{
-    Air, Environment, Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World,
+    Air, Environment, Frame, Grade, Instance, LightVolume, Material, Mesh, Surface, Vertex, World,
     is_finite,
 };
 use super::eyes::{self, Eyes};
 use super::figures::Figures;
+use super::focus::{Lens, Sharp, focused};
 use super::glows;
 use super::governor::Governor;
+use super::grade::{self, Lookup};
 use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
@@ -38,6 +40,7 @@ use super::pipelines::{
     Sampling, Stage, source, without,
 };
 use super::plants;
+use super::shutter::{Moving, Shutter, smeared};
 use super::sizes::Gaze;
 use super::sky::Atmosphere;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
@@ -116,6 +119,7 @@ struct Globals {
     mist: Vec4,
     eyes: Vec4,
     clouds: [Vec4; 5],
+    grade: [Vec4; 6],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -641,6 +645,8 @@ pub struct SceneRenderer {
     bounce: Bounce,
     mist: mist::Air,
     eyes: Eyes,
+    lens: Option<Lens>,
+    shutter: Option<Shutter>,
     marks: Marks,
     waters: Waters,
     particles: Particles,
@@ -654,6 +660,8 @@ pub struct SceneRenderer {
     /// The sky and the direction of the sun that are in `painted`.
     painted_as: Option<(Sky, Vec3, Vec3)>,
     panorama: Option<Surroundings>,
+    /// The table for finished colours, and whether somebody has set it.
+    lookup: (wgpu::TextureView, bool),
     /// Something to read in place of [`Targets::behind`].
     nothing: wgpu::TextureView,
     targets: Option<Targets>,
@@ -849,6 +857,8 @@ impl SceneRenderer {
             bounce: Bounce::new(device),
             mist: mist::Air::new(device),
             eyes: Eyes::new(device),
+            lens: None,
+            shutter: None,
             marks: Marks::new(format),
             waters: Waters::default(),
             particles: Particles::new(light),
@@ -858,6 +868,7 @@ impl SceneRenderer {
             cover: Cover::new(&ctx.device),
             painted_as: None,
             panorama: None,
+            lookup: (Lookup::plain().upload(&ctx), false),
             blurrer,
             quality,
             waits: false,
@@ -1332,6 +1343,18 @@ impl SceneRenderer {
             }
             None => None,
         };
+        // They hold on to the old one.
+        self.targets = None;
+        Ok(())
+    }
+
+    /// Sets the table that [`Grade::lookup`] takes colours from. `None` frees it, and then colours stay.
+    pub fn set_lookup(&mut self, lookup: Option<&Lookup>) -> Result<(), GpuError> {
+        self.check()?;
+        let plain = Lookup::plain();
+        let table = lookup.unwrap_or(&plain);
+        let made = guarded(&self.ctx, || table.upload(&self.ctx))?;
+        self.lookup = (made, lookup.is_some());
         // They hold on to the old one.
         self.targets = None;
         Ok(())
@@ -2201,6 +2224,9 @@ impl SceneRenderer {
         let lined = frame.grid.is_some() || !frame.lines.is_empty();
         let marks = lined || outlined.iter().any(Option::is_some);
         let mut globals = pack_globals(frame, &view, sun, &maps, cells.rule, &loaded.volume, inner);
+        if !self.lookup.1 {
+            globals.grade[2][3] = 0.0;
+        }
         globals.decals = listed;
         globals.decals[3] = f32::from(frame.ground_takes);
         globals.probes = rule.grids;
@@ -2690,6 +2716,10 @@ impl SceneRenderer {
                 draw_models(pass, scene_stage, &run.models);
             }
         };
+        // The lens reads how far away everything is.
+        let focus = frame.environment.post.focus.as_ref();
+        let focus = focus.filter(|_| self.quality.focus);
+        let focus = focus.filter(|_| frame.display == Display::Lit && !view.parallel);
         let last = |pass: &mut wgpu::RenderPass| {
             if let (Some(buffer), false) = (&self.sprites.buffer, sprites.is_empty() || wire) {
                 pass.set_pipeline(&p.sprite);
@@ -2704,7 +2734,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(depth_target(
                     &targets.depth,
                     None,
-                    twice || apart || marked || wet,
+                    twice || apart || marked || wet || focus.is_some(),
                 )),
                 timestamp_writes: stamps.pass(Part::Solid),
                 occlusion_query_set: None,
@@ -2788,7 +2818,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(depth_target(
                     &targets.depth,
                     None,
-                    apart || marked || dims,
+                    apart || marked || dims || focus.is_some(),
                 )),
                 timestamp_writes: stamps.pass(Part::Clear),
                 occlusion_query_set: None,
@@ -2869,6 +2899,22 @@ impl SceneRenderer {
             draws.set(draws.get() + count);
         }
 
+        // Sharp edges before something blurred need several samples, so where pictures add up the lens
+        // comes before that.
+        let mut seen_through = |enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView| {
+            focus.map(|focus| {
+                let sharp = Sharp {
+                    color,
+                    depth: &targets.depth,
+                    size: inner,
+                    sampling,
+                    light: self.light,
+                };
+                let by = (focus, &view, &self.globals);
+                focused(&mut self.lens, &ctx, enc, sharp, by, stamps)
+            })
+        };
+        let mut passed = None;
         let turn = self.temporal.as_ref().map_or(0, Temporal::turn);
         if let (Some(temporal), Some(turns), Some(adding)) =
             (&self.temporal, &targets.turns, &p.adding)
@@ -2924,13 +2970,14 @@ impl SceneRenderer {
             );
             let to = &turns.ways[turn];
             full(enc, "past", &adding.past, &from, to, part, clear);
+            let blurred = seen_through(enc, &targets.color);
             let from = bind(
                 &ctx.device,
                 "upscale",
                 &self.layouts.upscale,
                 &[
                     self.globals.as_entire_binding(),
-                    TextureView(&targets.color),
+                    TextureView(blurred.as_ref().unwrap_or(&targets.color)),
                     TextureView(to),
                     TextureView(&temporal.pictures[1 - turn]),
                     Sampler(&self.clamped),
@@ -2947,6 +2994,18 @@ impl SceneRenderer {
                 Part::Resolve,
                 clear,
             );
+            let open = frame.environment.post.shutter;
+            if open > 0.0 && self.quality.shutter && frame.display == Display::Lit {
+                let moving = Moving {
+                    picture: to,
+                    depth: &targets.depth,
+                    movers: ways.unwrap_or(none),
+                    sizes: [size, inner],
+                    light: self.light,
+                };
+                let by = (open, &self.globals);
+                passed = Some(smeared(&mut self.shutter, &ctx, enc, moving, by, stamps));
+            }
         }
         if let Some(resolved) = &targets.resolved {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2962,6 +3021,8 @@ impl SceneRenderer {
                 self.particles.resolve(&mut pass, layer, clouds);
             }
         }
+        let blurred = (targets.resolved.as_ref()).and_then(|sharp| seen_through(enc, sharp));
+        let blurred = passed.or(blurred);
         if let Some(mirrors) = &targets.mirrors {
             let pipelines = models.pipelines();
             mirrors.keep(enc, turn, (&ctx, &self.layouts), pipelines, stamps);
@@ -2969,13 +3030,34 @@ impl SceneRenderer {
         if eyes::wanted(&frame.environment.post) && frame.display == Display::Lit {
             let post = (&frame.environment.post, frame.time);
             let added = self.temporal.as_ref().map(|t| &t.pictures[turn]);
-            if let Some(picture) = targets.resolved.as_ref().or(added) {
+            let resolved = blurred.as_ref().or(targets.resolved.as_ref());
+            if let Some(picture) = resolved.or(added) {
                 self.eyes.look(&ctx, enc, (picture, !adds), post, stamps);
             }
         }
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
-        let sources = std::iter::once(&targets.bright_from[turn]).chain(&targets.bloom_from);
+        let blurred = blurred.map(|picture| {
+            use wgpu::BindingResource::{Sampler, TextureView};
+            let glows = [TextureView(&picture), Sampler(&self.clamped)];
+            let bright = bind(&ctx.device, "bloom", &self.layouts.bloom, &glows);
+            let ending = Ending {
+                ctx: &ctx,
+                layouts: &self.layouts,
+                globals: &self.globals,
+                sampler: &self.clamped,
+                eyes: &self.eyes,
+                bloom: &targets.bloom[0],
+                overlay: &targets.overlay.texture,
+                lookup: &self.lookup.0,
+            };
+            (bright, ending.of(&picture))
+        });
+        let (bright, present) = match &blurred {
+            Some((bright, present)) => (bright, present),
+            None => (&targets.bright_from[turn], &targets.present_from[turn]),
+        };
+        let sources = std::iter::once(bright).chain(&targets.bloom_from);
         let steps = sources.zip(&targets.bloom);
         for (i, (from, to)) in steps.take(levels).enumerate() {
             let pipeline = if i == 0 { &p.bright } else { &p.shrink };
@@ -2986,12 +3068,11 @@ impl SceneRenderer {
             let load = wgpu::LoadOp::Load;
             full(enc, "bloom up", &p.grow, from, to, Part::Bloom, load);
         }
-        let from = &targets.present_from[turn];
         full(
             enc,
             "present",
             &p.present,
-            from,
+            present,
             target,
             Part::Present,
             clear,
@@ -3143,7 +3224,6 @@ impl SceneRenderer {
 
         use wgpu::BindingResource::{Sampler, TextureView};
         let globals = self.globals.as_entire_binding();
-        let overlay_view = overlay.create_view(&Default::default());
         let l = &self.layouts;
         let nearby = self
             .bounce
@@ -3170,6 +3250,16 @@ impl SceneRenderer {
                 self.light,
             )
         });
+        let ending = Ending {
+            ctx: &self.ctx,
+            layouts: l,
+            globals: &self.globals,
+            sampler: &self.clamped,
+            eyes: &self.eyes,
+            bloom: &bloom[0],
+            overlay: &overlay,
+            lookup: &self.lookup.0,
+        };
         let nothing = &self.nothing;
         let mist = (columns > 0).then(|| self.mist.cells(&self.ctx, columns, &distance));
         let near = (nearby.as_ref(), mirrors.as_ref(), mist.as_ref());
@@ -3226,18 +3316,7 @@ impl SceneRenderer {
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
-                .map(|finished| {
-                    let what = [
-                        globals.clone(),
-                        TextureView(finished),
-                        TextureView(&bloom[0]),
-                        TextureView(&overlay_view),
-                        Sampler(&self.clamped),
-                        self.eyes.state.as_entire_binding(),
-                        TextureView(&self.eyes.around),
-                    ];
-                    bind(device, "present", &l.present, &what)
-                })
+                .map(|finished| ending.of(finished))
                 .collect(),
             // New textures read as zero, so an empty overlay is already on the GPU.
             overlay: Overlay {
@@ -3256,6 +3335,36 @@ impl SceneRenderer {
             resolved,
             bloom,
         }
+    }
+}
+
+/// What the last pass reads but the picture itself.
+struct Ending<'a> {
+    ctx: &'a GpuContext,
+    layouts: &'a Layouts,
+    globals: &'a wgpu::Buffer,
+    sampler: &'a wgpu::Sampler,
+    eyes: &'a Eyes,
+    bloom: &'a wgpu::TextureView,
+    overlay: &'a wgpu::Texture,
+    lookup: &'a wgpu::TextureView,
+}
+
+impl Ending<'_> {
+    fn of(&self, finished: &wgpu::TextureView) -> wgpu::BindGroup {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let what = [
+            self.globals.as_entire_binding(),
+            TextureView(finished),
+            TextureView(self.bloom),
+            TextureView(&self.overlay.create_view(&Default::default())),
+            Sampler(self.sampler),
+            self.eyes.state.as_entire_binding(),
+            TextureView(&self.eyes.around),
+            TextureView(self.lookup),
+        ];
+        let layout = &self.layouts.present;
+        bind(&self.ctx.device, "present", layout, &what)
     }
 }
 
@@ -3827,6 +3936,11 @@ fn pack_globals(
             occlusion: 0.0,
             adapt: None,
             even: [0.0; 2],
+            focus: None,
+            shutter: 0.0,
+            grade: Grade::default(),
+            grain: 0.0,
+            fringe: 0.0,
         },
     };
     let [tan_x, tan_y] = view.tan;
@@ -3926,6 +4040,7 @@ fn pack_globals(
             0.0,
         ],
         clouds: [[0.0; 4]; 5],
+        grade: grade::packed(&post.grade, (post.grain, post.fringe)),
     }
 }
 
