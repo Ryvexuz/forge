@@ -18,6 +18,8 @@ use crate::manifest::{
 };
 
 pub const PACKAGE_MANIFEST: &str = "export_manifest.json";
+/// The folder of compressed pictures that come with a game.
+pub(super) const PACKED_PICTURES: &str = "packed";
 const FORMAT: &str = "BSGAMEPKG 2";
 const VERSION: i64 = 2;
 const NOTICES: &str = "THIRD_PARTY_NOTICES.md";
@@ -30,6 +32,10 @@ pub struct Player {
     pub program: PathBuf,
     /// The SDL3 library and its licence, which games need on Linux and Windows.
     pub sdl3: Option<(PathBuf, PathBuf)>,
+    /// Whether the pictures come along compressed for the graphics card as well, so that players do
+    /// not wait for that at the first start. Without a graphics card that can show them, the
+    /// package does without, see [`Package::lacks_pictures`].
+    pub pictures: bool,
 }
 
 impl Player {
@@ -40,7 +46,11 @@ impl Player {
         #[cfg(not(any(target_os = "linux", windows)))]
         let sdl3 = None;
         let program = std::env::current_exe().map_err(|e| format!("this program: {e}"))?;
-        Ok(Self { program, sdl3 })
+        Ok(Self {
+            program,
+            sdl3,
+            pictures: true,
+        })
     }
 }
 
@@ -58,6 +68,8 @@ pub struct Package {
     pub game: String,
     /// Path of the first level in the package.
     pub first_level: String,
+    /// Why there are no compressed pictures in a package that was just made with them.
+    pub lacks_pictures: Option<String>,
     files: BTreeMap<String, Listed>,
 }
 
@@ -157,6 +169,18 @@ fn write(project: &Project, folder: &Path, game: &str, player: &Player) -> Resul
             stage.copy(&file, &project.root.join(&file))?;
         }
     }
+    let mut lacks_pictures = None;
+    if player.pictures {
+        match super::show::compress_all(project) {
+            Ok(files) => {
+                for file in files {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    stage.copy(&format!("{PACKED_PICTURES}/{name}"), &file)?;
+                }
+            }
+            Err(error) => lacks_pictures = Some(error),
+        }
+    }
     stage.add(
         NOTICES,
         include_bytes!("../../../../../THIRD_PARTY_NOTICES.md"),
@@ -178,6 +202,7 @@ fn write(project: &Project, folder: &Path, game: &str, player: &Player) -> Resul
         folder: folder.to_path_buf(),
         game: game.to_owned(),
         first_level: in_levels(&format!("{}.bslevel", project.first)),
+        lacks_pictures,
         files: stage.files,
     };
     let manifest = to_json_pretty(&package.json()).map_err(|e| e.to_string())?;
@@ -346,6 +371,7 @@ impl Package {
             folder: folder.unwrap_or(Path::new(".")).to_path_buf(),
             game: file_name(&text(&json, "game")?, "game name")?.to_owned(),
             first_level,
+            lacks_pictures: None,
             files,
         })
     }

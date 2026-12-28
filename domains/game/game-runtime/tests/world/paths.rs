@@ -50,7 +50,7 @@ fn hill(x: f64, z: f64) -> f64 {
 }
 
 /// What is below a place, and how high.
-fn below(game: &Game, x: f32, z: f32) -> (String, f32) {
+pub fn below(game: &Game, x: f32, z: f32) -> (String, f32) {
     let ray = Ray {
         origin: Vec3::new(x, 60.0, z),
         direction: -Vec3::Y,
@@ -103,7 +103,12 @@ fn roads_have_coordinates_in_metres() {
     let path = level(&folder, &[], &format!("{HIGHWAY}  road free\n"));
     let loaded = loaded(&path);
     let mut spans = Vec::new();
-    for (name, model) in &loaded.models {
+    // Models that no file has. The level also has one from a file.
+    for (name, model) in loaded
+        .models
+        .iter()
+        .filter(|(name, _)| name.starts_with('('))
+    {
         let parts = model.document.meshes.iter().flat_map(|m| &m.primitives);
         let at: Vec<[f32; 2]> = parts.flat_map(|p| p.texcoords_1.clone()).collect();
         assert!(!at.is_empty(), "{name}");

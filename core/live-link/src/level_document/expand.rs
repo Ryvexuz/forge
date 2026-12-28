@@ -221,6 +221,7 @@ impl Override {
             grips: _,
             path: _,
             rides: _,
+            water: _,
             sequence: _,
             spawn: _,
             mind: _,
@@ -251,6 +252,7 @@ impl Override {
             grips Grips,
             path Path,
             rides Rides,
+            water Water,
             sequence Sequence,
             spawn Spawn,
             mind Mind,
@@ -329,6 +331,7 @@ impl Override {
         replace(&mut components.grips, &set.grips);
         replace(&mut components.path, &set.path);
         replace(&mut components.rides, &set.rides);
+        replace(&mut components.water, &set.water);
         replace(&mut components.sequence, &set.sequence);
         replace(&mut components.spawn, &set.spawn);
         replace(&mut components.mind, &set.mind);
@@ -366,6 +369,7 @@ impl Components {
             ComponentKind::Grips => self.grips = None,
             ComponentKind::Path => self.path = None,
             ComponentKind::Rides => self.rides = None,
+            ComponentKind::Water => self.water = None,
             ComponentKind::Sequence => self.sequence = None,
             ComponentKind::Spawn => self.spawn = None,
             ComponentKind::Mind => self.mind = None,

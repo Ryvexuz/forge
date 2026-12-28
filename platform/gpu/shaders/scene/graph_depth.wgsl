@@ -163,7 +163,6 @@ fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {
 @fragment
 fn fs_cut_depth(in: GraphOut, @builtin(front_facing) front: bool) -> @builtin(sample_mask) u32 {
     sharper = g.shift.w;
-    wider = g.past.y;
     let alpha = left(in, front, graph_eye(), g.eye.w);
     let share = (alpha - graph_cut(finish.emissive.w)) / max(fwidth(alpha), 1e-4) + 0.5;
     if (SAMPLES == 1) {

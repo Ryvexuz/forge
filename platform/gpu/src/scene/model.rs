@@ -1,10 +1,11 @@
 //! Reads glTF models into what the GPU takes. All of the slow work happens here, away from the
 //! renderer, so a model can be prepared on another thread.
-use super::decoded::{Decoded, decoded};
-use super::{Rows, Vec3, Vec4, cross, dot, sub, unit};
+use super::decoded::{PictureFile, decoded};
+use super::{Rows, Vec3, cross, dot, sub, unit};
 use mediaio::image::{Image as Read, SampleFormat};
+use mediaio::jpeg::{decode_jpeg, jpeg_size};
 use mediaio::limits::DecodeLimits;
-use mediaio::{jpeg::decode_jpeg, png::decode_png};
+use mediaio::png::{decode_png, png_size};
 use picture_blocks::{File, Kind};
 use scene::gltf::{GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo};
 use std::borrow::Cow;
@@ -69,7 +70,7 @@ pub struct Picture {
 /// A picture of a model.
 #[derive(Clone, Debug)]
 pub(super) enum Image {
-    Pixels(Arc<Decoded>),
+    Pixels(Arc<PictureFile>),
     /// Stays as it is in its file until the loader brings it to the graphics card, for its pixels
     /// can take ten times as much memory.
     File(Arc<Ktx2>),
@@ -89,16 +90,21 @@ impl Image {
     /// Its width and height.
     pub fn size(&self) -> (u32, u32) {
         match self {
-            Self::Pixels(picture) => (picture.width, picture.height),
+            Self::Pixels(picture) => picture.size(),
             Self::File(image) => image.file.size(),
         }
     }
 
-    /// Its colours. Those of a KTX2 file are smaller than it. What cannot be read is grey here, and
-    /// the loader says what is wrong with it.
+    /// Its colours. Those of a KTX2 file are smaller than it, as are those of one that is on the
+    /// graphics card already. What cannot be read is grey here, and the loader says what is wrong
+    /// with it.
     pub fn colors(&self) -> &Picture {
+        static GREY: OnceLock<Picture> = OnceLock::new();
+        let grey = || Picture::new((1, 1, vec![128, 128, 128, 255]));
         match self {
-            Self::Pixels(picture) => picture,
+            Self::Pixels(picture) => picture
+                .few(Kind::Color)
+                .unwrap_or_else(|_| GREY.get_or_init(grey)),
             Self::File(image) => image.colors(),
         }
     }
@@ -106,7 +112,7 @@ impl Image {
 
 impl From<Picture> for Image {
     fn from(picture: Picture) -> Self {
-        Self::Pixels(Arc::new(Decoded::new(picture)))
+        Self::Pixels(Arc::new(picture.into()))
     }
 }
 
@@ -560,7 +566,7 @@ impl Model {
     /// How high something of this material is above the lowest point of the model, as what its place in its
     /// own part is multiplied with, and 1 if it knows where its flat sides end. In parts that are turned
     /// differently there is no such answer, and it is only zeros.
-    pub(super) fn stands(&self, material: usize) -> (Vec4, f32) {
+    pub(super) fn stands(&self, material: usize) -> ([f32; 4], f32) {
         let own = || self.parts.iter().filter(|part| part.material == material);
         let ends = own().all(|part| part.geometry.ends);
         let ends = f32::from(ends && own().next().is_some());
@@ -587,9 +593,9 @@ impl Model {
         ([x, y, z, w - low], ends)
     }
 
-    /// Decodes the pictures that a material uses, except for KTX2 files.
+    /// Opens the pictures that a material uses.
     fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Image>>, String> {
-        profiler::zone!("unpack pictures");
+        profiler::zone!("open pictures");
         let mut wanted = vec![false; document.images.len()];
         for part in &self.parts {
             let maps = maps_of(&self.materials[part.material]);
@@ -721,6 +727,21 @@ fn faceted(from: &GlbPrimitive) -> GlbPrimitive {
         out.normals.extend([face; 3]);
     }
     out
+}
+
+/// The width and height of a PNG or JPEG file.
+pub(super) fn picture_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let (width, height) = if bytes.starts_with(b"\x89PNG") {
+        png_size(bytes).map_err(|e| e.to_string())?
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        jpeg_size(bytes).map_err(|e| e.to_string())?
+    } else {
+        // It says what is wrong with others.
+        let picture = decode_picture(bytes)?;
+        (picture.width, picture.height)
+    };
+    (LIMITS.check_dimensions(width, height, 4)).map_err(|e| format!("is too large: {e}"))?;
+    Ok((width, height))
 }
 
 pub(super) fn decode_picture(bytes: &[u8]) -> Result<Picture, String> {

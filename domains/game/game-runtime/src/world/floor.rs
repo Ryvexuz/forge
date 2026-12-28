@@ -1,12 +1,12 @@
 //! Draws the ground of a level, small as one grid or large in tiles that come and go.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use foundation::vec::Vec3;
 use gpu::scene::{
     Ground as Grid, GroundId, GroundLayer as Layer, GroundLaying, GroundMix, LoadedTile, Picture,
-    Region, SceneRenderer, TileLoader, WideGround, WideTile, WideTileData,
+    PictureFile, Region, SceneRenderer, TileLoader, WideGround, WideTile, WideTileData,
 };
 use live_link::land::{Land, TileId};
 use live_link::level_document::{GroundLayer, LayerMix, Terrain};
@@ -25,11 +25,10 @@ type Seen = (GroundLayer, [Option<(usize, usize)>; 3], Option<Laying>);
 impl GroundPicture<'_> {
     /// Where it is, which is another place for another one.
     fn place(&self) -> (usize, usize) {
-        let bytes = match self {
-            Self::File(bytes) => bytes,
-            Self::Read(picture) => &picture.rgba[..],
-        };
-        (bytes.as_ptr().addr(), bytes.len())
+        match self {
+            Self::File(bytes) => (bytes.as_ptr().addr(), bytes.len()),
+            Self::Read(file) => (Arc::as_ptr(file).addr(), 0),
+        }
     }
 }
 
@@ -89,37 +88,52 @@ fn plain() -> Picture {
 /// What a layer is made of: how its material lays its pictures, and those.
 type Found<'a> = (Option<Laying>, [Option<GroundPicture<'a>>; 3]);
 
-/// Layers with their pictures decoded.
-struct Looks<'a> {
-    layers: Vec<GroundLayer>,
-    pictures: Vec<[Option<Cow<'a, Picture>>; 3]>,
-    /// How those with a material are laid.
-    laid: Vec<Option<Laying>>,
-    plain: Option<Picture>,
+fn broken(layer: &GroundLayer, error: &str) -> String {
+    format!("a picture of the ground `{}`: {error}", layer.name)
 }
 
-impl<'a> Looks<'a> {
+/// Layers with their pictures.
+struct Looks {
+    layers: Vec<GroundLayer>,
+    pictures: Vec<[Option<Arc<PictureFile>>; 3]>,
+    /// How those with a material are laid.
+    laid: Vec<Option<Laying>>,
+    plain: Option<Arc<PictureFile>>,
+}
+
+impl Looks {
     /// Pictures that cannot be read are left out and named in `notes`.
-    fn new(layers: &[GroundLayer], found: Vec<Found<'a>>, notes: &mut Vec<String>) -> Self {
-        let mut decode = |layer: &GroundLayer, picture: Option<GroundPicture<'a>>| {
-            let bytes = match picture? {
-                GroundPicture::Read(picture) => return Some(Cow::Borrowed(picture)),
-                GroundPicture::File(bytes) => bytes,
+    fn new(layers: &[GroundLayer], found: Vec<Found>, notes: &mut Vec<String>) -> Self {
+        let mut open = |layer: &GroundLayer, picture: Option<GroundPicture>| {
+            let picture = match picture? {
+                GroundPicture::Read(file) => Ok(file.clone()),
+                GroundPicture::File(bytes) => PictureFile::open(&bytes.into()).map(Arc::new),
             };
-            let picture = Picture::from_file(bytes).map(Cow::Owned);
-            picture
-                .map_err(|e| notes.push(format!("a picture of the ground `{}`: {e}", layer.name)))
-                .ok()
+            picture.map_err(|e| notes.push(broken(layer, &e))).ok()
         };
         let (laid, pictures): (Vec<_>, Vec<_>) = found.into_iter().unzip();
         Self {
             pictures: (layers.iter().zip(pictures))
-                .map(|(layer, pictures)| pictures.map(|picture| decode(layer, picture)))
+                .map(|(layer, pictures)| pictures.map(|picture| open(layer, picture)))
                 .collect(),
             laid,
-            plain: layers.is_empty().then(plain),
+            plain: layers.is_empty().then(|| Arc::new(plain().into())),
             layers: layers.to_vec(),
         }
+    }
+
+    /// Unpacks every picture and leaves out those where that fails. Returns whether there were any.
+    fn without_broken(&mut self, notes: &mut Vec<String>) -> bool {
+        let before = notes.len();
+        for (layer, pictures) in self.layers.iter().zip(&mut self.pictures) {
+            for picture in pictures {
+                if let Some(Err(e)) = picture.as_ref().map(|picture| picture.pixels()) {
+                    notes.push(broken(layer, &e));
+                    *picture = None;
+                }
+            }
+        }
+        notes.len() > before
     }
 
     fn layers(&self) -> Vec<Layer<'_>> {
@@ -135,9 +149,9 @@ impl<'a> Looks<'a> {
         layers
             .map(|((layer, [color, normal, data]), laid)| {
                 let plain = Layer {
-                    color: color.as_deref(),
-                    normal: normal.as_deref(),
-                    data: data.as_deref(),
+                    color: color.as_ref(),
+                    normal: normal.as_ref(),
+                    data: data.as_ref(),
                     tile: layer.tile,
                     tint: layer.color,
                     roughness: layer.roughness,
@@ -273,7 +287,13 @@ impl Floor {
             Some(land) if same && self.follows(land, renderer)? => return Ok(()),
             Some(land) => {
                 self.remove(renderer);
-                self.add_wide(land, size, &looks(notes), renderer)
+                let mut looks = looks(notes);
+                let done = self.add_wide(land, size, &looks, renderer);
+                if done.is_err() && looks.without_broken(notes) {
+                    self.add_wide(land, size, &looks, renderer)
+                } else {
+                    done
+                }
             }
             None => {
                 let ground = Ground::new(terrain);
@@ -281,7 +301,15 @@ impl Floor {
                     return Ok(());
                 }
                 self.remove(renderer);
-                self.add_grid(ground, terrain.mix.clone(), &looks(notes), renderer)
+                let mix = terrain.mix.clone();
+                let mut looks = looks(notes);
+                let done = self.add_grid(&ground, mix.as_ref(), &looks, renderer);
+                let done = if done.is_err() && looks.without_broken(notes) {
+                    self.add_grid(&ground, mix.as_ref(), &looks, renderer)
+                } else {
+                    done
+                };
+                done.map(|()| Body::Grid(ground, mix))
             }
         };
         let body = done?;
@@ -291,11 +319,11 @@ impl Floor {
 
     fn add_grid(
         &mut self,
-        ground: Ground,
-        mix: Option<LayerMix>,
-        looks: &Looks<'_>,
+        ground: &Ground,
+        mix: Option<&LayerMix>,
+        looks: &Looks,
         renderer: &mut SceneRenderer,
-    ) -> Result<Body, String> {
+    ) -> Result<(), String> {
         let id = renderer.add_ground(&Grid {
             center: [0.0; 3],
             size: [ground.size; 2],
@@ -303,10 +331,10 @@ impl Floor {
             rows: ground.rows as u32,
             heights: &ground.heights,
             layers: &looks.layers(),
-            mix: mix_of(mix.as_ref()),
+            mix: mix_of(mix),
         });
         self.id = Some(id.map_err(shown)?);
-        Ok(Body::Grid(ground, mix))
+        Ok(())
     }
 
     /// Uploads what differs from the grid that is shown, if it has the same number of points.
@@ -349,7 +377,7 @@ impl Floor {
         &mut self,
         land: &Land,
         size: f32,
-        looks: &Looks<'_>,
+        looks: &Looks,
         renderer: &mut SceneRenderer,
     ) -> Result<Body, String> {
         let tiles = land.tiles();

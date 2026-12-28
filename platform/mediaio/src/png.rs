@@ -177,6 +177,19 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>, PngError> {
     encode_png_raw(image.width, image.height, bit_depth, &ct, &image.data)
 }
 
+/// The width and height that a PNG file says it has.
+pub fn png_size(bytes: &[u8]) -> Result<(u32, u32), PngError> {
+    // The first chunk has to be this one, and starts with both.
+    let head = bytes.get(..24).filter(|head| {
+        head.starts_with(b"\x89PNG\r\n\x1a\n") && head[12..16] == *b"IHDR"
+    });
+    let head = head.ok_or_else(|| PngError::Decode("missing PNG header".into()))?;
+    let number = |at: usize| {
+        u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]])
+    };
+    Ok((number(16), number(20)))
+}
+
 /// Decodes PNG retaining its native color type, palette, and bit depth (enforcing `limits` first).
 pub fn decode_png_raw(bytes: &[u8], limits: &DecodeLimits) -> Result<DecodedPng, PngError> {
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {

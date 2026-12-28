@@ -290,3 +290,111 @@ fn work_waits_for_a_quiet_moment_and_shows_what_it_made() {
     assert_eq!(store.get(other), None);
     assert_eq!(lock(&store.later).bytes, 0);
 }
+
+#[test]
+fn pictures_that_came_with_a_game_are_only_read() {
+    let (given, own) = (Folder::new("given"), Folder::new("own"));
+    let rgba: Vec<u8> = (0..256 * 256_usize)
+        .flat_map(|at| [(at % 256) as u8, (at / 256) as u8, (at / 7) as u8, 255])
+        .collect();
+    let whole = Sum::of(256, 256, Kind::Color, &rgba);
+    let packed = pack(256, 256, &rgba, Kind::Color, Care::Quick);
+    store(&given).put(whole, &packed).unwrap();
+    let broken = Sum::of(4, 4, Kind::Color, &rgba);
+    fs::write(given.0.join(name(broken)), b"half of it").unwrap();
+    let before = files(&given.0);
+
+    let store = Store::new([own.0.clone()]).with_given(given.0.clone());
+    let store = Arc::new(store);
+    assert!(store.has_given());
+    assert_eq!(store.get(whole), Some(packed.clone()));
+    assert_eq!(store.get(broken), None);
+    // The smaller sizes are those that the smaller picture would have.
+    let (width, height, less) = crate::smaller((256, 256), &rgba, 100, Kind::Color).unwrap();
+    let small = store.given_within(whole, 100).unwrap();
+    assert_eq!((small.width, small.height), (width, height));
+    assert_eq!(small, pack(width, height, &less, Kind::Color, Care::Quick));
+    assert_eq!(store.given_within(whole, 256), Some(packed));
+    assert_eq!(store.given_within(whole, 63), None, "too small to compress");
+
+    let (there, missing) = store.wanted();
+    assert_eq!((there.len(), missing), (2, 0));
+    assert!(there.iter().all(|path| path.starts_with(&given.0)));
+    let other = Sum::of(8, 8, Kind::Color, &rgba);
+    assert_eq!(store.get(other), None);
+    assert_eq!(store.wanted().1, 1);
+    store.finish();
+    assert_eq!(files(&given.0), before);
+    assert!(!own.0.exists());
+
+    let nothing = Store::new([]).with_given(own.0.clone());
+    assert!(!nothing.has_given());
+}
+
+#[test]
+fn the_small_sizes_of_a_picture_can_be_read_alone() {
+    let folder = Folder::new("part");
+    let rgba: Vec<u8> = (0..256 * 128 * 4_u32).map(|at| (at / 7) as u8).collect();
+    let sum = Sum::of(256, 128, Kind::Color, &rgba);
+    let packed = pack(256, 128, &rgba, Kind::Color, Care::Quick);
+    let there = store(&folder);
+    assert_eq!(there.part(sum, |_, _| 0), None);
+    there.put(sum, &packed).unwrap();
+    for less in 0..2 {
+        let (part, size) = there.part(sum, |_, _| less).unwrap();
+        assert_eq!(size, (256, 128));
+        assert_eq!(Some(part), packed.clone().within(256 >> less));
+    }
+    // Too small to be compressed, and more than there are.
+    assert_eq!(there.part(sum, |_, _| 2), None);
+    assert_eq!(there.part(sum, |_, _| 9), None);
+    // Half a file is none.
+    let path = folder.0.join(name(sum));
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+    assert_eq!(store(&folder).part(sum, |_, _| 1), None);
+}
+
+#[test]
+fn what_was_asked_for_goes_last() {
+    let folder = Folder::new("asked");
+    let packed = pack(64, 64, &picture(1), Kind::Color, Care::Quick);
+    let size = (HEAD + packed.bytes()) as u64;
+    let small = Arc::new(Store {
+        room: size * 4,
+        ..Store::new([folder.0.clone()])
+    });
+    let sums: Vec<_> = (0..5).map(|n| Sum::of(64, n, Kind::Color, &[])).collect();
+    for sum in &sums[..4] {
+        small.put(*sum, &packed).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(small.get(sums[0]).is_some());
+    small.put(sums[4], &packed).unwrap();
+    assert!(small.get(sums[0]).is_some(), "the oldest, but in use");
+    assert!(small.get(sums[1]).is_none());
+}
+
+#[test]
+fn other_things_are_kept_with_the_pictures() {
+    let (own, given) = (Folder::new("others"), Folder::new("others-given"));
+    let sum = Sum::of_all(&[b"what it", b"is made of"]);
+    assert_ne!(sum, Sum::of_all(&[b"what itis", b" made of"]));
+    let fresh = || Arc::new(Store::new([own.0.clone()]).with_given(given.0.clone()));
+    let store = fresh();
+    assert_eq!(store.find(sum), None);
+    assert_eq!(store.wanted().1, 1);
+    store.write_down(sum, b"something".to_vec());
+    store.finish();
+    assert_eq!(fresh().find(sum), Some(b"something".to_vec()));
+    let (files, missing) = store.wanted();
+    assert_eq!((files.len(), missing), (1, 0));
+
+    // It comes with a game like a picture, and what came with it goes first.
+    fs::create_dir_all(&given.0).unwrap();
+    fs::copy(&files[0], given.0.join(files[0].file_name().unwrap())).unwrap();
+    fs::write(&files[0], b"damaged and long enough").unwrap();
+    assert_eq!(fresh().find(sum), Some(b"something".to_vec()));
+    fs::remove_dir_all(&given.0).unwrap();
+    assert_eq!(fresh().find(sum), None);
+}

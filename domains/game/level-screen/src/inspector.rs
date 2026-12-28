@@ -33,6 +33,7 @@ mod sequence;
 mod shape;
 mod thinking;
 mod values;
+mod water;
 
 use shape::collider;
 use values::{script, script_file, values};
@@ -741,7 +742,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 26] = [
+    let sections: [(&str, Has, Take, Show); 27] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -861,6 +862,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.rides.is_some(),
             |c| c.rides = None,
             path::rides,
+        ),
+        (
+            "Water",
+            |c| c.water.is_some(),
+            |c| c.water = None,
+            water::water,
         ),
         (
             "Script",
@@ -1398,7 +1405,7 @@ fn missing(
     work: &mut Work<'_>,
     commands: &mut CommandSet,
 ) -> Option<&'static str> {
-    let kinds: [(&'static str, bool); 17] = [
+    let kinds: [(&'static str, bool); 18] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // What breaks falls as its material says.
         (
@@ -1440,6 +1447,7 @@ fn missing(
         ("part_nav_volume", work.all(|c| c.nav_volume.is_some())),
         ("part_path", work.all(|c| c.path.is_some())),
         ("part_ride", work.all(|c| c.rides.is_some())),
+        ("part_water", work.all(|c| c.water.is_some())),
     ];
     let entries: Vec<MenuEntry> = (kinds.iter())
         .filter(|(_, there)| !there)
@@ -1527,6 +1535,7 @@ pub fn add_part(
         "part_path" => {
             parts.path.get_or_insert_with(path::new_path);
         }
+        "part_water" => water::add(parts),
         "part_senses" => {
             parts.senses.get_or_insert_default();
         }

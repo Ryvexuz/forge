@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use game_script::{
     Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost, MaterialChange,
 };
-use gpu::scene::{GraphValue, Paint};
+use gpu::scene::{self, Paint};
 use live_link::level_document::{self as level, Effect, GroundLayer, Light, LightKind};
 use vfx::Tuning;
 
@@ -899,9 +899,9 @@ impl World {
                 values: match self.level.materials.get(material) {
                     Some(loaded) => {
                         let mut values = self.dyed(entity, part, loaded);
-                        let told = |value: &GraphValue| value.name == ALONG;
+                        let told = |value: &scene::GraphValue| &*value.name == ALONG;
                         if road && !values.iter().any(told) && loaded.takes(ALONG, &[1.0]).is_ok() {
-                            values.push(GraphValue::new(ALONG, &[1.0]));
+                            values.push(scene::GraphValue::new(ALONG, &[1.0]));
                         }
                         values
                     }

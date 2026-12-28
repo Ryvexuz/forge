@@ -100,7 +100,7 @@ pub struct Burning {
     /// Large ground where particles can hit it.
     around: GroundAround,
     /// The pictures of all effects, by path.
-    shown: BTreeMap<String, Arc<gpu::scene::Picture>>,
+    shown: BTreeMap<String, Arc<gpu::scene::PictureFile>>,
     /// Grows with each change of `shown`.
     pictured: u64,
     /// Grows whenever a new picture would look different.
@@ -148,7 +148,12 @@ impl Burning {
 
     /// The pictures of the particles by their names in [`Self::shown`], and a
     /// number that grows when they change.
-    pub fn pictures(&self) -> (u64, impl Iterator<Item = (&str, &Arc<gpu::scene::Picture>)>) {
+    pub fn pictures(
+        &self,
+    ) -> (
+        u64,
+        impl Iterator<Item = (&str, &Arc<gpu::scene::PictureFile>)>,
+    ) {
         let pictures = self.shown.iter();
         (
             self.pictured,

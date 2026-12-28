@@ -92,6 +92,15 @@ pub fn encode_jpeg(image: &Image, opts: JpegEncodeOptions) -> Result<Vec<u8>, Jp
     Ok(out)
 }
 
+/// The width and height that a JPEG file says it has.
+pub fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32), JpegError> {
+    let mut decoder = JpegDecoder::new_with_options(bytes, DecoderOptions::new_safe());
+    (decoder.decode_headers()).map_err(|e| JpegError::Decode(e.to_string()))?;
+    let info = decoder.info();
+    let info = info.ok_or_else(|| JpegError::Decode("missing JPEG SOF header info".into()))?;
+    Ok((u32::from(info.width), u32::from(info.height)))
+}
+
 /// Decodes JPEG bytes after parsing headers and enforcing `limits` before pixel allocation.
 pub fn decode_jpeg(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, JpegError> {
     if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {

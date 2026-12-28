@@ -14,12 +14,13 @@ use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_script::EntityId;
 use live_link::curve::{Spot, Way};
-use live_link::groundwork::Groundwork;
+use live_link::groundwork::{GroundPath, Groundwork};
 use live_link::land::Land;
 use live_link::level_document::{
     Asset, AssetKind, Body, Collider, Components, Content, Entity, InRow, LevelDocument, Lies,
     MAX_ALONG_PATH, MAX_AUTHORED_ENTITY_ID, MAX_RESOLVED_ENTITIES, Model as ShownModel, Override,
-    Path, PathRow, PrefabInstance, PrefabNode, ResolvedEntity, Shape, Solid, Value, entity_in_file,
+    Path, PathRow, PrefabInstance, PrefabNode, ResolvedEntity, Shape, Solid, Value, Water,
+    entity_in_file,
 };
 use live_link::relief::Relief;
 use scene::gltf::{GlbDocument, GlbMaterial, GlbMesh, GlbNode, GlbPlace, GlbPrimitive};
@@ -119,7 +120,11 @@ pub fn lay(
         }
         let roads = entities.iter().filter_map(|entity| {
             let path = entity.components.path.as_ref()?;
-            Some((path, place_of(entities, entity)))
+            Some(GroundPath {
+                path,
+                water: entity.components.water.as_ref(),
+                place: place_of(entities, entity),
+            })
         });
         if let Some(work) = Groundwork::new(terrain, roads) {
             *terrain = Arc::new(work).lay(terrain);
@@ -130,6 +135,13 @@ pub fn lay(
     Ok(with)
 }
 
+/// Whether the ground has the shape of a path, or of its river, or something of it has that of the
+/// ground.
+fn is_grounded(entity: &ResolvedEntity, path: &Path) -> bool {
+    let water = entity.components.water.as_ref();
+    path.is_grounded() || water.is_some_and(Water::digs)
+}
+
 /// As [`lay`] for a level whose ground has the roads in it already.
 pub fn lay_things(
     document: LevelDocument,
@@ -137,7 +149,7 @@ pub fn lay_things(
 ) -> Result<WithPaths, String> {
     let paths: Vec<(&ResolvedEntity, &Path)> = (entities.iter())
         .filter_map(|entity| Some((entity, entity.components.path.as_ref()?)))
-        .filter(|(_, path)| path.lays())
+        .filter(|(entity, path)| path.lays() || is_grounded(entity, path))
         .collect();
     let relief = Arc::new(Relief::new(document.terrain.as_ref()));
     let lanes = paths.into_iter().map(|(entity, path)| Lane {
@@ -151,11 +163,11 @@ pub fn lay_things(
     let lanes: Vec<Arc<Lane>> = lanes.map(Arc::new).collect();
     let mut laid = Laid::default();
     for lane in &lanes {
-        let place = entities.iter().find(|entity| entity.id == lane.owner);
+        let owner = entities.iter().find(|entity| entity.id == lane.owner);
         let owned = Owned {
-            place: place.map_or(Transform::IDENTITY, |entity| place_of(&entities, entity)),
+            place: owner.map_or(Transform::IDENTITY, |entity| place_of(&entities, entity)),
             things: Vec::new(),
-            grounded: lane.path.is_grounded(),
+            grounded: owner.is_some_and(|entity| is_grounded(entity, &lane.path)),
         };
         laid.owned.insert(lane.owner, owned);
     }

@@ -124,8 +124,8 @@ pub(super) fn sides(of: &GlbPrimitive) -> Option<Vec<[f32; 2]>> {
                     if flat[other] && root(&mut group, other as u32) == root(&mut group, t as u32) {
                         inside = true;
                     } else if dot(faces[other], faces[t]) < SHARP {
-                        let far = corners[other].iter().map(|&i| place[i as usize]);
-                        let far = far.filter(|i| *i != a && *i != b).last().unwrap_or(a);
+                        let mut far = corners[other].iter().map(|&i| place[i as usize]);
+                        let far = far.rfind(|i| *i != a && *i != b).unwrap_or(a);
                         let rises = dot(sub(points[far as usize], points[a as usize]), faces[t]);
                         kind = usize::from(rises > 0.0);
                     }
@@ -190,7 +190,19 @@ mod tests {
 
     /// Flat squares, each with corners of its own.
     fn squares(all: &[[Vec3; 4]]) -> GlbPrimitive {
-        let mut out = GlbPrimitive::default();
+        let mut out = GlbPrimitive {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            texcoords: Vec::new(),
+            texcoords_1: Vec::new(),
+            colors: Vec::new(),
+            tangents: Vec::new(),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices: Vec::new(),
+            material: None,
+            morph_targets: Vec::new(),
+        };
         for square in all {
             let first = out.positions.len() as u32;
             let [a, b, _, d] = *square;

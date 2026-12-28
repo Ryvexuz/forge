@@ -704,7 +704,10 @@ mod tests {
             }
             let all = shadows.kept.iter().flat_map(|k| &k.maps);
             let used: u32 = all.map(|m| m.place.mask().count_ones()).sum();
-            assert_eq!(used, shadows.masks.iter().map(|m| m.count_ones()).sum());
+            assert_eq!(
+                used,
+                shadows.masks.iter().map(|m| m.count_ones()).sum::<u32>()
+            );
         }
     }
 

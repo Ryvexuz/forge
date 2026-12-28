@@ -4,8 +4,6 @@
 
 // What pictures are read with, as in `g.shift.w`. A shadow has no use for that.
 var<private> sharper: f32 = 0.0;
-// And how much wider a pixel is where the size of its texture is known, as `g.past.y`. A shadow has no use for that.
-var<private> wider: f32 = 1.0;
 // What tells the thing from others like it, from 1 to 2048. Zero for one that is like the average.
 var<private> thing: u32 = 0u;
 

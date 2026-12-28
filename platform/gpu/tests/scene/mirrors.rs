@@ -135,6 +135,39 @@ fn a_mirror_on_the_ground_shows_what_stands_on_it() {
 }
 
 #[test]
+fn a_mirror_below_a_table_does_not_show_what_lies_on_it() {
+    let _gpu = serial();
+    // The picture has only the red top of a black table. From the floor one sees its lower side.
+    let mut world = world(Below::Floor(0.0));
+    world.instances = vec![
+        Instance::at(1, 0, [0.0; 3]),
+        Instance::at(0, 5, [0.0, 1.0, -2.0]).scaled([1.5, 0.01, 0.6]),
+        Instance::at(0, 1, [0.0, 1.015, -2.0]).scaled([1.45, 0.005, 0.58]),
+    ];
+    world.materials.push(glowing([0.0; 3]));
+    let mut scene = capture(&world);
+    let camera = Camera::look_at([0.0, 2.2, 3.0], [0.0, 0.3, -1.5], 1.0);
+    let frame = Frame::new(camera, mirroring(1.0));
+    shot(&mut scene, &frame);
+    let image = shot(&mut scene, &frame);
+    // The table itself ends above the middle of the picture.
+    let red = |rows: std::ops::Range<u32>| {
+        let places = rows.flat_map(|y| (0..SIZE.0).map(move |x| (x, y)));
+        places
+            .filter(|&(x, y)| {
+                let [r, g, ..] = image.pixel(x, y);
+                r > g.saturating_add(40)
+            })
+            .count()
+    };
+    let (top, mirrored) = (red(0..150), red(170..SIZE.1));
+    println!("{top} red pixels on the table, {mirrored} in the floor");
+    assert!(top > 3_000, "{top}");
+    // Its thin front edge is really seen there.
+    assert!(mirrored < top / 10, "{mirrored} {top}");
+}
+
+#[test]
 fn mirrors_follow_a_moving_eye() {
     let _gpu = serial();
     let mut scene = capture(&world(Below::Floor(0.0)));

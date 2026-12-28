@@ -369,6 +369,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         crate::carry::entity_fields(r, shared);
         crate::sequence::entity_fields(r, shared);
         crate::paths::entity_fields(r, shared);
+        crate::water::entity_fields(r, shared);
         crate::nav::entity_methods(r, shared);
         crate::look::entity_methods(r, shared);
         crate::breaking::entity_methods(r, shared);
@@ -682,6 +683,7 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     effects(&Library::new(lua, shared, "effects")?)?;
     crate::decals::library(&Library::new(lua, shared, "decals")?)?;
     crate::plants::library(&Library::new(lua, shared, "plants")?)?;
+    crate::water::library(&Library::new(lua, shared, "water")?)?;
     input(&Library::new(lua, shared, "input")?)?;
     ui(&Library::new(lua, shared, "ui")?)?;
     save(&Library::new(lua, shared, "save")?)?;

@@ -78,9 +78,9 @@ def embers(rate, radius, speed, life, size=(0.012, 0.030), angle=25):
 
 EFFECTS = {
     # The furnace
-    "mouth_fire": [fire("flames", 14, 0.42, (0.5, 0.9), (0.4, 0.8), (0.6, 1.4), 2.6, (2.6, 9)),
+    "mouth_fire": [fire("flames", 14, 0.42, (0.5, 0.9), (0.4, 0.8), (0.6, 1.4), 1.3, (2.6, 9)),
                    embers(9, 0.4, (0.8, 2.0), (0.8, 1.9))],
-    "throat_fire": [fire("flames", 16, 0.8, (1.1, 1.9), (0.5, 1.0), (1.5, 2.8), 2.4, (3.0, 14)),
+    "throat_fire": [fire("flames", 16, 0.8, (1.1, 1.9), (0.5, 1.0), (1.5, 2.8), 1.3, (3.0, 14)),
                     embers(26, 0.8, (2, 4.5), (1.8, 4.0), (0.02, 0.05))],
     "chimney": [{"name": "smoke", "rate": 5, "life": [6, 9], "shape": {"kind": "cone", "angle": 7, "radius": 0.5},
                  "speed": [2.2, 3.2], "gravity": -0.02, "drag": 0.25, "wind": 1,

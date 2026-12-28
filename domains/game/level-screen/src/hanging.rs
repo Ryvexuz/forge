@@ -49,7 +49,7 @@ pub struct Hanging {
     /// Path, how it hangs and where.
     all: Vec<(String, Decal, Transform)>,
     /// The pictures of all decals, by path.
-    shown: BTreeMap<String, Arc<gpu::scene::Picture>>,
+    shown: BTreeMap<String, Arc<gpu::scene::PictureFile>>,
     /// Grows with each change of `shown` or `known`.
     pictured: u64,
     /// Grows whenever a new picture of the level would look different.
@@ -96,7 +96,7 @@ impl Hanging {
     }
 
     /// A picture that one of [`Self::loaded`] names, once it has been read.
-    pub fn picture(&self, path: &str) -> Option<&Arc<gpu::scene::Picture>> {
+    pub fn picture(&self, path: &str) -> Option<&Arc<gpu::scene::PictureFile>> {
         self.shown.get(path)
     }
 

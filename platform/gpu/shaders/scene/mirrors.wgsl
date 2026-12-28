@@ -16,6 +16,12 @@ struct Mirrored {
 // `roughness` is that of the lobe around `dir`. The surface faces `face`, and shows
 // `weight` of what it mirrors.
 fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32) -> Mirrored {
+    // What rough surfaces mirror is soft, so larger cells will do.
+    return mirrored_in(pos, face, dir, roughness, weight, select(0, 1, roughness > 0.2));
+}
+
+// The walk stops at cells of level `finest`.
+fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32, finest: i32) -> Mirrored {
     var out = Mirrored(vec3<f32>(0.0), 0.0);
     let sharp = 1.0 - smoothstep(g.mirrors.y * 0.7, g.mirrors.y, roughness);
     if (lacks(MIRRORS) || g.mirrors.x * sharp * weight <= 0.01) {
@@ -47,9 +53,6 @@ fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f3
         * vec3<f32>(dot(face, g.right.xyz), dot(face, g.up.xyz), dot(face, g.forward.xyz));
     let across = turn.xy * vec2<f32>(2.0, -2.0) / size;
     let own = turn.z - turn.x + turn.y;
-    // What rough surfaces mirror is soft, so larger cells will do.
-    let finest = select(0, 1, roughness > 0.2);
-
     let top = i32(textureNumLevels(nearest_stored)) - 1;
     let limit = i32(g.mirrors.z);
     var level = finest;
@@ -84,7 +87,7 @@ fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f3
             continue;
         }
         let entry = near / at.z - near / blocks;
-        if (entry < 0.1 + 0.04 * near / blocks) {
+        if (entry < 0.1 + 0.04 * near / blocks && rises(vec2<i32>(cell), level, pace, blocks)) {
             met = true;
             break;
         }
@@ -126,6 +129,20 @@ fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f3
     let sure = 1.0 - smoothstep(0.75, 1.0, f32(i) / f32(limit));
     out.share = inside * sure * sharp * g.mirrors.x;
     return out;
+}
+
+// Whether a ray gets to what is in a cell from the side that the picture shows. Below a table it meets
+// the back of what is drawn there, which looks different. The ray has to go away from the eye faster than
+// the surface does.
+fn rises(cell: vec2<i32>, level: i32, pace: vec3<f32>, here: f32) -> bool {
+    let along = round(normalize(pace.xy) * 1.5);
+    let by = vec2<i32>(along);
+    let next = textureLoad(nearest_stored, cell + by, level).r - here;
+    let before = here - textureLoad(nearest_stored, cell - by, level).r;
+    // `pace` is for one texel along its longer side.
+    let ray = pace.z * length(along) * f32(1u << u32(level)) / length(pace.xy);
+    // At an edge one of the two is a step to something else.
+    return ray < min(next, before) + 1e-6;
 }
 
 fn seen_at(uv: vec2<f32>, blur: f32) -> vec3<f32> {

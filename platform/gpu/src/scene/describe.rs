@@ -1083,6 +1083,9 @@ pub struct Quality {
     /// are larger lose their largest sizes when they are loaded, so this counts for what is loaded
     /// from then on. Half as much takes a quarter of the memory.
     pub pictures: u32,
+    /// Bytes on the graphics card for the pictures of models, see
+    /// [`super::SceneRenderer::fit_pictures`].
+    pub picture_room: u64,
     /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
     /// of it is worked out in each frame. With zero they are painted on the sky.
     pub clouds: u32,
@@ -1104,6 +1107,7 @@ impl Quality {
         glows: 0,
         mist: 64,
         pictures: 1024,
+        picture_room: 256 << 20,
         clouds: 0,
     };
     pub const MEDIUM: Self = Self {
@@ -1121,6 +1125,7 @@ impl Quality {
         glows: 12,
         mist: 96,
         pictures: 2048,
+        picture_room: 512 << 20,
         clouds: 512,
     };
     pub const HIGH: Self = Self {
@@ -1135,12 +1140,14 @@ impl Quality {
         glows: 32,
         mist: 128,
         pictures: u32::MAX,
+        picture_room: 1 << 30,
         clouds: 1024,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {
         lamp_updates: u32::MAX,
         models: 50,
+        picture_room: 2 << 30,
         bounce: 512,
         mirrors: 128,
         glows: 96,
@@ -1200,6 +1207,8 @@ pub struct Frame<'a> {
     /// layer unless it says otherwise.
     pub ground_takes: u8,
     pub tracks: &'a [super::Track<'a>],
+    /// What is transparent is drawn over it, also where it is below the surface.
+    pub waters: &'a [super::Water],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -1233,6 +1242,7 @@ impl Frame<'_> {
             decals: &[],
             ground_takes: 1,
             tracks: &[],
+            waters: &[],
             overlay: None,
             grid: None,
             lines: &[],

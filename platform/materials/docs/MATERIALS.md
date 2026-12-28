@@ -143,7 +143,7 @@ colour that goes into a number is its red.
 | `coordinates` | Coordinates | Where on its pictures a point is: larger or smaller, turned, moved, and moving with time |
 | `position` | Place | Where a point is: in the world, next to the thing it is on, or in its model |
 | `thing` | Place of the Thing | Where the thing itself is. The same for all of its points |
-| `edges` | Edges and Corners | Metres to the next edge of a flat side, to the next corner that dirt gets stuck in, and up from the lowest point of the model |
+| `edges` | Edges and Corners | How many metres it is to the next edge of a flat side, to the next corner that dirt gets stuck in, and up from the lowest point of the model |
 | `chance` | Chance of the Thing | Three numbers from 0 to 1 that are others for each thing and stay with it, so that equal things differ |
 | `normal` | Normal | The direction that the surface faces, in the world |
 | `view` | View | The direction to the eye, and how far away it is |

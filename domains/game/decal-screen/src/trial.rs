@@ -52,7 +52,7 @@ pub struct Trial {
     waiting: bool,
     loaded: Option<LoadedDecal>,
     track: Track,
-    pictures: BTreeMap<String, Arc<gpu::scene::Picture>>,
+    pictures: BTreeMap<String, Arc<gpu::scene::PictureFile>>,
     floor: Terrain,
     seed: u32,
     framed: bool,

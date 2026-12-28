@@ -240,7 +240,6 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var made: Graph;
     if (has(GRAPH)) {
         sharper = g.shift.w;
-        wider = g.past.y;
         thing = in.takes >> 8u;
         let seen = seen_from(graph_eye(), in.world);
         made = graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,

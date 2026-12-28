@@ -1,4 +1,4 @@
-//! What roads do to the ground below them.
+//! What roads and rivers do to the ground below them.
 //!
 //! The ground of a level stays as it was made. Whoever shows it or walks on it asks for it with the
 //! roads in it, and so a road can move and the ground closes behind it. Large ground is worked on
@@ -13,10 +13,15 @@ use foundation::transform::Transform;
 use crate::curve::Way;
 use crate::land::{LandTile, TILE, TILE_POINTS, TileId};
 use crate::level::TerrainHeightfield;
-use crate::level_document::{LayerMix, Lies, MAX_HEIGHTFIELD_SIDE, Path, Terrain};
+use crate::level_document::{
+    LayerMix, Lies, MAX_HEIGHTFIELD_SIDE, Path, Terrain, Water, WaterKind,
+};
+use crate::water;
 
 /// Metres that the ground lies below the surface of a road, so that it never comes through.
 const SUNK: f64 = 0.06;
+/// Metres that the banks of a river are above its water at its sides.
+const BANK: f64 = 0.1;
 /// Metres between two places along a road at most, and how far it may be from the straight lines
 /// between them.
 const LONGEST: f64 = 4.0;
@@ -34,7 +39,16 @@ const FINEST: f64 = (1 << 20) as f64;
 /// Smallest and largest x and z.
 type Area = [[f64; 2]; 2];
 
-/// One road as the ground knows it.
+/// A path that may change the ground.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundPath<'a> {
+    pub path: &'a Path,
+    /// What flows along it.
+    pub water: Option<&'a Water>,
+    pub place: Transform,
+}
+
+/// One road or river as the ground knows it.
 struct Lane {
     /// What it was made from.
     path: Path,
@@ -54,6 +68,8 @@ struct Shapes {
     fade: f64,
     /// Metres below the road.
     sunk: f64,
+    /// Metres that the middle of a river is deep. Towards its sides it gets shallow.
+    deep: Option<f64>,
 }
 
 /// From one place on a road to the next.
@@ -112,6 +128,7 @@ impl PartialEq for Lane {
             && self.path.closed == other.path.closed
             && self.path.width == other.path.width
             && self.path.road == other.path.road
+            && self.shapes == other.shapes
             && self.paints.map(|(layer, _)| layer) == other.paints.map(|(layer, _)| layer)
     }
 }
@@ -140,6 +157,12 @@ fn meets([from, to]: &Area, low: [f64; 2], high: [f64; 2], more: f64) -> bool {
     (0..2).all(|axis| from[axis] - more <= high[axis] && to[axis] + more >= low[axis])
 }
 
+/// Every triangle of the ground that is partly below a road goes with it as a whole. It reaches so
+/// far.
+fn beside(cell: f64) -> f64 {
+    cell * std::f64::consts::SQRT_2
+}
+
 /// Where two lists begin and end to differ, in each of them.
 fn differ<T: PartialEq>(a: &[T], b: &[T]) -> ([usize; 2], [usize; 2]) {
     let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
@@ -156,17 +179,17 @@ fn within(points: &[f64], low: f64, high: f64) -> Range<usize> {
 }
 
 impl Lane {
-    /// `None` for a path that leaves the ground alone.
-    fn new(path: &Path, place: Transform, terrain: &Terrain, cell: f64) -> Option<Self> {
+    /// `None` for a path without a road, or with one that leaves the ground alone.
+    fn road(path: &Path, place: Transform, terrain: &Terrain, cell: f64) -> Option<Self> {
         let road = path.road.as_ref()?;
         let wider = f64::from(road.wider);
-        // Every triangle of the ground that is partly below the road goes with it as a whole.
-        let beside = cell * std::f64::consts::SQRT_2;
+        let beside = beside(cell);
         let shapes = match road.lies {
             Lies::Shape(fade) => Some(Shapes {
                 full: wider + beside,
                 fade: f64::from(fade),
                 sunk: if road.surface.is_some() { SUNK } else { 0.0 },
+                deep: None,
             }),
             Lies::Follow | Lies::Free => None,
         };
@@ -189,6 +212,38 @@ impl Lane {
                 ([x, z], y, half, rounded(right.y / level))
             })
             .collect();
+        Some(Self::along(path, place, &spots, shapes, paints))
+    }
+
+    /// The bed of a river. `None` for water that leaves the ground alone.
+    fn bed(path: &Path, water: &Water, place: Transform, cell: f64) -> Option<Self> {
+        let WaterKind::River { bed: Some(fade) } = water.kind else {
+            return None;
+        };
+        let banks = water::Basin::banks(path, place, LONGEST);
+        let spots: Vec<_> = (banks.into_iter())
+            .map(|bank| {
+                let [x, y, z] = bank.at.to_array().map(rounded);
+                ([x, z], y, rounded(bank.half), 0.0)
+            })
+            .collect();
+        let shapes = Shapes {
+            full: beside(cell),
+            fade: f64::from(fade),
+            sunk: 0.0,
+            deep: Some(f64::from(water.deep)),
+        };
+        Some(Self::along(path, place, &spots, Some(shapes), None))
+    }
+
+    /// `spots` are places by x and z, how high they are, half of the width and the tilt there.
+    fn along(
+        path: &Path,
+        place: Transform,
+        spots: &[([f64; 2], f64, f64, f64)],
+        shapes: Option<Shapes>,
+        paints: Option<(usize, f64)>,
+    ) -> Self {
         let steps: Vec<Step> = (spots.windows(2))
             .map(|ends| {
                 let [(a, low, half_a, tilt_a), (b, high, half_b, tilt_b)] = [ends[0], ends[1]];
@@ -210,7 +265,7 @@ impl Lane {
             paints,
         };
         lane.boxes = lane.boxes_of(&lane.steps);
-        Some(lane)
+        lane
     }
 
     /// What some of the steps reach, for every [`BUNCH`] of them.
@@ -342,8 +397,15 @@ impl Lane {
             } else {
                 0.0
             };
+            let to = match shapes.deep {
+                Some(deep) => {
+                    let side = (away / half.max(1e-6)).min(1.0);
+                    height + BANK - (deep + BANK) * (1.0 - side * side)
+                }
+                None => height - shapes.sunk,
+            };
             let old = f64::from(heights[index]);
-            heights[index] = (old + (height - shapes.sunk - old) * share) as f32;
+            heights[index] = (old + (to - old) * share) as f32;
         });
     }
 
@@ -385,7 +447,12 @@ impl Lane {
     /// Lowest and highest place of the road between these places.
     fn span(&self, low: [f64; 2], high: [f64; 2]) -> Option<[f32; 2]> {
         let mut out: Option<[f32; 2]> = None;
-        let (more, full) = (self.beyond(), self.shapes.as_ref()?.full);
+        let shapes = self.shapes.as_ref()?;
+        let (more, full) = (self.beyond(), shapes.full);
+        let (below, above) = match shapes.deep {
+            Some(deep) => (deep, BANK),
+            None => (SUNK, 0.0),
+        };
         for step in &self.steps {
             let half = step.half[0].max(step.half[1]);
             let inside = (0..2).all(|axis| {
@@ -397,8 +464,8 @@ impl Lane {
                 continue;
             }
             let lean = step.tilt[0].abs().max(step.tilt[1].abs()) * (half + full);
-            let least = step.height[0].min(step.height[1]) - lean - SUNK;
-            let most = step.height[0].max(step.height[1]) + lean;
+            let least = step.height[0].min(step.height[1]) - lean - below;
+            let most = step.height[0].max(step.height[1]) + lean + above;
             let old = out.unwrap_or([f32::INFINITY, f32::NEG_INFINITY]);
             out = Some([old[0].min(least as f32), old[1].max(most as f32)]);
         }
@@ -410,7 +477,7 @@ impl Groundwork {
     /// What these paths do to the ground. `None` if that is nothing.
     pub fn new<'a>(
         terrain: &Terrain,
-        paths: impl IntoIterator<Item = (&'a Path, Transform)>,
+        paths: impl IntoIterator<Item = GroundPath<'a>>,
     ) -> Option<Self> {
         let size = f64::from(terrain.size);
         let paths: Vec<_> = paths.into_iter().collect();
@@ -418,13 +485,15 @@ impl Groundwork {
             (_, Some(land)) => size / land.cells() as f64,
             (Some(_), None) => return None,
             (None, None) => {
-                let factor = factor_for(terrain, paths.iter().map(|(path, _)| *path));
+                let factor = factor_for(terrain, &paths);
                 size / (coarsest(terrain) * factor) as f64
             }
         };
-        let lanes = paths.into_iter();
-        let lanes = lanes.filter_map(|(path, place)| Lane::new(path, place, terrain, cell));
-        let lanes: Vec<Lane> = lanes.collect();
+        let mut lanes = Vec::new();
+        for GroundPath { path, water, place } in paths {
+            lanes.extend(water.and_then(|water| Lane::bed(path, water, place, cell)));
+            lanes.extend(Lane::road(path, place, terrain, cell));
+        }
         (!lanes.is_empty()).then(|| Self {
             lanes,
             size,
@@ -665,17 +734,23 @@ fn coarsest(terrain: &Terrain) -> usize {
     cells.saturating_sub(1).max(1)
 }
 
-/// How many times finer the ground has to be for these roads.
-fn factor_for<'a>(terrain: &Terrain, paths: impl Iterator<Item = &'a Path>) -> usize {
-    let needs = paths.filter_map(|path| match path.road.as_ref()?.lies {
-        Lies::Shape(fade) => {
-            let widths = path.points.iter().map(|point| point.width);
-            let widths = widths.map(|width| width.unwrap_or(path.width));
-            let narrow = widths.fold(f32::INFINITY, f32::min);
-            Some(f64::from(narrow * 0.5 + fade) * 0.5)
-        }
-        _ => None,
+/// How many times finer the ground has to be for these roads and rivers.
+fn factor_for(terrain: &Terrain, paths: &[GroundPath<'_>]) -> usize {
+    let narrow = |path: &Path| {
+        let widths = path.points.iter().map(|point| point.width);
+        let widths = widths.map(|width| width.unwrap_or(path.width));
+        f64::from(widths.fold(f32::INFINITY, f32::min))
+    };
+    let roads = paths.iter().filter_map(|GroundPath { path, .. }| {
+        let Lies::Shape(fade) = path.road.as_ref()?.lies else {
+            return None;
+        };
+        Some((narrow(path) * 0.5 + f64::from(fade)) * 0.5)
     });
+    // A river needs a few points across to be round.
+    let rivers = paths.iter().filter(|p| p.water.is_some_and(Water::digs));
+    let rivers = rivers.map(|river| narrow(river.path) * 0.25);
+    let needs = roads.chain(rivers);
     let need = needs.fold(2.0, f64::min).max(0.5);
     let field = terrain.heightfield.as_ref();
     let most = field.map_or(Terrain::PLAIN_SIDE, |field| field.ncols.max(field.nrows));
@@ -859,6 +934,14 @@ mod tests {
         }
     }
 
+    fn of(path: &Path) -> GroundPath<'_> {
+        GroundPath {
+            path,
+            water: None,
+            place: Transform::IDENTITY,
+        }
+    }
+
     fn hills(side: usize, size: f32) -> Terrain {
         let mut terrain = Terrain::flat(size);
         terrain.layers = ["Grass", "Gravel", "Rock"].map(GroundLayer::new).to_vec();
@@ -875,7 +958,7 @@ mod tests {
     }
 
     fn laid(terrain: &Terrain, path: &Path) -> Terrain {
-        let work = Groundwork::new(terrain, [(path, Transform::IDENTITY)]).unwrap();
+        let work = Groundwork::new(terrain, [of(path)]).unwrap();
         Arc::new(work).lay(terrain)
     }
 
@@ -925,6 +1008,55 @@ mod tests {
         }
         // The level itself knows nothing of it.
         assert_eq!(terrain, hills(65, 128.0));
+    }
+
+    #[test]
+    fn a_river_lies_in_a_bed_between_its_banks() {
+        let terrain = hills(65, 128.0);
+        let path = Path {
+            road: None,
+            width: 12.0,
+            ..road(Lies::Free, &[[-50.0, 3.0, 0.0], [50.0, 1.0, 0.0]])
+        };
+        let mut water = Water::new(WaterKind::River { bed: Some(5.0) });
+        water.deep = 2.5;
+        let laid = |water: &Water| {
+            let river = GroundPath {
+                water: Some(water),
+                ..of(&path)
+            };
+            Some(Arc::new(Groundwork::new(&terrain, [river])?).lay(&terrain))
+        };
+        let after = laid(&water).unwrap();
+        let height = |terrain: &Terrain, x: f32, z: f32| {
+            let field = terrain.heightfield.as_ref().unwrap();
+            let count = (field.ncols - 1) as f32;
+            let [column, row] = [x, z].map(|v| ((v / 128.0 + 0.5) * count).round() as usize);
+            field.heights[row * field.ncols + column]
+        };
+        for x in [-32.0, 0.0, 16.0, 40.0] {
+            let surface = 2.0 - x * 0.02;
+            assert!(
+                (height(&after, x, 0.0) - (surface - 2.5)).abs() < 0.02,
+                "{x}"
+            );
+            // From one bank to the other it is round.
+            for z in [-4.0_f32, -2.0, 2.0, 4.0] {
+                let deep = surface - height(&after, x, z);
+                let round = 2.6 * (1.0 - (z / 6.0).powi(2)) - 0.1;
+                assert!((deep - round).abs() < 0.02, "{x} {z}: {deep}");
+            }
+            // The banks keep the water in, and what is far away stays.
+            for z in [-6.0, 6.0] {
+                let above = height(&after, x, z) - surface;
+                assert!((above - 0.1).abs() < 0.02, "{x} {z}: {above}");
+            }
+            for z in [-24.0, 24.0] {
+                assert_eq!(height(&after, x, z), height(&terrain, x, z), "{x} {z}");
+            }
+        }
+        water.kind = WaterKind::River { bed: None };
+        assert!(laid(&water).is_none());
     }
 
     #[test]
@@ -991,7 +1123,8 @@ mod tests {
             &[[-300.0, 6.0, 10.0], [0.0, 9.0, -20.0], [300.0, 2.0, 40.0]],
         );
         let place = Transform::new(Vec3::new(5.0, 1.0, 0.0), Quat::IDENTITY, Vec3::ONE);
-        let work = Arc::new(Groundwork::new(&terrain, [(&path, place)]).unwrap());
+        let work =
+            Arc::new(Groundwork::new(&terrain, [GroundPath { place, ..of(&path) }]).unwrap());
         let shaped = work.lay(&terrain).land.unwrap();
         assert_ne!(shaped, land);
         let curve = Curve::new(&path, DVec3::ONE);
@@ -1044,7 +1177,7 @@ mod tests {
             assert!(low <= span[0] && high >= span[1], "{id:?}");
         }
         assert!(shaped.differences(&shaped.clone()).is_empty());
-        let same = Groundwork::new(&terrain, [(&path, place)]).unwrap();
+        let same = Groundwork::new(&terrain, [GroundPath { place, ..of(&path) }]).unwrap();
         assert_eq!(*work, same);
         assert!(
             shaped
@@ -1065,8 +1198,7 @@ mod tests {
             road(Lies::Shape(3.0), &across),
         ];
         let work = |terrain: &Terrain, paths: &[Path]| {
-            let paths = paths.iter().map(|path| (path, Transform::IDENTITY));
-            Arc::new(Groundwork::new(terrain, paths).unwrap())
+            Arc::new(Groundwork::new(terrain, paths.iter().map(of)).unwrap())
         };
         let mut moved = paths.clone();
         moved[0].points[5].at = [-15.0, 9.0, 40.0];

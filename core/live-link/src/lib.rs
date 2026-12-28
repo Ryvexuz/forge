@@ -12,6 +12,7 @@ pub mod relief;
 pub mod round_trip;
 pub mod studio_bridges;
 pub mod units;
+pub mod water;
 
 pub use audio_out::WinmmAudioOut;
 pub use units::{LengthUnit, OriginConvention, SpatialFrame, UpAxis};

@@ -16,7 +16,7 @@ use game_script::LogLevel;
 use game_script::debug::Go;
 use live_link::level_document::{
     AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID,
-    Script, Shape,
+    Script, Shape, Water, WaterKind, Waves,
 };
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
@@ -1363,10 +1363,11 @@ impl LevelScreen {
                     editor.add_volume(at)?;
                 }
             }
-            "add_path" | "add_road" | "draw_path" => {
+            "add_path" | "add_road" | "add_river" | "draw_path" => {
                 self.viewport.sculpt = None;
                 let kind = match id {
                     "add_road" => NewPath::Road,
+                    "add_river" => NewPath::River,
                     _ => NewPath::Plain,
                 };
                 // The tool goes on with the path that is selected, and puts itself away again.
@@ -1957,6 +1958,22 @@ fn new_object(id: &str) -> Entity {
         "add_camera" => {
             parts.camera = Some(inspector::CAMERA);
             "Camera"
+        }
+        "add_lake" => {
+            parts.water = Some(Water::new(WaterKind::Lake([20.0; 2])));
+            "Lake"
+        }
+        "add_sea" => {
+            parts.water = Some(Water {
+                waves: Some(Waves {
+                    height: 0.8,
+                    length: 24.0,
+                    to: 0.0,
+                }),
+                clear: 10.0,
+                ..Water::new(WaterKind::Sea)
+            });
+            "Sea"
         }
         _ => "Object",
     };

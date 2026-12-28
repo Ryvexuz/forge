@@ -106,6 +106,9 @@ ragdoll [mass KILOGRAMS] [limp]
 grip "JOINT" at X Y Z [degrees X Y Z]
 path [closed] [width METRES]
 rides ENTITY speed S [start METRES] [again | back] [near TAG] [turned | facing]
+water sea [deep METRES] [flow X Z] [waves H L] [to DEGREES] [color R G B] [clear METRES] [foam F]
+water lake X Z [deep METRES] [flow X Z] [waves H L] [to DEGREES] [color R G B] [clear METRES] [foam F]
+water river [bed METRES] [deep METRES] [flow SPEED] [waves H L] [to DEGREES] [color R G B] [clear METRES] [foam F]
 sequence ASSET [speed S] [start]
 spawn GROUP
 mind ASSET
@@ -133,6 +136,7 @@ property NAME TYPE VALUE
 | `senses` | Whom it sees and hears: those with one of the tags. Sees 20 metres far and 120 degrees wide, and within `near` 1.5 all around. Notices somebody at the end of its sight after 0.4 seconds. `hearing` is times how far noises carry, and `remember` how long it keeps somebody in mind, 8 seconds. With `sight 0` it is blind and with `hearing 0` deaf |
 | `grip` | Where a hand goes while something is carried, one line for each. See [On a joint](#on-a-joint) |
 | `path`, `rides` | See [Paths](#paths). `point`, `road` and `along` lines after `path` say where it goes and what is on it |
+| `water` | See [Water](#water) |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
 | `tags` | For `world.find_all` |
@@ -404,7 +408,7 @@ along model ASSET [material MATERIAL] every METRES [gaps A B] [side M] [up M] [t
 | `road` | One for each path. `follow` lies on the ground, wherever that is, and the heights of the points do not matter. `shape` brings the ground to the height of the path, and back to its own within FADE metres beside it. `free` leaves the ground alone, such as on a bridge, and has an underside |
 | `wider`, `paint` | So many metres on each side belong to the road for the ground. `paint` covers the ground below with one of its layers. A `bare` road is only that: a path trodden in the ground, or a flat strip to build on |
 | `tile` | Metres of the picture across and along, 0 4 without the word. 0 across is the whole width. The upper side of the picture points along the path |
-| `material` | A material for the road, or for the models along the path. It takes the place of the pictures, the colour and the roughness, also of what the models have of their own, and says what they are like to touch. It is laid in the world, so its pieces fit, but stones and boards do not turn with a bend |
+| `material` | A material for the road, or for the models along the path. It takes the place of the pictures, the colour and the roughness, also of what the models have of their own, and says what they are like to touch. It is laid in the world, so its pieces fit. On a road, stones and boards turn with its bends if the material has a parameter `along`, as the ready ones do. On models along the path they do not |
 | `thick` | How far the sides go down, 0.2 metres without the word. `roughness` is 0.9, `friction` 0.5 |
 | `along` | The same thing over and over, up to 16 lines for each path. -Z points along the path, and `turn` turns that. `side` is to the right, `gaps` keep the beginning and the end free. `fit` changes the distance a little, so that the last one is at the end of the path |
 | `ground`, `upright` | Stands on the ground instead of the path, and does not lean on slopes |
@@ -442,6 +446,51 @@ Scripts know `entity:path_at(metres)`, `entity:path_nearest(point)`, `entity:pat
 In the level editor, Create > Path and Create > Road put a point with each click on the ground. A click on
 the first point closes the path, Escape ends it, and Draw Path (L) goes on with the selected one. Its points,
 the marks between them for new ones and the handles beside them can be pulled in the view. Everything else is in the inspector.
+
+## Water
+
+```text
+entity 40 "Sea"
+  position 0 -2 0
+  water sea waves 1.2 30 to 60
+
+entity 41 "Mill pond"
+  position 80 6 -40
+  rotation-degrees 0 20 0
+  water lake 40 25 deep 5 clear 3
+
+entity 42 "Brook"
+  path width 7
+  point -60 9 0
+  point 0 7 -12
+  point 58 6.1 -40 width 12
+  water river bed 6 deep 1.5 flow 1.6 waves 0.08 2.5
+```
+
+The surface is as high as the entity. `sea` is wherever the ground is lower. `lake X Z` has these sides, across
+and along its entity, and turns with it. Its corners are meant to be hidden in the ground around it. A `river`
+goes along the path of its entity and is as wide as that. With `bed` the ground is dug out below it, `deep`
+metres in the middle and less towards the sides, and goes back to its own height within so many metres beside
+it. Without `bed` the river lies on whatever is there.
+
+- `deep` is how far down there is water: 1000 metres in the sea, 20 in a lake and 2 in a river without the word.
+  What is below that is dry, such as a tunnel.
+- `flow` takes along what floats: metres per second to the right of the entity and backwards. A river has one
+  number, along its path. At its sides it is slower.
+- `waves H L` are at most `H` metres from the lowest to the highest place, and the longest are `L` metres long. They
+  go to -Z, or so many degrees to the left of it with `to`. Waves higher than 0.14 of their length would break and
+  are refused. How fast they go follows from their length, as on deep water.
+- `color` is that of deep water, linear and 0.01 0.045 0.05 without the word. `clear` is after how many metres most of
+  what is behind the water has that colour, usually 6. `foam` along shores goes from 0 to 1 and is 0.5.
+
+What is `dynamic` floats by the part of its volume that is under water: light things rise and heavy ones sink, and
+they lie on the waves that are drawn. What is heavier than 1000 kilograms for each cubic metre sinks. A `mesh` counts
+as filled. A `character` swims where it does not get down to the ground any more. Walkers go around water that is
+deeper than a metre. All water is loaded from the start, also in a level in parts. Where two overlap, the higher
+surface counts. Water can move, except for a river with a `bed`.
+
+Scripts get the events `water_enter` and `water_exit`, and know `water.at(point)`, `entity.swimming` and
+`entity.submerged`.
 
 ## Cutscenes
 

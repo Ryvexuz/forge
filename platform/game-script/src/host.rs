@@ -617,6 +617,11 @@ pub trait GameHost {
         None
     }
 
+    /// Water, for the library `water` and `entity.swimming`. A game without it answers `None`.
+    fn water(&mut self) -> Option<&mut dyn crate::WaterHost> {
+        None
+    }
+
     /// Joints that follow things, for `entity:aim` and `entity:reach`. A game without them answers
     /// `None`.
     fn aiming(&mut self) -> Option<&mut dyn crate::AimHost> {

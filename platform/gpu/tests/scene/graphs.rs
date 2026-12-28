@@ -34,7 +34,7 @@ pub(super) fn def(nodes: &[Short]) -> MaterialDef {
     def
 }
 
-fn word(text: &str) -> Value {
+pub(super) fn word(text: &str) -> Value {
     Value::Text(text.to_owned())
 }
 
@@ -487,7 +487,7 @@ fn pictures_are_read_as_they_are_meant() {
         }];
         let compiled = Arc::new(compile(&show, false).unwrap());
         let loader = scene.renderer().loader();
-        let picture = loader.graph_picture(&gray, shows).unwrap();
+        let picture = loader.graph_picture(&gray.clone().into(), shows).unwrap();
         let id = scene.renderer_mut().add_graph(compiled, &[Some(picture)]);
         let dress = [all(id, &[])];
         let models = [Placed {
@@ -761,7 +761,7 @@ fn from_above(show: &MaterialDef, picture: &Picture, chance: u32, tall: f32) -> 
     let compiled = Arc::new(compile(show, false).unwrap());
     let loader = scene.renderer().loader();
     let pictures: Vec<_> = (compiled.pictures.iter())
-        .map(|read| Some(loader.graph_picture(picture, read.shows).unwrap()))
+        .map(|read| Some(loader.graph_picture(&picture.clone().into(), read.shows).unwrap()))
         .collect();
     let id = scene.renderer_mut().add_graph(compiled, &pictures);
     let dress = [all(id, &[])];
@@ -1007,7 +1007,7 @@ fn surfaces_can_follow_the_second_coordinates() {
         let compiled = Arc::new(compile(&show, false).unwrap());
         let loader = scene.renderer().loader();
         let pictures: Vec<_> = (compiled.pictures.iter())
-            .map(|read| Some(loader.graph_picture(&rows, read.shows).unwrap()))
+            .map(|read| Some(loader.graph_picture(&rows.clone().into(), read.shows).unwrap()))
             .collect();
         let id = scene.renderer_mut().add_graph(compiled, &pictures);
         let dress = [all(id, &[])];
