@@ -32,9 +32,14 @@ pub(super) struct Triangle {
     /// Light that it gives off, see [`pack_light`].
     pub glow: u32,
     pub c: Vec3,
-    /// One when it has two outsides.
+    /// [`BOTH`] and [`LAMP`].
     pub both: u32,
 }
+
+/// It has two outsides.
+pub(super) const BOTH: u32 = 1;
+/// A lamp gives its light, so to probes it is dark. Smooth surfaces show it.
+pub(super) const LAMP: u32 = 2;
 
 /// Triangles in a tree, in the space of what they are of.
 #[derive(Debug)]
@@ -43,12 +48,10 @@ pub(in super::super) struct Shape {
     /// The box around all of it.
     around: Span,
     pub(super) triangles: Vec<Triangle>,
-    /// Lamps for what glows of itself and is small. The triangles themselves are dark then.
+    /// Lamps for what glows of itself and is small. The triangles themselves count as dark then.
     pub(in super::super) glows: Vec<Patch>,
     /// The same if all of it glowed.
     evenly: OnceLock<Vec<Patch>>,
-    /// What each triangle gives, with those that have a lamp. Empty when none glows.
-    glow: Vec<u32>,
     /// Which material of the model each triangle has. Empty for what is not a model.
     materials: Vec<u32>,
 }
@@ -337,7 +340,7 @@ impl Body {
                     continue;
                 }
                 let triangle = Triangle {
-                    glow: piece.glow_of(at),
+                    both: piece.triangles[at].both & BOTH,
                     ..piece.triangles[at]
                 };
                 let white = |sides| Triangle {
@@ -360,16 +363,14 @@ impl Body {
     /// What one of its materials looks like on the whole.
     pub(in super::super) fn tone(&self, material: u32) -> Average {
         let tones = self.tones.get_or_init(|| {
-            let all = self.limbs.iter().flat_map(|Limb { shape: piece, .. }| {
-                let own = piece.triangles.iter().zip(&piece.materials);
-                own.enumerate().map(move |(at, own)| (piece, at, own))
-            });
-            let count = all.clone().map(|(.., (_, m))| m + 1).max().unwrap_or(0);
+            let all = (self.limbs.iter())
+                .flat_map(|Limb { shape, .. }| shape.triangles.iter().zip(&shape.materials));
+            let count = all.clone().map(|(_, m)| m + 1).max().unwrap_or(0);
             let mut sums = vec![([0.0; 3], [0.0; 3], 0.0); count as usize];
-            for (piece, at, (t, material)) in all {
+            for (t, material) in all {
                 let across = cross(sub(t.b, t.a), sub(t.c, t.a));
                 let area = dot(across, across).sqrt();
-                let (own, light) = (unpack_color(t.color), unpack_light(piece.glow_of(at)));
+                let (own, light) = (unpack_color(t.color), unpack_light(t.glow));
                 let (color, glow, sum) = &mut sums[*material as usize];
                 *color = std::array::from_fn(|k| color[k] + own[k] * area);
                 *glow = std::array::from_fn(|k| glow[k] + light[k] * area);
@@ -391,10 +392,10 @@ impl Body {
     fn with(sorted: &Sorted) -> Option<Self> {
         let mut limbs = Vec::new();
         for (hangs, (triangles, materials)) in sorted {
-            let (own, glow, mut lamps) = with_lamps(triangles);
+            let (own, mut lamps) = with_lamps(triangles);
             let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
             for list in parted(&spans, MOST) {
-                let Some(part) = Shape::of_list(&own, &glow, materials, &list) else {
+                let Some(part) = Shape::of_list(&own, materials, &list) else {
                     continue;
                 };
                 limbs.push(Limb {
@@ -448,32 +449,26 @@ fn heap(sorted: &mut Sorted, hangs: Option<Hangs>) -> &mut Heap {
     &mut sorted[at].1
 }
 
-/// The triangles without the glow of those that have lamps, what each of them gives with that if any does, and
-/// the lamps.
-fn with_lamps(triangles: &[Triangle]) -> (Vec<Triangle>, Vec<u32>, Vec<Patch>) {
+/// The triangles, of which some are marked as [`LAMP`], and those lamps.
+fn with_lamps(triangles: &[Triangle]) -> (Vec<Triangle>, Vec<Patch>) {
     let mut own = triangles.to_vec();
     let shining: Vec<usize> = (0..triangles.len())
         .filter(|i| triangles[*i].glow != 0)
         .collect();
     if shining.is_empty() {
-        return (own, Vec::new(), Vec::new());
+        return (own, Vec::new());
     }
     let spots: Vec<Spot> = (shining.iter())
         .map(|i| triangles[*i].spot(unpack_light(triangles[*i].glow)))
         .collect();
     let Panels { all, covered, .. } = glows::patches(&spots, true);
     for (i, _) in shining.iter().zip(covered).filter(|(_, covered)| *covered) {
-        own[*i].glow = 0;
+        own[*i].both |= LAMP;
     }
-    (own, triangles.iter().map(|t| t.glow).collect(), all)
+    (own, all)
 }
 
 impl Shape {
-    /// What a triangle gives, even if it has a lamp for that.
-    fn glow_of(&self, triangle: usize) -> u32 {
-        self.glow.get(triangle).copied().unwrap_or(0)
-    }
-
     /// Lamps for all of it, each as bright as one, whatever its size.
     pub(in super::super) fn evenly(&self) -> &[Patch] {
         self.evenly.get_or_init(|| {
@@ -532,36 +527,27 @@ impl Shape {
     }
 
     pub(super) fn new(triangles: &[Triangle]) -> Option<Self> {
-        let (own, glow, glows) = with_lamps(triangles);
+        let (own, glows) = with_lamps(triangles);
         let all: Vec<u32> = (0..own.len() as u32).collect();
-        let shape = Self::of_list(&own, &glow, &[], &all)?;
+        let shape = Self::of_list(&own, &[], &all)?;
         Some(Self { glows, ..shape })
     }
 
-    /// Those of the triangles that are in the list. `glow` and `materials` have one for each triangle, or none.
-    fn of_list(
-        triangles: &[Triangle],
-        glow: &[u32],
-        materials: &[u32],
-        list: &[u32],
-    ) -> Option<Self> {
+    /// Those of the triangles that are in the list. `materials` has one for each triangle, or none.
+    fn of_list(triangles: &[Triangle], materials: &[u32], list: &[u32]) -> Option<Self> {
         let spans: Vec<Span> = (list.iter())
             .map(|i| triangles[*i as usize].span())
             .collect();
         let (quads, order) = grow(&spans, HELD, DEEPEST[0]);
         let of = |i: &u32| list[*i as usize] as usize;
-        let pick = |from: &[u32]| -> Vec<u32> {
-            let all = order.iter().map(of);
-            all.filter_map(|i| from.get(i).copied()).collect()
-        };
+        let materials = order.iter().filter_map(|i| materials.get(of(i)).copied());
         (!quads.is_empty()).then(|| Self {
             quads,
             around: around(&spans),
             triangles: order.iter().map(|i| triangles[of(i)]).collect(),
             glows: Vec::new(),
             evenly: OnceLock::new(),
-            glow: pick(glow),
-            materials: pick(materials),
+            materials: materials.collect(),
         })
     }
 
@@ -589,7 +575,7 @@ impl Triangle {
         Spot {
             corners: [self.a, self.b, self.c],
             light,
-            both: self.both > 0,
+            both: self.both & BOTH > 0,
         }
     }
 
@@ -670,7 +656,10 @@ mod tests {
         let lamps: usize = pieces.iter().map(|p| p.glows.len()).sum();
         assert_eq!(lamps, count.div_ceil(4000));
         // What glows has a lamp and is dark for rays, and is still known to glow.
-        let dark = |p: &Arc<Shape>| p.triangles.iter().all(|t| t.glow == 0);
+        let dark = |p: &Arc<Shape>| {
+            let mut all = p.triangles.iter();
+            all.all(|t| t.glow == 0 || t.both & LAMP != 0)
+        };
         assert!(pieces.iter().all(dark));
         assert!(body.tone(0).glow[0] > 0.0 && body.tone(1).glow == [0.0; 3]);
         assert!((body.tone(1).color[0] - 0.5).abs() < 0.01);

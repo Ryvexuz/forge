@@ -120,6 +120,7 @@ struct Globals {
     eyes: Vec4,
     clouds: [Vec4; 5],
     grade: [Vec4; 6],
+    outlooks: [Vec4; 2],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -1497,8 +1498,13 @@ impl SceneRenderer {
             && self.quality.bounce > 0
             && frame.display == Display::Lit
             && frame.camera.parallel.is_none();
+        let mirrored = frame.environment.mirrors > 0.0
+            && self.quality.mirrors > 0
+            && frame.display == Display::Lit
+            && frame.camera.parallel.is_none();
         let changed = if bounces {
-            self.bounce.begin(&self.ctx, &self.layouts.frame)
+            let outlooks = mirrored && self.quality.outlooks > 0;
+            self.bounce.begin(&self.ctx, &self.layouts.frame, outlooks)
         } else {
             self.bounce.end(&self.ctx.device)
         };
@@ -1506,10 +1512,6 @@ impl SceneRenderer {
             // They hold on to the old one.
             self.targets = None;
         }
-        let mirrored = frame.environment.mirrors > 0.0
-            && self.quality.mirrors > 0
-            && frame.display == Display::Lit
-            && frame.camera.parallel.is_none();
         let mist = (frame.environment.mist)
             .filter(|mist| mist.density > 0.0)
             .filter(|_| frame.display == Display::Lit && frame.camera.parallel.is_none());
@@ -1729,6 +1731,7 @@ impl SceneRenderer {
                 lamps: None,
                 tint: [1.0; 3],
                 glow: [0.0; 3],
+                has_lamps: false,
             });
             let world = loaded.placed.iter().chain(frame.instances).filter_map(|i| {
                 let [tint, glow] = (*loaded.tones.get(i.material as usize)?)?;
@@ -1738,6 +1741,7 @@ impl SceneRenderer {
                     lamps: None,
                     tint,
                     glow,
+                    has_lamps: false,
                 })
             });
             let models = self.models.met(frame.models);
@@ -1747,6 +1751,7 @@ impl SceneRenderer {
                 lamps: p.lamps,
                 tint: p.tint,
                 glow: p.glow,
+                has_lamps: false,
             });
             let (plants, crowns): (Vec<_>, Vec<_>) =
                 plants::traced(frame.stands, &self.models, view.eye).unzip();
@@ -1766,6 +1771,7 @@ impl SceneRenderer {
                 things,
                 boxes: boxes.collect(),
                 turns: self.quality.bounce as usize,
+                outlooks: if mirrored { self.quality.outlooks } else { 0 },
             };
             self.bounce.prepare(&ctx, setting, self.waits)
         } else {
@@ -2231,6 +2237,7 @@ impl SceneRenderer {
         globals.decals[3] = f32::from(frame.ground_takes);
         globals.probes = rule.grids;
         globals.bounced = rule.bounced;
+        globals.outlooks = rule.outlooks;
         if frame.cut {
             if let Some(mirrors) = &mut targets.mirrors {
                 mirrors.forget();
@@ -3443,6 +3450,8 @@ impl SceneRenderer {
                 TextureView(&self.clouds.views[0]),
                 TextureView(&self.clouds.views[1]),
                 TextureView(&self.cover.view),
+                TextureView(&self.bounce.outlooks.views[0]),
+                TextureView(&self.bounce.outlooks.views[1]),
             ],
         )
     }
@@ -4041,6 +4050,7 @@ fn pack_globals(
         ],
         clouds: [[0.0; 4]; 5],
         grade: grade::packed(&post.grade, (post.grain, post.fringe)),
+        outlooks: [[0.0; 4]; 2],
     }
 }
 

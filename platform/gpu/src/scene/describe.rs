@@ -1139,6 +1139,10 @@ pub struct Quality {
     /// How many steps a smooth surface may take to find what it mirrors, see [`Environment::mirrors`].
     /// With fewer it finds less of what is far from it. With zero it does not look.
     pub mirrors: u32,
+    /// For smooth surfaces what is not in the picture is found from places around the eye, where light bounces too.
+    /// This is how many times 64 rays that takes in each frame at least, while there is something to find. With zero
+    /// they show it softly.
+    pub outlooks: u32,
     /// How many small things that glow light what is around them as lamps do, where light bounces. The
     /// others give no light, those that matter least in the picture first.
     pub glows: u32,
@@ -1176,6 +1180,7 @@ impl Quality {
         models: 250,
         bounce: 0,
         mirrors: 0,
+        outlooks: 0,
         glows: 0,
         mist: 64,
         pictures: 1024,
@@ -1197,6 +1202,7 @@ impl Quality {
         models: 150,
         bounce: 96,
         mirrors: 0,
+        outlooks: 0,
         glows: 12,
         mist: 96,
         pictures: 2048,
@@ -1215,6 +1221,7 @@ impl Quality {
         models: 100,
         bounce: 192,
         mirrors: 64,
+        outlooks: 48,
         glows: 32,
         mist: 128,
         pictures: u32::MAX,
@@ -1229,6 +1236,7 @@ impl Quality {
         picture_room: 2 << 30,
         bounce: 512,
         mirrors: 128,
+        outlooks: 128,
         glows: 96,
         mist: 160,
         ..Self::HIGH

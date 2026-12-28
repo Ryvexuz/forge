@@ -519,8 +519,22 @@ fn shown_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, ro
     var out = Shown(mirrored_scene(pos, face, dir, roughness, most), Sighted(vec4<f32>(0.0), 0.0), 0.0);
     if (is_bounced() && out.scene.share < 1.0) {
         out.share = by_sight(roughness, most);
-        if (out.share > 0.0) {
+        let clear = by_outlook(roughness, most);
+        var seen = vec4<f32>(0.0);
+        if (clear > 0.0) {
+            seen = outlooked(pos, face, dir, roughness);
+            seen.w = seen.w * clear;
+        }
+        if (out.share * (1.0 - seen.w) > 0.01) {
             out.sight = sighted(pos, face, dir, view);
+        }
+        if (seen.w > 0.0) {
+            // Probes have the rest.
+            let rest = out.share * (1.0 - seen.w) * smoothstep(0.0, 0.5, out.sight.light.w);
+            let soft = out.sight.light.rgb / max(out.sight.light.w, 1e-4);
+            out.share = seen.w + rest;
+            out.sight = Sighted(vec4<f32>((seen.rgb * seen.w + soft * rest) / out.share, 1.0),
+                out.sight.far * rest / out.share);
         }
     }
     return out;
@@ -811,7 +825,8 @@ fn nearby_shine(near: Nearby, s: Lit, once: vec3<f32>, boost: vec3<f32>) -> vec3
     if (share > 0.0) {
         // Probes see all but small things that glow.
         let most = max(s.f0.r, max(s.f0.g, s.f0.b));
-        share = share * (1.0 - by_sight(sqrt(s.alpha), most) * near.wide);
+        let rough = sqrt(s.alpha);
+        share = share * (1.0 - by_sight(rough, most) * near.wide) * (1.0 - by_outlook(rough, most));
     }
     let way = near.lean / max(length(near.lean), 1e-6);
     let n_dot_l = dot(s.normal, way);

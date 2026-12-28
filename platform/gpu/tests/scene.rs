@@ -44,6 +44,8 @@ mod mirrors;
 mod mist;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/outlooks.rs"]
+mod outlooks;
 #[path = "scene/packed.rs"]
 mod packed;
 #[path = "scene/particles.rs"]

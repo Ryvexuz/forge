@@ -173,7 +173,8 @@ street that is one model, are in the upper tree with several of their branches, 
 - Metal and other smooth surfaces show the room around them, also what is not in the picture. Probes keep the
   colour of what they see in 14 × 14 directions, from the same rays, and how far away it is, so that it stands
   in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
-  around them, and from 0.65 on they take only that. [Mirrors](#mirrors) add what is sharp.
+  around them, and from 0.65 on they take only that. [Mirrors](#mirrors) and [outlooks](#outlooks) add what is
+  sharp.
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
@@ -200,7 +201,7 @@ Foundry from 3.2 to 2.5 and in a wood from 3.3 to 2.2.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Probes that trace triangles | Things with joints, grass, traced reflections |
+| Here | Probes that trace triangles | Things with joints, grass, reflections traced for each pixel |
 | [Godot's SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) | Probes that trace a field of distances | Things that move do not block light, and what glows must not change |
 | [Unity's probe volumes](https://docs.unity3d.com/Manual/urp/probevolumes.html) | Probes that are baked in the editor | Whatever is not baked, except for the colour of the sky |
 | [Unreal's Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | Rays from the picture and its surroundings, against fields of distances or triangles | Things with joints without ray tracing hardware |
@@ -522,9 +523,9 @@ parts in large steps and stops at the exact pixel where it meets something, as i
 [AMD's FidelityFX SSSR](https://gpuopen.com/fidelityfx-sssr/), and takes the colour from the picture before
 this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
 
-- What is outside of the picture, or hidden behind something in it, is not in the mirror. There the surface
-  shows what [probes](#light-that-bounces) see from there, softly, or the sky, as it does without mirrors, and
-  towards the edges of the picture one blends into the other.
+- What is outside of the picture, or hidden behind something in it, comes from [outlooks](#outlooks) where light
+  bounces. Without them the surface shows what [probes](#light-that-bounces) see from there, softly, or the sky.
+  Towards the edges of the picture one blends into the other.
 - Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
@@ -550,6 +551,36 @@ rays. Surfaces that are too rough send none.
 [Unreal's screen space reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/screen-space-reflections-in-unreal-engine)
 have the same limits, and smooth rough mirrors over several pictures. Its Lumen goes on with rays through the
 world where the picture ends. Here the soft view of the probes takes over.
+
+### Outlooks
+
+A shop window seen from the front mirrors the street behind the camera, which is nowhere in the picture. For that
+there are up to 64 places around the eye from which rays have looked at everything, as cubes of 96 texels a side
+(`src/scene/bounce/outlook.rs`). They stand on two grids, 4 and 14 metres apart, wherever the eye has a free line to:
+one in the next room is of no use. The rays are those of the [bounced light](#light-that-bounces), so what they see is
+lit by the sun, the lamps and all that light sends back, and small things that glow are there as well.
+
+A smooth surface follows its ray through the distances in the two cubes that suit it best, until the ray is where
+those say that something is. So the picture in it moves as it should when the eye does. Rougher surfaces take a softer
+level, and from a roughness of 0.5 on they do without.
+
+- The nearest come first. Each looks around twelve times, which takes the noise out, and then rests until something
+  changes near it. Until its turn comes it is as much darker or brighter as the probes say that the place has become,
+  so a lamp that goes out is gone from windows as soon as from walls.
+- Each triangle has one colour there, as for all rays, so a mirrored wall has no bricks. Figures with joints and grass
+  are missing, and a texel is a degree wide: right for windows, paint and wet stone, and too little for a large clean
+  mirror, which wants a picture of its own.
+- `Quality::outlooks` says how many times 64 rays they get in each frame at least: 48 at `high`, 128 at `best`. They
+  also take what probes leave.
+
+`tests/scene/outlooks.rs` has a room with bright boards on its walls, none of them in the picture. What a floor of
+polished metal shows is 11 % off, and 49 % with probes alone. A black polished floor is 21 % off. Light from the next
+room is less than a hundredth of what the same lamp gives here.
+
+In a street of 2.8 million triangles at 1920 × 1080 on a Radeon 740M they take 0.8 to 1.6 ms while there is something
+to look for, and 44 MB. What surfaces take longer is too little to measure. Unreal has traced reflections in Lumen,
+which start at each pixel, so they are sharper; Unity and Godot have reflection probes, which somebody has to place, and
+which do not follow a lamp unless they are drawn again.
 
 ## Computed sky
 

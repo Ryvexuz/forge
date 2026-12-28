@@ -476,7 +476,7 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
             sides.is_none_or(|side| 2.0 * side <= SMALL)
         };
         if !whole.is_empty() && whole.iter().all(small) {
-            thing.glow = [0.0; 3];
+            thing.has_lamps = true;
             out.extend(whole.into_iter().filter(|l| brightness(l.color) >= LEAST));
         }
     }

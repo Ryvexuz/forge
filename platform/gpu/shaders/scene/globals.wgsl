@@ -58,4 +58,5 @@ struct Globals {
     // colour fringes and colours from the table there are; then what dark, middle and bright parts are multiplied
     // by, the first with 1 when any of this is to be done.
     grade: array<vec4<f32>, 6>,
+    outlooks: array<vec4<f32>, 2>,  // the lowest cell of each grid of outlooks, and the metres along a cell, or nothing
 };
