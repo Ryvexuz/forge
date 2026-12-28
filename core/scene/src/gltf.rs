@@ -1666,6 +1666,15 @@ fn glb_resource(
     read(&name).map_err(|reason| failed(&name, reason))
 }
 
+/// The bytes of something that a glTF file names by its `uri`. `read` gets the path of a file outside, without URI
+/// escapes.
+pub fn resource<B: Into<FileBytes>>(
+    uri: &str,
+    mut read: impl FnMut(&str) -> Result<B, String>,
+) -> Result<FileBytes, GltfError> {
+    glb_resource(uri, &mut |name| read(name).map(Into::into))
+}
+
 /// Parses a glTF 2.0 file, binary or text. `read` gets the path of every buffer and image that the
 /// file keeps outside itself, as written there but without URI escapes, and returns its bytes.
 pub fn import_gltf_file<B: Into<FileBytes>>(
