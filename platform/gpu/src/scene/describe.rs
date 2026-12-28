@@ -1093,6 +1093,7 @@ pub enum Backdrop {
 pub enum Smoothing {
     /// Four samples of the shape of things for each pixel. Every picture stands alone. When the scene
     /// is drawn at less than full size, it gets soft.
+    /// Leaves far away show as dots before a bright sky.
     #[default]
     Samples,
     /// One sample for each pixel, in another place for each picture, and pictures add up. It also smooths
@@ -1235,6 +1236,7 @@ impl Quality {
         shutter: true,
     };
     pub const HIGH: Self = Self {
+        smoothing: Smoothing::Temporal,
         soft_shadows: true,
         sun_shadows: 2048,
         lamp_shadows: 1024,

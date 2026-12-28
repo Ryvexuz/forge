@@ -18,7 +18,7 @@ use game_runtime::world::{
     self, LoadedMaterial, Model, Show, ShownDecal, ShownDress, ShownEffect, ShownModel, ShownPose,
     ShownTrack, lamps_of,
 };
-use gpu::scene::{Detail, SceneRenderer};
+use gpu::scene::{Detail, Quality, SceneRenderer, Smoothing};
 use live_link::level_document::{Sky, Sun, Terrain};
 use studio_ui::egui::WidgetInfo;
 use studio_ui::gpu_output::GpuOutput;
@@ -152,6 +152,11 @@ impl PreviewStage {
         let renderer = SceneRenderer::new(ctx, output.format(), Detail::Compact);
         let mut renderer = renderer.map_err(|e| e.to_string())?;
         renderer.set_budget(budget);
+        // It is only drawn when something changes, so there are no later pictures that could add up.
+        renderer.set_quality(Quality {
+            smoothing: Smoothing::Samples,
+            ..Quality::HIGH
+        });
         Ok(Self {
             renderer,
             show: Show::default(),

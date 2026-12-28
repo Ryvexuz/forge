@@ -7,7 +7,7 @@ use super::*;
 use foundation::file_bytes::FileBytes;
 use gpu::scene::{
     Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Particle, ParticleBatch,
-    ParticleLook, Picture, PictureFile, Placed,
+    ParticleLook, Picture, PictureFile, Placed, Smoothing,
 };
 use gpu::{GpuContext, GpuContextOptions};
 use materials::{As, Parameter, ParameterKind, PictureOf, Wrap, compile};
@@ -887,6 +887,18 @@ fn settled(scene: &mut SceneCapture, id: ModelId, away: f32) -> CapturedImage {
     from(scene)
 }
 
+/// The third picture after a cut, so that nothing drawn before has a part in it, with pictures that add up or not.
+fn afresh(scene: &mut SceneCapture, id: ModelId, away: f32) -> CapturedImage {
+    let (env, placed) = (lit(), [Placed::new(id, HERE)]);
+    let mut frame = Frame::new(front(away), env);
+    frame.models = &placed;
+    frame.cut = true;
+    scene.capture(&frame, 128, 128).expect("capture");
+    frame.cut = false;
+    scene.capture(&frame, 128, 128).expect("capture");
+    scene.capture(&frame, 128, 128).expect("capture")
+}
+
 /// The bytes of a square picture of 16 bytes for each 4 by 4 pixels.
 fn bytes_from(side: u64) -> u64 {
     let sides = std::iter::successors(Some(side), |side| (*side > 1).then_some(side / 2));
@@ -909,7 +921,9 @@ fn pictures_have_the_sizes_that_can_be_seen_and_look_the_same() {
         scene.renderer_mut().add_model(model).unwrap();
         store.finish();
     }
-    for (model, side) in std::iter::zip(&models, [2048, 1024]) {
+    let ways = [Smoothing::Samples, Smoothing::Temporal];
+    let all = (models.iter().zip([2048, 1024])).flat_map(|one| ways.map(|way| (one, way)));
+    for ((model, side), smoothing) in all {
         let start = |budget: Option<u64>| {
             let mut scene = capture(&World::default());
             folder.hold(&mut scene);
@@ -918,6 +932,7 @@ fn pictures_have_the_sizes_that_can_be_seen_and_look_the_same() {
             renderer.fit_pictures(budget.is_some());
             renderer.set_quality(Quality {
                 picture_room: budget.unwrap_or_default(),
+                smoothing,
                 ..Quality::HIGH
             });
             let id = scene.renderer_mut().add_model(model).unwrap();
@@ -931,9 +946,10 @@ fn pictures_have_the_sizes_that_can_be_seen_and_look_the_same() {
         assert_eq!(fitted.renderer().fitted_bytes(), least);
         let mut last = 0;
         for away in [80.0, 12.0, 5.0, 3.0, 2.0, 1.1] {
-            let got = settled(&mut fitted, id, away);
-            let want = shot(&mut whole, front(away), &lit(), &[Placed::new(all, HERE)]);
-            assert_eq!(got.rgba, want.rgba, "{side} from {away} m");
+            settled(&mut fitted, id, away);
+            let got = afresh(&mut fitted, id, away);
+            let want = afresh(&mut whole, all, away);
+            assert_eq!(got.rgba, want.rgba, "{side} from {away} m, {smoothing:?}");
             let bytes = fitted.renderer().fitted_bytes();
             assert!(bytes >= last, "{bytes} from {away} m, and {last} before");
             last = bytes;
@@ -958,6 +974,7 @@ fn pictures_have_the_sizes_that_can_be_seen_and_look_the_same() {
         // One that stands alone has all of them.
         assert!(fitted.renderer().fitted_bytes() < last);
         fitted.renderer_mut().set_stills(true);
+        whole.renderer_mut().set_stills(true);
         let got = shot(&mut fitted, front(1.1), &lit(), &[Placed::new(id, HERE)]);
         let want = shot(&mut whole, front(1.1), &lit(), &[Placed::new(all, HERE)]);
         assert_eq!(got.rgba, want.rgba, "{side} alone");
