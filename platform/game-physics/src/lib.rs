@@ -33,6 +33,7 @@ mod ground;
 mod joint;
 mod load;
 mod mesh;
+mod narrow;
 mod query;
 mod shape;
 mod sweep;
