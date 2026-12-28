@@ -178,6 +178,9 @@ wgpu calls this part of it experimental, so nothing depends on it.
 
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
+- When the sky changes at once, as from day to night, all that probes know is first made as much darker as the sky has
+  become, and then they learn it anew. A room is right within a frame or two, and within 3 of 255 after a third of
+  a second where a lamp stays on. A sky that jumps again within a second, as with lightning, fades instead.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
 - Leaves with a diffuse transmission pass on what falls on their other side, in its own colour. Rays see a crown of

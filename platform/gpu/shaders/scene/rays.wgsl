@@ -4,7 +4,8 @@ struct Turn {
     grid: i32,
     weight: f32,    // of what is found now against what is known. None for a probe that forgets.
     seed: u32,
-    pad: vec2<u32>,
+    fades: f32,     // with no weight, what it keeps of the light that it knows
+    pad: u32,
 };
 
 const RAYS: u32 = 64u;

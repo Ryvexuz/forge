@@ -662,3 +662,50 @@ fn a_court_passes_on_the_light_of_a_sun_and_of_a_lamp_in_the_sky() {
     println!("{sun} off with a sun, {lamp} with a lamp in the sky");
     assert!(sun < 6.0 && lamp < 16.0, "{sun} {lamp}");
 }
+
+#[test]
+fn a_sun_that_jumps_leaves_no_light_behind() {
+    let _gpu = serial();
+    let (_, world) = windowed_room();
+    let mut scene = capture(&world);
+    let camera = Camera::look_at(ROOM_VIEW.0, ROOM_VIEW.1, 1.2);
+    let sky = |sun: Vec3, light| Environment {
+        sun: sunny(sun, light).sun,
+        ..uniform(0.05 * light)
+    };
+    let at = |sun, light, lights| Frame {
+        lights,
+        ..Frame::new(camera, bouncing(sky(sun, light)))
+    };
+    let lamps = [lamp([-1.0, 2.4, 1.0])];
+    let day = at([0.8, 0.6, 0.15], 6.0, &[]);
+    let night = at([0.8, 0.6, -0.4], 0.3, &[]);
+    let (lit_day, lit_night) = (
+        Frame {
+            lights: &lamps,
+            ..day
+        },
+        Frame {
+            lights: &lamps,
+            ..night
+        },
+    );
+    // It was 18 off after two frames when night came and 8 after twenty, with light left from the day.
+    for (name, from, to, most) in [
+        ("night", day, night, 0.5),
+        ("day", night, day, 4.0),
+        ("night with a lamp", lit_day, lit_night, 3.0),
+    ] {
+        let truth = after(&mut scene, &to, 400);
+        after(&mut scene, &from, 200);
+        let mut last = 0;
+        let off = [2, 10, 20, 40, 80].map(|frame| {
+            let is = after(&mut scene, &to, frame - last);
+            last = frame;
+            let gaps = is.rgba.iter().zip(&truth.rgba);
+            gaps.map(|(a, b)| f32::from(a.abs_diff(*b))).sum::<f32>() / is.rgba.len() as f32
+        });
+        println!("{name}: {off:.2?} off after so many frames");
+        assert!(off[2] < most, "{name}: {off:?}");
+    }
+}

@@ -56,6 +56,8 @@ const STEADY: u16 = 250;
 /// How much of what they knew probes keep when the light on them changes, when something near them
 /// moves, and when either changes only a little.
 const FEW: u16 = 1;
+/// A sky that changes at once does so for the first time when it has not for so many frames.
+const LEAPS: u64 = 60;
 const SOME: u16 = 6;
 const MOST: u16 = 22;
 /// From so many rounds on a probe hardly changes. All of those together get at most a quarter of the turns,
@@ -73,7 +75,9 @@ struct Turn {
     grid: i32,
     weight: f32,
     seed: u32,
-    pad: [u32; 2],
+    /// With no weight, what a probe keeps of the light that it knows.
+    fades: f32,
+    pad: u32,
 }
 
 /// As in trace.wgsl.
@@ -164,12 +168,28 @@ struct Grids {
     marks: Marks,
     frame: u64,
     outlooks: Outlooks,
+    /// The part of all light that is left after the sky has changed at once.
+    fades: Option<f32>,
 }
 
 fn slot(grid: usize, cell: [i32; 3]) -> usize {
     let [x, y, z]: [usize; 3] = std::array::from_fn(|k| (cell[k] & (CELLS[k] - 1)) as usize);
     let [across, up, _] = CELLS.map(|n| n as usize);
     grid * PROBES + (z * up + y) * across + x
+}
+
+/// Roughly how much light arrives from outside, to tell how much less it is than before.
+fn daylight(environment: &Environment) -> f32 {
+    let (sun, sky) = (&environment.sun, &environment.sky);
+    let bright = |c: Vec3| dot(c, [0.2126, 0.7152, 0.0722]);
+    let sunny = if sun.direction[1] > 0.0 { 0.5 } else { 0.0 };
+    let above = match (sky.panorama, sky.air) {
+        (Some(panorama), _) => panorama.strength,
+        // The sky is as much brighter as the sun that lights it.
+        (None, Some(_)) => 0.05 * bright(sun.color),
+        (None, None) => 0.5 * (bright(sky.zenith) + bright(sky.horizon)),
+    };
+    (sunny * bright(sun.color) + std::f32::consts::PI * sky.ambient * above).max(1e-6)
 }
 
 /// How much what a probe finds counts against what it knows after so many rounds. At first it
@@ -196,6 +216,7 @@ impl Grids {
             marks: [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS],
             frame: 0,
             outlooks: Outlooks::new(),
+            fades: None,
         }
     }
 
@@ -284,6 +305,21 @@ impl Grids {
         }
     }
 
+    /// Turns for all that know something, which only keep a part of their light.
+    fn faded(&self, part: f32) -> Vec<Turn> {
+        let known = self.known.iter().enumerate();
+        let known = known.filter(|(_, known)| known.cell != NOWHERE);
+        let turn = |(at, known): (usize, &Known)| Turn {
+            cell: known.cell,
+            grid: (at / PROBES) as i32,
+            weight: 0.0,
+            seed: 0,
+            fades: part,
+            pad: 0,
+        };
+        known.map(turn).collect()
+    }
+
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
     /// as enough probes have much to learn. `seen` says whether the eye sees any of a ball.
@@ -303,7 +339,8 @@ impl Grids {
                         let is_new = known.cell != cell;
                         if row >> x & 1 == 1 {
                             // New ones first, and the nearer grids more often.
-                            let due = if is_new {
+                            let due = if is_new || known.rounds == 0 {
+                                // What a probe knew before the sky changed at once stands until its turn comes.
                                 fresh += 1;
                                 u64::MAX - grid as u64
                             } else if known.rounds < STEADY {
@@ -361,7 +398,8 @@ impl Grids {
                 grid: grid as i32,
                 weight: weight(known.rounds, known.haste),
                 seed,
-                pad: [0; 2],
+                fades: 0.0,
+                pad: 0,
             });
             *known = Known {
                 cell,
@@ -379,7 +417,8 @@ impl Grids {
                 grid: grid as i32,
                 weight: 0.0,
                 seed: 0,
-                pad: [0; 2],
+                fades: 0.0,
+                pad: 0,
             });
         }
         (turns, sending)
@@ -390,6 +429,8 @@ impl Grids {
 #[derive(Default)]
 struct Before {
     environment: Option<Environment>,
+    /// The frame in which the sky last changed at once.
+    leapt: Option<u64>,
     lights: Vec<PointLight>,
     /// Each of them as it was when probes last forgot its light.
     learned: Vec<PointLight>,
@@ -508,6 +549,7 @@ impl Before {
         [lights, left_out]: [Vec<PointLight>; 2],
         things: Vec<([u32; 20], Span)>,
     ) {
+        let mut fades = None;
         if let Some(before) = &self.environment
             && (before.sun, before.sky, before.bounce)
                 != (environment.sun, environment.sky, environment.bounce)
@@ -532,9 +574,21 @@ impl Before {
                 && (c.ambient - d.ambient).abs() < 0.02
                 && before.bounce == environment.bounce
                 && c.panorama == d.panorama;
-            grids.unsettle_all(if slow { MOST } else { FEW });
+            if slow {
+                grids.unsettle_all(MOST);
+            } else {
+                // Nobody expects it to fade when day becomes night at once. Where it goes on, as with lightning or
+                // when hours pass in seconds, nothing would be known for long enough.
+                let is_first = (self.leapt).is_none_or(|last| grids.frame - last > LEAPS);
+                grids.unsettle_all(if is_first { 0 } else { FEW });
+                self.leapt = Some(grids.frame);
+                if is_first {
+                    fades = Some((daylight(environment) / daylight(before)).clamp(0.02, 1.0));
+                }
+            }
         }
         self.environment = Some(*environment);
+        grids.fades = fades;
         let frame = grids.frame;
         self.flashes.retain(|flash| {
             let goes_on = frame - flash.last <= FLASHES.1;
@@ -1373,7 +1427,11 @@ impl Works {
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
-        let (turns, sending) = grids.turns(most, seen);
+        let (turns, sending) = match grids.fades.take() {
+            // Rays would bring back what is left of the light before.
+            Some(part) => (grids.faded(part), 0),
+            None => grids.turns(most, seen),
+        };
         self.now = [sending as u32, turns.len() as u32];
 
         let device = &ctx.device;

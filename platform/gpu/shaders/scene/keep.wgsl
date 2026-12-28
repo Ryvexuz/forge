@@ -80,7 +80,8 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
 
     let at = vec2<i32>(id.xy);
     let p = at - 1;
-    let forgets = turn.weight <= 0.0;
+    let fades = turn.fades > 0.0;
+    let forgets = turn.weight <= 0.0 && !fades;
     let first = turn.weight >= 1.0;
     if (all(p >= vec2<i32>(0)) && all(p < vec2<i32>(LIGHT_SIDE))) {
         let place = p.y * LIGHT_SIDE + p.x;
@@ -120,6 +121,8 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         var light = vec4<f32>(unpack2x16float(known.x), unpack2x16float(known.y));
         if (forgets) {
             light = vec4<f32>(0.0);
+        } else if (fades) {
+            light = vec4<f32>(light.rgb * turn.fades, light.a);
         } else if (inside > 0.25 * count || total <= 0.0) {
             // It stands in something, and what it sees there is of no use.
             light = vec4<f32>(select(light.rgb, vec3<f32>(0.0), first), 0.0);
@@ -154,7 +157,7 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         var reach = unpack2x16float(reach_known[probe * 196u + u32(place)]);
         if (forgets) {
             reach = vec2<f32>(0.0);
-        } else if (total > 1e-6) {
+        } else if (!fades && total > 1e-6) {
             reach = select(mix(reach, sum / total, turn.weight), sum / total, first);
         } else if (first) {
             reach = vec2<f32>(REACH_MOST, REACH_MOST * REACH_MOST);
@@ -167,7 +170,9 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         let old = select(before.a * (1.0 - turn.weight), 0.0, first || forgets);
         let count = old + seen.a * turn.weight;
         var now = vec4<f32>(0.0);
-        if (count > 1e-4 && !forgets) {
+        if (fades) {
+            now = vec4<f32>(before.rgb * turn.fades, before.a);
+        } else if (count > 1e-4 && !forgets) {
             now = vec4<f32>((before.rgb * old + seen.rgb * turn.weight) / count, count);
         }
         sights[place] = now;
