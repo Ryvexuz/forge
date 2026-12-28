@@ -63,6 +63,7 @@ pub(crate) fn name(
         agent_radius,
         height,
         climb,
+        ledge,
         min_slope_normal,
     } = *grid;
     let BuildSettings {
@@ -100,6 +101,7 @@ pub(crate) fn name(
         border,
         height,
         climb,
+        ledge,
         *min_region_cells,
         *merge_region_cells,
     ] {

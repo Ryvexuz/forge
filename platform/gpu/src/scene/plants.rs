@@ -407,6 +407,18 @@ pub(super) struct Planted {
 const LARGE: f32 = 0.5;
 /// How far away they do, by that size.
 const BLOCKS: f32 = 40.0;
+/// Those smaller than the first, in metres, do so only as far away as the second. Further off probes stand too far
+/// apart for it to show, and there are thousands of ferns.
+const SMALL: (f32, f32) = (1.0, 12.0);
+
+fn blocks(radius: f32) -> f32 {
+    let far = radius * BLOCKS;
+    if radius < SMALL.0 {
+        far.min(SMALL.1)
+    } else {
+        far
+    }
+}
 
 /// Plants that light bounces off, each with the box around it.
 pub(super) fn traced<'a>(
@@ -430,7 +442,7 @@ pub(super) fn traced<'a>(
             copies.map(move |copy| (shape, copy))
         });
         copies.filter_map(move |(shape, copy)| {
-            let far = (copy.radius * BLOCKS).min(stand.reach * (0.7 + 0.3 * copy.luck));
+            let far = blocks(copy.radius).min(stand.reach * (0.7 + 0.3 * copy.luck));
             let blocks = copy.radius > LARGE && away(copy.center) < far;
             blocks.then(|| {
                 let placed = bounce::Placed {

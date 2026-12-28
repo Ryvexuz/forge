@@ -13,6 +13,13 @@ the Utility of Freely Available Rigged Avatars", Frontiers in Virtual Reality, 2
 | `worker_3` | `Construction_Male_04` |
 | `worker_4` | `Construction_Female_01` |
 
+What people left lying about, in `props/`, are scans and models from [Poly Haven](https://polyhaven.com), under
+[CC0](https://polyhaven.com/license), which asks for nothing. Each is at `https://polyhaven.com/a/` and its name:
+`barrel_stove`, `WoodenTable_03`, `wooden_stool_01`, `metal_toolbox`, `bench_vice_01`, `cross_pein_hammer`,
+`sledgehammer_01`, `pipe_wrench`, `small_oil_can_01`, `can_rusted`, `wooden_broom`, `wooden_ladder`,
+`wooden_bucket_01`, `wooden_crate_01`. `take_props.py` of the Foundry packs the glTF downloads of 1K into one file
+each, with smaller pictures for small things.
+
 All other models, and all textures, pictures, effects, sounds and music in this folder are our own. The Python scripts
 beside this file make them from nothing but numbers.
 
@@ -20,6 +27,7 @@ beside this file make them from nothing but numbers.
 |---|---|
 | `textures/` | `make_textures.py`, `make_pictures.py` |
 | `models/worker_*.glb` | `make_workers.py`, `figures.py`, with files of Rocketbox |
+| `props/` | `take_props.py`, with files of Poly Haven |
 | the other `models/` | `make_models.py`, `shapes.py` |
 | `effects/` | `make_effects.py` |
 | `materials/` | `make_levels.py`, from those in `platform/materials/ready` |

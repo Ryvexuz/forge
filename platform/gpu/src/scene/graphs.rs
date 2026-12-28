@@ -980,7 +980,7 @@ impl Graphs {
     /// Binds what a dress has. The passes for depth have its pictures one group earlier.
     pub(super) fn set(&self, pass: &mut wgpu::RenderPass, stage: Stage, (group, row): (u32, u32)) {
         let first = match stage {
-            Stage::Scene | Stage::Wire => 2,
+            Stage::Scene | Stage::Wire | Stage::Glance => 2,
             _ => 1,
         };
         if let Some((_, values)) = &self.buffer {

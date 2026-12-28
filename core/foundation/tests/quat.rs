@@ -32,6 +32,38 @@ fn dquat_euler_and_mat3_round_trip() {
     assert!(q.rotate_vec(DVec3::new(1.0, -2.0, 3.0)).approx_eq(m * DVec3::new(1.0, -2.0, 3.0), 1e-12));
 }
 
+/// Around y by a right angle or almost, x and z are hard to tell apart, but the turn has to stay.
+#[test]
+fn euler_angles_are_the_same_turn_again_wherever_y_stands() {
+    let (wide, narrow) = (DVec3::new(1.0, -2.0, 3.0), Vec3::new(1.0, -2.0, 3.0));
+    for side in [-90.0_f64, 90.0] {
+        for off in [0.0, 1e-9, 1e-6, 1e-4, 1e-3, 0.01, 0.1, 0.3, 1.0, 30.0] {
+            for (x, z) in [(0.0, 0.0), (14.0, 0.0), (0.0, -7.5), (120.0, 35.0), (-179.0, 178.0), (90.0, 90.0)] {
+                let [rx, ry, rz] = [x, side - side.signum() * off, z].map(f64::to_radians);
+                let turn = DQuat::from_euler_xyz(rx, ry, rz);
+                let (a, b, c) = turn.to_euler_xyz();
+                assert!([a, b, c].iter().all(|angle| angle.abs() <= core::f64::consts::PI));
+                let again = DQuat::from_euler_xyz(a, b, c);
+                assert!(
+                    turn.rotate_vec(wide).approx_eq(again.rotate_vec(wide), 1e-5),
+                    "{x} {side} less {off} {z}: {a} {b} {c}"
+                );
+                let turn = Quat::from_euler_xyz(rx as f32, ry as f32, rz as f32);
+                let (a, b, c) = turn.to_euler_xyz();
+                let again = Quat::from_euler_xyz(a, b, c);
+                // Where the two ways of working it out meet, 32 bits are good for a fiftieth of a degree.
+                assert!(
+                    turn.rotate_vec(narrow).approx_eq(again.rotate_vec(narrow), 1e-3),
+                    "{x} {side} less {off} {z}: {a} {b} {c}"
+                );
+            }
+        }
+    }
+    // What tilts something that has turned by a right angle is not lost.
+    let (x, y, z) = Quat::from_euler_xyz(0.25, core::f32::consts::FRAC_PI_2, 0.0).to_euler_xyz();
+    assert!((x - 0.25).abs() < 1e-5 && (y - core::f32::consts::FRAC_PI_2).abs() < 1e-3 && z == 0.0);
+}
+
 #[test]
 fn quat_xyzw_f64_norm_axis_angle_and_distance() {
     assert_eq!(Quat::from_xyzw_f64_normalized(0.0, 0.0, 0.0, 0.0), None);

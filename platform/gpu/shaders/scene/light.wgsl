@@ -42,6 +42,7 @@ const MIRRORS: u32 = 32u;       // what stands around in smooth surfaces
 const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or not alone at their pixel
 
 const GLOWS: u32 = 128u;        // small things that glow and light each pixel for itself
+const GLANCES: u32 = 256u;      // rays of their own for what smooth surfaces mirror
 
 fn lacks(what: u32) -> bool {
     return (without & what) != 0u;
@@ -691,16 +692,17 @@ fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
         let share = (near + 0.01) * use_of / (gap * gap * gap);
         // Left, right, bottom and top.
         let pairs = share.xyxw + share.wzyz;
-        let best = max(max(pairs.x, pairs.y), max(pairs.z, pairs.w));
+        // Two of them are as good at every corner that is missing. Rounding would choose one, so it is the first here.
+        let good = 0.99 * max(max(pairs.x, pairs.y), max(pairs.z, pairs.w));
         var to = vec2<f32>(0.0);
-        if (pairs.x == best) {
-            to = vec2<f32>(0.0, share.x / best);
-        } else if (pairs.y == best) {
-            to = vec2<f32>(1.0, share.y / best);
-        } else if (pairs.z == best) {
-            to = vec2<f32>(share.y / best, 1.0);
+        if (pairs.x >= good) {
+            to = vec2<f32>(0.0, share.x / pairs.x);
+        } else if (pairs.y >= good) {
+            to = vec2<f32>(1.0, share.y / pairs.y);
+        } else if (pairs.z >= good) {
+            to = vec2<f32>(share.y / pairs.z, 1.0);
         } else {
-            to = vec2<f32>(share.z / best, 0.0);
+            to = vec2<f32>(share.z / pairs.w, 0.0);
         }
         out.at = (first + 0.5 + mix(part, to, torn)) / size;
     }

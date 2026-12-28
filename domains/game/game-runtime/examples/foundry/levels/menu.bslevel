@@ -29,6 +29,10 @@ asset arrive_1 sound "sounds/arrive_1.wav"
   sha256 2f75792841eeb55e713aa1b0f2621b875d30d85d9be63b19a843c6670322de00
   bytes 104268
 
+asset barrel_stove model "props/barrel_stove.glb"
+  sha256 a273d8a09951a29fbadb6196106b43903d7636295534eaeb8f56dfc68781189a
+  bytes 639168
+
 asset barricade model "models/barricade.glb"
   sha256 fdd2049823bd73fab087ebce245f79bad46e47037ff47c13c323f8fc890392ef
   bytes 2344
@@ -36,6 +40,10 @@ asset barricade model "models/barricade.glb"
 asset bell_1 sound "sounds/bell_1.ogg"
   sha256 b1e84ca9cbf3a35275f087eafb75a738daa6be38f6ee7b699b3fd748b990b85f
   bytes 17437
+
+asset bench_vice model "props/bench_vice.glb"
+  sha256 0b98a50d07687252940607fb2544d0f764229340a8ad79f875b17d82b216353a
+  bytes 227416
 
 asset big_boom_1 sound "sounds/big_boom_1.ogg"
   sha256 e75834d60c87bdf9ef5b33ac62488a9e1c19402524f8c107d7b052d381fcf80e
@@ -80,6 +88,10 @@ asset bricks_relief_texture texture "materials/pictures/bricks_relief.jpg"
 asset built_1 sound "sounds/built_1.wav"
   sha256 03ede5c55f79c68af8f3bca9ccc05bc05da51901ae5672d3b05064a86598e581
   bytes 76688
+
+asset can_rusted model "props/can_rusted.glb"
+  sha256 86a1fe12914e8ea91e71d526c77745b2b1cd78768724f3ef46c3572432f23186
+  bytes 217396
 
 asset card_1 sound "sounds/card_1.wav"
   sha256 c195a4ef21d70ce344426fd86d39964015dd7dad7c35f5fa4437dc926fb79703
@@ -257,6 +269,10 @@ asset hall model "models/hall.glb"
   sha256 4f3d6f5be93ef42d67802c0ad135862f5b922f075de0844b8440c067f3cd1847
   bytes 162916
 
+asset hammer model "props/hammer.glb"
+  sha256 4eadeba81d6c0b3e09a859ecebf7699394303987e5d34d942e08a70ebd340336
+  bytes 160080
+
 asset hazard_color_texture texture "textures/hazard_color.jpg"
   sha256 2f6a6748723e6b9d5f06fb3cd0f382039d76c804177b134f33350f1cb5d443a4
   bytes 156815
@@ -429,6 +445,10 @@ asset metal_rough_texture texture "textures/metal_rough.jpg"
   sha256 b5d0b35c72d6ff915996dfe94261e38e205961e79b64c035367d0e6122eb8f2c
   bytes 18216
 
+asset metal_toolbox model "props/metal_toolbox.glb"
+  sha256 2408668f8a8f64a0a5b8cfc17873b551a0d4101148dfe8913bbc3dbf874df832
+  bytes 822816
+
 asset mouth_fire effect "effects/mouth_fire.bsfx"
   sha256 402b3fb4a5d4c865d47332d43f2f16a3d700b824e4889190cdeff7f3f6185128
   bytes 1913
@@ -453,6 +473,10 @@ asset music_strings sound "sounds/music_strings.ogg"
   sha256 6a49d680596f4141bbed7e43b8205ed14415cda06261ae8583a3ee57101b303a
   bytes 129198
 
+asset oil_can model "props/oil_can.glb"
+  sha256 ac23ce30f26624cf6a464c43e0745dbf4669a7e19aa596d5b29ff22b4bd5d8c4
+  bytes 461816
+
 asset overheat_1 sound "sounds/overheat_1.wav"
   sha256 7b951adfc9c74b98d85ed5866708f6a16d4d9a3ee83eea0469ff4a1085c69123
   bytes 62444
@@ -472,6 +496,10 @@ asset paint_rough_texture texture "textures/paint_rough.jpg"
 asset panels_script script "scripts/lib/panels.luau"
   sha256 86f7d68d2b6758f3b4e1762fa52f156f75ef4a5d05df3bbaf9a9c5b23e7d322c
   bytes 6026
+
+asset pipe_wrench model "props/pipe_wrench.glb"
+  sha256 33ed5d4ebd1f94708d9a167845bdf4a9c7bb9557e39eea81504f81be02b6160f
+  bytes 398640
 
 asset plan_script script "scripts/lib/plan.luau"
   sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
@@ -520,6 +548,10 @@ asset rivet_4 sound "sounds/rivet_4.wav"
 asset rivet_gun model "models/rivet_gun.glb"
   sha256 fadd3d9642a9ae318394c6af9abb05d2259709be29b81b3552d83958c58528cc
   bytes 35004
+
+asset rubble model "models/rubble.glb"
+  sha256 09c82e085cdbe6f81403661f4ef8b5b8443eb24bc2419685e547ae1a0e6e7be6
+  bytes 39224
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -580,6 +612,10 @@ asset slag_normal_texture texture "textures/slag_normal.jpg"
 asset slag_rough_texture texture "textures/slag_rough.jpg"
   sha256 41d62671f49925c47f298119a86ce255905bc5b3ad9a0276ec37aed8ac57846e
   bytes 345760
+
+asset sledgehammer model "props/sledgehammer.glb"
+  sha256 f3ae06e2828c6b2d0acdc6004bb41e0df401bd92181aa31a9a851d962bbd5268
+  bytes 164364
 
 asset smash_1 sound "sounds/smash_1.wav"
   sha256 fba6a4b530c444998aa6424e7c17bbd44177599058d5262a57aa36889e4b72d8
@@ -760,6 +796,30 @@ asset wood_normal_texture texture "textures/wood_normal.jpg"
 asset wood_rough_texture texture "textures/wood_rough.jpg"
   sha256 cca19a0164e08fad43711f363f1ea265c189af5ce5e56e112225950b17625565
   bytes 44038
+
+asset wooden_broom model "props/wooden_broom.glb"
+  sha256 739f09802635b7e48daa22286e802d40d6d76918a10582254357a77f5835657f
+  bytes 817012
+
+asset wooden_bucket model "props/wooden_bucket.glb"
+  sha256 d7b24adba285d72af7bd01c22ae03d45f35c1ec4a338b73856c4caea5f2080b9
+  bytes 652628
+
+asset wooden_crate model "props/wooden_crate.glb"
+  sha256 1f615c3a0c09d2da97d9b6687d434409b14031814f7dd278b8d32e0f9dd5b45b
+  bytes 641632
+
+asset wooden_ladder model "props/wooden_ladder.glb"
+  sha256 ab94f98ec07532f23db78927d2f5969b5bc67deedfdd52b98859a076abdc1331
+  bytes 807172
+
+asset wooden_stool model "props/wooden_stool.glb"
+  sha256 e727a69cab2e095fee2b834b5f522c098b1a723827f3af3d38c4e9fdb7167cef
+  bytes 347264
+
+asset workbench model "props/workbench.glb"
+  sha256 e66be949488ce9b1ab1b082e412a133daf9bbcb1e2e9c31a95f7cc3eeb2789fa
+  bytes 560084
 
 asset worker_1 model "models/worker_1.glb"
   sha256 cb62408c96d8073e83c3c2a7f130dda35772ac7f77fdf4b75dc62c71e88c5f82
@@ -1367,100 +1427,420 @@ entity 114 "Tower"
   position 38 0 22
   model tower animation "work"
 
-entity 115 "Title"
+entity 115 "Workbench"
+  position -12 0 11.42
+  rotation-degrees 0 180 0
+  model workbench
+  collider box 1.33 0.83 0.58 static friction 0.6 offset 0 0.415 0
+
+entity 116 "Bench vice"
+  position -12.45 0.83 11.36
+  rotation-degrees 0 180 0
+  model bench_vice
+
+entity 117 "Hammer"
+  position -11.95 0.845 11.25
+  rotation-degrees 90 70 0
+  model hammer
+
+entity 118 "Oil can"
+  position -11.55 0.83 11.5
+  rotation-degrees 0 150 0
+  model oil_can
+
+entity 119 "Wooden stool"
+  position -11.1 0 10.75
+  rotation-degrees 0 20 0
+  model wooden_stool
+
+entity 120 "Metal toolbox"
+  position -12.9 0 10.75
+  rotation-degrees 0 100 0
+  model metal_toolbox
+
+entity 121 "Wooden broom"
+  position -10.75 0 11.38
+  rotation-degrees 12 0 0
+  model wooden_broom
+
+entity 122 "Barrel stove"
+  position 12.9 0 10.9
+  rotation-degrees 0 215 0
+  model barrel_stove
+  collider box 0.59 0.86 0.59 static friction 0.6 offset 0 0.43 0
+
+entity 123 "Wooden stool"
+  position 12.1 0 11.2
+  rotation-degrees 0 70 0
+  model wooden_stool
+
+entity 124 "Can rusted"
+  position 12.35 0 10.6
+  model can_rusted
+
+entity 125 "Wooden bucket"
+  position 13.2 0 10.1
+  rotation-degrees 0 30 0
+  model wooden_bucket
+
+entity 126 "Wooden ladder"
+  position 12.6 0 -10.9
+  rotation-degrees 0 30 0
+  model wooden_ladder
+  collider box 0.8 1.33 0.6 static friction 0.6 offset 0 0.665 0
+
+entity 127 "Sledgehammer"
+  position 13.3 0 -10.9
+  rotation-degrees 17 90 0
+  model sledgehammer
+
+entity 128 "Pipe wrench"
+  position 12.9 0.03 -10
+  rotation-degrees 90 40 0
+  model pipe_wrench
+
+entity 129 "Wooden crate"
+  position -26.1 0 -20.2
+  rotation-degrees 0 86 0
+  model wooden_crate
+  collider box 0.41 0.35 0.83 static friction 0.6 offset 0 0.175 0
+
+entity 130 "Wooden crate"
+  position -26 0.35 -20.3
+  rotation-degrees 0 97 0
+  model wooden_crate
+
+entity 131 "Wooden crate"
+  position -26.1 0 -19.1
+  rotation-degrees 0 80 0
+  model wooden_crate
+  collider box 0.41 0.35 0.83 static friction 0.6 offset 0 0.175 0
+
+entity 132 "Wooden bucket"
+  position -25.4 0 -21.3
+  rotation-degrees 0 10 0
+  model wooden_bucket
+
+entity 133 "Wooden broom"
+  position -26.95 0 -18.1
+  rotation-degrees -13 90 0
+  model wooden_broom
+
+entity 134 "Can rusted"
+  position -25.6 0 -19.6
+  model can_rusted
+
+entity 135 "Workbench"
+  position 26.4 0 9.4
+  rotation-degrees 0 270 0
+  model workbench
+  collider box 1.33 0.83 0.58 static friction 0.6 offset 0 0.415 0
+
+entity 136 "Metal toolbox"
+  position 26.4 0.83 9.1
+  rotation-degrees 0 265 0
+  model metal_toolbox
+
+entity 137 "Pipe wrench"
+  position 26.3 0.845 9.75
+  rotation-degrees 90 200 0
+  model pipe_wrench
+
+entity 138 "Wooden stool"
+  position 25.7 0 9.9
+  model wooden_stool
+
+entity 139 "Oil can"
+  position 26.5 0 8.4
+  rotation-degrees 0 40 0
+  model oil_can
+
+entity 140 "Wooden ladder"
+  position -10.2 0 -22.4
+  rotation-degrees 0 8 0
+  model wooden_ladder
+  collider box 0.96 1.33 0.5 static friction 0.6 offset 0 0.665 0
+
+entity 141 "Sledgehammer"
+  position -11.4 0 -23.1
+  rotation-degrees -15 0 0
+  model sledgehammer
+
+entity 142 "Wooden bucket"
+  position -17.7 0 0.9
+  rotation-degrees 0 110 0
+  model wooden_bucket
+
+entity 143 "Wooden crate"
+  position 12.6 0 22.5
+  rotation-degrees 0 4 0
+  model wooden_crate
+  collider box 0.83 0.35 0.41 static friction 0.6 offset 0 0.175 0
+
+entity 144 "Can rusted"
+  position 13.3 0 22.3
+  model can_rusted
+
+entity 145 "Rubble"
+  position -11.8034 0 -11.7
+  model rubble
+
+entity 146 "Rubble"
+  position -11.5277 0 11.7
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 147 "Rubble"
+  position -3.6162 0 -11.7
+  model rubble
+
+entity 148 "Rubble"
+  position -4.7536 0 11.7
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 149 "Rubble"
+  position 4.7094 0 -11.7
+  model rubble
+
+entity 150 "Rubble"
+  position 4.6414 0 11.7
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 151 "Rubble"
+  position 11.9505 0 -11.7
+  model rubble
+
+entity 152 "Rubble"
+  position 12.07 0 11.7
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 153 "Rubble"
+  position -12.779 0 -12.3
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 154 "Rubble"
+  position -12.3528 0 12.3
+  model rubble
+
+entity 155 "Rubble"
+  position -3.5748 0 -12.3
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 156 "Rubble"
+  position -3.5246 0 12.3
+  model rubble
+
+entity 157 "Rubble"
+  position 4.1879 0 -12.3
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 158 "Rubble"
+  position 3.2028 0 12.3
+  model rubble
+
+entity 159 "Rubble"
+  position 11.5351 0 -12.3
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 160 "Rubble"
+  position 12.7719 0 12.3
+  model rubble
+
+entity 161 "Rubble"
+  position -27 0 -19.2616
+  rotation-degrees 0 90 0
+  model rubble
+
+entity 162 "Rubble"
+  position 27 0 -19.7155
+  rotation-degrees 0 -90 0
+  model rubble
+
+entity 163 "Rubble"
+  position -27 0 -3.2944
+  rotation-degrees 0 90 0
+  model rubble
+
+entity 164 "Rubble"
+  position 27 0 -3.2535
+  rotation-degrees 0 -90 0
+  model rubble
+
+entity 165 "Rubble"
+  position -27 0 3.6781
+  rotation-degrees 0 90 0
+  model rubble
+
+entity 166 "Rubble"
+  position 27 0 3.4655
+  rotation-degrees 0 -90 0
+  model rubble
+
+entity 167 "Rubble"
+  position -27 0 11.3042
+  rotation-degrees 0 90 0
+  model rubble
+
+entity 168 "Rubble"
+  position 27 0 12.165
+  rotation-degrees 0 -90 0
+  model rubble
+
+entity 169 "Rubble"
+  position -24.7946 0 -23
+  model rubble
+
+entity 170 "Rubble"
+  position -24.2594 0 23
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 171 "Rubble"
+  position -15.4904 0 -23
+  model rubble
+
+entity 172 "Rubble"
+  position -16.2947 0 23
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 173 "Rubble"
+  position -7.6725 0 -23
+  model rubble
+
+entity 174 "Rubble"
+  position -7.2398 0 23
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 175 "Rubble"
+  position 8.3997 0 -23
+  model rubble
+
+entity 176 "Rubble"
+  position 7.2289 0 23
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 177 "Rubble"
+  position 15.7859 0 -23
+  model rubble
+
+entity 178 "Rubble"
+  position 15.2145 0 23
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 179 "Rubble"
+  position 23.4895 0 -23
+  model rubble
+
+entity 180 "Rubble"
+  position 23.5144 0 23
+  rotation-degrees 0 180 0
+  model rubble
+
+entity 181 "Title"
   position 8 3 11
   camera fov 52 near 0.1 far 400 active
   script title_script
 
-entity 116 "Brick wall"
+entity 182 "Brick wall"
   position -8 0 -12
   model soft_wall material sooted_bricks on "brick"
 
-entity 117 "Brick wall"
+entity 183 "Brick wall"
   position 8 0 -12
   model soft_wall material sooted_bricks on "brick"
 
-entity 118 "Brick wall"
+entity 184 "Brick wall"
   position -8 0 12
   model soft_wall material sooted_bricks on "brick"
 
-entity 119 "Brick wall"
+entity 185 "Brick wall"
   position 8 0 12
   model soft_wall material sooted_bricks on "brick"
 
-entity 120 "Brick wall"
+entity 186 "Brick wall"
   position -14 0 -2
   rotation-degrees 0 90 0
   model soft_wall material sooted_bricks on "brick"
 
-entity 121 "Brick wall"
+entity 187 "Brick wall"
   position -14 0 6
   rotation-degrees 0 90 0
   model soft_wall material sooted_bricks on "brick"
 
-entity 122 "Brick wall"
+entity 188 "Brick wall"
   position 14 0 2
   rotation-degrees 0 90 0
   model soft_wall material sooted_bricks on "brick"
 
-entity 123 "Brick wall"
+entity 189 "Brick wall"
   position 14 0 -6
   rotation-degrees 0 90 0
   model soft_wall material sooted_bricks on "brick"
 
-entity 124 "Worker"
+entity 190 "Worker"
   position 5.6 0 6.4
   rotation-degrees 0 40 0
   model worker_1 animation "idle"
 
-entity 125 "Rivet gun"
+entity 191 "Rivet gun"
   position 0 0 0
-  parent 124
+  parent 190
   parent-joint "gun"
   model rivet_gun
   grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
   grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
 
-entity 126 "Worker"
+entity 192 "Worker"
   position 1.4 0 5
   rotation-degrees 0 10 0
   model worker_2 animation "work"
 
-entity 127 "Rivet gun"
+entity 193 "Rivet gun"
   position 0 0 0
-  parent 126
+  parent 192
   parent-joint "gun"
   model rivet_gun
   grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
   grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
 
-entity 128 "Worker"
+entity 194 "Worker"
   position -2.6 0 6.6
   rotation-degrees 0 60 0
   model worker_3 animation "loaded"
 
-entity 129 "Rivet gun"
+entity 195 "Rivet gun"
   position 0 0 0
-  parent 128
+  parent 194
   parent-joint "gun"
   model rivet_gun
   grip "hand.r" at 0.05 -0.085 0.1 degrees 133 71 -135
   grip "hand.l" at -0.045 -0.07 -0.11 degrees 47 71 -45
 
-entity 130 "Hod"
+entity 196 "Hod"
   position 0 0 0
-  parent 128
+  parent 194
   parent-joint "load"
   model hod
   grip "hand.r" at 0.24 0 0.1 degrees 133 71 -135
   grip "hand.l" at -0.24 0 0.1 degrees 47 71 -45
 
-entity 131 "Fire light"
+entity 197 "Fire light"
   position 0 1.3 -3.6
   light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light
 
-entity 132 "Fire light"
+entity 198 "Fire light"
   position 0 1.3 3.6
   light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light

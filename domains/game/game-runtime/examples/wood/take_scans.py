@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Makes `scans/` from the pictures that ASSETS.md lists: leaves cut out one by one, bark and ground at the size
-that this example needs. Give it the folder with the unpacked downloads. Needs numpy and Pillow.
+"""Makes `scans/` and `materials/pictures/` from the pictures that ASSETS.md lists: leaves cut out one by one, bark
+and ground at the size that this example needs. Give it the folder with the unpacked downloads. Needs numpy and Pillow.
 """
 
 import sys
@@ -15,7 +15,7 @@ TO = HERE / "scans"
 LEAVES = dict(oak=("LeafSet016", (2, 3), 220), birch=("LeafSet014", (2, 3), 200), hazel=("LeafSet024", (3, 3), 200),
               fir=("LeafSet019", (3, 1), 620))
 WHOLE = dict(oak_bark="Bark012", birch_bark="Bark007", pine_bark="Bark014")
-GROUND = dict(turf="Ground037", litter="ScatteredLeaves009", earth="Ground071")
+GROUND = dict(turf="Ground037", litter="ScatteredLeaves009", path="Ground071")
 
 
 def read(folder, name, kind, mode="RGB"):
@@ -28,6 +28,16 @@ def shaded(folder, name):
     color = np.asarray(read(folder, name, "Color"), float)
     gaps = np.asarray(read(folder, name, "AmbientOcclusion", "L"), float)[..., None] / 255
     return Image.fromarray((color * gaps**0.7).round().astype(np.uint8))
+
+
+def data(folder, name):
+    """What the material of a ground knows besides colour and relief: how open, how rough and how high it is."""
+    gaps, rough, high = (np.asarray(read(folder, name, k, "L"), float) / 255 for k in ("AmbientOcclusion", "Roughness", "Displacement"))
+    # A single straw does not take the room of all others.
+    low, top = np.percentile(high, (0.3, 99.7))
+    # The scans are smoother than anything that lies in a wood for long.
+    parts = gaps, rough**0.35, np.clip((high - low) / (top - low), 0, 1)
+    return Image.fromarray((np.stack(parts, -1) * 255).round().astype(np.uint8))
 
 
 def filled(color, there):
@@ -100,10 +110,13 @@ def main():
     for name, source in WHOLE.items():
         shaded(folder, source).save(TO / f"{name}.jpg", quality=86)
         read(folder, source, "NormalGL").save(TO / f"{name}_normal.jpg", quality=88)
-    textures = HERE / "textures"
+    pictures = HERE / "materials" / "pictures"
+    pictures.mkdir(parents=True, exist_ok=True)
     for name, source in GROUND.items():
-        shaded(folder, source).save(textures / f"{name}.jpg", quality=86)
-        read(folder, source, "NormalGL").save(textures / f"{name}_normal.jpg", quality=88)
+        shaded(folder, source).save(pictures / f"{name}_ground_color.jpg", quality=86)
+        read(folder, source, "NormalGL").save(pictures / f"{name}_ground_relief.jpg", quality=88)
+        # Heights need all of their fine steps, and colour is what JPEG saves on.
+        data(folder, source).save(pictures / f"{name}_ground_data.jpg", quality=88, subsampling=0)
 
 
 if __name__ == "__main__":

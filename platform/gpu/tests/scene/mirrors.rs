@@ -203,7 +203,8 @@ fn lanterns_leave_no_streaks_with_ends_in_a_mirror() {
         let floor = (0..SIZE.0).flat_map(|x| (SIZE.1 / 2..SIZE.1 - 1).map(move |y| (x, y)));
         let (mut all, mut step) = (0, 0);
         for (x, y) in floor {
-            all += at(x, y).max(0);
+            // The floor alternates between two neighbouring values.
+            all += Some(at(x, y)).filter(|&light| light > 2).unwrap_or(0);
             step = step.max(at(x, y + 1) - at(x, y));
         }
         (all as f32, step)

@@ -1,9 +1,13 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
 use super::super::glows::{self, Panels, Patch, Spot};
 use super::super::levels::Level;
-use super::super::model::{Model, Picture, after, maps_of, moved, stretch};
-use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
+use super::super::model::{
+    Model, Picture, after, maps_of, moved, pack_direction, stretch, unpack_direction,
+};
+use super::super::texture::half;
+use super::super::{Mesh, Rows, Vec3, cross, dot, sub, unit};
 use super::back;
+use super::swatch::{Skin, Swatch};
 use super::tree::{DEEPEST, HELD, Quad, Span, around, grow, parted};
 use bytemuck::{Pod, Zeroable};
 use materials::{Average, Sides};
@@ -18,6 +22,8 @@ const STRAYS: (f32, f32) = (0.02, 0.08);
 const MOST: usize = 40_000;
 /// All pieces of a model have no more triangles than this if any version of the model has fewer.
 const MOST_IN_ALL: usize = 800_000;
+/// With at least as many triangles as this, leaves are a crown, see [`Body::of_model`].
+const CROWN: usize = 256;
 /// Sides of the pictures that colours are taken from.
 const SMALL: usize = 32;
 
@@ -32,7 +38,8 @@ pub(super) struct Triangle {
     /// Light that it gives off, see [`pack_light`].
     pub glow: u32,
     pub c: Vec3,
-    /// [`BOTH`] and [`LAMP`].
+    /// [`BOTH`] and [`LAMP`], and in the upper three bytes what comes through of the light that falls on the other
+    /// side, as in `color`.
     pub both: u32,
 }
 
@@ -48,6 +55,10 @@ pub(in super::super) struct Shape {
     /// The box around all of it.
     around: Span,
     pub(super) triangles: Vec<Triangle>,
+    /// What each of them looks like from near, or nothing if the colour is all there is. Names in it are places in
+    /// `swatches`.
+    pub(super) skins: Vec<Skin>,
+    pub(super) swatches: Arc<[Arc<Swatch>]>,
     /// Lamps for what glows of itself and is small. The triangles themselves count as dark then.
     pub(in super::super) glows: Vec<Patch>,
     /// The same if all of it glowed.
@@ -125,7 +136,7 @@ pub(in super::super) fn whole(picture: &Picture, colors: bool) -> [f32; 4] {
 }
 
 /// A picture with so few pixels that one of them stands for the area around it.
-struct Small {
+pub(super) struct Small {
     width: usize,
     height: usize,
     /// Linear, with alpha.
@@ -144,8 +155,17 @@ fn linear(value: u8) -> f32 {
 
 impl Small {
     fn new(picture: &Picture, read: fn(u8) -> f32) -> Self {
+        Self::within_side(picture, read, SMALL)
+    }
+
+    /// A picture of colours, with so many pixels along a side at most.
+    pub(super) fn of_side(picture: &Picture, side: usize) -> Self {
+        Self::within_side(picture, linear, side)
+    }
+
+    fn within_side(picture: &Picture, read: fn(u8) -> f32, side: usize) -> Self {
         let (wide, high) = (picture.width as usize, picture.height as usize);
-        let (width, height) = (wide.min(SMALL), high.min(SMALL));
+        let (width, height) = (wide.min(side), high.min(side));
         let table: [f32; 256] = std::array::from_fn(|i| read(i as u8));
         let texels = picture.rgba.as_chunks::<4>().0;
         let mut pixels = Vec::with_capacity(width * height);
@@ -182,6 +202,12 @@ impl Small {
             pixels,
             whole,
         }
+    }
+
+    /// The one at a place from nought to one.
+    pub(super) fn pixel(&self, u: f32, v: f32) -> [f32; 4] {
+        let place = |at: f32, count: usize| ((at * count as f32) as usize).min(count - 1);
+        self.pixels[place(v, self.height) * self.width + place(u, self.width)]
     }
 
     /// Its colour in a triangle with these corners.
@@ -230,6 +256,9 @@ impl Body {
             });
 
         let mut small: Vec<Option<Small>> = model.images.iter().map(|_| None).collect();
+        // For each image the place of its swatch among those of the model.
+        let mut tiles: Vec<Option<u32>> = vec![None; model.images.len()];
+        let mut swatches = Vec::new();
         let mut limbs = Sorted::new();
         for (at, part) in model.parts.iter().enumerate() {
             let hangs = match &part.geometry.joints[..] {
@@ -255,18 +284,24 @@ impl Body {
             let shape = &part.geometry;
             let (first, count) = level.map_or((shape.first_index, shape.indices), |l| l.parts[at]);
             let own = &indices[first as usize..(first + count) as usize];
-            // Colour, and glow as in `maps_of`.
-            for info in [maps[0], maps[4]].into_iter().flatten() {
+            // Colour, glow, and how much of the light comes through leaves, as in `maps_of`.
+            for info in [maps[0], maps[4], maps[17], maps[18]].into_iter().flatten() {
                 if let Some(image) = model.textures[info.index]
                     && let Some(picture) = &model.images[image]
                 {
                     small[image].get_or_insert_with(|| Small::new(picture.colors(), linear));
                 }
             }
-            let shown = |map: Option<GlbTextureInfo>, corners: [u32; 3]| {
-                let info = map?;
-                let small = small[model.textures[info.index]?].as_ref()?;
-                let uvs = corners.map(|i| {
+            let tile = maps[0].and_then(|info| {
+                let image = model.textures[info.index]?;
+                let picture = model.images[image].as_ref()?;
+                Some(*tiles[image].get_or_insert_with(|| {
+                    swatches.push(Arc::new(Swatch::new(picture.colors())));
+                    swatches.len() as u32 - 1
+                }))
+            });
+            let lies = |info: &GlbTextureInfo, corners: [u32; 3]| {
+                corners.map(|i| {
                     let uv = model.looks[i as usize].uv;
                     let uv = if info.tex_coord == 1 {
                         [uv[2], uv[3]]
@@ -280,14 +315,28 @@ impl Body {
                         c * u + s * v + turn.offset[0],
                         c * v - s * u + turn.offset[1],
                     ]
-                });
+                })
+            };
+            let shown = |map: Option<GlbTextureInfo>, corners: [u32; 3]| {
+                let info = map?;
+                let small = small[model.textures[info.index]?].as_ref()?;
+                let uvs = lies(&info, corners);
                 Some(small.within(uvs, model.samplers[info.index].wrap))
             };
             let glow = material
                 .emissive_factor
                 .map(|v| v * material.emissive_strength);
             let cut = material.alpha_mode == GlbAlphaMode::Mask;
-            let (triangles, materials) = heap(&mut limbs, hangs);
+            // Of a heap of leaves that are there by a third, a third are there. To light that goes through all of
+            // it this is the same, and rays have less to look at.
+            let crown = material.diffuse_transmission.is_some() && own.len() / 3 >= CROWN;
+            let mut owed = 0.5;
+            let bent = cofactors(place);
+            let Heap {
+                triangles,
+                materials,
+                skins,
+            } = heap(&mut limbs, hangs);
             for corners in own.as_chunks::<3>().0 {
                 let [a, b, c] = corners.map(|i| moved(place, model.positions[i as usize]));
                 let across = cross(sub(b, a), sub(c, a));
@@ -301,24 +350,63 @@ impl Body {
                     std::array::from_fn(|k| (f32::from(packed[k]) / 255.0).powi(2))
                 });
                 let factor = material.base_color_factor;
-                let color: Vec3 = std::array::from_fn(|k| {
-                    let paint = (painted[0][k] + painted[1][k] + painted[2][k]) / 3.0;
-                    factor[k] * texel[k] * paint
+                let paint: Vec3 = std::array::from_fn(|k| {
+                    factor[k] * (painted[0][k] + painted[1][k] + painted[2][k]) / 3.0
                 });
+                let color: Vec3 = std::array::from_fn(|k| texel[k] * paint[k]);
                 let light = shown(maps[4], *corners).unwrap_or([1.0; 4]);
-                let there = if cut { factor[3] * texel[3] } else { 1.0 };
+                let mut there = if cut { factor[3] * texel[3] } else { 1.0 };
+                // Leaves and what has holes are often made to be drawn from one side, but nothing is ever inside of them.
+                let sheet = material.double_sided
+                    || material.diffuse_transmission.is_some()
+                    || there < 0.95;
+                if crown {
+                    owed += there.min(1.0);
+                    if owed < 1.0 {
+                        continue;
+                    }
+                    (owed, there) = (owed - 1.0, 1.0);
+                }
+                // As in model.wgsl.
+                let (kept, leaf) = material.diffuse_transmission.map_or((1.0, 0), |leaf| {
+                    let share = leaf.factor * shown(maps[17], *corners).unwrap_or([1.0; 4])[3];
+                    let share = share.clamp(0.0, 1.0);
+                    let texel = shown(maps[18], *corners).unwrap_or([1.0; 4]);
+                    let through = std::array::from_fn(|k| leaf.color[k] * texel[k] * share);
+                    (1.0 - share, pack_color(through, 0.0) << 8)
+                });
                 triangles.push(Triangle {
                     a,
-                    color: pack_color(color, there),
+                    color: pack_color(color.map(|v| v * kept), there),
                     b,
                     glow: pack_light(std::array::from_fn(|k| glow[k] * light[k])),
                     c,
-                    both: u32::from(material.double_sided),
+                    both: u32::from(sheet) | leaf,
                 });
                 materials.push(part.material as u32);
+                let normals = corners.map(|i| {
+                    let normal = unpack_direction(model.frames[i as usize][0]);
+                    unit(bent.map(|row| dot(row, normal)), [0.0; 3])
+                });
+                let flat = unit(across, [0.0; 3]);
+                // What is upside down or bends sharply would only look worse for it.
+                let leans = normals.map(|normal| dot(normal, flat));
+                let least = leans.into_iter().fold(1.0, f32::min);
+                let uvs = maps[0].map_or([[0.0; 2]; 3], |info| lies(&info, *corners));
+                let holes = if cut && there < 1.0 {
+                    material.alpha_cutoff / factor[3].max(1e-3)
+                } else {
+                    0.0
+                };
+                skins.push(Skin {
+                    uvs: near_nought(uvs),
+                    tile: Skin::named(tile, 0.2 < least && least < 0.9995, holes),
+                    normals: normals.map(pack_direction),
+                    paint: pack_color(paint.map(|v| v * kept), 0.0),
+                });
             }
         }
-        Self::with(&limbs)
+        Self::with(&limbs, swatches.into())
     }
 
     /// The triangles with some of the materials. With `sides` they are white and do not glow, so
@@ -329,18 +417,24 @@ impl Body {
         sides: Option<Sides>,
     ) -> Option<Self> {
         let mut limbs = Sorted::new();
+        let mut swatches: Arc<[Arc<Swatch>]> = Arc::default();
         for Limb {
             shape: piece,
             hangs,
         } in &self.limbs
         {
-            let (triangles, materials) = heap(&mut limbs, *hangs);
+            swatches = piece.swatches.clone();
+            let Heap {
+                triangles,
+                materials,
+                skins,
+            } = heap(&mut limbs, *hangs);
             for (at, material) in piece.materials.iter().enumerate() {
                 if !which(*material) {
                     continue;
                 }
                 let triangle = Triangle {
-                    both: piece.triangles[at].both & BOTH,
+                    both: piece.triangles[at].both & !LAMP,
                     ..piece.triangles[at]
                 };
                 let white = |sides| Triangle {
@@ -355,9 +449,15 @@ impl Body {
                 };
                 triangles.push(sides.map_or(triangle, white));
                 materials.push(*material);
+                if let Some(skin) = piece.skins.get(at) {
+                    skins.push(match sides {
+                        None => *skin,
+                        Some(_) => skin.bare(),
+                    });
+                }
             }
         }
-        Self::with(&limbs)
+        Self::with(&limbs, swatches)
     }
 
     /// What one of its materials looks like on the whole.
@@ -389,18 +489,21 @@ impl Body {
         tones.get(material as usize).copied().unwrap_or_default()
     }
 
-    fn with(sorted: &Sorted) -> Option<Self> {
+    /// All parts of it have the same `swatches`.
+    fn with(sorted: &Sorted, swatches: Arc<[Arc<Swatch>]>) -> Option<Self> {
         let mut limbs = Vec::new();
-        for (hangs, (triangles, materials)) in sorted {
+        for (hangs, heap) in sorted {
+            let triangles = &heap.triangles;
             let (own, mut lamps) = with_lamps(triangles);
             let spans: Vec<Span> = triangles.iter().map(Triangle::span).collect();
             for list in parted(&spans, MOST) {
-                let Some(part) = Shape::of_list(&own, materials, &list) else {
+                let Some(part) = Shape::of_list(&own, (&heap.materials, &heap.skins), &list) else {
                     continue;
                 };
                 limbs.push(Limb {
                     shape: Arc::new(Shape {
                         glows: std::mem::take(&mut lamps),
+                        swatches: swatches.clone(),
                         ..part
                     }),
                     hangs: *hangs,
@@ -434,8 +537,35 @@ impl Limb {
     }
 }
 
-/// Triangles with the material of each.
-type Heap = (Vec<Triangle>, Vec<u32>);
+/// Triangles with the material of each, and what they look like from near if that is known.
+#[derive(Default)]
+struct Heap {
+    triangles: Vec<Triangle>,
+    materials: Vec<u32>,
+    skins: Vec<Skin>,
+}
+
+/// Rows that turn normals as `rows` turn what they stand on.
+fn cofactors(rows: &Rows) -> [Vec3; 3] {
+    let [x, y, z] = rows.map(|[a, b, c, _]| [a, b, c]);
+    let sign = 1.0_f32.copysign(dot(x, cross(y, z)));
+    [cross(y, z), cross(z, x), cross(x, y)].map(|row| row.map(|v| v * sign))
+}
+
+/// Places in a picture that repeats, moved by whole pictures so that half floats are fine enough for them.
+fn near_nought(uvs: [[f32; 2]; 3]) -> [u32; 3] {
+    let least = |k: usize| {
+        uvs.iter()
+            .map(|uv| uv[k])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+    };
+    let first = [least(0), least(1)];
+    uvs.map(|uv| {
+        let [u, v] = std::array::from_fn(|k| u32::from(half(uv[k] - first[k])));
+        u | v << 16
+    })
+}
 
 /// Heaps of triangles by what moves them.
 type Sorted = Vec<(Option<Hangs>, Heap)>;
@@ -529,18 +659,23 @@ impl Shape {
     pub(super) fn new(triangles: &[Triangle]) -> Option<Self> {
         let (own, glows) = with_lamps(triangles);
         let all: Vec<u32> = (0..own.len() as u32).collect();
-        let shape = Self::of_list(&own, &[], &all)?;
+        let shape = Self::of_list(&own, (&[], &[]), &all)?;
         Some(Self { glows, ..shape })
     }
 
-    /// Those of the triangles that are in the list. `materials` has one for each triangle, or none.
-    fn of_list(triangles: &[Triangle], materials: &[u32], list: &[u32]) -> Option<Self> {
+    /// Those of the triangles that are in the list. `materials` and `skins` have one for each triangle, or none.
+    fn of_list(
+        triangles: &[Triangle],
+        (materials, skins): (&[u32], &[Skin]),
+        list: &[u32],
+    ) -> Option<Self> {
         let spans: Vec<Span> = (list.iter())
             .map(|i| triangles[*i as usize].span())
             .collect();
         let (quads, order) = grow(&spans, HELD, DEEPEST[0]);
         let of = |i: &u32| list[*i as usize] as usize;
         let materials = order.iter().filter_map(|i| materials.get(of(i)).copied());
+        let skins = order.iter().filter_map(|i| skins.get(of(i)).copied());
         (!quads.is_empty()).then(|| Self {
             quads,
             around: around(&spans),
@@ -548,6 +683,8 @@ impl Shape {
             glows: Vec::new(),
             evenly: OnceLock::new(),
             materials: materials.collect(),
+            skins: skins.collect(),
+            swatches: Arc::default(),
         })
     }
 
@@ -641,7 +778,14 @@ mod tests {
         };
         let triangles: Vec<Triangle> = (0..count).map(tile).collect();
         let materials: Vec<u32> = (0..count).map(|i| (i % 2) as u32).collect();
-        let body = Body::with(&vec![(None, (triangles, materials))]).unwrap();
+        let body = {
+            let heap = Heap {
+                triangles,
+                materials,
+                skins: Vec::new(),
+            };
+            Body::with(&vec![(None, heap)], Arc::default()).unwrap()
+        };
         let shapes = |body: &Body| -> Vec<Arc<Shape>> {
             body.limbs.iter().map(|limb| limb.shape.clone()).collect()
         };
@@ -691,7 +835,14 @@ mod tests {
             joint: 1,
             back: back(&rest).unwrap(),
         };
-        let body = Body::with(&vec![(Some(joint), (vec![triangle], vec![0]))]).unwrap();
+        let body = {
+            let heap = Heap {
+                triangles: vec![triangle],
+                materials: vec![0],
+                skins: Vec::new(),
+            };
+            Body::with(&vec![(Some(joint), heap)], Arc::default()).unwrap()
+        };
         // Turned by three degrees, a hundred metres from the middle of the model.
         let (s, c) = 0.05_f32.sin_cos();
         let turn = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];

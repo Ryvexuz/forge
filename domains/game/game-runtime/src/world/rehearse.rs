@@ -544,12 +544,15 @@ fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
             "hiding" => quality.hiding = false,
             "large-pictures" => quality.pictures = 1024,
             "outlooks" => quality.outlooks = 0,
+            "glances" => quality.glances = false,
+            "ray-units" => quality.ray_units = false,
             "focus" => quality.focus = false,
             "shutter" => quality.shutter = false,
             _ => {
                 return Err(format!(
                     "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows, sharp-lamps, \
-                     simpler-models, bounce, mirrors, outlooks, mist, depth, hiding, large-pictures, focus, shutter"
+                     simpler-models, bounce, mirrors, outlooks, glances, ray-units, mist, depth, hiding, \
+                     large-pictures, focus, shutter"
                 ));
             }
         }

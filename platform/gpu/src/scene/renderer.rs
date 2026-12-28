@@ -78,6 +78,7 @@ type Near<'a> = (
     Option<&'a bounce::Nearby>,
     Option<&'a Mirrors>,
     Option<&'a mist::Cells>,
+    Option<&'a bounce::Glances>,
 );
 
 /// Uniforms, in the order globals.wgsl declares them.
@@ -381,6 +382,8 @@ struct Shown {
     surrounded: bool,
     /// Whether smooth surfaces mirror what stands around.
     mirrored: bool,
+    /// Whether they have rays of their own for that.
+    glances: bool,
     /// Cells of the air across the picture, or none.
     columns: u32,
 }
@@ -423,6 +426,9 @@ struct Targets {
     /// What smooth surfaces mirror, while they do.
     mirrors: Option<Mirrors>,
     mist: Option<mist::Cells>,
+    /// What rays find for them, and as `before` with what they mirror of the picture itself.
+    glances: Option<bounce::Glances>,
+    glancing: wgpu::BindGroup,
     distance_from: wgpu::BindGroup,
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
@@ -666,6 +672,8 @@ pub struct SceneRenderer {
     lookup: (wgpu::TextureView, bool),
     /// Something to read in place of [`Targets::behind`].
     nothing: wgpu::TextureView,
+    /// The same for whole numbers.
+    no_numbers: wgpu::TextureView,
     targets: Option<Targets>,
     instances: Stream,
     placements: Stream,
@@ -816,11 +824,18 @@ impl SceneRenderer {
             cast_slice(&split_sum_table()),
         );
         let nothing = upload(&texture("nothing", extent(1, 1, 1), HDR, 1), &[0; 8]);
+        let numbers = texture("no numbers", extent(1, 1, 1), bounce::WISHES, 1);
+        let no_numbers = upload(&numbers, &[0; 16]);
         let loaded = upload_world(&ctx, &layouts, &World::default(), Vec::new());
         let anisotropy = if compact { 2 } else { 4 };
         let models = ModelPipelines::new(device, &layouts, light);
         let text = |name| source(Sampling::Four, name);
-        let blurrer = Blurrer::new(device, &text("surroundings"), globals.clone());
+        let blurrer = Blurrer::new(
+            device,
+            &text("surroundings"),
+            &text("sky parts"),
+            globals.clone(),
+        );
         let quality = Quality::HIGH;
         models.set_sampling(sampling_of(quality, false));
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
@@ -876,6 +891,7 @@ impl SceneRenderer {
             quality,
             waits: false,
             nothing,
+            no_numbers,
             targets: None,
             instances: Stream::new("instances"),
             placements: Stream::new("placements"),
@@ -1510,7 +1526,9 @@ impl SceneRenderer {
             && frame.camera.parallel.is_none();
         let changed = if bounces {
             let outlooks = mirrored && self.quality.outlooks > 0;
-            self.bounce.begin(&self.ctx, &self.layouts.frame, outlooks)
+            let units = self.quality.ray_units;
+            self.bounce
+                .begin(&self.ctx, &self.layouts.frame, outlooks, units)
         } else {
             self.bounce.end(&self.ctx.device)
         };
@@ -1533,6 +1551,7 @@ impl SceneRenderer {
             sampling,
             surrounded,
             mirrored,
+            glances: bounces && mirrored && self.quality.outlooks > 0 && self.quality.glances,
             columns,
         };
         if self.targets.as_ref().is_none_or(|t| t.shown != wanted) {
@@ -1777,7 +1796,11 @@ impl SceneRenderer {
             let some = |all: u32| (f64::from(all) * part).ceil() as u32;
             let setting = bounce::Setting {
                 eye: view.eye,
+                seen: &|center, radius| view.sees(center, radius),
                 environment: &frame.environment,
+                sky: (self.panorama.as_ref())
+                    .filter(|_| frame.environment.sky.panorama.is_some())
+                    .map(|panorama| &panorama.parts),
                 lights: frame.lights,
                 glows: &all,
                 things,
@@ -1874,6 +1897,10 @@ impl SceneRenderer {
         }
         if !mirrored {
             lacks |= without::MIRRORS;
+        }
+        let glances = targets.glances.is_some() && self.bounce.can_glance(self.waits);
+        if !glances {
+            lacks |= without::GLANCES;
         }
         let gpu = (&ctx.device, &self.layouts);
         let all = placed.iter().chain(&shapes.list);
@@ -2136,6 +2163,14 @@ impl SceneRenderer {
             near,
             &mut rows,
         );
+        let smooth_models = if glances {
+            let smooth = seen(|d| d.smooth);
+            let stage = (Stage::Glance, None);
+            self.models
+                .batch(gpu, stage, &placed, smooth, near, &mut rows)
+        } else {
+            Vec::new()
+        };
         let sunny = moved.iter().flat_map(|m| {
             let kept = m.fresh.iter().map(|(_, all)| all);
             kept.chain([&m.movers])
@@ -2719,6 +2754,16 @@ impl SceneRenderer {
         if let Some(mirrors) = &targets.mirrors {
             mirrors.measure(enc, p, stamps);
         }
+        if let Some(all) = targets.glances.as_ref().filter(|_| glances) {
+            {
+                let mut pass = all.draw(enc, stamps);
+                pass.set_bind_group(0, &targets.glancing, &[]);
+                pass.set_bind_group(1, &loaded.bindings, &[]);
+                draw_models(&mut pass, Stage::Glance, &smooth_models);
+            }
+            self.bounce
+                .glance(&ctx, enc, &targets.glancing, all, stamps);
+        }
 
         let blades = grass.iter().map(|patch| patch.count).sum();
         self.grass.grow(
@@ -3206,6 +3251,7 @@ impl SceneRenderer {
             sampling,
             surrounded,
             mirrored,
+            glances,
             columns,
         } = shown;
         let device = &self.ctx.device;
@@ -3298,7 +3344,14 @@ impl SceneRenderer {
         };
         let nothing = &self.nothing;
         let mist = (columns > 0).then(|| self.mist.cells(&self.ctx, columns, &distance));
-        let near = (nearby.as_ref(), mirrors.as_ref(), mist.as_ref());
+        let glances = glances.then(|| self.bounce.glances(device, half)).flatten();
+        let near = (
+            nearby.as_ref(),
+            mirrors.as_ref(),
+            mist.as_ref(),
+            glances.as_ref(),
+        );
+        let sees = (None, mirrors.as_ref(), None, None);
         Targets {
             shown,
             turns: adds.then(|| Turns::new(device, inner)),
@@ -3310,7 +3363,9 @@ impl SceneRenderer {
             mask: None,
             layers: [None, None],
             frame: self.frame_group(&occlusion[1], nothing, near, surrounded),
-            before: self.frame_group(nothing, nothing, (None, None, None), surrounded),
+            before: self.frame_group(nothing, nothing, (None, None, None, None), surrounded),
+            glancing: self.frame_group(nothing, nothing, sees, surrounded),
+            glances,
             nearby,
             mirrors,
             mist,
@@ -3445,7 +3500,7 @@ impl SceneRenderer {
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
-        (nearby, mirrors, mist): Near<'_>,
+        (nearby, mirrors, mist, glances): Near<'_>,
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -3496,6 +3551,8 @@ impl SceneRenderer {
                 TextureView(part),
                 TextureView(open),
                 TextureView(names),
+                TextureView(glances.map_or(&self.no_numbers, |all| &all.wishes)),
+                TextureView(glances.map_or(nothing, |all| &all.light)),
             ],
         )
     }
@@ -3525,6 +3582,7 @@ impl SceneRenderer {
             targets.nearby.as_ref(),
             targets.mirrors.as_ref(),
             targets.mist.as_ref(),
+            targets.glances.as_ref(),
         );
         let group = self.frame_group(
             &targets.occlusion[1],
