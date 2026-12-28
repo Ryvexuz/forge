@@ -365,6 +365,7 @@ fn duplicate<D: Desk>(desk: &mut D, what: Duplicate) -> Result<ManyMade, String>
         });
         done.map_err(shown)?;
     }
+    editor.select(ids.iter().copied());
     Ok(ManyMade { ids })
 }
 
@@ -671,9 +672,10 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     let group = |desk: &mut D, what: Group| {
         let editor = &mut desk.session_mut().editor;
         let id = with_chosen(editor, what.ids, |editor| editor.group_selected(&what.name))?;
+        editor.select([id]);
         Ok(Made { id })
     };
-    let help = "Puts objects below a new one in the middle of them. Nothing moves.";
+    let help = "Puts objects below a new one in the middle of them, and chooses it. Nothing moves.";
     all.add(command(("object.group", "Group", help), Changes, group));
     let set_parent = |desk: &mut D, what: SetParent| {
         let editor = &mut desk.session_mut().editor;

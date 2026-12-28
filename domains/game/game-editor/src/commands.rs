@@ -8,6 +8,7 @@
 
 use std::marker::PhantomData;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use foundation::native::resolve_under_root;
@@ -20,6 +21,7 @@ use reflect::macros::Field;
 use reflect::value::Value;
 
 pub use levels::prefab_name;
+pub use scripts::definitions;
 
 use crate::level_edit::{EditError, LevelEditor, Shapes};
 use crate::session::{Session, kind_of};
@@ -31,12 +33,21 @@ mod levels;
 mod objects;
 pub mod parts;
 mod paths;
+mod scripts;
 pub mod world;
 
 /// Whoever has a level open.
-pub trait Desk {
+pub trait Desk: 'static {
     fn session(&self) -> &Session;
     fn session_mut(&mut self) -> &mut Session;
+    /// All commands that this one can do, with [`level_commands`] among them.
+    fn table() -> &'static Commands<Self>
+    where
+        Self: Sized;
+    /// What somebody has written in a file of the project and not saved yet.
+    fn text(&self, _path: &str) -> Option<String> {
+        None
+    }
     /// Where something new goes if nobody says so.
     fn here(&self) -> [f32; 3] {
         [0.0; 3]
@@ -48,6 +59,11 @@ pub trait Desk {
 }
 
 impl Desk for Session {
+    fn table() -> &'static Commands<Self> {
+        static TABLE: LazyLock<Commands<Session>> = LazyLock::new(level_commands);
+        &TABLE
+    }
+
     fn session(&self) -> &Session {
         self
     }
@@ -64,6 +80,7 @@ pub fn level_commands<D: Desk + 'static>() -> Commands<D> {
     paths::add(&mut all);
     ground::add(&mut all);
     levels::add(&mut all);
+    scripts::add(&mut all);
     all
 }
 

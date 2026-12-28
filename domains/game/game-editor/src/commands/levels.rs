@@ -1,6 +1,8 @@
 //! Commands for the level as a whole: its world, its files and prefabs, its steps, and saving it.
 
 use foundation::transform::Transform;
+use game_runtime::world::{GameOptions, STEP};
+use game_script::LogLevel;
 use live_link::level_document::{Content, WorldSettings};
 use reflect::command::{Commands, Effect, Nothing};
 use reflect::reflect;
@@ -191,6 +193,55 @@ reflect! {
     }
 }
 
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Play {
+        #[reflect(default = 5.0, min = 0.1, max = 60.0, unit = "s")]
+        seconds: f64
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Played {
+        #[reflect(unit = "s", help = "Less than asked for if a script ended the program.")]
+        seconds: f64,
+        #[reflect(help = "What scripts printed.")]
+        printed: Vec<String>,
+        #[reflect(help = "What went wrong. Empty if all is well.")]
+        errors: Vec<String>
+    }
+}
+
+/// Lines of a game that are kept.
+const MOST_LINES: usize = 1_000;
+
+/// Plays the level as it is now, without a window, sound or input, as fast as it goes.
+fn play<D: Desk>(desk: &mut D, what: Play) -> Result<Played, String> {
+    let mut game = desk.session_mut().play(GameOptions::default())?;
+    let (mut printed, mut errors) = (Vec::new(), Vec::new());
+    let frames = (what.seconds / STEP).round().max(1.0) as u32;
+    let mut played = 0;
+    while played < frames && !game.wants_to_quit() {
+        game.frame(STEP)?;
+        played += 1;
+        for (level, line) in game.world_mut().take_log() {
+            let lines = match level {
+                LogLevel::Error => &mut errors,
+                _ => &mut printed,
+            };
+            if lines.len() < MOST_LINES {
+                lines.push(line);
+            }
+        }
+    }
+    Ok(Played {
+        seconds: f64::from(played) * STEP,
+        printed,
+        errors,
+    })
+}
+
 /// Where the level is in its project.
 fn place_of(session: &Session) -> String {
     let path = session.path();
@@ -341,6 +392,8 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     all.add(command(("level.read", "Read Level", help), Looks, describe));
     let help = "Looks for files that are missing and for other problems.";
     all.add(command(("level.check", "Check Level", help), Looks, check));
+    let help = "Plays the level as it is now, without a window, and says what its scripts said.";
+    all.add(command(("level.play", "Play Level", help), Looks, play));
     let rename = |desk: &mut D, what: Named| {
         let editor = &mut desk.session_mut().editor;
         let done = editor.edit("Rename Level", |tx| {

@@ -283,6 +283,25 @@ fn an_object_is_made_changed_and_taken_away() {
     };
     assert_eq!(size, [4.0, 3.0, 0.5]);
 
+    // A group and copies are chosen afterwards, whatever was chosen before.
+    let ids = Loose::List(vec![(wall as f64).into()]);
+    bench.run("object.choose", [("ids", Loose::List(Vec::new()))]);
+    let copy = bench.run("object.duplicate", [("ids", ids.clone())]);
+    let copy = copy.get("ids").unwrap().list().unwrap()[0]
+        .number()
+        .unwrap();
+    assert_eq!(
+        bench.session.editor.selection().first(),
+        Some(&(copy as u64))
+    );
+    let group = bench.made("object.group", [("ids", ids)]);
+    assert_eq!(bench.session.editor.selection().first(), Some(&group));
+    bench.run("level.undo", [("steps", 2.0.into())]);
+    bench.run(
+        "object.choose",
+        [("ids", Loose::List(vec![(wall as f64).into()]))],
+    );
+
     // What is not named stays.
     bench.run(
         "object.change",
@@ -505,4 +524,33 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     let about = bench.run("level.read", NONE);
     assert_eq!(about.get("path"), Some(&"levels/new.bslevel".into()));
     assert_eq!(about.get("unsaved"), Some(&false.into()));
+}
+
+/// Objects that nothing depends on are checked alone. Every other change checks the whole level.
+#[test]
+fn a_change_is_checked_as_well_as_the_whole_level() {
+    let folder = Folder::new("checked");
+    let mut bench = Bench::new(folder.session());
+    let sphere = map([("shape", "sphere".into()), ("body", "dynamic".into())]);
+    let car = bench.made("object.create", [("collider", sphere.clone())]);
+    let wheel = bench.made("object.create", [("parent", (car as f64).into())]);
+    let one = |id: u64| Loose::List(vec![(id as f64).into()]);
+    bench.run(
+        "object.add_part",
+        [("ids", one(car)), ("part", "vehicle".into())],
+    );
+    bench.run(
+        "object.change",
+        [("ids", one(wheel)), ("wheel", true.into())],
+    );
+    // The wheel stays valid only as long as the object above it drives.
+    let gone = [("ids", one(car)), ("vehicle", false.into())];
+    bench.fails("object.change", gone, "wheel");
+    bench.fails("object.create", [("wheel", true.into())], "wheel");
+    bench.fails("object.create", [("parent", 99.0.into())], "99");
+    let looped = [("ids", one(car)), ("parent", (wheel as f64).into())];
+    bench.fails("object.set_parent", looped, "");
+    let unknown = [("ids", one(car)), ("layer", "night".into())];
+    bench.fails("object.change", unknown, "night");
+    bench.session.editor.level().validate().unwrap();
 }

@@ -143,6 +143,49 @@ impl Parts {
             && self.entities.is_empty()
     }
 
+    /// The objects, if these are only objects that nothing else depends on. Then only they have to
+    /// be checked again, which matters where a script makes thousands of them.
+    fn on_their_own(&self, level: &LevelDocument) -> Option<Vec<u64>> {
+        let others = self.name.is_some()
+            || self.world.is_some()
+            || self.terrain.is_some()
+            || !self.assets.is_empty()
+            || !self.prefabs.is_empty();
+        let alike = |(id, old): (&u64, &Option<Entity>)| {
+            let new = level.entities.get(id)?;
+            // A new one is known to nobody yet.
+            let Some(old) = old else {
+                return Some(*id);
+            };
+            let (Content::Own(before), Content::Own(after)) = (&old.content, &new.content) else {
+                return None;
+            };
+            let same =
+                old.parent == new.parent && before.vehicle.is_some() == after.vehicle.is_some();
+            same.then_some(*id)
+        };
+        if others {
+            return None;
+        }
+        self.entities.iter().map(alike).collect()
+    }
+
+    /// Put what came after these to them, making the two one step.
+    fn follow(&mut self, later: Self) {
+        self.name = self.name.take().or(later.name);
+        self.world = self.world.take().or(later.world);
+        self.terrain = self.terrain.take().or(later.terrain);
+        for (key, old) in later.assets {
+            self.assets.entry(key).or_insert(old);
+        }
+        for (key, old) in later.prefabs {
+            self.prefabs.entry(key).or_insert(old);
+        }
+        for (key, old) in later.entities {
+            self.entities.entry(key).or_insert(old);
+        }
+    }
+
     /// Take over the older state of `earlier`, making the two one step.
     fn merge(&mut self, earlier: Self) {
         self.name = earlier.name.or(self.name.take());
@@ -832,7 +875,10 @@ impl LevelEditor {
             selection: None,
         };
         let result = change(&mut tx).and_then(|value| {
-            tx.level.validate()?;
+            match tx.old.on_their_own(tx.level) {
+                Some(ids) => tx.level.validate_entities(&ids)?,
+                None => tx.level.validate()?,
+            }
             Ok(value)
         });
         let Tx {
@@ -853,8 +899,7 @@ impl LevelEditor {
         }
         self.revision += 1;
         if let Some(group) = self.groups.last_mut() {
-            old.merge(std::mem::take(&mut group.parts));
-            group.parts = old;
+            group.parts.follow(old);
             return Ok(value);
         }
         self.push_step(label, token, old, before);
@@ -910,8 +955,7 @@ impl LevelEditor {
         group.parts.drop_unchanged(&self.level);
         let changed = !group.parts.is_empty();
         if let Some(outer) = self.groups.last_mut() {
-            group.parts.merge(std::mem::take(&mut outer.parts));
-            outer.parts = group.parts;
+            outer.parts.follow(group.parts);
             outer.saved = group.saved.or(outer.saved);
             return changed;
         }
