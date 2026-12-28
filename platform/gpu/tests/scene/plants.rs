@@ -175,6 +175,114 @@ fn copies_look_like_models_that_are_placed_one_by_one() {
 }
 
 #[test]
+fn copies_are_as_fine_as_models_that_are_placed_one_by_one() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = File::new(&ball(64), &factors([0.4, 0.5, 0.3], 0.0, 0.8)).read();
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let levels = always(id);
+    let mut last = u64::MAX;
+    for (away, size) in [(4.0, 1.0), (20.0, 1.0), (60.0, 0.5)] {
+        // What is larger by as much as it is further away is as fine.
+        for larger in [1.0, 30.0] {
+            let place = put([0.0; 3], 0.4, size * larger);
+            let camera = looking([0.0, 0.0, away * larger], [0.0; 3]);
+            let mut seen = |models: &[Placed], stands: &[Stand]| {
+                let frame = Frame {
+                    models,
+                    stands,
+                    ..Frame::new(camera, day())
+                };
+                let image = shot(&mut scene, &frame);
+                (image, scene.renderer().stats().triangles)
+            };
+            let patch = StandPatch::new(&[copy(place)], model.bounds()).unwrap();
+            let far = Stand {
+                reach: 1.0e4,
+                ..stand(&patch, &levels, None)
+            };
+            let (placed, count) = seen(&[Placed::new(id, place)], &[]);
+            let (planted, own) = seen(&[], &[far]);
+            assert_eq!(own, count, "{larger} times {size} at {away} m");
+            let off = furthest(&placed, &planted);
+            assert!(
+                off <= 2,
+                "{off} levels apart, {larger} times {size} at {away} m"
+            );
+            assert!(if larger > 1.0 {
+                own == last
+            } else {
+                own < last
+            });
+            last = own;
+        }
+    }
+}
+
+/// A twig all over with needles, each a sliver of its own, or a thick one with a few bumps.
+fn twig(needles: bool) -> Model {
+    let mut mesh = Mesh::cuboid(if needles {
+        [0.01, 1.0, 0.01]
+    } else {
+        [0.3, 1.0, 0.3]
+    });
+    for i in 0..600 {
+        let (sin, cos) = (i as f32 * 2.4).sin_cos();
+        let y = i as f32 / 300.0 - 1.0;
+        let (from, long, wide) = if needles {
+            (0.0, 0.15, 0.012)
+        } else {
+            (0.3, 0.02, 0.01)
+        };
+        let first = mesh.vertices.len() as u32;
+        let out = [cos, 0.3, sin];
+        let corner = |along: f32, up: f32| {
+            let at = [out[0] * along, y + out[1] * along + up, out[2] * along];
+            Vertex::new(at, [0.0, 1.0, 0.0])
+        };
+        mesh.vertices.extend([
+            corner(from, -wide),
+            corner(from, wide),
+            corner(from + long, 0.0),
+        ]);
+        mesh.indices.extend([0, 1, 2, 2, 1, 0].map(|k| first + k));
+    }
+    File::new(&mesh, &factors([0.1, 0.4, 0.1], 0.0, 0.9)).read()
+}
+
+#[test]
+fn needles_are_thinned_and_do_not_vanish() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut cover = |model: &Model| {
+        let id = scene.renderer_mut().add_model(model).unwrap();
+        let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, 1.0))], model.bounds()).unwrap();
+        let levels = always(id);
+        let frame = Frame {
+            stands: &[stand(&patch, &levels, None)],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 1.0, 12.0], [0.0; 3]), day())
+        };
+        covered(&shot(&mut scene, &frame)).0
+    };
+    let bare = {
+        let mesh = Mesh::cuboid([0.01, 1.0, 0.01]);
+        cover(&File::new(&mesh, &factors([0.1; 3], 0.0, 0.9)).read())
+    };
+    let full = twig(true);
+    let light = full.lighter().expect("it has much to leave out");
+    // The two ends of the twig are as small as needles.
+    assert_eq!((full.triangles(), light.triangles()), (1212, 410));
+    let [full, light] = [&full, &light].map(&mut cover);
+    println!("{bare} without needles, {light} with some of {full}");
+    assert!(full > bare * 3.0);
+    assert!((0.7..1.1).contains(&(light / full)));
+    // Nobody misses what adds next to nothing.
+    let light = twig(false).lighter().unwrap();
+    assert_eq!(light.triangles(), 12);
+}
+
+#[test]
 fn a_flat_picture_stands_in_for_a_model_from_every_side() {
     let _gpu = serial();
     let mut scene = capture(&World::default());

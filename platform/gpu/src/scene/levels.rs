@@ -16,6 +16,9 @@ pub(super) const STRAYS: [f32; 9] = [
 /// A version has at most so many percent of the triangles of the one before. Otherwise it is not
 /// worth its memory.
 const WORTH: usize = 70;
+/// No version of a part has less than this of its surface, unless all of the part is smaller than what may stray:
+/// each leaf of a tree may be, and yet nobody would take the bare tree for it.
+const LEFT: f32 = 0.7;
 /// Models with fewer triangles have none, and none has fewer.
 const FEW: usize = 48;
 /// Vertices are in one place when they are closer than this part of the radius.
@@ -236,6 +239,12 @@ impl<'a> Shapes<'a> {
         }
     }
 
+    /// Whether so much is left of a geometry with these triangles that they may stand for it where something may
+    /// stray that far.
+    fn stands_for(&self, i: usize, indices: &[u32], error: f32) -> bool {
+        self.all[i].0.radius < error || self.surface(i, &self.indices[i]).left(indices) >= LEFT
+    }
+
     /// Adds a version to the others, if it is worth it. Says whether simpler ones may be.
     fn keep(
         &self,
@@ -306,7 +315,10 @@ pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> (Vec<Level>, Option
             };
             if *grown > 0.0 {
                 let left = if chained { error - before } else { error };
-                last[i] = shapes.surface(i, from).coarser(left / grown);
+                let next = shapes.surface(i, from).coarser(left / grown);
+                if shapes.stands_for(i, &next, error / grown) {
+                    last[i] = next;
+                }
             }
         }
         before = error;
@@ -364,15 +376,16 @@ fn cut(
 ) -> Cut {
     let cut = (0..shapes.all.len()).map(|i| shapes.surface(i, &shapes.indices[i]).pieces());
     let cut: Vec<Pieces> = cut.collect();
+    let mut version = shapes.indices.clone();
     for part in STRAYS {
         let error = part * radius;
-        let version = cut.iter().zip(&shapes.all).map(|(pieces, (_, grown))| {
-            standing(pieces, error / grown.max(1e-9))
-                .flatten()
-                .copied()
-                .collect()
-        });
-        let version: Vec<Vec<u32>> = version.collect();
+        for (i, (pieces, (_, grown))) in cut.iter().zip(&shapes.all).enumerate() {
+            let own = error / grown.max(1e-9);
+            let next: Vec<u32> = standing(pieces, own).flatten().copied().collect();
+            if shapes.stands_for(i, &next, own) {
+                version[i] = next;
+            }
+        }
         if !shapes.keep(model, (error, &version), out, indices) {
             break;
         }

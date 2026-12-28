@@ -1819,7 +1819,7 @@ impl SceneRenderer {
             let trodden = &self.grass.trodden;
             shapes.seen(
                 frame.stands,
-                &view,
+                (&view, &sight),
                 (fine, sways),
                 shades,
                 trodden,
@@ -1877,10 +1877,11 @@ impl SceneRenderer {
                     let (plants, list) = if map == far {
                         let within = (sun, &part, whole.reaches());
                         // What is far away is never in a list.
-                        (shapes.far(frame.stands, within, &mut rows), None)
+                        (shapes.far(frame.stands, &sight, within, &mut rows), None)
                     } else {
                         let within = (sun, &part);
-                        let plants = shapes.middle(frame.stands, &view, within, &mut rows);
+                        let plants =
+                            shapes.middle(frame.stands, (&view, &sight), within, &mut rows);
                         (plants, Some(3 + at))
                     };
                     let all = casters(models, &part, Some(true), list, plants, &mut rows);
@@ -1934,7 +1935,7 @@ impl SceneRenderer {
                         Order::From(tile.eye),
                         &mut rows,
                     ),
-                    plants: shapes.lamp(frame.stands, tile, &mut rows),
+                    plants: shapes.lamp(frame.stands, &sight, tile, &mut rows),
                     ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
                 }
             })
