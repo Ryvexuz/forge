@@ -68,6 +68,44 @@ fn shadows_of_the_sun_soften_with_distance() {
 }
 
 #[test]
+fn a_wide_edge_under_a_low_sun_lies_where_it_should() {
+    let _gpu = serial();
+    // The top of a wall two metres high throws its shadow to the middle of the picture. Each centimetre that a map
+    // is read above the ground would move the edge by five. From this height the first map and the second both have it,
+    // and wide edges come from the second.
+    let low = 12.0_f32.to_radians();
+    let mut world = sheet_over_ground(0.01, 0.0);
+    world.meshes.push(Mesh::cuboid([0.02, 1.0, 8.0]));
+    world.instances[1] = Instance::at(2, 0, [-2.0 / low.tan() - 0.02, 1.0, 0.0]);
+    let mut scene = capture(&world);
+    let mut env = sunny([-low.cos(), low.sin(), 0.0], 12.0);
+    env.sun.size = 0.03;
+    env.sun.shadow_distance = 100.0;
+    let mut camera = overhead(0.0, 0.0, 10.2);
+    camera.fov_y = 2.0 * (2.5_f32 / 10.2).atan();
+    let metres = 5.0 / 256.0;
+    let image = scene.capture(&Frame::new(camera, env), 256, 256).unwrap();
+    let row = profile(&image);
+    let half = row.iter().position(|v| *v > 0.5).expect("light");
+    let off = (half as f32 - 128.0) * metres;
+    // How far single pixels are from the mean of those around them.
+    let at = |x: u32, y: u32| f32::from(image.pixel(x, y)[1]);
+    let inside = (1..255).flat_map(|y| (1..255).map(move |x| (x, y)));
+    let speck = inside.map(|(x, y)| {
+        let around = [at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)];
+        (at(x, y) - around.iter().sum::<f32>() / 4.0).abs()
+    });
+    let speck = speck.fold(0.0, f32::max);
+    println!(
+        "the edge is {off} m off, and {} wide, specks of {speck}",
+        edge(&row) as f32 * metres
+    );
+    assert!(row[4] < 0.05 && row[251] > 0.95, "{} {}", row[4], row[251]);
+    assert!(off.abs() < 0.1, "{off}");
+    assert!(speck < 12.0, "{speck}");
+}
+
+#[test]
 fn light_through_a_narrow_gap_has_no_dark_specks() {
     let _gpu = serial();
     // Ten centimetres between two sheets, half a metre up.
