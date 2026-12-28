@@ -22,7 +22,7 @@ use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
-use game_physics::Mesh;
+use game_physics::{Mesh, Triangles};
 use game_script::{Goal, GraphValue};
 use scene::gltf::{GlbDocument, import_gltf_file, import_gltf_held};
 use vfx::Air;
@@ -36,19 +36,13 @@ use super::state::STEP;
 /// So many joints are named when one is not there.
 const NAMES: usize = 12;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Triangles {
-    pub vertices: Vec<Vec3>,
-    pub indices: Vec<[u32; 3]>,
-}
-
 /// What moves in a model, and the clips for it.
 #[derive(Clone, Debug)]
 pub struct Rig(Figure);
 
 #[derive(Debug)]
 pub struct Model {
-    pub document: GlbDocument,
+    pub document: Arc<GlbDocument>,
     /// All of its triangles, to collide with.
     pub solid: Arc<Mesh>,
     /// `None` if nothing in the file moves.
@@ -79,35 +73,10 @@ impl Model {
 
     /// A model that is in memory already.
     pub(super) fn of(mut document: GlbDocument) -> Result<Self, String> {
-        let mut triangles = Triangles::default();
-        for node in &document.nodes {
-            let Some(mesh) = node.mesh.and_then(|mesh| document.meshes.get(mesh)) else {
-                continue;
-            };
-            let place = |[x, y, z]: [f32; 3]| {
-                if node.skin.is_some() {
-                    // The joints alone place what hangs on a skeleton.
-                    return Vec3::new(x, y, z);
-                }
-                let at = [f64::from(x), f64::from(y), f64::from(z), 1.0];
-                let row = |row: usize| {
-                    let row = &node.world_matrix[row];
-                    row.iter().zip(at).map(|(m, v)| m * v).sum::<f64>() as f32
-                };
-                Vec3::new(row(0), row(1), row(2))
-            };
-            for primitive in &mesh.primitives {
-                let first = triangles.vertices.len() as u32;
-                triangles
-                    .vertices
-                    .extend(primitive.positions.iter().map(|p| place(*p)));
-                let corners = primitive.indices.as_chunks::<3>().0.iter();
-                triangles
-                    .indices
-                    .extend(corners.map(|corner| corner.map(|index| first + index)));
-            }
-        }
-        let Triangles { vertices, indices } = triangles;
+        // The joints alone place what hangs on a skeleton. For parts that get their joints below,
+        // the place in the file still counts.
+        let nodes = document.nodes.iter();
+        let hangs: Vec<bool> = nodes.map(|node| node.skin.is_some()).collect();
         document.skin_moving_parts();
         let mut rig = Figure::from_gltf(&document).map_err(|e| e.to_string())?;
         if let Some(figure) = &mut rig {
@@ -118,9 +87,14 @@ impl Model {
             Some(rig) => Doll::of(rig, &document).map(Arc::new),
             None => Err("nothing in it can move".to_owned()),
         };
+        let document = Arc::new(document);
+        let solid = {
+            let document = document.clone();
+            Mesh::made(move || triangles_of(&document, &hangs))
+        };
         Ok(Self {
             document,
-            solid: Arc::new(Mesh::new(vertices, indices)),
+            solid: Arc::new(solid),
             rig,
             pieces: None,
             doll,
@@ -139,7 +113,7 @@ impl Model {
     /// Something that nothing collides with.
     pub(super) fn to_look_at(document: GlbDocument) -> Self {
         Self {
-            document,
+            document: Arc::new(document),
             solid: Arc::new(Mesh::new(Vec::new(), Vec::new())),
             rig: None,
             pieces: None,
@@ -172,11 +146,40 @@ impl Model {
                 + targets.sum::<usize>()
         });
         let images = self.document.images.iter().map(|image| image.data.held());
-        let solid = of(self.solid.vertices()) + of(self.solid.indices());
         // The pieces hold about the same once more, and hulls to collide with.
         let twice = if self.pieces.is_some() { 2 } else { 1 };
-        parts.sum::<usize>() * twice + images.sum::<usize>() + solid
+        parts.sum::<usize>() * twice + images.sum::<usize>()
     }
+}
+
+/// All triangles of a model at rest. `hangs` says which of its nodes belong to a skeleton.
+fn triangles_of(document: &GlbDocument, hangs: &[bool]) -> Triangles {
+    let mut triangles = Triangles::default();
+    for (node, hangs) in document.nodes.iter().zip(hangs) {
+        let Some(mesh) = node.mesh.and_then(|mesh| document.meshes.get(mesh)) else {
+            continue;
+        };
+        let place = |[x, y, z]: [f32; 3]| {
+            if *hangs {
+                return Vec3::new(x, y, z);
+            }
+            let at = [f64::from(x), f64::from(y), f64::from(z), 1.0];
+            let row = |row: usize| {
+                let row = &node.world_matrix[row];
+                row.iter().zip(at).map(|(m, v)| m * v).sum::<f64>() as f32
+            };
+            Vec3::new(row(0), row(1), row(2))
+        };
+        for primitive in &mesh.primitives {
+            let first = triangles.vertices.len() as u32;
+            let places = primitive.positions.iter().map(|p| place(*p));
+            triangles.vertices.extend(places);
+            let corners = primitive.indices.as_chunks::<3>().0.iter();
+            let corners = corners.map(|corner| corner.map(|index| first + index));
+            triangles.indices.extend(corners);
+        }
+    }
+    triangles
 }
 
 /// How far a model file reaches from its origin at most. This reads only the description at the

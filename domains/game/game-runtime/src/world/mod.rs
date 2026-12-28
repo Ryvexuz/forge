@@ -99,9 +99,7 @@ pub use looks::{GpuTime, Looks, smoothing};
 pub use materials::{GroundPicture, LaidMaterial, LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
-pub use models::{
-    Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip, Triangles,
-};
+pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip};
 pub use nav_picture::{NAV_AREA_COLORS, nav_area_color};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};

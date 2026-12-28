@@ -659,7 +659,7 @@ mod tests {
             let low = points.iter().copied().reduce(Vec3::min).unwrap();
             (low, points.iter().copied().reduce(Vec3::max).unwrap())
         };
-        let (low, high) = ends(model.solid.vertices());
+        let (low, high) = ends(&model.solid.triangles().vertices);
         let (far_low, far_high) = ends(&thin_out(&model.document).points);
         assert!((low - far_low).length() < 0.2, "{low:?} {far_low:?}");
         assert!((high - far_high).length() < 0.2, "{high:?} {far_high:?}");
@@ -675,7 +675,7 @@ mod tests {
             radius: 1.0,
         });
         let model = merge(vec![(shape, Transform::IDENTITY)], 0.0).unwrap();
-        let mut document = model.document;
+        let mut document = Arc::unwrap_or_clone(model.document);
         document.meshes[0].primitives = vec![part];
         document
     }

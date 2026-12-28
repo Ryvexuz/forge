@@ -264,7 +264,8 @@ impl Painter {
         let material = read_material(root, path, &mut pictures).map_err(Failed::File)?;
         let materials = BTreeMap::from([(path.to_owned(), Arc::new(material))]);
         let ball = Arc::new(solids::ball().map_err(Failed::File)?);
-        let (middle, radius) = bounds(ball.solid.vertices()).unwrap_or((Vec3::ZERO, 1.0));
+        let (middle, radius) =
+            bounds(&ball.solid.triangles().vertices).unwrap_or((Vec3::ZERO, 1.0));
         let models = BTreeMap::from([(BALL.to_owned(), ball)]);
         let [x, y, z, _] = Transform::IDENTITY.to_mat4().to_rows();
         let mut shown = ShownModel::new(1, BALL, [x, y, z]);
@@ -437,7 +438,9 @@ impl Painter {
         lights.extend(lamps_of(&effects));
 
         let bounds: BTreeMap<&str, (Vec3, f32)> = (models.iter())
-            .filter_map(|(name, model)| Some((name.as_str(), bounds(model.solid.vertices())?)))
+            .filter_map(|(name, model)| {
+                Some((name.as_str(), bounds(&model.solid.triangles().vertices)?))
+            })
             .collect();
         let round: Vec<(Vec3, f32)> = (entities.iter())
             .filter_map(|entity| {

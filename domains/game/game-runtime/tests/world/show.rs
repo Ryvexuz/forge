@@ -118,7 +118,7 @@ fn text_models_are_the_same_as_binary_ones() {
         model.unwrap(),
         Model::new(glb.clone(), |_| unreachable!()).unwrap(),
     );
-    assert!(whole.solid.indices().len() > 500);
+    assert!(whole.solid.triangles().indices.len() > 500);
     assert_eq!(model.solid, whole.solid);
     assert!(model.rig.is_some());
 
@@ -126,7 +126,10 @@ fn text_models_are_the_same_as_binary_ones() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../platform/animation-core/tests/fixtures/rigged_biped.gltf");
     let model = Model::new(fs::read(path).unwrap(), |uri| Err(uri.into())).unwrap();
-    assert!(model.solid.indices().is_empty(), "it is a skeleton only");
+    assert!(
+        model.solid.triangles().indices.is_empty(),
+        "it is a skeleton only"
+    );
 }
 
 #[test]

@@ -352,7 +352,7 @@ fn read(root: &Path, held: &Held, path: &str) -> Read {
                 .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
             open(&part, AssetKind::Data)
         })?;
-        let solid = &model.solid;
+        let solid = model.solid.triangles();
         let joints = model.rig.iter().flat_map(|rig| {
             let places = rig.at_rest();
             let names = rig.joint_names().map(str::to_owned).enumerate();
@@ -362,7 +362,7 @@ fn read(root: &Path, held: &Held, path: &str) -> Read {
         let limbs = model.doll.as_ref();
         let limbs = limbs.map_or_else(|_| Vec::new(), |doll| doll.at_rest());
         Ok(Ready {
-            shape: ModelShape::new(solid.vertices(), solid.indices())
+            shape: ModelShape::new(&solid.vertices, &solid.indices)
                 .map(|shape| Arc::new(shape.with_limbs(limbs))),
             alone: (stamps.borrow().len() == 1).then_some(sha256),
             joints: Arc::new(joints),
