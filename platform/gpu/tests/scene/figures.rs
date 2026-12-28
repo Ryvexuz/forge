@@ -50,7 +50,8 @@ fn taken(world: &World, environment: Environment, spots: &[f32]) -> Vec<f32> {
             let camera = Camera::look_at([*x, 3.0, 0.01], [*x, 0.0, 0.0], 0.05);
             let mut frame = Frame::new(camera, environment);
             frame.models = models;
-            for _ in 0..60 {
+            // Until probes have settled.
+            for _ in 0..200 {
                 scene.capture(&frame, 64, 64).expect("capture");
             }
             let image = scene.capture(&frame, 64, 64).expect("capture");

@@ -5,15 +5,16 @@
 //! With `--dump` it also writes the input, so that another library can be
 //! measured on the same triangles, queries and agents.
 
+use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use foundation::rng::Rng;
 use foundation::vec::Vec3;
 use navigation::{
     AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Filter, Geometry, NavMesh,
-    NavPoint, Status,
+    NavPoint, Status, TileStore,
 };
 use threads::Pool;
 
@@ -93,6 +94,85 @@ fn scene() -> (Geometry, Vec<f32>) {
         );
     }
     (geometry, knots)
+}
+
+/// Tiles kept in memory, to see what a kept tile takes and how fast it is read.
+#[derive(Debug, Default)]
+struct Kept(Mutex<HashMap<[u8; 32], Vec<u8>>>);
+
+impl TileStore for Kept {
+    fn find(&self, name: &[u8; 32]) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().get(name).cloned()
+    }
+
+    fn keep(&self, name: &[u8; 32], file: Vec<u8>) {
+        self.0.lock().unwrap().insert(*name, file);
+    }
+}
+
+/// The hills of large ground, 512 m a side with a point for each metre, on one thread.
+fn large_ground() {
+    const SIDE: usize = 512;
+    let mut geometry = Geometry::default();
+    for z in 0..=SIDE {
+        for x in 0..=SIDE {
+            let (px, pz) = (x as f32, z as f32);
+            let y = 8.0 * ((px - 256.0) / 60.0).sin() * ((pz - 256.0) / 45.0).cos();
+            geometry.vertices.push(Vec3::new(px, y, pz));
+        }
+    }
+    let row = SIDE as u32 + 1;
+    for z in 0..SIDE as u32 {
+        for x in 0..SIDE as u32 {
+            let a = z * row + x;
+            let [b, c, d] = [a + row, a + row + 1, a + 1];
+            geometry.triangles.extend([[a, b, d], [b, c, d]]);
+        }
+    }
+    let geometry = Arc::new(geometry);
+    let kept = Arc::new(Kept::default());
+    let build = || {
+        let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+        mesh.keep_in(kept.clone());
+        mesh.set_source(1, geometry.clone()).unwrap();
+        let started = Instant::now();
+        let report = mesh.rebuild();
+        let taken = started.elapsed().as_secs_f64() * 1000.0 / report.built.max(1) as f64;
+        (taken, report)
+    };
+    let (built, report) = build();
+    let (read, again) = build();
+    assert_eq!(again.found, report.built);
+    let bytes: usize = kept.0.lock().unwrap().values().map(Vec::len).sum();
+    let km2 = (SIDE * SIDE) as f64 / 1e6;
+    println!(
+        "large ground: {} tiles; built {built:.2} ms each, read from what was kept {read:.2} ms; {:.1} MiB per km2",
+        report.built,
+        bytes as f64 / 1_048_576.0 / km2
+    );
+}
+
+/// Squares of 128 m looked at for long ways, with voxels twice as long as those of the tiles.
+fn surveys(mesh: &NavMesh) {
+    let surveyor = mesh.surveyor(|_| true, Filter::default());
+    let cell = 2.0 * mesh.settings().cell_size;
+    let (mut times, mut bytes, mut count) = (Vec::new(), 0, 0);
+    for z in 0..7 {
+        for x in 0..7 {
+            let low = [x as f32 * 128.0, z as f32 * 128.0];
+            let started = Instant::now();
+            let survey = surveyor.survey(low, 128.0, cell, &[]).unwrap();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+            bytes += survey.bytes();
+            count += 1;
+        }
+    }
+    println!(
+        "surveys of 128 m, one thread: median {:.1} ms, slowest {:.1} ms, {} bytes each",
+        percentile(&mut times, 0.5),
+        percentile(&mut times, 1.0),
+        bytes / count
+    );
 }
 
 fn percentile(times: &mut [f64], share: f64) -> f64 {
@@ -213,6 +293,9 @@ fn main() {
         saved * 1000.0,
         started.elapsed().as_secs_f64() * 1000.0
     );
+
+    surveys(&mesh);
+    large_ground();
 
     // A crate put down and taken away again, inside one tile each time.
     let mut rng = Rng::from_seed(2);
