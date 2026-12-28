@@ -55,7 +55,9 @@ pub use host::{
 pub use joints::{JointBreak, JointHost, JointReport, Pedals, VehicleReport, WheelReport};
 pub use language::{LanguageInfo, WordHost};
 pub use limp::{Blow, Fall, LimbHit, LimpHost, LyingOn, Push};
-pub use look::{Coloring, EffectChange, LightChange, LightNow, Look, LookHost, MaterialChange};
+pub use look::{
+    CameraChange, Coloring, EffectChange, LightChange, LightNow, Look, LookHost, MaterialChange,
+};
 pub use meet::{FoundGame, HostWish, Invitation, MeetHost, Standing};
 pub use minds::{MindHost, Sensed, TaskState};
 pub use nav::{NavHost, NavPath, WalkEvent, WalkOptions, WalkTarget, Walking};
@@ -67,7 +69,7 @@ pub use runtime::{
 };
 pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
-pub use sight::{ControlName, Device, Finish, SightHost};
+pub use sight::{ControlName, Device, SightHost};
 pub use tool::{
     TOOL_FOLDER, Tool, ToolHost, command_definitions, is_tool, run_tool, tool_definitions,
 };

@@ -11,10 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use game_script::{
-    Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost, MaterialChange,
+    CameraChange, Coloring, EffectChange, EntityId, GraphValue, LightNow, Look, LookHost,
+    MaterialChange,
 };
 use gpu::scene::Paint;
-use live_link::level_document::{self as level, Effect, GroundLayer, Light, LightKind};
+use live_link::level_document::{self as level, Camera, Effect, GroundLayer, Light, LightKind};
 use vfx::Tuning;
 
 use super::effects::tuning_of;
@@ -26,7 +27,7 @@ use super::state::{STEP, World};
 /// Names of looks begin with this, and no graph has such names.
 pub(super) const LOOK: &str = "\u{3}";
 
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 24] = [
     "visible",
     "light",
     "light r",
@@ -48,6 +49,9 @@ const NAMES: [&str; 21] = [
     "effect g",
     "effect b",
     "effect opacity",
+    "camera fov",
+    "camera focus",
+    "camera stop",
 ];
 const VISIBLE: usize = 0;
 const LIGHT: usize = 1;
@@ -60,10 +64,13 @@ const EFFECT: usize = 13;
 const AMOUNT: usize = 14;
 const EFFECT_COLOR: usize = 17;
 const OPACITY: usize = 20;
+const CAMERA: usize = 21;
+const FOCUS: usize = 22;
+const STOP: usize = 23;
 
 /// What cutscenes change by keys: the name in their files, the place in [`NAMES`], and how many
 /// numbers it has.
-const SCENE_NAMES: [(&str, usize, usize); 13] = [
+const SCENE_NAMES: [(&str, usize, usize); 16] = [
     ("visible", VISIBLE, 1),
     ("light", LIGHT, 1),
     ("light.color", LIGHT_COLOR, 3),
@@ -77,6 +84,9 @@ const SCENE_NAMES: [(&str, usize, usize); 13] = [
     ("effect.speed", AMOUNT + 2, 1),
     ("effect.color", EFFECT_COLOR, 3),
     ("effect.opacity", OPACITY, 1),
+    ("camera.fov", CAMERA, 1),
+    ("camera.focus", FOCUS, 1),
+    ("camera.stop", STOP, 1),
 ];
 
 /// Values of cutscenes begin with this if they are a parameter of what a model wears.
@@ -103,6 +113,7 @@ pub struct SceneDress {
     pub visible: bool,
     /// `None` while it is off, and without one.
     pub light: Option<Light>,
+    pub camera: Option<Camera>,
     pub tint: [f32; 3],
     pub glow: [f32; 3],
     pub effect: Option<Tuning>,
@@ -111,10 +122,11 @@ pub struct SceneDress {
 }
 
 impl SceneDress {
-    /// `light` and `effect` are those of the level. Values that are no looks change nothing here.
+    /// `light`, `effect` and `camera` are those of the level. Values that are no looks change nothing here.
     pub fn new<'a>(
         light: Option<&Light>,
         effect: Option<&Effect>,
+        camera: Option<&Camera>,
         values: impl IntoIterator<Item = (&'a str, &'a [f32])>,
     ) -> Self {
         let mut worn = Worn::default();
@@ -133,6 +145,7 @@ impl SceneDress {
         Self {
             visible: worn.is_on(VISIBLE),
             light: light.and_then(|light| lit(Some(worn), light)),
+            camera: camera.map(|camera| worn.camera(camera)),
             tint: worn.color(TINT, [1.0; 3]),
             glow: worn.color(GLOW, [0.0; 3]),
             effect: effect.map(|effect| worn.tune(tuning_of(effect))),
@@ -317,6 +330,18 @@ impl Worn {
         }
     }
 
+    /// Focused at nothing, everything is sharp.
+    pub fn camera(&self, camera: &Camera) -> Camera {
+        let stop = self.0[STOP].unwrap_or(camera.stop);
+        let focus = self.0[FOCUS].or(camera.focus);
+        Camera {
+            fov: self.0[CAMERA].unwrap_or(camera.fov).clamp(1.0, 179.0),
+            focus: focus.filter(|focus| *focus > 0.0),
+            stop: stop.clamp(*Camera::STOPS.start(), *Camera::STOPS.end()),
+            ..*camera
+        }
+    }
+
     fn tune(&self, usual: Tuning) -> Tuning {
         let [r, g, b, a] = usual.tint;
         let [r, g, b] = self.color(EFFECT_COLOR, [r, g, b]);
@@ -418,6 +443,12 @@ impl World {
             true => self.party.step.into(),
             false => self.looks.clock,
         }
+    }
+
+    /// The camera of an entity with what scripts and cutscenes say of it.
+    pub(super) fn camera_now(&self, entity: EntityId, camera: &Camera) -> Camera {
+        let worn = self.looks.get(entity);
+        worn.map_or(*camera, |worn| worn.camera(camera))
     }
 
     /// A value of an entity for later, with a name that may begin with [`LOOK`]. How a colour gets
@@ -573,7 +604,7 @@ impl World {
 
     /// The effect of an entity is as its looks say, if one at this place changed that.
     fn retune(&mut self, entity: EntityId, place: usize) -> Result<(), String> {
-        if place >= EFFECT
+        if (EFFECT..=OPACITY).contains(&place)
             && let Some(effect) = self.known(entity)?.components.effect.as_ref()
         {
             let worn = self.looks.get(entity).unwrap_or_default();
@@ -611,6 +642,7 @@ impl World {
                 VISIBLE => None,
                 LIGHT..=RANGE => parts.light.is_none().then_some("light"),
                 TINT..EFFECT => parts.model.is_none().then_some("model"),
+                CAMERA.. => parts.camera.is_none().then_some("camera"),
                 _ => parts.effect.is_none().then_some("effect of its own"),
             };
             if let Some(missing) = missing {
@@ -733,6 +765,18 @@ impl LookHost for World {
                         .flat_map(|c| numbers(LIGHT_COLOR, Some(*c))),
                 );
             }
+            Look::Camera(camera) => {
+                if parts.camera.is_none() {
+                    return Err(lacks("camera"));
+                }
+                let Some(CameraChange { fov, focus, stop }) = camera else {
+                    changes.extend((CAMERA..=STOP).map(|place| (place, None)));
+                    return self.dress(entity, changes, everyone);
+                };
+                for (place, value) in (CAMERA..).zip([fov, focus, stop]) {
+                    changes.extend(said(place, value));
+                }
+            }
             // These are done.
             Look::Tint(_) | Look::Glow(_) | Look::Material { .. } | Look::Parameter(_) => {}
             Look::Effect(effect) => {
@@ -770,6 +814,11 @@ impl LookHost for World {
         let light = self.known(entity)?.components.light.as_ref();
         let worn = self.looks.get(entity).unwrap_or_default();
         Ok(light.map(|light| worn.light(light)))
+    }
+
+    fn camera(&self, entity: EntityId) -> Result<Option<Camera>, String> {
+        let camera = self.known(entity)?.components.camera.as_ref();
+        Ok(camera.map(|camera| self.camera_now(entity, camera)))
     }
 
     fn change_effect(&mut self, handle: u64, change: EffectChange, everyone: bool) {

@@ -22,7 +22,7 @@ use super::state::{
 };
 
 /// Both sides have to be built from the same version of all this.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 pub const MAX_NAME: usize = 32;
 /// Commands in one packet, a third of a second.

@@ -44,7 +44,7 @@ use super::laid::MovedPaths;
 use super::languages::Spoken;
 use super::lives::Lives;
 use super::look::{LOOK, Looks};
-use super::looks;
+use super::looks::{self, Blurs};
 use super::meet::Meet;
 use super::memory::Memory;
 use super::minds::Minds;
@@ -115,6 +115,7 @@ pub struct World {
     pub(super) quality: Quality,
     /// When a player has chosen one. Otherwise the quality says it.
     pub(super) smoothing: Option<Smoothing>,
+    pub(super) blurs: Blurs,
     pub(super) gpu_ms: Option<f64>,
     pub(super) effects: Effects,
     pub(super) decals: Decals,
@@ -227,6 +228,7 @@ impl World {
             sounds: Sounds::new(seed),
             quality: Quality::default(),
             smoothing: None,
+            blurs: Blurs::default(),
             gpu_ms: Some(looks::GPU_MS),
             effects: Effects::default(),
             decals: Decals::default(),
@@ -1684,6 +1686,15 @@ impl GameHost for World {
 
     fn set_smoothing(&mut self, way: Option<&str>) -> Result<(), String> {
         self.smoothing = way.map(looks::smoothing).transpose()?;
+        Ok(())
+    }
+
+    fn set_blur(&mut self, what: &str, on: Option<bool>) -> Result<(), String> {
+        match what {
+            "motion" => self.blurs.motion = on,
+            "focus" => self.blurs.focus = on,
+            _ => return Err(format!("unknown blur `{what}` (expected motion or focus)")),
+        }
         Ok(())
     }
 

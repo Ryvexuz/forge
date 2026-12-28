@@ -469,6 +469,25 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     );
     h.click(Role::Button, "Remove Reverb Zone");
     assert_eq!(h.state.screen.session().editor.reverb(1), None);
+
+    // A place where pictures are finished in a way of their own starts with that of the level.
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Finish of Pictures");
+    let zone = |h: &Screen| {
+        *h.state
+            .screen
+            .session()
+            .editor
+            .finish_zone(1)
+            .expect("zone")
+    };
+    assert_eq!(zone(&h).finish, level(&h).world.finish);
+    fill(&mut h, Role::SpinButton, "Warmth", "0.5");
+    fill(&mut h, Role::SpinButton, "Priority", "3");
+    let now = zone(&h);
+    assert_eq!((now.finish.warmth, now.priority), (0.5, 3));
+    h.click(Role::Button, "Remove Finish of Pictures");
+    assert_eq!(h.state.screen.session().editor.finish_zone(1), None);
 }
 
 #[test]

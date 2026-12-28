@@ -198,6 +198,11 @@ declare extern type Entity with
 	function set_light(self, change: LightChange?): ()
 	-- Its light as it is now, or nil if it has none.
 	function light(self): { on: boolean, color: vector, intensity: number, range: number? }?
+	-- Changes its camera. `fov` is upright, in degrees. Things are sharp `focus` metres away, or everywhere at 0,
+	-- and the smaller the `stop` of the lens is, the more is blurred elsewhere, from 0.7 to 64.
+	function set_camera(self, change: CameraChange?): ()
+	-- Its camera as it is now, or nil if it has none.
+	function camera(self): { fov: number, focus: number, stop: number }?
 	-- Factors for the colours of its model, in linear red, green and blue. Without them it is as
 	-- before. `material` is the name of one in the model that alone changes, on top of the rest. It gets
 	-- there in some `seconds`, usually at once.
@@ -229,6 +234,7 @@ declare extern type Entity with
 	function animation_motion(self): (vector, number)
 end
 
+export type CameraChange = { fov: number?, focus: number?, stop: number? }
 export type LightChange = { on: boolean?, color: vector?, intensity: number?, range: number? }
 export type ColorOptions = { material: string?, seconds: number? }
 export type OwnEffectChange = {
@@ -405,6 +411,19 @@ declare world: {
 			contrast: number?,
 			bloom: number?,
 			vignette: number?,
+			-- From -1 for cold and green to 1 for warm and pink.
+			warmth: number?,
+			tint: number?,
+			-- How far colours go to those in the color table of the level, up to 1.
+			table: number?,
+			grain: number?,
+			fringe: number?,
+			-- For what share of the time between two pictures the shutter is open, which blurs what moves.
+			shutter: number?,
+			-- What the light of dark, middle and bright parts of the picture is multiplied by.
+			dark: vector?,
+			middle: vector?,
+			bright: vector?,
 		}?,
 		seconds: number?
 	) -> (),
@@ -686,6 +705,10 @@ declare game: {
 	-- detail when a picture is drawn with fewer pixels. "samples" looks at each pixel four times and
 	-- leaves nothing behind what moves. nil is what the quality says.
 	set_smoothing: (way: ("temporal" | "samples")?) -> (),
+	-- Whether this computer blurs what moves, and what a camera is not focused at, where the level or a
+	-- script asks for that. Some players get dizzy from it, so a menu should have both. nil is what the
+	-- quality says.
+	set_blur: (what: "motion" | "focus", on: boolean?) -> (),
 	-- How many milliseconds the graphics card may take for a picture before it is drawn with fewer
 	-- pixels. 8 at first, which is half of the time at 60 pictures a second. nil is no limit.
 	set_gpu_time: (ms: number?) -> (),

@@ -27,6 +27,11 @@ function fixed_update()
         game.set_smoothing("temporal")
     elseif step == 8 then
         game.set_smoothing(nil)
+        game.set_blur("motion", false)
+        game.set_blur("focus", false)
+    elseif step == 10 then
+        game.set_blur("motion")
+        assert(not pcall(game.set_blur, "all", false))
     end
 end
 "#,
@@ -53,5 +58,15 @@ end
     wait(&mut game, 2);
     assert_eq!(game.quality(), with(Quality::BEST, Smoothing::Temporal));
     wait(&mut game, 2);
-    assert_eq!(game.quality(), Quality::BEST);
+    let sharp = Quality {
+        focus: false,
+        ..Quality::BEST
+    };
+    let still = Quality {
+        shutter: false,
+        ..sharp
+    };
+    assert_eq!(game.quality(), still);
+    wait(&mut game, 2);
+    assert_eq!(game.quality(), sharp);
 }

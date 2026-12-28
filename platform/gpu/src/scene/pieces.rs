@@ -17,16 +17,18 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// How many triangles all lists of a picture have together. With more, everything in them becomes
 /// coarser.
 const MOST: u32 = 4 << 20;
-/// Pieces that one job looks at. Each that it chooses takes a group of threads to copy, and there may be
-/// no more of those.
-const JOB: u32 = 65_535;
-/// As in pieces.wgsl: numbers for each list, and those after the last.
+/// Pieces that one group of threads looks at.
+const HANDFUL: u32 = 64;
+/// There may be no more groups of threads at once.
+const GROUPS: usize = 65_535;
+/// As in pieces.wgsl: numbers for each list, those after the last, and those for each errand.
 const ROOM: u64 = 5;
-/// Bytes of a list for an indirect draw, and of a job for an indirect dispatch.
+const AFTER: u64 = 3;
+const COPIES: u64 = 7;
+/// Bytes of a list for an indirect draw.
 const LIST: u64 = 20;
-const GROUPS: u64 = 12;
 
-/// As in pieces.wgsl.
+/// A part of a placed model in one of the views, as in pieces.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Job {
@@ -37,14 +39,25 @@ struct Job {
     first: u32,
     count: u32,
     draw: u32,
+    stretch: f32,
+}
+
+/// What is done at once for one model, as in pieces.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Errand {
+    /// Where its handfuls start, and those that it has chosen.
+    first: u32,
     listed: u32,
-    job: u32,
+    at: u32,
+    errands: u32,
     draws: u32,
     most: u32,
-    stretch: f32,
     shown: u32,
-    /// Jobs start at multiples of 256 bytes.
-    pad: [u32; 15],
+    room: u32,
+    hides: u32,
+    /// They start at multiples of 256 bytes.
+    pad: [u32; 55],
 }
 
 /// As in pieces.wgsl.
@@ -89,6 +102,9 @@ struct Pipelines {
     count: wgpu::ComputePipeline,
     place: wgpu::ComputePipeline,
     choose: wgpu::ComputePipeline,
+    share: wgpu::ComputePipeline,
+    reveal: wgpu::ComputePipeline,
+    join: wgpu::ComputePipeline,
     copy: wgpu::ComputePipeline,
 }
 
@@ -96,7 +112,6 @@ struct Pipelines {
 struct Room {
     counts: wgpu::Buffer,
     draws: wgpu::Buffer,
-    groups: wgpu::Buffer,
     chosen: wgpu::Buffer,
     indices: wgpu::Buffer,
 }
@@ -120,15 +135,22 @@ pub(super) struct Pieces {
     /// Made when there is something to draw.
     pipelines: Option<Pipelines>,
     jobs: Stream,
+    /// Which job each group of threads works for, and where its pieces start.
+    handfuls: Stream,
+    errands: Stream,
     room: Option<Room>,
     told: Told,
     /// Triangles that the last picture of which it is known had from the lists. Those for shadows are
     /// not among them.
     pub triangles: u64,
+    /// And how many it would have had from them but for what stands before them.
+    pub hidden: u64,
     /// Which list has a part of a placed model, in one of the views.
     lists: HashMap<(usize, u32, u32), u32>,
-    /// What there is to do for this picture, and the model of each.
-    todo: Vec<(Job, u32)>,
+    /// What there is to do for this picture: the model, and how many groups of threads that takes.
+    todo: Vec<(u32, u32)>,
+    /// What the last picture hides waits for this one.
+    pub hides: bool,
     groups: Option<[wgpu::BindGroup; 3]>,
 }
 
@@ -146,41 +168,57 @@ impl Pieces {
         let uniform = wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: true,
-            min_binding_size: wgpu::BufferSize::new(size_of::<Job>() as u64),
+            min_binding_size: wgpu::BufferSize::new(size_of::<Errand>() as u64),
         };
         let compute = wgpu::ShaderStages::COMPUTE;
         let written = storage(false);
         let copying =
-            [(4, storage(true)), (5, written)].map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: compute,
-                ty,
-                count: None,
+            [(4, storage(true)), (5, written), (6, storage(true))].map(|(binding, ty)| {
+                wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: compute,
+                    ty,
+                    count: None,
+                }
             });
         Self {
-            job_layout: layout(device, "piece job", compute, &[uniform]),
+            job_layout: layout(
+                device,
+                "piece jobs",
+                compute,
+                &[uniform, storage(true), storage(true)],
+            ),
             model_layout,
-            choosing_layout: layout(device, "pieces chosen", compute, &[written; 4]),
+            choosing_layout: layout(
+                device,
+                "pieces chosen",
+                compute,
+                &[written, written, written, storage(true)],
+            ),
             copying_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pieces copied"),
                 entries: &copying,
             }),
             source,
             pipelines: None,
-            jobs: Stream::uniform("piece jobs"),
+            jobs: Stream::new("piece jobs"),
+            handfuls: Stream::new("piece handfuls"),
+            errands: Stream::uniform("piece errands"),
             room: None,
             told: Told {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("pieces told"),
-                    size: 4,
+                    size: 8,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
             },
             triangles: 0,
+            hidden: 0,
             lists: HashMap::new(),
             todo: Vec::new(),
+            hides: false,
             groups: None,
         }
     }
@@ -209,6 +247,9 @@ impl Pieces {
             count: pipeline("cs_count", &self.choosing_layout),
             place: pipeline("cs_place", &self.choosing_layout),
             choose: pipeline("cs_choose", &self.choosing_layout),
+            share: pipeline("cs_share", &self.choosing_layout),
+            reveal: pipeline("cs_reveal", &self.choosing_layout),
+            join: pipeline("cs_join", &self.choosing_layout),
             copy: pipeline("cs_copy", &self.copying_layout),
         }
     }
@@ -220,24 +261,28 @@ impl Pieces {
     }
 
     /// Starts anew. `parts` are those of the placed models, and `views` the planes around what each of
-    /// them shows. `find` has the pieces of the model in a slot.
+    /// them shows. `far` is how far things are in the last one, if what is behind them is left out. `find` has
+    /// the pieces of the model in a slot.
     pub(super) fn plan<'a>(
         &mut self,
         ctx: &GpuContext,
         sight: &Sight,
         parts: &[Drawn],
         views: &[Sought],
+        (far, hides): (&wgpu::Buffer, bool),
         find: impl Fn(u32) -> Option<&'a Fine>,
     ) {
         self.collect();
+        self.hides = hides;
         self.lists.clear();
         self.todo.clear();
         self.groups = None;
         let Some(allowed) = sight.slope() else {
-            self.triangles = 0;
+            (self.triangles, self.hidden) = (0, 0);
             return;
         };
-        let (mut listed, mut most) = (0, 0_u64);
+        let mut most = 0_u64;
+        let mut jobs: Vec<(u32, Job)> = Vec::new();
         for (view, Sought { planes, still }) in views.iter().enumerate() {
             let wanted = |d: &&Drawn| d.fine && still.is_none_or(|still| d.still == still);
             for d in parts.iter().filter(wanted) {
@@ -254,49 +299,72 @@ impl Pieces {
                 let transform = d.transform();
                 let stretch = stretch(&transform).max(1e-9);
                 most += u64::from(part.most(sight.allows((d.center, d.radius)) / stretch));
-                for first in part.pieces.clone().step_by(JOB as usize) {
-                    let count = (part.pieces.end - first).min(JOB);
-                    let job = Job {
-                        rows: transform,
-                        planes: *planes,
-                        eye: sight.eye(),
-                        allowed,
-                        first,
-                        count,
-                        draw,
-                        listed,
-                        job: self.todo.len() as u32,
-                        draws: 0,
-                        most: 0,
-                        stretch,
-                        shown: 0,
-                        pad: [0; 15],
-                    };
-                    listed += count;
-                    self.todo.push((job, d.slot()));
+                let job = Job {
+                    rows: transform,
+                    planes: *planes,
+                    eye: sight.eye(),
+                    allowed,
+                    first: part.pieces.start,
+                    count: part.pieces.end - part.pieces.start,
+                    draw,
+                    stretch,
+                };
+                jobs.push((d.slot(), job));
+            }
+        }
+        // The card waits for the end of each errand, so there is one for all that a model has to do.
+        jobs.sort_by_key(|(slot, _)| *slot);
+        let mut handfuls: Vec<[u32; 2]> = Vec::new();
+        let mut errands: Vec<Errand> = Vec::new();
+        for (i, (slot, job)) in (0..).zip(&jobs) {
+            for first in (0..job.count).step_by(HANDFUL as usize) {
+                match self.todo.last_mut() {
+                    Some((last, count)) if last == slot && (*count as usize) < GROUPS => {
+                        *count += 1
+                    }
+                    _ => {
+                        self.todo.push((*slot, 1));
+                        errands.push(Errand {
+                            first: handfuls.len() as u32,
+                            listed: 2 * handfuls.len() as u32 * HANDFUL,
+                            at: errands.len() as u32,
+                            ..Zeroable::zeroed()
+                        });
+                    }
                 }
+                handfuls.push([i, first]);
             }
         }
         if self.todo.is_empty() {
-            self.triangles = 0;
+            (self.triangles, self.hidden) = (0, 0);
             return;
         }
         let most = most.min(u64::from(3 * MOST));
         let draws = self.lists.len() as u32;
         let shown = self.lists.keys().filter(|(view, ..)| *view == 0).count() as u32;
-        for (job, _) in &mut self.todo {
-            (job.draws, job.most, job.shown) = (draws, most as u32, shown);
+        let count = errands.len() as u32;
+        for (errand, (_, groups)) in errands.iter_mut().zip(&self.todo) {
+            (errand.room, errand.hides) = (groups * HANDFUL, u32::from(hides));
+            (errand.errands, errand.draws) = (count, draws);
+            (errand.most, errand.shown) = (most as u32, shown);
         }
-        let jobs: Vec<Job> = self.todo.iter().map(|(job, _)| *job).collect();
+        let jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
         self.jobs.write(ctx, &jobs);
-        self.make_room(
-            ctx,
-            [u64::from(draws), jobs.len() as u64, u64::from(listed), most],
-        );
+        self.handfuls.write(ctx, &handfuls);
+        self.errands.write(ctx, &errands);
+        // Each may be chosen or wait.
+        let listed = 2 * handfuls.len() as u64 * u64::from(HANDFUL);
+        let sizes = [u64::from(draws), u64::from(count), listed, most];
+        self.make_room(ctx, sizes, far);
     }
 
-    /// Has room for so many lists, jobs, pieces and indices.
-    fn make_room(&mut self, ctx: &GpuContext, [draws, jobs, listed, most]: [u64; 4]) {
+    /// Has room for so many lists, errands, pieces and indices.
+    fn make_room(
+        &mut self,
+        ctx: &GpuContext,
+        [draws, errands, listed, most]: [u64; 4],
+        far: &wgpu::Buffer,
+    ) {
         use wgpu::BufferUsages as Usage;
         let device = &ctx.device;
         let old = self.room.take();
@@ -310,42 +378,43 @@ impl Pieces {
                 })
             })
         };
-        let [a, b, c, d, e] = old.map_or([const { None }; 5], |old| {
-            [old.counts, old.draws, old.groups, old.chosen, old.indices].map(Some)
+        let [a, b, c, d] = old.map_or([const { None }; 4], |old| {
+            [old.counts, old.draws, old.chosen, old.indices].map(Some)
         });
-        let copied = Usage::COPY_DST | Usage::COPY_SRC;
+        let numbers = draws * ROOM + AFTER + errands * COPIES;
+        let counted = Usage::INDIRECT | Usage::COPY_DST | Usage::COPY_SRC;
         let room = Room {
-            counts: make("piece counts", a, (draws * ROOM + 2) * 4, copied),
-            draws: make("piece draws", b, draws * LIST, Usage::INDIRECT),
-            groups: make(
-                "piece groups",
-                c,
-                jobs * GROUPS,
-                Usage::INDIRECT | Usage::COPY_DST,
-            ),
-            chosen: make("pieces chosen", d, listed * 8, Usage::empty()),
-            indices: make("piece indices", e, most * 4, Usage::INDEX),
+            counts: make("piece counts", a, numbers * 4, counted),
+            draws: make("piece draws", b, 2 * draws * LIST, Usage::INDIRECT),
+            chosen: make("pieces chosen", c, listed * 8, Usage::empty()),
+            indices: make("piece indices", d, most * 4, Usage::INDEX),
         };
-        let groups: Vec<[u32; 3]> = vec![[0, 1, 1]; jobs as usize];
-        ctx.queue.write_buffer(&room.groups, 0, cast_slice(&groups));
-        let all = [&room.counts, &room.draws, &room.groups, &room.chosen];
+        let all = [&room.counts, &room.draws, &room.chosen, far];
         let choosing = all.map(wgpu::Buffer::as_entire_binding);
+        let of = |stream: &'_ Stream| stream.buffer.clone().expect("there is something to do");
+        let (errands, jobs, handfuls) = (of(&self.errands), of(&self.jobs), of(&self.handfuls));
         let one = wgpu::BufferBinding {
-            buffer: self.jobs.buffer.as_ref().expect("there are jobs"),
+            buffer: &errands,
             offset: 0,
-            size: wgpu::BufferSize::new(size_of::<Job>() as u64),
+            size: wgpu::BufferSize::new(size_of::<Errand>() as u64),
         };
         let copying =
-            [(4, &room.chosen), (5, &room.indices)].map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
+            [(4, &room.chosen), (5, &room.indices), (6, &room.counts)].map(|(binding, buffer)| {
+                wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                }
             });
         self.groups = Some([
             bind(
                 device,
-                "piece job",
+                "piece jobs",
                 &self.job_layout,
-                &[wgpu::BindingResource::Buffer(one)],
+                &[
+                    wgpu::BindingResource::Buffer(one),
+                    jobs.as_entire_binding(),
+                    handfuls.as_entire_binding(),
+                ],
             ),
             bind(device, "pieces chosen", &self.choosing_layout, &choosing),
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -377,35 +446,92 @@ impl Pieces {
             label: Some("pieces"),
             timestamp_writes: stamps.compute(Part::Pieces),
         });
-        let each = |pass: &mut wgpu::ComputePass, one: &dyn Fn(&mut wgpu::ComputePass, &Job)| {
-            for (i, (todo, slot)) in (0..).zip(&self.todo) {
-                if let Some(fine) = find(*slot) {
-                    pass.set_bind_group(0, job, &[i * size_of::<Job>() as u32]);
-                    pass.set_bind_group(1, &fine.group, &[]);
-                    one(pass, todo);
-                }
-            }
+        let each = |pass: &mut wgpu::ComputePass,
+                    one: &dyn Fn(&mut wgpu::ComputePass, u32, u32)| {
+            self.each(pass, job, &find, one);
         };
         pass.set_bind_group(2, choosing, &[]);
         pass.set_pipeline(&pipelines.count);
-        each(&mut pass, &|pass, job| {
-            pass.dispatch_workgroups(job.count.div_ceil(64), 1, 1);
+        each(&mut pass, &|pass, _, groups| {
+            pass.dispatch_workgroups(groups, 1, 1)
         });
         pass.set_pipeline(&pipelines.place);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&pipelines.choose);
-        each(&mut pass, &|pass, job| {
-            pass.dispatch_workgroups(job.count.div_ceil(64), 1, 1);
+        each(&mut pass, &|pass, _, groups| {
+            pass.dispatch_workgroups(groups, 1, 1)
         });
+        pass.set_pipeline(&pipelines.share);
+        pass.dispatch_workgroups(1, 1, 1);
         pass.set_bind_group(2, copying, &[]);
         pass.set_pipeline(&pipelines.copy);
-        each(&mut pass, &|pass, job| {
-            pass.dispatch_workgroups_indirect(&room.groups, u64::from(job.job) * GROUPS);
+        each(&mut pass, &|pass, i, _| {
+            pass.dispatch_workgroups_indirect(&room.counts, self.numbers(i));
         });
         drop(pass);
-        if self.told.state.load(Ordering::Acquire) == FREE {
+        if !self.hides {
+            self.tell(encoder);
+        }
+    }
+
+    /// Adds to the lists for the picture what the last one hides and this one does not.
+    pub(super) fn reveal<'a>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        stamps: Stamps,
+        find: impl Fn(u32) -> Option<&'a Fine>,
+    ) {
+        let (Some([job, choosing, copying]), Some(room), Some(pipelines), true) =
+            (&self.groups, &self.room, &self.pipelines, self.hides)
+        else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("pieces revealed"),
+            timestamp_writes: stamps.compute(Part::Hidden),
+        });
+        pass.set_bind_group(2, choosing, &[]);
+        pass.set_pipeline(&pipelines.reveal);
+        self.each(&mut pass, job, &find, &|pass, _, groups| {
+            pass.dispatch_workgroups(groups, 1, 1);
+        });
+        pass.set_pipeline(&pipelines.join);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_bind_group(2, copying, &[]);
+        pass.set_pipeline(&pipelines.copy);
+        self.each(&mut pass, job, &find, &|pass, i, _| {
+            pass.dispatch_workgroups_indirect(&room.counts, self.numbers(i));
+        });
+        drop(pass);
+        self.tell(encoder);
+    }
+
+    /// Does something for each errand, with its number and how many groups of threads it takes.
+    fn each<'a>(
+        &self,
+        pass: &mut wgpu::ComputePass,
+        job: &wgpu::BindGroup,
+        find: &impl Fn(u32) -> Option<&'a Fine>,
+        one: &dyn Fn(&mut wgpu::ComputePass, u32, u32),
+    ) {
+        for (i, (slot, groups)) in (0..).zip(&self.todo) {
+            if let Some(fine) = find(*slot) {
+                pass.set_bind_group(0, job, &[i * size_of::<Errand>() as u32]);
+                pass.set_bind_group(1, &fine.group, &[]);
+                one(pass, i, *groups);
+            }
+        }
+    }
+
+    /// Where the numbers of an errand are, in bytes.
+    fn numbers(&self, errand: u32) -> u64 {
+        (self.lists.len() as u64 * ROOM + AFTER + u64::from(errand) * COPIES) * 4
+    }
+
+    fn tell(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let (Some(room), FREE) = (&self.room, self.told.state.load(Ordering::Acquire)) {
             let at = (self.lists.len() as u64 * ROOM + 1) * 4;
-            encoder.copy_buffer_to_buffer(&room.counts, at, &self.told.buffer, 0, 4);
+            encoder.copy_buffer_to_buffer(&room.counts, at, &self.told.buffer, 0, 8);
         }
     }
 
@@ -430,18 +556,21 @@ impl Pieces {
             return;
         }
         if let Ok(bytes) = self.told.buffer.slice(..).get_mapped_range() {
-            let count = cast_slice::<u8, u32>(&bytes)[0];
-            self.triangles = u64::from(count / 3);
+            let counts = cast_slice::<u8, u32>(&bytes);
+            self.triangles = u64::from(counts[0] / 3);
+            self.hidden = u64::from(counts[1] / 3);
         }
         self.told.buffer.unmap();
         self.told.state.store(FREE, Ordering::Release);
     }
 
-    /// Draws one of the lists. The vertices and the pipeline must be set.
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass, list: u32) {
+    /// Draws one of the lists, or only what [`Self::reveal`] has added to it. The vertices and the pipeline
+    /// must be set.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass, list: u32, revealed: bool) {
         if let Some(room) = &self.room {
+            let list = u64::from(list) + if revealed { self.lists.len() as u64 } else { 0 };
             pass.set_index_buffer(room.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed_indirect(&room.draws, u64::from(list) * LIST);
+            pass.draw_indexed_indirect(&room.draws, list * LIST);
         }
     }
 }

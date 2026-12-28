@@ -412,6 +412,9 @@ pub fn all() -> CommandSet {
         new("part_camera", "Add Part", "Camera")
             .calls("object.add_part", [("part", "camera".into())])
             .icon(Icon::Camera),
+        new("part_finish", "Add Part", "Finish of Pictures")
+            .calls("object.add_part", [("part", "finish".into())])
+            .icon(Icon::Image),
         new("part_start", "Add Part", "Start Place")
             .calls("object.add_part", [("part", "spawn".into())])
             .icon(Icon::Flag),

@@ -821,6 +821,7 @@ const fn file_unit(kind: AssetKind) -> &'static str {
     match kind {
         AssetKind::Model => "model file",
         AssetKind::Texture => "picture file",
+        AssetKind::ColorTable => "color table file",
         AssetKind::Sound => "sound file, or event of a bank",
         AssetKind::SoundBank => "sound bank file",
         AssetKind::Script => "script file",

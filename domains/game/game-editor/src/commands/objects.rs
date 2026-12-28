@@ -3,7 +3,8 @@
 use foundation::transform::Transform;
 use foundation::vec::DVec3;
 use live_link::level_document::{
-    Body, ComponentKind, Components, Entity, MAX_AUTHORED_ENTITY_ID, ReverbZone, Rides, Shape,
+    Body, ComponentKind, Components, Entity, FinishZone, MAX_AUTHORED_ENTITY_ID, ReverbZone, Rides,
+    Shape,
 };
 use reflect::command::{Commands, Effect, Nothing};
 use reflect::reflect;
@@ -175,7 +176,7 @@ reflect! {
 reflect! {
     pub enum Part {
         Collider, Falling, Breakable, Joint, Vehicle, Wheel, Ragdoll, Light, Reverb, Camera,
-        Spawn, Walker, Senses, NavLink, NavVolume, Path, Rides, Water
+        Finish, Spawn, Walker, Senses, NavLink, NavVolume, Path, Rides, Water
     }
 }
 
@@ -443,6 +444,7 @@ fn add_part<D: Desk>(desk: &mut D, what: AddPart) -> Result<ManyMade, String> {
         Part::Wheel => with_chosen(editor, what.ids, |editor| editor.make_wheels(&shapes))?,
         Part::Rides => add_ride(editor, &ids)?,
         part => {
+            let usual = editor.level().world.finish;
             let give = |_: u64, parts: &mut Components| match part {
                 Part::Collider => {
                     let new = new_collider(parts);
@@ -461,6 +463,13 @@ fn add_part<D: Desk>(desk: &mut D, what: AddPart) -> Result<ManyMade, String> {
                 }
                 Part::Camera => {
                     parts.camera.get_or_insert(CAMERA);
+                }
+                Part::Finish => {
+                    // It begins as the level is.
+                    parts.finish.get_or_insert(FinishZone {
+                        finish: usual,
+                        ..FinishZone::default()
+                    });
                 }
                 Part::Path => {
                     parts.path.get_or_insert_with(new_path);
@@ -495,6 +504,7 @@ fn has(c: &Components, kind: ComponentKind) -> bool {
         ComponentKind::Sound => c.sound.is_some(),
         ComponentKind::Reverb => c.reverb.is_some(),
         ComponentKind::Camera => c.camera.is_some(),
+        ComponentKind::Finish => c.finish.is_some(),
         ComponentKind::Walker => c.walker.is_some(),
         ComponentKind::NavLink => c.nav_link.is_some(),
         ComponentKind::NavVolume => c.nav_volume.is_some(),

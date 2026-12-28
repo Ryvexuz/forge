@@ -14,8 +14,8 @@ use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes, Viewport};
 use game_editor::session::{Cast, Session};
 use live_link::level_document::{
-    Animation, AssetKind, Body, Collider, Components, Decal, Effect, LevelDocument, Light,
-    LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, Script, Shape, Sound, Value,
+    Animation, AssetKind, Body, Camera, Collider, Components, Decal, Effect, Finish, LevelDocument,
+    Light, LightKind, MAX_AUTHORED_ENTITY_ID, Model, Script, Shape, Sound, Value, ZoneShape,
 };
 use reflect::command::Loose;
 use studio_ui::controls::button::Button;
@@ -419,7 +419,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
-        AssetKind::Decal => Icon::Image,
+        AssetKind::Decal | AssetKind::ColorTable => Icon::Image,
         AssetKind::Material => Icon::Material,
         AssetKind::Mind => Icon::Tree,
         AssetKind::Sequence => Icon::Camera,
@@ -748,7 +748,7 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     type Take = fn(&mut Components);
     type Show = fn(&mut Rows<'_, '_>, &mut Work<'_>);
     type Has = fn(&Components) -> bool;
-    let sections: [(&str, Has, Take, Show); 27] = [
+    let sections: [(&str, Has, Take, Show); 28] = [
         ("Model", |c| c.model.is_some(), |c| c.model = None, model),
         (
             "Physics Shape",
@@ -806,6 +806,12 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             |c| c.reverb.is_some(),
             |c| c.reverb = None,
             reverb,
+        ),
+        (
+            "Finish of Pictures",
+            |c| c.finish.is_some(),
+            |c| c.finish = None,
+            finish_zone,
         ),
         (
             "Camera",
@@ -1289,43 +1295,7 @@ fn event(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
 }
 
 fn reverb(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
-    work.choice(
-        rows,
-        "Shape",
-        &["Box", "Ball"],
-        |parts| match parts.reverb.as_ref().map(|r| r.shape) {
-            Some(ReverbShape::Box(_)) | None => 0,
-            Some(ReverbShape::Sphere { .. }) => 1,
-        },
-        |parts, kind| {
-            let Some(reverb) = &mut parts.reverb else {
-                return;
-            };
-            reverb.shape = match kind {
-                0 => ReverbShape::Box([10.0, 4.0, 10.0]),
-                _ => ReverbShape::Sphere { radius: 8.0 },
-            };
-        },
-    );
-    if work.all(|c| {
-        matches!(
-            c.reverb.as_ref().map(|r| r.shape),
-            Some(ReverbShape::Box(_))
-        )
-    }) {
-        work.vector(rows, "Sides", size(), None, |c| {
-            match &mut c.reverb.as_mut()?.shape {
-                ReverbShape::Box(sides) => Some(sides),
-                _ => None,
-            }
-        });
-    }
-    work.number(rows, "Radius", size(), None, |c| {
-        match &mut c.reverb.as_mut()?.shape {
-            ReverbShape::Sphere { radius } => Some(radius),
-            _ => None,
-        }
-    });
+    zone(rows, work, |c| Some(&mut c.reverb.as_mut()?.shape));
     let decay = NumberSpec::default().range(0.1, 20.0).speed(0.05);
     work.number(rows, "Decay", decay, Some(2.0), |c| {
         Some(&mut c.reverb.as_mut()?.decay)
@@ -1344,21 +1314,93 @@ fn reverb(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     work.number(rows, "Fade", fade, Some(2.0), |c| {
         Some(&mut c.reverb.as_mut()?.fade)
     });
-    let prio_before: Vec<f64> = work
-        .parts
-        .iter()
-        .filter_map(|c| c.reverb.as_ref().map(|r| f64::from(r.priority)))
-        .collect();
-    if prio_before.len() == work.ids.len() {
-        let mut prio_after = prio_before.clone();
-        let spec = NumberSpec::default().decimals(0, 0).speed(0.2);
-        let edit = rows.number("Priority", &mut prio_after, spec, Some(0.0));
-        work.apply("Priority", edit, |at, parts| {
-            if prio_after[at] != prio_before[at]
-                && let Some(reverb) = &mut parts.reverb
-            {
-                reverb.priority = prio_after[at].round() as i32;
-            }
+    priority(rows, work, |c| Some(&mut c.reverb.as_mut()?.priority));
+}
+
+/// The shape of a zone.
+fn zone(
+    rows: &mut Rows<'_, '_>,
+    work: &mut Work<'_>,
+    shape: fn(&mut Components) -> Option<&mut ZoneShape>,
+) {
+    let kinds = work.read(&mut { shape }, |shape| match shape {
+        ZoneShape::Box(_) => 0_usize,
+        ZoneShape::Sphere { .. } => 1,
+    });
+    let mut after = kinds.clone();
+    let edit = rows.choice("Shape", &mut after, &["Box", "Ball"], None);
+    work.apply("Shape", edit, |at, parts| {
+        if after[at] != kinds[at]
+            && let Some(shape) = shape(parts)
+        {
+            *shape = match after[at] {
+                0 => ZoneShape::Box([10.0, 4.0, 10.0]),
+                _ => ZoneShape::Sphere { radius: 8.0 },
+            };
+        }
+    });
+    // These are only there if all of them have the shape.
+    if kinds.iter().all(|kind| *kind == 0) {
+        work.vector(rows, "Sides", size(), None, move |c| match shape(c)? {
+            ZoneShape::Box(sides) => Some(sides),
+            ZoneShape::Sphere { .. } => None,
+        });
+    }
+    work.number(rows, "Radius", size(), None, move |c| match shape(c)? {
+        ZoneShape::Sphere { radius } => Some(radius),
+        ZoneShape::Box(_) => None,
+    });
+}
+
+/// Which of two zones counts that overlap.
+fn priority(
+    rows: &mut Rows<'_, '_>,
+    work: &mut Work<'_>,
+    slot: fn(&mut Components) -> Option<&mut i32>,
+) {
+    let before = work.read(&mut { slot }, |priority| f64::from(*priority));
+    let mut after = before.clone();
+    let spec = NumberSpec::default().decimals(0, 0).speed(0.2);
+    let edit = rows.number("Priority", &mut after, spec, Some(0.0));
+    work.apply("Priority", edit, |at, parts| {
+        if after[at] != before[at]
+            && let Some(priority) = slot(parts)
+        {
+            *priority = after[at].round() as i32;
+        }
+    });
+}
+
+/// How pictures are finished that are taken from within.
+fn finish_zone(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
+    zone(rows, work, |c| Some(&mut c.finish.as_mut()?.shape));
+    let fade = from_zero(NumberSpec::length());
+    work.number(rows, "Fade", fade, Some(2.0), |c| {
+        Some(&mut c.finish.as_mut()?.fade)
+    });
+    priority(rows, work, |c| Some(&mut c.finish.as_mut()?.priority));
+    let has_table = work.session.editor.level().world.color_table.is_some();
+    let mut usual = Finish::default();
+    let numbers = usual
+        .numbers()
+        .map(|(name, value, range)| (name, *value, range));
+    for (at, (name, usual, [least, most])) in numbers.into_iter().enumerate() {
+        if name == "table" && !has_table {
+            continue;
+        }
+        let spec = NumberSpec::default()
+            .range(least.into(), most.into())
+            .speed(0.01);
+        let label = level::finish_label(name);
+        work.number(rows, label, spec, Some(usual.into()), |c| {
+            let numbers = c.finish.as_mut()?.finish.numbers();
+            Some(numbers.into_iter().nth(at)?.1)
+        });
+    }
+    for (at, (name, _)) in usual.colors().into_iter().enumerate() {
+        work.color(rows, level::finish_label(name), |c| {
+            let colors = c.finish.as_mut()?.finish.colors();
+            Some(colors.into_iter().nth(at)?.1)
         });
     }
 }
@@ -1373,6 +1415,52 @@ fn camera(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     work.number(rows, "Sees to", size(), None, |c| {
         Some(&mut c.camera.as_mut()?.far)
     });
+    work.choice(
+        rows,
+        "Is sharp",
+        &["Everywhere", "At a distance"],
+        |c| usize::from(c.camera.is_some_and(|camera| camera.focus.is_some())),
+        |c, to| {
+            if let Some(camera) = &mut c.camera {
+                camera.focus = (to == 1).then_some(3.0);
+            }
+        },
+    );
+    // These are only there if all of them have a distance.
+    work.number(rows, "Sharp at", size(), None, |c| {
+        c.camera.as_mut()?.focus.as_mut()
+    });
+    if work
+        .parts
+        .iter()
+        .all(|c| c.camera.is_some_and(|camera| camera.focus.is_some()))
+    {
+        let [least, most] =
+            [Camera::STOPS.start(), Camera::STOPS.end()].map(|stop| f64::from(*stop));
+        let stops = NumberSpec::default().range(least, most).speed(0.02);
+        work.number(
+            rows,
+            "Stop f/",
+            stops,
+            Some(Camera::USUAL.stop.into()),
+            |c| Some(&mut c.camera.as_mut()?.stop),
+        );
+        let edges = NumberSpec::default().decimals(0, 0).speed(0.1);
+        let edges = edges.range(0.0, f64::from(*Camera::BLADES.end()));
+        let before = work.read(
+            &mut |c: &mut Components| Some(&mut c.camera.as_mut()?.blades),
+            |blades| f64::from(*blades),
+        );
+        let mut after = before.clone();
+        let edit = rows.number("Edges of spots", &mut after, edges, Some(0.0));
+        work.apply("Edges of spots", edit, |at, parts| {
+            if after[at] != before[at]
+                && let Some(camera) = &mut parts.camera
+            {
+                camera.blades = after[at].round() as u32;
+            }
+        });
+    }
     work.toggle(rows, "Used at start", |c| {
         Some(&mut c.camera.as_mut()?.active)
     });
@@ -1393,7 +1481,7 @@ fn missing(
     work: &mut Work<'_>,
     commands: &mut CommandSet,
 ) -> Option<&'static str> {
-    let kinds: [(&'static str, bool); 18] = [
+    let kinds: [(&'static str, bool); 19] = [
         ("part_collider", work.all(|c| c.collider.is_some())),
         // What breaks falls as its material says.
         (
@@ -1428,6 +1516,7 @@ fn missing(
         ("part_light", work.all(|c| c.light.is_some())),
         ("part_reverb", work.all(|c| c.reverb.is_some())),
         ("part_camera", work.all(|c| c.camera.is_some())),
+        ("part_finish", work.all(|c| c.finish.is_some())),
         ("part_start", work.all(|c| c.spawn.is_some())),
         ("part_walker", work.all(|c| c.walker.is_some())),
         ("part_senses", work.all(|c| c.senses.is_some())),

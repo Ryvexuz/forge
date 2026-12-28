@@ -25,7 +25,9 @@ pub struct LockPolicy {
 impl Default for LockPolicy {
     fn default() -> Self {
         Self {
-            timeout_ms: 5_000,
+            // The system opens the guard when its holder ends or crashes, so whoever has it is at work. On a
+            // busy disk that takes many seconds, and whoever gives up loses what they wanted to save.
+            timeout_ms: 60_000,
             poll_interval_ms: 10,
             stale_after_ms: Some(60_000),
         }

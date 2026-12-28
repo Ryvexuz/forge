@@ -4,7 +4,7 @@ use super::super::levels::Level;
 use super::super::model::{Model, Picture, after, maps_of, moved, stretch};
 use super::super::{Mesh, Rows, Vec3, cross, dot, sub};
 use super::back;
-use super::tree::{Node, Span, grow, parted};
+use super::tree::{DEEPEST, HELD, Quad, Span, around, grow, parted};
 use bytemuck::{Pod, Zeroable};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbTextureInfo, GlbWrap};
@@ -18,8 +18,6 @@ const STRAYS: (f32, f32) = (0.02, 0.08);
 const MOST: usize = 40_000;
 /// All pieces of a model have no more triangles than this if any version of the model has fewer.
 const MOST_IN_ALL: usize = 800_000;
-/// Triangles in the last boxes of its tree.
-const HELD: usize = 4;
 /// Sides of the pictures that colours are taken from.
 const SMALL: usize = 32;
 
@@ -41,7 +39,9 @@ pub(super) struct Triangle {
 /// Triangles in a tree, in the space of what they are of.
 #[derive(Debug)]
 pub(in super::super) struct Shape {
-    pub(super) nodes: Vec<Node>,
+    pub(super) quads: Vec<Quad>,
+    /// The box around all of it.
+    around: Span,
     pub(super) triangles: Vec<Triangle>,
     /// Lamps for what glows of itself and is small. The triangles themselves are dark then.
     pub(in super::super) glows: Vec<Patch>,
@@ -421,7 +421,7 @@ impl Limb {
         let Some(joint) = &self.hangs.and_then(now) else {
             return [*model; 2];
         };
-        let Node { low, high, .. } = self.shape.nodes[0];
+        let [low, high] = self.shape.around;
         let middle: Vec3 = std::array::from_fn(|k| 0.5 * (low[k] + high[k]));
         let round = |v: f32, steps: f32| (v * steps).round() / steps;
         let mut steady = joint.map(|row| row.map(|v| round(v, 64.0)));
@@ -548,14 +548,15 @@ impl Shape {
         let spans: Vec<Span> = (list.iter())
             .map(|i| triangles[*i as usize].span())
             .collect();
-        let (nodes, order) = grow(&spans, HELD);
+        let (quads, order) = grow(&spans, HELD, DEEPEST[0]);
         let of = |i: &u32| list[*i as usize] as usize;
         let pick = |from: &[u32]| -> Vec<u32> {
             let all = order.iter().map(of);
             all.filter_map(|i| from.get(i).copied()).collect()
         };
-        (!nodes.is_empty()).then(|| Self {
-            nodes,
+        (!quads.is_empty()).then(|| Self {
+            quads,
+            around: around(&spans),
             triangles: order.iter().map(|i| triangles[of(i)]).collect(),
             glows: Vec::new(),
             evenly: OnceLock::new(),
@@ -566,17 +567,21 @@ impl Shape {
 
     /// The box around it where `rows` put it.
     pub(in super::super) fn span(&self, rows: &Rows) -> Span {
-        let Node { low, high, .. } = self.nodes[0];
-        let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
-        let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
-        let half = super::super::model::turned_box(rows, half);
-        // Flat things have a box all the same.
-        let half = half.map(|v| v + 1e-4 + 1e-6 * stretch(rows));
-        [
-            std::array::from_fn(|k| center[k] - half[k]),
-            std::array::from_fn(|k| center[k] + half[k]),
-        ]
+        placed(self.around, rows)
     }
+}
+
+/// The box around a box where `rows` put it.
+pub(super) fn placed([low, high]: Span, rows: &Rows) -> Span {
+    let half: Vec3 = std::array::from_fn(|k| 0.5 * (high[k] - low[k]));
+    let center = moved(rows, std::array::from_fn(|k| low[k] + half[k]));
+    let half = super::super::model::turned_box(rows, half);
+    // Flat things have a box all the same.
+    let half = half.map(|v| v + 1e-4 + 1e-6 * stretch(rows));
+    [
+        std::array::from_fn(|k| center[k] - half[k]),
+        std::array::from_fn(|k| center[k] + half[k]),
+    ]
 }
 
 impl Triangle {
@@ -659,7 +664,7 @@ mod tests {
         let held: usize = pieces.iter().map(|p| p.triangles.len()).sum();
         assert_eq!(held, count);
         for piece in &pieces {
-            let Node { low, high, .. } = piece.nodes[0];
+            let [low, high] = piece.around;
             assert!(high[0] - low[0] < 0.3 * (count / 40) as f32);
         }
         let lamps: usize = pieces.iter().map(|p| p.glows.len()).sum();

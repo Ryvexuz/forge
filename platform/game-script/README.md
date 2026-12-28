@@ -198,6 +198,9 @@ How things look can change while the game goes on:
 - `entity.visible = false` hides the entity and all that hangs on it.
 - `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
   light, and `lamp:light()` says what it is like now.
+- `camera:set_camera({ focus = 3, stop = 1.8, fov = 40 })` changes a camera: things are sharp that many metres
+  away and blurred elsewhere, or sharp everywhere with `focus = 0`. `camera:camera()` says what it is like now. A
+  script that calls it in `fixed_update` with the distance to somebody keeps them in focus.
 - `entity:set_tint(color)` multiplies the colours of a model, and `entity:set_glow(color)` lets its surface
   give off light. `entity:set_glow(color, { material = "barrel" })` does so with one material of the model, on
   top of what the whole has. With `{ seconds = 2 }` it gets there bit by bit from the colour of now. Saying the
@@ -268,8 +271,11 @@ local use = input.controls("use")[1]                        -- of the device tha
 if use then show(`{use.label}: open the door`) end          -- "E: ...", or "X: ..." with a gamepad
 
 world.picture({ exposure = 0 }, 0.5)                        -- fades to black; world.picture(nil, 0.5) back
+world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -- cold, pale and grainy, blurred in motion
 ```
 
+- **`world.picture`** takes the words of [`finish`](../../core/live-link/docs/LEVEL2.md) in a level. What a call does
+  not name is as the level has it.
 - **In a pause** `fixed_update`, `control`, timers, contacts, physics, walkers, animation and particles
   wait. Screens and their handlers, events, calls, `frame_update`, `on_quit`, going to another level and
   saving go on. Sounds do too; `audio.bus` can lower them. `fixed_update` cannot end a pause, because

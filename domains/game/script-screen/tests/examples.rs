@@ -13,7 +13,11 @@ fn scripts(root: &Path, folder: &Path, found: &mut Vec<String>) {
             scripts(root, &path, found);
         } else if path.extension().is_some_and(|ending| ending == "luau") {
             let path = path.strip_prefix(root).unwrap().to_str().unwrap();
-            found.push(path.replace('\\', "/"));
+            let path = path.replace('\\', "/");
+            // Those have the commands of the level editor, and `level-screen` checks them with these.
+            if !game_script::is_tool(&path) {
+                found.push(path);
+            }
         }
     }
 }

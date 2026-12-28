@@ -7,7 +7,7 @@ use game_editor::commands::fields::{self, Files};
 use game_editor::commands::{Paths, Step, call, level_commands, parts, world};
 use game_editor::session::Session;
 use live_link::level_document::{
-    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape,
+    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape, ZoneShape,
 };
 use reflect::command::{Commands, Effect, Loose, Refusal, read, write};
 use reflect::desc::Kind;
@@ -340,6 +340,53 @@ fn an_object_is_made_changed_and_taken_away() {
 }
 
 #[test]
+fn lenses_and_the_finish_of_pictures_are_set() {
+    let folder = Folder::new("finish");
+    let table = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    fs::write(folder.0.join("warm.cube"), table).unwrap();
+    let mut bench = Bench::new(folder.session());
+    let finish = map([("grain", 0.3.into()), ("dark", list([1.2, 1.0, 0.9]))]);
+    let world = [("finish", finish), ("color_table", "warm.cube".into())];
+    bench.run("world.change", world);
+    let world = &bench.session.editor.level().world;
+    assert_eq!(
+        (world.finish.grain, world.finish.dark),
+        (0.3, [1.2, 1.0, 0.9])
+    );
+    let read = bench.run("world.read", Loose::None);
+    assert_eq!(read.get("color_table"), Some(&"warm.cube".into()));
+
+    let lens = [("focus", 4.0), ("stop", 1.4), ("blades", 6.0)];
+    let lens = map(lens.map(|(name, value)| (name, value.into())));
+    let inside = map([("warmth", 0.5.into())]);
+    let zone = [
+        ("shape", "sphere".into()),
+        ("radius", 5.0.into()),
+        ("priority", 2.0.into()),
+        ("finish", inside),
+    ];
+    let parts = [("camera", lens), ("finish", map(zone))];
+    let id = bench.made("object.create", parts);
+    let camera = bench.parts(id).camera.unwrap();
+    let lens = (camera.focus, camera.stop, camera.blades);
+    assert_eq!(lens, (Some(4.0), 1.4, 6));
+    let zone = bench.parts(id).finish.unwrap();
+    assert_eq!(zone.shape, ZoneShape::Sphere { radius: 5.0 });
+    assert_eq!((zone.priority, zone.finish.warmth), (2, 0.5));
+
+    // One that is added begins as the level is.
+    let other = bench.made("object.create", Loose::None);
+    bench.run("object.add_part", [("part", "finish".into())]);
+    assert_eq!(bench.parts(other).finish.unwrap().finish.grain, 0.3);
+    let sharp = map([("focus", false.into())]);
+    let ids = Loose::List(vec![(id as f64).into()]);
+    bench.run("object.change", [("ids", ids), ("camera", sharp)]);
+    assert_eq!(bench.parts(id).camera.unwrap().focus, None);
+    let dark = map([("grain", 2.0.into())]);
+    bench.fails("world.change", [("finish", dark)], "grain");
+}
+
+#[test]
 fn a_command_that_fails_says_why_and_changes_nothing() {
     let folder = Folder::new("fails");
     let mut bench = Bench::new(folder.session());
@@ -399,6 +446,7 @@ fn everything_that_a_part_can_be_added_with_works() {
         "light",
         "reverb",
         "camera",
+        "finish",
         "spawn",
         "walker",
         "senses",

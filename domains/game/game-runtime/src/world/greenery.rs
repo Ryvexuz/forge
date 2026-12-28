@@ -3,7 +3,7 @@
 //! [`super::plants`] says where everything stands. This works it out beside the game, for squares of
 //! the ground in reach of the eye, and makes simpler versions of each model for the distance.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
@@ -25,9 +25,13 @@ const SIDES: [f64; 2] = [8.0, 128.0];
 /// Copies of a model that are at least so many pixels high are drawn in full, before what it is made
 /// of counts.
 const FULL: f32 = 520.0;
+/// The same for the last of the simpler versions. Beyond that stands a flat picture.
 const LIGHTER: f32 = 130.0;
-/// Triangles of a model that is worth making simpler.
+/// Triangles of a model that is worth making simpler, and of a version that is worth making simpler again.
 const HEAVY: f32 = 2_000.0;
+const STILL_HEAVY: u32 = 12_000;
+/// So many simpler versions at most. Each has two thirds of the leaves' surface of the one before.
+const VERSIONS: usize = 2;
 
 type Cell = [i32; 2];
 
@@ -50,7 +54,8 @@ struct Patch {
 struct Simpler {
     bounds: ([f32; 3], f32),
     triangles: u32,
-    lighter: Option<LoadedModel>,
+    /// From the finest to the simplest. They leave once the renderer has them.
+    lighter: VecDeque<LoadedModel>,
     flat: LoadedModel,
 }
 
@@ -74,6 +79,20 @@ struct Ready {
 }
 
 impl Ready {
+    /// Says how large copies are that each version is drawn for, of a model with so many triangles.
+    fn share_out(&mut self, triangles: u32) {
+        let last = self.levels.len() - 1;
+        for (i, level) in self.levels.iter_mut().enumerate() {
+            let along = i as f32 / last.max(1) as f32;
+            let from = if last == 0 {
+                LIGHTER
+            } else {
+                FULL * (LIGHTER / FULL).powf(along)
+            };
+            level.from = worth(from, triangles);
+        }
+    }
+
     fn remove(&self, renderer: &mut SceneRenderer) {
         // The first one belongs to somebody else.
         let own = self.levels.iter().skip(1).map(|level| level.model);
@@ -113,11 +132,18 @@ fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, 
     let whole = gpu::scene::Model::from_document(&model.document)?;
     let load = |model: &gpu::scene::Model| loader.load(model).map_err(|e| e.to_string());
     let heavy = whole.triangles() as f32 > HEAVY;
-    let lighter = heavy.then(|| whole.lighter()).flatten();
+    let first = heavy.then(|| whole.lighter()).flatten();
+    let next = |model: &gpu::scene::Model| {
+        let heavy = model.triangles() > STILL_HEAVY;
+        heavy.then(|| model.lighter()).flatten()
+    };
+    let lighter = std::iter::successors(first, next).take(VERSIONS);
     Ok(Simpler {
         bounds: whole.bounds(),
         triangles: whole.triangles(),
-        lighter: lighter.as_ref().map(load).transpose()?,
+        lighter: lighter
+            .map(|model| load(&model))
+            .collect::<Result<_, _>>()?,
         flat: load(&whole.impostor())?,
     })
 }
@@ -270,17 +296,17 @@ impl Kind {
                 let mut take = |model: &mut LoadedModel| {
                     renderer.take_model(model, most).map_err(|e| e.to_string())
                 };
-                let done = match &mut simpler.lighter {
-                    Some(lighter) => take(lighter)?,
-                    None => None,
-                };
-                if let Some(id) = done {
-                    let from = worth(LIGHTER, simpler.triangles);
-                    ready.levels[0].from = worth(FULL, simpler.triangles);
-                    ready.levels.push(StandLevel { model: id, from });
-                    simpler.lighter = None;
+                while let Some(lighter) = simpler.lighter.front_mut()
+                    && let Some(id) = take(lighter)?
+                {
+                    simpler.lighter.pop_front();
+                    ready.levels.push(StandLevel {
+                        model: id,
+                        from: 0.0,
+                    });
+                    ready.share_out(simpler.triangles);
                 }
-                if simpler.lighter.is_none() && ready.flat.is_none() {
+                if simpler.lighter.is_empty() && ready.flat.is_none() {
                     ready.flat = take(&mut simpler.flat)?;
                 }
                 if ready.flat.is_some() {
@@ -299,14 +325,15 @@ impl Kind {
 }
 
 fn landing(simpler: Simpler, id: ModelId) -> Form {
-    let ready = Ready {
+    let mut ready = Ready {
         bounds: simpler.bounds,
         levels: vec![StandLevel {
             model: id,
-            from: worth(LIGHTER, simpler.triangles),
+            from: 0.0,
         }],
         flat: None,
     };
+    ready.share_out(simpler.triangles);
     Form::Landing(Box::new(simpler), ready)
 }
 

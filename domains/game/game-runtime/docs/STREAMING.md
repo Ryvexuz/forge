@@ -213,9 +213,10 @@ Reading and writing go on beside the editor, and reading can be undone.
 grass are worked out in squares around the eye, beside the game, from the shape of the ground and its layers. They
 come and go as somebody walks, on ground of any size, and nothing about them is in a file, in a saved game
 or on the line. The part of them that is in the way is there for physics and for ways wherever the ground is.
-Models are drawn as they are up close, with about a quarter of their triangles farther off, and as flat pictures
-from the direction they are seen from beyond that. The game makes both by itself in up to half a second for a
-kind, beside the game. Changing the ground in the editor grows only the squares under the brush again.
+Models are drawn as they are up close, with a third of their leaves or needles farther off, with a ninth if that is
+still much, and as flat pictures from the direction they are seen from beyond that. The game makes all of them by
+itself, beside the game. Stones and trunks also use the [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models)
+that every model has. Changing the ground in the editor grows only the squares under the brush again.
 
 Compared with the documentation of Unreal 5.9, Unity 6.7 and Godot 4.8, read in December 2026:
 

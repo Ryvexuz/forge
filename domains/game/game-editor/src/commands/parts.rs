@@ -2,10 +2,11 @@
 
 use live_link::level_document::{
     Animation, AssetKind, AtEnd, BallLimits, Bend, Body, BreakPattern, Breakable, Camera, Collider,
-    Components, Decal, Drive, Effect, Falling, Grip, Guide, Held, InRow, Joint, JointKind, Lies,
-    Light, LightKind, MAX_BREAK_AGAIN, MAX_BREAK_PIECES, Model, NavLink, NavVolume, Path,
-    PathPoint, PathRow, ReverbShape, ReverbZone, RideTurn, Rides, Road, RoadSurface, Script,
+    Components, Decal, Drive, Effect, Falling, Finish, FinishZone, Grip, Guide, Held, InRow, Joint,
+    JointKind, Lies, Light, LightKind, MAX_BREAK_AGAIN, MAX_BREAK_PIECES, Model, NavLink,
+    NavVolume, Path, PathPoint, PathRow, ReverbZone, RideTurn, Rides, Road, RoadSurface, Script,
     Senses, Sequence, Shape, Solid, Sound, Value, Vehicle, Walker, Water, WaterKind, Waves, Wheel,
+    ZoneShape,
 };
 use reflect::desc::Kind;
 
@@ -28,6 +29,7 @@ pub fn parts(f: &mut Fields<'_>, c: &mut Components) {
     sound(f, c);
     reverb(f, c);
     camera(f, c);
+    finish_zone(f, c);
     walker(f, c);
     navigation(f, c);
     joint(f, c);
@@ -555,30 +557,7 @@ fn reverb(f: &mut Fields<'_>, c: &mut Components) {
         &mut c.reverb,
         ReverbZone::default,
         |f, it| {
-            let (mut shape, mut size, mut radius) = ("box", [10.0, 4.0, 10.0], 8.0);
-            match it.shape {
-                ReverbShape::Box(now) => size = now,
-                ReverbShape::Sphere { radius: now } => (shape, radius) = ("sphere", now),
-            }
-            f.choice(
-                of("shape", ""),
-                "ReverbShape",
-                &["box", "sphere"],
-                &mut shape,
-            );
-            let sides = of("size", "Full sides of a box.").unit("m").least(SMALL);
-            f.only(shape == "box").numbers(sides, &mut size);
-            let far = of("radius", "Of a sphere.").unit("m").least(SMALL);
-            f.only(shape == "sphere").number(far, &mut radius);
-            it.shape = match shape {
-                "sphere" => ReverbShape::Sphere { radius },
-                _ => ReverbShape::Box(size),
-            };
-            let help = "The higher one counts where two overlap.";
-            f.whole(
-                of("priority", help).range(i32::MIN.into(), i32::MAX.into()),
-                &mut it.priority,
-            );
+            zone(f, &mut it.shape, &mut it.priority);
             f.number(
                 of("fade", "How far it reaches out.").unit("m").least(0.0),
                 &mut it.fade,
@@ -599,13 +578,80 @@ fn reverb(f: &mut Fields<'_>, c: &mut Components) {
     );
 }
 
+/// The shape of a zone, and which of two counts.
+fn zone(f: &mut Fields<'_>, zone: &mut ZoneShape, priority: &mut i32) {
+    let (mut shape, mut size, mut radius) = ("box", [10.0, 4.0, 10.0], 8.0);
+    match *zone {
+        ZoneShape::Box(now) => size = now,
+        ZoneShape::Sphere { radius: now } => (shape, radius) = ("sphere", now),
+    }
+    f.choice(of("shape", ""), "ZoneShape", &["box", "sphere"], &mut shape);
+    let sides = of("size", "Full sides of a box.").unit("m").least(SMALL);
+    f.only(shape == "box").numbers(sides, &mut size);
+    let far = of("radius", "Of a sphere.").unit("m").least(SMALL);
+    f.only(shape == "sphere").number(far, &mut radius);
+    *zone = match shape {
+        "sphere" => ZoneShape::Sphere { radius },
+        _ => ZoneShape::Box(size),
+    };
+    let help = "The higher one counts where two overlap.";
+    f.whole(
+        of("priority", help).range(i32::MIN.into(), i32::MAX.into()),
+        priority,
+    );
+}
+
+fn finish_zone(f: &mut Fields<'_>, c: &mut Components) {
+    let help = "Pictures taken from within are finished in a way of their own.";
+    f.part(
+        of("finish", help),
+        "FinishZone",
+        &mut c.finish,
+        FinishZone::default,
+        |f, it| {
+            zone(f, &mut it.shape, &mut it.priority);
+            f.number(
+                of("fade", "How far it reaches out.").unit("m").least(0.0),
+                &mut it.fade,
+            );
+            let help = "In place of the one of the level.";
+            f.group(of("finish", help), "Finish", &mut it.finish, finish);
+        },
+    );
+}
+
+/// What is done to a picture at the end, in the level or in a zone.
+pub fn finish(f: &mut Fields<'_>, it: &mut Finish) {
+    let help = |name| match name {
+        "exposure" => "What all light is multiplied by.",
+        "saturation" => "0 is grey.",
+        "contrast" => "How far dark and bright are apart.",
+        "bloom" => "How far bright light spills over what is beside it.",
+        "vignette" => "How much darker corners are.",
+        "warmth" => "From cold to warm.",
+        "tint" => "From green to pink.",
+        "table" => "How far colours go to those of the color table of the level.",
+        "grain" => "As on film.",
+        "fringe" => "How far colours come apart towards the corners.",
+        "shutter" => {
+            "For how much of the time between two pictures it is open. That blurs what moves."
+        }
+        "dark" => "What the light of dark parts is multiplied by.",
+        "middle" => "What the light of parts between is multiplied by.",
+        "bright" => "What the light of bright parts is multiplied by.",
+        _ => "",
+    };
+    for (name, slot, [least, most]) in it.numbers() {
+        f.number(of(name, help(name)).range(least.into(), most.into()), slot);
+    }
+    for (name, slot) in it.colors() {
+        let color = of(name, help(name)).unit("linear red, green, blue");
+        f.numbers(color.range(0.0, Finish::MOST_COLOR.into()), slot);
+    }
+}
+
 /// A camera as one gets it.
-pub const CAMERA: Camera = Camera {
-    fov: 60.0,
-    near: 0.1,
-    far: 1000.0,
-    active: false,
-};
+pub const CAMERA: Camera = Camera::USUAL;
 
 fn camera(f: &mut Fields<'_>, c: &mut Components) {
     let help = "It looks along its -Z axis.";
@@ -622,6 +668,17 @@ fn camera(f: &mut Fields<'_>, c: &mut Components) {
             );
             f.number(of("near", "").unit("m").least(SMALL), &mut it.near);
             f.number(of("far", "").unit("m").least(SMALL), &mut it.far);
+            let help = "How far away things are sharp. Without it all are.";
+            f.maybe_number(of("focus", help).unit("m").least(SMALL), &mut it.focus);
+            let [least, most] = [Camera::STOPS.start(), Camera::STOPS.end()];
+            let help = "Of the lens. The smaller it is, the more is blurred out of focus.";
+            f.number(
+                of("stop", help).range((*least).into(), (*most).into()),
+                &mut it.stop,
+            );
+            let most = f64::from(*Camera::BLADES.end());
+            let help = "Edges of spots out of focus. They are round with less than three.";
+            f.whole(of("blades", help).range(0.0, most), &mut it.blades);
             f.flag(of("active", "The level starts with it."), &mut it.active);
         },
     );

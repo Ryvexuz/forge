@@ -35,6 +35,13 @@ const FRESH: Duration = Duration::from_secs(24 * 3600);
 pub struct Sum([u64; 2]);
 
 impl Sum {
+    /// Its bytes, to make another sum of it with [`Self::of_all`].
+    #[must_use]
+    pub fn bytes(self) -> [u8; 16] {
+        let [a, b] = self.0.map(u64::to_le_bytes);
+        std::array::from_fn(|i| if i < 8 { a[i] } else { b[i - 8] })
+    }
+
     /// For a picture of this size with these bytes, compressed as this kind.
     #[must_use]
     pub fn of(width: u32, height: u32, kind: Kind, bytes: &[u8]) -> Self {

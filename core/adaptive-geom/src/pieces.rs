@@ -23,6 +23,8 @@ const TOGETHER: usize = 16;
 const AT_ONCE: usize = 100_000;
 /// Pieces that keep more percent of their triangles than this are not made coarser.
 const STUCK: usize = 85;
+/// Nor are those that would lose more of their surface than leaves this part of it, which leaves and needles do.
+const LEFT: f32 = 0.75;
 /// A normal that is off by its own length counts as straying by so many edges of the triangles there.
 /// That keeps the light on them. Where edges are smaller than what may stray, nothing keeps them.
 const TURN: f32 = 10.0;
@@ -258,7 +260,7 @@ impl Maker<'_> {
             );
             error *= extent * SLOPPY;
         }
-        if out.len() * 100 > all.len() * STUCK {
+        if out.len() * 100 > all.len() * STUCK || own.left(&out) < LEFT {
             return None;
         }
         if out.is_empty() {

@@ -7,6 +7,7 @@ use live_link::level_document::{
 use reflect::desc::Kind;
 
 use super::fields::{Fields, SMALL, describe, of};
+use super::parts::finish;
 use crate::level_edit::WALKER_SIZE;
 
 const COLOR: &str = "linear red, green, blue";
@@ -83,6 +84,14 @@ pub fn world(f: &mut Fields<'_>, w: &mut WorldSettings) {
         "Look",
         &mut w.look,
         look,
+    );
+    let help = "What is done to pictures at the end. Zones can have their own.";
+    f.group(of("finish", help), "Finish", &mut w.finish, finish);
+    let help = "Colours for `table` of the finish.";
+    f.maybe_file(
+        of("color_table", help),
+        AssetKind::ColorTable,
+        &mut w.color_table,
     );
     let help = "The level is loaded piece by piece. Without it all of it is there.";
     let usual = || Parts::new(32.0);

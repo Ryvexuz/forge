@@ -19,8 +19,14 @@ one is drawn for depth and shadows, so that a surface never shades itself.
   as far as the shape changes.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
+- No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
+  pixel, but the tree would be bare without all of them. Parts that are mostly such small pieces keep all of their
+  triangles, which `Model::lighter` is for.
 - Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
-  the one before. Plants have [their own](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-the-ground).
+  the one before.
+- Copies of plants and stones (`Stand`) take them too, each by its own distance and size. Plants also have [versions with
+  fewer leaves](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-it) (`Model::lighter`): needles and leaves
+  are small pieces beside each other, which cannot be joined into larger ones without changing the plant.
 
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
@@ -103,9 +109,32 @@ much memory as the triangles again.
 |---|---|---|
 | Chosen for each | Piece of up to 128 triangles | Cluster of up to 128 triangles |
 | Drawn by | The usual pipelines, from one list for each part | A visibility buffer, small triangles by a compute shader |
-| What is hidden behind other things | Drawn | Left out, by the depth of the picture before |
+| What is hidden behind other things | Left out, by the depth of the picture before | The same |
 | Loaded | As a whole | In pages, as they are needed |
 | Models that bend | Whole versions | Pieces as well |
+
+## What stands behind other things
+
+With `Quality::hiding` models that stand wholly behind something are not drawn, and neither are such pieces of
+large ones (`src/scene/hiding.rs`, `shaders/scene/behind.wgsl`). The card does it in two steps, after
+[Haar and Aaltonen 2015](https://advances.realtimerendering.com/s2015/aaltonenhaar_siggraph2015_combined_final_footer_220dpi.pdf):
+
+1. It keeps how far away the furthest thing is in each square of the last picture, for squares of 4 by 4 pixels
+   and for ever larger ones. What is nearer than that somewhere goes to the pass for depth.
+2. The squares are made anew from the depth that gives. What was left out is held against them once more, and
+   added where it was wrong. So nothing is missing when the eye turns or a door opens.
+
+- It counts for models and pieces, not yet for plants, ground, grass, `World`s and shadows.
+- Only one pixel of four is looked at, and its neighbours always count as well. Something that shows through gaps
+  that are all narrower than two pixels may be left out.
+- It takes about 0.7 ms on a Radeon 740M in 1920 × 1080, as much as 100,000 triangles. So it only runs where the
+  picture has 200,000 or more, and rests for two seconds when it found less than half of that to leave out.
+- `SceneStats::triangles` are those that were drawn, as far as the card has told.
+
+`cargo test -p gpu --test scene hiding::time -- --ignored --nocapture` measures it: in a street with walls on both
+sides and 40 boulders of 28,000 triangles behind them, 0.17 of 1.15 million triangles are left, and the picture takes
+20.6 instead of 23.8 ms. Pictures with and without it are the same to the last bit
+(`pictures_are_the_same_without_what_is_hidden`). Scenes in which pixels cost more than triangles gain nothing.
 
 ## Light that bounces
 
@@ -124,7 +153,12 @@ in four.
 Most turns go to probes that have much to learn. Those that have had 32 rounds share a quarter of them, and those
 next to things that keep moving three eighths. A lamp that changes makes the probes it reaches start again when
 what changes there is more than a fifth of the light of all lamps. So a flame may flicker and sparks may fly, and
-one that dies down is noticed all the same. Rays find the 64 lamps that give the most near the eye.
+one that dies down is noticed all the same. Rays find the 64 lamps that give the most near the eye, and lamps
+beyond those do not wake probes. Nor does a lamp that flashes: next to one that keeps changing they go on slowly.
+
+Rays walk two trees, one of things and one of the triangles in each, in a single loop. A node holds four boxes
+of 48 bytes in all, and the nearest is next (`src/scene/bounce/tree.rs`). Things that are long or large, such as a
+street that is one model, are in the upper tree with several of their branches, so that rays do not enter all of it.
 
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
@@ -159,7 +193,10 @@ What it costs at 1920 × 1080 on a Radeon 740M (best of rounds taken in turns):
 | The yard of the Foundry at night | 2.2 ms | 6.8 → 8.7 ms | 13.4 → 17.6 ms |
 | A wood with grass | 3.7 ms | 13.2 → 16.4 ms | 31.5 → 38.0 ms |
 
-The first column is with probes that are still learning. Once nothing changes any more they rest.
+The first column is with probes that are still learning. Once nothing changes any more they rest. These numbers are
+from before rays walked both trees in one loop with four boxes at a time. That took the light itself in a street of
+2.8 million triangles, which never rests while the eye moves, from 12.4 to 6.5 ms, at 960 × 540 in the yard of the
+Foundry from 3.2 to 2.5 and in a wood from 3.3 to 2.2.
 
 | | What it is | What it leaves out |
 |---|---|---|
@@ -319,6 +356,8 @@ many registers the busiest place of the shader needs, as that says how many pixe
 - What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
   draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
 - Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
+- Maps that a material does not have, such as those of roughness or light of its own, are not read. That is about
+  0.3 ms of 14 in a street where most have none.
 
 `RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
 VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
@@ -390,13 +429,16 @@ Three maps of 2,048 texels hold the shadows of the sun: up to a tenth, a third a
 (`src/scene/keep.rs`), as in the cached shadow maps of Unreal and of Unity's HDRP. The world, ground, plants and
 models with `Placed::still` count as still.
 
-- The middle map without what moves is kept in a texture of its own. Each frame puts it together again only
+- The middle map without what moves is kept in a texture of its own, as is the nearest. Each frame puts it together again only
   where something moved in this frame or the last one, and draws what moves on top.
 - When the eye moves on, what a map holds moves along by whole texels, and only the strips that come in are
   drawn. When something comes, goes or moves that stood still, only the places around it are.
 - Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
   by less than a texel in eight frames. The far map shows them at rest.
-- The nearest map is drawn anew in every frame.
+- The nearest map is kept in the same way where still models of 50,000 triangles or more are in it. With fewer it
+  takes less time to draw all of it. Plants near the eye are drawn in each frame, as one sees them sway. Still
+  models are drawn with more detail from close by, so while the eye moves on, a sixteenth of the map is drawn again
+  in each frame.
 - Without light of the sun, as when it is off or below the horizon, there are no maps at all. Those that are kept
   stay for when it comes back. In [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at night they
   took 5.1 of 39.2 ms.
@@ -410,6 +452,12 @@ differed by up to 7 %:
 |---|---|---|
 | Foundry at night | 0.95 to 1.0 ms | 0.17 ms |
 | Wood | 1.8 to 1.9 ms | 0.29 ms |
+
+| Nearest map | Drawn anew | Kept |
+|---|---|---|
+| Bistro by day, standing | 4.1 ms | below 0.05 ms |
+| Bistro by day, walking and looking around | 2.8 ms | 0.5 ms |
+| Foundry by day, standing | 1.1 ms | 0.7 ms |
 
 `tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
 renderer that has just started: at most 0.05 % of their pixels may differ.
@@ -639,6 +687,62 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
 steps between surfaces stay when dark parts come up by two stops.
 
+## A lens and its shutter
+
+`Post::focus` is where the lens of a camera is sharp. A `Focus` has a distance, a stop as on real lenses, such as
+2.8, and a number of blades for the shape that spots of light get. What is out of focus becomes as large as with
+the lens that shows as much on full frame film.
+
+- What lies before the focus and what lies behind it are gathered on their own at half the size and joined at the
+  full one ([Jimenez 2014](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)).
+  So what is blurred behind something sharp does not spill over it, and what is blurred before it does.
+- A disc is never wider than 8 % of the height of the picture.
+- With `Smoothing::Temporal` it comes before pictures add up, at the size that the scene is drawn with. Adding up then
+  smooths the edges of what is sharp before something blurred. With four samples it comes after they are joined.
+- Glass and particles are blurred like what is behind them, as they have no depth.
+
+`Post::shutter` says for how much of the time between two pictures the shutter is open. What moves in it is smeared
+along its way, whether it moves itself or the camera does.
+
+- Each pixel is looked at in ten moments. What passes in front of it counts for as much of the time as it takes to
+  pass, then what the pixel belongs to, then what lies behind that. How far to look says the longest way nearby
+  ([McGuire et al. 2012](https://casual-effects.com/research/McGuire2012Blur/McGuire12Blur.pdf)).
+- Ways are straight and at most 3 % of the height of the picture to each side. Something that turns fast has an
+  edge that is a bit off.
+- Only `Smoothing::Temporal` knows how things move. With four samples a shutter does nothing.
+
+`tests/scene/focus.rs` and `tests/scene/shutter.rs` compare with the truth: the average of many pictures, from
+points all over the opening of the lens or from many moments. This is how far pictures are off there, of 255:
+
+| | Without | With |
+|---|---|---|
+| Lens at f/2.8, round and with blades | 7.1 | 2.8, 2.7 |
+| Lens at f/1.4, round and with blades | 10.4 | 4.2, 4.1 |
+| A ball passes | 2.9 | 1.2 |
+| A pointer turns | 4.1 | 1.1 |
+| The camera turns | 3.1 | 1.5 |
+| Ball and camera | 5.0 | 1.7 |
+
+What they take in [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at 1920 × 1080 on a Radeon
+740M, all pixels drawn, two rounds each while another game used the card as well:
+
+| | |
+|---|---|
+| A lens at f/1.4 focused at 4 m and then at 25 m | 2.7 and 3.0 ms |
+| A camera that turns by 126° in a second, shutter open for half of the time | 2.9 and 3.3 ms |
+
+Where everything around a pixel goes the same way, within 15 % of its length, one look at each moment is enough. A
+camera that turns took 4.8 ms before that. Nothing is looked at where nothing moves or everything is sharp.
+
+## Colours of the finished picture
+
+`Post::grade` bends colours after exposure: warmer or colder as the light of another lamp would
+(`Grade::warmth`, `Grade::tint`), and other factors for dark, middle and bright parts. Then comes a table with a new
+colour for each, if `SceneRenderer::set_lookup` has one. `Lookup::from_cube` reads the `.cube` files of programs for
+colours, made for pictures as a screen shows them. A colour between those of the table is mixed from the four around
+it, so greys stay grey. `Post::grain` puts grain over it that is new in each picture, and `Post::fringe` moves red
+and blue apart towards the corners. All of it happens in the last pass.
+
 ## Water
 
 `Frame::waters` has the sea, lakes and rivers. A `Water` has a shape, waves, a colour of its own when it is
@@ -776,6 +880,12 @@ Graphics cards read pictures that are compressed in blocks of 4 × 4 pixels as f
 the memory. `SceneRenderer::compress_pictures` gives the renderer a folder for them (`picture_blocks::Store`). Games and
 Studio use `.broadsword/pictures` in the project, or the cache folder of the user where the project is read-only.
 
+The folder also has what a start would otherwise make anew from a picture, under a name that sums the file it comes
+from and, for a sky, the shader: the blurred cubes that a sky picture lights the scene with (17 MB at 512 texels a side)
+and the levels of decal pictures. With all of it there, neither file is unpacked. A damaged file is made again. Who
+changes how these are made has to raise `MADE` in `surroundings.rs` or `decals.rs`; the shader of the sky counts by
+itself.
+
 | Picture | Kept as |
 |---|---|
 | Colours, also with holes, and glow | BC7 |
@@ -846,6 +956,13 @@ The Bistro street at 1920 × 1080 with `high`, on a Radeon 740M:
 
 Pictures that stand alone, as in tests and in Studio, have all sizes. So have those of ground, decals, particles and
 materials of nodes, and those that are not compressed yet.
+
+### Packed models
+
+glTF files may have their vertices, triangles and movements packed with `EXT_meshopt_compression` or
+`KHR_meshopt_compression`, as `gltfpack` writes them, with all filters, and as small numbers with
+`KHR_mesh_quantization`. They are unpacked while the file is read, 350 MB a second on one core. `KHR_draco_mesh_compression` is
+not read, and a file that needs it says so.
 
 ### KTX2 files
 

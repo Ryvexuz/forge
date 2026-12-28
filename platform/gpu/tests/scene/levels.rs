@@ -167,3 +167,60 @@ fn what_bends_keeps_the_rings_that_it_bends_at() {
         );
     }
 }
+
+/// Sheets all over in a ball, each a piece of its own that is seen from both sides.
+fn leafy(count: u32, long: f32, wide: f32) -> Mesh {
+    let mut mesh = Mesh::default();
+    let luck = |i: u32, k: u32| {
+        (((i * 4 + k) as f32 * 0.618_034 + (k * i % 97) as f32 * 0.37) % 1.0) * 2.0 - 1.0
+    };
+    for i in 0..count {
+        let way = unit([luck(i, 0), luck(i, 1), luck(i, 2) + 0.01]);
+        let middle = way.map(|v| v * (0.5 + 0.5 * luck(i, 3).abs()));
+        let along = unit([way[1], -way[0], 0.3]);
+        let side = [way[2], 0.2, -way[0]];
+        let first = mesh.vertices.len() as u32;
+        for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            let at = std::array::from_fn(|k| middle[k] + along[k] * a * long + side[k] * b * wide);
+            mesh.vertices.push(Vertex::new(at, way));
+        }
+        mesh.indices
+            .extend([0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0].map(|k| first + k));
+    }
+    mesh
+}
+
+#[test]
+fn leaves_do_not_vanish_one_by_one() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    // Leaves as pictures, and needles of which there are so many that the model is cut into pieces.
+    for (count, long, wide) in [(400, 0.12, 0.08), (10_000, 0.05, 0.01)] {
+        let model = File::new(
+            &leafy(count, long, wide),
+            &factors([0.2, 0.5, 0.1], 0.0, 0.8),
+        )
+        .read();
+        let id = scene.renderer_mut().add_model(&model).unwrap();
+        let placed = [Placed::new(id, HERE)];
+        for away in [6.0, 20.0, 60.0] {
+            let mut cover = |quality| {
+                scene.renderer_mut().set_quality(Quality {
+                    models: quality,
+                    ..Quality::HIGH
+                });
+                let frame = Frame {
+                    models: &placed,
+                    backdrop: gpu::scene::Backdrop::Clear,
+                    ..Frame::new(from(away), sunny(unit([0.4, 0.6, 1.0]), 3.0))
+                };
+                let image = scene.capture(&frame, 256, 256).expect("capture");
+                let pixels = image.rgba.as_chunks::<4>().0.iter();
+                pixels.map(|p| f32::from(p[3]) / 255.0).sum::<f32>()
+            };
+            let [all, less] = [0, 100].map(&mut cover);
+            println!("{count} leaves cover {less} of {all} pixels {away} m away");
+            assert!(all > 1.0 && (0.75..1.1).contains(&(less / all)));
+        }
+    }
+}
