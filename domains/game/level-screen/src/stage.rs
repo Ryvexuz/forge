@@ -77,6 +77,7 @@ struct Level {
     /// The pictures of its layers, as far as they are read.
     pictures: Vec<Option<FileBytes>>,
     sky: Option<FileBytes>,
+    colors: Option<FileBytes>,
     /// The state of the pictures of particles.
     pictured: u64,
     /// The state of the decals and their pictures.
@@ -416,21 +417,29 @@ impl Stage {
         }
 
         let sky = session.sky();
-        let known = old.as_ref().map(|old| old.sky.as_ref());
-        let same = known.is_some_and(|known| match (known, sky) {
-            (Some(a), Some(b)) => a.is(b),
-            (None, None) => true,
-            _ => false,
-        });
-        if !same {
+        let same = |known: Option<Option<&FileBytes>>, now: Option<&FileBytes>| {
+            known.is_some_and(|known| match (known, now) {
+                (Some(a), Some(b)) => a.is(b),
+                (None, None) => true,
+                _ => false,
+            })
+        };
+        if !same(old.as_ref().map(|old| old.sky.as_ref()), sky) {
             let done = self.show.set_sky(sky, &mut self.renderer);
             self.problems
                 .extend(done.err().map(|error| format!("The sky: {error}")));
+        }
+        let colors = session.colors();
+        if !same(old.as_ref().map(|old| old.colors.as_ref()), colors) {
+            let done = self.show.set_colors(colors, &mut self.renderer);
+            self.problems
+                .extend(done.err().map(|error| format!("The color table: {error}")));
         }
         self.level = Some(Level {
             terrain,
             pictures,
             sky: sky.cloned(),
+            colors: colors.cloned(),
             pictured,
             hanging,
             wearing,

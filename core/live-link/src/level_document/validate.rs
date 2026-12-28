@@ -7,13 +7,13 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 
 use super::{
-    Animation, AssetKind, Body, BreakPattern, Breakable, Collider, ComponentKind, Components,
-    Content, Held, LevelDocument, LightKind, MAX_AUTHORED_ENTITY_ID, MAX_BREAK_AGAIN,
-    MAX_BREAK_PIECES, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
-    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES, MAX_PARENT_DEPTH,
-    MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS, MIN_CELL,
-    MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance, ReverbShape, Shape,
-    Terrain, Value, WorldSettings, moving, prefab_child_id,
+    Animation, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
+    Components, Content, Finish, Held, LevelDocument, LightKind, MAX_AUTHORED_ENTITY_ID,
+    MAX_BREAK_AGAIN, MAX_BREAK_PIECES, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
+    MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES,
+    MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS,
+    MIN_CELL, MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance,
+    ReverbShape, Shape, Terrain, Value, WorldSettings, moving, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -287,7 +287,10 @@ impl LevelDocument {
             return Err(range("mirrors is a share from 0 to 1"));
         }
         if let Some(air) = &world.sky.air {
-            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above, air.stars])?;
+            at_least_zero(
+                "air",
+                &[air.dust, air.density, air.clouds, air.above, air.stars],
+            )?;
             if air.dust > 100.0 || air.density > 100.0 {
                 return Err(range(
                     "dust and air are at most 100 times those of a clear day",
@@ -335,6 +338,25 @@ impl LevelDocument {
             return Err(range(
                 "a look goes from -16 to 0 stops down and from 0 to 16 up",
             ));
+        }
+        let mut finish = world.finish;
+        for (name, value, [least, most]) in finish.numbers() {
+            if !(least..=most).contains(value) {
+                return Err(range(format!(
+                    "the {name} of a finish is from {least} to {most}"
+                )));
+            }
+        }
+        for (name, color) in finish.colors() {
+            if !(color.iter()).all(|part| (0.0..=Finish::MOST_COLOR).contains(part)) {
+                let most = Finish::MOST_COLOR;
+                return Err(range(format!(
+                    "the {name} parts of a finish have a colour from 0 to {most}"
+                )));
+            }
+        }
+        if let Some(table) = &world.color_table {
+            self.check_asset("the finish", table, AssetKind::ColorTable)?;
         }
         if let Some(mist) = &world.mist {
             at_least_zero("mist colour", &mist.color)?;
@@ -467,6 +489,21 @@ impl LevelDocument {
             if camera.fov >= 180.0 || camera.near >= camera.far {
                 return Err(range(format!(
                     "{at} camera needs a field of view below 180 and near < far"
+                )));
+            }
+            if camera
+                .focus
+                .is_some_and(|focus| !(focus > 0.0 && focus.is_finite()))
+            {
+                return Err(range(format!("{at} camera focuses at a distance above 0")));
+            }
+            if !(Camera::STOPS.contains(&camera.stop) && Camera::BLADES.contains(&camera.blades)) {
+                let ([least, most], blades) = (
+                    [Camera::STOPS.start(), Camera::STOPS.end()],
+                    Camera::BLADES.end(),
+                );
+                return Err(range(format!(
+                    "{at} camera has a stop from {least} to {most} and at most {blades} blades"
                 )));
             }
         }

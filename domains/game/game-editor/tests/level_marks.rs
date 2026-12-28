@@ -188,6 +188,7 @@ fn things() -> LevelEditor {
                 near: 0.5,
                 far: 30.0,
                 active: true,
+                ..Camera::default()
             });
         }),
         sound(6.0),

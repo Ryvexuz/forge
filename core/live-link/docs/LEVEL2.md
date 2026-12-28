@@ -65,9 +65,9 @@ and leaves the rest of the text as it is. The level editor does the same by itse
 
 | Block | Lines |
 |---|---|
-| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sky-air`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
+| `world` | `size`, `gravity`, `wind`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sky-air`, `bounce`, `mirrors`, `sun`, `fog`, `mist`, `look`, `finish`, `parts`, `layer`, `remember`, `navigation`, `nav-area`, `property` |
 | `terrain` | `size`, `height-scale`, `surface`, `file`, `stamp`, `heights`, `row`, `layer`, `plant`, `mix`, `mix-row` |
-| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `font`, `ground`, `data` |
+| `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `sound-bank`, `script`, `animation`, `effect`, `decal`, `material`, `mind`, `sequence`, `screen`, `color-table`, `font`, `ground`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below. `parent-joint "NAME"` puts a child [on a joint](#on-a-joint) |
 | `entity` | also `always` and `layer NAME`, see [Parts and layers](#parts-and-layers) |
@@ -95,7 +95,7 @@ decal ASSET [size S] [picture N] [tint R G B OPACITY]
 sound ASSET [event "NAME"] [volume V] [pitch P] [range METRES] [loop] [autoplay]
 reverb sphere RADIUS [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
 reverb box X Y Z [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
-camera [fov DEGREES] [near METRES] [far METRES] [active]
+camera [fov DEGREES] [near METRES] [far METRES] [focus METRES] [stop F] [blades N] [active]
 walker speed S [acceleration A] [priority N] [size NAME]
 nav-link end X Y Z [one-way] [area NAME] [cost N]
 nav-volume box X Y Z (area NAME | blocked)
@@ -129,7 +129,7 @@ property NAME TYPE VALUE
 | `decal` | A mark on everything below: it points along -Y, and the top of its picture along -Z. `size` and `tint` are factors, 1 without the word. `picture` is which one of a file with several, counted from 0 |
 | `sound` | A sound, an event of a bank, or a bank with `event`. Without `range` it is as loud everywhere. It waits for a script unless it says `autoplay` |
 | `reverb` | How a room sounds around whoever is in it. 2 seconds, `damping` 0.35, `wet` 0.35, `send` 0.5, `fade` 2 metres, `priority` 0 |
-| `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. The level starts with the `active` one, or else the first |
+| `camera` | Looks along -Z. `fov` is upright, 60 degrees; `near` 0.1 and `far` 1000. With `focus` things are sharp at that distance and blurred before and behind it as by the lens of a camera for full frame film: `stop`, 2.8 if nothing is said, says how wide it is open, from 0.7 for very much blur to 64 for none, and `blades` how many edges spots of light then have, which are round without it. The level starts with the `active` one, or else the first |
 | `walker`, `nav-link`, `nav-volume` | See [Navigation](#navigation) |
 | `joint`, `vehicle`, `wheel`, `ragdoll` | See [Joints](#joints), [Vehicles](#vehicles) and [Ragdolls](#ragdolls) |
 | `mind` | A tree of what a character does and when, from a [`.bsmind` file](../../../platform/minds/docs/MINDS.md) |
@@ -149,6 +149,7 @@ sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
 look CURVE [adapt SHARE] [stops DOWN UP] [even DARK BRIGHT]
+finish [colors ASSET] [exposure E] [saturation S] [contrast C] [bloom B] [vignette V] [warmth W] [tint T] [table SHARE] [grain G] [fringe F] [shutter S] [dark R G B] [middle R G B] [bright R G B]
 parts CELL [reach METRES] [far METRES] [memory MIB]
 layer NAME [off]
 navigation [NAME] radius R height H climb C slope DEGREES [cell S]
@@ -563,9 +564,23 @@ without the line, shows things in plain light in exactly their colours, and `fil
 `adapt` the exposure follows the picture, as eyes get used to the dark: the share says how far, so at 0.6
 a night is still darker than a day, and `stops` how far down and up it may go, -3 and 2 if nothing is
 said. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
-that shadows show what is in them and bright windows what is behind them. What a script does with
-`screen.finish` comes on top.
-[How it works and what it costs](../../../platform/gpu/README.md#exposure).
+that shadows show what is in them and bright windows what is behind them. [How it works and what it costs](../../../platform/gpu/README.md#exposure).
+
+`finish` says what is done to the whole picture at the end. A script changes the same with `world.picture`,
+for a while or for good. All are as here if nothing is said:
+
+| Word | Says |
+|---|---|
+| `exposure` 1, `saturation` 1, `contrast` 1 | What light, the strength of colours and the way from dark to bright are multiplied by |
+| `bloom` 0.05 | How much of bright light spills over what is beside it, up to 1 |
+| `vignette` 0 | How much darker corners are, up to 1 |
+| `warmth` 0, `tint` 0 | From -1 for cold and green light to 1 for warm and pink |
+| `dark`, `middle`, `bright` 1 1 1 | The colours that dark parts, those in the middle and bright ones are multiplied by, up to 8 |
+| `colors` | A `color-table` from a program for colours, a `.cube` file for pictures as a screen shows them (sRGB). It has a new colour for each |
+| `table` 1 | How far colours go to those in the table |
+| `grain` 0 | Grain as on film, up to 1 |
+| `fringe` 0 | How far red and blue come apart towards the corners, up to 1 |
+| `shutter` 0 | For what share of the time between two pictures the shutter is open. What moves in it is blurred: 0.5 looks like most films. Only with `temporal` smoothing |
 
 ## Ground
 

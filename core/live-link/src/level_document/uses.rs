@@ -10,6 +10,7 @@ impl LevelDocument {
     pub fn used_assets(&self) -> BTreeSet<&str> {
         let mut out = BTreeSet::new();
         out.extend(self.world.sky.texture.as_deref());
+        out.extend(self.world.color_table.as_deref());
         in_values(&self.world.properties, &mut out);
         for layer in self.terrain.iter().flat_map(|ground| &ground.layers) {
             out.extend(layer.texture.as_deref());

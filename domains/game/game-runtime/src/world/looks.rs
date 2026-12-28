@@ -7,12 +7,22 @@ use gpu::scene::{Quality, SceneRenderer, Smoothing};
 /// Half of the time that a picture has at 60 Hz, so that the other half of the GPU stays free.
 pub(super) const GPU_MS: f64 = 8.0;
 
+/// What a player says about blur. Where they say nothing, the quality does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Blurs {
+    /// Of what moves.
+    pub motion: Option<bool>,
+    /// Of what a camera is not focused at.
+    pub focus: Option<bool>,
+}
+
 /// What a player says about the picture when starting a game. The menus of the game can change it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Looks {
     pub quality: Option<Quality>,
     /// Otherwise the quality says it.
     pub smoothing: Option<Smoothing>,
+    pub blurs: Blurs,
     /// See [`super::Game::gpu_ms`]. The inner `None` is no limit.
     pub gpu_ms: Option<Option<f64>>,
     /// Shows in a corner what the game costs.

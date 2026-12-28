@@ -1,7 +1,8 @@
 //! Pausing, slow motion, the end of the program, and what a player has in front of them.
 
-use game_runtime::world::{Finishing, Game, STEP, rehearse, smoke};
+use game_runtime::world::{Game, STEP, rehearse, smoke};
 use game_script::{GameHost as _, LogLevel};
+use live_link::level_document::Finish;
 use window_input::desktop::DesktopEvent;
 use window_input::gamepad::GamepadModel;
 
@@ -266,6 +267,51 @@ fn the_pointer_reaches_into_the_level_and_the_device_is_known() {
     assert_eq!(printed(&mut game).last().unwrap(), "keyboard E e nintendo");
 }
 
+/// What a script does not say is as the level has it, also what it goes back to.
+#[test]
+fn a_level_says_how_its_picture_is_finished() {
+    let folder = Folder::new("time-finish");
+    folder.write("fade.luau", b"function start() world.picture({ exposure = 0 }, 0) end\nfunction on_event() world.picture() end");
+    folder.write(
+        "dusk.cube",
+        b"LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+    );
+    let world = "world\n  finish colors dusk exposure 2 grain 0.25 shutter 0.5 dark 1 1 1.5\n\
+                 entity 1 \"Hall\"\n  script fade\n";
+    let level = folder.level(
+        "finish",
+        &[("fade", "fade.luau"), ("dusk", "dusk.cube")],
+        world,
+    );
+    let mut game = start(&level);
+    let own = Finish {
+        exposure: 2.0,
+        grain: 0.25,
+        shutter: 0.5,
+        dark: [1.0, 1.0, 1.5],
+        ..Finish::default()
+    };
+    wait(&mut game, 2);
+    let dark = Finish {
+        exposure: 0.0,
+        ..own
+    };
+    assert_eq!(game.picture().finish, dark);
+    let event = game_script::Event {
+        name: "back".to_owned(),
+        data: None,
+        sender: None,
+        everywhere: false,
+    };
+    game.send_event(None, event);
+    wait(&mut game, 2);
+    assert_eq!(game.picture().finish, own);
+    // The renderer takes the table.
+    let mut capture = gpu::scene::SceneCapture::new().unwrap();
+    let mut show = game_runtime::world::Show::default();
+    show.sync(&game, capture.renderer_mut()).unwrap();
+}
+
 #[test]
 fn a_script_finishes_the_picture() {
     let script = r#"
@@ -273,14 +319,14 @@ fn a_script_finishes_the_picture() {
         function on_event() world.picture() end
     "#;
     let (_folder, mut game) = game("time-picture", script);
-    assert_eq!(game.picture().finishing, Finishing::default());
+    assert_eq!(game.picture().finish, Finish::default());
     wait(&mut game, 15);
-    let half = game.picture().finishing;
+    let half = game.picture().finish;
     assert!((half.exposure - 2.0).abs() < 0.05, "{half:?}");
     assert!((half.saturation - 0.5).abs() < 0.05, "{half:?}");
     assert_eq!(half.contrast, 1.0);
     wait(&mut game, 20);
-    assert_eq!(game.picture().finishing.exposure, 3.0);
+    assert_eq!(game.picture().finish.exposure, 3.0);
     game.send_event(
         None,
         game_script::Event {
@@ -291,5 +337,5 @@ fn a_script_finishes_the_picture() {
         },
     );
     wait(&mut game, 2);
-    assert_eq!(game.picture().finishing, Finishing::default());
+    assert_eq!(game.picture().finish, Finish::default());
 }

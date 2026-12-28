@@ -959,6 +959,7 @@ fn a_cutscene_looks_as_it_does_in_the_game() {
                 near: 0.1,
                 far: 500.0,
                 active: false,
+                ..Camera::default()
             }),
             ..Components::default()
         };

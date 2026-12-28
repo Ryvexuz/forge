@@ -424,7 +424,7 @@ pub fn file_icon(kind: AssetKind) -> Icon {
         AssetKind::Script => Icon::Script,
         AssetKind::Animation => Icon::Curve,
         AssetKind::Effect => Icon::Sparks,
-        AssetKind::Decal => Icon::Image,
+        AssetKind::Decal | AssetKind::ColorTable => Icon::Image,
         AssetKind::Material => Icon::Material,
         AssetKind::Mind => Icon::Tree,
         AssetKind::Sequence => Icon::Camera,
@@ -1390,6 +1390,52 @@ fn camera(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     work.number(rows, "Sees to", size(), None, |c| {
         Some(&mut c.camera.as_mut()?.far)
     });
+    work.choice(
+        rows,
+        "Is sharp",
+        &["Everywhere", "At a distance"],
+        |c| usize::from(c.camera.is_some_and(|camera| camera.focus.is_some())),
+        |c, to| {
+            if let Some(camera) = &mut c.camera {
+                camera.focus = (to == 1).then_some(3.0);
+            }
+        },
+    );
+    // These are only there if all of them have a distance.
+    work.number(rows, "Sharp at", size(), None, |c| {
+        c.camera.as_mut()?.focus.as_mut()
+    });
+    if work
+        .parts
+        .iter()
+        .all(|c| c.camera.is_some_and(|camera| camera.focus.is_some()))
+    {
+        let [least, most] =
+            [Camera::STOPS.start(), Camera::STOPS.end()].map(|stop| f64::from(*stop));
+        let stops = NumberSpec::default().range(least, most).speed(0.02);
+        work.number(
+            rows,
+            "Stop f/",
+            stops,
+            Some(Camera::USUAL.stop.into()),
+            |c| Some(&mut c.camera.as_mut()?.stop),
+        );
+        let edges = NumberSpec::default().decimals(0, 0).speed(0.1);
+        let edges = edges.range(0.0, f64::from(*Camera::BLADES.end()));
+        let before = work.read(
+            &mut |c: &mut Components| Some(&mut c.camera.as_mut()?.blades),
+            |blades| f64::from(*blades),
+        );
+        let mut after = before.clone();
+        let edit = rows.number("Edges of spots", &mut after, edges, Some(0.0));
+        work.apply("Edges of spots", edit, |at, parts| {
+            if after[at] != before[at]
+                && let Some(camera) = &mut parts.camera
+            {
+                camera.blades = after[at].round() as u32;
+            }
+        });
+    }
     work.toggle(rows, "Used at start", |c| {
         Some(&mut c.camera.as_mut()?.active)
     });
@@ -1561,9 +1607,4 @@ pub fn lamp() -> Light {
     }
 }
 
-pub const CAMERA: Camera = Camera {
-    fov: 60.0,
-    near: 0.1,
-    far: 1000.0,
-    active: false,
-};
+pub const CAMERA: Camera = Camera::USUAL;

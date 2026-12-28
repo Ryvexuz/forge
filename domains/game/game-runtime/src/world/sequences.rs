@@ -853,14 +853,10 @@ impl World {
     /// What a value was that a cutscene can change. `None` for one that can only be given back.
     fn value_of(&self, who: EntityId, name: &str) -> Option<Vec<f32>> {
         let entity = self.entities.get(who)?;
-        let parts = &entity.components;
-        match name {
-            "camera.fov" => Some(vec![parts.camera.as_ref()?.fov]),
-            _ => match entity.properties.get(name.strip_prefix(PROPERTY)?)? {
-                ScriptValue::Number(number) => Some(vec![*number as f32]),
-                ScriptValue::Vec3(all) => Some(all.to_vec()),
-                _ => None,
-            },
+        match entity.properties.get(name.strip_prefix(PROPERTY)?)? {
+            ScriptValue::Number(number) => Some(vec![*number as f32]),
+            ScriptValue::Vec3(all) => Some(all.to_vec()),
+            _ => None,
         }
     }
 
@@ -913,18 +909,10 @@ impl World {
             };
             return self.set_property(who, key, Some(value));
         }
-        let Some(entity) = self.entities.get_mut(who) else {
-            return Ok(());
-        };
-        let camera = entity.components.camera.as_mut();
-        match name {
-            "camera.fov" => {
-                let camera = camera.ok_or_else(|| format!("`{}` has no camera", entity.name))?;
-                camera.fov = one()?.clamp(1.0, 179.0);
-            }
-            _ => return Err(format!("there is no value `{name}`")),
+        match self.entities.get(who) {
+            Some(_) => Err(format!("there is no value `{name}`")),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Ends the cutscene of an entity. With `whole` it is as if it had played to its end.

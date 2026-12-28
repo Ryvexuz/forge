@@ -471,22 +471,18 @@ impl Work<'_> {
             };
             part.values.iter().filter(move |(name, _)| known(name))
         };
-        let fov = part.values.iter().find(|(name, _)| *name == "camera.fov");
-        if fov.is_none() && looks().next().is_none() {
+        if looks().next().is_none() {
             return;
         }
-        let (dress, own_light, camera) = self.in_level(|editor| {
-            let light = editor.light(id);
+        let (dress, own_light) = self.in_level(|editor| {
+            let (light, camera) = (editor.light(id), editor.camera(id));
             let values = looks().map(|(name, value)| (*name, value.as_slice()));
-            let dress = SceneDress::new(light, editor.effect(id), values);
-            (dress, light.cloned(), editor.camera(id).cloned())
+            let dress = SceneDress::new(light, editor.effect(id), camera, values);
+            (dress, light.cloned())
         });
         let acted = act.objects.entry(id).or_default();
-        if let (Some(mut camera), Some(&[fov])) = (camera, fov.map(|(_, value)| value.as_slice())) {
-            camera.fov = fov.clamp(1.0, 179.0);
-            acted.camera = Some(camera);
-        }
-        if looks().next().is_none() {
+        acted.camera = dress.camera;
+        if looks().all(|(name, _)| name.starts_with("camera.")) {
             return;
         }
         acted.look = Some(Look {

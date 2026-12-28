@@ -9,7 +9,7 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use live_link::level_document::{
-    Body, Camera, Collider, Fog, Light, LightKind, Look, Mist, Sky, Sun,
+    Body, Camera, Collider, Finish, Fog, Light, LightKind, Look, Mist, Sky, Sun,
 };
 use vfx::Running;
 
@@ -22,7 +22,7 @@ use super::materials::ShownDress;
 use super::models::{Rows, ShownPose};
 use super::pools::ShownWater;
 use super::state::{STEP, World, forward};
-use gpu::scene::{Paint, Press};
+use gpu::scene::{Focus, Paint, Press};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -33,6 +33,8 @@ pub struct View {
     pub fov_y: f32,
     pub near: f32,
     pub far: f32,
+    /// Where it is sharp. Without it that is everywhere.
+    pub focus: Option<Focus>,
 }
 
 /// What a picture is seen through. Where it is something else than for the picture before, there is a cut
@@ -101,28 +103,6 @@ pub struct ShownLight {
     pub shadows: bool,
 }
 
-/// What is done to a picture at the end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Finishing {
-    pub exposure: f32,
-    pub saturation: f32,
-    pub contrast: f32,
-    pub bloom: f32,
-    pub vignette: f32,
-}
-
-impl Default for Finishing {
-    fn default() -> Self {
-        Self {
-            exposure: 1.0,
-            saturation: 1.0,
-            contrast: 1.0,
-            bloom: 0.05,
-            vignette: 0.0,
-        }
-    }
-}
-
 /// A particle effect at the moment of the picture.
 #[derive(Clone, Copy, Debug)]
 pub struct ShownEffect<'a> {
@@ -157,7 +137,7 @@ pub struct Picture<'a> {
     /// What wheels and feet leave behind.
     pub tracks: Vec<ShownTrack<'a>>,
     pub waters: Vec<ShownWater>,
-    pub finishing: Finishing,
+    pub finish: Finish,
     /// What pushes over the grass it stands on.
     pub presses: Vec<Press>,
 }
@@ -171,6 +151,7 @@ pub fn looking(at: Transform) -> View {
         fov_y: 1.0,
         near: 0.1,
         far: 1000.0,
+        focus: None,
     }
 }
 
@@ -180,8 +161,28 @@ pub fn seen_by(camera: &Camera, at: Transform) -> View {
         fov_y: camera.fov.to_radians(),
         near: camera.near,
         far: camera.far,
+        focus: camera.focus.map(|distance| Focus {
+            distance,
+            stop: camera.stop,
+            blades: camera.blades,
+        }),
         ..looking(at)
     }
+}
+
+/// A lens on the way from one to another. One that has everything sharp is as good as closed.
+fn refocused(from: Option<Focus>, to: Option<Focus>, part: f32) -> Option<Focus> {
+    let known = from.or(to)?;
+    let [a, b] = [from, to].map(|focus| focus.unwrap_or(known));
+    let between = |a: f32, b: f32| 1.0 / (1.0 / a + (1.0 / b - 1.0 / a) * part);
+    // How much is blurred goes by how wide the lens is open.
+    let open = |focus: Option<Focus>| focus.map_or(0.0, |focus| 1.0 / focus.stop);
+    let open = open(from) + (open(to) - open(from)) * part;
+    (open > 0.0).then(|| Focus {
+        distance: between(a.distance, b.distance),
+        stop: 1.0 / open,
+        blades: if part < 0.5 { a.blades } else { b.blades },
+    })
 }
 
 impl View {
@@ -198,6 +199,7 @@ impl View {
             fov_y: between(self.fov_y, to.fov_y),
             near: between(self.near, to.near),
             far: between(self.far, to.far),
+            focus: refocused(self.focus, to.focus, part),
             ..looking(at)
         }
     }
@@ -314,15 +316,18 @@ impl World {
     /// faces, with the lens of `usual`.
     fn view_of(&self, id: EntityId, part: f32, usual: &View) -> Option<View> {
         let entities = &self.entities;
-        let parts = entities.subtree(id).into_iter();
-        let mut parts = parts.filter_map(|id| entities.get(id));
-        let camera = parts.find_map(|thing| Some((thing, thing.components.camera.as_ref()?)));
+        let mut parts = entities.subtree(id).into_iter();
+        let camera = parts.find_map(|id| {
+            let thing = entities.get(id)?;
+            Some((id, thing, thing.components.camera.as_ref()?))
+        });
         Some(match camera {
-            Some((thing, camera)) => seen_by(camera, thing.drawn(part)),
+            Some((id, thing, camera)) => seen_by(&self.camera_now(id, camera), thing.drawn(part)),
             None => View {
                 fov_y: usual.fov_y,
                 near: usual.near,
                 far: usual.far,
+                focus: usual.focus,
                 ..looking(entities.get(id)?.drawn(part))
             },
         })
@@ -335,7 +340,7 @@ impl World {
             if let Some(camera) = &thing.components.camera
                 && view.is_none_or(|(active, _)| camera.active && !active)
             {
-                let seen = seen_by(camera, thing.drawn(part));
+                let seen = seen_by(&self.camera_now(id, camera), thing.drawn(part));
                 view = Some((camera.active, (seen, Some(id))));
             }
         }
@@ -468,7 +473,7 @@ impl Game {
             decals,
             tracks,
             waters: waters.collect(),
-            finishing: world.sight.now(),
+            finish: world.sight.now(settings.finish),
             presses: world.presses(part, view.eye),
         }
     }
@@ -505,6 +510,7 @@ fn overview([width, _, depth]: [f32; 3]) -> View {
         fov_y: 60_f32.to_radians(),
         near: 0.1,
         far,
+        focus: None,
     }
 }
 

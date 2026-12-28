@@ -1,16 +1,16 @@
 //! What the player here has in front of them: the picture, the pointer and the devices.
 
 use foundation::vec::Vec3;
-use game_script::{ControlName, Device, Finish, SightHost};
+use game_script::{ControlName, Device, SightHost};
+use live_link::level_document::Finish;
 
-use super::picture::Finishing;
 use super::state::{Moment, World, no_action};
 
-/// How the picture is finished, on the way from one look to another.
+/// How the picture is finished, on the way from one look to another. `None` is as the level has it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sight {
-    from: Finishing,
-    to: Finishing,
+    from: Option<Finish>,
+    to: Option<Finish>,
     /// Seconds since `from`, and until `to`.
     passed: f32,
     seconds: f32,
@@ -21,20 +21,13 @@ impl Sight {
         self.passed = (self.passed + seconds).min(self.seconds);
     }
 
-    pub fn now(&self) -> Finishing {
+    /// `usual` is that of the level.
+    pub fn now(&self, usual: Finish) -> Finish {
+        let to = self.to.unwrap_or(usual);
         if self.passed >= self.seconds {
-            return self.to;
+            return to;
         }
-        let part = self.passed / self.seconds;
-        let mix =
-            |of: fn(&Finishing) -> f32| of(&self.from) + (of(&self.to) - of(&self.from)) * part;
-        Finishing {
-            exposure: mix(|f| f.exposure),
-            saturation: mix(|f| f.saturation),
-            contrast: mix(|f| f.contrast),
-            bloom: mix(|f| f.bloom),
-            vignette: mix(|f| f.vignette),
-        }
+        (self.from.unwrap_or(usual)).mixed(to, self.passed / self.seconds)
     }
 }
 
@@ -84,18 +77,14 @@ impl SightHost for World {
         self.input.gamepad().map(|kind| kind.brand().as_str())
     }
 
-    fn finish(&mut self, finish: Option<Finish>, seconds: f32) {
-        let usual = Finishing::default();
-        let finish = finish.unwrap_or_default();
+    fn usual_finish(&self) -> Finish {
+        self.level.document.world.finish
+    }
+
+    fn finish(&mut self, finish: Finish, seconds: f32) {
         self.sight = Sight {
-            from: self.sight.now(),
-            to: Finishing {
-                exposure: finish.exposure.unwrap_or(usual.exposure),
-                saturation: finish.saturation.unwrap_or(usual.saturation),
-                contrast: finish.contrast.unwrap_or(usual.contrast),
-                bloom: finish.bloom.unwrap_or(usual.bloom),
-                vignette: finish.vignette.unwrap_or(usual.vignette),
-            },
+            from: Some(self.sight.now(self.usual_finish())),
+            to: Some(finish),
             passed: 0.0,
             seconds,
         };

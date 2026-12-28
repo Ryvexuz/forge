@@ -97,7 +97,7 @@ pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
 pub use laid::{LaidThing, PathInLevel, PathPreview, PathScene, ShownPaths};
 pub use languages::{LanguageChoice, Languages, WORDS_ENDING, WORDS_FOLDER};
 pub use look::{SCENE_MATERIAL, SceneDress, materials_named, scene_looks};
-pub use looks::{GpuTime, Looks, smoothing};
+pub use looks::{Blurs, GpuTime, Looks, smoothing};
 pub use materials::{GroundPicture, LaidMaterial, LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
@@ -108,7 +108,7 @@ pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
 pub use overlay::{Overlay, draw_paint};
 pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
 pub use picture::{
-    Finishing, Lens, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
+    Lens, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
 };
 pub use pools::ShownWater;
 pub use project::{LoadedLevel, Project, is_level};

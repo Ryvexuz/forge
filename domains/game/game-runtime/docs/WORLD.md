@@ -561,7 +561,7 @@ step is 1/60 s.
 | `listen` | Forgets all sounds until now, for `heard` |
 | `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
-| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors`, `mist`, `hiding`, and `large-pictures` for those of what is loaded from then on with more than 1024 pixels on a side |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors`, `mist`, `hiding`, `focus`, `shutter`, and `large-pictures` for those of what is loaded from then on with more than 1024 pixels on a side |
 | `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `pictures fitted` | Pictures of models only have the sizes that can be seen, as in a window, and take as little memory. `pictures whole`, as at first, keeps all sizes. Comes before the first picture |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |
@@ -663,6 +663,8 @@ of a game sets both, and so does the command line:
 |---|---|---|
 | `game.set_quality("medium")` | `--quality medium` | `low`, `medium`, `high` or `best`. `high` at first |
 | `game.set_smoothing("samples")` | `--smoothing samples` | `temporal` or `samples`, see [below](#smooth-edges). At first, and after `nil`, the quality says it |
+| `game.set_blur("motion", false)` | `--motion-blur off` | Whether what moves is blurred, where the level or a script asks for it. After `nil`, the quality says it |
+| `game.set_blur("focus", false)` | `--focus-blur off` | The same for what a camera is not focused at |
 | `game.set_gpu_time(12)` | `--gpu-time 12` | Milliseconds from 1 to 1000. 8 at first, which is half of the time at 60 Hz |
 | `game.set_gpu_time(nil)` | `--gpu-time unlimited` | Every picture has all its pixels |
 
@@ -680,6 +682,7 @@ have all of them.
 | Blades of grass that are drawn; models of plants get simpler that much nearer | 40 % | 70 % | all | all |
 | How far [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models) of models may stray, in pixels | 2.5 | 1.5 | 1 | 0.5 |
 | Longest side of a [picture](../../../../platform/gpu/README.md#ktx2-files) that is loaded from then on | 1024 | 2048 | any | any |
+| What moves, and what a camera is not focused at, is blurred if a level asks for it | – | yes | yes | yes |
 | A wave of Foundry on a Radeon 740M | 10.5 ms | 12.7 ms | 14.0 ms | 14.1 ms |
 
 That is the busiest moment of [Foundry](../examples/foundry) with 1920 × 1080 pixels and no limit. At `high`,

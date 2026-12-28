@@ -4,8 +4,8 @@
 use foundation::mat::DMat4;
 use foundation::transform::DTransform;
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Finishing, Picture, Rows, ShownLight, ShownModel, View as GameView};
-use live_link::level_document::{Light, WorldSettings};
+use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView};
+use live_link::level_document::{Finish, Light, WorldSettings};
 use viewport_tools::{Lens, View};
 
 use super::{LevelEditor, wide};
@@ -28,6 +28,7 @@ impl LevelEditor {
             fog,
             mist,
             look,
+            finish,
             wind,
             ..
         } = &self.level.world;
@@ -76,6 +77,7 @@ impl LevelEditor {
                 fov_y: fov_y as f32,
                 near: NEAR,
                 far: FAR,
+                focus: None,
             },
             lenses: Default::default(),
             sky,
@@ -91,7 +93,11 @@ impl LevelEditor {
             decals: Vec::new(),
             tracks: Vec::new(),
             waters: self.waters(),
-            finishing: Finishing::default(),
+            // Nobody would see what they do if it was blurred while the view turns.
+            finish: Finish {
+                shutter: 0.0,
+                ..*finish
+            },
             presses: Vec::new(),
         })
     }

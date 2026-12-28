@@ -122,6 +122,7 @@ fn look_at(middle: DVec3, radius: f64, size: [u32; 2]) -> Option<world::View> {
         fov_y: fov_y as f32,
         near: (radius * 0.01).clamp(0.02, 1.0) as f32,
         far: 1e5,
+        focus: None,
     })
 }
 
@@ -178,7 +179,7 @@ impl Painter {
             decals: Vec::new(),
             tracks: Vec::new(),
             waters: Vec::new(),
-            finishing: world::Finishing::default(),
+            finish: Default::default(),
             presses: Vec::new(),
         };
         let there = There {
@@ -241,7 +242,7 @@ impl Painter {
             decals,
             tracks: Vec::new(),
             waters: Vec::new(),
-            finishing: world::Finishing::default(),
+            finish: Default::default(),
             presses: Vec::new(),
         };
         let there = There {
@@ -296,7 +297,7 @@ impl Painter {
             decals: Vec::new(),
             tracks: Vec::new(),
             waters: Vec::new(),
-            finishing: world::Finishing::default(),
+            finish: Default::default(),
             presses: Vec::new(),
         };
         let there = There {
@@ -506,7 +507,7 @@ impl Painter {
             decals: marks,
             tracks: Vec::new(),
             waters,
-            finishing: world::Finishing::default(),
+            finish: level.world.finish,
             presses: Vec::new(),
         };
         let there = There {
@@ -692,6 +693,7 @@ fn view_of(
         fov_y: camera.fov.to_radians(),
         near: camera.near,
         far: camera.far,
+        focus: None,
     };
     let aspect = size[0] as f32 / size[1] as f32;
     let sees = |(middle, radius): &(Vec3, f32)| {
