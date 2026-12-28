@@ -19,28 +19,36 @@ use crate::build::{Grid, Triangle};
 use crate::geom::{closest_on_segment, cross, flat};
 use crate::types::Volume;
 
-/// A piece of something in the way, seen from above: a convex outline, a line
-/// or a point.
-struct Shape {
+/// How far `point` is from a piece of something in the way, seen from above: a
+/// convex outline, a line or a point.
+fn distance(corners: &[Vec2], point: Vec2) -> f32 {
+    let count = corners.len();
+    let mut nearest = f32::MAX;
+    let (mut left, mut right, mut area) = (false, false, 0.0);
+    for i in 0..count {
+        let (a, b) = (corners[i], corners[(i + 1) % count]);
+        let t = closest_on_segment(a, b, point);
+        nearest = nearest.min(a.lerp(b, t).distance(point));
+        let side = cross(b - a, point - a);
+        left |= side > 0.0;
+        right |= side < 0.0;
+        area += cross(a - corners[0], b - corners[0]);
+    }
+    let inside = count > 2 && !(left && right) && area.abs() > 1.0e-6;
+    if inside { 0.0 } else { nearest }
+}
+
+/// The pieces that some voxel is closest to, one after the other.
+struct Shapes {
+    /// Shape `i` has `corners[ends[i]..ends[i + 1]]`.
+    ends: Vec<u32>,
     corners: Vec<Vec2>,
 }
 
-impl Shape {
-    fn distance(&self, point: Vec2) -> f32 {
-        let count = self.corners.len();
-        let mut nearest = f32::MAX;
-        let (mut left, mut right, mut area) = (false, false, 0.0);
-        for i in 0..count {
-            let (a, b) = (self.corners[i], self.corners[(i + 1) % count]);
-            let t = closest_on_segment(a, b, point);
-            nearest = nearest.min(a.lerp(b, t).distance(point));
-            let side = cross(b - a, point - a);
-            left |= side > 0.0;
-            right |= side < 0.0;
-            area += cross(a - self.corners[0], b - self.corners[0]);
-        }
-        let inside = count > 2 && !(left && right) && area.abs() > 1.0e-6;
-        if inside { 0.0 } else { nearest }
+impl Shapes {
+    fn get(&self, index: u32) -> &[Vec2] {
+        let index = index as usize;
+        &self.corners[self.ends[index] as usize..self.ends[index + 1] as usize]
     }
 }
 
@@ -82,36 +90,56 @@ impl Columns {
     }
 }
 
-/// The part of a convex face that lies in the box from `low` to `high`, seen
-/// from above.
-fn slice(corners: &[Vec3], low: Vec3, high: Vec3) -> Option<Shape> {
-    let cut = |face: Vec<Vec3>, keep: &dyn Fn(Vec3) -> f32| {
-        let mut out = Vec::with_capacity(face.len() + 1);
-        for i in 0..face.len() {
-            let (a, b) = (face[i], face[(i + 1) % face.len()]);
+/// Cuts faces down to a box, with room that is used again for the next one.
+#[derive(Default)]
+struct Cutter {
+    face: Vec<Vec3>,
+    cut: Vec<Vec3>,
+}
+
+impl Cutter {
+    /// Keeps the part of the face where `keep` is not negative.
+    fn cut(&mut self, keep: impl Fn(Vec3) -> f32) {
+        self.cut.clear();
+        for i in 0..self.face.len() {
+            let (a, b) = (self.face[i], self.face[(i + 1) % self.face.len()]);
             let (inside_a, inside_b) = (keep(a), keep(b));
             if inside_a >= 0.0 {
-                out.push(a);
+                self.cut.push(a);
             }
             if (inside_a >= 0.0) != (inside_b >= 0.0) {
-                out.push(a.lerp(b, inside_a / (inside_a - inside_b)));
+                self.cut.push(a.lerp(b, inside_a / (inside_a - inside_b)));
             }
         }
-        out
-    };
-    // The bottom is not in it: what an agent steps onto is not in its way.
-    if corners.iter().all(|at| at.y <= low.y) {
-        return None;
+        std::mem::swap(&mut self.face, &mut self.cut);
     }
-    let mut within = cut(corners.to_vec(), &|at| at.y - low.y);
-    within = cut(within, &|at| high.y - at.y);
-    within = cut(within, &|at| at.x - low.x);
-    within = cut(within, &|at| high.x - at.x);
-    within = cut(within, &|at| at.z - low.z);
-    within = cut(within, &|at| high.z - at.z);
-    (!within.is_empty()).then(|| Shape {
-        corners: within.into_iter().map(flat).collect(),
-    })
+
+    /// Adds to `outline` the part of a face that lies in the box from `low` to
+    /// `high`, seen from above, if there is one.
+    fn slice(&mut self, corners: &[Vec3; 3], low: Vec3, high: Vec3, outline: &mut Vec<Vec2>) {
+        let [a, b, c] = *corners;
+        let (least, most) = (a.min(b).min(c), a.max(b).max(c));
+        // The bottom is not in it: what an agent steps onto is not in its way.
+        // Most faces of a column are nowhere near, which needs no cutting to see.
+        if most.y <= low.y
+            || least.y > high.y
+            || most.x < low.x
+            || least.x > high.x
+            || most.z < low.z
+            || least.z > high.z
+        {
+            return;
+        }
+        self.face.clear();
+        self.face.extend_from_slice(corners);
+        self.cut(|at| at.y - low.y);
+        self.cut(|at| high.y - at.y);
+        self.cut(|at| at.x - low.x);
+        self.cut(|at| high.x - at.x);
+        self.cut(|at| at.z - low.z);
+        self.cut(|at| high.z - at.z);
+        outline.extend(self.face.iter().copied().map(flat));
+    }
 }
 
 /// The neighbours of a voxel to the side: Recast's directions 0 to 3.
@@ -187,9 +215,15 @@ pub(crate) fn erode(
         )
     };
 
-    let mut shapes: Vec<Shape> = Vec::new();
-    // What stands beside one side of one voxel.
-    let mut standing: Vec<Shape> = Vec::new();
+    let mut shapes = Shapes {
+        ends: vec![0],
+        corners: Vec::new(),
+    };
+    // What stands beside one side of one voxel: its corners, and where each
+    // piece of it ends.
+    let mut standing: Vec<Vec2> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut cutter = Cutter::default();
     // For every voxel the closest shape known so far and how far it is.
     let mut closest = vec![(f32::MAX, u32::MAX); open.spans.len()];
     for z in 0..depth {
@@ -223,39 +257,41 @@ pub(crate) fn erode(
                         let to = Vec3::new(beside.x + around.x, high, beside.z + around.z);
                         for &face in faces.get(other) {
                             let corners = &triangles[face as usize].corners;
-                            if let Some(shape) = slice(corners, from, to) {
-                                standing.push(shape);
+                            let before = standing.len();
+                            cutter.slice(corners, from, to, &mut standing);
+                            if standing.len() > before {
+                                ends.push(standing.len());
                             }
                         }
                         for &volume in volumes.get(other) {
                             let volume = blocked[volume as usize];
                             if floor >= volume.min_y - grid.cell_height && floor <= volume.max_y {
-                                standing.push(Shape {
-                                    corners: volume
-                                        .outline
-                                        .iter()
-                                        .map(|&[x, z]| Vec2::new(x, z))
-                                        .collect(),
-                                });
+                                let outline = volume.outline.iter();
+                                standing.extend(outline.map(|&[x, z]| Vec2::new(x, z)));
+                                ends.push(standing.len());
                             }
                         }
                     }
-                    if standing.is_empty() {
+                    if ends.is_empty() {
                         // A drop, or ground too steep to go on: it begins at
                         // the side of the voxel.
                         let towards = Vec2::new(dx as f32, dz as f32) * (0.5 * cell);
                         let along = Vec2::new(-towards.y, towards.x);
-                        standing.push(Shape {
-                            corners: vec![at + towards - along, at + towards + along],
-                        });
+                        standing.extend([at + towards - along, at + towards + along]);
+                        ends.push(standing.len());
                     }
-                    for shape in standing.drain(..) {
-                        let distance = shape.distance(at);
+                    let mut from = 0;
+                    for end in ends.drain(..) {
+                        let corners = &standing[from..end];
+                        from = end;
+                        let distance = distance(corners, at);
                         if distance < closest[span].0 {
-                            closest[span] = (distance, shapes.len() as u32);
-                            shapes.push(shape);
+                            closest[span] = (distance, shapes.ends.len() as u32 - 1);
+                            shapes.corners.extend_from_slice(corners);
+                            shapes.ends.push(shapes.corners.len() as u32);
                         }
                     }
+                    standing.clear();
                 }
             }
         }
@@ -281,13 +317,22 @@ pub(crate) fn erode(
                             continue;
                         };
                         let diagonal = neighbour(open, ax, az, beside, then).map(|(_, _, s)| s);
-                        for other in [Some(beside), diagonal].into_iter().flatten() {
+                        // Each with how much closer its shape can be to this voxel.
+                        for (other, nearer) in [(Some(beside), 1.001), (diagonal, 1.416)] {
+                            let Some(other) = other else {
+                                continue;
+                            };
                             let (known, shape) = closest[other];
-                            if known >= keep + 2.0 * cell || shape == u32::MAX {
+                            let (best, own) = closest[span];
+                            if shape == u32::MAX
+                                || shape == own
+                                || known >= keep + 2.0 * cell
+                                || known - nearer * cell >= best
+                            {
                                 continue;
                             }
-                            let distance = shapes[shape as usize].distance(at);
-                            if distance < closest[span].0 {
+                            let distance = distance(shapes.get(shape), at);
+                            if distance < best {
                                 closest[span] = (distance, shape);
                             }
                         }
