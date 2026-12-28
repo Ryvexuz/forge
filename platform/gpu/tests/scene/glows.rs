@@ -344,36 +344,36 @@ fn balls_and_blocks_that_glow_light_the_floor_below() {
 }
 
 #[test]
-fn bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
+fn window_bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
     let _gpu = serial();
-    // A railing in front of a wall, and something low that glows on the way there.
+    // Bars right in front of a wall, and something that glows close to them. Light falls on each side of a bar in
+    // another way.
     let mut instances = vec![
         Instance::at(0, 0, [0.0; 3]),
         Instance::at(1, 0, [0.0, 2.0, 6.0]),
-        Instance::at(4, 1, [0.4, 0.5, 4.6]),
+        Instance::at(3, 1, [0.4, 1.0, 5.3]),
     ];
     for i in -14..=14 {
-        instances.push(Instance::at(2, 0, [0.17 * i as f32, 1.0, 5.5]));
-    }
-    for y in [0.4, 1.3, 1.9] {
-        instances.push(Instance::at(3, 0, [0.0, y, 5.5]));
+        let (along, wide) = (0.17 * i as f32, 0.04);
+        let bar = |at, half| Instance::at(2, 0, at).scaled(half);
+        instances.push(bar([along, 1.0, 5.85], [wide, 1.5, 0.05]));
+        instances.push(bar([0.0, 1.0 + along, 5.85], [3.0, wide, 0.05]));
     }
     let mut scene = capture(&World {
         meshes: vec![
             plane(20.0),
             Mesh::cuboid([6.0, 2.0, 0.1]),
-            Mesh::cuboid([0.012, 1.0, 0.012]),
-            Mesh::cuboid([2.5, 0.015, 0.015]),
-            Mesh::cuboid([0.1; 3]),
+            Mesh::cuboid([1.0; 3]),
+            Mesh::cuboid([0.6, 0.1, 0.1]),
         ],
-        materials: vec![grey(0.5, 1.0), glowing(12.0)],
+        materials: vec![grey(0.5, 1.0), glowing(6.0)],
         instances,
         ..World::default()
     });
     let mut env = dark();
     env.bounce = 1.0;
     env.sky.ground = [0.0; 3];
-    let camera = Camera::look_at([-0.6, 1.4, 0.0], [0.0, 1.0, 6.0], 0.7);
+    let camera = Camera::look_at([-0.6, 1.4, 0.0], [0.2, 0.7, 6.0], 0.5);
     let frame = Frame::new(camera, env);
     let (width, height) = (320, 180);
     for _ in 0..60 {
@@ -392,5 +392,7 @@ fn bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
     }
     let off = sum / (width * height) as f32;
     println!("{far} pixels are far off, and all by {off:.2} on average");
-    assert!(far < 100, "{far} pixels are far off");
+    // One look at a time for four pixels leaves some. Where a bar 10 centimetres in front of the wall counts as the
+    // same surface there are 2,200, and 2,700 where one of the four around is taken as it is.
+    assert!(far < 1100, "{far} pixels are far off");
 }

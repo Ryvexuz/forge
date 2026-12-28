@@ -125,8 +125,12 @@ one that dies down is noticed all the same. Rays find the 64 lamps that give the
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
-- Characters and other things with joints get bounced light, and neither block it nor pass it on. Trees, bushes
-  and stones do, unlike grass and flowers. The ground counts within its fine part, and not in the far distance.
+- What bends on its joints, such as a character, gets bounced light, and neither blocks it nor passes it on. A part
+  that hangs on one joint, such as a door or a lantern in the wind, does both where it is now, and so does the rest
+  of its model. Trees, bushes and stones do, unlike grass and flowers.
+- A level may be one large model. For rays it comes apart into pieces of up to 40,000 triangles that are close
+  together, and those that are nearest have room first. `SceneStats::left_out` says how many have none; games
+  and Studio tell the user. The ground counts within its fine part, and not in the far distance.
 - Metal and other smooth surfaces show the room around them, also what is not in the picture. Probes keep the
   colour of what they see in 14 × 14 directions, from the same rays, and how far away it is, so that it stands
   in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
@@ -258,12 +262,27 @@ to 1. They took about as long, and were further off in every clip at 960 × 540:
 
 These were not run side by side with this renderer, so nothing here says whose picture is better.
 
+### Where one pixel of four ends and the next begins
+
+Light nearby and occlusion are known for one pixel of four, so at an edge a pixel has to choose. It blends the two
+next to each other of the four around it that are closest to the plane of its own surface, which it knows from how
+fast the distance changes there. To compare distances alone is not enough: a window bar ten centimetres in front of
+a wall counted as the wall, and both had steps of two pixels where they meet. Something thinner than two pixels may
+have none of the four, and then gets the light of what is behind it.
+
+In Bistro at night 70,000 of 2 million pixels were more than 60 of 255 away from a picture with four times as many
+pixels, and 29,000 are now. With the light known for every pixel it would be 23,000. (The first of two
+places. In the second it is 48,000, 20,000 and 17,000.)
+
+The four samples of a pixel are weighed by how bright the picture shows them, exposure included. Otherwise an edge
+that is dim as light and bright on the screen, as at night, takes the bright side and has steps.
+
 ## Things that glow
 
 Probes are too far from each other for the light of a lit window, a hot bar or a screen: few of their rays meet
 it, and a bar on the ground lights them from below, which the ground gets nothing of. So where light bounces,
 small things that glow become lamps by themselves. When a model is loaded its glowing triangles are put together
-to at most twelve flat rectangles, by the way they face and where they are, each with the light that its picture
+to flat rectangles, by the way they face and where they are, at most twelve in each place of 2.5 metres, each with the light that its picture
 has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
 does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
 together with the bounced light, for one pixel in four, and so is where it comes from and how wide it is. From
@@ -277,7 +296,7 @@ that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
 - `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
   goes it fades.
-- Things with joints do not light anything yet.
+- What bends on its joints does not light anything yet. A part that hangs on one joint does.
 
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
@@ -373,6 +392,9 @@ models with `Placed::still` count as still.
 - Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
   by less than a texel in eight frames. The far map shows them at rest.
 - The nearest map is drawn anew in every frame.
+- Without light of the sun, as when it is off or below the horizon, there are no maps at all. Those that are kept
+  stay for when it comes back. In [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at night they
+  took 5.1 of 39.2 ms.
 - A shadow that is kept has the level of detail that its model had when it was drawn. It can be a pixel off at
   its edge when somebody comes nearer.
 
