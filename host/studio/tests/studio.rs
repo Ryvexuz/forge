@@ -164,6 +164,10 @@ fn templates_leave_out_no_file() {
     fn list(folder: &Path, root: &Path, out: &mut Vec<String>) {
         for entry in folder.read_dir().unwrap() {
             let path = entry.unwrap().path();
+            if path.ends_with(".broadsword") {
+                // What the Studio and games note about a project that was opened in its place.
+                continue;
+            }
             if path.is_dir() {
                 list(&path, root, out);
             } else {
