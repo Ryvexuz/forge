@@ -13,6 +13,12 @@ const THROUGH: u32 = 256u;
 const LEAF: u32 = 512u;         // scatters light to its other side
 const FLAT: u32 = 1024u;        // a picture of something that is not flat
 const GRAPH: u32 = 2048u;       // made of nodes, see graph.wgsl
+// Maps that a material has. Those that it lacks are white, and need not be read.
+const METAL_ROUGH: u32 = 4096u;
+const OCCLUSION: u32 = 8192u;
+const EMISSIVE: u32 = 16384u;
+const SPECULAR: u32 = 32768u;
+const SPECULAR_COLOR: u32 = 65536u;
 
 fn has(feature: u32) -> bool {
     return (features & feature) != 0u;
@@ -231,6 +237,18 @@ fn behind_level(uv: vec2<f32>, wanted: f32) -> vec4<f32> {
             + g1.x * textureSampleLevel(behind, clamped, p1, level));
 }
 
+// Light that the material gives off by itself. Nodes say that for themselves.
+fn emitted(uv: vec4<f32>) -> vec3<f32> {
+    if (has(GRAPH)) {
+        return vec3<f32>(0.0);
+    }
+    var light = finish.emissive.rgb;
+    if (has(EMISSIVE)) {
+        light = light * textureSampleBias(emissive_map, emissive_way, map_at(finish.maps[4], uv), g.shift.w).rgb;
+    }
+    return light;
+}
+
 @fragment
 fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let side = on_this_side(in.normal, toward_eye(in.world), front);
@@ -266,11 +284,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             base = vec4<f32>(m.base, base.a);
             glow = m.glow;
         }
-        var own = base.rgb + glow;
-        if (!has(GRAPH)) {
-            own = own + finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way,
-                map_at(finish.maps[4], in.uv), g.shift.w).rgb;
-        }
+        let own = base.rgb + glow + emitted(in.uv);
         return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
     }
     if (has(UNLIT)) {
@@ -298,8 +312,11 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
 
-    let metal_rough = textureSampleBias(metal_rough_map, metal_rough_way,
-        map_at(finish.maps[1], in.uv), g.shift.w);
+    var metal_rough = vec4<f32>(1.0);
+    if (has(METAL_ROUGH)) {
+        metal_rough = textureSampleBias(metal_rough_map, metal_rough_way,
+            map_at(finish.maps[1], in.uv), g.shift.w);
+    }
     var metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
     var rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
     if (has(GRAPH)) {
@@ -316,21 +333,27 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
         glow = m.glow;
     }
-    if (!has(GRAPH)) {
-        glow = glow + finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way,
-            map_at(finish.maps[4], in.uv), g.shift.w).rgb;
-    }
+    glow = glow + emitted(in.uv);
     s.alpha = steady(rough, s.normal);
     let roughness = sqrt(s.alpha);
-    var baked_open = mix(1.0, textureSampleBias(occlusion_map, occlusion_way,
-        map_at(finish.maps[3], in.uv), g.shift.w).r, finish.core.w);
+    var baked_open = 1.0;
+    if (has(OCCLUSION)) {
+        baked_open = mix(1.0, textureSampleBias(occlusion_map, occlusion_way,
+            map_at(finish.maps[3], in.uv), g.shift.w).r, finish.core.w);
+    }
     if (has(GRAPH)) {
         baked_open = clamp(made.occlusion, 0.0, 1.0);
     }
-    let factor = finish.specular.w * textureSampleBias(specular_map, specular_way,
-        map_at(finish.maps[5], in.uv), g.shift.w).a;
-    let tint = finish.specular.rgb * textureSampleBias(specular_color_map, specular_color_way,
-        map_at(finish.maps[6], in.uv), g.shift.w).rgb;
+    var factor = finish.specular.w;
+    if (has(SPECULAR)) {
+        factor = factor * textureSampleBias(specular_map, specular_way,
+            map_at(finish.maps[5], in.uv), g.shift.w).a;
+    }
+    var tint = finish.specular.rgb;
+    if (has(SPECULAR_COLOR)) {
+        tint = tint * textureSampleBias(specular_color_map, specular_color_way,
+            map_at(finish.maps[6], in.uv), g.shift.w).rgb;
+    }
     let plain_f0 = min(tint, vec3<f32>(1.0)) * factor;
     s.albedo = base.rgb * (1.0 - metal);
     s.f0 = mix(plain_f0, base.rgb, metal);

@@ -368,7 +368,9 @@ impl Version {
     /// What sets the pipelines for a part apart.
     fn key(&self, look: &Look, part: &Part, mirrored: bool) -> ModelKey {
         let of = &self.compiled;
-        let mut features = feature::GRAPH;
+        // Nodes say nothing about these.
+        let own = feature::SPECULAR | feature::SPECULAR_COLOR;
+        let mut features = feature::GRAPH | look.features & own;
         if of.own {
             features |= look.features & feature::RELIEF;
         }

@@ -859,6 +859,51 @@ fn solid_pieces_of_a_model_hide_and_shade_together() {
 }
 
 #[test]
+fn a_map_that_is_missing_is_like_a_white_one() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut environment = uniform(0.5);
+    environment.sun = sunny(unit([0.4, 0.5, 1.0]), 2.0).sun;
+    // A slightly metallic ball that glows a little, with one of its maps.
+    let mut look = |map: &str, texel: [u8; 4]| {
+        let with = |name: &str| match name == map {
+            true => format!(r#","{name}Texture":{{"index":0}}"#),
+            false => String::new(),
+        };
+        let paint = format!(
+            r#"{{"pbrMetallicRoughness":{{"baseColorFactor":[0.7,0.5,0.3,1],"metallicFactor":0.2,
+            "roughnessFactor":0.3{}}}{}{},"emissiveFactor":[0.1,0.05,0.2],"extensions":{{
+            "KHR_materials_specular":{{"specularFactor":0.8,"specularColorFactor":[1,0.6,0.9]{}{}}}}}}}"#,
+            with("metallicRoughness"),
+            with("occlusion"),
+            with("emissive"),
+            with("specular"),
+            with("specularColor"),
+        );
+        let mut file = File::new(&ball(24), &paint);
+        file.picture([texel; 4]);
+        let id = scene.renderer_mut().add_model(&file.read()).unwrap();
+        let placed = [Placed::new(id, HERE)];
+        let image = shot(&mut scene, front(6.0), &environment, &placed);
+        scene.renderer_mut().remove_model(id);
+        image
+    };
+    let bare = look("", [255; 4]);
+    for map in [
+        "metallicRoughness",
+        "occlusion",
+        "emissive",
+        "specular",
+        "specularColor",
+    ] {
+        let away = furthest(&bare, &look(map, [255; 4]));
+        assert!(away <= 1, "white {map}: {away}");
+        let away = furthest(&bare, &look(map, [0; 4]));
+        assert!(away > 4, "black {map}: {away}");
+    }
+}
+
+#[test]
 fn models_with_the_same_picture_share_one_texture() {
     let _gpu = serial();
     let mut scene = capture(&World::default());
