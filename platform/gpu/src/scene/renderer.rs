@@ -3421,9 +3421,9 @@ impl SceneRenderer {
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
         let [colors, details] = &self.decals.views();
-        let nothing = [&self.nothing; 2];
-        let [light, lean] = nearby.map_or(nothing, |near| near.views.each_ref());
-        let [nearest, seen] = mirrors.map_or(nothing, |m| [&m.nearest, &m.seen]);
+        let nothing = &self.nothing;
+        let [light, lean, part] = nearby.map_or([nothing; 3], |near| near.views.each_ref());
+        let [nearest, seen] = mirrors.map_or([nothing; 2], |m| [&m.nearest, &m.seen]);
         bind(
             &self.ctx.device,
             "frame",
@@ -3461,6 +3461,7 @@ impl SceneRenderer {
                 TextureView(&self.cover.view),
                 TextureView(&self.bounce.outlooks.views[0]),
                 TextureView(&self.bounce.outlooks.views[1]),
+                TextureView(part),
             ],
         )
     }

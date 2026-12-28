@@ -8,6 +8,8 @@
 // What occlusion.wgsl has found, or a single texel.
 @group(1) @binding(3) var openness: texture_2d<f32>;
 @group(1) @binding(4) var<uniform> figures: Figures;
+// See `from_sky`. It needs to know how the triangle itself faces, which costs the scene pass more than one more look.
+@group(1) @binding(5) var part_out: texture_storage_2d<rgba16float, write>;
 
 const FURTHEST: f32 = 60000.0;
 
@@ -93,6 +95,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     let last = f32(PROBE_CELLS.x) * g.probes[PROBE_GRIDS - 1].w;
     if (dot(gap, gap) > last * last) {
         textureStore(light_out, pixel, vec4<f32>(0.0));
+        textureStore(part_out, pixel, vec4<f32>(0.0));
         textureStore(lean_out, pixel, vec4<f32>(0.0, 0.0, 0.0, p.w));
         return;
     }
@@ -142,6 +145,9 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         light = vec4<f32>(light.rgb * open, light.w);
     }
-    textureStore(light_out, pixel, vec4<f32>(light.rgb / max(1.0 + dot(lean, face), 0.1), light.w));
+    let even = light.rgb / max(1.0 + dot(lean, face), 0.1);
+    let part = from_sky(even, lean, face);
+    textureStore(light_out, pixel, vec4<f32>(even, light.w));
+    textureStore(part_out, pixel, vec4<f32>(min(part.rgb, vec3<f32>(100.0)), light.w * part.w));
     textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away));
 }

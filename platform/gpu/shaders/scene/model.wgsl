@@ -581,9 +581,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
     let once = s.f0 * table.x + s.f90 * table.y;
     let shown = shown_in(in.world, smooth_normal, lobe, s.view, roughness, once);
-    let across = cross(dx, dy);
-    let flat_face = across * (sign(dot(across, smooth_normal)) / max(length(across), 1e-20));
-    let near = nearby(gaps, in.world, smooth_normal, flat_face, s.view);
+    let near = nearby(gaps, in.world, smooth_normal, s.view);
     let indirect = baked(in.world, smooth_normal);
     let open = min(baked_open, gaps.open);
     let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,

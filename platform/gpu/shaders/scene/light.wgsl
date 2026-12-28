@@ -13,8 +13,9 @@
 @group(0) @binding(10) var behind: texture_2d<f32>;         // the scene without what lets light through
 @group(0) @binding(11) var panorama: texture_2d<f32>;
 
-@group(0) @binding(21) var near_light: texture_2d<f32>;     // both from nearby.wgsl
+@group(0) @binding(21) var near_light: texture_2d<f32>;     // these three from nearby.wgsl
 @group(0) @binding(22) var near_lean: texture_2d<f32>;
+@group(0) @binding(32) var near_part: texture_2d<f32>;
 @group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
 @group(0) @binding(27) var cloud_maps: texture_2d_array<f32>;   // both from clouds.wgsl
 @group(0) @binding(28) var cloud_shade: texture_2d_array<f32>;
@@ -457,7 +458,7 @@ fn surrounding_near(near: Nearby, dir: vec3<f32>, known: Indirect) -> vec3<f32> 
     }
     let light = near.light.rgb * max(1.0 + dot(near.lean, dir), 0.05);
     // How the sky changes with the way that a surface faces is known, and not only where most of it comes from.
-    return mix(far, mix(light, hemisphere(dir, 1.0) * near.part, near.sky), near.light.w);
+    return mix(far, mix(light, far * near.part, near.sky), near.light.w);
 }
 
 // Where most of what a rough surface reflects comes from. The rougher, the closer to the normal,
@@ -562,7 +563,8 @@ fn reflected_near(shown: Shown, near: Nearby, normal: vec3<f32>, dir: vec3<f32>,
     if (shown.scene.share >= 1.0) {
         return shown.scene.light;
     }
-    var other = reflected(dir, roughness, known.open);
+    let exact = reflected(dir, roughness, known.open);
+    var other = exact;
     if (is_bounced()) {
         let around = surrounding_near(near, dir, known);
         let even = max(hemisphere(dir, known.open), vec3<f32>(1e-4));
@@ -571,21 +573,24 @@ fn reflected_near(shown: Shown, near: Nearby, normal: vec3<f32>, dir: vec3<f32>,
         let ratio = brightness(around) / brightness(even);
         let open = min(ratio, 1.0 / max(ratio, 1e-6));
         let detail = open * (1.0 - smoothstep(0.3, 0.9, roughness));
-        other = around * mix(vec3<f32>(1.0), other / even, detail);
+        other = around * mix(vec3<f32>(1.0), exact / even, detail);
         // The rest is in `nearby_shine`.
         other = other * (1.0 - one_sided(near, roughness * roughness, normal));
-        other = mix(other, reflected(dir, roughness, known.open), near.sky);
+        other = mix(other, exact, near.sky);
         if (shown.share > 0.0) {
             // The sky has more detail than probes see.
             let sky = reflected(dir, max(roughness, 0.35), known.open);
-            let clear = reflected(dir, roughness, known.open) / max(sky, vec3<f32>(1e-4));
+            let clear = exact / max(sky, vec3<f32>(1e-4));
             let seen = shown.sight.light;
             let light = seen.rgb * mix(vec3<f32>(1.0), clear, min(shown.sight.far, 1.0)) / max(seen.w, 1e-4);
             // What probes see of the sky is softer than they say. Where it is nothing but the sky, that is known.
-            let whole = max(reflected(dir, max(roughness, 0.5), known.open), vec3<f32>(1e-6));
-            let same = min(seen.rgb / (max(seen.w, 1e-4) * whole), whole * seen.w / max(seen.rgb, vec3<f32>(1e-6)));
-            let bare = smoothstep(0.5, 0.8, min(same.r, min(same.g, same.b))) * min(shown.sight.far, 1.0);
-            other = mix(other, mix(light, reflected(dir, roughness, known.open), bare),
+            var bare = 0.0;
+            if (shown.sight.far > 0.0) {
+                let whole = max(reflected(dir, max(roughness, 0.5), known.open), vec3<f32>(1e-6)) * max(seen.w, 1e-4);
+                let same = min(seen.rgb / whole, whole / max(seen.rgb, vec3<f32>(1e-6)));
+                bare = smoothstep(0.5, 0.8, min(same.r, min(same.g, same.b))) * min(shown.sight.far, 1.0);
+            }
+            other = mix(other, mix(light, exact, bare),
                 shown.share * smoothstep(0.0, 0.5, seen.w));
         }
     }
@@ -636,13 +641,13 @@ struct Nearby {
 // How much the light nearby on a surface that faces `face` is of what the open sky gives, and in w whether it is
 // the light of the sky at all. That has to be about as bright and of the same colour, straight on the surface and from
 // the side where most comes from. What is behind the surface does not matter.
-fn from_sky(light: vec4<f32>, lean: vec3<f32>, face: vec3<f32>) -> vec4<f32> {
+fn from_sky(light: vec3<f32>, lean: vec3<f32>, face: vec3<f32>) -> vec4<f32> {
     let side = normalize(face + lean / max(length(lean), 1e-6) + face * 1e-3);
-    let there = light.rgb * max(1.0 + dot(lean, face), 0.05) / max(hemisphere(face, 1.0), vec3<f32>(1e-6));
-    let aside = light.rgb * max(1.0 + dot(lean, side), 0.05) / max(hemisphere(side, 1.0), vec3<f32>(1e-6));
+    let there = light * max(1.0 + dot(lean, face), 0.05) / max(hemisphere(face, 1.0), vec3<f32>(1e-6));
+    let aside = light * max(1.0 + dot(lean, side), 0.05) / max(hemisphere(side, 1.0), vec3<f32>(1e-6));
     let most = max(there, aside);
     let least = min(min(there, aside), 1.0 / max(most, vec3<f32>(1e-6)));
-    return vec4<f32>(there, light.w * smoothstep(0.5, 0.8, min(least.r, min(least.g, least.b))));
+    return vec4<f32>(there, smoothstep(0.5, 0.8, min(least.r, min(least.g, least.b))));
 }
 
 // Blends the four texels around where all of them are on the surface that is here. At edges it blends the two next to
@@ -716,8 +721,7 @@ fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
 
 // The light nearby on a surface that faces `face`. Where what a pass has found does not belong to this place it
 // asks the probes, as nearby.wgsl does.
-// `flat_face` is how the triangle itself faces, as what the pass has found is for that.
-fn nearby(gaps: Gaps, pos: vec3<f32>, face: vec3<f32>, flat_face: vec3<f32>, view: vec3<f32>) -> Nearby {
+fn nearby(gaps: Gaps, pos: vec3<f32>, face: vec3<f32>, view: vec3<f32>) -> Nearby {
     var out = Nearby(vec4<f32>(0.0), vec3<f32>(0.0), 1.0, 0.0, vec3<f32>(0.0));
     if (!is_bounced()) {
         return out;
@@ -734,9 +738,9 @@ fn nearby(gaps: Gaps, pos: vec3<f32>, face: vec3<f32>, flat_face: vec3<f32>, vie
     let long = max(length(lean), 1.0);
     out.lean = lean / long;
     out.wide = clamp(2.0 - long, 0.0, 1.0);
-    let open = from_sky(out.light, out.lean, flat_face);
-    out.sky = open.w;
-    out.part = open.rgb;
+    let part = textureSampleLevel(near_part, clamped, gaps.at, 0.0);
+    out.part = part.rgb;
+    out.sky = part.w;
     return out;
 }
 

@@ -253,6 +253,7 @@ impl Layouts {
                     image(D2),
                     image(CubeArray),
                     texture(float(false), D2, false),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),

@@ -782,7 +782,7 @@ struct Works {
 
 /// What the scene pass reads of the light on what it shows.
 pub(super) struct Nearby {
-    pub views: [wgpu::TextureView; 2],
+    pub views: [wgpu::TextureView; 3],
     from: wgpu::BindGroup,
     groups: [u32; 2],
 }
@@ -908,18 +908,18 @@ impl Bounce {
         figures: &wgpu::Buffer,
     ) -> Option<Nearby> {
         let works = self.works.as_ref()?;
-        let views = ["light nearby", "lean nearby"].map(|label| {
+        let views = ["light nearby", "lean nearby", "part of the sky nearby"].map(|label| {
             let picture = device.create_texture(&wgpu::TextureDescriptor {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                 ..texture(label, size, HDR, 1)
             });
             picture.create_view(&Default::default())
         });
-        let [light, lean] = &views;
-        let [distance, light, lean, open] =
-            [distance, light, lean, open].map(wgpu::BindingResource::TextureView);
+        let [light, lean, part] = &views;
+        let [distance, light, lean, part, open] =
+            [distance, light, lean, part, open].map(wgpu::BindingResource::TextureView);
         let figures = figures.as_entire_binding();
-        let from = [distance, light, lean, open, figures];
+        let from = [distance, light, lean, open, figures, part];
         Some(Nearby {
             from: bind(device, "light nearby", &works.near_layout, &from),
             groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
@@ -988,7 +988,7 @@ impl Works {
             device,
             "light nearby",
             compute,
-            &[plain, flat, flat, plain, uniform],
+            &[plain, flat, flat, plain, uniform, flat],
         );
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());

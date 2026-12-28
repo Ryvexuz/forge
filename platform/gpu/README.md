@@ -180,6 +180,8 @@ street that is one model, are in the upper tree with several of their branches, 
   say which part of it is open, and that part is taken of the exact light. On surfaces it is the same: where the light
   is about as bright as that of the open sky and of the same colour, straight on the surface and from the side that most
   comes from, how it changes with the direction and what is mirrored come from the sky itself.
+  The pass for one pixel in four finds that out, as it knows how the triangle faces. Doing it in the scene pass costs
+  1 ms more in the Foundry (740M, 1080p), as so large a shader then runs for a fifth fewer pixels at once.
 - A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
   only hold how much each differs from an even slope, which is put back after blending.
 - Corners and gaps in bright things are less dark than in dark ones, as light goes on from side to side there

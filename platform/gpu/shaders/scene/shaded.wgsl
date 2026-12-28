@@ -63,7 +63,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
     let once = s.f0 * table.x + table.y;
     let shown = shown_in(pos, b.face, lobe, s.view, roughness, once);
-    let near = nearby(gaps, pos, b.face, b.face, s.view);
+    let near = nearby(gaps, pos, b.face, s.view);
     let indirect = baked(pos, b.face);
     let open = b.open * gaps.open;
     let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,
