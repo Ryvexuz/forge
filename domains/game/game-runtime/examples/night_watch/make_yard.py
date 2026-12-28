@@ -243,7 +243,7 @@ def level():
     level.prefab("post", ("Lamp post", [
         'model @models/post.glb material @materials/iron.bsmat on "iron" material @materials/coping.bsmat on "coping"',
         "collider box 0.2 3 0.2 static offset 0 1.5 0"]),
-        ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 36 shadows"]))
+        ("Lamp", 1, ["position 0 3.16 0", "light point 11 color 1 0.72 0.4 intensity 36 size 0.45 shadows"]))
     level.prefab("watchman", ("Watchman", [
         "model @models/guard.glb graph @models/guard_moves.bsanim",
         "collider capsule 0.36 1.8 character 80 friction 0 bounce 0 offset 0 0.9 0",
