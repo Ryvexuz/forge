@@ -756,7 +756,8 @@ fn a_file_is_not_unpacked_if_its_compressed_picture_is_there() {
     let mut scene = capture(&World::default());
     let store = folder.hold(&mut scene);
     let packed = pack(256, 256, texels.as_flattened(), Kind::Color, Care::Quick);
-    store.keep(Sum::of(256, 256, Kind::Color, &bytes), &packed);
+    let sum = FileBytes::from(bytes).sum().unwrap();
+    store.keep(Sum::of(256, 256, Kind::Color, &sum), &packed);
     store.finish();
     let got = shown(&mut scene, &model);
     let (near, _) = gap(&want, &got);
