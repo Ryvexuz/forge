@@ -5,6 +5,7 @@
 //! bytes themselves are in memory only while somebody reads them, and those who read them at the
 //! same time share them.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -207,11 +208,22 @@ impl FileBytes {
     }
 
     /// Its first bytes, no more than `most`.
-    pub fn start(&self, most: usize) -> io::Result<Vec<u8>> {
-        let most = most.min(self.len());
+    pub fn start(&self, most: usize) -> io::Result<Cow<'_, [u8]>> {
+        self.read_part(0..most.min(self.len()))
+    }
+
+    /// Only these bytes of it, without reading the others.
+    pub fn read_part(&self, range: Range<usize>) -> io::Result<Cow<'_, [u8]>> {
+        if range.start > range.end || range.end > self.len() {
+            let error = format!("{range:?} of a file with {} bytes", self.len());
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
+        }
         match &self.0.place {
-            Place::Memory(bytes) => Ok(bytes[..most].to_vec()),
-            Place::Disk { file, start, .. } => file.read(*start, most),
+            Place::Memory(bytes) => Ok(Cow::Borrowed(&bytes[range])),
+            Place::Disk { file, start, .. } => {
+                let part = file.read(start + range.start as u64, range.len())?;
+                Ok(Cow::Owned(part))
+            }
         }
     }
 
@@ -331,6 +343,11 @@ mod tests {
         assert!(Arc::ptr_eq(&again, &file.read().unwrap()), "both share it");
         assert_eq!(file.start(3).unwrap(), b"one");
         assert_eq!(file.start(50).unwrap(), b"one two three");
+        for file in [&file, &FileBytes::from(b"one two three".to_vec())] {
+            assert_eq!(file.read_part(4..7).unwrap(), b"two");
+            assert_eq!(file.read_part(13..13).unwrap(), b"");
+            assert!(file.read_part(8..14).is_err());
+        }
         assert!(FileBytes::open(&path, 12).is_err(), "it is too large");
     }
 
