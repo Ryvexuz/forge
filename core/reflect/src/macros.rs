@@ -150,6 +150,11 @@ macro_rules! __reflect_attrs {
         field.default = ::core::option::Option::Some(<$ty as $crate::macros::Field>::to_value(&value));
         $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
     }};
+    ($desc:expr, $ty:ty; usual = $value:expr $(, $($rest:tt)*)?) => {{
+        let mut field = $desc;
+        field.usual = ::core::option::Option::Some($crate::macros::Field::to_value(&$value));
+        $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
+    }};
     ($desc:expr, $ty:ty; renamed_from = $value:expr $(, $($rest:tt)*)?) => {{
         let mut field = $desc;
         let value: &str = $value;

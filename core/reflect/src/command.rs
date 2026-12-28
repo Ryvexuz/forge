@@ -278,6 +278,17 @@ fn read_kind(kind: &Kind, given: &Loose, field: &FieldDesc, at: &str) -> Result<
             (Loose::Bool(false), Kind::Option(_)) => {
                 Ok(Value::Option(Some(Box::new(Value::Option(None)))))
             }
+            // `true` is one with all the usual values.
+            (Loose::Bool(true), Kind::Option(inside)) => match inside.as_ref() {
+                Kind::Struct(desc) => {
+                    let new = read_struct(desc, &Loose::None, at)?;
+                    let new = Value::Option(Some(Box::new(new)));
+                    Ok(Value::Option(Some(Box::new(new))))
+                }
+                _ => Ok(Value::Option(Some(Box::new(read_kind(
+                    inner, given, field, at,
+                )?)))),
+            },
             _ => Ok(Value::Option(Some(Box::new(read_kind(
                 inner, given, field, at,
             )?)))),
@@ -342,6 +353,8 @@ pub enum Effect {
     Changes,
     /// It writes files of the project, or it goes back and forth in the steps.
     Files,
+    /// It asks the person at the screen something. Scripts and agents cannot use it.
+    Asks,
 }
 
 impl Effect {
@@ -351,6 +364,7 @@ impl Effect {
             Self::Shows => "shows",
             Self::Changes => "changes",
             Self::Files => "files",
+            Self::Asks => "asks",
         }
     }
 }

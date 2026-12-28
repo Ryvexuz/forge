@@ -89,6 +89,9 @@ pub struct FieldDesc {
     pub hidden: bool,
     /// Checked for shape only; checking the default's range belongs to set_path.
     pub default: Option<Value>,
+    /// What a new one has. Unlike the default it says nothing about what is left out. For an
+    /// option it is what the option holds.
+    pub usual: Option<Value>,
     pub renamed_from: Option<String>,
     /// Type version in which this field first appeared.
     pub since: u32,
@@ -107,6 +110,7 @@ impl FieldDesc {
             readonly: false,
             hidden: false,
             default: None,
+            usual: None,
             renamed_from: None,
             since: 1,
         }
@@ -196,6 +200,17 @@ impl TypeDesc {
                 return Err(DescError::BadDefault {
                     field: field.name.clone(),
                 });
+            }
+            if let Some(usual) = &field.usual {
+                let mut kinds = std::iter::successors(Some(&field.kind), |kind| match kind {
+                    Kind::Option(inner) => Some(inner),
+                    _ => None,
+                });
+                if !kinds.any(|kind| kind.accepts(usual)) {
+                    return Err(DescError::BadDefault {
+                        field: field.name.clone(),
+                    });
+                }
             }
             if let Some(old) = &field.renamed_from {
                 identifier(old)?;
