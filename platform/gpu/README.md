@@ -555,14 +555,14 @@ works out how much of its surroundings is left (Jimenez et al. 2016, "Practical 
 On the ground in front of a step this is 0.03 off from what geometry says at most, with 1 for an open place. The
 method before it was up to 0.18 off, always too bright.
 
-The picture shows the front of things only. Each counts as 0.2 metres thick and half as much again as it is away, and
+The picture shows the front of things only. Each counts as 0.25 metres thick and 0.6 for each metre that it is away, and
 light comes in behind it (Therrien et al. 2023, "Screen Space Indirect Lighting with Visibility Bitmask").
 
 Probes of bounced light stand next to walls and below tables too, so their light is darker there already. Each knows
 which share of what lies in a direction is within those 1.5 metres, and corners take only what is left beyond that.
 Against paths of light under an even sky, for six small scenes, places are 3.2 of 255 levels off on average. Without
 any corners it is 4.2, and it was 4.0 before both of this, with 7.3 of 255 too dark on average around a table before a
-wall. Below that table it is still 4.2 too dark, because probes 1.25 metres apart know too little of the light there.
+wall. Below that table it is still 4.3 too dark, because probes 1.25 metres apart know too little of the light there.
 
 The same pass follows a short way towards the sun, 0.25 metres and more with the distance. It finds what shadow
 maps are too coarse for: feet on the ground, and the shadow of a slab five centimetres high.
