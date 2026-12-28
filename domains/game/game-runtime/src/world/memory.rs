@@ -30,8 +30,8 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::{
-    AnimationRequest, EntityId, Goal, GraphValue, KeptScript, Pedals, ScriptValue, WalkOptions,
-    WalkTarget,
+    AnimationRequest, Daylight, EntityId, Goal, GraphValue, KeptScript, Pedals, ScriptValue,
+    WalkOptions, WalkTarget,
 };
 
 use live_link::level_document::{AtEnd, Clearing, Joint, MAX_CLEARING, RideTurn, Rides};
@@ -47,6 +47,7 @@ use super::models::{KeptGraph, Mark as Target};
 use super::rides::KeptRide;
 use super::saves::{line, read_line};
 use super::sequences::{KeptPlay, KeptSequence};
+use super::sight::Way;
 use super::walk::{GoalTo, WalkGoal};
 
 /// Ids in a line, which keeps the lines readable.
@@ -58,6 +59,8 @@ pub struct Memory {
     pub next: EntityId,
     pub layers: BTreeMap<String, bool>,
     pub marks: KeptMarks,
+    /// What scripts have made of the sun and the sky.
+    pub daylight: Way<Daylight>,
     /// Groups of the level that were destroyed.
     pub gone: BTreeSet<EntityId>,
     /// Where plants were taken away.
@@ -76,6 +79,11 @@ impl Memory {
             (
                 "marks",
                 (self.marks.last > 0).then(|| ScriptValue::List(times.to_vec())),
+            ),
+            (
+                "daylight",
+                (self.daylight.kept())
+                    .map(|parts| ScriptValue::List(parts.iter().map(|p| numbers(p)).collect())),
             ),
         ]);
         let level = ScriptValue::Text(level.to_owned()).to_json()?;
@@ -164,11 +172,27 @@ impl Memory {
             next,
             layers: layers.collect::<Result<_, String>>()?,
             marks,
+            daylight: head.read("daylight", light)?.unwrap_or_default(),
             gone: BTreeSet::new(),
             felled: Vec::new(),
             groups: BTreeMap::new(),
         })
     }
+}
+
+fn light(value: ScriptValue) -> Option<Way<Daylight>> {
+    let list = |value| match value {
+        ScriptValue::List(items) => Some(items),
+        _ => None,
+    };
+    let number = |value| match value {
+        ScriptValue::Number(number) => Some(number as f32),
+        _ => None,
+    };
+    let parts = list(value)?.into_iter();
+    let parts = parts.map(|part| list(part)?.into_iter().map(number).collect());
+    let parts: Vec<Vec<f32>> = parts.collect::<Option<_>>()?;
+    Way::of_kept(&parts.try_into().ok()?)
 }
 
 /// Puts a level together from its lines.
@@ -1127,6 +1151,12 @@ mod tests {
         let memory = Memory {
             next: (1 << 50) + 9,
             layers: BTreeMap::from([("night".to_owned(), true)]),
+            daylight: Way::of_kept(&[
+                vec![0.3, 2.5],
+                Vec::new(),
+                vec![-0.7, 0.1, 0.0, 1.0, 0.9, 0.3, 4.2, 0.4, 1.0, 0.6, 0.0],
+            ])
+            .unwrap(),
             marks: KeptMarks {
                 last: 12,
                 now: 0.1 + 0.2,
@@ -1173,7 +1203,18 @@ mod tests {
         }
         assert_eq!(again.end(), memory);
 
-        let mut damaged = Reader::new(head).unwrap();
+        let light = "\"daylight\":[[0,1],[],[1,0,0,1,1,1,1,1,1,1,1]]";
+        let head =
+            |light: &str| format!("{{\"layers\":{{}},\"next\":{{\"$entity\":\"9\"}},{light}}}");
+        assert!(Reader::new(&head(light)).is_ok());
+        for bad in ["[1,0,0,1", "[0,0,0,1", "[1,0,1"] {
+            assert!(
+                Reader::new(&head(&light.replace("[1,0,0,1", bad))).is_err() == (bad != "[1,0,0,1")
+            );
+        }
+        let head = head(light);
+
+        let mut damaged = Reader::new(&head).unwrap();
         for line in [
             "gone x",
             "clear 1 2",

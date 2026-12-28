@@ -69,14 +69,23 @@ function fixed_update(dt: number)
 end
 
 function frame_update(_dt: number)
-	local flame = if ui.is_open("title") or ui.is_open("end") then nil else lamp()
-	if not flame then
-		ui.clear("use")
+	local ending = world.find("Ending")
+	local busy = ui.is_open("title") or ui.is_open("end") or (ending and ending.sequence_time)
+	local control = input.controls("use")[1]
+	if busy or not control or not lamp() then
+		ui.close("use")
 		return
 	end
-	local control = input.controls("use")[1]
-	local x, y = world.on_screen(flame.position + vector.create(0, 0.45, 0))
-	if x and y and control then
-		ui.text("use", `{control.label}  Light the lamp`, { x = x - 0.06, y = y - 0.03, size = 0.032, color = vector.create(1, 0.88, 0.66) })
-	end
+	-- Below, where it covers neither the lamp nor the way.
+	ui.show("use", ui.column {
+		through = true, align = "center", justify = "end", padding = { 0, 60 },
+		ui.row {
+			background = "#141a1eb8", radius = 6, padding = { 18, 11 }, gap = 14, align = "center",
+			ui.column {
+				background = "#ffc56a", radius = 4, padding = { 11, 3 },
+				ui.label { control.label, text_size = 22, weight = 700, color = "#1b1510" },
+			},
+			ui.label { "Light the lamp", text_size = 24, weight = 600, color = "#fff3dc" },
+		},
+	})
 end

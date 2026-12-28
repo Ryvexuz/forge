@@ -47,6 +47,46 @@ fn a_colour_goes_on_to_where_it_was_going() {
     assert_eq!(both.each_ref().map(paint::heat), [4.0; 2]);
 }
 
+#[test]
+fn the_evening_goes_on() {
+    let folder = Folder::new("saved-evening");
+    let day = "function on_event(name)
+        if name == 'evening' then world.daylight({ from = vector.create(-1, 0.1, 0), sky = 0.2, stars = 1 }, 2)
+        else world.daylight() end
+    end";
+    folder.write("day.luau", day.as_bytes());
+    let body = "world\n  remember\n  sky-ambient 0.6\n  sky-air 1\n  sun 0 -1 0 intensity 4\n\
+                entity 1 \"Day\"\n  script day\n";
+    let level = folder.level("evening", &[("day", "day.luau")], body);
+    let light = |game: &Game| {
+        let picture = game.picture();
+        (picture.sky, picture.sun)
+    };
+    // On its way, and long after it.
+    for steps in [40, 200] {
+        let mut both = twins(&folder, &level, |game| {
+            wait(game, 5);
+            tell(game, "Day", "evening");
+            wait(game, steps);
+        });
+        let begin = light(&both[1]);
+        assert_ne!(begin.1.unwrap().direction, [0.0, -1.0, 0.0]);
+        for at in 0..100 {
+            let [one, two] = both.each_ref().map(light);
+            assert_eq!(one, two, "step {at} after {steps}");
+            both.iter_mut().for_each(step);
+        }
+        assert!(light(&both[1]).1.unwrap().direction[0] > 0.99);
+        // Back to how the level has it.
+        both.iter_mut()
+            .for_each(|game| tell(game, "Day", "morning"));
+        both.iter_mut().for_each(|game| wait(game, 3));
+        assert_eq!(light(&both[1]).1.unwrap().direction, [0.0, -1.0, 0.0]);
+        // The next pair begins without a saved game.
+        std::fs::remove_dir_all(folder.0.join("data")).unwrap();
+    }
+}
+
 const MARKS: &str = r#"
 local kept = persist({ sign = 0 })
 function on_event(name)

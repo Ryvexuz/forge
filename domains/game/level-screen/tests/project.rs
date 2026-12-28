@@ -241,10 +241,32 @@ fn a_house_is_made_of_simple_shapes() {
     // Nine points around, four around the window: 13 triangles on each side and two for each edge.
     assert_eq!((one, other), (52.0, 52.0));
 
+    // A boat with a bow, and a window that one sees through.
+    let boat = r#"{ "path": "models/boat", "looks": [{ "name": "pane", "clear": 0.8 }], "parts": [
+        { "form": "body", "sections": [
+            { "at": -2, "outline": [[0, 0.6], [0, 0.6], [0, -0.2]] },
+            { "at": 0, "outline": [[-0.7, 0.5], [0.7, 0.5], [0, -0.3]] },
+            { "at": 2, "outline": [[-0.5, 0.5], [0.5, 0.5], [0, -0.2]] } ] },
+        { "size": [0.5, 0.5, 0.02], "at": [0, 1, 0], "look": "pane" } ] }"#;
+    let made = done(&mut screen, "model.make", boat);
+    assert_eq!(numbers(&made, "low"), [-0.7, -0.3, -2.0]);
+    assert_eq!(
+        made.get("triangles").and_then(Loose::number),
+        Some(11.0 + 1.0 + 12.0)
+    );
+    let glb = fs::read(folder.0.join("models/boat.glb")).unwrap();
+    assert!(String::from_utf8_lossy(&glb).contains("BLEND"));
+
     let wrong = |part: &str| format!(r#"{{ "path": "models/w", "parts": [{{}}, {part}] }}"#);
     for (part, why) in [
         (r#"{ "size": [1, 0, 1] }"#, "part 2: `size`"),
         (r#"{ "form": "outline" }"#, "part 2: `outline` is missing"),
+        (r#"{ "form": "body" }"#, "part 2: `sections` is missing"),
+        (r#"{ "sections": [] }"#, "only the form `body`"),
+        (
+            r#"{ "form": "body", "sections": [] }"#,
+            "two sections or more",
+        ),
         (
             r#"{ "openings": [{ "at": [0, 0], "size": [2, 0.5] }] }"#,
             "over the edge",

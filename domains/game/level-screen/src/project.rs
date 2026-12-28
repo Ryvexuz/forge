@@ -172,7 +172,7 @@ reflect! {
 }
 
 reflect! {
-    pub enum Form { Box, Cylinder, Outline }
+    pub enum Form { Box, Cylinder, Outline, Body }
 }
 
 reflect! {
@@ -190,15 +190,31 @@ reflect! {
 
 reflect! {
     #[reflect(version = 1)]
+    pub struct Section {
+        #[reflect(unit = "m", help = "Where it is along Z.")]
+        at: f64,
+        #[reflect(unit = "m", help = "Places around it, X to the right and Y up, as many as in the \
+                                      others and in the same order. At an end all can be on a line \
+                                      or a point.")]
+        outline: Vec<[f64; 2]>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
     pub struct Part {
         #[reflect(default = Form::Box, help = "A cylinder stands along Y. An outline is seen from \
-                                               the front, against Z, and is as thick as it says.")]
+                                               the front, against Z, and is as thick as it says. A body \
+                                               goes through its `sections`, such as the hull of a boat.")]
         form: Form,
         #[reflect(unit = "m", usual = [1.0, 1.0, 1.0], help = "Along X, Y and Z. An outline takes \
                                                                only the last.")]
         size: Option<[f64; 3]>,
         #[reflect(unit = "m", help = "Of an outline: places around it, X to the right and Y up.")]
         outline: Option<Vec<[f64; 2]>>,
+        #[reflect(help = "Of a body: how it is cut at two places or more, from low to high Z. It is \
+                          smooth where it bends little.")]
+        sections: Option<Vec<Section>>,
         #[reflect(unit = "m", help = "Where its middle is in the model.")]
         at: Option<[f64; 3]>,
         #[reflect(unit = "degrees", help = "Degrees around x, then y, then z.")]
@@ -234,7 +250,10 @@ reflect! {
         metal: f64,
         #[reflect(default = [0.0, 0.0, 0.0], min = 0.0, max = 10000.0, help = "Light that comes \
                               out of it, as linear red, green, blue.")]
-        glow: [f64; 3]
+        glow: [f64; 3],
+        #[reflect(default = 0.0, min = 0.0, max = 1.0, help = "How much one sees through it: 0.8 \
+                              for a window.")]
+        clear: f64
     }
 }
 
@@ -535,6 +554,10 @@ fn block(part: &Part, look: usize) -> Result<Block, String> {
     let upright = [Vec3::new(1.0, 0.0, 0.0), up, back];
     let straight = [Vec3::X, Vec3::Y, Vec3::Z];
     let (mut outline, mut holes) = (Vec::new(), Vec::new());
+    let mut sections = Vec::new();
+    if part.sections.is_some() && !matches!(part.form, Form::Body) {
+        return Err("only the form `body` has `sections`".to_owned());
+    }
     let (axes, deep) = match part.form {
         Form::Outline => {
             let points = part.outline.as_ref().ok_or("`outline` is missing")?;
@@ -542,6 +565,20 @@ fn block(part: &Part, look: usize) -> Result<Block, String> {
             for opening in openings {
                 holes.extend(cut(&mut outline, over(opening)?)?);
             }
+            (straight, deep)
+        }
+        Form::Body => {
+            if part.outline.is_some() || !openings.is_empty() || narrow != 1.0 || part.bevel > 0.0 {
+                return Err("a body has nothing but its `sections`".to_owned());
+            }
+            let all = part.sections.as_ref().ok_or("`sections` is missing")?;
+            if all.len() < 2 {
+                return Err("a body needs two sections or more".to_owned());
+            }
+            sections.extend(all.iter().map(|section| {
+                let points = section.outline.iter().map(|point| small(*point));
+                (section.at as f32, points.collect())
+            }));
             (straight, deep)
         }
         _ if part.outline.is_some() => {
@@ -595,6 +632,7 @@ fn block(part: &Part, look: usize) -> Result<Block, String> {
     Ok(Block {
         outline,
         holes,
+        sections,
         deep,
         narrow,
         bevel: part.bevel as f32,
@@ -625,6 +663,7 @@ fn make(screen: &mut LevelScreen, what: Make) -> Result<MadeModel, String> {
             roughness: look.roughness as f32,
             metal: look.metal as f32,
             glow: small(look.glow),
+            clear: look.clear as f32,
         });
     }
     let mut blocks = Vec::with_capacity(what.parts.len());
@@ -637,6 +676,7 @@ fn make(screen: &mut LevelScreen, what: Make) -> Result<MadeModel, String> {
                 roughness: 0.9,
                 metal: 0.0,
                 glow: [0.0; 3],
+                clear: 0.0,
             });
             looks.len() - 1
         });

@@ -12,6 +12,9 @@ pub const MOST_BLOCKS: usize = 4096;
 pub const MOST_POINTS: usize = 256;
 const MOST_CORNERS: usize = 2_000_000;
 
+/// Faces of a body that turn by less than this look like one surface: the cosine of 38 degrees.
+const CREASE: f32 = 0.788;
+
 /// Closer together than this is the same place. A tenth of a millimetre.
 const SAME: f32 = 1e-4;
 
@@ -25,6 +28,8 @@ pub struct Look {
     pub metal: f32,
     /// Light that comes out of it.
     pub glow: [f32; 3],
+    /// How much one sees through it, from 0 to 1 for the clearest glass.
+    pub clear: f32,
 }
 
 /// A shape around its middle. It is as thick as `deep` along its Z axis.
@@ -33,6 +38,9 @@ pub struct Block {
     /// Places around it, seen from the front, where X goes to the right and Y up. In metres.
     pub outline: Vec<[f32; 2]>,
     pub holes: Vec<Vec<[f32; 2]>>,
+    /// For boats and other bodies: how they are cut at places along Z, from the back to the front, each
+    /// with as many points. They take the place of the outline, the holes, `deep`, `narrow` and `bevel`.
+    pub sections: Vec<(f32, Vec<[f32; 2]>)>,
     pub deep: f32,
     /// How large the front is, as a part of the back. 0 is a point.
     pub narrow: f32,
@@ -81,8 +89,11 @@ pub fn build(name: &str, looks: &[Look], blocks: &[Block]) -> Result<Built, Stri
         }
         let color = look.color.unwrap_or([0.6, 0.6, 0.6]);
         let mut material = json!({"name": look.name, "pbrMetallicRoughness": {
-            "baseColorFactor": [color[0], color[1], color[2], 1.0],
+            "baseColorFactor": [color[0], color[1], color[2], 1.0 - look.clear.clamp(0.0, 1.0)],
             "roughnessFactor": look.roughness, "metallicFactor": look.metal}});
+        if look.clear > 0.0 {
+            material["alphaMode"] = json!("BLEND");
+        }
         let brightest = look.glow.into_iter().fold(0.0, f32::max);
         if brightest > 0.0 {
             // The file keeps colours up to 1, and how bright they are beside that.
@@ -138,6 +149,9 @@ const WORN: [u16; 4] = [u16::MAX, u16::MAX / 3, u16::MAX, u16::MAX];
 
 impl Mesh {
     fn add(&mut self, block: &Block) -> Result<(), String> {
+        if !block.sections.is_empty() {
+            return self.body(block);
+        }
         let round = clean(&block.outline, true)?;
         let narrow = block.narrow;
         if !(block.deep.is_finite() && block.deep > 0.0) {
@@ -196,6 +210,121 @@ impl Mesh {
             let none = vec![false; hole.len()];
             let ends = [(hole.clone(), -half), (larger(hole, narrow), half)];
             self.side(block, [&ends[0], &ends[1]], false, &none);
+        }
+        Ok(())
+    }
+
+    /// A body through all of its sections. It is smooth where it turns by less than [`CREASE`].
+    fn body(&mut self, block: &Block) -> Result<(), String> {
+        let count = block.sections[0].1.len();
+        let several = 2..=MOST_POINTS;
+        if !several.contains(&block.sections.len()) {
+            return Err(format!("it has from 2 to {MOST_POINTS} sections"));
+        }
+        let mut rings = Vec::with_capacity(block.sections.len());
+        for (number, (at, points)) in block.sections.iter().enumerate() {
+            let wrong = |why: String| format!("section {}: {why}", number + 1);
+            if points.len() != count {
+                let why = format!("it has {} points and the first has {count}", points.len());
+                return Err(wrong(why));
+            }
+            let after = rings
+                .last()
+                .is_none_or(|(before, _): &(f32, _)| *at > before + SAME);
+            if !(at.is_finite() && at.abs() < 1e4 && after) {
+                return Err(wrong(
+                    "it should be further along than the one before".to_owned(),
+                ));
+            }
+            // An end may be an edge or a point. Others are outlines like any other.
+            let end = number == 0 || number + 1 == block.sections.len();
+            let flat = flat(points);
+            if !(end
+                && flat
+                && points
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite() && v.abs() < 1e4))
+            {
+                clean(points, true).map_err(wrong)?;
+            }
+            rings.push((*at, points.clone()));
+        }
+        // All of them go round to the left.
+        let turns: f32 = rings.iter().map(|(_, points)| twice_the_area(points)).sum();
+        if rings
+            .iter()
+            .any(|(_, points)| !flat(points) && twice_the_area(points) * turns < 0.0)
+        {
+            return Err("its sections go around in different directions".to_owned());
+        }
+        if turns < 0.0 {
+            rings.iter_mut().for_each(|(_, points)| points.reverse());
+        }
+        let at = |ring: usize, point: usize| -> [f32; 3] {
+            let (z, points) = &rings[ring];
+            let [x, y] = points[point % count];
+            [x, y, *z]
+        };
+        let faces: Vec<Vec<[f32; 3]>> = (0..rings.len() - 1)
+            .map(|ring| {
+                let face = |i| {
+                    let (a, b, c, d) = (
+                        at(ring, i),
+                        at(ring, i + 1),
+                        at(ring + 1, i + 1),
+                        at(ring + 1, i),
+                    );
+                    cross(minus(c, a), minus(d, b))
+                };
+                (0..count).map(face).collect()
+            })
+            .collect();
+        // The faces at a corner that are part of the same surface as this one. Large ones count for more.
+        let normal = |ring: usize, i: usize, corner: [usize; 2]| {
+            let own = unit(faces[ring][i]);
+            let mut sum = [0.0; 3];
+            for ring in [ring + corner[0], (ring + corner[0]).wrapping_sub(1)] {
+                for i in [(i + corner[1]) % count, (i + corner[1] + count - 1) % count] {
+                    let Some(face) = faces.get(ring).map(|faces| faces[i]) else {
+                        continue;
+                    };
+                    let turned: f32 = (0..3).map(|k| own[k] * unit(face)[k]).sum();
+                    if turned > CREASE {
+                        sum = plus(sum, face);
+                    }
+                }
+            }
+            if sum == [0.0; 3] { own } else { unit(sum) }
+        };
+        let mut along = vec![0.0; count + 1];
+        for i in 0..count {
+            let widest = rings
+                .iter()
+                .map(|(_, points)| length([points[i], points[(i + 1) % count]]));
+            along[i + 1] = along[i] + widest.fold(0.0, f32::max);
+        }
+        for ring in 0..rings.len() - 1 {
+            for i in 0..count {
+                let corners = [[0, 0], [0, 1], [1, 1], [1, 0]];
+                let quad = corners.map(|[up, on]| at(ring + up, i + on));
+                let first = self.places.len() as u32;
+                for (corner, place) in corners.into_iter().zip(quad) {
+                    let uv = [along[i + corner[1]], -place[2]];
+                    self.corner(block, place, normal(ring, i, corner), uv, PLAIN);
+                }
+                for three in [[0, 1, 2], [0, 2, 3]] {
+                    let [a, b, c] = three.map(|k: usize| quad[k]);
+                    if area(a, b, c) > SAME * SAME {
+                        self.corners.extend(three.map(|k| first + k as u32));
+                    }
+                }
+            }
+        }
+        for (ring, forwards) in [(&rings[0], false), (&rings[rings.len() - 1], true)] {
+            if !flat(&ring.1) {
+                self.cap(block, &(clean(&ring.1, true)?, ring.0), &[], forwards)?;
+            }
         }
         Ok(())
     }
@@ -325,6 +454,12 @@ fn left(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
 
 fn edges(points: &[[f32; 2]]) -> impl Iterator<Item = [[f32; 2]; 2]> + '_ {
     (0..points.len()).map(|i| [points[i], points[(i + 1) % points.len()]])
+}
+
+/// Whether an outline is no more than a line or a point. The area of such a one is only rounded.
+fn flat(points: &[[f32; 2]]) -> bool {
+    let sides = (0..points.len()).map(|i| length([points[i], points[(i + 1) % points.len()]]));
+    twice_the_area(points).abs() <= SAME * sides.sum::<f32>()
 }
 
 fn twice_the_area(points: &[[f32; 2]]) -> f32 {
@@ -595,6 +730,7 @@ mod tests {
         Block {
             outline: outline.to_vec(),
             holes: Vec::new(),
+            sections: Vec::new(),
             deep,
             narrow: 1.0,
             bevel: 0.0,
@@ -733,6 +869,58 @@ mod tests {
     }
 
     #[test]
+    fn a_body_goes_through_its_sections() {
+        let mut body = block(&[], 0.0);
+        body.sections = vec![
+            (-2.0, rect(-1.0, -1.0, 2.0, 2.0)),
+            (0.0, rect(-1.0, -1.0, 2.0, 2.0)),
+            (3.0, rect(0.0, 0.0, 0.0, 0.0)),
+        ];
+        close(volume(&body), 8.0 + 4.0);
+        // The way round does not matter, and an end can be an edge, as the bow of a boat.
+        body.sections
+            .iter_mut()
+            .for_each(|(_, points)| points.reverse());
+        body.sections[2].1 = vec![[0.0, 1.0], [0.0, 1.0], [0.0, -1.0], [0.0, -1.0]];
+        close(volume(&body), 8.0 + 6.0);
+        // What is on a line is flat, however it is rounded.
+        body.sections[2].1 = vec![[-1.66, 0.16], [1.66, 0.16], [1.16, 0.16], [-1.16, 0.16]];
+        Mesh::default().add(&body).unwrap();
+        // Its long edges stay sharp, and a slight bend is smooth.
+        body.sections = vec![
+            (0.0, rect(-1.0, -1.0, 2.0, 2.0)),
+            (1.0, rect(-1.2, -1.0, 2.4, 2.0)),
+            (2.0, rect(-1.2, -1.0, 2.4, 2.0)),
+        ];
+        let mut mesh = Mesh::default();
+        mesh.add(&body).unwrap();
+        let sides = mesh.places.iter().zip(&mesh.normals);
+        let sides: Vec<_> = sides
+            .filter(|(p, n)| p[2] == 1.0 && n[0].abs() > 0.5)
+            .collect();
+        assert_eq!(sides.len(), 8);
+        assert!(
+            sides
+                .iter()
+                .all(|(_, n)| (n[2].abs() - 0.0985).abs() < 0.01),
+            "{sides:?}"
+        );
+
+        let refused = |body: &Block| Mesh::default().add(body).unwrap_err();
+        let mut wrong = body.clone();
+        wrong.sections[1].1.pop();
+        assert!(refused(&wrong).contains("section 2: it has 3 points"));
+        wrong = body.clone();
+        wrong.sections[2].0 = 0.5;
+        assert!(refused(&wrong).contains("section 3: it should be further"));
+        wrong = body.clone();
+        wrong.sections[1].1.reverse();
+        assert!(refused(&wrong).contains("different directions"));
+        wrong.sections.truncate(1);
+        assert!(refused(&wrong).contains("sections"));
+    }
+
+    #[test]
     fn what_cannot_be_is_refused() {
         let refused = |block: &Block| Mesh::default().add(block).unwrap_err();
         let bow = block(&[[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]], 1.0);
@@ -754,6 +942,7 @@ mod tests {
             roughness: 0.8,
             metal: 0.0,
             glow,
+            clear: 0.0,
         };
         let looks = [
             look("stone", None, [0.0; 3]),

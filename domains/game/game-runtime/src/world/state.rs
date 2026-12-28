@@ -357,6 +357,7 @@ impl World {
         let memory = Memory {
             next: self.next_id,
             marks,
+            daylight: self.sight.daylight,
             layers: self.stream.layers.clone(),
             gone: self.stream.gone.clone(),
             felled: self.planted.felled.clone(),
@@ -376,6 +377,7 @@ impl World {
             self.next_id = memory.next.max(FIRST_RUNTIME_ENTITY_ID);
             self.stream.recall(&self.level.document, memory);
             felled.clone_from(&memory.felled);
+            self.sight.daylight = memory.daylight;
         }
         self.planted = Planted::new(&self.level, felled);
     }

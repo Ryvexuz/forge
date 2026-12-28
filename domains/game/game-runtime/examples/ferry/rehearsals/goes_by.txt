@@ -2,13 +2,13 @@
 until 60 open title
 press "Begin"
 until 60 closed title
-go Walker 6 38.4 by camera
+go Walker 5.2 38.6 by camera
 tap e
 until 60 Evening lit = 1
-until 7000 Evening phase = passes
+until 7600 Evening phase = passes
 expect heard crickets
 expect heard horn
-until 4000 open end
+until 1500 open end
 expect reads morning
 press "Once more"
 # The title does not come again.

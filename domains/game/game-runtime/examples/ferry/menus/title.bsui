@@ -65,7 +65,7 @@
             "kind": "label",
             "look": "text",
             "name": "text",
-            "text": "It is getting dark, and one more ferry is due. It only lands where it sees the five lamps of the shore. Light them all."
+            "text": "The sun is going down, and one more ferry is due. It only lands where it sees the five lamps of the shore. Light them all before it is dark."
           },
           {
             "children": [
@@ -73,13 +73,19 @@
                 "kind": "label",
                 "look": "text",
                 "name": "k1",
-                "text": "W A S D  walk        Shift  run"
+                "text": "W A S D  walk      Shift  run"
               },
               {
                 "kind": "label",
                 "look": "text",
                 "name": "k2",
                 "text": "E  light a lamp      Esc  pause"
+              },
+              {
+                "kind": "label",
+                "look": "text",
+                "name": "k3",
+                "text": "A gamepad works as well."
               }
             ],
             "gap": 6,
@@ -120,7 +126,7 @@
         "look": "sheet",
         "name": "sheet",
         "transition": 0.35,
-        "width": 600
+        "width": 640
       }
     ],
     "justify": "end",

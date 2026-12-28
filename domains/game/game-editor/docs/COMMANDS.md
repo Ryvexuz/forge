@@ -54,7 +54,7 @@ free again when the command is done.
 | `file.find` | Finds files by words, as the search of the Files panel does, and says what is in them |
 | `file.bring_in` | Copies models, pictures and sounds from elsewhere into the project, with what they need |
 | `file.delete` | Deletes files that nothing in the project needs |
-| `model.make` | Makes a model of boxes, cylinders and outlines, with doors, windows and bevelled edges |
+| `model.make` | Makes a model of boxes, cylinders, outlines and bodies, with doors, windows and bevelled edges |
 | `file.create` | Makes a file with an editor of its own. `ready` takes a ready-made material or menu, `of` a material to go by |
 | `game.export` | Writes the game into a new folder, so that others can play it |
 
@@ -66,6 +66,22 @@ model.make({ path = "models/hut", parts = {
 object.create({ name = "Hut", collider = { shape = "mesh" }, model = { file = "models/hut.glb",
     materials = { { on = "wall", file = "materials/wall.bsmat" } } } })
 ```
+
+A `body` goes through sections, for what no box can be: the hull of a boat, a bottle, a bent roof. Each section has as many
+points as the others. The ends may be a line or a point. A look with `clear` is glass:
+
+```lua
+model.make({ path = "models/boat", looks = { { name = "pane", clear = 0.75 } }, parts = {
+    { form = "body", look = "hull", sections = {
+        { at = -2, outline = { { 0, 0.6 }, { 0, 0.6 }, { 0, -0.2 } } },         -- the bow, an upright line
+        { at = 0, outline = { { -0.7, 0.5 }, { 0.7, 0.5 }, { 0, -0.3 } } },
+        { at = 2, outline = { { -0.5, 0.5 }, { 0.5, 0.5 }, { 0, -0.2 } } } } },
+    { size = { 0.8, 0.5, 0.02 }, at = { 0, 0.9, 0 }, look = "pane" },
+} })
+```
+
+The ready boards, stones and tiles lie as they would in the world, whatever they are on. So a beam and a post of the same
+wood need two materials: the second one is `of` the first, with the value `turn` 1.
 
 A person opens a window to choose files from anywhere. Scripts and agents get only what was named when the program was
 started: `--from FOLDER` for `file.bring_in`, which can be there more than once, and `--to FOLDER` for `game.export`.

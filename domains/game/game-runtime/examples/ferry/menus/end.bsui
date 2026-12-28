@@ -24,7 +24,7 @@
     },
     "head": {
       "color": "#fff1d6",
-      "text_size": 58,
+      "text_size": 43,
       "weight": 700
     },
     "sheet": {
@@ -51,8 +51,7 @@
   },
   "modal": true,
   "root": {
-    "align": "center",
-    "background": "#0a0c0f59",
+    "align": "start",
     "children": [
       {
         "children": [
@@ -102,12 +101,16 @@
         "look": "sheet",
         "name": "sheet",
         "transition": 0.35,
-        "width": 760
+        "width": 560
       }
     ],
     "justify": "center",
     "kind": "column",
-    "name": "screen"
+    "name": "screen",
+    "padding": [
+      70,
+      70
+    ]
   },
   "version": 1
 }

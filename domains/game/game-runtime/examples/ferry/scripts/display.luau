@@ -65,8 +65,8 @@ function on_event(name: string, data: any)
 	end
 	ended = true
 	audio.play(if data.won then "won" else "lost", { volume = 0.6 })
-	ui.close("evening")
-	task.delay(if data.won then 2.5 else 0.5, function()
+	-- The ferry has a while to itself.
+	task.delay(if data.won then 5 else 0.5, function()
 		ui.open("end", {
 			head = if data.won then "The ferry has landed" else "The ferry went by",
 			text = if data.won
@@ -86,21 +86,29 @@ function frame_update(_dt: number)
 	if ended or not evening or ui.is_open("title") then
 		return
 	end
+	local ending = world.find("Ending")
+	if ending and ending.sequence_time then
+		ui.close("evening")
+		return
+	end
 	local lit, all = evening:get("lit") or 0, #world.find_all("flame")
 	local left = evening:get("left") or 0
 	local phase = evening:get("phase")
 	local line = if phase == "comes" then "The ferry has seen the lamps" elseif phase == "passes" then "Too late: the ferry goes by" else `Dark in {math.floor(left / 60)}:{string.format("%02d", math.floor(left % 60))}`
-	local lamps = { gap = 12 }
+	local lamps = { gap = 10 }
 	for number = 1, all do
 		local burns = number <= lit
 		table.insert(lamps, ui.column {
-			key = `{number}`, width = 20, height = 20, radius = 10, transition = 0.6,
-			background = if burns then "#ffc56a" else "#ffffff26", shadow = if burns then { "#ff9a3dcc", 22, 0, 0 } else { "#00000000", 0, 0, 0 },
+			key = `{number}`, width = 18, height = 18, radius = 9, transition = 0.6,
+			background = if burns then "#ffc56a" else "#ffffff3d", shadow = if burns then { "#ff9a3dcc", 22, 0, 0 } else { "#00000000", 0, 0, 0 },
 		})
 	end
 	ui.show("evening", ui.column {
-		through = true, align = "start", padding = { 48, 40 }, gap = 12,
-		ui.row(lamps),
-		ui.label { line, text_size = 26, weight = 600, color = "#fff3dc", text_shadow = { "#000000aa", 6, 0, 2 } },
+		through = true, align = "start", padding = { 40, 34 },
+		ui.column {
+			background = "#141a1eb8", radius = 6, padding = { 20, 15 }, gap = 11,
+			ui.row(lamps),
+			ui.label { line, text_size = 24, weight = 600, color = "#fff3dc" },
+		},
 	})
 end
