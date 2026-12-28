@@ -9,12 +9,15 @@ use std::time::SystemTime;
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, NavKind, Shapes, Viewport};
+use game_editor::commands::parts::{new_sound, reshape, spot};
+use game_editor::commands::{Step, changes};
+use game_editor::level_edit::{EditError, LevelEditor, ModelShapes, Shapes, Viewport};
 use game_editor::session::{Cast, Session};
 use live_link::level_document::{
-    Animation, AssetKind, Body, Camera, Collider, Components, Decal, Effect, LevelDocument, Light,
-    LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, ReverbZone, Script, Shape, Sound, Value,
+    Animation, AssetKind, Body, Collider, Components, Decal, Effect, LevelDocument, Light,
+    LightKind, MAX_AUTHORED_ENTITY_ID, Model, ReverbShape, Script, Shape, Sound, Value,
 };
+use reflect::command::Loose;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::menu::{MenuEntry, menu_button};
@@ -187,11 +190,8 @@ impl Work<'_> {
         let ids = self.ids;
         self.steps.apply(self.session, edit, |session, token| {
             let place = |id| ids.binary_search(&id).unwrap_or(0);
-            session
-                .editor
-                .change_components(label, Some(token), ids, |id, parts| {
-                    change(place(id), parts);
-                })
+            let step = Step::live(label, token);
+            changes::change_components(session, step, ids, |id, parts| change(place(id), parts))
         });
     }
 
@@ -360,15 +360,10 @@ impl Work<'_> {
         let edit = file_row(rows, name, kind, self.files, &mut after);
         let ids = self.ids;
         self.steps.apply(self.session, edit, |session, token| {
-            let wanted = match after.first() {
-                Some(Some(path)) => Some(session.use_file(path, name, token)?),
-                _ => None,
-            };
-            session
-                .editor
-                .change_components(name, Some(token), ids, |_, parts| {
-                    set(parts, wanted.clone());
-                })
+            // A file that is new to the level is named by its path.
+            let wanted = after.first().cloned().flatten();
+            let step = Step::live(name, token);
+            changes::change_components(session, step, ids, |_, parts| set(parts, wanted.clone()))
         });
     }
 
@@ -601,8 +596,10 @@ fn object(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             rows.row("Name", None, |ui, _, _| ui.label(name[0].as_str()));
         } else {
             let edit = rows.whole_text("Name", &mut name);
-            work.steps.apply(work.session, edit, |session, _| {
-                session.editor.rename(id, name[0].trim())
+            work.steps.apply(work.session, edit, |session, token| {
+                let inputs = [("id", (id as f64).into()), ("name", name[0].trim().into())];
+                let step = Step::live("Rename Object", token);
+                changes::ask(session, "object.rename", inputs, step).map(drop)
             });
         }
         if let Some(prefab) = prefab {
@@ -638,8 +635,7 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
     let mut after = positions.clone();
     let edit = rows.vector("Position", &mut after, NumberSpec::length(), Some([0.0; 3]));
     work.steps.apply(work.session, edit, |session, token| {
-        let editor = &mut session.editor;
-        editor.change_places("Move", Some(token), ids, |id, place| {
+        changes::change_places(session, Step::live("Move", token), ids, |id, place| {
             let mut to = place.translation.to_array();
             keep(&mut to, positions[at(id)], after[at(id)]);
             place.translation = Vec3::from_array(to);
@@ -659,14 +655,22 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
     let mut after = angles.clone();
     let edit = rows.vector("Turn", &mut after, NumberSpec::angle(), Some([0.0; 3]));
     work.steps.apply(work.session, edit, |session, token| {
-        let editor = &mut session.editor;
-        editor.change_places("Rotate", Some(token), ids, |id, place| {
-            let wanted = after[at(id)];
-            if wanted != angles[at(id)] {
-                let [x, y, z] = wanted.map(|angle| angle as f32);
-                place.rotation = Quat::from_euler_xyz(x, y, z).normalize();
-                turns.insert(id, (place.rotation, wanted));
+        let step = Step::live("Rotate", token);
+        changes::together(session, step, |session| {
+            for &id in ids {
+                let wanted = after[at(id)];
+                if wanted == angles[at(id)] {
+                    continue;
+                }
+                let ids = Loose::from([id as f64]);
+                let turn = wanted.map(f64::to_degrees).into();
+                let inputs = [("ids", ids), ("turn", turn)];
+                changes::ask(session, "object.place", inputs, step)?;
+                if let Some(place) = session.editor.local(id) {
+                    turns.insert(id, (place.rotation, wanted));
+                }
             }
+            Ok(())
         })
     });
 
@@ -677,8 +681,7 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
     let spec = NumberSpec::default().range(0.001, f64::INFINITY);
     let edit = rows.vector("Scale", &mut after, spec, Some([1.0; 3]));
     work.steps.apply(work.session, edit, |session, token| {
-        let editor = &mut session.editor;
-        editor.change_places("Scale", Some(token), ids, |id, place| {
+        changes::change_places(session, Step::live("Scale", token), ids, |id, place| {
             let mut to = place.scale.to_array();
             keep(&mut to, scales[at(id)], after[at(id)]);
             place.scale = Vec3::from_array(to);
@@ -729,9 +732,12 @@ fn on_joint(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
         let Some(&(_, choice)) = changed.first() else {
             return Ok(());
         };
-        let ids: Vec<u64> = changed.into_iter().map(|(id, _)| id).collect();
+        let ids = changed.into_iter().map(|(id, _)| Loose::Number(id as f64));
         let joint = choice.checked_sub(1).map(|at| names[at].as_str());
-        session.editor.hang(&ids, joint, Some(token))
+        let joint = joint.map_or(Loose::None, Loose::from);
+        let inputs = [("ids", Loose::List(ids.collect())), ("joint", joint)];
+        let step = Step::live("On joint", token);
+        changes::ask(session, "object.hang", inputs, step).map(drop)
     });
 }
 
@@ -880,7 +886,9 @@ fn parts(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
         if work.all(has) && rows.removable_section(title, |rows| show(rows, work)) {
             if title == VEHICLE {
                 // Its wheels are nothing without it.
-                let done = work.session.editor.remove_vehicles();
+                let step = Step::once("Remove Vehicle");
+                let nothing = Loose::default();
+                let done = changes::ask(work.session, "object.remove_vehicle", nothing, step);
                 work.steps.problem = done.err().map(|e| e.to_string());
                 continue;
             }
@@ -1083,14 +1091,6 @@ fn light(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     work.toggle(rows, "Shadows", |c| Some(&mut c.light.as_mut()?.shadows));
 }
 
-pub fn spot(range: f32) -> LightKind {
-    LightKind::Spot {
-        range,
-        inner: 20.0,
-        outer: 30.0,
-    }
-}
-
 fn effect(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     effect_file(rows, work, "Effect file");
     let share = || NumberSpec::percent().range(0.0, 10.0);
@@ -1207,15 +1207,7 @@ fn sound_file(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
                     event: None,
                     ..sound
                 },
-                None => Sound {
-                    asset,
-                    event: None,
-                    volume: 1.0,
-                    pitch: 1.0,
-                    range: 20.0,
-                    looping: true,
-                    autoplay: true,
-                },
+                None => new_sound(asset, None),
             });
         },
     );
@@ -1233,30 +1225,21 @@ fn sound_bank(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, name: &str) {
     work.steps.apply(work.session, edit, |session, token| {
         let Some(Some(path)) = after.first() else {
             let take = |_, parts: &mut Components| parts.sound = None;
-            return (session.editor).change_components(name, Some(token), ids, take);
+            return changes::change_components(session, Step::live(name, token), ids, take);
         };
         let events = session.events_of(path)?;
         let Some(first) = events.first() else {
             let why = format!("`{path}` has no events yet. Edit it first.");
             return Err(EditError::Refused(why));
         };
-        let asset = session.use_file(path, name, token)?;
         let change = |_, parts: &mut Components| {
-            let new = || Sound {
-                asset: asset.clone(),
-                event: None,
-                volume: 1.0,
-                pitch: 1.0,
-                range: 20.0,
-                looping: true,
-                autoplay: true,
-            };
+            let new = || new_sound(path.clone(), None);
             let sound = parts.sound.get_or_insert_with(new);
-            sound.asset.clone_from(&asset);
+            sound.asset.clone_from(path);
             let old = sound.event.take().filter(|event| events.contains(event));
             sound.event = old.or_else(|| Some(first.clone()));
         };
-        (session.editor).change_components(name, Some(token), ids, change)
+        changes::change_components(session, Step::live(name, token), ids, change)
     });
 }
 
@@ -1488,82 +1471,3 @@ fn missing(
     }
     picked
 }
-
-/// Give a part to all selected objects that lack it.
-pub fn add_part(
-    editor: &mut LevelEditor,
-    part: &str,
-    shapes: &ModelShapes,
-) -> Result<(), EditError> {
-    let navigation = match part {
-        "part_walker" => Some(NavKind::Walker),
-        "part_nav_link" => Some(NavKind::Link),
-        "part_nav_volume" => Some(NavKind::Volume),
-        _ => None,
-    };
-    if let Some(kind) = navigation {
-        return editor.add_navigation_part(kind);
-    }
-    match part {
-        "part_joint" => return editor.join_selected(shapes),
-        "part_vehicle" => return editor.make_vehicles(shapes),
-        "part_wheel" => return editor.make_wheels(shapes),
-        "part_ride" => return path::add_ride(editor),
-        _ => {}
-    }
-    let ids: Vec<u64> = editor.selection().iter().copied().collect();
-    editor.change_components("Add Part", None, &ids, |_, parts| match part {
-        "part_collider" => {
-            let shape = match &parts.model {
-                Some(model) => Shape::Mesh(model.asset.clone()),
-                None => Shape::Box([1.0; 3]),
-            };
-            let new = || Collider::new(shape, Body::Static);
-            parts.collider.get_or_insert_with(new);
-        }
-        "part_breakable" => breakable::add(parts, shapes),
-        "part_falling" => {
-            parts.falling.get_or_insert_default();
-        }
-        "part_ragdoll" => {
-            parts.ragdoll.get_or_insert_default();
-        }
-        "part_light" => {
-            parts.light.get_or_insert_with(lamp);
-        }
-        "part_reverb" => {
-            parts.reverb.get_or_insert_with(ReverbZone::default);
-        }
-        "part_camera" => {
-            parts.camera.get_or_insert(CAMERA);
-        }
-        "part_path" => {
-            parts.path.get_or_insert_with(path::new_path);
-        }
-        "part_water" => water::add(parts),
-        "part_senses" => {
-            parts.senses.get_or_insert_default();
-        }
-        "part_start" => {
-            parts.spawn.get_or_insert_with(|| "player".to_owned());
-        }
-        _ => {}
-    })
-}
-
-pub fn lamp() -> Light {
-    Light {
-        kind: LightKind::Point { range: 10.0 },
-        color: [1.0; 3],
-        intensity: 5.0,
-        size: Light::SIZE,
-        shadows: false,
-    }
-}
-
-pub const CAMERA: Camera = Camera {
-    fov: 60.0,
-    near: 0.1,
-    far: 1000.0,
-    active: false,
-};

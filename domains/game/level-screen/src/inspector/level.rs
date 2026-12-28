@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
+use game_editor::commands::{Step, changes};
 use game_editor::session::Session;
 use live_link::level_document::{Air, AssetKind, Curve, Fog, Mist, Sun, WorldSettings};
 use studio_ui::controls::color::ColorSpec;
@@ -24,10 +25,7 @@ impl World<'_> {
 
     fn apply(&mut self, label: &str, edit: Edit, change: impl FnOnce(&mut WorldSettings)) {
         self.steps.apply(self.session, edit, |session, token| {
-            session.editor.edit_live(label, token, |tx| {
-                change(tx.world());
-                Ok(())
-            })
+            changes::change_world(session, Step::live(label, token), change)
         });
     }
 
@@ -98,10 +96,9 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
             let mut name = [world.session.editor.level().name.clone()];
             let edit = rows.whole_text("Name", &mut name);
             world.steps.apply(world.session, edit, |session, token| {
-                session.editor.edit_live("Rename Level", token, |tx| {
-                    name[0].trim().clone_into(tx.name());
-                    Ok(())
-                })
+                let step = Step::live("Rename Level", token);
+                let inputs = [("name", name[0].trim().into())];
+                changes::ask(session, "level.rename", inputs, step).map(drop)
             });
             let size = NumberSpec::length().range(1.0, 1e6);
             let now = world.now().size;
@@ -142,11 +139,18 @@ fn others(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
         let mut name = file.name.clone();
         let (edit, gone) = rows.removable_text(label, &mut name);
         world.steps.apply(world.session, edit, |session, token| {
-            session.rename_file(&file.name, name.trim(), token)
+            let step = Step::live("Rename File", token);
+            let inputs = [
+                ("name", file.name.as_str().into()),
+                ("to", name.trim().into()),
+            ];
+            changes::ask(session, "file.rename", inputs, step).map(drop)
         });
         let edit = Edit::instant_if(gone);
         world.steps.apply(world.session, edit, |session, token| {
-            session.remove_file(&file.name, token)
+            let step = Step::live("Remove File", token);
+            let inputs = [("name", file.name.as_str().into())];
+            changes::ask(session, "file.remove", inputs, step).map(drop)
         });
     }
     let table = &world.session.editor.level().assets;
@@ -166,7 +170,8 @@ fn others(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
         return;
     };
     world.steps.apply(world.session, edit, |session, token| {
-        session.use_file(&path, "Add File", token).map(drop)
+        let step = Step::live("Add File", token);
+        changes::ask(session, "file.add", [("path", path.as_str().into())], step).map(drop)
     });
 }
 
@@ -210,13 +215,9 @@ fn sky(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
     let mut picture = [sky.texture.as_ref().map(|name| asset_path(level, name))];
     let edit = file_row(rows, "Panorama", AssetKind::Texture, files, &mut picture);
     world.steps.apply(world.session, edit, |session, token| {
-        let name = match &picture[0] {
-            Some(path) => Some(session.use_file(path, "Panorama", token)?),
-            None => None,
-        };
-        session.editor.edit_live("Panorama", token, |tx| {
-            tx.world().sky.texture = name;
-            Ok(())
+        let [picture] = picture;
+        changes::change_world(session, Step::live("Panorama", token), |world| {
+            world.sky.texture = picture;
         })
     });
 }

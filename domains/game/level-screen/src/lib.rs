@@ -5,19 +5,18 @@
 //! here can be undone, and an agent that uses the session sees the same level.
 //! [`Stage`] draws the picture of the level, and of the game while it is played.
 
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 
-use foundation::vec::{DVec3, Vec3};
-use game_editor::level_edit::{Drawing, EditError, NewPath, Viewport};
+use foundation::vec::DVec3;
+use game_editor::commands::{Step, changes};
+use game_editor::level_edit::{EditError, Viewport};
 use game_editor::session::{NavShown, Session};
 use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::LogLevel;
 use game_script::debug::Go;
-use live_link::level_document::{
-    AssetKind, Body, Collider, Components, Entity, Light, LightKind, MAX_AUTHORED_ENTITY_ID,
-    Script, Shape, Water, WaterKind, Waves,
-};
+use live_link::level_document::{AssetKind, Components, MAX_AUTHORED_ENTITY_ID, Script};
+use reflect::command::Loose;
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
 use studio_ui::controls::menu::{Menu, menu_bar};
@@ -30,13 +29,14 @@ use studio_ui::{
     CentralPanel, CommandSet, Context, Frame, Icon, Key, Margin, Modifiers, Palette, Panel,
     RichText, Shortcut, TextureId, Ui, theme, vec2,
 };
-use viewport_tools::{Mode, Side, Space};
+use viewport_tools::{Mode, Space};
 
 mod beside;
 mod breaking;
 mod burning;
 mod commands;
 mod cutscene;
+mod doing;
 mod files;
 mod graphs;
 mod ground;
@@ -55,6 +55,7 @@ mod thinking;
 mod view;
 mod wearing;
 
+pub use doing::table;
 pub use stage::Stage;
 
 pub use beside::Editor;
@@ -171,6 +172,8 @@ enum Next {
 
 pub struct LevelScreen {
     session: Session,
+    /// The interface that it shows in.
+    ctx: Context,
     viewport: Viewport,
     commands: CommandSet,
     menus: Vec<Menu>,
@@ -351,9 +354,7 @@ impl DockContent for Panels<'_> {
         Frame::new().inner_margin(Margin::same(4)).show(ui, |ui| {
             match panel {
                 OBJECTS => {
-                    let shown = self
-                        .outline
-                        .show(ui, &mut self.session.editor, self.commands);
+                    let shown = self.outline.show(ui, self.session, self.commands);
                     match shown {
                         Ok(picked) => self.picked.extend(picked),
                         Err(error) => self.problems.push(error),
@@ -409,8 +410,11 @@ impl DockContent for Panels<'_> {
 }
 
 impl LevelScreen {
-    pub fn new(session: Session) -> Self {
+    pub fn new(mut session: Session) -> Self {
+        // A window must not stand still. Files are read while it goes on.
+        session.set_patient(false);
         Self {
+            ctx: Context::default(),
             burning: Burning::new(session.root()),
             texts: Texts::new(session.root()),
             scripts: Scripts::new(session.root()),
@@ -676,6 +680,7 @@ impl LevelScreen {
     /// [`Stage`]. Without one, the level shows as lines.
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
+        self.ctx = ctx.clone();
         self.watch(&ctx);
         self.texts.update(&ctx, self.beside.words());
         self.choose_cutscene();
@@ -902,7 +907,7 @@ impl LevelScreen {
         picked.extend(self.palette.show(&ctx, &mut self.commands));
         picked.extend(self.toasts.show(&ctx));
         for id in picked {
-            self.run(id, &ctx);
+            self.run(id);
         }
         self.ask(&ctx);
         out.request = self.request.take();
@@ -1198,7 +1203,7 @@ impl LevelScreen {
 
     // --- Commands ----------------------------------------------------------
 
-    fn run(&mut self, id: &'static str, ctx: &Context) {
+    fn run(&mut self, id: &'static str) {
         let file = match id {
             "undo" | "redo" => self.undo_file(),
             _ => self.active_file(),
@@ -1214,265 +1219,16 @@ impl LevelScreen {
             }
             return;
         }
-        let done = self.command(id, ctx);
+        let Some((name, inputs)) = commands::call_of(&self.commands, id) else {
+            return;
+        };
+        let title = self.commands.get(id).map(|command| command.title.clone());
+        let step = Step {
+            label: title.as_deref().map(|title| title.trim_end_matches('…')),
+            token: None,
+        };
+        let done = self.act(&name, inputs, step).map(drop);
         self.report(done);
-    }
-
-    fn command(&mut self, id: &'static str, ctx: &Context) -> Result<(), EditError> {
-        let editor = &mut self.session.editor;
-        match id {
-            "save" => self.save(None),
-            "save_as" => {
-                let name = self.session.path().file_name();
-                self.question = Some(Question::SaveAs {
-                    name: name.unwrap_or_default().to_string_lossy().into_owned(),
-                    problem: None,
-                });
-            }
-            "reload" => self.next(Next::Reload),
-            "open" => self.request = Some(Request::Choose),
-            "close" => self.next(Next::Leave(Request::Close)),
-            "quit" => self.next(Next::Leave(Request::Quit)),
-            "undo" => {
-                editor.undo();
-            }
-            "redo" => {
-                editor.redo();
-            }
-            "duplicate" => {
-                editor.duplicate_selected()?;
-            }
-            "delete" => {
-                if !self.viewport.remove_held_points(editor)? {
-                    editor.delete_selected()?;
-                }
-            }
-            "select_all" => {
-                let all: Vec<u64> = editor.level().entities.keys().copied().collect();
-                editor.select(all);
-            }
-            "select_none" => editor.select([]),
-            "group" => {
-                editor.group_selected("Group")?;
-            }
-            "to_top" => editor.reparent_selected(None)?,
-            "prefab_make" => {
-                let id = editor.selection().first().copied().unwrap_or(0);
-                let name = prefab_name(editor.name(id).unwrap_or_default());
-                self.question = Some(Question::Prefab {
-                    name,
-                    problem: None,
-                });
-            }
-            "prefab_reset" | "prefab_unpack" => {
-                if let Some(&copy) = editor.selection().first() {
-                    if id == "prefab_reset" {
-                        editor.reset_to_prefab(copy)?;
-                    } else {
-                        editor.unpack_prefab(copy)?;
-                    }
-                }
-            }
-            "add_ground" => ground::create(editor)?,
-            "edit_graph" => {
-                if let Some(path) = graphs::of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "new_graph" => {
-                if let Some((model, _)) = graphs::figure_of_selection(&self.session) {
-                    self.question = Some(Question::NewGraph {
-                        name: graphs::name_beside(self.session.root(), &model),
-                        problem: None,
-                    });
-                }
-            }
-            "edit_bank" => {
-                if let Some(path) = bank_of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "edit_effect" => {
-                if let Some(path) = effect_of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "edit_script" => {
-                if let Some(path) = script_of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "edit_decal" => {
-                if let Some(path) = decal_of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "edit_material" => {
-                if let Some(path) = material_of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "edit_mind" => {
-                if let Some(path) = thinking::of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "edit_sequence" => {
-                if let Some(path) = cutscene::of_selection(&self.session) {
-                    self.open_file(&path);
-                }
-            }
-            "new_bank" | "new_effect" | "new_decal" | "new_material" | "new_mind" | "new_menu"
-            | "new_script" | "new_sequence" => {
-                let new = match id {
-                    "new_bank" => NEW_BANK,
-                    "new_effect" => NEW_EFFECT,
-                    "new_script" => NEW_SCRIPT,
-                    "new_decal" => NEW_DECAL,
-                    "new_material" => NEW_MATERIAL,
-                    "new_mind" => NEW_MIND,
-                    "new_sequence" => NEW_SEQUENCE,
-                    _ => NEW_MENU,
-                };
-                // Beside others of its kind, or what it is made of. Those that lie deep in the
-                // folders belong to something else, such as the sounds of a material.
-                let mut others = new
-                    .near
-                    .iter()
-                    .filter_map(|kind| self.files.by_kind().get(kind));
-                let folder = others.find_map(|files| {
-                    let near = files.iter().min_by_key(|file| file.matches('/').count());
-                    near?.rsplit_once('/')
-                });
-                let stem = match folder {
-                    Some((folder, _)) => format!("{folder}/{}", new.stem),
-                    None if id == "new_script" => format!("scripts/{}", new.stem),
-                    None => new.stem.to_owned(),
-                };
-                self.question = Some(Question::New {
-                    name: beside::free_path(self.session.root(), &stem, new.ending),
-                    new,
-                    problem: None,
-                });
-            }
-            "add_nav_link" | "add_nav_volume" => {
-                let at = Vec3::from(self.viewport.camera.pivot);
-                if id == "add_nav_link" {
-                    editor.add_link(at)?;
-                } else {
-                    editor.add_volume(at)?;
-                }
-            }
-            "add_path" | "add_road" | "add_river" | "draw_path" => {
-                self.viewport.sculpt = None;
-                let kind = match id {
-                    "add_road" => NewPath::Road,
-                    "add_river" => NewPath::River,
-                    _ => NewPath::Plain,
-                };
-                // The tool goes on with the path that is selected, and puts itself away again.
-                let mut chosen = editor.selection().iter().copied();
-                let chosen = chosen.next().filter(|_| chosen.next().is_none());
-                let open = |id: &u64| editor.path(*id).is_some_and(|path| !path.closed);
-                self.viewport.drawing = match (id, chosen.filter(open)) {
-                    ("draw_path", _) if self.viewport.drawing.is_some() => None,
-                    ("draw_path", Some(path)) => Some(Drawing::onwards(path)),
-                    _ => Some(Drawing::new(kind)),
-                };
-            }
-            _ if id.starts_with("add_") => {
-                let mut entity = new_object(id);
-                entity.transform.translation = Vec3::from(self.viewport.camera.pivot);
-                editor.add(entity)?;
-            }
-            _ if id.starts_with("part_") => {
-                let shapes = self.session.shapes().clone();
-                inspector::add_part(&mut self.session.editor, id, &shapes)?;
-            }
-            "move" | "rotate" | "scale" => {
-                self.viewport.sculpt = None;
-                self.viewport.drawing = None;
-                self.viewport.gizmo.mode = match id {
-                    "move" => Mode::Move,
-                    "rotate" => Mode::Rotate,
-                    _ => Mode::Scale,
-                };
-            }
-            "ground" => {
-                self.viewport.drawing = None;
-                if self.viewport.sculpt.take().is_none() {
-                    self.viewport.sculpt = Some(self.ground.brush());
-                    self.dock.open(GROUND);
-                }
-            }
-            "local" => {
-                let space = &mut self.viewport.gizmo.space;
-                *space = match space {
-                    Space::Local => Space::World,
-                    Space::World => Space::Local,
-                };
-            }
-            "snap" => self.viewport.snapping ^= true,
-            "grid" => self.view.grid ^= true,
-            "colliders" => self.view.all_colliders ^= true,
-            "effects" => self.burning.moves ^= true,
-            "navigation" => self.view.navigation.on ^= true,
-            "cuts" => self.view.cuts.on ^= true,
-            "flat" => self.viewport.camera.orthographic ^= true,
-            "frame" => {
-                let shapes = self.session.shapes();
-                self.viewport.frame(&self.session.editor, shapes);
-            }
-            "front" => self.viewport.camera.stand(Side::Front),
-            "back" => self.viewport.camera.stand(Side::Back),
-            "left" => self.viewport.camera.stand(Side::Left),
-            "right" => self.viewport.camera.stand(Side::Right),
-            "top" => self.viewport.camera.stand(Side::Top),
-            "bottom" => self.viewport.camera.stand(Side::Bottom),
-            "panels" => self.dock.set_layout(arrangement()),
-            "panel_objects" => self.dock.open(OBJECTS),
-            "panel_files" => self.dock.open(FILES),
-            "panel_properties" => self.dock.open(PROPERTIES),
-            "panel_ground" => self.dock.open(GROUND),
-            "files_undo" => self.files.undo(),
-            "rescan" => self.files.rescan(ctx, self.session.root()),
-            "palette" => self.palette.open(),
-            "panel_messages" => self.dock.open(MESSAGES),
-            "texts" => self.open_file(words_screen::FOLDER),
-            "panel_debugger" => self.dock.open(DEBUGGER),
-            "find_scripts" => {
-                let chosen = match self.active_file().and_then(|path| self.beside.get(path)) {
-                    Some(Editor::Script(script)) => script.selected().concat(),
-                    _ => String::new(),
-                };
-                self.search.start(&chosen);
-                if !self.dock.is_open(SEARCH) {
-                    self.dock.open(MESSAGES);
-                }
-                self.dock.open(SEARCH);
-            }
-            "pause_script" => self.pause_scripts(),
-            "go_on" => self.go_on(Go::On),
-            "step_over" => self.go_on(Go::Over),
-            "step_into" => self.go_on(Go::Into),
-            "step_out" => self.go_on(Go::Out),
-            "stop_at_errors" => self.debug.at_errors ^= true,
-            "clear_stops" => self.scripts.stops.clear(),
-            "play" if self.playing.is_some() => self.stop(),
-            "play" => self.play(),
-            "pause" => {
-                if let Some(game) = &mut self.playing {
-                    game.paused ^= true;
-                }
-            }
-            "step" => {
-                if let Some(game) = &mut self.playing {
-                    game.one_step = true;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Run the level as it is now, saved or not.
@@ -1659,14 +1415,12 @@ impl LevelScreen {
     }
 
     fn write(&mut self, replace: bool, next: Option<Next>) {
-        match self.session.save(replace) {
-            Ok(()) => {
-                self.told = false;
-                match next {
-                    Some(next) => self.go(next),
-                    None => self.toasts.push(ToastKind::Success, "Saved"),
-                }
-            }
+        let inputs = [("replace", replace.into())];
+        match self.act("level.save", inputs, Step::default()) {
+            Ok(_) => match next {
+                Some(next) => self.go(next),
+                None => self.toasts.push(ToastKind::Success, "Saved"),
+            },
             Err(error) => self.complain(&error),
         }
     }
@@ -1688,12 +1442,8 @@ impl LevelScreen {
             Next::Leave(request) => self.request = Some(request),
             Next::Reload => {
                 self.viewport.cancel(&mut self.session.editor);
-                let done = self.session.reload();
-                self.told = false;
-                self.outline.reset();
-                self.inspector.reset();
-                self.view.navigation.reset();
-                self.report(done);
+                let done = self.act("level.reload", Loose::None, Step::default());
+                self.report(done.map(drop));
             }
         }
     }
@@ -1789,13 +1539,17 @@ impl LevelScreen {
                 let ending = graph_screen::ENDING;
                 match new_file(ctx, what, ending, name, problem.as_deref()) {
                     Named::Open(name) => self.question = Some(Question::NewGraph { name, problem }),
-                    Named::Done(name, path) => match graphs::create(&mut self.session, &path) {
-                        Ok(()) => self.open_new(ctx, &path),
-                        Err(error) => {
-                            let problem = Some(error);
-                            self.question = Some(Question::NewGraph { name, problem });
+                    Named::Done(name, path) => {
+                        let step = Step::once("Make Animation Graph");
+                        let inputs = [("path", path.as_str().into())];
+                        match self.act("file.create_graph", inputs, step) {
+                            Ok(_) => self.open_new(ctx, &path),
+                            Err(error) => {
+                                let problem = Some(error.to_string());
+                                self.question = Some(Question::NewGraph { name, problem });
+                            }
                         }
-                    },
+                    }
                     Named::Cancelled => {}
                 }
             }
@@ -1803,19 +1557,23 @@ impl LevelScreen {
                 let words = (new.title, new.button, new.about);
                 match new_file(ctx, words, new.ending, name, problem.as_deref()) {
                     Named::Open(name) => self.question = Some(Question::New { new, name, problem }),
-                    Named::Done(name, path) => match (new.create)(self.session.root(), &path) {
-                        Ok(()) => {
-                            self.open_new(ctx, &path);
-                            if new.ending == script_screen::ENDING {
-                                let done = give_script(&mut self.session, &path);
-                                self.report(done);
+                    Named::Done(name, path) => {
+                        let kind = doing::Kind::of(&new);
+                        let inputs = [("kind", kind.into()), ("path", path.as_str().into())];
+                        match self.act("file.create", inputs, Step::default()) {
+                            Ok(_) => {
+                                self.open_new(ctx, &path);
+                                if new.ending == script_screen::ENDING {
+                                    let done = give_script(&mut self.session, &path);
+                                    self.report(done);
+                                }
+                            }
+                            Err(error) => {
+                                let problem = Some(error.to_string());
+                                self.question = Some(Question::New { new, name, problem });
                             }
                         }
-                        Err(error) => {
-                            let problem = Some(error);
-                            self.question = Some(Question::New { new, name, problem });
-                        }
-                    },
+                    }
                     Named::Cancelled => {}
                 }
             }
@@ -1835,9 +1593,11 @@ impl LevelScreen {
                     None => self.question = Some(Question::SaveAs { name, problem }),
                     Some(Answer::Button(1)) => {
                         let path = self.beside(&name);
-                        match self.session.save_as(&path, there) {
-                            Ok(()) => {
-                                self.told = false;
+                        let path = path.strip_prefix(self.session.root()).unwrap_or(&path);
+                        let path = path.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+                        let inputs = [("path", path.as_str().into()), ("replace", there.into())];
+                        match self.act("level.save_as", inputs, Step::default()) {
+                            Ok(_) => {
                                 self.toasts.push(ToastKind::Success, "Saved");
                                 self.files.rescan(ctx, self.session.root());
                             }
@@ -1860,12 +1620,12 @@ impl LevelScreen {
                         let _ = TextField::new("Prefab name").show(ui, &mut name);
                         complaint(ui, problem.as_deref());
                     });
-                let id = self.session.editor.selection().first().copied();
-                match (answer, id) {
-                    (None, _) => self.question = Some(Question::Prefab { name, problem }),
-                    (Some(Answer::Button(1)), Some(id)) => {
-                        let made = self.session.editor.make_prefab(id, name.trim());
-                        if let Err(error) = made {
+                match answer {
+                    None => self.question = Some(Question::Prefab { name, problem }),
+                    Some(Answer::Button(1)) => {
+                        let inputs = [("name", name.trim().into())];
+                        let step = Step::once("Make Prefab");
+                        if let Err(error) = self.act("prefab.make", inputs, step) {
                             let problem = Some(error.to_string());
                             self.question = Some(Question::Prefab { name, problem });
                         }
@@ -1900,84 +1660,6 @@ fn complaint(ui: &mut Ui, problem: Option<&str>) {
 fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
-}
-
-/// A name that prefabs may have, close to that of the object.
-fn prefab_name(object: &str) -> String {
-    let mut name: String = (object.trim().chars())
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        name.insert_str(0, "prefab_");
-    }
-    name
-}
-
-/// What the Create menu makes.
-fn new_object(id: &str) -> Entity {
-    let mut parts = Components::default();
-    let name = match id {
-        "add_start" => {
-            parts.spawn = Some("player".to_owned());
-            "Player Start"
-        }
-        "add_wall" => {
-            parts.collider = Some(Collider::new(Shape::Box([2.0; 3]), Body::Static));
-            "Blocking Box"
-        }
-        "add_zone" => {
-            parts.collider = Some(Collider::new(Shape::Box([2.0; 3]), Body::Sensor));
-            "Trigger Zone"
-        }
-        "add_lamp" => {
-            parts.light = Some(inspector::lamp());
-            "Point Light"
-        }
-        "add_spot" => {
-            parts.light = Some(Light {
-                kind: inspector::spot(15.0),
-                ..inspector::lamp()
-            });
-            "Spot Light"
-        }
-        "add_sun" => {
-            parts.light = Some(Light {
-                kind: LightKind::Directional,
-                intensity: 3.0,
-                shadows: true,
-                ..inspector::lamp()
-            });
-            "Directional Light"
-        }
-        "add_camera" => {
-            parts.camera = Some(inspector::CAMERA);
-            "Camera"
-        }
-        "add_lake" => {
-            parts.water = Some(Water::new(WaterKind::Lake([20.0; 2])));
-            "Lake"
-        }
-        "add_sea" => {
-            parts.water = Some(Water {
-                waves: Some(Waves {
-                    height: 0.8,
-                    length: 24.0,
-                    to: 0.0,
-                }),
-                clear: 10.0,
-                ..Water::new(WaterKind::Sea)
-            });
-            "Sea"
-        }
-        _ => "Object",
-    };
-    Entity::new(name, parts)
 }
 
 /// The sound bank that the selected object plays from.
@@ -2016,18 +1698,13 @@ fn give_script(session: &mut Session, path: &str) -> Result<(), EditError> {
     if ids.is_empty() {
         return Ok(());
     }
-    let label = "New Script";
-    // One step, whose number nothing else uses.
-    let token = u64::MAX - editor.revision();
-    let asset = session.use_file(path, label, token)?;
     let give = |_: u64, parts: &mut Components| {
         parts.script = Some(Script {
-            asset: asset.clone(),
+            asset: path.to_owned(),
             ..Script::default()
         });
     };
-    let done = (session.editor).change_components(label, Some(token), &ids, give);
-    done.map(|_| ())
+    changes::change_components(session, Step::once("New Script"), &ids, give)
 }
 
 /// The decal of the selected object.

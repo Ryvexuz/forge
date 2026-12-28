@@ -10,18 +10,19 @@ use foundation::mat::Mat3;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
+use game_editor::commands::{Step, changes, degrees as turn_in_degrees, numbers};
 use game_editor::level_edit::{EditError, Eye, LevelEditor, Viewport};
 use game_editor::session::{Moment, Reads, Session};
 use game_runtime::world::{Cover, Model, SCENE_MATERIAL, View, degrees, scene_looks};
 use game_script::space::{place, unplace};
 use graph_screen::{Models, read_model};
-use live_link::level_document::{Animation, AssetKind, Components, Entity, LightKind, Value};
+use live_link::level_document::{Animation, AssetKind, LightKind, Value};
 use sequence::Sequence;
 use sequence_screen::{Ear, Moved, Now, Place, Stage, ValueKind};
 use studio_ui::Context;
 use studio_ui::loading::Library;
 
-use crate::inspector::{self, asset_path};
+use crate::inspector::asset_path;
 use crate::wearing::Wearing;
 
 /// Files that a cutscene names and the level does not have.
@@ -593,13 +594,15 @@ impl Stage for LevelStage<'_> {
         let name = std::iter::once("Camera".to_owned())
             .chain(numbered)
             .find(free)?;
-        let parts = Components {
-            camera: Some(inspector::CAMERA),
-            ..Components::default()
-        };
-        let mut entity = Entity::new(&name, parts);
-        entity.transform = stands(&view);
-        match self.session.editor.add(entity) {
+        let stands = stands(&view);
+        let inputs = [
+            ("name", name.as_str().into()),
+            ("at", numbers(stands.translation).into()),
+            ("turn", turn_in_degrees(stands.rotation).into()),
+            ("camera", true.into()),
+        ];
+        let step = Step::once("Add Camera");
+        match changes::ask(self.session, "object.create", inputs, step) {
             Ok(_) => Some(name),
             Err(error) => {
                 self.done(Err(error));
