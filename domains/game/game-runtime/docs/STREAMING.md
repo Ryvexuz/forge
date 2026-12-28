@@ -357,6 +357,46 @@ card, which explains most of them. In one run four frames spent 29 to 36 ms on g
 without waiting for a processor. That did not happen again in three more runs, and its cause is not
 known; the computer was short of memory then.
 
+### Walkers on large ground
+
+The walking surface follows the ground that is loaded, and a
+[map of long ways](WORLD.md#walking) takes a walker further than that.
+
+`walk_bench --cross 30 --size 4096 --seconds 40 --played`: hills, somebody driving at 30 m/s, half the
+walkers beside them and half far apart, all as fast. Taken on a laptop that was busy with other work.
+
+| | 2 walkers | 20 walkers |
+|---|---|---|
+| Step, median | 0.57 ms | 1.45 ms |
+| Step, 99% | 1.45 ms | 2.87 ms |
+| Longest step | 6.4 ms | 7.1 ms |
+| Distance made good, on the average / at least | 1,080 / 1,060 m | 962 / 777 m |
+| Steps below a quarter of their speed | 1.2% | 1.5% |
+| Map of long ways | 64 squares, 325 KiB | 384 squares, 1.8 MiB |
+| Memory, most | 79 MiB | 132 MiB |
+
+With 8 tiles built each step on one thread, as before, 20 such walkers got 457 m in 38 seconds and
+stood or crept in 37% of their steps. A played game therefore builds 32 at once on all threads
+(951 m and 1.4% in the same run). A game that waits for what it asks for, as a rehearsal does, still
+builds 8.
+
+`cargo run --release -p navigation --example nav_bench`, one thread, the lower of two runs: a square of
+the map of long ways (128 m) is surveyed in 18 ms on the bench's level, where it takes 23 KiB; on the
+hills above it takes some 5 KiB. A 12.8 m tile of such hills is built in 1.0 ms and read from what was
+kept in 0.02 ms. The kept tiles take 1.6 MiB per km².
+
+Recast and Detour ([recastnavigation](https://github.com/recastnavigation/recastnavigation), 9f4ce64)
+on the same hills, on the same computer:
+
+| per 12.8 m tile | Here | Recast and Detour |
+|---|---|---|
+| Built from the triangles | 1.0 ms | 1.23 ms |
+| Brought back from what was kept | 0.02 ms (read) | 0.05 ms (from tile cache layers) |
+| Kept per km² | 1.6 MiB | 2.3 MiB (tiles), 7.4 MiB (compressed layers) |
+
+The second row is not like for like. The tile cache made one polygon per tile without height detail on
+this ground, and it can put obstacles into a tile it brings back, which reading a kept tile cannot.
+
 ## Not there yet
 
 - What large ground lacks compared with others, see [above](#ground).
