@@ -508,6 +508,45 @@ fn stars(dir: vec3<f32>, least: f32) -> vec3<f32> {
     return light * share * share * g.glow.w;
 }
 
+// How many times as bright the moon looks at night.
+const MOONSHINE: f32 = 9.0;
+
+// The face of the moon at this place on it, from -1 to 1 across and up, seen `wide` pixels wide. It is below the
+// tables of the sky, and beside it smaller ones, which do not flicker when they are far away.
+fn moon_face(at: vec2<f32>, wide: f32) -> f32 {
+    let size = vec2<f32>(textureDimensions(panorama));
+    let level = clamp(floor(log2(128.0 / max(wide, 1.0)) + 0.5), 0.0, 4.0);
+    let side = 128.0 * exp2(-level);
+    let corner = vec2<f32>(select(128.0, 0.0, level < 0.5),
+        2.0 * SEEN.y + select(128.0 - 2.0 * side, 0.0, level < 0.5));
+    let place = clamp((0.5 + 0.5 * vec2<f32>(at.x, -at.y)) * side, vec2<f32>(0.5), vec2<f32>(side - 0.5));
+    return textureSampleLevel(panorama, tiled, (corner + place) / size, 0.0).r;
+}
+
+// Its light, with how much of the pixel it covers. `edge` is how wide that is.
+fn moon(dir: vec3<f32>, edge: f32) -> vec4<f32> {
+    let toward = g.moon[0].xyz;
+    let half = g.moon[0].w;
+    let off = distance(dir, toward);
+    if (half <= 0.0 || off > half + edge) {
+        return vec4<f32>(0.0);
+    }
+    let side = normalize(cross(toward, vec3<f32>(0.0, 1.0, 1e-4)));
+    let up = cross(side, toward);
+    var at = vec2<f32>(dot(dir, side), dot(dir, up)) / half;
+    at = at / max(length(at), 1.0);
+    let front = sqrt(max(1.0 - dot(at, at), 0.0));
+    // Its dust sends light back the way it came, so that a full one is as bright at its edge as in the middle.
+    var lit = 1.0;
+    if (g.moon[1].w < 0.5) {
+        let sun = select(g.moon[2].xyz, g.sun_dir.xyz, g.moon[4].w < 0.5);
+        let high = max(dot(side * at.x + up * at.y - toward * front, sun), 0.0);
+        lit = 2.0 * high / max(high + front, 1e-3);
+    }
+    let face = g.moon[1].rgb * (moon_face(at, 2.0 * half / edge) * lit);
+    return vec4<f32>(face, 1.0 - smoothstep(half - edge, half + edge, off));
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let dir = normalize(in.ray);
@@ -544,12 +583,21 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     }
     var color = to_linear(shown);
     var through = 1.0 - 0.9 * cover;
+    var face = vec4<f32>(0.0);
+    if (is_computed() && dir.y > -g.below.w) {
+        face = moon(dir, max(g.right.w, 0.0002));
+        // Eyes and film that are used to the dark see it as something that shines, by day it is as bright as a cloud.
+        let day = 100.0 * dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let dark = 1.0 / (1.0 + day * day);
+        color = color + face.rgb * (face.a * through * (1.0 + MOONSHINE * dark));
+    }
     if (is_computed() && g.glow.w > 0.0 && dir.y > -g.below.w) {
         // Eyes see fewer of them the brighter the sky is: those of magnitude 6 in a dark night, and with the sun six
         // degrees below the horizon those of magnitude 1. Low down the air takes most of them.
         let least = 1.3 * pow(max(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-8) / 5e-5, 0.6);
         if (least < 16.0) {
-            color = color + stars(dir, least) * (smoothstep(0.0, 0.25, dir.y) * through);
+            // None shine through the dark part of the moon.
+            color = color + stars(dir, least) * (smoothstep(0.0, 0.25, dir.y) * through * (1.0 - face.a));
         }
     }
     if (has_clouds()) {
@@ -560,12 +608,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 
     if (is_computed()) {
         // As large as it is. The land hides it.
-        let off = distance(dir, g.sun_dir.xyz);
+        let off = distance(dir, select(g.sun_dir.xyz, g.moon[2].xyz, g.moon[4].w > 0.5));
         let edge = max(g.right.w, 0.0002);
         let disc = 1.0 - smoothstep(g.haze.w - edge, g.haze.w + edge, off);
         let rim = sqrt(max(1.0 - off * off / (g.haze.w * g.haze.w), 0.0));
         let above = f32(dir.y > -g.below.w);
-        color = color + g.sun_color.rgb * (g.sun_color.w * disc * above * (0.4 + 0.6 * rim) * through);
+        color = color + g.moon[4].rgb * (disc * above * (0.4 + 0.6 * rim) * through);
     } else if (g.sun_color.w > 0.0) {
         // The disc is larger than life. Its light is what the bloom picks up.
         let off = distance(dir, g.sun_dir.xyz);

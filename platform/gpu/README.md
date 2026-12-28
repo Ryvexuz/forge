@@ -736,7 +736,12 @@ the top of the air, and what gets through to the ground is worked out.
   the light at the horizon, so hills far away turn blue. `Fog` comes on top.
 - `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
   lights what faces down.
-- A moon is a sun with less light, and there is only one of both at a time.
+- With `Sky::moon` there is a moon as well. The sun lights its face, so where the two stand says which part of it shines
+  and how much light it gives, a half one about a tenth of a full one as the real one does. The sky, the clouds and what
+  is lit by them get light from both. Direct light and shadows are those of the sun until all of it has set, and those of
+  the moon come while it goes another degree and a half down, when the sky is far brighter than either. By day it is a pale disc about as
+  bright as a cloud, and in the dark it shines ten times as bright as that. Its face is the real one, from a map of
+  NASA's.
 - `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky,
   as many of each magnitude as there. The
   brighter the sky is the fewer of them show, down to those of magnitude 1 with the sun six degrees below the horizon.
@@ -757,10 +762,12 @@ the horizon at sunset, where light that was scattered more than once counts as c
 of the method, and more steps do not change it. What the sun and the sky together give to the ground is within 2 % at
 noon, 10 % with the sun 2 degrees high, and up to 17 % too bright when it is 3 below the horizon.
 
-With the sun three degrees below the horizon the ground has about a five hundredth of the light of noon. `Post::adapt` finds what is as dark as that,
-but goes no further than its `stops`: ten or so show an evening until the blue is gone.
+With the sun three degrees below the horizon the ground has about a five hundredth of the light of noon. `Post::adapt`
+finds what is as dark as that, but goes no further than its `stops`: ten or so show an evening until the blue is gone.
+Light is stored finely enough for that: with 13 stops less of it and as much more exposure a picture is within a third of
+a level of 255, and with 17, which is a full moon, 3 % too dark (`eyes::what_is_dim_shows_as_what_is_bright`).
 
-The tables are 192 × 160, 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
+The tables are 192 × 160 (two with a moon), 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
 On an integrated Radeon 740M the wood took about 1 ms of 46 longer with it at 1920 × 1080, measured on a busy
 computer where the same picture varied by 2 ms.
 

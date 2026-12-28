@@ -50,8 +50,8 @@ use super::timing::{GpuTimes, Part, Timer};
 use super::water::{Basin, Waters};
 use super::wide::{LoadedTile, TileLoader, WideGround, WideTile};
 use super::{
-    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Sky, Smoothing, Vec3, dot, sub,
-    unit,
+    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Sky, Smoothing, Sun, Vec3, dot,
+    sub, unit,
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -123,6 +123,7 @@ struct Globals {
     clouds: [Vec4; 5],
     grade: [Vec4; 6],
     outlooks: [Vec4; 2],
+    moon: [Vec4; 5],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -669,8 +670,8 @@ pub struct SceneRenderer {
     atmosphere: Atmosphere,
     clouds: Clouds,
     cover: Cover,
-    /// The sky and the direction of the sun that are in `painted`.
-    painted_as: Option<(Sky, Vec3, Vec3)>,
+    /// The sky, the direction of the sun, and the light of that and the moon that are in `painted`.
+    painted_as: Option<(Sky, Vec3, [Vec3; 2])>,
     panorama: Option<Surroundings>,
     /// The table for finished colours, and whether somebody has set it.
     lookup: (wgpu::TextureView, bool),
@@ -843,7 +844,7 @@ impl SceneRenderer {
         let quality = Quality::HIGH;
         models.set_sampling(sampling_of(quality, false));
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
-        let atmosphere = Atmosphere::new(device, &text("sky"));
+        let atmosphere = Atmosphere::new(&ctx, &text("sky"));
         Self {
             steady: uniform("steady globals", size_of::<Globals>() as u64),
             temporal: None,
@@ -1481,18 +1482,19 @@ impl SceneRenderer {
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
         profiler::zone!("scene");
         let choose = profiler::open!("what to draw");
-        // Above the air the sun has the colour that it was given, and on the ground what gets through.
-        let above = frame.environment.sun.color;
+        // What shines on the ground is the sun, and when that has set the moon, with what of its light gets through.
+        let asked = frame.environment;
         let mut through = *frame;
-        let (sun, sky) = (&mut through.environment.sun, &frame.environment.sky);
-        if let (Some(air), None) = (sky.air, sky.panorama) {
-            let up = unit(sun.direction, [0.0, 1.0, 0.0])[1];
-            let part = air.sunlight(air.height * 1e-3, up, sun.size);
-            sun.color = std::array::from_fn(|k| sun.color[k] * part[k]);
-            self.atmosphere.prepare(&self.ctx, air, up, sun.size);
+        let suns = Suns::of(&asked);
+        if let (Some(air), None) = (asked.sky.air, asked.sky.panorama) {
+            through.environment.sun = suns.shining(&air, air.height * 1e-3).0;
+            let up = |sun: Sun| sun.direction[1];
+            let shining = (up(suns.first()), asked.sun.size, suns.second().map(up));
+            self.atmosphere.prepare(&self.ctx, air, shining);
         }
+        let above = suns.first().color;
         let frame = &through;
-        let weather = weather(frame, above).filter(|_| self.quality.clouds > 0);
+        let weather = weather(frame, &suns).filter(|_| self.quality.clouds > 0);
         let all_clouds = if let Some(weather) = weather {
             let source = || source(Sampling::Four, "clouds");
             if self.clouds.fit(&self.ctx, source, self.quality.clouds) {
@@ -2353,7 +2355,7 @@ impl SceneRenderer {
         globals.finish[2] = f32::from(u8::from(self.format.is_srgb()));
         globals.finish[3] = f32::from(u8::from(inner != size));
         if let (Some(air), None) = (frame.environment.sky.air, frame.environment.sky.panorama) {
-            compute_sky(&mut globals, &air, &frame.environment, above);
+            compute_sky(&mut globals, &air, &asked, &suns);
         }
         globals.clouds = self.clouds.numbers();
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -2418,7 +2420,11 @@ impl SceneRenderer {
             self.painted_as = None;
         }
         // The land around is part of a computed sky, and that is lit by the sun.
-        let lit_by = if sky.air.is_some() { above } else { [0.0; 3] };
+        let lit_by = if sky.air.is_some() {
+            [above, suns.second().map_or([0.0; 3], |other| other.color)]
+        } else {
+            [[0.0; 3]; 2]
+        };
         if sky.panorama.is_none() && self.painted_as != Some((sky, sun, lit_by)) {
             self.blurrer
                 .paint(&self.ctx, &self.clouds.views, &self.painted);
@@ -3154,9 +3160,6 @@ impl SceneRenderer {
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
         let blurred = blurred.map(|picture| {
-            use wgpu::BindingResource::{Sampler, TextureView};
-            let glows = [TextureView(&picture), Sampler(&self.clamped)];
-            let bright = bind(&ctx.device, "bloom", &self.layouts.bloom, &glows);
             let ending = Ending {
                 ctx: &ctx,
                 layouts: &self.layouts,
@@ -3167,7 +3170,7 @@ impl SceneRenderer {
                 overlay: &targets.overlay.texture,
                 lookup: &self.lookup.0,
             };
-            (bright, ending.of(&picture))
+            (ending.bright(&picture), ending.of(&picture))
         });
         let (bright, present) = match &blurred {
             Some((bright, present)) => (bright, present),
@@ -3448,18 +3451,7 @@ impl SceneRenderer {
                     self.eyes.state.as_entire_binding(),
                 ],
             ),
-            bright_from: finished
-                .iter()
-                .map(|from| {
-                    let what = [
-                        TextureView(from),
-                        Sampler(&self.clamped),
-                        globals.clone(),
-                        self.eyes.state.as_entire_binding(),
-                    ];
-                    bind(device, "glare", &l.glare, &what)
-                })
-                .collect(),
+            bright_from: finished.iter().map(|from| ending.bright(from)).collect(),
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
@@ -3512,6 +3504,18 @@ impl Ending<'_> {
         ];
         let layout = &self.layouts.present;
         bind(&self.ctx.device, "present", layout, &what)
+    }
+
+    /// For what in it is bright enough to spread.
+    fn bright(&self, finished: &wgpu::TextureView) -> wgpu::BindGroup {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let what = [
+            TextureView(finished),
+            Sampler(self.sampler),
+            self.globals.as_entire_binding(),
+            self.eyes.state.as_entire_binding(),
+        ];
+        bind(&self.ctx.device, "glare", &self.layouts.glare, &what)
     }
 }
 
@@ -4219,53 +4223,152 @@ fn pack_globals(
         clouds: [[0.0; 4]; 5],
         grade: grade::packed(&post.grade, post.white, (post.grain, post.fringe)),
         outlooks: [[0.0; 4]; 2],
+        moon: [[0.0; 4]; 5],
     }
 }
 
-/// The clouds with depth of a picture, if it has any. `above` is the sun over the air.
-fn weather(frame: &Frame, above: Vec3) -> Option<Weather> {
-    let (sun, sky) = (&frame.environment.sun, &frame.environment.sky);
+/// The sun, and the moon if there is one, with their light above the air.
+#[derive(Clone, Copy, Debug)]
+struct Suns {
+    sun: Sun,
+    moon: Option<Sun>,
+    /// The moon lights the ground, as the sun has set.
+    moonlit: bool,
+}
+
+impl Suns {
+    fn of(environment: &Environment) -> Self {
+        let turned = |sun: Sun| Sun {
+            direction: unit(sun.direction, [0.0, 1.0, 0.0]),
+            ..sun
+        };
+        let (sun, sky) = (environment.sun, &environment.sky);
+        let air = sky.air.filter(|_| sky.panorama.is_none());
+        let moon = sky.moon.filter(|_| air.is_some());
+        let mut suns = Self {
+            sun: turned(sun),
+            moon: moon.map(|moon| {
+                turned(Sun {
+                    direction: moon.direction,
+                    color: moon.light(sun.direction),
+                    size: moon.size,
+                    ..sun
+                })
+            }),
+            moonlit: false,
+        };
+        if let Some(air) = air {
+            suns.moonlit = suns.shining(&air, air.height * 1e-3).1;
+        }
+        suns
+    }
+
+    /// The one that shines at this height in kilometres, with what of its light gets there, and if it is the moon.
+    fn shining(&self, air: &Air, height_km: f32) -> (Sun, bool) {
+        let there = |sun: Sun| {
+            let part = air.sunlight(height_km, sun.direction[1], sun.size);
+            Sun {
+                color: std::array::from_fn(|k| sun.color[k] * part[k]),
+                ..sun
+            }
+        };
+        let sun = there(self.sun);
+        let Some(moon) = self.moon else {
+            return (sun, false);
+        };
+        if sun.color.iter().any(|c| *c > 0.0) {
+            return (sun, false);
+        }
+        // Its light comes while the sky gets darker by far more, so that nobody sees when shadows turn from the one to
+        // the other. Without a sun there is nothing to wait for.
+        let set = Air::set(height_km, self.sun.direction[1], self.sun.size);
+        let part = if self.sun.color.iter().any(|c| *c > 0.0) {
+            let t = (set / 1.5_f32.to_radians()).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        let moon = there(moon);
+        let color = moon.color.map(|c| c * part);
+        (Sun { color, ..moon }, true)
+    }
+
+    /// The one whose light falls on the ground.
+    fn first(&self) -> Sun {
+        self.moon.filter(|_| self.moonlit).unwrap_or(self.sun)
+    }
+
+    /// The other of the two, if there are two.
+    fn second(&self) -> Option<Sun> {
+        self.moon
+            .map(|moon| if self.moonlit { self.sun } else { moon })
+    }
+}
+
+/// The clouds with depth of a picture, if it has any.
+fn weather(frame: &Frame, suns: &Suns) -> Option<Weather> {
+    let sky = &frame.environment.sky;
     let (air, clouds) = (sky.air?, sky.clouds?);
     let layer = clouds.layer?;
     if sky.panorama.is_some() || clouds.cover <= 0.0 {
         return None;
     }
-    let toward = unit(sun.direction, [0.0, 1.0, 0.0]);
     let middle = air.height + layer.from + 0.5 * layer.high;
-    let lit = air.sunlight(middle * 1e-3, toward[1], sun.size);
+    let (sun, _) = suns.shining(&air, middle * 1e-3);
     let [air, dust] = air.parts();
     Some(Weather {
         layer,
         cover: clouds.cover.min(1.0),
-        sun: toward,
-        light: std::array::from_fn(|k| above[k] * lit[k]),
+        sun: sun.direction,
+        light: sun.color,
         air,
         dust,
     })
 }
 
-/// Has the shaders take the sky from its tables. `above` is the sun over the air.
-fn compute_sky(globals: &mut Globals, air: &Air, environment: &Environment, above: Vec3) {
+/// Has the shaders take the sky from its tables.
+fn compute_sky(globals: &mut Globals, air: &Air, environment: &Environment, suns: &Suns) {
     /// Light does not get brighter than this in the picture, so that the bloom of the sun stays in bounds.
     const DISC: f32 = 400.0;
     /// Kilometres. There it still shines on clouds when it has set on the ground.
     const CLOUDS: f32 = 3.0;
+    /// How much of its light the face of the moon sends back.
+    const FACE: f32 = 0.12 / std::f32::consts::PI;
     let sun = &environment.sun;
-    let up = globals.sun_dir[1];
     let size = sun.size.clamp(1e-3, 0.2);
-    let [x, y, z] = above;
+    let [x, y, z] = suns.first().color;
     globals.glow = [x, y, z, air.stars.max(0.0)];
     globals.tint[3] = 1.0;
     let [x, y, z] = air.land;
     globals.below = [x, y, z, air.dip()];
     let [x, y, z] = air.thickness();
     globals.haze = [x, y, z, size];
+    let seen = |toward: Vec3, size: f32| {
+        air.sunlight(air.height * 1e-3, unit(toward, [0.0, 1.0, 0.0])[1], size)
+    };
+    let with = |v: Vec3, w: f32| [v[0], v[1], v[2], w];
     if environment.sky.disc > 0.0 {
         let round = std::f32::consts::PI * size * size;
-        globals.sun_color[3] = (1.0 / round).min(DISC);
+        let disc = (1.0 / round).min(DISC);
+        let part = seen(sun.direction, size);
+        globals.moon[4] = std::array::from_fn(|k| match k {
+            3 => 0.0,
+            _ => sun.color[k] * part[k] * disc,
+        });
     }
-    let lit = air.sunlight(CLOUDS, up, size);
-    let color: Vec3 = std::array::from_fn(|k| (0.2 * above[k] * lit[k]).max(0.0).powf(1.0 / 2.2));
+    if let (Some(moon), Some(second)) = (&environment.sky.moon, suns.second()) {
+        let size = moon.size.clamp(1e-3, 0.2);
+        let part = seen(moon.direction, size);
+        let face = std::array::from_fn(|k| sun.color[k] * part[k] * FACE * moon.face.max(0.0));
+        let full = f32::from(u8::from(moon.full));
+        globals.moon[0] = with(unit(moon.direction, [0.0, 1.0, 0.0]), size);
+        globals.moon[1] = with(face, full);
+        globals.moon[2] = with(second.direction, 1.0);
+        globals.moon[3] = with(second.color, 0.0);
+        globals.moon[4][3] = f32::from(u8::from(suns.moonlit));
+    }
+    let up_there = suns.shining(air, CLOUDS).0.color;
+    let color: Vec3 = up_there.map(|c| (0.2 * c).max(0.0).powf(1.0 / 2.2));
     globals.cloud[..3].copy_from_slice(&color);
 }
 

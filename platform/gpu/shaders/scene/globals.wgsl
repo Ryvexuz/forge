@@ -59,4 +59,9 @@ struct Globals {
     // by, the first with 1 when any of this is to be done.
     grade: array<vec4<f32>, 6>,
     outlooks: array<vec4<f32>, 2>,  // the lowest cell of each grid of outlooks, and the metres along a cell, or nothing
+    // With a computed sky `sun_dir`, `sun_color` and `glow` are of the sun, or of the moon once that has set. Towards the
+    // moon, then half its width, or nothing without one; the light of its face, then 1 when it is full; towards the
+    // other of the two, then 1 when there is one; its light above the air; the light of the sun's disc, then 1 when
+    // the sun has set.
+    moon: array<vec4<f32>, 5>,
 };
