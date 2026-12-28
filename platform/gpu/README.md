@@ -643,7 +643,7 @@ this one. The rougher the surface and the longer the way, the softer the part of
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
   is behind them leads. Grass has no mirrors and is not found by the rays, only seen behind other things.
 - The picture shows only the fronts of things. Where a ray passes behind one it may meet it or not, the less
-  surely the further behind. What is more than 16 times as bright as what is around it counts for less
+  surely the further behind. What is more than 4 times as bright as what is around it counts for less
   there, so that lamps have no streaks.
 - The first picture, and the first after the eye has jumped, have none. Parallel views never do.
 - `Quality::mirrors` says how many steps a ray takes at most: 64 at `high`, 128 at `best`. `low` and `medium`
@@ -738,15 +738,27 @@ the top of the air, and what gets through to the ground is worked out.
   lights what faces down.
 - A moon is a sun with less light, and there is only one of both at a time.
 - `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky,
-  as many of each magnitude as there. A bright sky hides
-  them, clouds are before them, and in a larger picture each stays as bright.
+  as many of each magnitude as there. The
+  brighter the sky is the fewer of them show, down to those of magnitude 1 with the sun six degrees below the horizon.
+  Clouds are before them, and in a larger picture each stays as bright.
 - The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
 
-`tests/scene/sky.rs` sends 20,000 paths of light through the same air for each of twelve directions, with the sun 50, 10
-and 2 degrees high. The picture is within 7 % by day and 12 % in the evening. Only the blue of the last degrees above
-the horizon at sunset is up to 19 % too dark, because light that was scattered more than once counts as coming
-from everywhere alike. That is part of the method, and more steps do not change it. What the sun and the sky
-together give to the ground at noon is 1.5 % less than what paths give.
+Light has more than three colours. The three numbers for air and ozone that Hillaire publishes are those of single
+wavelengths. The red one is where ozone takes hardly anything, though it takes most of the orange next to it, and so the
+sky after sunset was up to twice as red as it should be: purple, with blood-red clouds. The numbers here are fitted to 48
+wavelengths, and a small mix at the end turns them into the red, green and blue of a screen. For light that is scattered
+once, over nine heights of the sun from 60 degrees above the horizon to 6 below, that is 0.9 % off on average and 5 % at
+most, where the published numbers are 28 % off. With twice the air or ozone, or five times the dust, it is at most 2 %.
+It costs nothing.
+
+`tests/scene/sky.rs` sends paths of light of 24 wavelengths through the same air for each of sixteen directions, with the
+sun 50, 10 and 2 degrees high and 2 below the horizon. The picture is within 12 %, and 21 % in the last degrees above
+the horizon at sunset, where light that was scattered more than once counts as coming from everywhere alike. That is part
+of the method, and more steps do not change it. What the sun and the sky together give to the ground is within 2 % at
+noon, 10 % with the sun 2 degrees high, and up to 17 % too bright when it is 3 below the horizon.
+
+Four degrees below the horizon the sky is a thousandth as bright as at noon. `Post::adapt` finds what is as dark as that,
+but goes no further than its `stops`: ten or so show an evening until the blue is gone.
 
 The tables are 192 × 160, 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
 On an integrated Radeon 740M the wood took about 1 ms of 46 longer with it at 1920 × 1080, measured on a busy
@@ -845,7 +857,7 @@ smoothing: most of it is the cost of thin things in depth with four samples; the
 Light has no upper end, and a screen has. Three steps bring one to the other:
 
 - `Post::adapt` changes exposure by how bright the picture is. The brightness of every part of it, the middle
-  counting for more, goes into 32 steps of 0.6 stops each, and what is between the darkest tenth and the
+  counting for more, goes into 32 steps of 0.8 stops each, and what is between the darkest tenth and the
   brightest twelfth of them sets the goal. `share` is how far exposure goes towards it: with 0.6 a night is
   still darker than a day. It takes about a second to get used to the light and three to get used to the dark.
 - `Post::even` brings dark and bright parts of one picture nearer to each other. The picture is cut into

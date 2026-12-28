@@ -520,7 +520,8 @@ pub struct Air {
     pub height: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
-    /// How bright the stars are, 1 as they look to eyes that are used to the dark. A bright sky hides them.
+    /// How bright the stars are, 1 as they look to eyes that are used to the dark. A bright sky hides them. With
+    /// [`Post::adapt`] over many stops they get brighter as well, and need less.
     pub stars: f32,
 }
 
