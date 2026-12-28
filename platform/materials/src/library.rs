@@ -223,6 +223,29 @@ fn graph_flat_cells(p: vec3<f32>, detail: f32, rough: f32) -> vec3<f32> {
 }",
     ),
     (
+        "of_thing",
+        &["chance"],
+        "// `thing` comes from the renderer.
+fn graph_of_thing() -> vec3<f32> {
+    if (thing == 0u) {
+        return vec3<f32>(0.5);
+    }
+    return graph_three(graph_chance(thing));
+}",
+    ),
+    (
+        "hue",
+        &[],
+        "fn graph_hue(color: vec3<f32>, turn: f32) -> vec3<f32> {
+    let s = sin(turn * 6.2831853);
+    let c = cos(turn * 6.2831853);
+    let gray = (color.r + color.g + color.b) * ((1.0 - c) / 3.0);
+    let turned = max(color * c + (color.brg - color.gbr) * (s * 0.57735027) + gray, vec3<f32>(0.0));
+    let light = vec3<f32>(0.2126, 0.7152, 0.0722);
+    return turned * (dot(color, light) / max(dot(turned, light), 1e-5));
+}",
+    ),
+    (
         "laying",
         &["chance"],
         include_str!("../shaders/laying.wgsl"),
@@ -356,7 +379,7 @@ pub(crate) const LAID: &str = "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, 
     (*sum).piece = (*sum).piece + spots.piece * share;
 }
 fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: vec2<f32>, lay: i32, turn: f32,
-    strength: f32, moves: f32, inside: vec3<f32>) -> GraphLaid {
+    strength: f32, moves: f32, inside: vec3<f32>, other: f32) -> GraphLaid {
     // What moves takes its surface along, so that is laid in the space of the model. It is flat there.
     let own = moves > 0.5;
     let at = select(place, inside, own);
@@ -367,6 +390,8 @@ fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: 
     let out = GraphAlong(dx, dy, dpdx(place), dpdy(place), own);
     let whole = 1.0 / max(size, vec2<f32>(1e-3));
     let least = max(floor(cells + 0.5), vec2<f32>(1.0));
+    // Whole pictures further there are other pieces, and joints stay where they are.
+    let further = floor(graph_three(graph_chance(u32(max(other, 0.0) * 4095.0 + 0.5))).xy * 64.0);
     var sum = GraphLaid(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0);
     for (var i = 0; i < 3; i = i + 1) {
         if (sides[i] <= 0.0) {
@@ -386,12 +411,27 @@ fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: 
             right = up;
             up = -before;
         }
-        let uv = vec2<f32>(dot(at, right), -dot(at, up)) * whole;
+        let uv = vec2<f32>(dot(at, right), -dot(at, up)) * whole + further;
         graph_lay_NAME(&sum, uv, vec2<f32>(dot(dx, right), -dot(dx, up)) * whole,
             vec2<f32>(dot(dy, right), -dot(dy, up)) * whole, graph_along(out, right), graph_along(out, up), sides[i], least, lay, f32(i));
     }
     sum.normal = graph_unit(normal + sum.normal * strength);
     sum.broad = graph_broad(at);
+    return sum;
+}";
+
+/// What reads a picture without repeating it, with `PICTURE` for its number.
+pub(crate) const UNTILED: &str = "fn graph_untiled_PICTURE(uv: vec2<f32>) -> vec4<f32> {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let spots = graph_spots(uv, max(length(dx), length(dy)), vec2<f32>(1.0), 0, 0.0);
+    var sum = picture_wide_PICTURE(spots.first, dx, dy) * spots.shares.x;
+    if (spots.shares.y > 0.0) {
+        sum = sum + picture_wide_PICTURE(spots.second, dx, dy) * spots.shares.y;
+    }
+    if (spots.shares.z > 0.0) {
+        sum = sum + picture_wide_PICTURE(spots.third, dx, dy) * spots.shares.z;
+    }
     return sum;
 }";
 

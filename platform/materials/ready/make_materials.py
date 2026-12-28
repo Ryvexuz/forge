@@ -29,6 +29,9 @@ ALL = {
     "roof": ([1.2, 1.2], [6, 8], "roof", 0.30, 0.15, [1, 1, 1], 0.4, [0.055, 0.060, 0.030], 0.3, 0.8, STONE),
     "gravel": ([1.0, 1.0], [1, 1], "loose", 0.0, 0.17, [1, 1, 1], 0.25, [0.070, 0.055, 0.038], 0.0, 0.7, EARTH),
 }
+# How far one thing can be from another in hue, brightness and roughness, where that is natural.
+DIFFER = {"planks": (0.012, 0.10, 0.06), "bricks": (0.008, 0.08, 0.05), "concrete": (0.006, 0.07, 0.05),
+          "metal": (0.015, 0.10, 0.08)}
 # Those that stand on something. The others lie.
 STANDS = ("stones", "concrete", "plaster", "bricks", "planks", "bark", "metal")
 
@@ -75,6 +78,16 @@ def material(name):
     wires = {"scale": scale, "strength": relief, "moves": moves}
     if cells != [1, 1] and lay != "roof":
         wires["turn"] = g.parameter("turn", 0, "1 for a quarter turn, such as boards that stand", 1)
+    if name in DIFFER:
+        hue, bright, dull = DIFFER[name]
+        hue = g.parameter("each_hue", hue, "How far the hue of one thing is from another, 1 for all the way around", 0.5)
+        bright = g.parameter("each_light", bright, "How much brighter or darker one thing is than another", 1)
+        dull = g.parameter("each_rough", dull, "How much rougher or smoother one thing is than another", 1)
+        place = g.parameter("each_place", 1, "1 for other pieces of the pictures on each thing, 0 for the same", 1)
+        chance = g.node(0, "chance")
+        wires["other"] = g.node(0, "multiply", "Its Pieces", a=f"{chance}.x", b=place)
+        apart = g.node(1, "remap", "Below and Above", {"new_low": -1, "new_high": 1}, x=chance)
+        apart = g.node(2, "split", "How It Differs", x=apart)
     laid = g.node(1, "surface", "The Surface", sets, **wires)
     painted = g.node(1, "vertex_color")
     painted = g.node(2, "split", "Painted on the Model", x=painted)
@@ -91,6 +104,12 @@ def material(name):
         color = g.node(4, "multiply", a=f"{laid}.color", b=color)
     else:
         color = g.node(4, "multiply", a=f"{laid}.color", b=tint)
+    if name in DIFFER:
+        each = g.node(3, "multiply", a=f"{apart}.y", b=bright)
+        each = g.node(4, "add", "Each Its Brightness", {"b": 1}, a=each)
+        light = g.node(4, "multiply", a=light, b=each)
+        turn = g.node(3, "multiply", a=f"{apart}.x", b=hue)
+        color = g.node(4, "hue", "Each Its Hue", color=color, turn=turn)
     color = g.node(5, "multiply", "Clean", a=color, b=light)
 
     # Dirt lies deep, in patches, near the floor, and where the model says that things meet.
@@ -127,7 +146,11 @@ def material(name):
         out = g.node(8, "remap", sets={"new_low": 1, "new_high": 1.45}, x=out)
         color = g.node(9, "multiply", "Clean and Worn", a=color, b=out)
     color = g.node(10, "mix", "Color", a=color, b=mud, share=dirty)
-    rough = g.node(10, "mix", "Dirt Is Dull", {"b": 0.95}, a=f"{laid}.roughness", share=dirty)
+    rough = f"{laid}.roughness"
+    if name in DIFFER:
+        each = g.node(3, "multiply", a=f"{apart}.z", b=dull)
+        rough = g.node(9, "add", "Each Its Roughness", a=rough, b=each)
+    rough = g.node(10, "mix", "Dirt Is Dull", {"b": 0.95}, a=rough, share=dirty)
 
     step, hit, dust = touch
     touch = {"grip": grip, "step": f"sounds/{step}.wav", "hit": f"sounds/{hit}.wav"}

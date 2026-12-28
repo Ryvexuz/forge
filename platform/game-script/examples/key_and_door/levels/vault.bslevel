@@ -111,8 +111,8 @@ asset pillars material "materials/pillars.bsmat"
   bytes 158
 
 asset planks material "materials/planks.bsmat"
-  sha256 a27fb9cff950eb9a6ee58736a99e75658823b8d776692e1105e36c2407c0c3b9
-  bytes 6153
+  sha256 c1360917da44635805f8a168a7db6790f123c3cb6bf7da6e602d7469c8f4c5ed
+  bytes 8230
 
 asset planks_color texture "materials/pictures/planks_color.jpg"
   sha256 5169f1ec226f3978eb559f5524f0c64023a5d4bf25913082e9256afd36839de8

@@ -92,6 +92,18 @@ from one thing to the next, as on walls that stand side by side.
 others. `height` is for dirt, which lies low, and wear, which does not. Where the relief is too small to be seen it makes the
 surface rougher instead, so that it does not sparkle.
 
+A plain picture repeats, unless `repeats` of its node is `no`. `picture`, `relief`, `triplanar` and `triplanar_relief` then lay it as
+`loose` does. That is for large surfaces with pictures that have no joints, and [costs more](../../gpu/README.md#materials-of-nodes),
+because where patches meet it takes two or three looks at the picture instead of one.
+
+## Things that are not alike
+
+The node `chance` gives three numbers that are others for each thing. They come from the number of the entity in the level, so
+a thing keeps its look when it moves, in saved games and for everybody who plays together. All pieces of a laid road or a fence count as one
+thing. Mixed into a colour with `hue` and `multiply`, twenty crates of one model are twenty crates. `other` of a `surface` takes
+other pieces of its pictures for each number and leaves the joints where they are, so that walls beside each other still
+meet. What is not a thing, such as the far pictures of a large world, gets 0.5 for all three.
+
 ## Nodes
 
 An input that takes any kind of value makes one of what comes in: a single number becomes as wide as the other values. A
@@ -114,6 +126,7 @@ colour that goes into a number is its red.
 | `coordinates` | Coordinates | Where on its pictures a point is: larger or smaller, turned, moved, and moving with time |
 | `position` | Place | Where a point is: in the world, next to the thing it is on, or in its model |
 | `thing` | Place of the Thing | Where the thing itself is. The same for all of its points |
+| `chance` | Chance of the Thing | Three numbers from 0 to 1 that are others for each thing and stay with it, so that equal things differ |
 | `normal` | Normal | The direction that the surface faces, in the world |
 | `view` | View | The direction to the eye, and how far away it is |
 | `vertex_color` | Vertex Color | What was painted onto the points of the model |
@@ -185,6 +198,7 @@ colour that goes into a number is its red.
 | `on_top` | On Top | Where a surface faces some way in the world, such as up for snow or dust |
 | `add_relief` | Add Reliefs | Two normals of the same surface as one |
 | `bump` | Relief from Height | A normal from how high a pattern is, in metres |
+| `hue` | Hue | Turns a color around the wheel of colors and keeps how bright it is. 1 is all the way around |
 | `saturation` | Saturation | How colorful a color is: 0 is gray and 1 as it was |
 
 ### Own code
@@ -267,6 +281,16 @@ Everything in them is made by scripts in [ready/](../ready): [make_pictures.py](
 | `moves` | 1 for things that move |
 | `turn` | 1 for a quarter turn: boards that stand. Only for those with pieces |
 | `foot`, `floor` | So many metres of dirt above a floor at this height, for what stands |
+
+Things made of `planks`, `bricks`, `concrete` and `metal` are not all alike, and have parameters for that:
+
+| Parameter | Meaning |
+|---|---|
+| `each_hue` | How far the hue of one thing can be from the usual one. 1 is all the way around |
+| `each_light`, `each_rough` | How much brighter or darker, and rougher or smoother |
+| `each_place` | 1 for other pieces of the pictures on each thing, 0 for the same |
+
+With all of them at 0 they look the same.
 
 A material does not know what stands beside it. Where things meet and where they stick out is painted on the points of the
 model: white is neither, red 0 is a corner full of dirt, and green 0 an edge that everybody touches. For levels that are written by a script,

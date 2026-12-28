@@ -175,6 +175,7 @@ fn does(word: &str) -> Option<Does> {
             _ => at.world,
         },
         "thing" => |_, _, _, _| [0.0; 4],
+        "chance" => |_, _, _, _| [0.5; 4],
         "normal" | "relief" | "triplanar_relief" | "bump" | "add_relief" => |_, at, _, _| at.normal,
         "view" => |_, at, _, _| at.view,
         "vertex_color" | "side" => |_, _, _, _| [1.0; 4],
@@ -273,6 +274,20 @@ fn does(word: &str) -> Option<Does> {
         "saturation" => |[color, amount, ..], _, _, _| {
             let gray = dot(*color, [0.2126, 0.7152, 0.0722, 0.0]);
             each(|k| gray + (color[k] - gray) * amount[0])
+        },
+        "hue" => |[color, turn, ..], _, _, _| {
+            let (s, c) = (turn[0] * TAU).sin_cos();
+            let gray = (color[0] + color[1] + color[2]) * (1.0 - c) / 3.0;
+            let turned = each(|k| match k {
+                3 => 0.0,
+                _ => {
+                    let across = color[(k + 2) % 3] - color[(k + 1) % 3];
+                    (color[k] * c + across * s * 0.577_350_3 + gray).max(0.0)
+                }
+            });
+            let light = [0.2126, 0.7152, 0.0722, 0.0];
+            let kept = dot(*color, light) / dot(turned, light).max(1e-5);
+            turned.map(|v| v * kept)
         },
         _ => return None,
     };
@@ -554,6 +569,30 @@ mod tests {
         assert!(made.put(&mut rows, "power", &[0.5]));
         assert!(made.put(&mut rows, "shine", &[1.0, 0.0, 0.0]));
         close(made.average(&rows, &[], &own).glow, [0.5, 0.0, 0.0], 1e-4);
+    }
+
+    #[test]
+    fn hues_turn_and_stay_as_bright() {
+        let turned = |turn: f32| {
+            let made = of(&format!(
+                r#"
+            "nodes": [
+                {{"id": 1, "kind": "hue", "set": {{"color": [0.4, 0.2, 0.1], "turn": {turn}}}}}
+            ],
+            "output": {{"in": {{"color": "1"}}}}"#
+            ));
+            made.average(&made.rows, &[], &Average::default()).color
+        };
+        let light = |c: [f32; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+        close(turned(0.0), [0.4, 0.2, 0.1], 1e-4);
+        close(turned(1.0), [0.4, 0.2, 0.1], 1e-3);
+        // A third further red is green, and green is blue.
+        let third = turned(1.0 / 3.0);
+        assert!(third[1] > third[2] && third[2] > third[0], "{third:?}");
+        for turn in [0.02, 0.3, 0.5, 0.8] {
+            let apart = light(turned(turn)) - light(turned(0.0));
+            assert!(apart.abs() < 1e-3, "{turn}: {apart}");
+        }
     }
 
     #[test]

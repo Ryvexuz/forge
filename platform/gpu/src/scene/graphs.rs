@@ -130,7 +130,7 @@ pub(super) fn text(compiled: &Compiled, [before, after]: [&str; 2], group: u32) 
              fn picture_level_{i}(uv: vec2<f32>, level: f32) -> vec4<f32> {{\n    \
                  return textureSampleLevel({map}_map, {map}_way, uv, level);\n}}\n\
              fn picture_wide_{i}(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    \
-                 return textureSampleGrad({map}_map, {map}_way, uv, dx * g.past.y, dy * g.past.y);\n}}\n"
+                 return textureSampleGrad({map}_map, {map}_way, uv, dx * wider, dy * wider);\n}}\n"
         );
     }
     let first = text.matches('\n').count();

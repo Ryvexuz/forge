@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::average::{Steps, steps};
 use crate::def::{As, Blend, MaterialDef, Node, ParameterKind, PictureOf, Sides, Value, Wrap};
 use crate::kinds::{Choice, Input, Port, Usual, Width, inputs_of, kind_of, names_of};
-use crate::library::{LAID, part, type_of};
+use crate::library::{LAID, UNTILED, part, type_of};
 
 /// How many pictures one material can have, besides those of the model.
 pub const MAX_PICTURES: usize = 12;
@@ -167,6 +167,7 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
         pictures: Vec::new(),
         reads: BTreeMap::new(),
         laid: BTreeMap::new(),
+        untiled: BTreeSet::new(),
         parts: Vec::new(),
         codes: BTreeSet::new(),
         own: false,
@@ -191,6 +192,9 @@ pub fn compile(def: &MaterialDef, live: bool) -> Result<Compiled, Fault> {
             None,
             &lines.replace("RELIEF", &relief).replace("DATA", &data),
         );
+    }
+    for picture in &maker.untiled {
+        text.put(None, &UNTILED.replace("PICTURE", &picture.to_string()));
     }
     for id in &maker.codes {
         maker.write_code(*id, &mut text)?;
@@ -436,6 +440,8 @@ struct Maker<'a> {
     reads: BTreeMap<u32, usize>,
     /// The same for those that read three: colour, relief and data.
     laid: BTreeMap<u32, [usize; 3]>,
+    /// Pictures that something reads without repeating them.
+    untiled: BTreeSet<usize>,
     parts: Vec<&'static str>,
     codes: BTreeSet<u32>,
     own: bool,
@@ -664,6 +670,10 @@ impl<'a> Maker<'a> {
                             }
                             which.to_string()
                         }
+                        // Points of a model are too far apart for anybody to see that.
+                        _ if option.name == "repeats" && body.stage == Stage::Points => {
+                            "picture".to_owned()
+                        }
                         _ => {
                             let stands = word_of(node, option.name);
                             if stands.is_empty() {
@@ -697,6 +707,10 @@ impl<'a> Maker<'a> {
         self.relief |= matches!(kind.word, "own" | "relief");
         for need in kind.needs {
             self.need(need);
+        }
+        if node.text("repeats") == "no" && body.stage == Stage::Pixels {
+            self.need("laying");
+            self.untiled.extend(self.reads.get(&node.id));
         }
         body.lines
             .push((node.id, format!("let n{} = {line};", node.id)));

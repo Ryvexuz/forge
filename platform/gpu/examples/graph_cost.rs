@@ -89,6 +89,37 @@ fn ready(name: &str) -> Result<MaterialDef, Box<dyn Error>> {
     }
 }
 
+/// Colour, relief and roughness from three sides.
+fn sides(repeats: &str) -> Result<MaterialDef, Box<dyn Error>> {
+    let mut def = MaterialDef::default();
+    for (kind, picture, shows, input) in [
+        ("triplanar", "color", "color", "color"),
+        ("triplanar_relief", "relief", "", "normal"),
+        ("triplanar", "data", "data", "roughness"),
+    ] {
+        let id = def.add(kind, [0.0; 2]);
+        let node = def.node_mut(id).ok_or("no node")?;
+        let mut put =
+            |name: &str, text: String| node.set.insert(name.to_owned(), Value::Text(text));
+        put("picture", format!("pictures/soil_{picture}.jpg"));
+        put("repeats", repeats.to_owned());
+        if !shows.is_empty() {
+            put("as", shows.to_owned());
+        }
+        let output = match input {
+            "roughness" => "g",
+            "normal" => "out",
+            _ => "color",
+        };
+        let from = materials::Wire {
+            node: id,
+            output: output.to_owned(),
+        };
+        def.connect(from, 0, input)?;
+    }
+    Ok(def)
+}
+
 /// Another shader for each `i`, because the numbers of nodes are part of it.
 fn another(i: usize) -> Result<MaterialDef, Box<dyn Error>> {
     let mut def = ready(READY_MADE[i % READY_MADE.len()].name)?;
@@ -321,6 +352,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut all = vec![(BUILT_IN, None), ("only numbers", Some(plain))];
     for made in READY_MADE {
         all.push((made.name, Some(ready(made.name)?)));
+    }
+    for repeats in ["yes", "no"] {
+        let name = format!("three sides, repeats: {repeats}");
+        all.push((String::leak(name), Some(sides(repeats)?)));
     }
     let bare = [Placed::new(wall, place([0.0; 3]))];
     let mut frame = Frame::new(camera, env);

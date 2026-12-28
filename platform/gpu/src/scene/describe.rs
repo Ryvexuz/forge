@@ -290,6 +290,9 @@ pub struct Placed<'a> {
     /// [`Smoothing::Temporal`] keeps it sharp on its way. No two in a frame may have the same. Zero is
     /// for what never moves.
     pub key: u64,
+    /// By this number materials of nodes tell it from others like it, so that not all of them look the
+    /// same. It should stay with the thing for good. With zero it looks like the average.
+    pub chance: u32,
 }
 
 impl Placed<'_> {
@@ -308,6 +311,7 @@ impl Placed<'_> {
             visible: true,
             takes: u8::MAX,
             key: 0,
+            chance: 0,
         }
     }
 }
