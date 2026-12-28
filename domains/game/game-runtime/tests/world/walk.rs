@@ -603,10 +603,10 @@ fn tiles(folder: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// Where a walker goes around a wall of this length, step by step.
-fn around(wall: f32) -> Case {
+fn around(name: &str, wall: f32) -> Case {
     let wall = solid(2, "Wall", [0.0, 1.0, 0.0], [0.5, 2.0, wall]);
     let body = floor() + &wall + &walker(10, "W", [-6.0, 0.0, 0.0], &goer([6.0, 0.0, 0.0]));
-    Case::new("kept", "", &body)
+    Case::new(name, "", &body)
 }
 
 fn way_of(case: &Case) -> Vec<Vec3> {
@@ -623,7 +623,7 @@ fn way_of(case: &Case) -> Vec<Vec3> {
 /// them from there.
 #[test]
 fn surfaces_are_built_once_and_taken_from_then_on() {
-    let case = around(10.0);
+    let case = around("kept", 10.0);
     let root = case.level.parent().unwrap().parent().unwrap().to_path_buf();
     let (own, brought) = (root.join(".broadsword/pictures"), root.join("packed"));
     let first = way_of(&case);
@@ -680,7 +680,7 @@ fn what_moves_in_a_game_leaves_no_tiles_behind() {
 
 #[test]
 fn an_exported_game_brings_its_surfaces() {
-    let case = around(10.0);
+    let case = around("brought", 10.0);
     let target = case._folder.0.join("out/game");
     let project = Project::open(&case.level).unwrap();
     let player = Player {
