@@ -601,7 +601,15 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         }
     }
     if (has_clouds()) {
-        let clouds = clouds_along(dir);
+        var clouds: vec4<f32>;
+        if (g.clouds[4].z > 0.0) {
+            // Not where the pixel is, which moves a little when pictures add up.
+            let ndc = vec2<f32>(dot(dir, g.right.xyz) / dot(g.right.xyz, g.right.xyz),
+                -dot(dir, g.up.xyz) / dot(g.up.xyz, g.up.xyz)) / dot(dir, g.forward.xyz);
+            clouds = textureSampleLevel(cloud_look, clamped, ndc * 0.5 + 0.5, 0.0);
+        } else {
+            clouds = clouds_along(dir);
+        }
         color = color * clouds.a + clouds.rgb;
         through = clouds.a;
     }
