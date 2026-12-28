@@ -281,13 +281,18 @@ world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -
   [`air`](../../core/live-link/docs/LEVEL2.md) a low sun is red by itself, and it is night when it is well below the horizon.
   Leave `strength` alone there: it is the sun outside of the air, so a weaker one makes the evening sky black.
   Within `seconds` the sun goes along the shortest arc. Like `world.picture` it is about the computer that it is
-  called at, and what a call does not name is as the level has it. A day follows from the time of the level, which
-  every computer and saved game knows:
+  called at, and what a call does not name is as the level has it. So guests see nothing of a call in `start` or
+  `fixed_update`, which only run at the server. A property that they get as well, and `frame_update`, make a day for
+  everybody, also for those who come later. A saved game of a level with [`remember`](../../core/live-link/docs/LEVEL2.md)
+  keeps both, the property and the light:
 
   ```lua
+  replicate({ hours = "all" })
+  function fixed_update(dt)
+      entity:set("hours", (entity:get("hours") or 15) + dt / 60)      -- a minute is an hour
+  end
   function frame_update()
-      local hours = 15 + world.time() / 60          -- a minute is an hour
-      local turn = (hours - 6) / 12 * math.pi       -- up at 6, down at 18
+      local turn = ((entity:get("hours") or 15) - 6) / 12 * math.pi   -- up at 6, down at 18
       world.daylight({ from = vector.create(math.cos(turn), math.sin(turn), 0.4) })
   end
   ```

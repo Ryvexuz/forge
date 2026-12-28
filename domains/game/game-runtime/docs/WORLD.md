@@ -396,11 +396,11 @@ game runs. Levels do not list them, so players of one game can have different la
 old one in one go. A damaged file, or one from another version, is refused with its path and left as
 it is.
 
-A level with `remember` goes on where it was: what moves, colours on their way to other ones, marks and
+A level with `remember` goes on where it was: what moves, the sun and the sky of `world.daylight`, colours on their way to other ones, marks and
 how far they have faded, animation graphs with the states that they are in and the marks that their clips
 end at, how far a clip has come, blows that somebody has not got over and those who are about to lose
 their balance. States that were fading into each other are over that at once. A saved game does not have
-sounds, particles, tracks, the way grass was trodden, or hair and cloth, which begin at rest.
+sounds, particles, tracks, what `world.picture` changed, the way grass was trodden, or hair and cloth, which begin at rest.
 Waves begin anew with the time of the level.
 
 ## Drawing and sound
