@@ -177,15 +177,16 @@ street that is one model, are in the upper tree with several of their branches, 
   around them, and from 0.65 on they take only that. [Mirrors](#mirrors) and [outlooks](#outlooks) add what is
   sharp.
 - What the sky gives without anything in front of it is known exactly, and 64 rays are a poor measure of it. So rays
-  say which part of it is open, and that part is taken of the exact light. On surfaces it is the same: where the light
-  is about as bright as that of the open sky and of the same colour, straight on the surface and from the side that most
-  comes from, how it changes with the direction and what is mirrored come from the sky itself.
+  say which part of it is open, and that part is taken of the exact light. Probes keep for each direction how much of
+  the light is that of the open sky. On surfaces where it is nearly all, how it changes with the direction and what is
+  mirrored come from the sky itself.
   The pass for one pixel in four finds that out, as it knows how the triangle faces. Doing it in the scene pass costs
   1 ms more in the Foundry (740M, 1080p), as so large a shader then runs for a fifth fewer pixels at once.
 - A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
   only hold how much each differs from an even slope, which is put back after blending.
 - Corners and gaps in bright things are less dark than in dark ones, as light goes on from side to side there
   (Jimenez et al. 2016, "Practical Realtime Strategies for Accurate Indirect Occlusion").
+  At the foot of a step it is within 0.04 of the sum for dark and for bright material.
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
@@ -414,11 +415,14 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
 | | As close to Cycles as that median, or closer |
 |---|---|
 | Light of the surroundings goes through everything, as in those five | 34 of 44 |
-| With light that bounces and is blocked, as in games (`--bounced`) | 30 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
 
 - The hall of Sponza is where it matters most: 1.9 off with bounced light, and 50 without, as in the other five.
   A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
-  half of the light that they should.
+  half of the light that they should. Above the hall that studio is dark, and its lamps are as narrow as 5 degrees and
+  low at the sides. Less than one of the 64 rays of a probe meets them through the roof, and what a probe seldom sees
+  it holds as noise. Finer grids and more time change nothing about that. In a game the sun and lamps are found
+  directly.
 - With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
   renderers light with the exact picture of that studio, and probes with 64 rays of it.
 - What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a

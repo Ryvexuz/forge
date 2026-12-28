@@ -2,7 +2,8 @@
 @group(0) @binding(0) var<uniform> spacings: vec4<f32>;
 @group(0) @binding(1) var<storage, read> turns: array<Turn>;
 @group(0) @binding(2) var<storage, read> found: array<vec4<f32>>;  // FOUND for each turn
-@group(0) @binding(3) var<storage, read_write> light_known: array<vec2<u32>>;  // 36 for each probe, half floats
+@group(0) @binding(3) var<storage, read_write> light_known: array<vec2<u32>>;  // 36 for each probe, half floats; w: 0
+                                                                // for nothing, else 1 and how much of the sky it is
 @group(0) @binding(4) var<storage, read_write> reach_known: array<u32>;        // 196 for each
 @group(0) @binding(5) var light_shown: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(6) var reach_shown: texture_storage_2d_array<rgba16float, write>;
@@ -22,6 +23,10 @@ var<workgroup> colors: array<vec3<f32>, 64>;   // of what the rays have met
 var<workgroup> sights: array<vec4<f32>, 196>;
 var<workgroup> lean: vec4<f32>;
 
+fn bright_of(light: vec3<f32>) -> f32 {
+    return dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 // How the brightness of what a probe knows grows along each axis, and what it is on average.
 fn leaning_of() -> vec4<f32> {
     var sum = vec4<f32>(0.0);
@@ -32,7 +37,7 @@ fn leaning_of() -> vec4<f32> {
         // Texels at the corners of the octahedron cover more directions than those between them.
         let size = abs(dir.x) + abs(dir.y) + abs(dir.z);
         let share = size * size * size;
-        let bright = dot(lights[i].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) * share;
+        let bright = bright_of(lights[i].rgb) * share;
         sum = sum + bright * vec4<f32>(3.0 * dir, 1.0);
         total = total + share;
     }
@@ -102,7 +107,10 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         }
         // What the whole sky gives is known. So the rays only say which part of it is open.
         let sky = found[group.x * FOUND + 2u * RAYS + u32(place)].rgb;
-        let now = sum / max(total, 1e-6) + sky * open / max(all, vec3<f32>(1e-6));
+        let above = sky * open / max(all, vec3<f32>(1e-6));
+        let now = sum / max(total, 1e-6) + above;
+        // It is the light of the open sky as far as most of that arrives, and little else.
+        let clear = min(bright_of(open) / max(bright_of(all), 1e-9), bright_of(above) / max(bright_of(now), 1e-9));
         let known = light_known[probe * 36u + u32(place)];
         var light = vec4<f32>(unpack2x16float(known.x), unpack2x16float(known.y));
         if (forgets) {
@@ -111,9 +119,9 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
             // It stands in something, and what it sees there is of no use.
             light = vec4<f32>(select(light.rgb, vec3<f32>(0.0), first), 0.0);
         } else if (first || light.a <= 0.0) {
-            light = vec4<f32>(now, 1.0);
+            light = vec4<f32>(now, 1.0 + clear);
         } else {
-            light = vec4<f32>(mix(light.rgb, now, turn.weight), 1.0);
+            light = mix(light, vec4<f32>(now, 1.0 + clear), turn.weight);
         }
         lights[place] = light;
         light_known[probe * 36u + u32(place)] = vec2<u32>(pack2x16float(light.xy), pack2x16float(light.zw));
