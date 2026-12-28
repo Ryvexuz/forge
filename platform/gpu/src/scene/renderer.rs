@@ -64,7 +64,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
-const BLOOM_LEVELS: u32 = 5;
+/// The widest has a pixel for 128 by 128, so glare fades over a third of the picture.
+const BLOOM_LEVELS: u32 = 7;
 const NOISE_SIZE: usize = 256;
 /// How often in a row a picture stays the same before it is drawn at full size. A hand that turns
 /// the view pauses for less.
@@ -1722,7 +1723,7 @@ impl SceneRenderer {
         self.models
             .plan(&ctx, &sight, &placed, &views, (known, hides));
 
-        let mut glowing = Vec::new();
+        let mut glowing = glows::Chosen::default();
         let rule = if bounces {
             self.grounds.trace(frame.grounds);
             let ground = self.grounds.traced(frame.grounds);
@@ -1767,7 +1768,10 @@ impl SceneRenderer {
             let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
             let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
             let all = glows::gather(&mut things, frame.lights);
-            glowing = glows::chosen(&all, &view, self.quality.glows as usize);
+            // A picture holds the names of those that can lead, and has room for 255.
+            let sharp = self.quality.sharp_glows.min(255);
+            let most = [self.quality.glows, sharp].map(|n| n as usize);
+            glowing = glows::chosen(&all, &view, most);
             let outlooks = if mirrored { self.quality.outlooks } else { 0 };
             let part = self.rays.part(self.quality.bounce + outlooks);
             let some = |all: u32| (f64::from(all) * part).ceil() as u32;
@@ -1805,9 +1809,12 @@ impl SceneRenderer {
             gap(a).total_cmp(&gap(b))
         });
         nearest.truncate(MAX_LIGHTS);
-        let first_glowing = nearest.len();
-        nearest.extend(&glowing);
+        let placed_lamps = nearest.len();
+        nearest.extend(glowing.sharp.iter().map(|(lamp, _)| lamp));
+        nearest.extend(&glowing.rest);
         nearest.truncate(MAX_LIGHTS);
+        // The first of those whose light is found for one pixel in four.
+        let first_glowing = (placed_lamps + glowing.sharp.len()).min(nearest.len());
         let pixel = 2.0 * view.tan[1] / inner.1 as f32;
         let largest = self.quality.lamp_shadows.min(1024);
         let casting = nearest.iter().filter(|l| l.shadow && largest > 0);
@@ -1819,7 +1826,7 @@ impl SceneRenderer {
         // For each light where its shadow maps start in the list of the shader, if it has any.
         let mut tiles: Vec<PackedTile> = Vec::new();
         let mut packed: Vec<PackedLight> = Vec::new();
-        for light in &nearest {
+        for (i, light) in nearest.iter().enumerate() {
             let own = casting
                 .iter()
                 .position(|(other, _)| std::ptr::eq(*other, *light));
@@ -1829,14 +1836,24 @@ impl SceneRenderer {
                 tiles.extend(maps.iter().map(lamps::Map::packed));
                 (first, maps[0].view.texel)
             });
-            packed.push(lamps::pack(light, shadow));
+            let light = lamps::pack(light, shadow);
+            packed.push(match i.checked_sub(placed_lamps) {
+                None => light,
+                Some(i) => match glowing.sharp.get(i) {
+                    Some((_, channel)) => light.seen().through(*channel),
+                    None => light.seen(),
+                },
+            });
         }
         let mut lacks = 0;
-        if !packed[..first_glowing].iter().any(PackedLight::special) {
+        if !packed[..placed_lamps].iter().any(PackedLight::special) {
             lacks |= without::SPECIAL_LAMPS;
         }
-        if first_glowing == 0 {
+        if placed_lamps == 0 {
             lacks |= without::LAMPS;
+        }
+        if first_glowing == placed_lamps {
+            lacks |= without::GLOWS;
         }
         if !self.quality.soft_shadows {
             lacks |= without::SOFT_EDGES;
@@ -2258,8 +2275,10 @@ impl SceneRenderer {
         let seen_before = targets.mirrors.as_mut().and_then(|m| m.turn(&view));
         if seen_before.is_some() {
             let share = frame.environment.mirrors.min(1.0);
-            globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, 0.0];
+            let bare = f32::from(u8::from(frame.backdrop == Backdrop::Clear));
+            globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, bare];
         }
+        globals.mist[3] = placed_lamps as f32;
         if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
             && self.mist.ready()
         {
@@ -2347,7 +2366,8 @@ impl SceneRenderer {
                 .map(|&(own, m, part)| (&self.lamp_shadows.maps(own)[m], part));
             maps.zip(&tile_draws).enumerate()
         };
-        let matrices = matrices.chain(renewed_maps().map(|(_, ((map, _), _))| &map.view.matrix));
+        let lamps = renewed_maps().map(|(_, ((map, _), _))| &map.view.matrix);
+        let matrices = matrices.chain(lamps);
         while self.casters.len() < CASCADES + renewed.len() {
             let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cascade"),
@@ -3328,7 +3348,18 @@ impl SceneRenderer {
                     self.eyes.state.as_entire_binding(),
                 ],
             ),
-            bright_from: finished.iter().map(glows).collect(),
+            bright_from: finished
+                .iter()
+                .map(|from| {
+                    let what = [
+                        TextureView(from),
+                        Sampler(&self.clamped),
+                        globals.clone(),
+                        self.eyes.state.as_entire_binding(),
+                    ];
+                    bind(device, "glare", &l.glare, &what)
+                })
+                .collect(),
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
@@ -3421,9 +3452,10 @@ impl SceneRenderer {
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
         let [colors, details] = &self.decals.views();
-        let nothing = [&self.nothing; 2];
-        let [light, lean] = nearby.map_or(nothing, |near| near.views.each_ref());
-        let [nearest, seen] = mirrors.map_or(nothing, |m| [&m.nearest, &m.seen]);
+        let nothing = &self.nothing;
+        let [light, lean, part] = nearby.map_or([nothing; 3], |near| near.views.each_ref());
+        let [open, names] = nearby.map_or([nothing; 2], |near| near.lamps.each_ref());
+        let [nearest, seen] = mirrors.map_or([nothing; 2], |m| [&m.nearest, &m.seen]);
         bind(
             &self.ctx.device,
             "frame",
@@ -3461,6 +3493,9 @@ impl SceneRenderer {
                 TextureView(&self.cover.view),
                 TextureView(&self.bounce.outlooks.views[0]),
                 TextureView(&self.bounce.outlooks.views[1]),
+                TextureView(part),
+                TextureView(open),
+                TextureView(names),
             ],
         )
     }
@@ -3946,6 +3981,7 @@ fn pack_globals(
         // Colours come out as they went in.
         Display::Flat | Display::Wire => super::Post {
             exposure: 1.0,
+            white: 6500.0,
             tone: super::Tone::Neutral,
             bloom: 0.0,
             saturation: 1.0,
@@ -4030,7 +4066,12 @@ fn pack_globals(
         air: [fog.floor, env.wind[0], env.wind[1], 0.0],
         volume_origin: volume[0],
         volume_size: volume[1],
-        post: [post.exposure, post.bloom, post.saturation, post.contrast],
+        post: [
+            post.exposure,
+            post.bloom.clamp(0.0, 1.0),
+            post.saturation,
+            post.contrast,
+        ],
         finish: [post.vignette, post.occlusion.clamp(0.0, 1.0), 0.0, 0.0],
         lens: [
             f32::from(u8::from(view.parallel)),
@@ -4058,7 +4099,7 @@ fn pack_globals(
             0.0,
         ],
         clouds: [[0.0; 4]; 5],
-        grade: grade::packed(&post.grade, (post.grain, post.fringe)),
+        grade: grade::packed(&post.grade, post.white, (post.grain, post.fringe)),
         outlooks: [[0.0; 4]; 2],
     }
 }

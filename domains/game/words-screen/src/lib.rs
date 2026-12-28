@@ -16,6 +16,7 @@ use studio_ui::controls::choice::choice;
 use studio_ui::controls::sides::{Side, Sides};
 use studio_ui::controls::table::{Column, Table, TableState};
 use studio_ui::controls::text::TextField;
+use studio_ui::document::Contents;
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Id, Key, Margin, Palette, RichText,
     Shortcut, Ui, theme,
@@ -216,6 +217,16 @@ impl WordsScreen {
         self.document.look_again();
         self.checker.look_again();
         self.follow();
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {

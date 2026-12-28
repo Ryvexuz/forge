@@ -94,39 +94,6 @@ fn stands(parts: &Components) -> bool {
     (parts.collider.as_ref()).is_some_and(|collider| collider.body == Body::Static)
 }
 
-/// What holds it, after what moves it has changed.
-pub(super) fn fit(parts: &mut Components) {
-    let stands = stands(parts);
-    if let Some(breakable) = &mut parts.breakable {
-        match (stands, breakable.held) {
-            (true, Held::Loose) => breakable.held = Held::Bottom,
-            (false, Held::Bottom | Held::Top | Held::Edges) => breakable.held = Held::Loose,
-            _ => {}
-        }
-    }
-}
-
-/// Lets something break. It needs a shape for physics that stands or falls.
-pub(super) fn add(parts: &mut Components, shapes: &ModelShapes) {
-    let Some(model) = &parts.model else {
-        return;
-    };
-    if parts.collider.is_none() {
-        let sides = shapes.model_bounds(&model.asset);
-        let mut collider = Collider::new(Shape::Mesh(model.asset.clone()), Body::Static);
-        shape::reshape(&mut collider, 0, None, shapes);
-        if sides.is_some() {
-            parts.collider = Some(collider);
-        }
-    }
-    if parts.breakable.is_none() {
-        let mut breakable = Breakable::new(STUFF[0].pattern);
-        STUFF[0].put(&mut breakable);
-        parts.breakable = Some(breakable);
-    }
-    fit(parts);
-}
-
 fn count(
     rows: &mut Rows<'_, '_>,
     work: &mut Work<'_>,

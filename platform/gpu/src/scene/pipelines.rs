@@ -107,6 +107,8 @@ pub(super) struct Layouts {
     pub blur: wgpu::BindGroupLayout,
     pub resolve: [wgpu::BindGroupLayout; 2],
     pub bloom: wgpu::BindGroupLayout,
+    /// For the first of its pictures.
+    pub glare: wgpu::BindGroupLayout,
     pub present: wgpu::BindGroupLayout,
     /// The material of a model part, and as much of it as a depth pass needs.
     pub finish: wgpu::BindGroupLayout,
@@ -253,6 +255,9 @@ impl Layouts {
                     image(D2),
                     image(CubeArray),
                     texture(float(false), D2, false),
+                    image(D2),
+                    image(D2),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -284,6 +289,7 @@ impl Layouts {
             blur: layout("blur", &[image(D2)]),
             resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
             bloom: layout("bloom", &[image(D2), filtering]),
+            glare: layout("glare", &[image(D2), filtering, uniform, storage]),
             present: layout(
                 "present",
                 &[
@@ -342,6 +348,16 @@ const ADDED: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent::REPLACE,
+};
+
+/// The alpha says how much of what was there goes. Nobody reads it later.
+const SHARED: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
         operation: wgpu::BlendOperation::Add,
     },
     alpha: wgpu::BlendComponent::REPLACE,
@@ -490,7 +506,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 45] = [
+pub(super) const SHADERS: [(&str, &str); 46] = [
     (
         "shutter",
         wgsl!(
@@ -776,6 +792,16 @@ pub(super) const SHADERS: [(&str, &str); 45] = [
         ),
     ),
     ("bloom", wgsl!("fullscreen.wgsl", "bloom.wgsl")),
+    (
+        "glare",
+        wgsl!(
+            "globals.wgsl",
+            "fullscreen.wgsl",
+            "bloom.wgsl",
+            "glare.wgsl",
+            "light_scale.wgsl"
+        ),
+    ),
     (
         "present",
         wgsl!(
@@ -1125,6 +1151,7 @@ impl Pipelines {
             blur,
             resolve,
             bloom,
+            glare,
             present,
             kept,
         ] = [
@@ -1136,6 +1163,7 @@ impl Pipelines {
             "blur",
             "resolve",
             "bloom",
+            "glare",
             "present",
             "sun kept",
         ]
@@ -1412,9 +1440,9 @@ impl Pipelines {
             ),
             bright: full(
                 "bloom bright",
-                &layouts.bloom,
-                &bloom,
-                "fs_bright",
+                &layouts.glare,
+                &glare,
+                "fs_glare",
                 light,
                 None,
             ),
@@ -1432,7 +1460,7 @@ impl Pipelines {
                 &bloom,
                 "fs_grow",
                 light,
-                Some(ADDED),
+                Some(SHARED),
             ),
             present: full(
                 "present",
@@ -1549,6 +1577,8 @@ pub(super) mod without {
     /// Surfaces that are not in the depth pass, or not alone at their pixel. All others find their
     /// bounced light where a pass has left it, and need not ask the probes.
     pub const UNSEEN: u32 = 16;
+    /// Small things that glow and light each pixel for itself.
+    pub const GLOWS: u32 = 128;
 }
 
 impl ModelPipelines {

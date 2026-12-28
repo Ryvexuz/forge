@@ -16,7 +16,8 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - What bends keeps the rings it bends at. The way joints and morph targets move a vertex counts like a place it
   is at, so an elbow stays round although the arm was straight when it was made simpler.
 - Pictures move no further on the surface than the surface itself, and light may fall a little differently only
-  as far as the shape changes.
+  as far as the shape changes. A flat face next to a round one stays flat: meshoptimizer weighs how much a direction
+  turns by the area that turns, so a large face that tips a little counts as much as a small one that tips far.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
 - No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
@@ -175,6 +176,17 @@ street that is one model, are in the upper tree with several of their branches, 
   in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
   around them, and from 0.65 on they take only that. [Mirrors](#mirrors) and [outlooks](#outlooks) add what is
   sharp.
+- What the sky gives without anything in front of it is known exactly, and 64 rays are a poor measure of it. So rays
+  say which part of it is open, and that part is taken of the exact light. Probes keep for each direction how much of
+  the light is that of the open sky. On surfaces where it is nearly all, how it changes with the direction and what is
+  mirrored come from the sky itself.
+  The pass for one pixel in four finds that out, as it knows how the triangle faces. Doing it in the scene pass costs
+  1 ms more in the Foundry (740M, 1080p), as so large a shader then runs for a fifth fewer pixels at once.
+- A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
+  only hold how much each differs from an even slope, which is put back after blending.
+- Corners and gaps in bright things are less dark than in dark ones, as light goes on from side to side there
+  (Jimenez et al. 2016, "Practical Realtime Strategies for Accurate Indirect Occlusion").
+  At the foot of a step it is within 0.04 of the sum for dark and for bright material.
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
@@ -331,9 +343,16 @@ it, and a bar on the ground lights them from below, which the ground gets nothin
 small things that glow become lamps by themselves. When a model is loaded its glowing triangles are put together
 to flat rectangles, by the way they face and where they are, at most twelve in each place of 2.5 metres, each with the light that its picture
 has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
-does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
+does, exactly for its shape. From a range of three metres on both cast shadows, and what is inside of a ball or
+touches it, such as the bulb of a lantern, does not stand in its light. The light of most of them is worked out
 together with the bounced light, for one pixel in four, and so is where it comes from and how wide it is. From
 that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the thing itself.
+
+Bars and frames are often thinner than two pixels, and face another way than what is next to them. So the
+strongest balls light each pixel for itself. Only their shadows still come from the pass for one pixel in four,
+in a picture with four channels. Lamps next to each other have different ones, and at each place the lamp that
+gives the most there leads its channel. So every place has its own four, however many there are in the picture.
+What the others give, and that of a lamp that is about to be overtaken, comes the other way.
 
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
@@ -343,8 +362,12 @@ that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the
 - What is small and gives less than a hundredth of a lamp of strength one lights nothing, though it glows in the
   picture. Left to the probes, a blue bulb of a string of lights once made a whole front blue when a ray met it.
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
-- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
-  goes it fades.
+- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`, and
+  `Quality::sharp_glows` how many of them may light each pixel for itself: 8, 16 and 48. Before one goes it fades.
+- What gives less than a hundredth of the light that a place has already is left out there, for its shadow would
+  cost as much as that of the strongest.
+- Rays of the probes do not look whether something is in the way of a ball. In a street with 35 lanterns that
+  takes 4 ms more.
 - What bends on its joints does not light anything yet. A part that hangs on one joint does.
 
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
@@ -381,6 +404,29 @@ A lit plane that fills the picture takes 5 to 6 ms with four samples:
 bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut out. Ground with four painted layers
 mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
 picture.
+
+## Against published pictures
+
+Khronos publishes [44 scenes](https://github.com/KhronosGroup/glTF-Render-Fidelity) with pictures from path tracers and
+from the renderers that people use in browsers. `cargo run --release --example khronos_fidelity SET OUT` draws them as
+those do. Measured is the mean difference in colour (CIE76) from Blender Cycles, and compared with the median of
+Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
+
+| | As close to Cycles as that median, or closer |
+|---|---|
+| Light of the surroundings goes through everything, as in those five | 34 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
+
+- The hall of Sponza is where it matters most: 1.9 off with bounced light, and 50 without, as in the other five.
+  A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
+  half of the light that they should. Above the hall that studio is dark, and its lamps are as narrow as 5 degrees and
+  low at the sides. Less than one of the 64 rays of a probe meets them through the roof, and what a probe seldom sees
+  it holds as noise. Finer grids and more time change nothing about that. In a game the sun and lamps are found
+  directly.
+- With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
+  renderers light with the exact picture of that studio, and probes with 64 rays of it.
+- What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
+  highlight that ended in a hard line, and shaded sides that were 15 % too bright.
 
 ## What `high` costs, part by part
 
@@ -603,7 +649,8 @@ the top of the air, and what gets through to the ground is worked out.
 - `Air::dust` makes it hazy, with a white glow around the sun. `Air::land` is the colour of the land around, which
   lights what faces down.
 - A moon is a sun with less light, and there is only one of both at a time.
-- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky. A bright sky hides
+- `Air::stars` is how bright the stars are, about 9,000 by chance and not those of the real sky,
+  as many of each magnitude as there. A bright sky hides
   them, clouds are before them, and in a larger picture each stays as bright.
 - The eye stays near the ground. From an aeroplane the sky would have to be darker than it gets here.
 
@@ -717,14 +764,28 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
   32 × 18 tiles, each of which knows how bright it is at each of the 32 steps (a bilateral grid, Chen et al.
   2007). A pixel is moved by what is around it at a similar brightness, not by its own, so that bricks keep
   their joints and edges have no shine.
+- `Post::white` is the temperature in kelvin of light that looks white. Street lamps have about 2000, and to a
+  camera that is set to daylight everything under them is orange. Each kind of cone in the eye gets a factor
+  (von Kries, in the space of Bradford), so that light of this temperature is grey and nothing gets brighter.
 - `Tone::Natural` leaves middle grey as it is, makes the dark darker, as film does (light of 0.025 to about
-  half), and bends what is brighter than half of what a screen can show towards white. Half of that is done for
-  each colour by itself, which turns bright fire yellow and then white, and half for the brightness alone,
-  which keeps the colour of a lamp. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 %
-  away from everything, which leaves nights black, and turns fire pink.
+  half), and bends what is brighter than half of what a screen can show towards white, which it comes close to
+  six stops above middle grey. Half of that is done for each colour by itself, which turns bright fire yellow and
+  then white, and half for the brightness alone, which keeps the colour of a lamp. A strong colour cannot be as
+  bright as white on a screen. It gets darker first and then paler, slowly: red cloth next to a lamp is red and
+  not pink. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 % away from everything, which
+  leaves nights black, and turns fire pink.
 
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
-steps between surfaces stay when dark parts come up by two stops.
+steps between surfaces stay when dark parts come up by two stops, and that no strong colour turns white in a jump.
+
+## Glare
+
+A lens and an eye spread a little of the light of bright things around them. `Post::bloom` is the share, 0.05 unless
+said, and the rest stays where it is, so no picture gets brighter by it, and there is no threshold from which on a
+thing glows. Half of what is spread stays within some pixels, and each ring twice as wide gets 0.7 times as much as
+the one before, up to a third of the picture, as [Jimenez 2014](https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/)
+does with other shares. What is brighter than 12 counts as 12, with its colour. `tests/scene/glare.rs` looks at
+an orange lamp in the dark: its glare has the same orange everywhere and no rim, 20 times as far away as it is large.
 
 ## A lens and its shutter
 

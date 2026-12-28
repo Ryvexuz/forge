@@ -453,3 +453,116 @@ fn any_series_of_edits_can_be_undone_step_by_step() {
         }
     }
 }
+
+/// Everything about a level that its file has.
+fn text(editor: &LevelEditor) -> String {
+    editor.level().to_text().expect("text")
+}
+
+#[test]
+fn a_group_of_edits_is_one_step() {
+    let mut editor = cart();
+    editor.select([2]);
+    let before = text(&editor);
+    editor.begin_group();
+    let first = editor.add(plain("first")).expect("add");
+    editor.rename(first, "stone").expect("rename");
+    // One group in another, as when a script calls a command.
+    editor.begin_group();
+    editor.add(plain("second")).expect("add");
+    assert!(editor.finish_group("Inner", None));
+    assert!(!editor.undo(), "nothing can be undone in the middle of it");
+    assert_eq!(editor.undo_label(), None);
+    assert!(editor.finish_group("Two Stones", None));
+
+    let after = text(&editor);
+    assert_eq!(editor.undo_label(), Some("Two Stones"));
+    assert!(editor.undo());
+    assert_eq!(text(&editor), before);
+    assert_eq!(editor.selection().iter().copied().collect::<Vec<_>>(), [2]);
+    assert!(!editor.undo(), "it was one step");
+    assert!(editor.redo());
+    assert_eq!(text(&editor), after);
+}
+
+#[test]
+fn a_group_that_is_given_up_leaves_nothing_behind() {
+    let mut editor = cart();
+    editor.add(plain("before")).expect("add");
+    assert!(editor.undo());
+    editor.select([2]);
+    let before = text(&editor);
+    editor.begin_group();
+    editor.add(plain("outer")).expect("add");
+    let outer = text(&editor);
+    editor.begin_group();
+    editor.select([1]);
+    editor.delete_selected().expect("delete");
+    editor.abort_group();
+    assert_eq!(text(&editor), outer, "only the inner one is gone");
+    editor.abort_group();
+    assert_eq!(text(&editor), before);
+    assert_eq!(editor.selection().iter().copied().collect::<Vec<_>>(), [2]);
+    assert!(!editor.is_dirty());
+    assert!(editor.redo(), "steps from before are still there");
+}
+
+#[test]
+fn a_group_without_a_change_is_no_step() {
+    let mut editor = cart();
+    editor.begin_group();
+    let id = editor.add(plain("gone again")).expect("add");
+    editor.select([id]);
+    editor.delete_selected().expect("delete");
+    assert!(!editor.finish_group("Nothing", None));
+    assert_eq!(editor.undo_label(), None);
+    assert!(!editor.is_dirty());
+}
+
+#[test]
+fn groups_with_one_token_are_one_step() {
+    let mut editor = cart();
+    let before = text(&editor);
+    for name in ["a", "ab", "abc"] {
+        editor.begin_group();
+        editor.rename(1, name).expect("rename");
+        assert!(editor.finish_group("Rename", Some(7)));
+    }
+    assert!(editor.undo());
+    assert_eq!(text(&editor), before);
+}
+
+#[test]
+fn a_level_that_is_saved_in_the_middle_of_a_group_is_known_to_be_saved_then() {
+    // Saved at the end of the group.
+    let mut editor = cart();
+    editor.begin_group();
+    editor.add(plain("stone")).expect("add");
+    assert!(editor.is_dirty());
+    editor.mark_saved();
+    assert!(!editor.is_dirty());
+    editor.finish_group("Stone", None);
+    assert!(!editor.is_dirty());
+    assert!(editor.undo());
+    assert!(editor.is_dirty(), "the disk has the stone");
+    assert!(editor.redo());
+    assert!(!editor.is_dirty());
+
+    // Saved, and changed after that: no step is what the disk has.
+    editor.begin_group();
+    editor.add(plain("second")).expect("add");
+    editor.mark_saved();
+    editor.add(plain("third")).expect("add");
+    editor.finish_group("Stones", None);
+    assert!(editor.is_dirty());
+    assert!(editor.undo());
+    assert!(editor.is_dirty());
+
+    // Saved and given up.
+    let mut editor = cart();
+    editor.begin_group();
+    editor.add(plain("stone")).expect("add");
+    editor.mark_saved();
+    editor.abort_group();
+    assert!(editor.is_dirty(), "the disk has the stone");
+}

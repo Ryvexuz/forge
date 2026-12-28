@@ -66,12 +66,20 @@ fn outlook_along(slot: i32, gap: vec3<f32>, dir: vec3<f32>, roughness: f32) -> v
     let wide = 2.0 * roughness * roughness * t / max(far, 0.05);
     let found = outlook_at(slot, end, log2(max(wide * OUTLOOK_SIDE / 1.5708, 1.0)));
     let off = abs(away - far) / (0.1 * far + 0.1);
-    let sky = smoothstep(250.0, 380.0, found.w);
+    var sure = 1.0 / (1.0 + off * off);
+    var sky = smoothstep(250.0, 380.0, found.w);
+    if (sure < 0.5) {
+        // The ray goes behind something. Where the sky is all that can be seen beyond that, it is most likely what the
+        // ray meets.
+        let beyond = smoothstep(250.0, 380.0, outlook_at(slot, dir, OUTLOOK_WAY).w) * (1.0 - 2.0 * sure);
+        sky = mix(sky, 1.0, beyond);
+        sure = mix(sure, 0.5, beyond);
+    }
     var light = found.rgb * textureLoad(outlook_places, vec2<i32>(slot, 2), 0).rgb;
     if (sky > 0.0) {
         light = mix(light, reflected(dir, roughness, 1.0), sky);
     }
-    return vec4<f32>(light, 1.0 / (1.0 + off * off));
+    return vec4<f32>(light, sure);
 }
 
 struct Outlook {

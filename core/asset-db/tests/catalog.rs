@@ -1308,6 +1308,20 @@ fn importing_the_folder_around_the_project_is_refused() {
         .unwrap();
     assert!(plan.is_empty());
     assert_eq!(plan.skipped.len(), 1, "{plan:?}");
+
+    // The project may have been opened by another name than the disk has for it.
+    #[cfg(unix)]
+    {
+        let other = Project::new();
+        let link = other.0.join("link");
+        std::os::unix::fs::symlink(around.0.join("game"), &link).unwrap();
+        let mut catalog = Catalog::open(&link, Vec::new()).unwrap();
+        catalog.refresh().unwrap();
+        let from = std::slice::from_ref(&around.0);
+        let plan = catalog.plan_import(from, "in").unwrap();
+        assert!(plan.is_empty());
+        assert_eq!(plan.skipped.len(), 1, "{plan:?}");
+    }
 }
 
 #[test]

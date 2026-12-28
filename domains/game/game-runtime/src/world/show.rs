@@ -835,7 +835,8 @@ fn environment(picture: &Picture<'_>) -> Environment {
     });
     let finish = picture.finish;
     out.post = Post {
-        exposure: finish.exposure,
+        exposure: finish.exposure * picture.look.exposure.exp2(),
+        white: picture.look.white,
         saturation: finish.saturation,
         contrast: finish.contrast,
         bloom: finish.bloom,

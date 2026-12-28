@@ -18,6 +18,7 @@ use sound_screen::{Library, Sounds};
 use studio_ui::controls::menu::menu_button;
 use studio_ui::controls::ruler::TimeView;
 use studio_ui::controls::toolbar::toolbar;
+use studio_ui::document::Contents;
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Margin, Palette, Panel, RichText, Ui,
     theme,
@@ -340,6 +341,16 @@ impl SequenceScreen {
         self.heard.refresh();
         self.clips.clear();
         self.looked = f64::NEG_INFINITY;
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     /// Whether this command means something here.

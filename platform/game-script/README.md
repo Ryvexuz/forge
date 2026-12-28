@@ -39,6 +39,12 @@ on their own computer alone.
 module has to be in the asset table of the level. The level editor puts it there when a script that
 requires it is used, saved or played.
 
+## Scripts for the editor
+
+`run_tool` runs a script with the commands of an editor instead of the functions of a game, in the same
+sandbox and with the same limits. `types/tools.d.luau` and `tool_definitions` have its types. What there is to
+call is in [the commands of the level editor](../../domains/game/game-editor/docs/COMMANDS.md).
+
 ## Checking and writing
 
 The level editor checks all scripts of a project while they are written, and lists what is wrong

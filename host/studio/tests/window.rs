@@ -1,0 +1,476 @@
+//! Agents and scripts work on the level in an open window, together with the person there.
+//! No window or graphics card is used.
+#![cfg(unix)]
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use foundation::vec::Vec3;
+use game_editor::commands::Step;
+use reflect::command::{Loose, Refusal};
+use studio::Studio;
+use studio::headless::Headless;
+use studio::settings::Store;
+use studio::template::Template;
+use studio_ui::harness::Harness;
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        // The path of a socket must be short.
+        let path = std::env::temp_dir().join(format!("w-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let folder = Self(path.canonicalize().unwrap());
+        Template::FirstLevel.make(&folder.0.join("game")).unwrap();
+        folder
+    }
+
+    fn level(&self) -> PathBuf {
+        self.0.join("game/levels/main.bslevel")
+    }
+
+    fn doors(&self) -> PathBuf {
+        self.0.join("forge-studio")
+    }
+
+    fn door(&self) -> Option<PathBuf> {
+        let mut all = std::fs::read_dir(self.doors()).ok()?;
+        Some(all.next()?.ok()?.path())
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+type Window = Harness<Studio>;
+
+/// A window with the level, which looks for agents before each frame.
+fn window(folder: &Folder) -> Window {
+    let store = Store::at(folder.0.join("settings.json"));
+    let mut studio = Studio::new(store, Box::new(|_, _| channel().1));
+    studio.share(folder.doors(), || {});
+    studio.open(&folder.level());
+    let mut window = Harness::new([1440.0, 860.0], studio, |ui, studio| {
+        studio.serve();
+        studio.show(ui, None);
+    });
+    window.frame();
+    window.frame();
+    window
+}
+
+/// Lets somebody outside work while the window goes on.
+fn meanwhile<T: Send>(window: &mut Window, work: impl FnOnce() -> T + Send) -> T {
+    let end = Instant::now() + Duration::from_secs(60);
+    std::thread::scope(|scope| {
+        let work = scope.spawn(work);
+        while !work.is_finished() {
+            assert!(Instant::now() < end, "it takes too long");
+            window.frame();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        work.join().unwrap()
+    })
+}
+
+fn agent(folder: &Folder) -> Headless {
+    let mut agent = Headless::open(&folder.level()).unwrap();
+    agent.share(folder.doors(), "agent");
+    agent
+}
+
+fn json(text: &str) -> Loose {
+    Loose::from_json(&foundation::json::parse_json(text).unwrap())
+}
+
+fn run(agent: &mut Headless, name: &str, inputs: &str) -> Loose {
+    let done = agent.run(name, &json(inputs));
+    done.unwrap_or_else(|why| panic!("{name} {inputs}: {why}"))
+}
+
+fn refused(agent: &mut Headless, name: &str, inputs: &str) -> String {
+    match agent.run(name, &json(inputs)) {
+        Err(Refusal::NotNow(why)) => why,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn id(answer: &Loose) -> u64 {
+    answer.get("id").and_then(Loose::number).unwrap() as u64
+}
+
+fn words(answer: &Loose) -> String {
+    answer.to_json()
+}
+
+/// A step that the person makes.
+fn make(window: &mut Window, name: &str) -> u64 {
+    let screen = window.state.level_mut().unwrap();
+    let inputs = [
+        ("name", name.into()),
+        ("at", Vec3::ZERO.to_array().map(f64::from).into()),
+    ];
+    let made = screen.run_command("object.create", &inputs.into(), Step::default());
+    id(&made.unwrap())
+}
+
+#[test]
+fn the_window_and_an_agent_work_on_one_level() {
+    let folder = Folder::new("one");
+    let mut window = window(&folder);
+    let stool = make(&mut window, "Stool");
+    window.frame();
+    let camera = |window: &mut Window| {
+        let screen = window.state.level_mut().unwrap();
+        words(
+            &screen
+                .run_command("view.read", &Loose::None, Step::default())
+                .unwrap_or_default(),
+        )
+    };
+    let before = camera(&mut window);
+
+    let lamp = meanwhile(&mut window, || {
+        let mut agent = agent(&folder);
+        assert!(agent.in_window());
+        // What the person has done and not saved.
+        let found = run(&mut agent, "object.list", r#"{"name": "Stool"}"#);
+        assert!(words(&found).contains("Stool"), "{found:?}");
+        let lamp = run(
+            &mut agent,
+            "object.create",
+            r#"{"name": "Lamp", "at": [1, 2, 3], "light": {"range": 5}}"#,
+        );
+        // Its own choice, without a number in the command.
+        run(
+            &mut agent,
+            "object.choose",
+            &format!(r#"{{"ids": [{}]}}"#, id(&lamp)),
+        );
+        run(&mut agent, "object.rename", r#"{"name": "Bright Lamp"}"#);
+        run(
+            &mut agent,
+            "view.look",
+            r#"{"from": [9, 9, 9], "at": [0, 0, 0]}"#,
+        );
+        let inside = r#"{"text": "view.look({ from = {8, 8, 8}, at = {0, 0, 0} })\nobject.create({ name = 'Bench', at = {0, 0, 0} })"}"#;
+        run(&mut agent, "script.run", inside);
+        // It is in the copy as well, from which pictures are made.
+        let own = agent.screen.session_mut().editor.level().clone();
+        assert!(own.entities.values().any(|e| e.name == "Bright Lamp"));
+        id(&lamp)
+    });
+    window.frame();
+    assert_eq!(camera(&mut window), before);
+    let editor = &window.state.level_mut().unwrap().session_mut().editor;
+    assert_eq!(editor.name(lamp), Some("Bright Lamp"));
+    // The person has chosen what they made last, and still does.
+    assert_eq!(
+        editor.selection().iter().copied().collect::<Vec<_>>(),
+        [stool]
+    );
+    assert_eq!(editor.undo_label(), Some("Run Script (agent)"));
+    assert!(
+        window
+            .tree_text()
+            .contains("An agent works on this level now")
+    );
+    // Undo is on the side of the person.
+    let editor = &mut window.state.level_mut().unwrap().session_mut().editor;
+    assert!(editor.undo() && editor.undo() && editor.undo());
+    assert_eq!(editor.name(lamp), None);
+    assert_eq!(editor.name(stool), Some("Stool"));
+}
+
+#[test]
+fn an_agent_takes_back_only_its_own_steps() {
+    let folder = Folder::new("undo");
+    let mut window = window(&folder);
+    make(&mut window, "Stool");
+    meanwhile(&mut window, || {
+        let mut agent = agent(&folder);
+        assert!(refused(&mut agent, "level.undo", "{}").contains("the person"));
+        run(
+            &mut agent,
+            "object.create",
+            r#"{"name": "A", "at": [0, 0, 0]}"#,
+        );
+        run(
+            &mut agent,
+            "object.create",
+            r#"{"name": "B", "at": [0, 0, 0]}"#,
+        );
+        let went = run(&mut agent, "level.undo", r#"{"steps": 5}"#);
+        assert_eq!(went.get("steps").and_then(Loose::list).unwrap().len(), 2);
+        run(&mut agent, "level.redo", "{}");
+        for (name, inputs) in [
+            ("level.save_as", r#"{"path": "levels/other.bslevel"}"#),
+            ("level.reload", "{}"),
+            ("script.record", r#"{"on": true}"#),
+        ] {
+            assert!(refused(&mut agent, name, inputs).contains("up to the person"));
+        }
+        assert!(!agent.unsaved(), "it has no work of its own");
+    });
+    let names = |window: &mut Window| {
+        let level = window
+            .state
+            .level_mut()
+            .unwrap()
+            .session_mut()
+            .editor
+            .level()
+            .clone();
+        let names = level.entities.into_values().map(|entity| entity.name);
+        names
+            .filter(|name| ["A", "B", "Stool"].contains(&&**name))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&mut window), ["Stool", "A"]);
+    // Now the last step is one of the person again.
+    make(&mut window, "Table");
+    meanwhile(&mut window, || {
+        let mut agent = agent(&folder);
+        assert!(refused(&mut agent, "level.undo", "{}").contains("the person"));
+    });
+}
+
+#[test]
+fn files_are_shared_as_well() {
+    let folder = Folder::new("files");
+    let mut window = window(&folder);
+    let path = meanwhile(&mut window, || {
+        let mut agent = agent(&folder);
+        let made = run(
+            &mut agent,
+            "file.create",
+            r#"{"kind": "effect", "path": "effects/fire"}"#,
+        );
+        let path = made.get("path").and_then(Loose::text).unwrap().to_owned();
+        let change = format!(r#"{{"path": "{path}", "to": {{"warm_up": 4}}}}"#);
+        run(&mut agent, "content.change", &change);
+        // A camera of its own needs the state of the window, with this file.
+        run(
+            &mut agent,
+            "view.look",
+            r#"{"from": [9, 9, 9], "at": [0, 0, 0]}"#,
+        );
+        assert_eq!(agent.screen.unsaved(), [path.as_str()]);
+        path
+    });
+    let screen = window.state.level_mut().unwrap();
+    assert_eq!(screen.unsaved(), [path.as_str()]);
+    let at = [("path", path.as_str().into()), ("at", "warm_up".into())];
+    let read = |screen: &mut level_screen::LevelScreen| {
+        let read = screen.run_command("content.read", &at.clone().into(), Step::default());
+        read.unwrap().get("value").and_then(Loose::number)
+    };
+    assert_eq!(read(screen), Some(4.0));
+    // The person does not want it.
+    let undo = [("path", path.as_str().into()), ("command", "undo".into())];
+    screen
+        .run_command("panel.run", &undo.into(), Step::default())
+        .unwrap();
+    assert_ne!(read(screen), Some(4.0));
+    meanwhile(&mut window, || {
+        let mut agent = agent(&folder);
+        let at = format!(r#"{{"path": "{path}", "at": "warm_up"}}"#);
+        let read = run(&mut agent, "content.read", &at);
+        assert_ne!(read.get("value").and_then(Loose::number), Some(4.0));
+    });
+}
+
+#[test]
+fn an_agent_waits_while_the_person_drags_something() {
+    let folder = Folder::new("drag");
+    let mut window = window(&folder);
+    let stool = make(&mut window, "Stool");
+    let editor = &mut window.state.level_mut().unwrap().session_mut().editor;
+    editor.begin_group();
+    let start = Instant::now();
+    let (send, wait) = channel();
+    std::thread::scope(|scope| {
+        let folder = &folder;
+        scope.spawn(move || {
+            let mut agent = agent(folder);
+            run(
+                &mut agent,
+                "object.create",
+                r#"{"name": "Lamp", "at": [0, 0, 0]}"#,
+            );
+            send.send(()).unwrap();
+        });
+        while start.elapsed() < Duration::from_millis(600) {
+            window.frame();
+            assert!(wait.try_recv().is_err());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let editor = &mut window.state.level_mut().unwrap().session_mut().editor;
+        editor.finish_group("Drag", None);
+        while wait.try_recv().is_err() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            window.frame();
+        }
+    });
+    let editor = &window.state.level_mut().unwrap().session_mut().editor;
+    assert_eq!(editor.undo_label(), Some("Create Object (agent)"));
+    assert!(editor.name(stool).is_some());
+}
+
+#[test]
+fn when_the_window_closes_the_agent_goes_on_alone() {
+    let folder = Folder::new("close");
+    let mut window = window(&folder);
+    meanwhile(&mut window, || {
+        let mut agent = agent(&folder);
+        run(
+            &mut agent,
+            "object.create",
+            r#"{"name": "Kept", "at": [0, 0, 0]}"#,
+        );
+        run(&mut agent, "level.save", "{}");
+        run(
+            &mut agent,
+            "object.create",
+            r#"{"name": "Lost", "at": [0, 0, 0]}"#,
+        );
+    });
+    let mut agent = agent(&folder);
+    assert!(agent.in_window());
+    drop(window);
+    assert_eq!(folder.door(), None);
+    let why = refused(
+        &mut agent,
+        "object.create",
+        r#"{"name": "Late", "at": [0, 0, 0]}"#,
+    );
+    assert!(why.contains("was closed"), "{why}");
+    let all = words(&run(&mut agent, "object.list", "{}"));
+    assert!(all.contains("Kept") && !all.contains("Lost"), "{all}");
+    run(
+        &mut agent,
+        "object.create",
+        r#"{"name": "Late", "at": [0, 0, 0]}"#,
+    );
+    assert!(agent.unsaved());
+    // With work of its own it does not go into a new window, which would lose it.
+    let mut window = self::window(&folder);
+    assert!(folder.door().is_some());
+    run(&mut agent, "object.list", "{}");
+    assert!(!agent.in_window());
+    run(&mut agent, "level.save", "{}");
+    // An editor stays in the thread that made it, so this one answers for itself.
+    meanwhile(&mut window, || {
+        let mut agent = self::agent(&folder);
+        run(&mut agent, "object.list", "{}");
+        assert!(agent.in_window());
+    });
+}
+
+#[test]
+fn a_script_from_the_command_line_works_in_the_window_unless_told_otherwise() {
+    let folder = Folder::new("line");
+    let mut window = window(&folder);
+    let script = folder.0.join("make.luau");
+    std::fs::write(
+        &script,
+        "return object.create({ name = arguments[1], at = {0, 0, 0} }).id",
+    )
+    .unwrap();
+    let before = std::fs::read(folder.level()).unwrap();
+    let start = |options: &[&str], name: &str| {
+        let done = Command::new(env!("CARGO_BIN_EXE_forge-studio"))
+            .env("XDG_RUNTIME_DIR", &folder.0)
+            .env("TMPDIR", &folder.0)
+            .arg("--script")
+            .args(options)
+            .args([&script, &folder.level()])
+            .arg(name)
+            .output()
+            .unwrap();
+        let wrong = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success(), "{wrong}");
+        wrong
+    };
+    let told = meanwhile(&mut window, || start(&[], "Here"));
+    assert!(told.contains("open in a window"), "{told}");
+    let told = meanwhile(&mut window, || start(&["--apart"], "There"));
+    assert!(told.contains("not saved"), "{told}");
+    let editor = &window.state.level_mut().unwrap().session_mut().editor;
+    let named = |name: &str| editor.level().entities.values().any(|e| e.name == name);
+    assert!(named("Here") && !named("There"));
+    assert_eq!(editor.undo_label(), Some("Run Script (script)"));
+    assert_eq!(std::fs::read(folder.level()).unwrap(), before);
+}
+
+#[test]
+fn the_door_is_only_for_this_user_and_can_be_closed() {
+    let folder = Folder::new("door");
+    let mut window = window(&folder);
+    let door = folder.door().unwrap();
+    let mode = std::fs::metadata(folder.doors())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    // A second window leaves the first one alone.
+    let mut second = self::window(&folder);
+    second.frame();
+    assert_eq!(folder.door(), Some(door.clone()));
+    drop(second);
+    assert_eq!(folder.door(), Some(door.clone()));
+
+    // Nonsense is answered, or ends the talk.
+    let mut lines = BufReader::new(UnixStream::connect(&door).unwrap());
+    let mut answer = String::new();
+    meanwhile(&mut window, || {
+        lines.get_mut().write_all(b"{\"what\": 1}\n").unwrap();
+        lines.read_line(&mut answer).unwrap();
+        assert!(answer.contains("refused"), "{answer}");
+        lines.get_mut().write_all(b"not json\n").unwrap();
+        answer.clear();
+        assert_eq!(lines.read_line(&mut answer).unwrap(), 0, "{answer}");
+    });
+
+    // The person turns it off, and it stays so.
+    let ask = |window: &mut Window| {
+        let screen = window.state.level_mut().unwrap();
+        screen
+            .run_command("ask.share", &Loose::None, Step::default())
+            .unwrap();
+        window.frame();
+    };
+    ask(&mut window);
+    assert_eq!(folder.door(), None);
+    drop(window);
+    let mut window = self::window(&folder);
+    assert_eq!(folder.door(), None);
+    assert!(!agent(&folder).in_window());
+    ask(&mut window);
+    assert_eq!(folder.door(), Some(door.clone()));
+
+    // One is left over from a window that crashed.
+    drop(window);
+    drop(std::os::unix::net::UnixListener::bind(&door).unwrap());
+    assert!(!agent(&folder).in_window());
+    let _window = self::window(&folder);
+    assert!(agent(&folder).in_window());
+
+    // Others could look into this one.
+    drop(_window);
+    std::fs::set_permissions(folder.doors(), PermissionsExt::from_mode(0o755)).unwrap();
+    let window = self::window(&folder);
+    assert_eq!(folder.door(), None);
+    assert!(window.tree_text().contains("others can get into it"));
+}

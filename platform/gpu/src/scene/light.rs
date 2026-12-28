@@ -239,25 +239,25 @@ pub(super) struct Tile {
     range: f32,
 }
 
-impl Tile {
-    /// Where the map begins. What is closer to a lamp than half as much again as what glows is a part of it,
-    /// such as the bars of a lantern: they hide little of what glows, while a map would take them for walls.
-    /// lamplight in light.wgsl has the same rule.
-    fn near(light: &super::PointLight) -> f32 {
-        let glows = if light.panel.is_none() {
-            1.5 * light.radius.max(0.01)
-        } else {
-            0.0
-        };
-        let far = light.range.max(0.01);
-        glows.clamp(far * 0.01, far * 0.5)
-    }
+/// What is nearer to a light than this is not in its shadow maps. What is closer to a lamp than half as much again as
+/// what glows is a part of it, such as the bars of a lantern: they hide little of what glows, while a map would take
+/// them for walls. A lamp can also say how much around it that is.
+pub(super) fn near_of(light: &super::PointLight) -> f32 {
+    let glows = if light.panel.is_none() {
+        1.5 * light.radius.max(0.01)
+    } else {
+        0.0
+    };
+    let far = light.range.max(0.01);
+    light.clear.max(glows).clamp(far * 0.01, far * 0.5)
+}
 
+impl Tile {
     fn new(light: &super::PointLight, [forward, up]: [Vec3; 2], tan: f32, size: u32) -> Self {
         let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
         let up = cross(right, forward);
         let far = light.range.max(0.01);
-        let near = Self::near(light);
+        let near = near_of(light);
         let (a, b) = (far / (far - near), far * near / (far - near));
         let mut m = [0.0; 16];
         for k in 0..3 {

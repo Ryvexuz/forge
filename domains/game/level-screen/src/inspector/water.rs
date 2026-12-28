@@ -1,30 +1,11 @@
 //! Properties of the sea, lakes and rivers.
 
-use live_link::level_document::{Components, STEEPEST_WAVES, Water, WaterKind, Waves};
+use game_editor::commands::parts::{FADE, LAKE, WAVES};
+use live_link::level_document::{Components, STEEPEST_WAVES, Water, WaterKind};
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::Rows;
 
 use super::{Work, degrees, from_zero, size};
-
-/// Metres along the sides of a new lake.
-const LAKE: f32 = 20.0;
-/// Metres beside a new river in which the ground goes back to its own height.
-const FADE: f32 = 4.0;
-/// Metres from the lowest to the highest place of new waves, and from one to the next.
-const WAVES: Waves = Waves {
-    height: 0.3,
-    length: 8.0,
-    to: 0.0,
-};
-
-/// Water for an object: a river if it has a path, else a lake.
-pub(super) fn add(parts: &mut Components) {
-    let kind = match parts.path {
-        Some(_) => WaterKind::River { bed: Some(FADE) },
-        None => WaterKind::Lake([LAKE; 2]),
-    };
-    parts.water.get_or_insert_with(|| Water::new(kind));
-}
 
 /// Waves that break as they are become flatter.
 fn calm(water: &mut Water) {

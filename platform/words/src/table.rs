@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use foundation::json::{JsonOptions, parse_json_with_options, to_json_pretty};
-use foundation::json_form::{Fields, Form, JsonValue, Record, read_record, write_record};
+use foundation::json_form::{Fields, Form, JsonValue, Record, Types, read_record, write_record};
 
 use crate::language::Language;
 use crate::texts::Texts;
@@ -63,6 +63,11 @@ impl Form for Entry {
         }
         write_record(self)
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("", |types| {
+            format!("string | {}", types.fields(Self::default()))
+        })
+    }
 }
 
 impl Form for Language {
@@ -71,6 +76,9 @@ impl Form for Language {
     }
     fn write(&self) -> JsonValue {
         self.as_str().to_owned().write()
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("Such as \"en\" or \"pt-BR\".", |_| "string".to_owned())
     }
 }
 
@@ -92,6 +100,9 @@ impl Form for Texts {
                 .collect(),
         )
     }
+    fn describe(types: &mut Types) -> String {
+        format!("{{ [string]: {} }}", Entry::describe(types))
+    }
 }
 
 /// All texts in one language.
@@ -109,7 +120,7 @@ pub struct Table {
     pub texts: Texts,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct File {
     format: String,
     version: u32,
@@ -170,6 +181,15 @@ impl Table {
         Ok(())
     }
 
+    /// What a file of texts can say, for scripts and for people.
+    pub fn describe() -> String {
+        let format = FORMAT.to_owned();
+        foundation::json_form::describe(File {
+            format,
+            ..File::default()
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         if size > MAX_FILE_BYTES as u64 {
@@ -211,17 +231,7 @@ impl Table {
             Some(other) => return Err(format!("version {other} is not known here")),
             None => return Err("`version` is missing".to_owned()),
         }
-        let new = File {
-            format: String::new(),
-            version: 0,
-            language: None,
-            source: false,
-            name: None,
-            falls_back_to: None,
-            fonts: Vec::new(),
-            texts: Texts::default(),
-        };
-        let file = read_record(&json, new)?;
+        let file = read_record(&json, File::default())?;
         Ok(Self {
             language: file.language.ok_or("`language` is missing")?,
             source: file.source,
@@ -343,8 +353,9 @@ mod tests {
                 file(",\"texts\":{\"a\":{\"txt\":\"x\"}}"),
                 "`text` is missing",
             ),
-            (file(",\"texts\":{\"a\":[]}"), "needs { }"),
-            (file(",\"texts\":[]"), "needs { }"),
+            (file(",\"texts\":{\"a\":[1]}"), "needs { }"),
+            (file(",\"texts\":{\"a\":[]}"), "`text` is missing"),
+            (file(",\"texts\":[1]"), "needs { }"),
             (
                 file(",\"texts\":{\"a\":{\"text\":\"x\"},\"a\":{\"text\":\"y\"}}"),
                 "uplicate",

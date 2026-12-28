@@ -8,7 +8,7 @@ use foundation::transform::Transform;
 
 use super::{
     Animation, AssetKind, Body, BreakPattern, Breakable, Camera, Collider, ComponentKind,
-    Components, Content, Finish, Held, LevelDocument, LightKind, MAX_AUTHORED_ENTITY_ID,
+    Components, Content, Entity, Finish, Held, LevelDocument, LightKind, MAX_AUTHORED_ENTITY_ID,
     MAX_BREAK_AGAIN, MAX_BREAK_PIECES, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES,
     MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES,
     MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS,
@@ -151,43 +151,63 @@ impl LevelDocument {
             self.check_prefab(name, prefab)?;
         }
         for (&id, entity) in &self.entities {
-            if id == 0 || id > MAX_AUTHORED_ENTITY_ID {
-                return Err(range(format!(
-                    "entity id {id} is outside 1 to {MAX_AUTHORED_ENTITY_ID}"
-                )));
+            self.check_entity(id, entity)?;
+        }
+        check_parents("entity", &self.entities, &self.entities, |entity| {
+            entity.parent
+        })
+    }
+
+    /// The same as [`Self::validate`] for a level in which everything but these entities was in
+    /// order before, and is as it was. That holds only if nothing else depends on what is new about
+    /// them, so an entity that was there already must have the parent it had, be no copy of a
+    /// prefab before or after, and not have become a vehicle or ceased to be one.
+    pub fn validate_entities(&self, ids: &[u64]) -> Result<(), LevelError> {
+        limit("entities", self.entities.len(), MAX_DOCUMENT_ENTITIES)?;
+        for (&id, entity) in ids.iter().filter_map(|id| self.entities.get_key_value(id)) {
+            self.check_entity(id, entity)?;
+        }
+        let changed = ids.iter().filter_map(|id| self.entities.get_key_value(id));
+        check_parents("entity", changed, &self.entities, |entity| entity.parent)
+    }
+
+    fn check_entity(&self, id: u64, entity: &Entity) -> Checked {
+        if id == 0 || id > MAX_AUTHORED_ENTITY_ID {
+            return Err(range(format!(
+                "entity id {id} is outside 1 to {MAX_AUTHORED_ENTITY_ID}"
+            )));
+        }
+        let at = format!("entity {id}");
+        display_name(&entity.name)?;
+        transform(&at, &entity.transform)?;
+        if let Some(layer) = &entity.layer
+            && !self.world.layers.contains_key(layer)
+        {
+            return Err(malformed(format!(
+                "{at} is in layer `{layer}`, which the world does not list"
+            )));
+        }
+        match &entity.content {
+            Content::Own(components) => {
+                self.check_components(&at, components, &|target| self.names_entity(target))?;
+                self.check_whole(&at, components, entity.transform.scale.to_array())?;
+                let above = entity.parent.and_then(|above| self.entities.get(&above));
+                let above = above.map(|above| match &above.content {
+                    Content::Own(parts) => parts.vehicle.is_some(),
+                    // It may be one by what the copy changes.
+                    Content::Instance(_) => true,
+                });
+                moving::check_wheel(&at, components, above)?;
+                moving::check_hanging(&at, components, entity.parent.is_some())?;
             }
-            let at = format!("entity {id}");
-            display_name(&entity.name)?;
-            transform(&at, &entity.transform)?;
-            if let Some(layer) = &entity.layer
-                && !self.world.layers.contains_key(layer)
-            {
-                return Err(malformed(format!(
-                    "{at} is in layer `{layer}`, which the world does not list"
-                )));
-            }
-            match &entity.content {
-                Content::Own(components) => {
-                    self.check_components(&at, components, &|target| self.names_entity(target))?;
-                    self.check_whole(&at, components, entity.transform.scale.to_array())?;
-                    let above = entity.parent.and_then(|above| self.entities.get(&above));
-                    let above = above.map(|above| match &above.content {
-                        Content::Own(parts) => parts.vehicle.is_some(),
-                        // It may be one by what the copy changes.
-                        Content::Instance(_) => true,
-                    });
-                    moving::check_wheel(&at, components, above)?;
-                    moving::check_hanging(&at, components, entity.parent.is_some())?;
-                }
-                Content::Instance(instance) => {
-                    self.check_instance(&at, instance)?;
-                    let below = entity.parent.is_some();
-                    let scale = entity.transform.scale.to_array();
-                    self.check_copied_parts(&at, instance, scale, below)?;
-                }
+            Content::Instance(instance) => {
+                self.check_instance(&at, instance)?;
+                let below = entity.parent.is_some();
+                let scale = entity.transform.scale.to_array();
+                self.check_copied_parts(&at, instance, scale, below)?;
             }
         }
-        check_parents("entity", &self.entities, |entity| entity.parent)
+        Ok(())
     }
 
     /// Whether an id is an entity of this level, including children that prefabs add.
@@ -332,6 +352,12 @@ impl LevelDocument {
         let shares = [look.adapt, look.even[0], look.even[1]];
         if !shares.iter().all(|share| (0.0..=1.0).contains(share)) {
             return Err(range("a look adapts and evens by shares from 0 to 1"));
+        }
+        if !(-16.0..=16.0).contains(&look.exposure) {
+            return Err(range("the exposure of a look goes from -16 to 16 stops"));
+        }
+        if !(1700.0..=20_000.0).contains(&look.white) {
+            return Err(range("the white of a look goes from 1700 to 20000 kelvin"));
         }
         let [down, up] = look.stops;
         if !(-16.0..=0.0).contains(&down) || !(0.0..=16.0).contains(&up) {
@@ -825,9 +851,12 @@ impl LevelDocument {
             moving::check_wheel(&at, &node.components, above)?;
             moving::check_hanging(&at, &node.components, node.parent.is_some())?;
         }
-        check_parents(&format!("prefab `{name}` node"), &prefab.nodes, |node| {
-            node.parent
-        })
+        check_parents(
+            &format!("prefab `{name}` node"),
+            &prefab.nodes,
+            &prefab.nodes,
+            |node| node.parent,
+        )
     }
 
     fn check_instance(&self, at: &str, instance: &PrefabInstance) -> Checked {
@@ -1118,12 +1147,13 @@ fn check_terrain(terrain: &Terrain) -> Checked {
 
 /// Parents must exist and must not form a loop. A loop is an endless chain, so the depth limit
 /// finds both.
-fn check_parents<K: Copy + Ord + Display, T>(
+fn check_parents<'a, K: Copy + Ord + Display + 'a, T: 'a>(
     what: &str,
+    checked: impl IntoIterator<Item = (&'a K, &'a T)>,
     items: &BTreeMap<K, T>,
     parent: impl Fn(&T) -> Option<K>,
 ) -> Checked {
-    for (id, item) in items {
+    for (id, item) in checked {
         let mut above = parent(item);
         let mut depth = 0;
         while let Some(current) = above {

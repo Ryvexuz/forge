@@ -7,7 +7,7 @@ struct Light {
     axis: vec4<f32>,        // from the light; w: 1 / (cos inner - cos outer)
     size: vec4<f32>,        // radius, first tile of its shadow or -1, 1 for six tiles, texel at 1 m
     across: vec4<f32>,      // from the middle of a panel to its edges; w: 1 for a panel
-    along: vec4<f32>,
+    along: vec4<f32>,       // for a lamp x: one more than its channel in `near_open`, if it has one; w: what is nearer is not in its shadow maps; below zero for something that is seen itself
 };
 
 // Goes through the lamps that may reach a part of the view.
@@ -36,7 +36,12 @@ fn lamps_at(pos: vec3<f32>) -> Walk {
     return Walk(first, first, cells[first]);
 }
 
-// Its place in `lights`, or -1 after the last. What glows is not among them, see nearby.wgsl.
+// The channel of `near_open` that has the shadow of a lamp where it leads, or -1.
+fn channel_of(light: Light) -> i32 {
+    return select(-1, i32(light.along.x) - 1, light.across.w < 0.5);
+}
+
+// Its place in `lights`, or -1 after the last. Of what glows only the strongest are among them, see nearby.wgsl.
 fn next_lamp(walk: ptr<function, Walk>) -> i32 {
     let i = next_light(walk);
     return select(i, -1, i >= i32(g.cells.w));

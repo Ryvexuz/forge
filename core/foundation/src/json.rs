@@ -75,6 +75,24 @@ impl JsonValue {
         }
     }
 
+    /// The same as [`Self::as_object`], for what a script may have written: it cannot say which of
+    /// the two its empty table is.
+    pub fn as_table(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        static NOTHING: BTreeMap<String, JsonValue> = BTreeMap::new();
+        match self {
+            Self::Array(items) if items.is_empty() => Some(&NOTHING),
+            value => value.as_object(),
+        }
+    }
+
+    /// The same as [`Self::as_array`], for what a script may have written.
+    pub fn as_list(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Object(map) if map.is_empty() => Some(&[]),
+            value => value.as_array(),
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
@@ -109,9 +127,7 @@ impl JsonValue {
     pub fn as_usize(&self) -> Option<usize> {
         match self {
             Self::Int(i) => usize::try_from(*i).ok(),
-            Self::Float(n)
-                if n.is_finite() && *n >= 0.0 && (*n - n.trunc()).abs() == 0.0 =>
-            {
+            Self::Float(n) if n.is_finite() && *n >= 0.0 && (*n - n.trunc()).abs() == 0.0 => {
                 Some(*n as usize)
             }
             _ => None,
@@ -425,9 +441,7 @@ impl<'a> Parser<'a> {
                             self.pos += 2;
                             let low = self.parse_hex4()?;
                             if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(JsonError(
-                                    "invalid UTF-16 low surrogate".to_string(),
-                                ));
+                                return Err(JsonError("invalid UTF-16 low surrogate".to_string()));
                             }
                             let cp = 0x10000
                                 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
@@ -435,9 +449,7 @@ impl<'a> Parser<'a> {
                                 .ok_or_else(|| JsonError("invalid unicode scalar".to_string()))?;
                             out.push(ch);
                         } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(JsonError(
-                                "unpaired UTF-16 low surrogate".to_string(),
-                            ));
+                            return Err(JsonError("unpaired UTF-16 low surrogate".to_string()));
                         } else {
                             let ch = char::from_u32(u32::from(code))
                                 .ok_or_else(|| JsonError("invalid unicode scalar".to_string()))?;

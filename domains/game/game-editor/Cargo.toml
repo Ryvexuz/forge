@@ -18,6 +18,7 @@ minds = { path = "../../../platform/minds" }
 game-runtime = { path = "../game-runtime" }
 game-script = { path = "../../../platform/game-script" }
 game-ui = { path = "../../../platform/game-ui" }
+reflect = { path = "../../../core/reflect" }
 sequence = { path = "../../../platform/sequence" }
 threads = { path = "../../../core/threads" }
 vfx = { path = "../../../platform/vfx" }

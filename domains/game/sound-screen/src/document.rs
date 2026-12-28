@@ -26,4 +26,8 @@ impl Format for BankFormat {
     fn words(error: &String) -> String {
         error.clone()
     }
+
+    fn describe() -> String {
+        game_runtime::world::BANK_DESCRIPTION.to_owned()
+    }
 }

@@ -188,3 +188,68 @@ fn places_that_are_nearly_the_same_become_one() {
     );
     assert_eq!(adaptive_geom::welded(&points, 0.0), points);
 }
+
+/// A plate of two metres with a dome in its middle. A thin ring around the foot of the dome keeps the plate flat, as
+/// people build models whose edges are to look round.
+#[test]
+fn a_plate_stays_flat_next_to_what_is_round() {
+    const AROUND: usize = 128;
+    const RINGS: usize = 12;
+    let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ring = |at: &dyn Fn(f32, f32) -> ([f32; 3], [f32; 3])| {
+        for i in 0..AROUND {
+            let (s, c) = (i as f32 / AROUND as f32 * std::f32::consts::TAU).sin_cos();
+            let (p, n) = at(s, c);
+            positions.push(p);
+            normals.push(n);
+            uvs.push([p[0] * 0.5 + 0.5, p[2] * 0.5 + 0.5]);
+        }
+    };
+    let edge = |s: f32, c: f32| 1.0 / s.abs().max(c.abs());
+    ring(&|s, c| ([s * edge(s, c), 0.0, c * edge(s, c)], [0.0, 1.0, 0.0]));
+    ring(&|s, c| ([s * 0.402, 0.0, c * 0.402], [0.0, 1.0, 0.0]));
+    for k in 0..RINGS {
+        let (up, out) = (k as f32 / RINGS as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
+        // At the foot it is half that of the dome and half that of the plate.
+        let way = if k == 0 { [0.707, 0.707] } else { [out, up] };
+        ring(&|s, c| {
+            (
+                [s * 0.4 * out, 0.1 * up, c * 0.4 * out],
+                [s * way[0], way[1], c * way[0]],
+            )
+        });
+    }
+    let mut indices = Vec::new();
+    for k in 0..=RINGS as u32 {
+        let round = AROUND as u32;
+        for i in 0..round {
+            let (a, b) = (k * round + i, k * round + (i + 1) % round);
+            indices.extend([a, b, a + round, a + round, b, b + round]);
+        }
+    }
+    let surface = adaptive_geom::Surface {
+        indices: &indices,
+        positions: &positions,
+        normals: &normals,
+        uvs: &uvs,
+        more: &[],
+        held: &[],
+    };
+    for error in [0.001, 0.003] {
+        let less = surface.coarser(error);
+        assert!(less.len() * 10 < indices.len() * 9, "{}", less.len());
+        // By how much the plate leans anywhere, for each triangle that has much of it.
+        for corners in less.as_chunks::<3>().0 {
+            let [a, b, c] = corners.map(|i| positions[i as usize]);
+            let twice = (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+            let flat = a[1] == 0.0 && b[1] == 0.0 && c[1] == 0.0;
+            if flat && twice.abs() > 0.005 {
+                let least = corners
+                    .map(|i| normals[i as usize][1])
+                    .into_iter()
+                    .fold(1.0, f32::min);
+                assert!(least > 0.99, "{least} with {error} on {twice}");
+            }
+        }
+    }
+}

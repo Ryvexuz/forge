@@ -102,12 +102,10 @@ pub fn random_value(kind: &Kind, rng: &mut XorShift64, depth: u32) -> Value {
                     .collect(),
             )
         }
+        // Anything is JSON.
+        Kind::Any => Value::Text(format!("{{\"a\":[{},null]}}", rng.next_u64() % 1000)),
         Kind::List(element) => {
-            let len = if depth == 0 {
-                0
-            } else {
-                rng.next_u64() % 4
-            };
+            let len = if depth == 0 { 0 } else { rng.next_u64() % 4 };
             Value::List(
                 (0..len)
                     .map(|_| random_value(element, rng, next_depth))
