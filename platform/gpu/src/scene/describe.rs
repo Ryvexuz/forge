@@ -615,6 +615,8 @@ impl Default for Adapt {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Post {
     pub exposure: f32,
+    /// The temperature in kelvin of light that looks white, as on a camera. 6500, daylight, changes nothing.
+    pub white: f32,
     /// Changes exposure by how bright the picture is. Without it stays as it is.
     pub adapt: Option<Adapt>,
     /// How far dark and bright parts of the picture go on the way to middle grey, from 0 to 1. What
@@ -690,6 +692,7 @@ impl Default for Environment {
             },
             post: Post {
                 exposure: 1.0,
+                white: 6500.0,
                 adapt: None,
                 even: [0.0; 2],
                 tone: Tone::Neutral,

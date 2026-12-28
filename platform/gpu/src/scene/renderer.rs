@@ -114,6 +114,7 @@ struct Globals {
     mist: Vec4,
     eyes: Vec4,
     clouds: [Vec4; 5],
+    white: [Vec4; 3],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -3669,6 +3670,7 @@ fn pack_globals(
         // Colours come out as they went in.
         Display::Flat | Display::Wire => super::Post {
             exposure: 1.0,
+            white: 6500.0,
             tone: super::Tone::Neutral,
             bloom: 0.0,
             saturation: 1.0,
@@ -3781,6 +3783,7 @@ fn pack_globals(
             0.0,
         ],
         clouds: [[0.0; 4]; 5],
+        white: super::eyes::white(post.white),
     }
 }
 

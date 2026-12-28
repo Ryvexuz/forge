@@ -610,14 +610,19 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
   32 × 18 tiles, each of which knows how bright it is at each of the 32 steps (a bilateral grid, Chen et al.
   2007). A pixel is moved by what is around it at a similar brightness, not by its own, so that bricks keep
   their joints and edges have no shine.
+- `Post::white` is the temperature in kelvin of light that looks white. Street lamps have about 2000, and to a
+  camera that is set to daylight everything under them is orange. Each kind of cone in the eye gets a factor
+  (von Kries, in the space of Bradford), so that light of this temperature is grey and nothing gets brighter.
 - `Tone::Natural` leaves middle grey as it is, makes the dark darker, as film does (light of 0.025 to about
-  half), and bends what is brighter than half of what a screen can show towards white. Half of that is done for
-  each colour by itself, which turns bright fire yellow and then white, and half for the brightness alone,
-  which keeps the colour of a lamp. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 %
-  away from everything, which leaves nights black, and turns fire pink.
+  half), and bends what is brighter than half of what a screen can show towards white, which it comes close to
+  six stops above middle grey. Half of that is done for each colour by itself, which turns bright fire yellow and
+  then white, and half for the brightness alone, which keeps the colour of a lamp. A strong colour cannot be as
+  bright as white on a screen. It gets darker first and then paler, slowly: red cloth next to a lamp is red and
+  not pink. `Tone::Neutral` is made for pictures of goods in even light: it takes 4 % away from everything, which
+  leaves nights black, and turns fire pink.
 
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
-steps between surfaces stay when dark parts come up by two stops.
+steps between surfaces stay when dark parts come up by two stops, and that no strong colour turns white in a jump.
 
 ## Glare
 

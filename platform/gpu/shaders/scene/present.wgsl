@@ -150,6 +150,8 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     }
     color = color * g.post.x * (1.0 - g.finish.x * dot(off, off));
 
+    color = max(vec3<f32>(dot(g.white[0].rgb, color), dot(g.white[1].rgb, color), dot(g.white[2].rgb, color)),
+        vec3<f32>(0.0));
     let grey = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     color = max(mix(vec3<f32>(grey), color, g.post.z), vec3<f32>(0.0));
     if (g.post.w != 1.0) {

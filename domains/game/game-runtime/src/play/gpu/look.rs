@@ -331,6 +331,7 @@ impl Look {
             },
             post: Post {
                 exposure: 1.0,
+                white: 6500.0,
                 adapt: None,
                 even: [0.0; 2],
                 tone: Tone::Neutral,

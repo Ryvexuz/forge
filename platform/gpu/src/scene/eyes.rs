@@ -233,3 +233,84 @@ impl Works {
         }
     }
 }
+/// What makes light of a temperature in kelvin look as daylight does, for linear red, green and blue: rows of a matrix
+/// that changes how strongly each kind of cone in the eye answers (Bradford). Brightness stays.
+pub(super) fn white(kelvin: f32) -> [[f32; 4]; 3] {
+    type Rows = [[f64; 3]; 3];
+    const TO_CONES: Rows = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    const FROM_CONES: Rows = [
+        [0.986_992_9, -0.147_054_3, 0.159_962_7],
+        [0.432_305_3, 0.518_360_3, 0.049_291_2],
+        [-0.008_528_7, 0.040_042_8, 0.968_486_7],
+    ];
+    const TO_XYZ: Rows = [
+        [0.412_456_4, 0.357_576_1, 0.180_437_5],
+        [0.212_672_9, 0.715_152_2, 0.072_175],
+        [0.019_333_9, 0.119_192, 0.950_304_1],
+    ];
+    const FROM_XYZ: Rows = [
+        [3.240_454_2, -1.537_138_5, -0.498_531_4],
+        [-0.969_266, 1.876_010_8, 0.041_556],
+        [0.055_643_4, -0.204_025_9, 1.057_225_2],
+    ];
+    const DAY: f64 = 6500.0;
+    let times = |a: &Rows, b: &Rows| -> Rows {
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+    };
+    // The light of a black body as cones see it, by its place in the chart of colours (Kim et al. 2002).
+    let cones = |kelvin: f64| -> [f64; 3] {
+        let t = 1e3 / kelvin;
+        let cubic = |[a, b, c, d]: [f64; 4], v: f64| ((a * v + b) * v + c) * v + d;
+        let x = if kelvin < 4000.0 {
+            cubic([-0.266_123_9, -0.234_358_9, 0.877_695_6, 0.179_91], t)
+        } else {
+            cubic([-3.025_846_9, 2.107_037_9, 0.222_634_7, 0.240_39], t)
+        };
+        let of_x = if kelvin < 2222.0 {
+            [-1.106_381_4, -1.348_110_2, 2.185_558_32, -0.202_196_83]
+        } else if kelvin < 4000.0 {
+            [-0.954_947_6, -1.374_185_93, 2.091_370_15, -0.167_488_67]
+        } else {
+            [3.081_758, -5.873_386_7, 3.751_129_97, -0.370_014_83]
+        };
+        let y = cubic(of_x, x);
+        let light = [x / y, 1.0, (1.0 - x - y) / y];
+        TO_CONES.map(|row| (0..3).map(|k| row[k] * light[k]).sum())
+    };
+    let [from, to] = [f64::from(kelvin.clamp(1700.0, 20_000.0)), DAY].map(cones);
+    let scaled: Rows = std::array::from_fn(|i| TO_CONES[i].map(|v| v * to[i] / from[i]));
+    let all = times(&times(&FROM_XYZ, &times(&FROM_CONES, &scaled)), &TO_XYZ);
+    all.map(|[r, g, b]| [r as f32, g as f32, b as f32, 0.0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::white;
+
+    fn through(rows: [[f32; 4]; 3], light: [f32; 3]) -> [f32; 3] {
+        rows.map(|row| (0..3).map(|k| row[k] * light[k]).sum())
+    }
+
+    #[test]
+    fn light_of_the_chosen_temperature_is_white() {
+        for (light, kelvin) in [
+            // Linear red, green and blue of black bodies, of the same brightness, from the tables of Charity.
+            ([1.0, 1.0, 1.0], 6500.0),
+            ([1.0, 0.7084, 0.4910], 4500.0),
+            ([1.0, 0.4543, 0.1485], 3000.0),
+        ] {
+            let [r, g, b] = through(white(kelvin), light);
+            println!("{kelvin}: {r:.3} {g:.3} {b:.3}");
+            assert!((r / g - 1.0).abs() < 0.15 && (b / g - 1.0).abs() < 0.12);
+            let bright = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            assert!((bright([r, g, b]) / bright(light) - 1.0).abs() < 0.03);
+        }
+        // Daylight then is blue.
+        let [r, g, b] = through(white(3000.0), [1.0; 3]);
+        assert!(b > 1.5 * g && g > r, "{r} {g} {b}");
+    }
+}

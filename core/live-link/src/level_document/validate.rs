@@ -336,6 +336,9 @@ impl LevelDocument {
         if !(-16.0..=16.0).contains(&look.exposure) {
             return Err(range("the exposure of a look goes from -16 to 16 stops"));
         }
+        if !(1700.0..=20_000.0).contains(&look.white) {
+            return Err(range("the white of a look goes from 1700 to 20000 kelvin"));
+        }
         let [down, up] = look.stops;
         if !(-16.0..=0.0).contains(&down) || !(0.0..=16.0).contains(&up) {
             return Err(range(

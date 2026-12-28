@@ -561,7 +561,9 @@ hides what is further. [How it works and what it costs](../../../platform/gpu/RE
 bright keeps most of its colour on the way to white, and shadows are deep, as on film. `neutral`, as
 without the line, shows things in plain light in exactly their colours, and `film` is soft and pale.
 `exposure` makes everything brighter by so many stops: 1 is twice as bright, -1 half as bright, and nothing
-else changes it. With `adapt` the exposure follows the picture, as eyes get used to the dark: the share says
+else changes it. `white` is the temperature in kelvin of light that looks white, as on a camera: 6500 is
+daylight and leaves everything as it is, and at 3000 a street in the light of its lamps is no longer orange, and
+what the moon or the sky lights is blue. With `adapt` the exposure follows the picture, as eyes get used to the dark: the share says
 how far, so at 0.6 a night is still darker than a day, and `stops` how far down and up it may go, -3 and 2 if
 nothing is said. `exposure` then comes on top. `even` brings dark and bright parts of one picture that share of the way towards the middle, so
 that shadows show what is in them and bright windows what is behind them. What a script does with

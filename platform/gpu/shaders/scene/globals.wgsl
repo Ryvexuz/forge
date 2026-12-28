@@ -54,4 +54,5 @@ struct Globals {
     // corners of the two pictures of their shade are; how far a ray of the sun goes sideways for each metre up,
     // how much of the sun gets through on average, 1 / the width of those; and the heights that they are for.
     clouds: array<vec4<f32>, 5>,
+    white: array<vec4<f32>, 3>, // for red, green and blue what they take of each, so that some light looks white
 };
