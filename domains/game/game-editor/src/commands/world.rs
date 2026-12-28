@@ -335,8 +335,15 @@ pub fn layer_kind() -> Kind {
 
 /// What grows on the ground. Its name is the business of the command.
 pub fn plant(f: &mut Fields<'_>, plant: &mut Plant) {
-    let help = "Without one these are blades of grass.";
+    let help = "Without one these are blades of grass. It wears the materials in its own file.";
     f.maybe_file(of("model", help), AssetKind::Model, &mut plant.model);
+    // Things have this word, so one tries it.
+    let mut material = None;
+    let help = "Not for plants, which wear the materials in the file of their model.";
+    f.maybe_text(of("material", help), &mut material);
+    if material.is_some() {
+        f.fail(Plant::NO_MATERIAL);
+    }
     f.maybe_text(
         of("on", "The layer of the ground it grows on."),
         &mut plant.on,

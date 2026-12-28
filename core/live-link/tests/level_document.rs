@@ -233,6 +233,10 @@ fn plants_are_kept_exactly_and_checked() {
         ("plant Fern every 0.2 solid 0.1 1", "at least 0.5 m apart"),
         ("plant Fern size 2 1", "smaller than the smallest"),
         ("plant Fern leans 1.5", "must be 0 to 1"),
+        (
+            "plant Fern material moss",
+            "materials in the file of their model",
+        ),
         ("clear 0 0", "`radius` is missing"),
         ("clear 0 0 radius 0", "radius of a clearing"),
         ("clear 0 0 radius 501", "at most 500 m"),

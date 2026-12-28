@@ -669,7 +669,8 @@ The words come in this order, and all but the name may be left out:
 
 A level has at most 32 kinds. Two solid ones are at least 0.5 m apart, others 0.05 m, and `reach` is at most 1,000
 times `every`. The foot of a model is its origin, and +Y is up. A model needs no simpler versions for the
-distance: the game makes them. A material whose light goes through (`KHR_materials_diffuse_transmission`) makes
+distance: the game makes them. It wears the materials in its own file: a [material of
+nodes](../../../platform/materials/docs/MATERIALS.md) cannot be put on plants. A material whose light goes through (`KHR_materials_diffuse_transmission`) makes
 leaves glow against the sun.
 
 A `clear` line keeps plants away from a round place: where a house stands, along a path, at a camp. With `of` it is

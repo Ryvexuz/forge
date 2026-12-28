@@ -421,6 +421,25 @@ fn a_level_gets_another_moon_by_a_command() {
 }
 
 #[test]
+fn an_object_is_hidden_from_the_start() {
+    let folder = Folder::new("hidden");
+    let mut bench = Bench::new(folder.session());
+    let ghost = bench.made("object.create", [("hidden", true.into())]);
+    let plain = bench.made("object.create", Loose::None);
+    assert!(bench.parts(ghost).hidden && !bench.parts(plain).hidden);
+    let mut hidden = |id: u64| {
+        let look = bench.run("object.read", [("id", (id as f64).into())]);
+        look.get("hidden").cloned()
+    };
+    // Only what there is to say is said.
+    assert_eq!(hidden(ghost), Some(true.into()));
+    assert!(matches!(hidden(plain), None | Some(Loose::None)));
+    let seen = [("ids", list([ghost as f64])), ("hidden", false.into())];
+    bench.run("object.change", seen);
+    assert!(!bench.parts(ghost).hidden);
+}
+
+#[test]
 fn a_command_that_fails_says_why_and_changes_nothing() {
     let folder = Folder::new("fails");
     let mut bench = Bench::new(folder.session());
@@ -564,6 +583,15 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     assert!(bench.session.editor.ground_shares([32.0, 0.0])[1] > 0.5);
     bench.run("plant.add", [("on", "Grass".into())]);
     bench.fails("plant.change", [("plant", "Moss".into())], "only Plant1");
+    let wears = [
+        ("plant", "Plant1".into()),
+        ("material", "moss.bsmat".into()),
+    ];
+    bench.fails(
+        "plant.change",
+        wears,
+        "materials in the file of their model",
+    );
     bench.run(
         "plant.change",
         [("plant", "Plant1".into()), ("name", "Blades".into())],

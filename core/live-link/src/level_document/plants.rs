@@ -107,6 +107,10 @@ pub struct Plant {
 }
 
 impl Plant {
+    /// What to say to somebody who wants to put a material of the project on one.
+    pub const NO_MATERIAL: &str = "plants wear the materials in the file of their model, and none of the project: \
+        put the pictures into the model, or give it another `color`";
+
     /// Grass, one blade at a time.
     pub fn blades(name: impl Into<String>) -> Self {
         Self {
@@ -249,6 +253,9 @@ impl Plant {
         if line.take("solid") {
             let [radius, height] = line.floats("a radius and a height")?;
             plant.solid = Some(Trunk { radius, height });
+        }
+        if line.take("material") {
+            return Err(line.error(Self::NO_MATERIAL));
         }
         Ok(plant)
     }
