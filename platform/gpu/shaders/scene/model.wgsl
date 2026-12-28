@@ -691,7 +691,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var mirror = reflected_near(release_shown(shown), near, s.normal, lobe, r.roughness, indirect,
         narrowed(s.n_dot_v, open, r.roughness));
     var around = surrounding_near(near, s.normal, indirect);
-    if (!has(LEAF)) {
+    // Behind leaves, and what a flat picture of a tree shows, there is no such surface.
+    if (!has(LEAF) && !has(FLAT)) {
         mirror = over(mirror, mirrors, around * s.albedo * r.left, s, face, r.roughness);
         around = around * beside(s.normal, face, s.albedo);
     }
