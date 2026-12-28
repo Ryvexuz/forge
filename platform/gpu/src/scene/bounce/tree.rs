@@ -80,7 +80,7 @@ pub(super) fn grow(spans: &[Span], most: usize) -> (Vec<Node>, Vec<u32>) {
 pub(super) fn parted(spans: &[Span], most: usize) -> Vec<Vec<u32>> {
     let mut order: Vec<u32> = (0..spans.len() as u32).collect();
     let mut out = Vec::new();
-    let mut open = Vec::from([0..order.len()]);
+    let mut open: Vec<_> = std::iter::once(0..order.len()).collect();
     while let Some(here) = open.pop() {
         let list = &mut order[here.clone()];
         if list.len() <= most.max(1) {
