@@ -36,8 +36,9 @@ def materials():
 def looks(level, night, evening=False):
     level.world += ["size 200 60 200", "gravity 0 -9.81 0", "wind 0.8 0 0.3", "bounce 1", "mirrors 1"]
     if night:
-        level.world += ["sky-ambient 0.3", "sky-air 2 clouds 0.35 stars 1 land 0.12 0.1 0.09",
-                        "sun -0.45 -0.75 0.50 color 0.62 0.74 1 intensity 0.4 shadows", "mist 0.008 height 15",
+        level.world += ["sky-ambient 0.3", "sky-air 2 clouds 0.2 ice 0.25 land 0.12 0.1 0.09 moonlight 14 moon-size 1.2",
+                        # The sun is below the ground, and across from it the full moon stands beside the furnace.
+                        "sun 0.63 0.48 -0.61 color 1 1 1 intensity 3 shadows", "mist 0.008 height 15",
                         "look natural adapt 0.25 even 0.1 0.15"]
     elif evening:
         level.world += ["sky-ambient 0.3", "sky-air 3 ice 0.25 land 0.12 0.1 0.09", "sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows",
