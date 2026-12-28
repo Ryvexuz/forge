@@ -453,3 +453,65 @@ fn ready_made_menus_can_be_opened_at_once() {
     let effect = r#"{ "kind": "effect", "path": "fx/smoke", "ready": "smoke" }"#;
     fails(&mut screen, "file.create", effect, "only a material");
 }
+
+#[test]
+fn mistakes_in_scripts_show_without_a_game() {
+    let folder = Folder::new("project-scripts");
+    let mut screen = open(&folder);
+    let root = folder.level().ancestors().nth(2).unwrap().to_owned();
+    let write = |path: &str, text: &str| {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write(
+        "scripts/right.luau",
+        "function start()\n\tprint(entity.position)\nend\n",
+    );
+    write(
+        "scripts/wrong.luau",
+        "--!strict\nfunction start()\n\tfor _, thing in entity.children do\n\t\tprint(thing)\n\tend\nend\n",
+    );
+    // What tools can use is not what the scripts of a game can use.
+    write("tools/make.luau", "object.create({ name = \"Post\" })\n");
+    write(
+        "tools/typo.luau",
+        "--!strict\nobject.crate({ name = \"Post\" })\n",
+    );
+    let mut wrong = |inputs: &str| {
+        let answer = done(&mut screen, "script.check", inputs);
+        let all = answer.get("problems").and_then(Loose::list).unwrap();
+        let errors = all
+            .iter()
+            .filter(|one| one.get("weight").and_then(Loose::text) == Some("error"));
+        errors
+            .map(|one| {
+                let text = |name| one.get(name).and_then(Loose::text).unwrap().to_owned();
+                (
+                    text("path"),
+                    one.get("line").and_then(Loose::number),
+                    text("text"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let all = wrong("{}");
+    let places: Vec<_> = all
+        .iter()
+        .map(|(path, line, _)| (path.as_str(), *line))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("scripts/wrong.luau", Some(3.0)),
+            ("tools/typo.luau", Some(2.0))
+        ],
+        "{all:?}"
+    );
+    assert!(all[0].2.contains("children"), "{all:?}");
+    assert!(all[1].2.contains("crate"), "{all:?}");
+    assert_eq!(wrong(r#"{"path": "scripts/right.luau"}"#), []);
+    assert_eq!(wrong(r#"{"path": "tools/typo.luau"}"#).len(), 1);
+    let missing = r#"{"path": "scripts/none.luau"}"#;
+    fails(&mut screen, "script.check", missing, "there is no script");
+}

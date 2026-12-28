@@ -1,6 +1,7 @@
 //! Commands for a project as a whole: what files it has, bringing some in, making models out of
 //! simple shapes, and exporting the game.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use model_import::build::{self, Block};
 use project_screen::at_once::{self, Found};
 use reflect::command::{Command, Commands, Effect};
 use reflect::reflect;
+use script_screen::Severity;
 use studio_ui::Context;
 use studio_ui::controls::toast::ToastKind;
 
@@ -304,8 +306,50 @@ reflect! {
     }
 }
 
+reflect! {
+    #[reflect(version = 1)]
+    pub struct CheckScripts {
+        #[reflect(help = "Only this script. What others get from it is checked with it.")]
+        path: Option<String>
+    }
+}
+
+reflect! {
+    pub enum ScriptWeight { Error, Warning }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct ScriptProblem {
+        path: String,
+        line: u64,
+        column: u64,
+        #[reflect(help = "A script with an error does not do what its writer meant.")]
+        weight: ScriptWeight,
+        text: String
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct ScriptsChecked {
+        #[reflect(help = "How many scripts were checked.")]
+        scripts: u64,
+        problems: Vec<ScriptProblem>
+    }
+}
+
 pub(crate) fn add(all: &mut Commands<LevelScreen>) {
     use Effect::{Files, Looks};
+    let help = "Checks all scripts of the project without running them for names that do \
+                not exist and types that do not fit: those of the game and those in `tools/`.";
+    all.add(Command::new(
+        "script.check",
+        "Check Scripts",
+        help,
+        Looks,
+        check_scripts,
+    ));
     let help = "Lists files of the project, whether the level has them or not, or those outside \
                 that can be brought in.";
     all.add(Command::new("file.find", "Find Files", help, Looks, find));
@@ -364,6 +408,51 @@ fn find(screen: &mut LevelScreen, what: Find) -> Result<FilesFound, String> {
         files: files.collect(),
         all,
     })
+}
+
+fn check_scripts(screen: &mut LevelScreen, what: CheckScripts) -> Result<ScriptsChecked, String> {
+    let root = screen.session.root().to_owned();
+    let paths: Vec<String> = at_once::find(&root, "ext:luau")?
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    let open = screen.beside.scripts().into_iter();
+    let open: BTreeMap<String, String> = open
+        .map(|(path, script)| (path, script.text().to_owned()))
+        .collect();
+    if let Some(only) = &what.path
+        && !paths.contains(only)
+        && !open.contains_key(only)
+    {
+        return Err(format!("there is no script {only}"));
+    }
+    let tools = || game_editor::commands::definitions(crate::doing::table());
+    let all = script_screen::check_all(&root, &paths, &open, tools)?;
+    let mut answer = ScriptsChecked {
+        scripts: 0,
+        problems: Vec::new(),
+    };
+    for (path, problems) in all {
+        if what.path.as_ref().is_some_and(|only| *only != path) {
+            continue;
+        }
+        answer.scripts += 1;
+        for problem in problems {
+            let at = problem.range.start;
+            answer.problems.push(ScriptProblem {
+                path: path.clone(),
+                line: at.line as u64 + 1,
+                column: at.column as u64 + 1,
+                weight: match problem.severity {
+                    _ if script_screen::is_error(&problem) => ScriptWeight::Error,
+                    Severity::Unused => continue,
+                    _ => ScriptWeight::Warning,
+                },
+                text: problem.text,
+            });
+        }
+    }
+    Ok(answer)
 }
 
 const NOT_OUTSIDE: &str = "nothing outside of the project can be reached. Whoever starts this \
