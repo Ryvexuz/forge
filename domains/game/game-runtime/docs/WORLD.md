@@ -591,7 +591,7 @@ step is 1/60 s.
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
-| `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
+| `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it and the processor to prepare it, without menus |
 | `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
 A game that is changed a little takes a little longer or shorter, and then a fixed list of instructions

@@ -221,9 +221,9 @@ fn icy(dir: vec3<f32>) -> vec4<f32> {
     let at = job.eye.xy + dir.xz * far;
     // Fields of them, whose threads bend.
     let field = textureSampleLevel(shapes, tiled, vec3<f32>(at / 64000.0, 0.71), 0.0).a;
-    let bend = vec2<f32>(textureSampleLevel(shapes, tiled, vec3<f32>(at / 71000.0, 0.13), 0.0).a,
-        textureSampleLevel(shapes, tiled, vec3<f32>(at / 43000.0, 0.47), 0.0).a) - 0.5;
-    let p = at + bend * 14000.0;
+    let bend = vec2<f32>(textureSampleLevel(shapes, tiled, vec3<f32>(at / 160000.0, 0.13), 0.0).a,
+        textureSampleLevel(shapes, tiled, vec3<f32>(at / 110000.0, 0.47), 0.0).a) - 0.5;
+    let p = at + bend * 20000.0;
     let along = vec2<f32>(p.x * 0.88 + p.y * 0.47, p.y * 0.88 - p.x * 0.47);
     let broad = textureSampleLevel(shapes, tiled, vec3<f32>(along / vec2<f32>(39000.0, 15000.0), 0.29), 0.0).r;
     let threads = textureSampleLevel(shapes, tiled, vec3<f32>(along / vec2<f32>(52000.0, 5200.0), 0.57), 0.0).g;
