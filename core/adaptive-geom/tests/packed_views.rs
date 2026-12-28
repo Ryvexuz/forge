@@ -83,7 +83,7 @@ fn vertices_are_the_same() {
                         0 => 0x0102_0304,
                         1 => vertex * (k + 1),
                         2 => ((vertex as f32 * 0.01 + k as f32).sin() * 3.0).to_bits(),
-                        3 => (vertex * 7 & 0xffff) | (luck.next() & 0xff) << 16,
+                        3 => ((vertex * 7) & 0xffff) | (luck.next() & 0xff) << 16,
                         _ => luck.next(),
                     };
                 }

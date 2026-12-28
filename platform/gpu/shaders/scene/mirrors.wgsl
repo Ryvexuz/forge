@@ -59,6 +59,8 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
     var t = 1.0;
     var i = 0;
     var met = false;
+    // How surely what it met is there.
+    var firm = 1.0;
     for (; i < limit && t < end; i = i + 1) {
         let cell_size = f32(1u << u32(level));
         let at = start + pace * t;
@@ -86,8 +88,13 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
             level = level - 1;
             continue;
         }
+        // The picture shows the front of things and not how thick they are. A ray that comes to one from behind
+        // may well pass there, the more so the further behind its front it is. As one or the other, small
+        // lamps get long streaks with ragged ends in panes.
         let entry = near / at.z - near / blocks;
-        if (entry < 0.1 + 0.04 * near / blocks && rises(vec2<i32>(cell), level, pace, blocks)) {
+        let thick = 0.1 + 0.04 * near / blocks;
+        if (entry < thick && rises(vec2<i32>(cell), level, pace, blocks)) {
+            firm = 1.0 - smoothstep(0.25, 1.0, entry / thick);
             met = true;
             break;
         }
@@ -96,7 +103,8 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
     }
     // Rays that leave the picture say nothing, nor do those that end at the eye.
     let endless = t >= end && end < border && pace.z < 0.0;
-    if (!met && !endless) {
+    // Without a backdrop there is nothing in the picture where the sky would be.
+    if (!met && (!endless || g.mirrors.w > 0.0)) {
         return out;
     }
     // Half a texel further on, where it is not half something else at an edge.
@@ -127,7 +135,7 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
             smoothstep(0.96, 0.99, dot(dir, g.sun_dir.xyz)));
     }
     let sure = 1.0 - smoothstep(0.75, 1.0, f32(i) / f32(limit));
-    out.share = inside * sure * sharp * g.mirrors.x;
+    out.share = inside * sure * firm * sharp * g.mirrors.x;
     return out;
 }
 

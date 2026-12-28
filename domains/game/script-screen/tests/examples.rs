@@ -13,7 +13,11 @@ fn scripts(root: &Path, folder: &Path, found: &mut Vec<String>) {
             scripts(root, &path, found);
         } else if path.extension().is_some_and(|ending| ending == "luau") {
             let path = path.strip_prefix(root).unwrap().to_str().unwrap();
-            found.push(path.replace('\\', "/"));
+            let path = path.replace('\\', "/");
+            // Those have the commands of the level editor, and `level-screen` checks them with these.
+            if !game_script::is_tool(&path) {
+                found.push(path);
+            }
         }
     }
 }
@@ -25,7 +29,7 @@ fn check(project: &str) {
     scripts(&root, &root, &mut paths);
     assert!(!paths.is_empty());
     let ctx = Context::default();
-    let mut all = Scripts::new(&root);
+    let mut all = Scripts::new(&root, String::new);
     let end = Instant::now() + Duration::from_secs(40);
     while all.problems().len() < paths.len() || all.is_busy() {
         assert!(Instant::now() < end, "{:?}", all.problems().keys());

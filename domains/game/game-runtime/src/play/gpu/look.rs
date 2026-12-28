@@ -331,6 +331,7 @@ impl Look {
             },
             post: Post {
                 exposure: 1.0,
+                white: 6500.0,
                 adapt: None,
                 even: [0.0; 2],
                 tone: Tone::Neutral,
@@ -339,6 +340,7 @@ impl Look {
                 contrast,
                 vignette: 0.34,
                 occlusion: 1.0,
+                ..Environment::default().post
             },
             wind: [0.75, 0.45],
             bounce: 0.0,

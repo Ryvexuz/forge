@@ -241,6 +241,18 @@ impl LevelEditor {
     /// Start shaping the ground. Follow with [`Self::stroke_to`], then
     /// [`Self::finish_stroke`] or [`Self::cancel_stroke`].
     pub fn begin_stroke(&mut self, brush: Brush, tool: Tool) -> Result<(), EditError> {
+        // Each step of the history gets its own noise and rain.
+        self.begin_stroke_with(brush, tool, self.next_step)
+    }
+
+    /// As [`Self::begin_stroke`]. The same seed gives the same noise and rain, and with the same
+    /// work the same ground.
+    pub fn begin_stroke_with(
+        &mut self,
+        brush: Brush,
+        tool: Tool,
+        seed: u64,
+    ) -> Result<(), EditError> {
         self.cancel_live();
         tool.check()?;
         if !(brush.radius.is_finite() && brush.radius > 0.0 && brush.hardness.is_finite()) {
@@ -268,9 +280,6 @@ impl LevelEditor {
                 None
             }
         };
-        // Each step of the history gets its own noise and rain, and redoing
-        // the same work gives the same ground.
-        let seed = self.next_step;
         self.stroke = Some(Stroke {
             before,
             brush,
@@ -284,6 +293,11 @@ impl LevelEditor {
         });
         self.moment += 1;
         Ok(())
+    }
+
+    /// The seed of the stroke that is being made.
+    pub fn stroke_seed(&self) -> Option<u64> {
+        self.stroke.as_ref().map(|stroke| stroke.seed)
     }
 
     pub fn stroking(&self) -> bool {

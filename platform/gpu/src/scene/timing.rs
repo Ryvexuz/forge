@@ -13,7 +13,10 @@ const BYTES: u64 = MARKS as u64 * 8;
 /// What a pass of the frame is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
+    /// Rays that look for bounced light, which take as long for a picture of any size.
     Bounce,
+    /// The light of that on what the picture shows.
+    Bounced,
     Mist,
     Clouds,
     Pieces,
@@ -23,6 +26,8 @@ pub(super) enum Part {
     MiddleShadow,
     NearShadow,
     Depth,
+    /// Finding what stands behind other things.
+    Hidden,
     Occlusion,
     Grass,
     Solid,
@@ -33,6 +38,10 @@ pub(super) enum Part {
     /// Where everything was in the last picture.
     Past,
     Resolve,
+    /// What a lens blurs.
+    Focus,
+    /// What moves while the shutter is open.
+    Shutter,
     Bloom,
     Present,
     Marks,
@@ -56,8 +65,9 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 19] = [
+    pub const PARTS: [&str; 23] = [
         "bounced light",
+        "bounced light on what is seen",
         "light in the air",
         "clouds",
         "pieces of large models",
@@ -66,6 +76,7 @@ impl GpuTimes {
         "shadows of the sun, middle",
         "shadows of the sun, near",
         "depth",
+        "what is hidden",
         "ambient occlusion",
         "blades of grass",
         "solid surfaces",
@@ -73,6 +84,8 @@ impl GpuTimes {
         "particles and glass",
         "ways since the last picture",
         "samples to pixels",
+        "out of focus",
+        "blur of what moves",
         "bloom",
         "tone and overlay",
         "marks",
@@ -110,6 +123,8 @@ pub(super) struct Slot {
     state: Arc<AtomicU8>,
     /// The passes that wrote its queries.
     passes: RefCell<Vec<Part>>,
+    /// How many groups of rays looked for bounced light.
+    groups: u32,
 }
 
 pub(super) struct Timer {
@@ -117,7 +132,7 @@ pub(super) struct Timer {
     active: Option<usize>,
     period_ns: f64,
     latest: Option<GpuTimes>,
-    fresh: Option<GpuTimes>,
+    fresh: Option<(GpuTimes, u32)>,
     live: Gpu,
 }
 
@@ -223,6 +238,7 @@ impl Timer {
                 readback: buffer(Usage::MAP_READ | Usage::COPY_DST),
                 state: Arc::new(AtomicU8::new(FREE)),
                 passes: RefCell::default(),
+                groups: 0,
             })
             .collect();
         Some(Self {
@@ -236,8 +252,8 @@ impl Timer {
     }
 
     /// Collects finished measurements and claims a free slot. With every slot still in flight the
-    /// frame simply goes unmeasured.
-    pub(super) fn begin(&mut self, ctx: &GpuContext) {
+    /// frame simply goes unmeasured. `groups` is how many groups of rays look for bounced light in it.
+    pub(super) fn begin(&mut self, ctx: &GpuContext, groups: u32) {
         self.collect();
         let period = self.period_ns as f32;
         self.live.follow("scene", period, || clock(ctx));
@@ -245,6 +261,7 @@ impl Timer {
         self.active = self.slots.iter().position(free);
         if let Some(slot) = self.active {
             self.slots[slot].passes.get_mut().clear();
+            self.slots[slot].groups = groups;
         }
     }
 
@@ -310,13 +327,14 @@ impl Timer {
             let passes: Vec<_> = passes
                 .map(|(i, part)| (*part, [at(2 * i), at(2 * i + 1)]))
                 .collect();
-            self.latest = Some(GpuTimes::new(&passes));
-            self.fresh = self.latest;
+            let times = GpuTimes::new(&passes);
+            self.latest = Some(times);
+            self.fresh = Some((times, slot.groups));
         }
     }
 
-    /// As [`Self::take`], for the renderer's own use.
-    pub(super) fn fresh(&mut self) -> Option<GpuTimes> {
+    /// As [`Self::take`], for the renderer's own use, with how many groups of rays looked for bounced light.
+    pub(super) fn fresh(&mut self) -> Option<(GpuTimes, u32)> {
         self.collect();
         self.fresh.take()
     }

@@ -8,12 +8,13 @@ use foundation::aabb::DAabb3;
 use foundation::intersect::{DRay, dray_aabb};
 use foundation::mat::DMat4;
 use foundation::quat::DQuat;
-use foundation::transform::DTransform;
+use foundation::transform::{DTransform, Transform};
 use foundation::vec::DVec3;
 use viewport_tools::{
     Camera, Catch, Drag, Gizmo, Handle, Lens, Mode, Region, Shape, Snap, Up, View, into_object,
 };
 
+use super::paths::NewPath;
 use super::{Brush, EditError, LevelEditor, Limb, Tool, wide};
 
 mod held;
@@ -84,7 +85,7 @@ enum Action {
         extend: bool,
     },
     Handle(Box<Drag>),
-    Sculpt,
+    Sculpt(BrushStroke),
     /// Has something in hand that is no object, such as a point of a path.
     Hold(Box<Hold>),
     /// Puts another point at the end of a path.
@@ -96,6 +97,60 @@ struct Press {
     from: [f64; 2],
     last: [f64; 2],
     action: Action,
+}
+
+/// Something that somebody did in the view, once it is over.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Deed {
+    Chose,
+    /// Objects with the handles, and where they were.
+    Placed(Vec<(u64, Transform)>),
+    Stroked(BrushStroke),
+    LedLinkTo {
+        id: u64,
+    },
+    InsertedPoint {
+        id: u64,
+        along: f64,
+    },
+    MovedPoints {
+        id: u64,
+        points: BTreeSet<usize>,
+        by: DVec3,
+    },
+    RemovedPoints {
+        id: u64,
+        points: BTreeSet<usize>,
+    },
+    MovedBend {
+        id: u64,
+        point: usize,
+        after: bool,
+        to: DVec3,
+        both: bool,
+    },
+    DrewPath {
+        id: u64,
+        kind: NewPath,
+        through: [DVec3; 2],
+    },
+    Lengthened {
+        id: u64,
+        to: DVec3,
+    },
+    Closed {
+        id: u64,
+    },
+}
+
+/// What a brush did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrushStroke {
+    pub brush: Brush,
+    pub tool: Tool,
+    pub seed: u64,
+    /// Where it was, and how many seconds it took to get there.
+    pub through: Vec<([f64; 2], f64)>,
 }
 
 /// Another camera than that of the view, such as one of a cutscene.
@@ -151,6 +206,7 @@ pub struct Viewport {
     held: Option<Held>,
     /// The path being drawn. With one, the primary button puts points onto what is under it.
     pub drawing: Option<Drawing>,
+    deeds: Vec<Deed>,
 }
 
 impl Default for Viewport {
@@ -177,6 +233,7 @@ impl Default for Viewport {
             clicked: None,
             held: None,
             drawing: None,
+            deeds: Vec::new(),
         }
     }
 }
@@ -382,8 +439,14 @@ impl Viewport {
             Button::Secondary => Action::Look,
             Button::Primary if keys.alt => Action::Orbit,
             Button::Primary if let Some((brush, tool)) = self.sculpt => {
-                editor.begin_stroke(brush, held(tool, keys))?;
-                Action::Sculpt
+                let tool = held(tool, keys);
+                editor.begin_stroke(brush, tool)?;
+                Action::Sculpt(BrushStroke {
+                    brush,
+                    tool,
+                    seed: editor.stroke_seed().unwrap_or(0),
+                    through: Vec::new(),
+                })
             }
             Button::Primary if self.drawing.is_some() => Action::Draw,
             Button::Primary => self.take_hold(editor, cursor, keys)?,
@@ -404,16 +467,24 @@ impl Viewport {
     /// mouse rests. Returns the ground that changed, as in
     /// [`LevelEditor::stroke_to`].
     pub fn tick(&mut self, editor: &mut LevelEditor, seconds: f64) -> Option<[[f64; 2]; 2]> {
+        let view = self.view()?;
         let Some(Press {
-            action: Action::Sculpt,
+            action: Action::Sculpt(stroke),
             last,
             ..
-        }) = self.press
+        }) = &mut self.press
         else {
             return None;
         };
-        let at = editor.brush_under(self.view()?.ray(last))?;
-        editor.stroke_to([at.x, at.z], seconds)
+        let at = editor.brush_under(view.ray(*last))?;
+        // Numbers that somebody can read in a script: a millimetre and a tenth of a millisecond.
+        let short = |value: f64, parts: f64| (value * parts).round() / parts;
+        let at = [short(at.x, 1e3), short(at.z, 1e3)];
+        let seconds = short(seconds, 1e4);
+        if seconds > 0.0 {
+            stroke.through.push((at, seconds));
+        }
+        editor.stroke_to(at, seconds)
     }
 
     fn grab(&self, editor: &LevelEditor, cursor: [f64; 2]) -> Option<Drag> {
@@ -458,7 +529,7 @@ impl Viewport {
                 }
             }
             Action::Rectangle { to, .. } => *to = cursor,
-            Action::Sculpt | Action::Draw => {}
+            Action::Sculpt(_) | Action::Draw => {}
             Action::Handle(drag) => {
                 let snap = if self.snapping != keys.ctrl {
                     self.steps
@@ -495,26 +566,44 @@ impl Viewport {
         match press.action {
             Action::Orbit | Action::Pan | Action::Look => {}
             // It is in the level as it is dragged.
-            Action::Hold(_) => {}
+            Action::Hold(hold) => self.deeds.extend(hold.into_deed()),
             Action::Draw => return self.draw_at(editor, shapes, press.last),
-            Action::Sculpt => return editor.finish_stroke(),
-            Action::Click { extend } => self.click(editor, shapes, press.from, extend),
+            Action::Sculpt(stroke) => {
+                editor.finish_stroke()?;
+                if !stroke.through.is_empty() {
+                    self.deeds.push(Deed::Stroked(stroke));
+                }
+            }
+            Action::Click { extend } => {
+                self.click(editor, shapes, press.from, extend);
+                self.deeds.push(Deed::Chose);
+            }
             Action::Rectangle { to, extend } => {
                 let mut caught = self.caught(editor, shapes, Region::new(press.from, to));
                 if extend {
                     caught.extend(editor.selection());
                 }
                 editor.select(caught);
+                self.deeds.push(Deed::Chose);
             }
             Action::Handle(_) => {
-                return editor.finish_drag(match self.gizmo.mode {
+                let before = editor.dragged();
+                editor.finish_drag(match self.gizmo.mode {
                     Mode::Move => "Move",
                     Mode::Rotate => "Rotate",
                     Mode::Scale => "Scale",
-                });
+                })?;
+                if !before.is_empty() {
+                    self.deeds.push(Deed::Placed(before));
+                }
             }
         }
         Ok(())
+    }
+
+    /// What somebody has done since this was last asked. It is in the level already.
+    pub fn take_deeds(&mut self) -> Vec<Deed> {
+        std::mem::take(&mut self.deeds)
     }
 
     /// Give up the action in progress, for Escape or a lost window. A handle
@@ -522,7 +611,7 @@ impl Viewport {
     pub fn cancel(&mut self, editor: &mut LevelEditor) {
         match self.press.take().map(|press| press.action) {
             Some(Action::Handle(_)) => editor.cancel_drag(),
-            Some(Action::Sculpt) => editor.cancel_stroke(),
+            Some(Action::Sculpt(_)) => editor.cancel_stroke(),
             Some(Action::Hold(hold)) => hold.take_back(editor),
             Some(Action::Orbit | Action::Pan | Action::Look) => {
                 if let Some(pilot) = self.pilot.take().filter(|_| self.through.is_some()) {

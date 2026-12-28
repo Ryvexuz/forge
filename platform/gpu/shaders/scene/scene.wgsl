@@ -267,6 +267,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     b.soft = 0.0;
     b.open = in.color.a * look.cavity;
     b.sun = 1.0;
+    b.even = 1.0;
     b.thin = info.y;
     // Meshes are drawn from both sides, so the normal turns towards the eye. Leaves keep theirs.
     let flat = cross(at.pos_dy, at.pos_dx);
@@ -456,9 +457,11 @@ fn by_chance(cell: vec3<i32>) -> vec4<f32> {
 }
 
 // The light of the stars that one sees with bare eyes, about 9000 of them all around. They are points, so each
-// spreads its light over a pixel or two however large the picture is.
+// spreads its light over a pixel or two however large the picture is. They lie as by chance alone: there are
+// many more cells than stars, which can be anywhere in theirs.
 fn stars(dir: vec3<f32>) -> vec3<f32> {
-    let side = 44.0;
+    let side = 88.0;
+    let each = 9000.0 / (4.0 * PI * side * side);
     // The side of a cube around the eye, and the place on it.
     let far = abs(dir);
     var face = 0;
@@ -477,8 +480,13 @@ fn stars(dir: vec3<f32>) -> vec3<f32> {
     for (var i = 0; i < 4; i = i + 1) {
         let c = cell + vec2<f32>(f32(i & 1), f32(i >> 1u));
         let dice = by_chance(vec3<i32>(vec2<i32>(c), face * 2 + i32(front)));
-        // In the middle half of the cell, so that four cells are enough to find it.
-        let place = (c + 0.25 + 0.5 * dice.xy) / side;
+        let place = (c + dice.xy) / side;
+        // Cells far from the middle of a side look smaller, and so fewer have one.
+        let long = 1.0 + dot(place, place);
+        let few = each / (long * sqrt(long));
+        if (dice.z >= few) {
+            continue;
+        }
         var to = vec3<f32>(select(-1.0, 1.0, front), place);
         if (face == 1) {
             to = to.yxz;
@@ -489,8 +497,8 @@ fn stars(dir: vec3<f32>) -> vec3<f32> {
         if (off > 3.0) {
             continue;
         }
-        // For each that is ten times as bright there are ten times as few.
-        let bright = 0.006 / (0.004 + dice.z);
+        // With each magnitude, which is 2.5 times as dim, there are 3.2 times as many, as in the real sky.
+        let bright = 0.008 * pow(max(dice.z / few, 1e-4), -0.787);
         let warm = mix(vec3<f32>(1.0, 0.78, 0.6), vec3<f32>(0.72, 0.84, 1.0), dice.w);
         light = light + warm * (bright * exp(-off * off));
     }

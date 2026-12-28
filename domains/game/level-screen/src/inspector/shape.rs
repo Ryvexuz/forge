@@ -1,5 +1,7 @@
 //! The rows for the physics shape.
 
+use game_editor::commands::parts::fit_breaking;
+
 use super::*;
 
 pub(super) fn collider(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
@@ -23,7 +25,9 @@ pub(super) fn collider(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
         |parts, kind| {
             let asset = parts.model.as_ref().map(|model| model.asset.clone());
             if let Some(collider) = &mut parts.collider {
-                reshape(collider, kind, asset, &shapes);
+                reshape(collider, SHAPES[kind], asset, |asset| {
+                    bounds(&shapes, asset)
+                });
             }
         },
     );
@@ -77,7 +81,9 @@ pub(super) fn collider(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
                 _ => None,
             };
             if let Some(needed) = needed {
-                reshape(collider, needed, None, &shapes);
+                reshape(collider, SHAPES[needed], None, |asset| {
+                    bounds(&shapes, asset)
+                });
             }
             collider.body = match kind {
                 0 => Body::Static,
@@ -86,7 +92,7 @@ pub(super) fn collider(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
                 3 => Body::Character { mass },
                 _ => Body::Sensor,
             };
-            breakable::fit(parts);
+            fit_breaking(parts);
         },
     );
     let mass = NumberSpec::default().unit(Unit::MASS);
@@ -114,43 +120,16 @@ pub(super) fn collider(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
 /// In the words of what happens in the game.
 const BODIES: [&str; 5] = ["Never", "By Physics", "By Scripts", "Walks", "Notices Only"];
 
-fn shape(parts: &Components) -> Option<&Shape> {
-    Some(&parts.collider.as_ref()?.shape)
+/// The same in the words of commands, in the order of the choices.
+const SHAPES: [&str; 4] = ["box", "sphere", "capsule", "mesh"];
+
+/// The middle and the sides of a model.
+fn bounds(shapes: &ModelShapes, asset: &str) -> Option<[[f32; 3]; 2]> {
+    let bounds = shapes.model_bounds(asset)?;
+    let short = |v: foundation::vec::DVec3| v.to_array().map(|v| v as f32);
+    Some([short(bounds.center()), short(bounds.max - bounds.min)])
 }
 
-/// Turn a collider into another kind of shape that takes up the same room.
-pub(super) fn reshape(
-    collider: &mut Collider,
-    kind: usize,
-    model: Option<String>,
-    shapes: &ModelShapes,
-) {
-    let sides = match &collider.shape {
-        Shape::Box(sides) => *sides,
-        Shape::Sphere { radius } => [radius * 2.0; 3],
-        Shape::Capsule { radius, height } => [radius * 2.0, *height, radius * 2.0],
-        Shape::Mesh(asset) => match shapes.model_bounds(asset) {
-            Some(bounds) => {
-                collider.offset = bounds.center().to_array().map(|v| v as f32);
-                let full = bounds.max - bounds.min;
-                full.to_array().map(|v| (v as f32).max(0.01))
-            }
-            None => [1.0; 3],
-        },
-    };
-    let wide = sides[0].max(sides[2]) * 0.5;
-    collider.shape = match (kind, model) {
-        (1, _) => Shape::Sphere {
-            radius: wide.max(sides[1] * 0.5),
-        },
-        (2, _) => Shape::Capsule {
-            radius: wide,
-            height: sides[1].max(wide * 2.0),
-        },
-        (3, Some(model)) => {
-            collider.offset = [0.0; 3];
-            Shape::Mesh(model)
-        }
-        _ => Shape::Box(sides),
-    };
+fn shape(parts: &Components) -> Option<&Shape> {
+    Some(&parts.collider.as_ref()?.shape)
 }

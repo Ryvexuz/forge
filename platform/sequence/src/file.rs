@@ -1,7 +1,7 @@
 //! Sequences as JSON. What has its usual value is left out.
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
-use foundation::json_form::{Fields, Form, Record, read_record, write_record};
+use foundation::json_form::{Fields, Form, Record, Types, read_record, write_record};
 use foundation::{json_record, json_words};
 use words::Words;
 
@@ -94,6 +94,10 @@ impl Form for Key {
         let own = [self.at.write(), self.value.write()];
         JsonValue::Array(own.into_iter().chain(ease).collect())
     }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("{ seconds, value }, and after them \"linear\", \"hold\" or { slope, reach, slope, reach } of the \
+             handles before and after it if it does not go on smoothly.", |_| "{ any }".to_owned())
+    }
 }
 
 fn then(value: &JsonValue) -> Result<Then, String> {
@@ -146,6 +150,15 @@ impl Form for Curve {
             [only] if *only == Key::new(0.0, only.value) => only.value.write(),
             keys => JsonValue::Array(keys.iter().map(Key::write).collect()),
         }
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>("Keys, or one number for all the time.", |types| {
+            format!(
+                "number | {{ {0} }} | {1}",
+                Key::describe(types),
+                Longer::describe(types)
+            )
+        })
     }
 }
 
@@ -234,5 +247,10 @@ impl SequenceDef {
     pub fn to_json(&self) -> Result<String, String> {
         self.check()?;
         to_json_pretty(&write_record(self)).map_err(|e| e.0)
+    }
+
+    /// What such a file can say, for scripts and for people.
+    pub fn describe() -> String {
+        foundation::json_form::describe(Self::default())
     }
 }

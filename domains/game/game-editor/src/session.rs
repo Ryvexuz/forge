@@ -24,6 +24,7 @@ use minds::MindDef;
 use sequence::SequenceDef;
 use vfx::EffectDef;
 
+use crate::commands::recording::Recorder;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
@@ -53,6 +54,14 @@ pub struct Session {
     others: Others,
     laid: laid::Laid,
     rehearsing: moment::Rehearsing,
+    /// Whether commands wait for files.
+    pub(crate) patient: bool,
+    /// Whether a script of [`crate::commands`] runs.
+    pub(crate) scripting: bool,
+    /// Writes down what is done, if somebody asked for that.
+    pub(crate) recorder: Option<Recorder>,
+    /// Whether a command runs that is written down as a whole.
+    pub(crate) noting: bool,
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -190,6 +199,10 @@ impl Session {
             others: Others::default(),
             laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
+            patient: true,
+            scripting: false,
+            recorder: None,
+            noting: false,
         })
     }
 
@@ -216,7 +229,7 @@ impl Session {
         let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
         let pictures = layers
             .flat_map(|layer| [&layer.texture, &layer.normal])
-            .chain([&level.world.sky.texture])
+            .chain([&level.world.sky.texture, &level.world.color_table])
             .flatten()
             .chain(&self.laid.pictures)
             .filter_map(|name| Some(assets.get(name)?.path.as_str()));
@@ -313,6 +326,11 @@ impl Session {
     /// read.
     pub fn sky(&self) -> Option<&FileBytes> {
         self.picture(self.editor.level().world.sky.texture.as_ref()?)
+    }
+
+    /// The same for the color table of the level.
+    pub fn colors(&self) -> Option<&FileBytes> {
+        self.picture(self.editor.level().world.color_table.as_ref()?)
     }
 
     /// The file of a picture that the sky or the ground uses, by its asset name, once it is read.
@@ -640,6 +658,28 @@ impl Session {
             })?;
         }
         Ok(name)
+    }
+
+    /// As [`Self::use_file`], under a name of one's own. A file that came with another one, which
+    /// knows it by its path, can still have it.
+    pub fn use_file_as(&mut self, path: &str, name: &str, token: u64) -> Result<(), EditError> {
+        let now = self.use_file(path, "Add File", token)?;
+        if now == name {
+            return Ok(());
+        }
+        let level = self.editor.level();
+        if level.used_assets().contains(now.as_str()) {
+            return refuse(format!("the level uses `{path}` as `{now}` already"));
+        }
+        if level.assets.contains_key(name) {
+            return refuse(format!("there is a file `{name}` in the level already"));
+        }
+        let asset = level.assets[&now].clone();
+        self.editor.edit_live("Add File", token, |tx| {
+            tx.put_asset(&now, None);
+            tx.put_asset(name, Some(asset));
+            Ok(())
+        })
     }
 
     /// The files that nothing in the level and no other file of its table names, by name. They are
@@ -1064,12 +1104,18 @@ impl Session {
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
         let file = Stamp::of(&self.path);
-        let mut level = LevelDocument::load_from_path(&self.path)?;
+        self.go_on_with(LevelDocument::load_from_path(&self.path)?)?;
+        self.file = file;
+        Ok(())
+    }
+
+    /// Goes on with another state of the level, which somebody else works on. Steps are forgotten,
+    /// and files that are read already are kept.
+    pub fn go_on_with(&mut self, mut level: LevelDocument) -> Result<(), EditError> {
         let land = open_land(&self.root, &mut level);
         self.editor = LevelEditor::new(level)?;
         self.land_problem = land.as_ref().err().cloned();
         self.land = land.unwrap_or_default();
-        self.file = file;
         Ok(())
     }
 

@@ -249,6 +249,7 @@ mod tests {
             fov_y: std::f32::consts::FRAC_PI_2,
             near: 0.1,
             far: 100.0,
+            focus: None,
         }
     }
 

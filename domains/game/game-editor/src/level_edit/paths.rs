@@ -275,21 +275,24 @@ impl LevelEditor {
         })
     }
 
-    /// Put the handle before or `after` a point somewhere. With `both` the other one turns along,
-    /// so that the path has no corner there.
+    /// Put the handle before or `after` a point somewhere, from where it was in `start`. With
+    /// `both` the other one turns along, so that the path has no corner there.
     pub fn set_path_handle(
         &mut self,
         id: u64,
-        (point, after): (usize, bool),
+        (index, after): (usize, bool),
+        start: &Path,
         to: DVec3,
         both: bool,
         token: u64,
     ) -> Result<(), EditError> {
         let own = into_own(self.world(id), to);
         self.change_path("Bend Path", Some(token), id, |path| {
-            let Some(point) = path.points.get_mut(point) else {
+            let (Some(point), Some(old)) = (path.points.get_mut(index), start.points.get(index))
+            else {
                 return;
             };
+            point.bend = old.bend;
             let Bend::Handles {
                 before,
                 after: behind,

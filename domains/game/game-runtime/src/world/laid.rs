@@ -666,6 +666,20 @@ fn empty() -> GlbDocument {
     }
 }
 
+/// What the pieces of one road or one row have in common, for models that no file has.
+pub(super) fn whole_of(model: &str) -> Option<&str> {
+    let (whole, piece) = model
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .rsplit_once(' ')?;
+    piece.parse::<usize>().ok().map(|_| whole)
+}
+
+/// Whether it is a piece of a road, which has coordinates in metres.
+pub(super) fn is_road(model: &str) -> bool {
+    whole_of(model).is_some_and(|whole| whole.ends_with(" 0"))
+}
+
 /// A model of one mesh that stands at its origin.
 fn one_mesh(primitives: Vec<GlbPrimitive>, materials: Vec<GlbMaterial>) -> GlbDocument {
     let still: [[f64; 4]; 4] =

@@ -116,7 +116,8 @@ Every command is also in a menu, and everything that can be seen on the timeline
   - `light`, `light.color`, `light.intensity`, `light.range` for a lamp
   - `tint` and `glow` for a model
   - `effect`, `effect.amount`, `effect.size`, `effect.speed`, `effect.color`, `effect.opacity` for particles
-  - `camera.fov` for a camera, `shape.NAME` and `graph.NAME` for a figure
+  - `camera.fov`, `camera.focus` and `camera.stop` for a camera: its field of view, how many metres away it is sharp, or 0
+    for everywhere, and how wide the lens is open. `shape.NAME` and `graph.NAME` for a figure
   - `property.NAME` for scripts, which shows nothing here
 
   Colours have a colour field in the properties, and `visible`, `light` and `effect` a switch. Both make keys at the

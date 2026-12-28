@@ -7,7 +7,7 @@ struct Globals {
     right: vec4<f32>,       // scaled to the edge of the view at one metre; w: metres per pixel there
     up: vec4<f32>,          // the same upwards; w: near plane
     forward: vec4<f32>,     // w: 1 when light is stored in the compact format
-    sun_dir: vec4<f32>,     // towards the sun
+    sun_dir: vec4<f32>,     // towards the sun; w: 1 when surfaces have their depth
     sun_color: vec4<f32>,   // w: disc radiance
     // Sky colours are in display space, where blends between them look even. With a computed sky `below` is the
     // colour of the land around, then how far below the horizon it ends, `haze` what each metre of air takes,
@@ -46,7 +46,7 @@ struct Globals {
                             // last picture is of use to add to
     mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
                             // ends, and how many steps a ray takes at most
-    mist: vec4<f32>,        // 1 when light hangs in the air
+    mist: vec4<f32>,        // 1 when light hangs in the air; w: the first lamp that stands for something that glows
     eyes: vec4<f32>,        // 1 when exposure follows the picture, and how much of the way to middle grey dark
                             // and bright parts go
     // Clouds with depth, as `cloud_map.wgsl` reads them: 1 when there are any, which two pictures are shown and
@@ -54,4 +54,9 @@ struct Globals {
     // corners of the two pictures of their shade are; how far a ray of the sun goes sideways for each metre up,
     // how much of the sun gets through on average, 1 / the width of those; and the heights that they are for.
     clouds: array<vec4<f32>, 5>,
+    // What the finished picture goes through, for present.wgsl: three rows that balance white, with how much grain,
+    // colour fringes and colours from the table there are; then what dark, middle and bright parts are multiplied
+    // by, the first with 1 when any of this is to be done.
+    grade: array<vec4<f32>, 6>,
+    outlooks: array<vec4<f32>, 2>,  // the lowest cell of each grid of outlooks, and the metres along a cell, or nothing
 };

@@ -372,10 +372,10 @@ fn ranges(
         }
         (Kind::List(k) | Kind::Array(k, _), Value::List(items)) => {
             for (i, item) in items.iter().enumerate() {
-                ranges(k, item, None, &format!("{path}[{i}]"))?;
+                ranges(k, item, field, &format!("{path}[{i}]"))?;
             }
         }
-        (Kind::Option(k), Value::Option(Some(item))) => ranges(k, item, None, path)?,
+        (Kind::Option(k), Value::Option(Some(item))) => ranges(k, item, field, path)?,
         _ => {}
     }
     Ok(())

@@ -1,6 +1,7 @@
 //! What a player has in front of them: the mouse, the devices, the picture.
 
 use foundation::vec::Vec3;
+use live_link::level_document::Finish;
 use mlua::{Error, Table, Vector};
 
 use crate::api::{Library, Options, fail, finite, vec3, vector};
@@ -32,16 +33,6 @@ pub struct ControlName {
     pub control: String,
 }
 
-/// How a picture is finished. What is `None` stays as it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Finish {
-    pub exposure: Option<f32>,
-    pub saturation: Option<f32>,
-    pub contrast: Option<f32>,
-    pub bloom: Option<f32>,
-    pub vignette: Option<f32>,
-}
-
 /// The screen and the devices of the player here. See [`crate::GameHost::sight`].
 ///
 /// Places on the screen are shares of its width and height from the top left corner.
@@ -58,8 +49,10 @@ pub trait SightHost {
     fn controls(&self, action: &str, device: Device) -> Result<Vec<ControlName>, String>;
     /// Who made the gamepad that is in use: `xbox`, `playstation`, `nintendo` or `other`.
     fn gamepad(&self) -> Option<&'static str>;
-    /// Changes the picture within some seconds. `None` goes back to the usual one.
-    fn finish(&mut self, finish: Option<Finish>, seconds: f32);
+    /// How the level has its pictures finished.
+    fn usual_finish(&self) -> Finish;
+    /// Changes the picture within some seconds.
+    fn finish(&mut self, finish: Finish, seconds: f32);
 }
 
 /// For what concerns only one computer and whoever plays there, in steps and frames alike. The
@@ -149,26 +142,39 @@ pub(crate) fn world(lib: &Library<'_>) -> mlua::Result<()> {
         "picture",
         |_, s, (finish, seconds): (Option<Table>, Option<f64>)| {
             let seconds = finite("the time", seconds.unwrap_or(0.0))?.max(0.0);
-            let finish = match finish {
-                None => None,
-                Some(table) => {
-                    let known = ["exposure", "saturation", "contrast", "bloom", "vignette"];
-                    let options = Options::new(Some(table), &known)?;
-                    let number = |key: &str, most: f64| match options.get::<f64>(key)? {
-                        None => Ok(None),
-                        Some(value) if (0.0..=most).contains(&value) => Ok(Some(value as f32)),
-                        Some(_) => fail(format_args!("option `{key}` must be from 0 to {most}")),
-                    };
-                    Some(Finish {
-                        exposure: number("exposure", 16.0)?,
-                        saturation: number("saturation", 4.0)?,
-                        contrast: number("contrast", 4.0)?,
-                        bloom: number("bloom", 1.0)?,
-                        vignette: number("vignette", 1.0)?,
-                    })
+            let mut to =
+                sight(s, "world.picture", |sight| sight.usual_finish())?.unwrap_or_default();
+            if let Some(table) = finish {
+                let numbers = to.numbers().map(|(name, ..)| name);
+                let known: Vec<_> = numbers
+                    .into_iter()
+                    .chain(to.colors().map(|c| c.0))
+                    .collect();
+                let options = Options::new(Some(table), &known)?;
+                for (key, slot, [least, most]) in to.numbers() {
+                    match options.get::<f64>(key)? {
+                        None => {}
+                        Some(value) if (least.into()..=most.into()).contains(&value) => {
+                            *slot = value as f32
+                        }
+                        Some(_) => {
+                            return fail(format_args!(
+                                "option `{key}` must be from {least} to {most}"
+                            ));
+                        }
+                    }
                 }
-            };
-            sight(s, "world.picture", |sight| sight.finish(finish, seconds))?;
+                for (key, slot) in to.colors() {
+                    if let Some(value) = options.get::<Vector>(key)? {
+                        let color = vec3(key, value)?;
+                        *slot = color
+                            .max(Vec3::ZERO)
+                            .min(Vec3::splat(Finish::MOST_COLOR))
+                            .to_array();
+                    }
+                }
+            }
+            sight(s, "world.picture", |sight| sight.finish(to, seconds))?;
             Ok(())
         },
     )

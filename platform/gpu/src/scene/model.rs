@@ -191,6 +191,8 @@ pub(super) struct Geometry {
     /// Joints with the sphere of vertices that hang on each.
     pub joints: Vec<(u32, Vec3, f32)>,
     pub tangents: bool,
+    /// There is no second set of texture coordinates, but where flat sides end, see edges.rs.
+    pub ends: bool,
 }
 
 pub(super) const IDENTITY: Rows = [
@@ -458,6 +460,13 @@ impl Model {
         whole("second texture coordinates", primitive.texcoords_1.len())?;
         whole("colours", primitive.colors.len())?;
 
+        // What bends has no edges that stay where they are.
+        let stiff = joints.is_none() && primitive.morph_targets.is_empty();
+        let ends = (stiff && primitive.texcoords_1.is_empty())
+            .then(|| super::edges::sides(primitive))
+            .flatten();
+        let second = ends.as_ref().unwrap_or(&primitive.texcoords_1);
+
         let first_vertex = self.positions.len() as u32;
         self.positions.extend(&primitive.positions);
         for i in 0..count {
@@ -466,8 +475,8 @@ impl Model {
                 pack_direction(primitive.normals[i]),
                 pack_tangent(tangent.unwrap_or([1.0, 0.0, 0.0, 1.0])),
             ]);
-            let [a, b] = [&primitive.texcoords, &primitive.texcoords_1]
-                .map(|set| set.get(i).copied().unwrap_or_default());
+            let [a, b] =
+                [&primitive.texcoords, second].map(|set| set.get(i).copied().unwrap_or_default());
             let [r, g, b2, alpha] = primitive.colors.get(i).copied().unwrap_or([1.0; 4]);
             self.looks.push(PackedLook {
                 uv: [a[0], a[1], b[0], b[1]],
@@ -550,7 +559,38 @@ impl Model {
                 })
                 .collect(),
             tangents,
+            ends: primitive.texcoords_1.is_empty(),
         })
+    }
+
+    /// How high something of this material is above the lowest point of the model, as what its place in its
+    /// own part is multiplied with, and 1 if it knows where its flat sides end. In parts that are turned
+    /// differently there is no such answer, and it is only zeros.
+    pub(super) fn stands(&self, material: usize) -> ([f32; 4], f32) {
+        let own = || self.parts.iter().filter(|part| part.material == material);
+        let ends = own().all(|part| part.geometry.ends);
+        let ends = f32::from(ends && own().next().is_some());
+        let up = |part: &Part| part.transform[1];
+        let Some(first) = own().next().map(up) else {
+            return ([0.0; 4], ends);
+        };
+        let alike = own().all(|part| {
+            let mut pairs = up(part).into_iter().zip(first);
+            !part.skinned && pairs.all(|(a, b)| (a - b).abs() < 1e-4)
+        });
+        if !alike {
+            return ([0.0; 4], ends);
+        }
+        let lows = self.parts.iter().map(|part| {
+            let [x, y, z, w] = up(part);
+            let from = part.geometry.first_vertex as usize;
+            let points = &self.positions[from..from + part.geometry.vertices as usize];
+            let high = points.iter().map(|p| dot([x, y, z], *p) + w);
+            high.fold(f32::MAX, f32::min)
+        });
+        let low = lows.fold(f32::MAX, f32::min);
+        let [x, y, z, w] = first;
+        ([x, y, z, w - low], ends)
     }
 
     /// Opens the pictures that a material uses.

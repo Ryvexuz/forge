@@ -1285,7 +1285,7 @@ fn time_of_grass() {
         let t = times[times.len() / 2];
         println!(
             "{name}: grown in {:.2}, solid {:.2}, of {:.2} ms",
-            t.part_ms[10], t.part_ms[11], t.total_ms
+            t.part_ms[11], t.part_ms[12], t.total_ms
         );
         if let (Some(out), Some(image)) = (&out, last) {
             let png = mediaio::export_rgba_png_bytes(image.width, image.height, &image.rgba);

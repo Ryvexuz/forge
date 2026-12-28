@@ -22,7 +22,7 @@ mod ui;
 mod value;
 
 pub use def::{FileUse, LookDef, MAX_DEPTH, MAX_PARTS, PartDef, PieceDef, ScreenDef};
-pub use file::{MAX_FILE_BYTES, SCREEN_FORMAT, SCREEN_VERSION};
+pub use file::{DESCRIPTION, MAX_FILE_BYTES, SCREEN_FORMAT, SCREEN_VERSION};
 pub use fonts::{Atlas, Fonts};
 pub use make::{Part, Values, is_state, state_props};
 pub use node::{Fit, Kind, Node, Span, State, When};

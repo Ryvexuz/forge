@@ -33,7 +33,8 @@ world
   sun -0.4 -1 -0.3 color 1 0.9 0.8 intensity 3 shadows
   fog 0.5 0.5 0.6 density 0.02 start 10
   mist 0.02 height 4 floor -1.5 forward 0.25 color 0.9 0.8 0.7
-  look natural adapt 0.5 stops -2 3 even 0.25 0.125
+  look natural exposure 1.5 white 3200 adapt 0.5 stops -2 3 even 0.25 0.125
+  finish colors evening exposure 1.5 warmth -0.25 table 0.75 shutter 0.5 dark 0.5 0.75 1.25
   parts 64 reach 200 far 900 memory 512
   layer day
   layer night off
@@ -64,6 +65,10 @@ asset door script "scripts/door.luau"
 asset dusk texture "textures/dusk sky.png"
   sha256 {zero}
   bytes 56
+
+asset evening color-table "tables/evening.cube"
+  sha256 {zero}
+  bytes 57
 
 asset gate model "models/gate.glb"
   sha256 {zero}
@@ -112,7 +117,7 @@ entity 2 "Eye"
   parent 1
   position 0 1.6 0
   collider capsule 0.3 1.7 character 70 friction 0.5 bounce 0
-  camera fov 70 near 0.1 far 500 active
+  camera fov 70 near 0.1 far 500 focus 2.5 stop 1.4 blades 7 active
 
 entity 3 "Blue door"
   position 0 0 -4
@@ -721,6 +726,44 @@ fn only_the_sky_can_be_an_hdr_file() {
 }
 
 #[test]
+fn a_finish_and_a_lens_keep_to_what_there_is() {
+    let start = format!(
+        "BSLEVEL 2\nlevel \"a\"\nasset night color-table \"night.cube\"\nsha256 {0}\nbytes 1\n\
+         asset noon texture \"noon.png\"\nsha256 {0}\nbytes 1\n",
+        "0".repeat(64)
+    );
+    let world = |line: &str| LevelDocument::from_text(&format!("{start}world\n{line}\n"));
+    let level = world("finish colors night bright 1 0.5 8").unwrap();
+    assert_eq!(level.world.color_table.as_deref(), Some("night"));
+    assert_eq!(level.world.finish.bright, [1.0, 0.5, 8.0]);
+    assert!(level.used_assets().contains("night"));
+    let camera =
+        |line: &str| LevelDocument::from_text(&format!("{start}entity 1 \"Eye\"\ncamera {line}\n"));
+    assert!(camera("focus 3 stop 0.7 blades 12").is_ok());
+    for (error, reason) in [
+        (
+            world("finish shutter 1.5"),
+            "the shutter of a finish is from 0 to 1",
+        ),
+        (
+            world("finish warmth -2"),
+            "the warmth of a finish is from -1 to 1",
+        ),
+        (
+            world("finish dark 1 9 1"),
+            "the dark parts of a finish have a colour from 0 to 8",
+        ),
+        (world("finish colors noon"), "noon"),
+        (camera("focus 0"), "camera focuses at a distance above 0"),
+        (camera("stop 0.5"), "camera has a stop from 0.7 to 64"),
+        (camera("blades 13"), "at most 12 blades"),
+    ] {
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn broken_levels_are_refused_with_the_line_or_the_reason() {
     let zero = "0".repeat(64);
     let start = format!(
@@ -931,7 +974,7 @@ fn words_in_the_wrong_order_are_told_the_right_one() {
         ),
         (
             "camera active fov 50",
-            "the order in this line is `fov`, `near`, `far`, `active`".to_owned(),
+            "the order in this line is `fov`, `near`, `far`, `focus`, `stop`, `blades`, `active`".to_owned(),
         ),
         (
             "joint hinge at 0 1 0 of 2 axis 0 1 0",
@@ -1246,11 +1289,21 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             autoplay: false,
         }),
         reverb: Some(ReverbZone::default()),
+        finish: Some(FinishZone {
+            shape: ZoneShape::Sphere { radius: 3.0 },
+            priority: 2,
+            fade: 0.5,
+            finish: Finish {
+                warmth: 0.5,
+                dark: [0.5, 1.0, 2.0],
+                ..Finish::default()
+            },
+        }),
         camera: Some(Camera {
             fov: 60.0,
             near: 0.1,
             far: 100.0,
-            active: false,
+            ..Camera::default()
         }),
         walker: Some(Walker::new(2.0)),
         nav_link: Some(NavLink {

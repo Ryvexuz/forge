@@ -19,6 +19,7 @@ use live_link::level_document::{
 use sequence::{PartNow, Sequence};
 
 use super::Session;
+use crate::commands::{Step, changes};
 use crate::level_edit::{Act, Acted, EditError, LevelEditor, Look, Posed};
 
 /// Seconds before something changes hands at which everything still is as before.
@@ -124,21 +125,26 @@ impl Session {
             (None, None) => return Ok(()),
             (None, Some(_)) => {
                 let chosen = self.editor.selection().clone();
-                let owner = self.place(file, foundation::vec::DVec3::ZERO)?;
+                let inputs = [("path", file.into()), ("at", [0.0; 3].into())];
+                let step = Step::once("Place File");
+                changes::ask(self, "object.from_file", inputs, step)?;
+                let owner = self.editor.selection().first().copied();
                 self.editor.select(chosen);
-                owner
+                match owner {
+                    Some(owner) => owner,
+                    None => return Ok(()),
+                }
             }
         };
         let label = format!("Role {role}");
-        self.editor
-            .change_components(&label, None, &[owner], |_, parts| {
-                if let Some(scene) = &mut parts.sequence {
-                    match object {
-                        Some(id) => scene.roles.insert(role.to_owned(), id),
-                        None => scene.roles.remove(role),
-                    };
-                }
-            })
+        changes::change_components(self, Step::once(&label), &[owner], |_, parts| {
+            if let Some(scene) = &mut parts.sequence {
+                match object {
+                    Some(id) => scene.roles.insert(role.to_owned(), id),
+                    None => scene.roles.remove(role),
+                };
+            }
+        })
     }
 
     /// Shows the level as a cutscene has it, or with `None` as it is. The level does not change.
@@ -471,22 +477,18 @@ impl Work<'_> {
             };
             part.values.iter().filter(move |(name, _)| known(name))
         };
-        let fov = part.values.iter().find(|(name, _)| *name == "camera.fov");
-        if fov.is_none() && looks().next().is_none() {
+        if looks().next().is_none() {
             return;
         }
-        let (dress, own_light, camera) = self.in_level(|editor| {
-            let light = editor.light(id);
+        let (dress, own_light) = self.in_level(|editor| {
+            let (light, camera) = (editor.light(id), editor.camera(id));
             let values = looks().map(|(name, value)| (*name, value.as_slice()));
-            let dress = SceneDress::new(light, editor.effect(id), values);
-            (dress, light.cloned(), editor.camera(id).cloned())
+            let dress = SceneDress::new(light, editor.effect(id), camera, values);
+            (dress, light.cloned())
         });
         let acted = act.objects.entry(id).or_default();
-        if let (Some(mut camera), Some(&[fov])) = (camera, fov.map(|(_, value)| value.as_slice())) {
-            camera.fov = fov.clamp(1.0, 179.0);
-            acted.camera = Some(camera);
-        }
-        if looks().next().is_none() {
+        acted.camera = dress.camera;
+        if looks().all(|(name, _)| name.starts_with("camera.")) {
             return;
         }
         acted.look = Some(Look {

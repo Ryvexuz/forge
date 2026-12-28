@@ -13,6 +13,12 @@ const THROUGH: u32 = 256u;
 const LEAF: u32 = 512u;         // scatters light to its other side
 const FLAT: u32 = 1024u;        // a picture of something that is not flat
 const GRAPH: u32 = 2048u;       // made of nodes, see graph.wgsl
+// Maps that a material has. Those that it lacks are white, and need not be read.
+const METAL_ROUGH: u32 = 4096u;
+const OCCLUSION: u32 = 8192u;
+const EMISSIVE: u32 = 16384u;
+const SPECULAR: u32 = 32768u;
+const SPECULAR_COLOR: u32 = 65536u;
 
 fn has(feature: u32) -> bool {
     return (features & feature) != 0u;
@@ -67,7 +73,7 @@ struct ModelIn {
     @location(5) row_y: vec4<f32>,
     @location(6) row_z: vec4<f32>,
     @location(7) tint: vec4<f32>,       // w: the layers of decals that it takes
-    @location(8) glow: vec4<f32>,       // light, or a plant when w is not zero, see sway.wgsl
+    @location(8) glow: vec4<f32>,       // light, or a plant when w is above zero, see sway.wgsl
 };
 
 struct ModelOut {
@@ -82,7 +88,7 @@ struct ModelOut {
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) scale: f32,
     @location(6) @interpolate(flat) glow: vec3<f32>,
-    @location(7) @interpolate(flat) takes: u32,
+    @location(7) @interpolate(flat) takes: u32,     // and above the first eight bits what tells it from others
     // Only nodes ask for these.
     @location(8) local: vec3<f32>,
     @location(9) @interpolate(flat) origin: vec3<f32>,
@@ -115,7 +121,8 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.color = vec4<f32>(in.color.rgb * in.color.rgb * in.tint.rgb, in.color.a);
     out.scale = pow(abs(size), 1.0 / 3.0);
     out.glow = select(in.glow.rgb, vec3<f32>(0.0), in.glow.w > 0.0);
-    out.takes = u32(in.tint.a);
+    thing = thing_of(in.glow);
+    out.takes = u32(in.tint.a) | (thing << 8u);
     out.local = in.pos;
     out.origin = base;
     out.tint = in.tint.rgb;
@@ -231,17 +238,33 @@ fn behind_level(uv: vec2<f32>, wanted: f32) -> vec4<f32> {
             + g1.x * textureSampleLevel(behind, clamped, p1, level));
 }
 
+// Light that the material gives off by itself. Nodes say that for themselves.
+fn emitted(uv: vec4<f32>) -> vec3<f32> {
+    if (has(GRAPH)) {
+        return vec3<f32>(0.0);
+    }
+    var light = finish.emissive.rgb;
+    if (has(EMISSIVE)) {
+        light = light * textureSampleBias(emissive_map, emissive_way, map_at(finish.maps[4], uv), g.shift.w).rgb;
+    }
+    return light;
+}
+
 @fragment
 fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let side = on_this_side(in.normal, toward_eye(in.world), front);
     var glow = in.glow;
     var base = finish.base * in.color
         * textureSampleBias(base_map, base_way, map_at(finish.maps[0], in.uv), g.shift.w);
     var made: Graph;
     if (has(GRAPH)) {
         sharper = g.shift.w;
+        thing = in.takes >> 8u;
+        depths = g.sun_dir.w;
+        sunward = g.sun_dir.xyz;
         let seen = seen_from(graph_eye(), in.world);
         made = graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
-            normalize(in.normal) * select(-1.0, 1.0, front), in.tangent, seen.xyz, seen.w, g.eye.w,
+            normalize(in.normal) * side, in.tangent, seen.xyz, seen.w, g.eye.w,
             select(0.0, 1.0, front)));
         base = vec4<f32>(max(made.color, vec3<f32>(0.0)) * in.tint, made.alpha);
         glow = glow + max(made.glow, vec3<f32>(0.0));
@@ -261,28 +284,23 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
             m.base = base.rgb;
             m.normal = normalize(in.normal);
             m.glow = glow;
-            mark(&m, in.world, dx, dy, m.normal * select(-1.0, 1.0, front), in.takes);
+            mark(&m, in.world, dx, dy, m.normal * side, in.takes & 255u);
             base = vec4<f32>(m.base, base.a);
             glow = m.glow;
         }
-        var own = base.rgb + glow;
-        if (!has(GRAPH)) {
-            own = own + finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way,
-                map_at(finish.maps[4], in.uv), g.shift.w).rgb;
-        }
+        let own = base.rgb + glow + emitted(in.uv);
         return vec4<f32>(stored(own * alpha, in.clip.xy), alpha);
     }
     if (has(UNLIT)) {
         return vec4<f32>(stored(hazed(base.rgb + glow, in.world) * alpha, in.clip.xy), alpha);
     }
 
-    let smooth_normal = normalize(in.normal) * select(-1.0, 1.0, front);
+    let smooth_normal = normalize(in.normal) * side;
     let normal_uv = map_at(finish.maps[2], in.uv);
     var grid: Grid;
     if (has(TANGENTS)) {
         // Left as they are, because that is how normal maps are baked.
-        let turn = select(-1.0, 1.0, front);
-        grid = Grid(in.tangent.xyz * turn, cross(in.normal, in.tangent.xyz) * (in.tangent.w * turn));
+        grid = Grid(in.tangent.xyz * side, cross(in.normal, in.tangent.xyz) * (in.tangent.w * side));
     } else if (has(RELIEF) || has(GRAIN)) {
         grid = grid_from(in.world, normal_uv, smooth_normal);
     }
@@ -298,8 +316,11 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
 
-    let metal_rough = textureSampleBias(metal_rough_map, metal_rough_way,
-        map_at(finish.maps[1], in.uv), g.shift.w);
+    var metal_rough = vec4<f32>(1.0);
+    if (has(METAL_ROUGH)) {
+        metal_rough = textureSampleBias(metal_rough_map, metal_rough_way,
+            map_at(finish.maps[1], in.uv), g.shift.w);
+    }
     var metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
     var rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
     if (has(GRAPH)) {
@@ -308,7 +329,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     if (!bare) {
         var m = Marked(base.rgb, metal, rough, s.normal, glow);
-        mark(&m, in.world, dx, dy, smooth_normal, in.takes);
+        mark(&m, in.world, dx, dy, smooth_normal, in.takes & 255u);
         base = vec4<f32>(m.base, base.a);
         metal = clamp(m.metalness, 0.0, 1.0);
         rough = clamp(m.roughness, 0.0, 1.0);
@@ -316,21 +337,27 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         s.n_dot_v = clamp(dot(s.normal, s.view), 1e-3, 1.0);
         glow = m.glow;
     }
-    if (!has(GRAPH)) {
-        glow = glow + finish.emissive.rgb * textureSampleBias(emissive_map, emissive_way,
-            map_at(finish.maps[4], in.uv), g.shift.w).rgb;
-    }
+    glow = glow + emitted(in.uv);
     s.alpha = steady(rough, s.normal);
     let roughness = sqrt(s.alpha);
-    var baked_open = mix(1.0, textureSampleBias(occlusion_map, occlusion_way,
-        map_at(finish.maps[3], in.uv), g.shift.w).r, finish.core.w);
+    var baked_open = 1.0;
+    if (has(OCCLUSION)) {
+        baked_open = mix(1.0, textureSampleBias(occlusion_map, occlusion_way,
+            map_at(finish.maps[3], in.uv), g.shift.w).r, finish.core.w);
+    }
     if (has(GRAPH)) {
         baked_open = clamp(made.occlusion, 0.0, 1.0);
     }
-    let factor = finish.specular.w * textureSampleBias(specular_map, specular_way,
-        map_at(finish.maps[5], in.uv), g.shift.w).a;
-    let tint = finish.specular.rgb * textureSampleBias(specular_color_map, specular_color_way,
-        map_at(finish.maps[6], in.uv), g.shift.w).rgb;
+    var factor = finish.specular.w;
+    if (has(SPECULAR)) {
+        factor = factor * textureSampleBias(specular_map, specular_way,
+            map_at(finish.maps[5], in.uv), g.shift.w).a;
+    }
+    var tint = finish.specular.rgb;
+    if (has(SPECULAR_COLOR)) {
+        tint = tint * textureSampleBias(specular_color_map, specular_color_way,
+            map_at(finish.maps[6], in.uv), g.shift.w).rgb;
+    }
     let plain_f0 = min(tint, vec3<f32>(1.0)) * factor;
     s.albedo = base.rgb * (1.0 - metal);
     s.f0 = mix(plain_f0, base.rgb, metal);
@@ -481,7 +508,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
-                turn) * gaps.sun;
+                turn) * (gaps.sun * sunlit);
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {
@@ -561,21 +588,29 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let near = nearby(gaps, in.world, smooth_normal, s.view);
     let indirect = baked(in.world, smooth_normal);
     let open = min(baked_open, gaps.open);
-    let mirror = reflected_near(shown, near, lobe, roughness, indirect,
+    let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,
         narrowed(s.n_dot_v, open, roughness));
-    let around = surrounding_near(near, s.normal, indirect) * open;
+    let around = surrounding_near(near, s.normal, indirect);
     let again = scattered_again(s.f0, table);
     var glossy = 1.0;
     if (has(LEAF)) {
         let same = 0.5 + 0.5 * dot(s.view, near.lean / max(length(near.lean), 1e-6));
         glossy = same * same;
     }
-    color = color + mirror * once + around * again + s.albedo * left * around
+    color = color + mirror * once + around * (again * open + s.albedo * left * kept_in(open, s.albedo))
         + nearby_shine(near, s, once, gain(s) * glossy) * open;
 
     if (has(LEAF)) {
         color = color + leaf * (left * open)
             * surrounding_near(near, -s.normal, indirect);
+    }
+    // After all that needs more than a few registers.
+    color = glow_lamps(color, s, in.world, gaps);
+    if (has(LEAF)) {
+        color = color + leaf * glow_matte(in.world, -s.normal, gaps);
+    }
+    if (has(COAT)) {
+        coat_light = glow_lamps(coat_light, c, in.world, gaps);
     }
     if (has(THROUGH)) {
         let thickness = finish.body.x * in.scale * textureSampleBias(thickness_map, thickness_way,
@@ -599,7 +634,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has(SHEEN)) {
         let share = split_at(fuzz_rough, s.n_dot_v).z;
         color = color * (1.0 - max(fuzz.r, max(fuzz.g, fuzz.b)) * share)
-            + fuzz * (fuzz_light + around * share);
+            + fuzz * (fuzz_light + around * (open * share));
     }
     if (has(COAT)) {
         let coat_rough = sqrt(c.alpha);
@@ -608,7 +643,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
         let once = c.f0 * shine.x + shine.y;
         let glow = reflected_near(shown_in(in.world, smooth_normal, coat_lobe, c.view, coat_rough, once), near,
-            coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
+            c.normal, coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * once + nearby_shine(near, c, once, vec3<f32>(1.0)) * open);
     }

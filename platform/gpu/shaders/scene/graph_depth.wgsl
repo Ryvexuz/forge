@@ -75,6 +75,7 @@ struct GraphOut {
     @location(4) color: vec4<f32>,
     @location(5) local: vec3<f32>,
     @location(6) @interpolate(flat) origin: vec3<f32>,
+    @location(7) @interpolate(flat) thing: u32,
 };
 
 // Word for word what `vs_model` does, or the passes would not land on the same depth.
@@ -98,6 +99,8 @@ fn placed(in: GraphIn, eye: vec4<f32>, air: vec3<f32>, seconds: f32) -> GraphOut
     out.color = vec4<f32>(in.color.rgb * in.color.rgb, in.color.a);
     out.local = in.pos;
     out.origin = base;
+    thing = thing_of(in.plant);
+    out.thing = thing;
     world = world + moved_by(in.uv, out.color, world, in.pos, base, out.normal, out.tangent, eye,
         seconds);
     out.world = world;
@@ -148,8 +151,9 @@ fn vs_shadow(in: GraphIn) -> @builtin(position) vec4<f32> {
 
 fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {
     let seen = seen_from(eye, in.world);
+    thing = in.thing;
     return graph_alpha(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
-        normalize(in.normal) * select(-1.0, 1.0, front), in.tangent, seen.xyz, seen.w, seconds,
+        normalize(in.normal) * on_this_side(in.normal, seen.xyz, front), in.tangent, seen.xyz, seen.w, seconds,
         select(0.0, 1.0, front)));
 }
 

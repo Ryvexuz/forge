@@ -31,6 +31,8 @@ pub struct Scripts {
     root: PathBuf,
     /// Begins with the first script.
     service: Option<Service>,
+    /// Makes what tool scripts can use.
+    tools: fn() -> String,
     files: BTreeMap<String, Stamp>,
     settings: BTreeMap<String, Stamp>,
     /// Scripts whose text comes from an editor.
@@ -53,10 +55,12 @@ pub struct Scripts {
 }
 
 impl Scripts {
-    pub fn new(root: &Path) -> Self {
+    /// `tools` makes what the scripts in the folder `tools` can use, as type definitions.
+    pub fn new(root: &Path, tools: fn() -> String) -> Self {
         Self {
             root: root.to_owned(),
             service: None,
+            tools,
             files: BTreeMap::new(),
             settings: BTreeMap::new(),
             open: BTreeSet::new(),
@@ -178,7 +182,7 @@ impl Scripts {
     fn service(&mut self, ctx: &Context) -> &mut Service {
         self.service.get_or_insert_with(|| {
             let ctx = ctx.clone();
-            Service::new(move || ctx.request_repaint())
+            Service::new(move || ctx.request_repaint(), self.tools)
         })
     }
 

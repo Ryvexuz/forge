@@ -15,8 +15,8 @@ use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_ui::{Node, ScreenDef, When};
 use live_link::level_document::{
-    AssetKind, Body, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument, LightKind,
-    PrefabInstance, ResolvedEntity, Shape,
+    AssetKind, Body, Camera, Collider, Components, FIRST_RUNTIME_ENTITY_ID, LevelDocument,
+    LightKind, PrefabInstance, ResolvedEntity, Shape,
 };
 
 use crate::clock::ClockHost;
@@ -821,6 +821,10 @@ impl LookHost for World {
                 LightKind::Point { range } | LightKind::Spot { range, .. } => Some(range),
             },
         }))
+    }
+
+    fn camera(&self, entity: EntityId) -> Result<Option<Camera>, String> {
+        Ok(self.seen(entity)?.components.camera)
     }
 
     fn change_effect(&mut self, handle: u64, change: EffectChange, everyone: bool) {

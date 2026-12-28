@@ -100,7 +100,7 @@ fn deep_and_slow_scripts_end_in_time() {
     let deep = |open: &str, close: &str| {
         format!("local x = {}1{}", open.repeat(20_000), close.repeat(20_000))
     };
-    let mut service = Service::new(|| {});
+    let mut service = Service::new(|| {}, String::new);
     let long = "x".repeat(200_000);
     let union: Vec<String> = (0..3000).map(|i| format!("\"{i}\"")).collect();
     let mut nested = "local f = function(a) return a end\n".to_owned();
@@ -144,7 +144,7 @@ fn deep_and_slow_scripts_end_in_time() {
 
 #[test]
 fn the_service_answers_for_the_last_text() {
-    let mut service = Service::new(|| {});
+    let mut service = Service::new(|| {}, String::new);
     service.set_settings("", Some("{ nonsense".to_owned()));
     service.look_at("b.luau");
     for name in ["a.luau", "b.luau", "c.luau"] {
@@ -181,7 +181,7 @@ fn the_service_answers_for_the_last_text() {
 
 #[test]
 fn the_service_ends_while_it_works() {
-    let mut service = Service::new(|| {});
+    let mut service = Service::new(|| {}, String::new);
     for n in 0..200 {
         service.set(&format!("{n}.luau"), Some(SCRIPT.to_owned()));
     }

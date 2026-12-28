@@ -344,6 +344,115 @@ fn balls_and_blocks_that_glow_light_the_floor_below() {
 }
 
 #[test]
+fn a_post_beside_a_bulb_casts_a_shadow_with_smooth_edges() {
+    let _gpu = serial();
+    let (radius, high) = (0.05_f32, 0.8_f32);
+    let mut scene = capture(&World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::sphere(radius, 12),
+            Mesh::cuboid([0.05, 0.5, 0.05]),
+        ],
+        materials: vec![grey(0.5, 1.0), glowing(60.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 1, [0.0, high, 0.0]),
+            // Turned, so that no edge of its shadow follows the pixels.
+            Instance::at(2, 0, [0.45, 0.5, 0.2]).turned(0.4),
+        ],
+        ..World::default()
+    });
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let frame = Frame::new(overhead(0.0, 0.0, 3.0), env);
+    let side = 256;
+    let image = scene.capture(&frame, side, side).expect("render");
+    // The picture shows 1.5 metres each way, and has the other side of z above.
+    let light = |x: f32, z: f32| {
+        let at = |v: f32| ((v / 1.5 * 0.5 + 0.5) * side as f32) as u32;
+        light_of(mean(&image, at(x)..at(x) + 2, at(z)..at(z) + 2)[1])
+    };
+    let (dark, lit) = (light(0.9, 0.4), light(-0.9, 0.4));
+    println!("{dark:.4} behind the post, {lit:.4} on the other side");
+    // What a small ball that shines with 60 gives to a grey floor there.
+    let long2 = 0.9 * 0.9 + 0.4 * 0.4 + high * high;
+    let right = 0.5 * 60.0 * radius * radius / long2 * high / long2.sqrt();
+    assert!((lit / right - 1.0).abs() < 0.1, "{lit} for {right}");
+    assert!(dark < 0.35 * lit, "{dark} of {lit}");
+    // At four times the size and scaled down it looks the same.
+    let fine = scene.capture(&frame, 4 * side, 4 * side).expect("render");
+    let mut most = 0.0_f32;
+    let mut sum = 0.0;
+    for (x, y) in (0..side).flat_map(|y| (0..side).map(move |x| (x, y))) {
+        let right = mean(&fine, 4 * x..4 * x + 4, 4 * y..4 * y + 4)[1];
+        let off = (f32::from(image.pixel(x, y)[1]) - right).abs();
+        most = most.max(off);
+        sum += off;
+    }
+    let off = sum / (side * side) as f32;
+    println!("{most} of 255 off at most, {off:.3} on average");
+    assert!(off < 0.6, "{off}");
+}
+
+#[test]
+fn a_row_of_bulbs_lights_as_much_whichever_of_them_leads() {
+    let _gpu = serial();
+    // More of them than there are channels, each within reach of all.
+    let bulbs = (0..9).map(|i| Instance::at(1, 1, [0.5 * i as f32 - 2.0, 0.6, 0.3]));
+    let world = |posts: usize| {
+        let posts = (0..posts).map(|i| {
+            Instance::at(2, 0, [0.45 * i as f32 - 1.8, 0.2, -0.2]).turned(0.5 + 0.2 * i as f32)
+        });
+        World {
+            meshes: vec![
+                plane(20.0),
+                Mesh::sphere(0.05, 12),
+                Mesh::cuboid([0.03, 0.2, 0.03]),
+            ],
+            materials: vec![grey(0.5, 1.0), glowing(20.0)],
+            instances: std::iter::once(Instance::at(0, 0, [0.0; 3]))
+                .chain(bulbs.clone())
+                .chain(posts)
+                .collect(),
+            ..World::default()
+        }
+    };
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let frame = Frame::new(overhead(0.0, 0.0, 3.0), env);
+    let side = 256;
+    // On an empty floor there is nothing that pixels could find better for themselves.
+    let mut empty = capture(&world(0));
+    let own = empty.capture(&frame, side, side).expect("render");
+    empty.renderer_mut().set_quality(Quality {
+        sharp_glows: 0,
+        ..Quality::HIGH
+    });
+    let half = empty.capture(&frame, side, side).expect("render");
+    let apart = (own.rgba.iter().zip(&half.rgba)).map(|(a, b)| a.abs_diff(*b));
+    let apart = apart.max().unwrap_or(0);
+    println!("{apart} of 255 between both ways");
+    assert!(mean(&own, 120..136, 120..136)[1] > 60.0);
+    assert!(apart <= 3, "{apart}");
+    // Among posts it is close to what more pixels show.
+    let mut among = capture(&world(9));
+    let image = among.capture(&frame, side, side).expect("render");
+    let fine = among.capture(&frame, 4 * side, 4 * side).expect("render");
+    let all = (0..side).flat_map(|y| (0..side).map(move |x| (x, y)));
+    let off: f32 = all
+        .map(|(x, y)| {
+            let right = mean(&fine, 4 * x..4 * x + 4, 4 * y..4 * y + 4)[1];
+            (f32::from(image.pixel(x, y)[1]) - right).abs()
+        })
+        .sum();
+    let off = off / (side * side) as f32;
+    println!("{off:.3} of 255 off on average");
+    assert!(off < 1.0, "{off}");
+}
+
+#[test]
 fn window_bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
     let _gpu = serial();
     // Bars right in front of a wall, and something that glows close to them. Light falls on each side of a bar in

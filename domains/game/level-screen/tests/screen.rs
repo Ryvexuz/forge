@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
 use foundation::vec::Vec3;
+use game_editor::commands::Step;
 use game_editor::session::Session;
 use level_screen::{Editor, LevelScreen, Request, ScreenOutput};
 use live_link::level_document::{
     Animation, Body, BreakPattern, Collider, Components, Content, Drive, Effect, Entity, Guide,
     Held, JointKind, LevelDocument, LightKind, Ragdoll, Shape, Terrain,
 };
+use reflect::command::Loose;
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -469,6 +471,25 @@ fn a_sound_bank_and_reverb_zone_can_be_edited_in_the_inspector() {
     );
     h.click(Role::Button, "Remove Reverb Zone");
     assert_eq!(h.state.screen.session().editor.reverb(1), None);
+
+    // A place where pictures are finished in a way of their own starts with that of the level.
+    h.click(Role::Button, "Add part");
+    h.click(Role::MenuItem, "Finish of Pictures");
+    let zone = |h: &Screen| {
+        *h.state
+            .screen
+            .session()
+            .editor
+            .finish_zone(1)
+            .expect("zone")
+    };
+    assert_eq!(zone(&h).finish, level(&h).world.finish);
+    fill(&mut h, Role::SpinButton, "Warmth", "0.5");
+    fill(&mut h, Role::SpinButton, "Priority", "3");
+    let now = zone(&h);
+    assert_eq!((now.finish.warmth, now.priority), (0.5, 3));
+    h.click(Role::Button, "Remove Finish of Pictures");
+    assert_eq!(h.state.screen.session().editor.finish_zone(1), None);
 }
 
 #[test]
@@ -615,6 +636,64 @@ fn the_brush_shapes_the_ground_where_the_mouse_is() {
     assert_eq!(level(&h).terrain, flat);
     h.key(Key::W);
     assert!(h.state.screen.viewport().sculpt.is_none());
+}
+
+#[test]
+fn what_the_mouse_did_is_in_the_recorded_script_which_does_it_again() {
+    let folder = Folder::new("recorded");
+    let mut h = new(&folder, boxes());
+    h.click(Role::MenuItem, "Tools");
+    h.click(Role::MenuItemCheckBox, "Record Script");
+    assert!(text(&h).contains("writes down a script"));
+    // A drag of an arrow, a brush stroke and a road, each of many frames.
+    h.click(Role::TreeItem, "Post 2");
+    let from = spot(&h, DVec3::ZERO);
+    let toward = (spot(&h, DVec3::X) - from).normalized();
+    h.drag(from + toward * 70.0, from + toward * 130.0);
+    let moved = place(&h, 2);
+    assert!(moved.x > 0.1, "{moved:?}");
+    pick_menu(&mut h, "Create", "Ground");
+    pick_menu(&mut h, "View", "Show Selection");
+    h.key(Key::B);
+    h.move_to(view(&h).center());
+    h.press();
+    for _ in 0..30 {
+        h.frame();
+    }
+    h.release();
+    h.settle();
+    h.key(Key::W);
+    pick_menu(&mut h, "Create", "Road");
+    let middle = view(&h).center();
+    for by in [vec2(-120.0, 0.0), vec2(0.0, 60.0), vec2(120.0, 0.0)] {
+        h.click_at(middle + by);
+    }
+    h.key(Key::Escape);
+    let wanted = level(&h).clone();
+
+    let run = |h: &mut Screen, name: &str, inputs: Loose| {
+        let done = h.state.screen.run_command(name, &inputs, Step::default());
+        done.unwrap_or_else(|why| panic!("{name}: {why}"))
+    };
+    let recorded = run(&mut h, "script.record", [("on", false.into())].into());
+    let script = recorded
+        .get("text")
+        .and_then(Loose::text)
+        .unwrap()
+        .to_owned();
+    let calls = |name: &str| script.matches(name).count();
+    assert_eq!(calls("object.place("), 1, "{script}");
+    assert_eq!(calls("ground.shape("), 1, "{script}");
+    assert_eq!(calls("path.create("), 1, "{script}");
+
+    let folder = Folder::new("recorded-again");
+    let mut again = new(&folder, boxes());
+    run(
+        &mut again,
+        "script.run",
+        [("text", script.as_str().into())].into(),
+    );
+    assert!(*level(&again) == wanted, "{script}");
 }
 
 #[test]
