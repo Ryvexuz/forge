@@ -13,7 +13,7 @@ use super::eyes::{self, Eyes};
 use super::figures::Figures;
 use super::focus::{Lens, Sharp, focused};
 use super::glows;
-use super::governor::Governor;
+use super::governor::{Governor, Rays};
 use super::grade::{self, Lookup};
 use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
@@ -120,6 +120,7 @@ struct Globals {
     eyes: Vec4,
     clouds: [Vec4; 5],
     grade: [Vec4; 6],
+    outlooks: [Vec4; 2],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -681,6 +682,7 @@ pub struct SceneRenderer {
     shifts: [wgpu::Buffer; CASCADES + 1],
     timer: Option<Timer>,
     governor: Governor,
+    rays: Rays,
     rest: Rest,
     /// How many there were.
     frames: u64,
@@ -886,6 +888,7 @@ impl SceneRenderer {
             shifts,
             timer: Timer::new(&ctx),
             governor: Governor::default(),
+            rays: Rays::default(),
             rest: Rest::default(),
             frames: 0,
             stats: SceneStats::default(),
@@ -946,8 +949,10 @@ impl SceneRenderer {
         self.waits = wait;
     }
 
-    /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Without
-    /// timestamp queries the scale stays where it is.
+    /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Looking for bounced
+    /// light takes a quarter of that at most, or more while a picture of full size leaves the time for it:
+    /// where rays cost much there are fewer, and light gets everywhere later. Without timestamp queries all
+    /// stays as it is.
     pub fn set_budget(&mut self, gpu_ms: f64) {
         self.governor = Governor::budget(gpu_ms);
     }
@@ -1475,11 +1480,12 @@ impl SceneRenderer {
             || frame.backdrop == Backdrop::Clear;
         let sampling = sampling_of(self.quality, self.stills || alone);
         let adds = sampling == Sampling::One;
-        if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
+        if let Some((times, groups)) = self.timer.as_mut().and_then(Timer::fresh) {
             let at_full = [Part::Resolve, Part::Bloom, Part::Present];
             let steady = at_full.map(|part| times.part_ms[part as usize]);
             let steady = if adds { steady.iter().sum() } else { 0.0 };
             self.governor.observe(times, steady);
+            self.rays.observe(times, groups, &self.governor);
         }
         self.set_sampling(sampling);
         self.frames += 1;
@@ -1497,8 +1503,13 @@ impl SceneRenderer {
             && self.quality.bounce > 0
             && frame.display == Display::Lit
             && frame.camera.parallel.is_none();
+        let mirrored = frame.environment.mirrors > 0.0
+            && self.quality.mirrors > 0
+            && frame.display == Display::Lit
+            && frame.camera.parallel.is_none();
         let changed = if bounces {
-            self.bounce.begin(&self.ctx, &self.layouts.frame)
+            let outlooks = mirrored && self.quality.outlooks > 0;
+            self.bounce.begin(&self.ctx, &self.layouts.frame, outlooks)
         } else {
             self.bounce.end(&self.ctx.device)
         };
@@ -1506,10 +1517,6 @@ impl SceneRenderer {
             // They hold on to the old one.
             self.targets = None;
         }
-        let mirrored = frame.environment.mirrors > 0.0
-            && self.quality.mirrors > 0
-            && frame.display == Display::Lit
-            && frame.camera.parallel.is_none();
         let mist = (frame.environment.mist)
             .filter(|mist| mist.density > 0.0)
             .filter(|_| frame.display == Display::Lit && frame.camera.parallel.is_none());
@@ -1729,6 +1736,7 @@ impl SceneRenderer {
                 lamps: None,
                 tint: [1.0; 3],
                 glow: [0.0; 3],
+                has_lamps: false,
             });
             let world = loaded.placed.iter().chain(frame.instances).filter_map(|i| {
                 let [tint, glow] = (*loaded.tones.get(i.material as usize)?)?;
@@ -1738,6 +1746,7 @@ impl SceneRenderer {
                     lamps: None,
                     tint,
                     glow,
+                    has_lamps: false,
                 })
             });
             let models = self.models.met(frame.models);
@@ -1747,6 +1756,7 @@ impl SceneRenderer {
                 lamps: p.lamps,
                 tint: p.tint,
                 glow: p.glow,
+                has_lamps: false,
             });
             let (plants, crowns): (Vec<_>, Vec<_>) =
                 plants::traced(frame.stands, &self.models, view.eye).unzip();
@@ -1758,6 +1768,9 @@ impl SceneRenderer {
             let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
             let all = glows::gather(&mut things, frame.lights);
             glowing = glows::chosen(&all, &view, self.quality.glows as usize);
+            let outlooks = if mirrored { self.quality.outlooks } else { 0 };
+            let part = self.rays.part(self.quality.bounce + outlooks);
+            let some = |all: u32| (f64::from(all) * part).ceil() as u32;
             let setting = bounce::Setting {
                 eye: view.eye,
                 environment: &frame.environment,
@@ -1765,7 +1778,8 @@ impl SceneRenderer {
                 glows: &all,
                 things,
                 boxes: boxes.collect(),
-                turns: self.quality.bounce as usize,
+                turns: some(self.quality.bounce) as usize,
+                outlooks: some(outlooks),
             };
             self.bounce.prepare(&ctx, setting, self.waits)
         } else {
@@ -2231,6 +2245,7 @@ impl SceneRenderer {
         globals.decals[3] = f32::from(frame.ground_takes);
         globals.probes = rule.grids;
         globals.bounced = rule.bounced;
+        globals.outlooks = rule.outlooks;
         if frame.cut {
             if let Some(mirrors) = &mut targets.mirrors {
                 mirrors.forget();
@@ -2400,7 +2415,7 @@ impl SceneRenderer {
                 label: Some("scene"),
             });
         if let Some(timer) = &mut self.timer {
-            timer.begin(&ctx);
+            timer.begin(&ctx, self.bounce.groups());
         }
         self.models.bend(&mut encoder);
         let loader = self.models.loader();
@@ -3443,6 +3458,8 @@ impl SceneRenderer {
                 TextureView(&self.clouds.views[0]),
                 TextureView(&self.clouds.views[1]),
                 TextureView(&self.cover.view),
+                TextureView(&self.bounce.outlooks.views[0]),
+                TextureView(&self.bounce.outlooks.views[1]),
             ],
         )
     }
@@ -4041,6 +4058,7 @@ fn pack_globals(
         ],
         clouds: [[0.0; 4]; 5],
         grade: grade::packed(&post.grade, (post.grain, post.fringe)),
+        outlooks: [[0.0; 4]; 2],
     }
 }
 

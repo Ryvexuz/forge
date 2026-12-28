@@ -439,6 +439,7 @@ pub(super) fn traced<'a>(
                     lamps: None,
                     tint: copy.color,
                     glow: [0.0; 3],
+                    has_lamps: false,
                 };
                 (placed, (copy.center, [copy.radius; 3]))
             })

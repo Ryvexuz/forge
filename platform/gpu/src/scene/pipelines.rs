@@ -158,7 +158,7 @@ pub(super) fn layout(
 
 impl Layouts {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        use wgpu::TextureViewDimension::{Cube, D2, D2Array, D3};
+        use wgpu::TextureViewDimension::{Cube, CubeArray, D2, D2Array, D3};
         let uniform = wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -251,6 +251,8 @@ impl Layouts {
                     image(D2Array),
                     image(D2Array),
                     image(D2),
+                    image(CubeArray),
+                    texture(float(false), D2, false),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -488,7 +490,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 43] = [
+pub(super) const SHADERS: [(&str, &str); 45] = [
     (
         "shutter",
         wgsl!(
@@ -525,6 +527,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -540,6 +543,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -558,6 +562,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -605,6 +610,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -626,6 +632,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -647,6 +654,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -662,6 +670,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -784,6 +793,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -828,6 +838,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -836,6 +847,24 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "trace.wgsl"
         ),
     ),
+    (
+        "outlook find",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "outlooks.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "rays.wgsl",
+            "trace.wgsl",
+            "outlook_find.wgsl"
+        ),
+    ),
+    ("outlook keep", wgsl!("outlook_keep.wgsl")),
     ("sky", wgsl!("sky.wgsl")),
     (
         "clouds",
@@ -849,6 +878,7 @@ pub(super) const SHADERS: [(&str, &str); 43] = [
             "air.wgsl",
             "lens.wgsl",
             "probes.wgsl",
+            "outlooks.wgsl",
             "cloud_map.wgsl",
             "lamps.wgsl",
             "light.wgsl",
@@ -886,6 +916,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                 "air.wgsl",
                 "lens.wgsl",
                 "probes.wgsl",
+                "outlooks.wgsl",
                 "cloud_map.wgsl",
                 "lamps.wgsl",
                 "light.wgsl",

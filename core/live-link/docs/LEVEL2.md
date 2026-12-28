@@ -95,8 +95,8 @@ decal ASSET [size S] [picture N] [tint R G B OPACITY]
 sound ASSET [event "NAME"] [volume V] [pitch P] [range METRES] [loop] [autoplay]
 reverb sphere RADIUS [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
 reverb box X Y Z [decay SECONDS] [damping D] [wet W] [send S] [fade METRES] [priority N]
-finish sphere RADIUS [fade METRES] [priority N] [exposure E] [saturation S] [contrast C] [bloom B] [vignette V] [warmth W] [tint T] [table SHARE] [grain G] [fringe F] [shutter S] [dark R G B] [middle R G B] [bright R G B]
-finish box X Y Z [fade METRES] [priority N] [exposure E] [saturation S] [contrast C] [bloom B] [vignette V] [warmth W] [tint T] [table SHARE] [grain G] [fringe F] [shutter S] [dark R G B] [middle R G B] [bright R G B]
+finish sphere RADIUS [fade METRES] [priority N] [exposure E] [warmth W] ...
+finish box X Y Z [fade METRES] [priority N] [exposure E] [warmth W] ...
 camera [fov DEGREES] [near METRES] [far METRES] [focus METRES] [stop F] [blades N] [active]
 walker speed S [acceleration A] [priority N] [size NAME]
 nav-link end X Y Z [one-way] [area NAME] [cost N]

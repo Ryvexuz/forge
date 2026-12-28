@@ -22,7 +22,7 @@ const MOST_IN_ALL: usize = 1024;
 const MANY: usize = 20_000;
 /// How much of a panel has to glow, unless there are no more panels.
 const FULL: f32 = 0.6;
-/// What gives less light than this one metre away is not worth a lamp.
+/// What gives less light than this one metre away, in its strongest colour, is not worth a lamp.
 const LEAST: f32 = 0.01;
 /// A lamp this near to it, in metres, is there for the same light.
 const BESIDE: f32 = 0.6;
@@ -59,6 +59,10 @@ pub(super) struct Spot {
 
 fn brightness(light: Vec3) -> f32 {
     dot(light, [0.2126, 0.7152, 0.0722])
+}
+
+fn strongest(light: Vec3) -> f32 {
+    light.into_iter().fold(0.0, f32::max)
 }
 
 fn add(a: Vec3, b: Vec3, share: f32) -> Vec3 {
@@ -272,7 +276,8 @@ pub(super) struct Panels {
 }
 
 /// With `own_size` the triangles are about as large as in the world, and what is too large or too faint for a
-/// lamp gets no panel.
+/// lamp gets no panel. What is small and faint counts as covered all the same: few rays would meet it, and each
+/// that does would make it as bright as if it were large.
 pub(super) fn patches(spots: &[Spot], own_size: bool) -> Panels {
     let long = if own_size { LONG } else { f32::INFINITY };
     let mut out = Panels {
@@ -317,7 +322,13 @@ pub(super) fn patches(spots: &[Spot], own_size: bool) -> Panels {
             let share = 0.5 * length(normals[*i]) / (w * h);
             add(sum, spots[*i].light, share)
         });
-        if own_size && (w.min(h) > SMALL || brightness(light) * w * h < LEAST) {
+        if own_size && w.min(h) > SMALL {
+            continue;
+        }
+        for i in &group.all {
+            out.covered[*i] = true;
+        }
+        if own_size && strongest(light) * w * h < LEAST {
             continue;
         }
         let [right, up, way] = group.axes;
@@ -325,7 +336,6 @@ pub(super) fn patches(spots: &[Spot], own_size: bool) -> Panels {
         let center = add(add([0.0; 3], right, middle[0]), up, middle[1]);
         let mut both = true;
         for i in &group.all {
-            out.covered[*i] = true;
             both &= spots[*i].both;
         }
         let patch = Patch {
@@ -476,8 +486,8 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
             sides.is_none_or(|side| 2.0 * side <= SMALL)
         };
         if !whole.is_empty() && whole.iter().all(small) {
-            thing.glow = [0.0; 3];
-            out.extend(whole.into_iter().filter(|l| brightness(l.color) >= LEAST));
+            thing.has_lamps = true;
+            out.extend(whole.into_iter().filter(|l| strongest(l.color) >= LEAST));
         }
     }
     out.retain(|lamp| !known(lamp));
@@ -639,5 +649,22 @@ mod tests {
         let spots = sheet([0.0; 3], [3.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.0; 3]);
         let panels = patches(&spots, true);
         assert!(panels.all.is_empty() && !panels.covered[0]);
+    }
+
+    #[test]
+    fn a_tiny_bulb_is_never_left_to_the_probes() {
+        let bulb = |blue: f32| {
+            let light = [0.0, 0.0, blue];
+            patches(
+                &sheet([0.0; 3], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0], light),
+                true,
+            )
+        };
+        // Too faint for a lamp, but so bright from close up that one ray would make a whole house blue.
+        let faint = bulb(5.0);
+        assert!(faint.all.is_empty() && faint.covered.iter().all(|c| *c));
+        // Blue counts for little in how bright something is, and still colours what is near it.
+        let bright = bulb(20.0);
+        assert!(!bright.all.is_empty() && bright.covered.iter().all(|c| *c));
     }
 }

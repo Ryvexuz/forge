@@ -185,9 +185,16 @@ fn fs_stands(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) v
     let wanted = smoothstep(0.025, 0.05, skin.mirrors);
     let ray = above(reflect(-view, skin.normal), skin.face);
     // Ripples break up what is seen, so that nobody sees larger steps along the ray.
-    let found = mirrored_in(in.world, skin.face, ray, sqrt(skin.alpha), wanted, 1);
+    let rough = sqrt(skin.alpha);
+    let found = mirrored_in(in.world, skin.face, ray, rough, wanted, 1);
     let share = found.share * wanted;
-    return vec4<f32>(found.light * share, share);
+    var sum = vec4<f32>(found.light * share, share);
+    let clear = by_outlook(rough, skin.mirrors) * wanted * (1.0 - found.share);
+    if (is_bounced() && clear > 0.01) {
+        let seen = outlooked(in.world, skin.face, ray, rough);
+        sum = sum + vec4<f32>(seen.rgb, 1.0) * (seen.w * clear);
+    }
+    return sum;
 }
 
 // Four pixels of `stands` and those around them, as its edges would show their steps.

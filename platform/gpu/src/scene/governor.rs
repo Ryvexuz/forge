@@ -84,7 +84,8 @@ impl Governor {
         }
         // The maps of the sun shrink with the picture, and about a quarter of their time does not.
         let sun: f64 = SUN.map(|part| times.part_ms[part as usize]).iter().sum();
-        let fixed = times.shadow_ms - 0.75 * sun + steady_ms;
+        let rays = times.part_ms[Part::Bounce as usize];
+        let fixed = times.shadow_ms - 0.75 * sun + steady_ms + rays;
         self.fixed_ms += fixed;
         self.sized_ms += times.total_ms - fixed;
         let window = if self.trial_from.is_some() {
@@ -135,9 +136,120 @@ impl Governor {
     }
 }
 
+/// The part of a budget that rays which look for bounced light may always have, and how much of it all a
+/// picture of full size may take when they have more than that.
+const RAYS: f64 = 0.25;
+const ROOM: f64 = 0.85;
+/// They never get fewer than this part of what the quality says.
+const FEWEST: f64 = 0.125;
+/// How much of what is known about their cost comes from the last frame.
+const NEWS: f64 = 0.1;
+
+/// Says how many rays may look for bounced light.
+///
+/// In a street full of models one costs many times what it does in an empty room, and none of that depends
+/// on the size of the picture. With fewer of them the light is the same in the end, but it gets there later.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Rays {
+    /// What a group of them takes, and all other work. Zero as long as that is unknown.
+    each_ms: f64,
+    others_ms: f64,
+    allowed_ms: f64,
+}
+
+impl Rays {
+    /// What a frame took in which so many groups of rays were sent.
+    pub(super) fn observe(&mut self, times: GpuTimes, groups: u32, governor: &Governor) {
+        let Some(budget) = governor.budget_ms else {
+            *self = Self::default();
+            return;
+        };
+        let rays = times.part_ms[Part::Bounce as usize];
+        let others = times.total_ms - rays;
+        let learn = |known: &mut f64, new: f64| {
+            *known += if *known > 0.0 { NEWS } else { 1.0 } * (new - *known);
+        };
+        learn(&mut self.others_ms, others);
+        // What does not depend on their number would count for too much among a few.
+        if groups >= 16 {
+            learn(&mut self.each_ms, rays / f64::from(groups));
+        }
+        let spare = if governor.scale == 1.0 {
+            ROOM * budget - self.others_ms
+        } else {
+            0.0
+        };
+        self.allowed_ms = spare.max(RAYS * budget);
+    }
+
+    /// Which part of so many groups there is time for.
+    pub(super) fn part(&self, groups: u32) -> f64 {
+        let cost = self.each_ms * f64::from(groups);
+        if cost > self.allowed_ms {
+            (self.allowed_ms / cost).max(FEWEST)
+        } else {
+            1.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The part of 240 groups that are sent in the end, and what they take then.
+    fn rays(governor: &Governor, each: f64, others: f64) -> (f64, f64) {
+        let mut rays = Rays::default();
+        let mut took = 0.0;
+        for _ in 0..200 {
+            let groups = (240.0 * rays.part(240)).round();
+            took = 0.1 + each * groups;
+            let mut times = GpuTimes {
+                total_ms: took + others,
+                ..GpuTimes::default()
+            };
+            times.part_ms[Part::Bounce as usize] = took;
+            rays.observe(times, groups as u32, governor);
+        }
+        (rays.part(240), took)
+    }
+
+    #[test]
+    fn rays_take_a_part_of_the_budget_and_what_a_whole_picture_leaves() {
+        let budget = Governor::budget(8.0);
+        // As many as wanted where they cost little, and where nobody asks what they take.
+        assert_eq!(rays(&budget, 0.005, 5.0).0, 1.0);
+        assert_eq!(rays(&Governor::default(), 0.05, 30.0).0, 1.0);
+        // A quarter of the budget otherwise.
+        let (part, took) = rays(&budget, 0.025, 20.0);
+        assert!((1.9..2.05).contains(&took) && part < 0.4, "{part} {took}");
+        // More of it where all else is done early, unless the picture is a small one.
+        let (_, took) = rays(&budget, 0.025, 3.0);
+        assert!((3.7..3.9).contains(&took), "{took}");
+        let small = Governor {
+            scale: 0.5,
+            ..budget
+        };
+        let (_, took) = rays(&small, 0.025, 3.0);
+        assert!((1.9..2.05).contains(&took), "{took}");
+        // And some even where there is no time at all.
+        assert_eq!(rays(&budget, 1.0, 20.0).0, FEWEST);
+    }
+
+    #[test]
+    fn a_smaller_picture_does_not_make_rays_faster() {
+        let mut governor = Governor::budget(10.0);
+        let mut times = GpuTimes {
+            total_ms: 16.0,
+            ..GpuTimes::default()
+        };
+        times.part_ms[Part::Bounce as usize] = 6.0;
+        for _ in 0..SETTLE + WINDOW {
+            governor.observe(times, 0.0);
+        }
+        // Ten have to become four. If all 16 shrank with the picture, 0.77 of its size would do.
+        assert_eq!(governor.scale(), 0.6);
+    }
 
     /// A card that shows a picture every 16.7 ms. It needs `shadow` ms plus `full` ms at full size
     /// and full clock, and picks the clock so that it is busy for most of the time, but not less
