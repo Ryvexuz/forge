@@ -3,8 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use foundation::quat::Quat;
 use game_editor::commands::fields::{self, Files};
-use game_editor::commands::{Paths, Step, call, level_commands, parts, world};
+use game_editor::commands::{Paths, Step, call, degrees, level_commands, parts, world};
 use game_editor::session::Session;
 use live_link::level_document::{
     AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape, ZoneShape,
@@ -625,4 +626,16 @@ fn a_change_is_checked_as_well_as_the_whole_level() {
     let unknown = [("ids", one(car)), ("layer", "night".into())];
     bench.fails("object.change", unknown, "night");
     bench.session.editor.level().validate().unwrap();
+}
+
+/// A broom that leans on a wall to its side: around x and z is about the same then.
+#[test]
+fn what_leans_and_stands_sideways_is_told_in_the_angles_people_wrote() {
+    for x in [-14.0_f32, 0.0, 17.0, 90.0, -120.5] {
+        for y in [90.0_f32, -90.0] {
+            let [a, b] = [x, y].map(f32::to_radians);
+            let told = degrees(Quat::from_euler_xyz(a, b, 0.0));
+            assert_eq!(told, [x.into(), y.into(), 0.0]);
+        }
+    }
 }

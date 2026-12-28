@@ -294,9 +294,10 @@ impl Shared {
     }
 }
 
-/// Angles in degrees around x, then y, then z.
+/// Angles in degrees around x, then y, then z, with as little turning as there can be: what stands upright has only one
+/// around y, and a script can add to that all the way around.
 pub(crate) fn to_degrees(q: Quat) -> Vector {
-    let (x, y, z) = q.to_euler_xyz();
+    let (x, y, z) = q.to_least_euler_xyz();
     Vector::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
 }
 

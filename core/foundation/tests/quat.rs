@@ -65,6 +65,41 @@ fn euler_angles_are_the_same_turn_again_wherever_y_stands() {
 }
 
 #[test]
+fn a_quarter_turn_around_y_keeps_the_other_angles() {
+    let quarter = core::f64::consts::FRAC_PI_2;
+    for x in [-170.0_f64, -90.0, -14.0, 0.0, 0.5, 17.0, 90.0, 179.0] {
+        for z in [0.0_f64, 25.0, -60.0] {
+            for (y, sign) in [(quarter, 1.0), (-quarter, -1.0)] {
+                let q = DQuat::from_euler_xyz(x.to_radians(), y, z.to_radians());
+                let (rx, ry, rz) = q.to_euler_xyz();
+                assert!(DQuat::from_euler_xyz(rx, ry, rz).approx_eq_rotation(q, 1e-7), "{x} {y} {z}");
+                if z == 0.0 {
+                    assert!((rx - x.to_radians()).abs() < 1e-7 && rz == 0.0, "{x}: {rx} {rz}");
+                }
+                assert!((ry - sign * quarter).abs() < 1e-7);
+
+                let [fx, fy, fz] = [x.to_radians(), y, z.to_radians()].map(|angle| angle as f32);
+                let small = Quat::from_euler_xyz(fx, fy, fz);
+                let (rx, ry, rz) = small.to_euler_xyz();
+                assert!(Quat::from_euler_xyz(rx, ry, rz).approx_eq_rotation(small, 1e-3), "{x} {y} {z}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_stands_upright_is_turned_around_y_alone() {
+    for degrees in -179..=179 {
+        let y = f64::from(degrees).to_radians();
+        let (rx, ry, rz) = DQuat::from_euler_xyz(0.0, y, 0.0).to_least_euler_xyz();
+        assert!(rx.abs() < 1e-7 && (ry - y).abs() < 1e-7 && rz.abs() < 1e-7, "{degrees}: {rx} {ry} {rz}");
+    }
+    let q = DQuat::from_euler_xyz(0.3, 2.1, -0.4);
+    let (rx, ry, rz) = q.to_least_euler_xyz();
+    assert!((rx - 0.3).abs() < 1e-9 && (ry - 2.1).abs() < 1e-9 && (rz + 0.4).abs() < 1e-9);
+}
+
+#[test]
 fn quat_xyzw_f64_norm_axis_angle_and_distance() {
     assert_eq!(Quat::from_xyzw_f64_normalized(0.0, 0.0, 0.0, 0.0), None);
     assert_eq!(Quat::from_xyzw_f64_normalized(f32::NAN, 0.0, 0.0, 1.0), None);

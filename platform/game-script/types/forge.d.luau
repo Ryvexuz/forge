@@ -292,6 +292,7 @@ export type Wheel = {
 export type RayHit = {
 	entity: Entity,
 	point: vector,
+	-- Of length 1. For a ray that starts within the thing it points back along the ray.
 	normal: vector,
 	distance: number,
 	-- Of the ground, if it hit that.
