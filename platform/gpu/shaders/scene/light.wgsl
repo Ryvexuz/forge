@@ -501,7 +501,7 @@ fn shown_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, ro
     once: vec3<f32>) -> Shown {
     let most = max(once.r, max(once.g, once.b));
     var out = Shown(mirrored_scene(pos, face, dir, roughness, most), Sighted(vec4<f32>(0.0), 0.0), 0.0);
-    if (is_bounced() && out.scene.share < 1.0) {
+    if (is_bounced() && out.scene.share * out.scene.firm < 1.0) {
         out.share = by_sight(roughness, most);
         if (out.share > 0.0) {
             out.sight = sighted(pos, face, dir, view);
@@ -515,7 +515,7 @@ fn shown_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, ro
 // from it.
 fn reflected_near(shown: Shown, near: Nearby, dir: vec3<f32>, roughness: f32, known: Indirect, shut: f32)
     -> vec3<f32> {
-    if (shown.scene.share >= 1.0) {
+    if (shown.scene.share * shown.scene.firm >= 1.0) {
         return shown.scene.light;
     }
     var other = reflected(dir, roughness, known.open);
@@ -539,7 +539,7 @@ fn reflected_near(shown: Shown, near: Nearby, dir: vec3<f32>, roughness: f32, kn
             other = mix(other, light / max(seen.w, 1e-4), shown.share * smoothstep(0.0, 0.5, seen.w));
         }
     }
-    return mix(other * shut, shown.scene.light, shown.scene.share);
+    return with_scene(other * shut, shown.scene);
 }
 
 // For something small, such as a blade of grass: what is known at the pixel that shows its place, if that

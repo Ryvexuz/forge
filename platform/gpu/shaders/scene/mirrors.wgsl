@@ -10,7 +10,8 @@
 
 struct Mirrored {
     light: vec3<f32>,
-    share: f32,         // how much of what the surface mirrors this says
+    share: f32,         // how much of what the surface mirrors this says, if it is there
+    firm: f32,          // how surely it is
 };
 
 // `roughness` is that of the lobe around `dir`. The surface faces `face`, and shows
@@ -22,7 +23,7 @@ fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f3
 
 // The walk stops at cells of level `finest`.
 fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32, finest: i32) -> Mirrored {
-    var out = Mirrored(vec3<f32>(0.0), 0.0);
+    var out = Mirrored(vec3<f32>(0.0), 0.0, 1.0);
     let sharp = 1.0 - smoothstep(g.mirrors.y * 0.7, g.mirrors.y, roughness);
     if (lacks(MIRRORS) || g.mirrors.x * sharp * weight <= 0.01) {
         return out;
@@ -59,8 +60,6 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
     var t = 1.0;
     var i = 0;
     var met = false;
-    // How surely what it met is there.
-    var firm = 1.0;
     for (; i < limit && t < end; i = i + 1) {
         let cell_size = f32(1u << u32(level));
         let at = start + pace * t;
@@ -94,7 +93,7 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
         let entry = near / at.z - near / blocks;
         let thick = 0.1 + 0.04 * near / blocks;
         if (entry < thick && rises(vec2<i32>(cell), level, pace, blocks)) {
-            firm = 1.0 - smoothstep(0.25, 1.0, entry / thick);
+            out.firm = 1.0 - smoothstep(0.25, 1.0, entry / thick);
             met = true;
             break;
         }
@@ -134,8 +133,21 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
             smoothstep(0.96, 0.99, dot(dir, g.sun_dir.xyz)));
     }
     let sure = 1.0 - smoothstep(0.75, 1.0, f32(i) / f32(limit));
-    out.share = inside * sure * firm * sharp * g.mirrors.x;
+    out.share = inside * sure * sharp * g.mirrors.x;
     return out;
+}
+
+// How many times brighter than what is around it something in a mirror is before it counts less where it may not be
+// there. Up to that a picture shows both, and a mean of them is what looks right.
+const FAR_BRIGHTER: f32 = 16.0;
+
+// `rest` with what a ray has met. A lamp can be a thousand times as bright as what is around it, and would be seen
+// even where it is there with a chance of one in a hundred. So what is much brighter counts for less, and
+// where it is there for sure it has all of its light.
+fn with_scene(rest: vec3<f32>, scene: Mirrored) -> vec3<f32> {
+    let brighter = max(brightness(scene.light) / max(FAR_BRIGHTER * brightness(rest), 1e-6), 1.0);
+    let firm = scene.firm / max(scene.firm + (1.0 - scene.firm) * brighter, 1e-6);
+    return mix(rest, scene.light, scene.share * firm);
 }
 
 // Whether a ray gets to what is in a cell from the side that the picture shows. Below a table it meets

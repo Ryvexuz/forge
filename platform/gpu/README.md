@@ -308,8 +308,8 @@ What the others give, and that of a lamp that is about to be overtaken, comes th
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
 - `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`, and
   `Quality::sharp_glows` how many of them may light each pixel for itself: 8, 16 and 48. Before one goes it fades.
-- What gives less than a hundredth of the light that a place has already is left out there, for its shadow would
-  cost as much as that of the strongest.
+- What gives less than a fiftieth of the light that a place has already is left out there, for its shadow would
+  cost as much as that of the strongest. Up to three times that it fades.
 - Rays of the probes do not look whether something is in the way of a ball. In a street with 35 lanterns that
   takes 4 ms more.
 - What bends on its joints does not light anything yet. A part that hangs on one joint does.
@@ -471,6 +471,9 @@ this one. The rougher the surface and the longer the way, the softer the part of
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
   is behind them leads. Grass has no mirrors and is not found by the rays, only seen behind other things.
+- The picture shows only the fronts of things. Where a ray passes behind one it may meet it or not, the less
+  surely the further behind. What is more than 16 times as bright as what is around it counts for less
+  there, so that lamps have no streaks.
 - The first picture, and the first after the eye has jumped, have none. Parallel views never do.
 - `Quality::mirrors` says how many steps a ray takes at most: 64 at `high`, 128 at `best`. `low` and `medium`
   have no mirrors.

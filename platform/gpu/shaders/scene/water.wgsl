@@ -186,7 +186,7 @@ fn fs_stands(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) v
     let ray = above(reflect(-view, skin.normal), skin.face);
     // Ripples break up what is seen, so that nobody sees larger steps along the ray.
     let found = mirrored_in(in.world, skin.face, ray, sqrt(skin.alpha), wanted, 1);
-    let share = found.share * wanted;
+    let share = found.share * found.firm * wanted;
     return vec4<f32>(found.light * share, share);
 }
 
