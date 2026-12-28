@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Makes the scanned stones, stumps, roots, branches, ferns and young firs in `models/` from the downloads that
-ASSETS.md lists. Give it the folder that has them, one folder with a .gltf for each. Needs numpy and Pillow.
+"""Makes the scanned stones, stumps, roots, branches, ferns and shrubs in `models/` from the downloads that
+ASSETS.md lists. Give it the folder that has them, one folder with a .gltf for each, and
+the names of models if not all are wanted. Needs numpy and Pillow.
 
 Every model has its foot at the origin and +Y up. Numbers are kept as small as `KHR_mesh_quantization` allows.
 """
@@ -31,13 +32,14 @@ MODELS = {
         "_a": [(0, 0, 20, 1)], "_b": [(0.5, 0.25, 95, 1)], "_c": [(-0.45, 0.4, 150, 1), (0.1, -0.6, 60, 0.7)]}),
     "fern_wide": ("fern_02", {"_b": ALONE}),
     "fern_low": ("fern_02", {"_c": ALONE}),
-    "fir_young": ("fir_sapling", {"_b": ALONE}),
+    "shrub_a": ("searsia_lucida", {"lucida_b": ALONE}),
+    "shrub_b": ("searsia_lucida", {"lucida_c": [(0, 0, 0, 1), (0.75, 0.3, 140, 0.8)]}),
     "nettles": ("nettle_plant", {
         "tall_a": [(0, 0, 0, 2.6), (0.42, 0.2, 130, 2.2)], "tall_b": [(-0.3, 0.26, 200, 2.4), (0.1, -0.4, 80, 2.5)],
         "medium_a": [(0.25, -0.1, 300, 2.6), (-0.42, -0.2, 40, 2.3)], "medium_b": [(-0.05, 0.45, 10, 2.5)]}),
 }
 # What a plant lets through of the light on its other side.
-THIN = {"fern_02": 0.4, "nettle_plant": 0.4, "twigs": 0.2}
+THIN = {"searsia_lucida_leaves": 0.45, "searsia_lucida_twigs": 0.1, "fern_02": 0.4, "nettle_plant": 0.4, "twigs": 0.2}
 
 
 class Scan:
@@ -192,9 +194,9 @@ def write(path, scan, parts, thins={}, metals=False, side=None):
             new["pbrMetallicRoughness"]["metallicRoughnessTexture"] = texture(pbr["metallicRoughnessTexture"], 80)
         if "occlusionTexture" in old:
             new["occlusionTexture"] = new["pbrMetallicRoughness"]["metallicRoughnessTexture"]
-        if old.get("alphaMode") == "MASK" or old.get("alphaMode") == "BLEND" and metals:
-            new |= dict(alphaMode="MASK", alphaCutoff=old.get("alphaCutoff", 0.5))
         thin = thins.get(scan_name) or next((v for k, v in thins.items() if k in old["name"]), None)
+        if old.get("alphaMode") == "MASK" or old.get("alphaMode") == "BLEND" and (metals or thin):
+            new |= dict(alphaMode="MASK", alphaCutoff=old.get("alphaCutoff", 0.5))
         if thin:
             new["extensions"] = dict(KHR_materials_diffuse_transmission=dict(
                 diffuseTransmissionFactor=thin, diffuseTransmissionColorTexture=color))
@@ -211,7 +213,8 @@ def write(path, scan, parts, thins={}, metals=False, side=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     for name, (scan, pieces) in MODELS.items():
-        make(name, scan, pieces, Path(sys.argv[1]))
+        if len(sys.argv) == 2 or name in sys.argv[2:]:
+            make(name, scan, pieces, Path(sys.argv[1]))

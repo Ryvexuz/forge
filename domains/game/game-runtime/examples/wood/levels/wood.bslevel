@@ -154,10 +154,18 @@ terrain
   layer Turf color 0.6 0.72 0.4 material turf_ground
   layer Path color 0.9 0.9 0.9 material path_ground
   layer Moss color 0.75 0.8 0.7 material moss
-  plant oak model oak on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.12 color 0.72 0.76 0.6 varied 0.2 sway 1 reach 900 solid 0.36 4
-  plant birch model birch every 10 size 0.7 1.25 slope 0 34 groups 45 0.6 sink 0.1 color 0.72 0.76 0.6 varied 0.15 sway 1.2 reach 900 solid 0.2 5
-  plant pine model pine on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 color 0.62 0.56 0.56 varied 0.2 sway 0.8 reach 900 solid 0.24 6
-  plant bush model bush on Turf every 5 size 0.7 1.5 slope 0 35 groups 14 0.6 sink 0.05 color 0.72 0.76 0.6 varied 0.25 sway 0.8 reach 200
+  plant ash_a model ash_a on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.3 varied 0.2 sway 1 reach 900 solid 0.16 4
+  plant ash_b model ash_b on Turf every 12 size 0.8 1.35 slope 0 32 groups 45 0.45 sink 0.3 varied 0.2 sway 1 reach 900 solid 0.17 4
+  plant ash_c model ash_c on Turf every 14 size 0.75 1.3 slope 0 34 groups 50 0.45 sink 0.3 varied 0.2 sway 1 reach 900 solid 0.15 4
+  plant fir_a model fir_a on Litter every 10 size 0.8 1.25 slope 0 38 groups 80 0.25 sink 0.1 varied 0.2 sway 0.6 reach 900 solid 0.2 6
+  plant fir_b model fir_b on Litter every 11 size 0.75 1.2 slope 0 38 groups 60 0.3 sink 0.1 varied 0.2 sway 0.6 reach 900 solid 0.2 6
+  plant fir_c model fir_c on Litter every 14 size 0.7 1.2 slope 0 38 groups 40 0.3 sink 0.1 varied 0.2 sway 0.7 reach 900 solid 0.2 6
+  plant pine_a model pine_a on Litter every 15 size 0.8 1.2 slope 0 38 groups 70 0.45 sink 0.1 varied 0.2 sway 0.7 reach 900 solid 0.2 6
+  plant pine_c model pine_c every 28 size 0.8 1.2 slope 0 38 groups 50 0.4 sink 0.1 varied 0.2 sway 0.7 reach 900 solid 0.2 6
+  plant fir_small_a model fir_small_a on Litter every 8 size 0.2 0.95 slope 0 38 groups 25 0.5 sink 0.05 varied 0.2 sway 0.6 reach 500 solid 0.08 3
+  plant fir_small_b model fir_small_b every 13 size 0.3 0.9 slope 0 38 groups 22 0.55 sink 0.05 varied 0.2 sway 0.6 reach 500 solid 0.08 3
+  plant shrub_a model shrub_a on Turf every 4.5 size 0.8 1.6 slope 0 35 groups 14 0.65 sink 0.05 color 1.3 1.45 1.1 varied 0.25 sway 0.6 reach 220
+  plant shrub_b model shrub_b on Turf every 5 size 0.7 1.5 slope 0 35 groups 17 0.65 sink 0.05 color 1.3 1.45 1.1 varied 0.25 sway 0.6 reach 200
   plant fern model fern_wide on Litter every 2 size 0.7 1.4 slope 0 40 groups 9 0.5 leans 0.7 varied 0.25 sway 0.5 reach 90
   plant fern_low model fern_low on Litter every 1.6 size 0.6 1.2 slope 0 40 groups 7 0.6 leans 0.8 varied 0.25 sway 0.4 reach 60
   plant nettles model nettles on Turf every 4 size 0.8 1.5 slope 0 34 groups 10 0.75 leans 0.3 varied 0.2 sway 0.7 reach 90
@@ -165,8 +173,6 @@ terrain
   plant stone_low model stone_low every 27 size 0.35 1.3 slope 0 50 leans 0.8 varied 0.2 reach 400 solid 0.8 0.7
   plant stone_high model stone_high every 34 size 0.3 1.2 slope 0 50 leans 0.6 varied 0.2 reach 400 solid 0.8 1
   plant stone_small model stone_small every 11 size 0.4 1.5 slope 0 50 groups 18 0.4 leans 0.8 varied 0.2 reach 120
-  plant pebble model stone_small on Litter every 1.7 size 0.07 0.28 slope 0 50 groups 7 0.5 leans 0.8 varied 0.3 reach 40
-  plant fir_young model fir_young on Litter every 4.5 size 0.5 2 slope 0 38 groups 12 0.55 varied 0.2 sway 0.4 reach 160
   plant stump model stump on Litter every 19 size 0.7 1.2 slope 0 32 leans 0.8 varied 0.2 reach 200 solid 0.4 0.4
   plant trunk model trunk on Litter every 21 size 0.9 2.2 slope 0 28 leans 1 varied 0.25 reach 200
   plant roots model roots on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
@@ -440,17 +446,21 @@ terrain
   mix-row 255 ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000cc0000336600009966000099ff000000ff000000ff000000d52a0000a7580000488500323eb2000f2fd0000029d6000028d700001be4000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000039c600003fc0000028d700000ff0000011ee000016ce001b1db9002924a80033469100286c67002cdc1d0006ff000000ff000000ff000000ff000000ff000000c70000386600009966000099ff000000ff000000ff000000ff000000ff000000a6000059d6000029ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000c53a0000ca350000fd000002ff000000ff000000ff000000fa050000936c00003ec100001ee1000015ea000013ec000011ee00000cf3000026d90000649b0000a55a0000c6390000ab5400006798000013ec000000ff000000ff000001fd01000000ff000126d80000ff000014eb00003bc40000629d00008a750000c03f0000ff000000ff000000ff000000ff000000d8000027660000995d17008bc3140028f9060000ff000000ff0000006600009966000099660000998c000073ff000000ff000000ff0000009500006a66000099660000996600009966000099ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000e200001deb140000d22d0000a35c0000708f00004cb300004ab5000069960000956a0000b9460000bf400000a7580000807f00005da200004eb10000639c0000926d0000c23d0000db240000cf300000a4530008787c000b659a00005da2000055aa00004cb3000043bc00003dc2000025da000000ff000000ff000000ff000000ff00002ed1000079860000a6590000a9560000af500000b7480000bf400000c6390000d32c0000e6190000fa050000ff000000ff000000ff000000ff000000ff000000ff000000ef00001069000096c6000039ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ba00004566000099660000999f000060cc000033cc000033db000024ff000000f6000009ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000d32c0000916e00004db2000012ed000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff0000
   mix-row 256 ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000fb000004c400003bff000000ff000000ff000000ff000000610f008f604900567c8300004ab500002cd3000024db000022dd000015ea000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000039c6000042bd000030cf00001ce3000021de00002ec100101fb4002c22ad0030289d003a4a730042df200000ff000000ff000000ff000000ff000000e7000018660000996600009966000099ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000fd020000af5000004a48006d65050095f9000006ff000000ff000000fd0200007f74000c2dd200000bf4000007f800000cf3000011ee00000ef100002dd20000758a0000c03f0000e71800008133004b5d7c002629d6000000ff000000ff000000ff00000119e5000000ff0000ff000011ee00003ac50000649b0000906f0000c43b0000fd020000ff000000ff000000ff000000a000005f660000995d1a0088e7180000ee110000f20d0000f40b000064070094660000996600009966000099e500001aff000000ff0000007d000082660000996600009966000099660000996600009966000099ff000000ff000000ff000000ff000000ff000000ff000000fb000004f6090000de210000b04f00003d8100415ba4000058a70000748b00009b640000bb440000c13e0000a65900007c83000054ab000044bb0000629d0000a15e0000e31c0000660000997908007ea6360023766d001c6b940000619e000050af00003bc400002ad5000021de000004fb000000ff000000ff000000ff000000ff000016e9000077880000b14e0000b7480000c8370000dc230000ed120000f50a0000ff000000ff000000b300004c660000998500007ade000021e100001edb000024a80000576600009966000099631d007fff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff0000007500008a6600009966000099660000996600009966000099a100005e98000067ff000000ff000000ff000000ff000000ff000000ff000000c300003cbd000042c000003fff000000e51a0000ab540000708f00003cc3000015ea000000ff000000ff000000ff000000ff000000ff000000ff000000ff000000ff0000
 
+asset ash_a model "models/ash_a.glb"
+  sha256 bf60a8cf1b8c9bf6b2392a054c4797c5fd0aff61d49e8b41e7c5f4f17db2a887
+  bytes 5170552
+
+asset ash_b model "models/ash_b.glb"
+  sha256 5025cbdb059e7d436a02c04d7b8f00e5e4c5526bf5dc44ed2899d6e7ff273aeb
+  bytes 5170552
+
+asset ash_c model "models/ash_c.glb"
+  sha256 9f93fd40f9f629c88ec068c6b08bf7a328cf87ff39c27e96582b4fae3ff7120a
+  bytes 5170552
+
 asset axe model "props/axe.glb"
   sha256 7b11334c8425a39b60918c2878f0322da684cdf3ec9e2b929cf615f4f9a16218
   bytes 201404
-
-asset birch model "models/birch.glb"
-  sha256 e2a3d3b6ba62e5c9883190c063ee6805735a7e20538c4d7fcaecda4cc39bc3fe
-  bytes 2474892
-
-asset bush model "models/bush.glb"
-  sha256 2f43c348bf35267ee18b1c4586feb2730c608b8bc83e7bd3b247448578ac403e
-  bytes 1538900
 
 asset cones model "models/cones.glb"
   sha256 c0766c6f04dfb3b12748934d13dd98af9685eb6f5b443bed2e30f385bb0ee6be
@@ -472,9 +482,25 @@ asset fern_wide model "models/fern_wide.glb"
   sha256 2ea7bfe47dce2a511285d6006c063b6e27c17ea9d03811ddc3a253bf7b05065a
   bytes 1077536
 
-asset fir_young model "models/fir_young.glb"
-  sha256 737a83a0fd5d5b971b94ce16a940df3ae4a2bbf013e91eca8fde7431ad7d8e9e
-  bytes 6545316
+asset fir_a model "models/fir_a.glb"
+  sha256 978bbe097111fabc376270528ea414e6a55b6ad4e0bfece435f42e538f1dd15b
+  bytes 9848232
+
+asset fir_b model "models/fir_b.glb"
+  sha256 1fccc989f17bd88ace9cbc38929651fd94efa9c06f58cff541e87a87477d6baa
+  bytes 8680452
+
+asset fir_c model "models/fir_c.glb"
+  sha256 5ae64163da0068d1d21e08f2f2ec1a78520ae12ffaff2f7bdba360abd0ccc274
+  bytes 7358620
+
+asset fir_small_a model "models/fir_small_a.glb"
+  sha256 9f1758d3226ec0ce9b77521a701caccb4c68ccf0142ecc663f9cbc79765163df
+  bytes 5775056
+
+asset fir_small_b model "models/fir_small_b.glb"
+  sha256 ddcb7ba5133d508b77dfe60c5ba7cadbd35ce1699743a909aee5e86b0488954a
+  bytes 5562880
 
 asset flower model "models/flower.glb"
   sha256 167d40fc52a6222a44bfc79e4a3650bc769436dadab19d52f1e3ed3b068e63d8
@@ -532,10 +558,6 @@ asset nettles model "models/nettles.glb"
   sha256 a8c4873400a03b7cab2438213723791cb0db049832185b8825908f602846fed3
   bytes 1998692
 
-asset oak model "models/oak.glb"
-  sha256 67b263806c23dcc1fa6e296357479bd424be4213842af437d5ea3eadd3fb53d8
-  bytes 2593940
-
 asset path_ground material "materials/path_ground.bsmat"
   sha256 2b76ebf50a34405afdede4748562618bb1289587a9e188e5e29ab2e815d57804
   bytes 4293
@@ -556,13 +578,25 @@ asset pebbles model "models/pebbles.glb"
   sha256 3a68f0ca575cd2d5803527685bad55e560bda34010dcb62651cd6798123e0ebf
   bytes 86232
 
-asset pine model "models/pine.glb"
-  sha256 3427351f4c28c0404553601b245734c79143c3b6187a3bc9ed736fea325c504f
-  bytes 2146060
+asset pine_a model "models/pine_a.glb"
+  sha256 b8345e75a7a5449d719fdc5b16955468ff940c302ddcd86942809eff38097a26
+  bytes 10033716
+
+asset pine_c model "models/pine_c.glb"
+  sha256 8c30940999d9a3abf031f9ce8bfe41c730e14bc9998bbeb70cf0ccf7ff9e237a
+  bytes 9138152
 
 asset roots model "models/roots.glb"
   sha256 c8aeb8fa0e09902a379ce94084ba16c082148503ebbe80f6318dabb348adbb3d
   bytes 2090556
+
+asset shrub_a model "models/shrub_a.glb"
+  sha256 130cae78c56192125a285f5cd5d710791470cf4da2d2e5df8f1f46f1ea21d8b8
+  bytes 6296008
+
+asset shrub_b model "models/shrub_b.glb"
+  sha256 d0e2770e275ee6c9076453611ccb143b4957818bc4a8a6b502de9c04e89bad84
+  bytes 8200676
 
 asset step_gravel sound "materials/sounds/step_gravel.wav"
   sha256 af32acc04138556cad9af9888f9e90f5c7b596f2421dce41e6722f1c09fdf43d
@@ -621,8 +655,8 @@ asset twigs model "models/twigs.glb"
   bytes 1219200
 
 asset walker_script script "scripts/walker.luau"
-  sha256 31bc262cf9caab3fcd180747bdeaa79e6dae2fabb017f077005104d58aedb571
-  bytes 2386
+  sha256 0f4929f258ab48a9bf61f9127def30cd8174b8ffaa13e97996ae90d8fad484ad
+  bytes 2436
 
 asset wicker_basket model "props/wicker_basket.glb"
   sha256 c788215d8d8804b67bcbbe8397a7b9adc17ee88da3dd0ba96b2487cfec467568
@@ -636,20 +670,55 @@ asset wooden_stool model "props/wooden_stool.glb"
   sha256 e727a69cab2e095fee2b834b5f522c098b1a723827f3af3d38c4e9fdb7167cef
   bytes 347264
 
-prefab felled_oak
-  node 1 "Oak"
-    model oak
-    collider capsule 0.3 7 dynamic 900 offset 0 3.6 0
+prefab felled_ash_a
+  node 1 "Ash"
+    model ash_a
+    collider capsule 0.17 7 dynamic 400 offset 0 3.6 0
 
-prefab felled_birch
-  node 1 "Birch"
-    model birch
-    collider capsule 0.16 9 dynamic 300 offset 0 4.6 0
+prefab felled_ash_b
+  node 1 "Ash"
+    model ash_b
+    collider capsule 0.17 9 dynamic 500 offset 0 4.6 0
 
-prefab felled_pine
+prefab felled_ash_c
+  node 1 "Ash"
+    model ash_c
+    collider capsule 0.16 6.5 dynamic 400 offset 0 3.35 0
+
+prefab felled_fir_a
+  node 1 "Fir"
+    model fir_a
+    collider capsule 0.14 14 dynamic 700 offset 0 7.1 0
+
+prefab felled_fir_b
+  node 1 "Fir"
+    model fir_b
+    collider capsule 0.14 11 dynamic 500 offset 0 5.6 0
+
+prefab felled_fir_c
+  node 1 "Fir"
+    model fir_c
+    collider capsule 0.13 11 dynamic 400 offset 0 5.6 0
+
+prefab felled_pine_a
   node 1 "Pine"
-    model pine
-    collider capsule 0.2 12 dynamic 500 offset 0 6.1 0
+    model pine_a
+    collider capsule 0.14 15 dynamic 800 offset 0 7.6 0
+
+prefab felled_pine_c
+  node 1 "Pine"
+    model pine_c
+    collider capsule 0.13 13 dynamic 600 offset 0 6.6 0
+
+prefab felled_fir_small_a
+  node 1 "Fir"
+    model fir_small_a
+    collider capsule 0.05 6 dynamic 60 offset 0 3.1 0
+
+prefab felled_fir_small_b
+  node 1 "Fir"
+    model fir_small_b
+    collider capsule 0.05 5 dynamic 50 offset 0 2.6 0
 
 entity 1 "Walker"
   position 17.2314 -0.7751 60

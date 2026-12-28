@@ -1,10 +1,11 @@
-# Walks up to the nearest oak and fells it.
+# Walks up to the nearest ash and fells it.
 wait 10
-go Walker 16.1 55.3 by camera
+go Walker 16 62.2 by camera
 hold e
 wait 2
 let go e
-expect there Oak
-# It leans away from whoever did it, and then nothing holds it.
+expect there Ash
+note Ash z
+# It leans away from whoever did it, falls, and its foot slides from where it stood.
 wait 240
-expect Oak y < 0
+expect Ash z < noted - 0.3
