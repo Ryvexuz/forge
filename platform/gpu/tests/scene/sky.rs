@@ -356,3 +356,61 @@ fn stars_shine_at_night_and_not_by_day() {
     let mut day = |stars| sky(40.0, stars, 540);
     assert_eq!(day(1.0).rgba, day(0.0).rgba, "stars by day");
 }
+
+#[test]
+fn stars_lie_by_chance_and_few_are_bright() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut env = clear(-20.0);
+    env.sky.air = Some(Air {
+        stars: 1.0,
+        ..Air::default()
+    });
+    env.sun.color = [0.0; 3];
+    env.post.exposure = 4.0;
+    // Around the middle of a side of the cube that cells are on, so all of them look alike.
+    let camera = Camera::look_at([0.0; 3], [0.05, 1.0, 0.03], 1.0);
+    let side = 1400;
+    let image = scene
+        .capture(&Frame::new(camera, env), side, side)
+        .expect("capture");
+    let light = |x: u32, y: u32| light_of(f32::from(image.pixel(x, y)[1]));
+    let mut stars: Vec<([f32; 2], f32)> = Vec::new();
+    for (x, y) in (3..side - 3).flat_map(|y| (3..side - 3).map(move |x| (x, y))) {
+        let own = (light(x, y), y, x);
+        let near = (0..25).map(|i| (x + i % 5 - 2, y + i / 5 - 2));
+        if own.0 > 0.004 && near.clone().all(|(i, j)| (light(i, j), j, i) <= own) {
+            let all = near.map(|(i, j)| light(i, j)).sum();
+            stars.push(([x as f32, y as f32], all));
+        }
+    }
+    // The distance to the next is on average half of what it would be on a grid if chance alone
+    // decides (Clark and Evans 1954).
+    let inside = |p: &[f32; 2]| p.iter().all(|v| (60.0..side as f32 - 60.0).contains(v));
+    let next = |p: [f32; 2]| {
+        let far = |q: [f32; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let others = stars.iter().map(|(q, _)| far(*q)).filter(|far| *far > 0.0);
+        others.fold(f32::MAX, f32::min)
+    };
+    let gaps: Vec<f32> = (stars.iter().map(|(p, _)| *p))
+        .filter(inside)
+        .map(next)
+        .collect();
+    let mean = gaps.iter().sum::<f32>() / gaps.len() as f32;
+    let each = side as f32 / (stars.len() as f32).sqrt();
+    let chance = mean / (0.5 * each);
+    println!(
+        "{} stars, the next is {chance:.3} times as far as by chance",
+        stars.len()
+    );
+    assert!(stars.len() > 400);
+    assert!((0.9..1.1).contains(&chance), "{chance}");
+    // One magnitude is 2.512 times as much light, and in the real sky there are 3.2 times as few.
+    let mut bright: Vec<f32> = stars.iter().map(|(_, light)| *light).collect();
+    bright.sort_by(|a, b| b.total_cmp(a));
+    let more = |light: f32| bright.iter().filter(|b| **b > light).count() as f32;
+    let least = bright[bright.len() * 3 / 5];
+    let step = (more(least) / more(least * 2.512_f32.powi(3))).powf(1.0 / 3.0);
+    println!("{step:.2} times as many with each magnitude");
+    assert!((2.75..3.8).contains(&step), "{step}");
+}
