@@ -53,9 +53,14 @@ pub(super) struct Sequences {
     leftover: Vec<EntityId>,
     /// What this computer led and the server places again.
     freed: BTreeSet<EntityId>,
+    /// For how many steps a figure that is led has been in the ground.
+    sunk: BTreeMap<EntityId, u32>,
     /// Counts those that began, because the picture is from the last one.
     began: u64,
 }
+
+/// Steps that somebody is in the ground before that is worth a word. On stairs one is for a moment.
+const SUNK_STEPS: u32 = 30;
 
 /// One that plays, or that left everything as it was at its end.
 #[derive(Clone, Debug)]
@@ -743,6 +748,7 @@ impl World {
     /// Lets an entity go its own way again, from where it is.
     fn let_go(&mut self, play: &mut Play, who: EntityId, decides: bool) -> Result<(), String> {
         play.rests.remove(&who);
+        self.sequences.sunk.remove(&who);
         if !self.sequences.led.remove(&who) {
             return Ok(());
         }
@@ -765,6 +771,39 @@ impl World {
         }
         self.note(who);
         Ok(())
+    }
+
+    /// Says so when a cutscene leads somebody below the ground. The feet stay on it all the same, so one
+    /// only sees that the knees are bent, and wonders why.
+    pub(super) fn watch_depth(&mut self, figure: EntityId) {
+        let above = |id: &EntityId| self.entities.get(*id).and_then(|entity| entity.parent);
+        let mut line = std::iter::successors(Some(figure), above);
+        let Some(who) = line.find(|id| self.sequences.led.contains(id)) else {
+            return;
+        };
+        let deep = self.sunk(figure);
+        let steps = self.sequences.sunk.entry(who).or_default();
+        let Some(deep) = deep.filter(|_| *steps < SUNK_STEPS) else {
+            if *steps < SUNK_STEPS {
+                *steps = 0;
+            }
+            return;
+        };
+        *steps += 1;
+        if *steps < SUNK_STEPS {
+            return;
+        }
+        let playing = self.sequences.playing.values().filter(|play| !play.over);
+        let found = playing.flat_map(|play| play.cast().into_iter().map(move |role| (play, role)));
+        let Some((play, (role, _))) = found.into_iter().find(|(_, (_, id))| *id == who) else {
+            return;
+        };
+        let text = format!(
+            "sequence `{}`: role `{role}`: at {:.1} seconds its place is {deep:.2} m below what is under its \
+             feet, so it goes with bent knees; its keys have to be higher there",
+            play.name, play.head.time
+        );
+        self.warn(&text);
     }
 
     /// The figure of a role: its own model, or the first below it that can move.

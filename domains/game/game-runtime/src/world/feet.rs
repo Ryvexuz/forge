@@ -14,6 +14,10 @@ const FOLLOW: f32 = 14.0;
 const AIR: f32 = 0.12;
 /// The steepest ground that a foot lies flat on, as the upright part of its normal.
 const STEEP: f32 = 0.6;
+/// How far above its soles one looks for the ground that somebody is in, for a figure of size 1.
+const KNEES: f32 = 0.9;
+/// Somebody whose soles are deeper than this is in the ground, in metres.
+const SUNK: f32 = 0.1;
 
 impl World {
     /// Follows the ground by one step, after everything has moved.
@@ -28,6 +32,7 @@ impl World {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
+            self.watch_depth(id);
             let ground = self.ground_of(id);
             if let Some(animation) = self.animations.get_mut(&id) {
                 animation.follow_ground(&ground, part);
@@ -56,6 +61,35 @@ impl World {
         let own = own.map_or(0.0, |entity| entity.world().translation.y);
         let mut line = std::iter::successors(Some(id), above);
         line.find_map(character).unwrap_or((id, own))
+    }
+
+    /// How deep a figure is in the ground, if each of its feet is.
+    pub(super) fn sunk(&self, id: EntityId) -> Option<f32> {
+        let (entity, animation) = (self.entities.get(id)?, self.animations.get(&id)?);
+        let at = entity.world();
+        // Somebody who lies there does not stand on anything.
+        if at.rotation.rotate_vec(Vec3::Y).y < 0.95 {
+            return None;
+        }
+        let (body, soles) = self.stands(id);
+        let mut least = None;
+        for (spot, _) in animation.feet() {
+            let place = at.translation + at.rotation.rotate_vec(spot * at.scale);
+            let above = KNEES * at.scale.y;
+            let hit = self.raycast(Ray {
+                origin: Vec3::new(place.x, soles + above, place.z),
+                direction: Vec3::Y * -1.0,
+                max_distance: above,
+                ignore: Some(body),
+            })?;
+            let stands = matches!(self.bodies.kind(hit.entity), Some(Body::Character { .. }));
+            let deep = hit.point.y - soles;
+            if stands || hit.distance <= 0.0 || deep < SUNK {
+                return None;
+            }
+            least = Some(least.map_or(deep, |least: f32| least.min(deep)));
+        }
+        least
     }
 
     /// What is under each foot, or nothing at all in the air.

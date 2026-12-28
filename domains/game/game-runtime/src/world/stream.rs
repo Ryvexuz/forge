@@ -701,6 +701,13 @@ impl World {
         }
     }
 
+    /// Says once what somebody may want to know who makes the level.
+    pub(super) fn warn(&mut self, warning: &str) {
+        if self.stream.told.insert(warning.to_owned()) {
+            self.log(LogLevel::Warning, warning);
+        }
+    }
+
     /// Puts a group into the world that slept, as it was when it was put away.
     fn wake(&mut self, root: EntityId, group: Vec<ResolvedEntity>) -> Result<Scripts, String> {
         let kept = self.stream.kept.get(&root).cloned().unwrap_or_default();
