@@ -343,8 +343,28 @@ impl Layouts {
                     storage,
                 ],
             ),
-            water: layout("water", &[uniform, plain(false), image(D2)]),
-            under: both("under water", &|several| vec![uniform, depth(D2, several)]),
+            // Both with what moves through the water.
+            water: layout(
+                "water",
+                &[
+                    uniform,
+                    plain(false),
+                    image(D2),
+                    image(D2Array),
+                    image(D2Array),
+                    filtering,
+                ],
+            ),
+            under: both("under water", &|several| {
+                vec![
+                    uniform,
+                    depth(D2, several),
+                    image(D2),
+                    image(D2Array),
+                    image(D2Array),
+                    filtering,
+                ]
+            }),
         }
     }
 }
@@ -720,6 +740,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "light.wgsl",
             "mirrors.wgsl",
             "waves.wgsl",
+            "wakes.wgsl",
             "water_shape.wgsl",
             "water.wgsl"
         ),
@@ -729,6 +750,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
         wgsl!(
             "globals.wgsl",
             "waves.wgsl",
+            "wakes.wgsl",
             "water_shape.wgsl",
             "way.wgsl",
             "water_moved.wgsl"
@@ -807,6 +829,8 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
         ),
     ),
     ("nearest", wgsl!("globals.wgsl", "nearest.wgsl")),
+    ("wakes", wgsl!("wakes_run.wgsl")),
+    ("smaller wakes", wgsl!("wakes_halve.wgsl")),
     ("blur", wgsl!("fullscreen.wgsl", "blur.wgsl")),
     (
         "resolve",

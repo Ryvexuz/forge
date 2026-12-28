@@ -23,7 +23,7 @@ use super::models::{Rows, ShownPose};
 use super::pools::ShownWater;
 use super::sight::finish_at;
 use super::state::{STEP, World, forward};
-use gpu::scene::{Focus, Paint, Press};
+use gpu::scene::{Focus, Paint, Press, Stir};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
@@ -141,6 +141,8 @@ pub struct Picture<'a> {
     pub finish: Finish,
     /// What pushes over the grass it stands on.
     pub presses: Vec<Press>,
+    /// What leaves waves behind in water when it moves.
+    pub stirs: Vec<Stir>,
 }
 
 /// From a place, along the way it faces, with a usual lens.
@@ -275,6 +277,38 @@ impl World {
             radius,
         })
         .collect()
+    }
+
+    /// All that moves by itself, falls or is moved, and is in water or right above it, as far away as its waves are
+    /// shown. It counts where it is seen: so that is the same for what other computers of a game move.
+    fn stirs(&self, part: f32, eye: Vec3, time: f64) -> Vec<Stir> {
+        const REACH_M: f32 = 128.0;
+        /// What falls into the water has to be there before that.
+        const ABOVE_M: f32 = 2.0;
+        if self.waters.basins().next().is_none() {
+            return Vec::new();
+        }
+        let all = self.entities.iter().filter_map(|(id, thing)| {
+            let collider = thing.components.collider.as_ref();
+            let collider = collider.filter(|c| c.body != Body::Static)?;
+            let at = thing.drawn(part);
+            let away = at.translation - eye;
+            if away.x.hypot(away.z) > REACH_M || self.is_hidden(id) {
+                return None;
+            }
+            let (middle, right, half) = self.seen_from_above(collider, at);
+            let ends = [middle.y - half.y - ABOVE_M, middle.y + half.y];
+            let surface = self.waters.height(middle.x, middle.z, ends, time)?;
+            Some(Stir {
+                id,
+                at: [middle.x, middle.z],
+                right,
+                half: [half.x, half.z],
+                tall: half.y * 2.0,
+                deep: surface - middle.y + half.y,
+            })
+        });
+        all.collect()
     }
 
     /// Where the picture is taken from: the camera of a cutscene, or that of the game.
@@ -480,6 +514,7 @@ impl Game {
             waters: waters.collect(),
             finish: world.sight.now(finish_at(settings.finish, zones, view.eye)),
             presses: world.presses(part, view.eye),
+            stirs: world.stirs(part, view.eye, time),
         }
     }
 }

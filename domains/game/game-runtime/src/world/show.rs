@@ -644,6 +644,7 @@ impl Show {
             stands: &self.greenery.stands(),
             meadows: &self.greenery.meadows(),
             presses: &picture.presses,
+            stirs: &picture.stirs,
             lights: &self.lights,
             cut,
             ..Frame::new(camera, environment)

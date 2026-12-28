@@ -248,6 +248,7 @@ impl PreviewStage {
                 waters: Vec::new(),
                 finish: Default::default(),
                 presses: Vec::new(),
+                stirs: Vec::new(),
             };
             let target = self.target.view(output, size, "Preview");
             let renderer = &mut self.renderer;

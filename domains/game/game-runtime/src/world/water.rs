@@ -89,14 +89,31 @@ impl Waters {
         self.all.is_empty() && self.inside.is_empty() && !self.stirred
     }
 
+    /// How high the surface of the water is that something between two heights is in, at a time.
+    pub fn height(&self, x: f32, z: f32, ends: [f32; 2], time: f64) -> Option<f32> {
+        let ends = ends.map(f64::from);
+        let found = self.surface_at(x.into(), z.into(), ends, time)?;
+        Some(found.1.height as f32)
+    }
+
     /// The highest surface at a place whose water reaches up or down to something between two heights.
-    fn surface(&self, x: f64, z: f64, [low, high]: [f64; 2]) -> Option<(EntityId, Surface)> {
+    fn surface(&self, x: f64, z: f64, ends: [f64; 2]) -> Option<(EntityId, Surface)> {
+        self.surface_at(x, z, ends, self.time)
+    }
+
+    fn surface_at(
+        &self,
+        x: f64,
+        z: f64,
+        [low, high]: [f64; 2],
+        time: f64,
+    ) -> Option<(EntityId, Surface)> {
         let mut best: Option<(EntityId, Surface)> = None;
         for (id, basin, _) in self.basins() {
             if low > basin.highest() {
                 continue;
             }
-            let Some(found) = basin.surface(x, z, self.time) else {
+            let Some(found) = basin.surface(x, z, time) else {
                 continue;
             };
             let ground = found.still - f64::from(basin.water.deep);

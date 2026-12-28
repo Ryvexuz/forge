@@ -240,3 +240,53 @@ fn walkers_go_around_deep_water_and_wade_through_a_ford() {
     let around = across(1.5);
     assert!((29.5..32.0).contains(&around), "{around}");
 }
+
+/// The renderer makes waves from this.
+#[test]
+fn the_picture_has_all_that_moves_through_the_water() {
+    let folder = Folder::new("water-stirs");
+    let body = [
+        crate_of(1, "Cork", [-8.0, 0.0, 0.0], [1.0; 3], 500.0),
+        crate_of(2, "Dry", [35.0, -9.4, 0.0], [1.0; 3], 300.0),
+        crate_of(3, "Falls", [8.0, 9.0, 0.0], [1.0, 1.0, 3.0], 900.0),
+        "entity 4 \"Ferry\"\n  position 0 0.5 20\n  rotation-degrees 0 90 0\n  \
+         collider box 4 3 12 kinematic\n\
+         entity 5 \"Post\"\n  position 0 0 -20\n  collider box 1 4 1 static\n\
+         entity 6 \"Hero\"\n  position 20 0 0\n  collider capsule 0.4 1.8 character 70\n"
+            .to_owned(),
+    ];
+    let mut game = pool(&folder, "lake 60 60 deep 11", &[], &body.concat());
+    wait(&mut game, 30);
+    let of = |game: &Game, id| {
+        let mut all = game.picture().stirs.into_iter();
+        all.find(|stir| stir.id == id)
+    };
+    let mut ids: Vec<_> = game.picture().stirs.iter().map(|stir| stir.id).collect();
+    ids.sort_unstable();
+    // What does not move makes no waves, nor what is on dry ground, nor what is still high up.
+    assert_eq!(ids, [1, 4, 6]);
+    let ferry = of(&game, 4).unwrap();
+    assert_eq!((ferry.at, ferry.tall), ([0.0, 20.0], 3.0));
+    assert!((ferry.deep - 1.0).abs() < 1e-3, "{ferry:?}");
+    // It lies across.
+    assert!(ferry.right[0].abs() < 1e-3 && (ferry.half[0] - 2.0).abs() < 1e-3);
+    assert!((ferry.half[1] - 6.0).abs() < 1e-3, "{ferry:?}");
+    let hero = of(&game, 6).unwrap();
+    assert!(
+        (hero.half[0] - 0.4).abs() < 1e-3 && hero.deep > 1.0,
+        "{hero:?}"
+    );
+
+    // It is there before it hits the water, and goes into it from picture to picture.
+    let mut deep = Vec::new();
+    for _ in 0..120 {
+        wait(&mut game, 1);
+        deep.extend(of(&game, 3).map(|stir| stir.deep));
+    }
+    assert!((-2.0..-0.5).contains(&deep[0]), "{deep:?}");
+    assert!(
+        deep.windows(2).all(|two| (two[1] - two[0]).abs() < 0.3),
+        "{deep:?}"
+    );
+    assert!(deep.iter().any(|deep| *deep > 0.8), "{deep:?}");
+}

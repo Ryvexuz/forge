@@ -106,6 +106,7 @@ impl LevelEditor {
                 ..finish_at(*finish, zones, view.eye().into())
             },
             presses: Vec::new(),
+            stirs: Vec::new(),
         })
     }
 }

@@ -1598,6 +1598,7 @@ impl SceneRenderer {
         self.models.look_at(frame.models, frame.stands, &gaze);
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
+        self.waters.stir(frame.waters, frame.stirs, &view);
         let wet = frame.display != Display::Wire && self.waters.prepare(&ctx, frame.waters, &view);
         if (wet || placed.iter().any(|d| d.through))
             && let Some(targets) = &self.targets
@@ -2531,6 +2532,7 @@ impl SceneRenderer {
             self.clouds
                 .make(&ctx, &mut encoder, given, false, Some(stamps));
         }
+        self.waters.run(queue, &mut encoder, stamps);
         self.models.choose(&mut encoder, stamps);
         self.hiding.before(&mut encoder, stamps);
         self.bounce.run(&mut encoder, &targets.before, stamps);

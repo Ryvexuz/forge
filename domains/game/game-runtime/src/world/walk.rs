@@ -1323,6 +1323,17 @@ impl World {
         bounds.underside(at, upright)
     }
 
+    /// The box around a collider that stands there, see [`Bounds::seen_from_above`].
+    pub(super) fn seen_from_above(
+        &self,
+        collider: &Collider,
+        at: Transform,
+    ) -> (Vec3, [f32; 2], Vec3) {
+        let bounds = Bounds::of(collider, at.scale, self.mesh_of(collider));
+        let upright = matches!(collider.body, Body::Character { .. });
+        bounds.seen_from_above(at, upright)
+    }
+
     /// Some places that can be walked to from `around`, at most `radius` away.
     pub(super) fn places_around(
         &self,

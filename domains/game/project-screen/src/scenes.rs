@@ -181,6 +181,7 @@ impl Painter {
             waters: Vec::new(),
             finish: Default::default(),
             presses: Vec::new(),
+            stirs: Vec::new(),
         };
         let there = There {
             models: None,
@@ -244,6 +245,7 @@ impl Painter {
             waters: Vec::new(),
             finish: Default::default(),
             presses: Vec::new(),
+            stirs: Vec::new(),
         };
         let there = There {
             models: None,
@@ -299,6 +301,7 @@ impl Painter {
             waters: Vec::new(),
             finish: Default::default(),
             presses: Vec::new(),
+            stirs: Vec::new(),
         };
         let there = There {
             models: Some(&models),
@@ -509,6 +512,7 @@ impl Painter {
             waters,
             finish: level.world.finish,
             presses: Vec::new(),
+            stirs: Vec::new(),
         };
         let there = There {
             models: Some(&models),

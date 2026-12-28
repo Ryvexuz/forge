@@ -89,6 +89,7 @@ mod temporal;
 mod texture;
 mod timing;
 mod trodden;
+mod wakes;
 mod water;
 mod wide;
 mod window;
@@ -104,7 +105,7 @@ pub use describe::{
     Environment, Facing, Focus, Fog, Frame, Grade, Grid, Instance, LightVolume, Line, Material,
     Mesh, Mist, Moon, Outline, Paint, Panel, Particle, ParticleBatch, ParticleLook, Placed,
     PointLight, Post, Press, Projection, Quality, RibbonBatch, RibbonPoint, Sky, Smoothing, Soup,
-    Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
+    Sprite, Stir, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
 pub use grade::Lookup;
 pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};

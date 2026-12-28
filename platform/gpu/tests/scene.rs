@@ -75,6 +75,8 @@ mod started;
 mod temporal;
 #[path = "scene/views.rs"]
 mod views;
+#[path = "scene/wakes.rs"]
+mod wakes;
 #[path = "scene/water.rs"]
 mod water;
 

@@ -345,6 +345,23 @@ pub struct Press {
     pub radius: f32,
 }
 
+/// Something that is in water, or right above it, and that makes waves when it moves: a boat, a swimmer, a crate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stir {
+    /// The same one has the same number in the next frame.
+    pub id: u64,
+    /// Its middle, by x and by z.
+    pub at: [f32; 2],
+    /// The way to its right side, of length one.
+    pub right: [f32; 2],
+    /// Metres from its middle to its right side and to its front.
+    pub half: [f32; 2],
+    /// Metres from its bottom to its top.
+    pub tall: f32,
+    /// Metres from its bottom up to the surface. Nothing or less above that, and more than `tall` far below it.
+    pub deep: f32,
+}
+
 /// Baked light on a regular grid, blended between samples. Without one the sky lights everything
 /// evenly.
 #[derive(Clone, Debug, PartialEq)]
@@ -1390,6 +1407,9 @@ pub struct Frame<'a> {
     pub tracks: &'a [super::Track<'a>],
     /// What is transparent is drawn over it, also where it is below the surface.
     pub waters: &'a [super::Water],
+    /// What leaves waves behind in those, for a minute at most. They go on from one frame to the next by
+    /// [`super::Water::time`].
+    pub stirs: &'a [Stir],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -1424,6 +1444,7 @@ impl Frame<'_> {
             ground_takes: 1,
             tracks: &[],
             waters: &[],
+            stirs: &[],
             overlay: None,
             grid: None,
             lines: &[],

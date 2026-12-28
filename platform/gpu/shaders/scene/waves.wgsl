@@ -11,6 +11,8 @@ struct Water {
                                     // grid next to the eye
     grid: vec4<f32>,                // where its middle is by x and by z, how fast its steps grow, steps to a side
     seen: vec4<f32>,                // the part of the picture that it may be in, from 0 to 1
+    wakes: vec4<f32>,               // the middle of the squares in wakes.wgsl by x and by z, now and in the last picture
+    stirred: vec4<f32>,             // 1 when there is anything in those
 };
 
 // How high waves are above still water, and how much they go up for a metre along x and along z.

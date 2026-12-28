@@ -125,7 +125,8 @@ struct Skin {
     normal: vec3<f32>,
     spread: vec3<f32>,  // of slopes that are too small to be seen, as `Swell::lost`
     alpha: f32,         // how rough those make it
-    crest: f32,         // metres above still water
+    crest: f32,         // metres above still water, without what moves in it
+    white: f32,         // white water that something has left behind
     fine: f32,          // see `ripple`
     mirrors: f32,       // how much of the light that comes along the view goes back
 };
@@ -137,7 +138,12 @@ fn skin_at(in: WaterOut, view: vec3<f32>, front: bool) -> Skin {
     let most = max(dx, dy);
     // Sharper than what suits the longer side of a pixel, as pixels are very long towards the horizon.
     out.fine = log2(max(max(sqrt(dx * dy), most * 0.25), 1e-5)) + g.shift.w;
-    let swell = swell_at(in.world.xz, most);
+    var swell = swell_at(in.world.xz, most);
+    out.crest = swell.up;
+    let wake = wake_in(in.world.xz, most, false);
+    swell.slope = swell.slope + wake.slope;
+    swell.lost = swell.lost + wake.lost;
+    out.white = wake.white;
     let small = ripple(in.ripples, out.fine);
     let right = normalize(in.right);
     let ahead = vec2<f32>(-right.y, right.x);
@@ -149,7 +155,6 @@ fn skin_at(in: WaterOut, view: vec3<f32>, front: bool) -> Skin {
     // The far side of a wave cannot be seen, even where its shape is only drawn roughly.
     let normal = side * normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
     out.normal = normalize(normal + view * max(0.02 - dot(normal, view), 0.0));
-    out.crest = swell.up;
     // What a pixel shows of the ripples and what it does not add up to the same everywhere.
     let steep = RIPPLED * water.look.y;
     let unseen = 1.0 - 1.0 / (1.0 + pow(exp2(out.fine) / 0.12, 1.3));
@@ -474,7 +479,7 @@ fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let rim = 1.0 - smoothstep(0.0, 0.2 + 0.6 * water.look.z, shore);
     let crest = smoothstep(0.55, 1.0, skin.crest / max(water.look.z, 0.05)) * smoothstep(0.15, 0.6, water.look.z);
     let rapid = smoothstep(0.12, 0.6, abs(in.falls));
-    let white = max(max(rim, crest * 0.6), rapid) * water.look.x;
+    let white = max(max(max(rim, crest * 0.6), rapid) * water.look.x, skin.white);
     var foam = 0.0;
     if (white > 0.01) {
         // Large patches with small holes.
@@ -531,7 +536,7 @@ fn vs_under(@builtin(vertex_index) index: u32) -> UnderOut {
 fn fs_under(in: UnderOut) -> @location(0) vec4<f32> {
     let eye = g.eye.xyz + in.ray * g.up.w;
     let far = distance_of(textureLoad(depths, vec2<i32>(in.clip.xy), 0));
-    let above = eye.y - water.middle.y - swell_at(eye.xz, 0.0).up;
+    let above = eye.y - water.middle.y - swell_at(eye.xz, 0.0).up - wake_in(eye.xz, 0.0, false).up;
     // The grid has straight edges, so it may begin a little later than the waves do.
     let missed = above < 0.03 && in.ray.y < 0.0 && far - g.up.w > 0.1 + 2.0 * above / -in.ray.y;
     if (above > 0.0 && !missed) {

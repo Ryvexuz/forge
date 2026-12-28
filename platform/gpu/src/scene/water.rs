@@ -7,7 +7,9 @@
 use super::light::View;
 use super::pipelines::{DEPTH, Layouts, Sampling, WaterPipelines, without};
 use super::renderer::{bind, color_target, depth_target, extent, texture};
-use super::{Vec3, dot, sub};
+use super::timing::Stamps;
+use super::wakes::{self, Wakes};
+use super::{Stir, Vec3, dot, sub};
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
 use std::ops::Range;
@@ -124,6 +126,8 @@ struct PackedWater {
     look: [f32; 4],
     grid: [f32; 4],
     seen: [f32; 4],
+    wakes: [f32; 4],
+    stirred: [f32; 4],
 }
 
 impl River {
@@ -291,6 +295,39 @@ impl Water {
         }
     }
 
+    /// How far a place is from it, as seen from above, and how it flows near there in metres per second.
+    fn near(&self, x: f32, z: f32) -> (f32, [f32; 2]) {
+        match &self.shape {
+            WaterShape::Sea(_) => (f32::MAX, self.flow),
+            WaterShape::Lake {
+                middle,
+                right,
+                half,
+            } => {
+                let gap = [x - middle[0], z - middle[2]];
+                let across = gap[0] * right[0] + gap[1] * right[1];
+                let along = gap[1] * right[0] - gap[0] * right[1];
+                let away = [across.abs() - half[0], along.abs() - half[1]].map(|v| v.max(0.0));
+                (away[0].hypot(away[1]), self.flow)
+            }
+            WaterShape::River(river) => {
+                let away = |row: &&[RiverPoint]| {
+                    let middle = row[ACROSS / 2].at;
+                    (x - middle[0]).hypot(z - middle[2])
+                };
+                let rows = river.points.chunks_exact(ACROSS + 1);
+                let nearest = rows.min_by(|a, b| away(a).total_cmp(&away(b)));
+                nearest.map_or((f32::MAX, [0.0; 2]), |row| {
+                    let [right_x, right_z] = row[0].right;
+                    let half = row[ACROSS].ripples[0];
+                    let speed = self.flow[0];
+                    let flow = [right_z * speed, -right_x * speed];
+                    ((away(&row) - half).max(0.0), flow)
+                })
+            }
+        }
+    }
+
     /// Metres from still water to the highest wave.
     fn highest(&self) -> f32 {
         let waves = self.waves.iter();
@@ -299,11 +336,11 @@ impl Water {
             .sum()
     }
 
-    /// Whether any of it may be in the picture.
-    fn is_seen(&self, view: &View) -> bool {
+    /// Whether any of it may be in the picture, with other waves on it that are at most `more` metres high.
+    fn is_seen(&self, view: &View, more: f32) -> bool {
         match &self.shape {
             WaterShape::Sea(height) => {
-                if view.parallel || self.is_around_eye(view) {
+                if view.parallel || self.is_around_eye(view, more) {
                     return true;
                 }
                 // From above, some corner of the picture has to look down, and from below up.
@@ -318,10 +355,10 @@ impl Water {
                 })
             }
             WaterShape::Lake { middle, half, .. } => {
-                view.sees(*middle, half[0].hypot(half[1]) + self.highest())
+                view.sees(*middle, half[0].hypot(half[1]) + self.highest() + more)
             }
             WaterShape::River(river) => {
-                let more = self.highest();
+                let more = self.highest() + more;
                 let mut parts = river.spheres.iter();
                 parts.any(|(middle, radius)| view.sees(*middle, radius + more))
             }
@@ -329,11 +366,11 @@ impl Water {
     }
 
     /// Whether the eye may be below the surface, or a part of the picture.
-    fn is_around_eye(&self, view: &View) -> bool {
+    fn is_around_eye(&self, view: &View, more: f32) -> bool {
         let near = view.near * (1.0 + view.tan[0].hypot(view.tan[1]));
         let wave = self.swell(view.eye[0], view.eye[2]);
         // How far the surface may go up within the near side of the view.
-        let more = near * 2.0;
+        let more = near * 2.0 + more;
         self.at_eye
             .is_some_and(|still| !view.parallel && view.eye[1] < still + wave + more)
     }
@@ -402,14 +439,17 @@ impl Water {
             look: [self.foam, ripples, self.highest(), first],
             grid: [below[0], below[1], grows, STEPS[steps] as f32],
             seen: [0.0, 0.0, 1.0, 1.0],
+            wakes: [0.0; 4],
+            stirred: [0.0; 4],
         };
         (steps, packed)
     }
 
     /// The blocks of its grid that may be in view, nearest first. `packed` is what the shader knows.
-    fn blocks(&self, view: &View, packed: &PackedWater) -> Vec<u32> {
+    fn blocks(&self, view: &View, packed: &PackedWater, more: f32) -> Vec<u32> {
         let [below_x, below_z, grows, steps] = packed.grid;
         let [_, _, high, first] = packed.look;
+        let high = high + more;
         let half = [packed.side[2], packed.side[3]];
         // As `line_at` in water_shape.wgsl.
         let line = |n: f32| {
@@ -455,11 +495,11 @@ impl Water {
     }
 
     /// Where in the picture its surface may be: the left, upper, right and lower end, from 0 to 1.
-    fn on_screen(&self, view: &View) -> [f32; 4] {
+    fn on_screen(&self, view: &View, more: f32) -> [f32; 4] {
         const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
-        let high = self.highest();
+        let high = self.highest() + more;
         let inside = |still: f32| (view.eye[1] - still).abs() <= high + view.near * 2.0;
-        if view.parallel || self.is_around_eye(view) {
+        if view.parallel || self.is_around_eye(view, more) {
             return WHOLE;
         }
         let flat = |middle: Vec3, right: [f32; 2], half: [f32; 2]| {
@@ -600,6 +640,8 @@ pub(super) struct Waters {
     seen: [f32; 4],
     /// The waves of the last picture.
     last: Vec<[[f32; 4]; WAVES]>,
+    /// What moves through the water leaves these behind.
+    wakes: Wakes,
 }
 
 /// Where the same waves were in another picture, or else where they are.
@@ -627,15 +669,48 @@ impl Waters {
         wrong.map_or(Ok(()), |why| Err(GpuError::InvalidInput(why)))
     }
 
+    /// Takes in what moves through the water. Comes before [`Self::prepare`].
+    pub(super) fn stir(&mut self, waters: &[Water], stirs: &[Stir], view: &View) {
+        let eye = [view.eye[0], view.eye[2]];
+        let all = waters
+            .iter()
+            .map(|water| (water.near(eye[0], eye[1]), water.time));
+        // What flows is the water that the eye is at.
+        let nearest = all.min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        if let Some(((_, flow), time)) = nearest {
+            self.wakes.stir(stirs, eye, flow, time);
+        }
+    }
+
+    /// Moves the waves on that things have made.
+    pub(super) fn run(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        stamps: Stamps,
+    ) {
+        self.wakes.run(queue, encoder, stamps);
+    }
+
     /// Uploads what of the water is in view. Returns whether anything is.
     pub(super) fn prepare(&mut self, ctx: &GpuContext, waters: &[Water], view: &View) -> bool {
         self.drawn.clear();
         self.seen = [1.0, 1.0, 0.0, 0.0];
+        if !waters.is_empty() {
+            self.wakes.ready(&ctx.device);
+        }
+        let more = if self.wakes.any() {
+            wakes::HIGHEST
+        } else {
+            0.0
+        };
         let last = std::mem::take(&mut self.last);
         self.last.extend(waters.iter().map(|water| water.waves));
         self.rivers.retain(|known| known.river.strong_count() > 0);
         // Where a lake is deeper than the sea is high, both are there, and the lake counts.
-        let around = waters.iter().filter(|water| water.is_around_eye(view));
+        let around = waters
+            .iter()
+            .filter(|water| water.is_around_eye(view, more));
         let around = around.max_by(|a, b| {
             let height = |water: &Water| water.at_eye.unwrap_or(f32::NEG_INFINITY);
             height(a).total_cmp(&height(b))
@@ -646,7 +721,7 @@ impl Waters {
         let ordered = lakes_first.flat_map(|sea| waters.iter().filter(move |w| is_sea(w) == sea));
         for water in ordered {
             let under = around.is_some_and(|around| std::ptr::eq(around, water));
-            let surface = water.is_seen(view) && !(sealed && is_sea(water));
+            let surface = water.is_seen(view, more) && !(sealed && is_sea(water));
             if !surface && !under {
                 continue;
             }
@@ -662,7 +737,7 @@ impl Waters {
             }
             let (grid, mut packed) = water.pack(view);
             if surface {
-                packed.seen = water.on_screen(view);
+                packed.seen = water.on_screen(view, more);
                 let [x, y, right, low] = packed.seen;
                 let all = &mut self.seen;
                 *all = [
@@ -672,6 +747,10 @@ impl Waters {
                     all[3].max(low),
                 ];
             }
+            if self.wakes.any() {
+                packed.wakes = self.wakes.middles();
+                packed.stirred[0] = 1.0;
+            }
             let before = phases(&water.waves, &last);
             packed.before.as_flattened_mut()[..WAVES].copy_from_slice(&before);
             let mut now = water.waves.iter().zip(before);
@@ -680,11 +759,11 @@ impl Waters {
                 .write_buffer(&self.settings[group], 0, bytes_of(&packed));
             let (river, parts) = match &water.shape {
                 WaterShape::River(river) => {
-                    let parts = river.parts(view, water.highest());
+                    let parts = river.parts(view, water.highest() + more);
                     (Some(self.upload(ctx, river)), [parts.clone(), parts])
                 }
                 _ => {
-                    let parts = (water.blocks(view, &packed).into_iter())
+                    let parts = (water.blocks(view, &packed, more).into_iter())
                         .map(|block| block_indices(STEPS[grid], block))
                         .map(|[all, thin]| (all, thin));
                     let (all, thin) = parts.unzip();
@@ -698,7 +777,7 @@ impl Waters {
                 parts,
                 surface,
                 under,
-                moves: surface && moves,
+                moves: surface && (moves || self.wakes.moves()),
             });
         }
         !self.drawn.is_empty()
@@ -800,10 +879,14 @@ impl Waters {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         drawn: &Drawn,
-        seen: &[&wgpu::TextureView],
+        seen: [&wgpu::TextureView; 2],
     ) -> wgpu::BindGroup {
         let mut all = vec![self.settings[drawn.group].as_entire_binding()];
-        all.extend(seen.iter().map(|v| wgpu::BindingResource::TextureView(v)));
+        all.extend(seen.map(wgpu::BindingResource::TextureView));
+        if let Some((wakes, repeated)) = self.wakes.seen() {
+            all.extend(wakes.map(wgpu::BindingResource::TextureView));
+            all.push(wgpu::BindingResource::Sampler(repeated));
+        }
         bind(device, "water", layout, &all)
     }
 
@@ -862,7 +945,7 @@ impl Waters {
             draws += self.surfaces(
                 (device, layouts),
                 &mut pass,
-                &seen,
+                seen,
                 &pipelines.stands,
                 |drawn| &drawn.parts[1],
             );
@@ -883,7 +966,7 @@ impl Waters {
             + self.surfaces(
                 (device, layouts),
                 &mut pass,
-                &seen,
+                seen,
                 &pipelines.surface,
                 |drawn| &drawn.parts[0],
             )
@@ -921,7 +1004,7 @@ impl Waters {
         };
         pass.set_bind_group(1, basin.world, &[]);
         let seen = [basin.distance, &nothing.color];
-        self.surfaces(gpu, pass, &seen, pipelines, |drawn| match drawn.moves {
+        self.surfaces(gpu, pass, seen, pipelines, |drawn| match drawn.moves {
             true => &drawn.parts[0],
             false => &[],
         })
@@ -931,7 +1014,7 @@ impl Waters {
         &self,
         (device, layouts): (&wgpu::Device, &Layouts),
         pass: &mut wgpu::RenderPass<'_>,
-        seen: &[&wgpu::TextureView],
+        seen: [&wgpu::TextureView; 2],
         [wide, narrow]: &[wgpu::RenderPipeline; 2],
         parts: impl Fn(&Drawn) -> &[Range<u32>],
     ) -> u32 {
@@ -965,7 +1048,9 @@ impl Waters {
         times: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
         let around = self.drawn.iter().find(|drawn| drawn.under);
-        let (Some(drawn), Some(pipelines)) = (around, self.pipelines(kind)) else {
+        let (Some(drawn), Some(pipelines), Some(nothing)) =
+            (around, self.pipelines(kind), &self.nothing)
+        else {
             return 0;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -980,7 +1065,7 @@ impl Waters {
             device,
             &layouts.under[kind.0 as usize],
             drawn,
-            &[basin.depth],
+            [basin.depth, &nothing.color],
         );
         pass.set_bind_group(0, basin.frame, &[]);
         pass.set_bind_group(1, basin.world, &[]);
@@ -1082,7 +1167,7 @@ mod tests {
                 let to = [eye[0] + x, 2.5 - 0.1 * (turn % 4) as f32, eye[2] + z];
                 let view = View::new(&crate::scene::Camera::look_at(eye, to, 1.0), 1.78);
                 let (grid, packed) = water.pack(&view);
-                let blocks = water.blocks(&view, &packed);
+                let blocks = water.blocks(&view, &packed, 0.0);
                 drawn.push(blocks.len());
                 let [below_x, below_z, grows, steps] = packed.grid;
                 let side = STEPS[grid] * 2;
@@ -1149,7 +1234,7 @@ mod tests {
         ];
         for (eye, to) in cameras {
             let view = View::new(&crate::scene::Camera::look_at(eye, to, 1.0), 1.6);
-            let [left, top, right, low] = lake.on_screen(&view);
+            let [left, top, right, low] = lake.on_screen(&view, 0.0);
             for i in 0..=40 {
                 for k in 0..=40 {
                     let (x, z) = (i as f32 * 0.6 - 12.0, k as f32 * 0.3 - 6.0);
@@ -1171,7 +1256,7 @@ mod tests {
         // From above, the sea ends at the horizon.
         let camera = crate::scene::Camera::look_at([0.0, 5.0, 0.0], [0.0, 5.0, -9.0], 1.0);
         let view = View::new(&camera, 1.6);
-        let [left, top, right, low] = water(WaterShape::Sea(0.0)).on_screen(&view);
+        let [left, top, right, low] = water(WaterShape::Sea(0.0)).on_screen(&view, 0.0);
         assert_eq!([left, right, low], [0.0, 1.0, 1.0]);
         // It ends after 40 km, a little below the height of the eye.
         assert!((0.5..0.501).contains(&top), "{top}");

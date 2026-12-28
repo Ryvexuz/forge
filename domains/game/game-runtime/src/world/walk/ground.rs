@@ -101,6 +101,28 @@ impl Bounds {
             .collect()
     }
 
+    /// The box around it that is turned as it is, as seen from above: its middle, the way to its right side,
+    /// and half of its width, of its height and of its length.
+    pub fn seen_from_above(&self, at: Transform, upright: bool) -> (Vec3, [f32; 2], Vec3) {
+        let turn = |v: Vec3| match upright {
+            true => v,
+            false => at.rotation.rotate_vec(v),
+        };
+        let Vec3 { x, y, z } = self.half;
+        let sides = [Vec3::X * x, Vec3::Y * y, Vec3::Z * z].map(turn);
+        let along = |v: &Vec3| v.x.hypot(v.z);
+        let longest = sides.iter().max_by(|a, b| along(a).total_cmp(&along(b)));
+        let ahead = longest.map_or([0.0, 1.0], |v| [v.x, v.z].map(|c| c / along(v).max(1e-6)));
+        let right = [ahead[1], -ahead[0]];
+        let reach = |way: [f32; 2]| -> f32 {
+            let parts = sides.iter().map(|v| (v.x * way[0] + v.z * way[1]).abs());
+            parts.sum()
+        };
+        let high = sides.iter().map(|v| v.y.abs()).sum();
+        let half = Vec3::new(reach(right), high, reach(ahead));
+        (at.translation + turn(self.center), right, half)
+    }
+
     /// How far around its middle it reaches along the ground.
     pub fn radius(&self) -> f32 {
         self.half.x.max(self.half.z)

@@ -33,5 +33,5 @@ struct RiverIn {
 
 // A point of still water with the waves of this picture, or of the last one.
 fn risen(at: vec3<f32>, fine: f32, last: bool) -> vec3<f32> {
-    return vec3<f32>(at.x, at.y + swell_in(at.xz, fine, last).up, at.z);
+    return vec3<f32>(at.x, at.y + swell_in(at.xz, fine, last).up + wake_in(at.xz, fine, last).up, at.z);
 }
