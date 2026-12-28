@@ -1,5 +1,6 @@
 //! Shapes outside of any world: the faces of convex hulls, and how far shapes are from each other.
 
+use crate::query::facing;
 use crate::shape;
 use crate::types::{Error, Shape};
 use foundation::quat::Quat;
@@ -58,9 +59,10 @@ pub fn shape_ray(
         return Err(Error::Invalid("ray"));
     }
     let shape = shape::build(shape, Vec3::ONE, false)?;
-    let ray = Ray::new(shape::vector(from), shape::vector(way * (1.0 / length)));
+    let way = way * (1.0 / length);
+    let ray = Ray::new(shape::vector(from), shape::vector(way));
     let hit = shape.cast_ray_and_get_normal(&shape::pose(at, turn), &ray, most, true);
-    Ok(hit.map(|hit| (hit.time_of_impact, shape::vec3(hit.normal))))
+    Ok(hit.map(|hit| (hit.time_of_impact, facing(shape::vec3(hit.normal), way))))
 }
 
 /// The faces of the convex hull around some points, seen from outside counter-clockwise. `None`

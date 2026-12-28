@@ -21,6 +21,15 @@ fn unit(direction: Vec3) -> Option<Vec3> {
     })
 }
 
+/// The surface that a ray meets. There is none where it begins inside, so that looks back along the ray.
+pub(crate) fn facing(normal: Vec3, direction: Vec3) -> Vec3 {
+    if normal == Vec3::ZERO {
+        direction * -1.0
+    } else {
+        normal
+    }
+}
+
 impl World {
     fn allows(
         &self,
@@ -41,7 +50,7 @@ impl World {
     }
 
     /// The first thing a ray meets within `max_distance`. A ray starting inside
-    /// a solid hits it at distance zero.
+    /// a solid hits it at distance zero, with a normal that looks back along the ray.
     pub fn raycast(
         &self,
         origin: Vec3,
@@ -62,7 +71,7 @@ impl World {
         Some(Hit {
             id: *self.owners.get(&handle)?,
             point: vec3(ray.point_at(hit.time_of_impact)),
-            normal: vec3(hit.normal),
+            normal: facing(vec3(hit.normal), direction),
             distance: hit.time_of_impact,
         })
     }
@@ -91,7 +100,7 @@ impl World {
         Some(Hit {
             id,
             point: vec3(ray.point_at(hit.time_of_impact)),
-            normal: vec3(hit.normal),
+            normal: facing(vec3(hit.normal), direction),
             distance: hit.time_of_impact,
         })
     }

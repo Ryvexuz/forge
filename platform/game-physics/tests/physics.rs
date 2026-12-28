@@ -578,6 +578,13 @@ fn casts_and_overlaps_find_what_is_there() {
     assert_eq!(hit.id, 4);
     close(hit.distance, 4.5, 1e-4);
     assert!(hit.normal.x < -0.999);
+    // From inside of it there is no surface, and still a way to throw sparks.
+    let up = v(0.0, 3.0, 0.0);
+    let inside = w.raycast(v(5.0, 0.0, 0.0), up, 100.0, &all).unwrap();
+    assert_eq!((inside.distance, inside.normal), (0.0, v(0.0, -1.0, 0.0)));
+    let still = (v(5.0, 0.0, 0.0), Quat::IDENTITY);
+    let moved = w.raycast_moved(4, still, v(5.0, 0.0, 0.0), up, 100.0);
+    assert_eq!(moved.unwrap().normal, v(0.0, -1.0, 0.0));
     assert!(
         w.raycast(Vec3::ZERO, v(-1.0, 0.0, 0.0), 100.0, &all)
             .is_none()
