@@ -1,10 +1,6 @@
 //! Agents and scripts work on the level in an open window, together with the person there.
 //! No window or graphics card is used.
-#![cfg(unix)]
 
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::channel;
@@ -40,6 +36,8 @@ impl Folder {
         self.0.join("forge-studio")
     }
 
+    /// The socket of the window. Pipes of Windows are no files.
+    #[cfg(unix)]
     fn door(&self) -> Option<PathBuf> {
         let mut all = std::fs::read_dir(self.doors()).ok()?;
         Some(all.next()?.ok()?.path())
@@ -50,6 +48,16 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A script in a process of its own, which looks for windows where those of the test are.
+fn outside(folder: &Folder) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-studio"));
+    for place in ["XDG_RUNTIME_DIR", "TMPDIR", "LOCALAPPDATA"] {
+        command.env(place, &folder.0);
+    }
+    command.arg("--script");
+    command
 }
 
 type Window = Harness<Studio>;
@@ -569,17 +577,22 @@ fn a_script_that_is_stopped_or_left_alone_has_done_nothing() {
     same(&mut window);
 
     // The agent is gone in the middle of it.
-    let mut stream = UnixStream::connect(folder.door().unwrap()).unwrap();
-    let question = format!(r#"{{"run": "script.run", "inputs": {LONG}, "chosen": []}}"#);
-    stream.write_all(question.as_bytes()).unwrap();
-    stream.write_all(b"\n").unwrap();
+    let script = folder.0.join("long.luau");
+    let long = json(LONG);
+    std::fs::write(&script, long.get("text").and_then(Loose::text).unwrap()).unwrap();
+    let mut agent = outside(&folder);
+    let agent = agent.args([&script, &folder.level()]).spawn().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
-    let mut stream = Some(stream);
+    let mut agent = Some(agent);
     loop {
         assert!(Instant::now() < end, "it takes too long");
         window.frame();
-        match (&stream, working(&mut window)) {
-            (Some(_), true) => stream = None,
+        match (&mut agent, working(&mut window)) {
+            (Some(process), true) => {
+                process.kill().unwrap();
+                process.wait().unwrap();
+                agent = None;
+            }
             (None, false) => break,
             _ => {}
         }
@@ -617,7 +630,6 @@ fn when_the_window_closes_the_agent_goes_on_alone() {
     let mut agent = agent(&folder);
     assert!(agent.in_window());
     drop(window);
-    assert_eq!(folder.door(), None);
     let why = refused(
         &mut agent,
         "object.create",
@@ -634,7 +646,6 @@ fn when_the_window_closes_the_agent_goes_on_alone() {
     assert!(agent.unsaved());
     // With work of its own it does not go into a new window, which would lose it.
     let mut window = self::window(&folder);
-    assert!(folder.door().is_some());
     run(&mut agent, "object.list", "{}");
     assert!(!agent.in_window());
     run(&mut agent, "level.save", "{}");
@@ -658,10 +669,7 @@ fn a_script_from_the_command_line_works_in_the_window_unless_told_otherwise() {
     .unwrap();
     let before = std::fs::read(folder.level()).unwrap();
     let start = |options: &[&str], name: &str| {
-        let done = Command::new(env!("CARGO_BIN_EXE_forge-studio"))
-            .env("XDG_RUNTIME_DIR", &folder.0)
-            .env("TMPDIR", &folder.0)
-            .arg("--script")
+        let done = outside(&folder)
             .args(options)
             .args([&script, &folder.level()])
             .arg(name)
@@ -683,8 +691,48 @@ fn a_script_from_the_command_line_works_in_the_window_unless_told_otherwise() {
 }
 
 #[test]
-fn the_door_is_only_for_this_user_and_can_be_closed() {
+fn one_window_has_the_door_and_can_close_it() {
     let folder = Folder::new("door");
+    let mut window = window(&folder);
+    let is_open = || agent(&folder).in_window();
+    assert!(meanwhile(&mut window, is_open));
+
+    // A second window leaves the first one alone.
+    let mut second = self::window(&folder);
+    second.frame();
+    make(&mut window, "Of the First");
+    let seen = || words(&run(&mut agent(&folder), "object.list", "{}"));
+    assert!(meanwhile(&mut window, seen).contains("Of the First"));
+    drop(second);
+    assert!(meanwhile(&mut window, seen).contains("Of the First"));
+
+    // The person turns it off, and it stays so.
+    let ask = |window: &mut Window| {
+        let screen = window.state.level_mut().unwrap();
+        screen
+            .run_command("ask.share", &Loose::None, Step::default())
+            .unwrap();
+        window.frame();
+    };
+    ask(&mut window);
+    assert!(!is_open());
+    drop(window);
+    let mut window = self::window(&folder);
+    assert!(!is_open());
+    ask(&mut window);
+    assert!(meanwhile(&mut window, is_open));
+    drop(window);
+    assert!(!is_open());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_socket_is_only_for_this_user() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let folder = Folder::new("socket");
     let mut window = window(&folder);
     let door = folder.door().unwrap();
     let mode = std::fs::metadata(folder.doors())
@@ -692,13 +740,6 @@ fn the_door_is_only_for_this_user_and_can_be_closed() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
-
-    // A second window leaves the first one alone.
-    let mut second = self::window(&folder);
-    second.frame();
-    assert_eq!(folder.door(), Some(door.clone()));
-    drop(second);
-    assert_eq!(folder.door(), Some(door.clone()));
 
     // Nonsense is answered, or ends the talk.
     let mut lines = BufReader::new(UnixStream::connect(&door).unwrap());
@@ -712,32 +753,16 @@ fn the_door_is_only_for_this_user_and_can_be_closed() {
         assert_eq!(lines.read_line(&mut answer).unwrap(), 0, "{answer}");
     });
 
-    // The person turns it off, and it stays so.
-    let ask = |window: &mut Window| {
-        let screen = window.state.level_mut().unwrap();
-        screen
-            .run_command("ask.share", &Loose::None, Step::default())
-            .unwrap();
-        window.frame();
-    };
-    ask(&mut window);
-    assert_eq!(folder.door(), None);
-    drop(window);
-    let mut window = self::window(&folder);
-    assert_eq!(folder.door(), None);
-    assert!(!agent(&folder).in_window());
-    ask(&mut window);
-    assert_eq!(folder.door(), Some(door.clone()));
-
     // One is left over from a window that crashed.
     drop(window);
-    drop(std::os::unix::net::UnixListener::bind(&door).unwrap());
+    assert_eq!(folder.door(), None);
+    drop(UnixListener::bind(&door).unwrap());
     assert!(!agent(&folder).in_window());
-    let _window = self::window(&folder);
+    let window = self::window(&folder);
     assert!(agent(&folder).in_window());
 
     // Others could look into this one.
-    drop(_window);
+    drop(window);
     std::fs::set_permissions(folder.doors(), PermissionsExt::from_mode(0o755)).unwrap();
     let window = self::window(&folder);
     assert_eq!(folder.door(), None);

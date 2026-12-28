@@ -127,7 +127,8 @@ person sees each change at once, and the agent sees what the person does, saved 
 - `--apart` gives a copy even so. A level that no window has open always is one.
 
 It goes over a socket that is a file in a folder of the user (`$XDG_RUNTIME_DIR/forge-studio`), which nobody else can
-get into. No port is opened. Windows has no such sockets in the standard library of Rust, so there everybody has a copy.
+get into. On Windows it is a named pipe that only the same user can open, not over the network, and whoever comes looks
+first whose it is. No port is opened.
 
 ## A new command
 
@@ -161,5 +162,4 @@ What is missing here, the most useful first:
 
 1. A panel to change the values of the last command, and to repeat it.
 2. Commands that a project brings itself: a script of `tools/` with typed inputs, in the menu.
-3. Agents in an open window on Windows.
-4. Commands for the older desktop studio, whose line script stays beside this table.
+3. Commands for the older desktop studio, whose line script stays beside this table.

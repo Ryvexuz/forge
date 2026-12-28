@@ -4462,6 +4462,7 @@ dependencies = [
  "studio-ui",
  "threads",
  "window-input",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
