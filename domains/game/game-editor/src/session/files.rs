@@ -100,6 +100,8 @@ pub(super) struct Files {
     /// All files of the level as they were at the last look.
     seen: Stamps,
     looking: bool,
+    /// Files were changed after the last look began.
+    again: bool,
     next_look: Instant,
     /// Table entries that were true for a version of a file.
     checked: BTreeMap<String, (Stamp, Asset)>,
@@ -135,6 +137,7 @@ impl Files {
             pictures: BTreeMap::new(),
             seen: Stamps::new(),
             looking: false,
+            again: false,
             next_look: Instant::now(),
             checked: BTreeMap::new(),
         }
@@ -170,6 +173,16 @@ impl Files {
     /// Models that are still being read.
     pub fn loading(&self) -> usize {
         self.models.values().filter(|slot| slot.reading).count()
+    }
+
+    /// The next [`Self::update`] looks for changed files, however short ago the last look was.
+    pub fn look_again(&mut self) {
+        self.again = true;
+    }
+
+    /// Whether files may have changed that nobody looked at yet.
+    pub fn unseen(&self) -> bool {
+        self.again || self.looking
     }
 
     /// The file of a picture that [`Self::update`] was asked for, once it was read.
@@ -258,7 +271,8 @@ impl Files {
                 plain.reading = self.jobs.send(job).is_ok();
             }
         }
-        if !self.looking && Instant::now() >= self.next_look {
+        if !self.looking && (self.again || Instant::now() >= self.next_look) {
+            self.again = false;
             let parts = self.models.values().flat_map(|slot| slot.stamps.keys());
             let paths = assets.values().map(|asset| &asset.path).chain(parts);
             self.looking = self.jobs.send(Job::Look(paths.cloned().collect())).is_ok();

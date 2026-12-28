@@ -7,8 +7,8 @@ use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, STEP};
 use game_script::LogLevel;
 use live_link::level_document::{
-    Components, Content, Entity, MAX_PREFAB_NODE_ID, Prefab as Parts, PrefabInstance, PrefabNode,
-    WorldSettings,
+    Components, Content, Entity, LightKind, MAX_PREFAB_NODE_ID, Prefab as Parts, PrefabInstance,
+    PrefabNode, WorldSettings,
 };
 use reflect::command::{Commands, Effect, Nothing};
 use reflect::reflect;
@@ -19,6 +19,7 @@ use super::{
     Desk, ObjectParts, Paths, With, WorldParts, command, degrees, in_project, meant, meant_one,
     numbers, parts, shown, table, turned, vector, world,
 };
+use crate::level_edit::LevelEditor;
 use crate::session::Session;
 
 reflect! {
@@ -375,7 +376,32 @@ fn check<D: Desk>(desk: &mut D, _: Nothing) -> Result<Problems, String> {
     if problems.is_empty() {
         problems = session.refused_by_game();
     }
+    problems.extend(lights_too_many(&session.editor));
     Ok(Problems { problems })
+}
+
+/// Only one light shines on everything from one side, and the sun of the level goes first.
+fn lights_too_many(editor: &LevelEditor) -> Option<String> {
+    let level = editor.level();
+    let sun = level.world.sun.is_some();
+    let shines = |id: &&u64| {
+        let light = editor.light(**id);
+        light.is_some_and(|light| light.kind == LightKind::Directional)
+    };
+    let lights = level.entities.keys().filter(shines);
+    let dark = lights.skip(usize::from(!sun)).map(u64::to_string);
+    let dark: Vec<_> = dark.collect();
+    let why = if sun {
+        "the level has a sun"
+    } else {
+        "there is another one"
+    };
+    (!dark.is_empty()).then(|| {
+        format!(
+            "directional lights that do not shine, because {why} and only one is drawn: {}",
+            dark.join(", ")
+        )
+    })
 }
 
 /// Steps back or forth. In a script they would mix up what is one step in the end.
@@ -526,7 +552,7 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     let help = "Says what the level is called, where it is and what can be undone.";
     all.add(command(("level.read", "Read Level", help), Looks, describe));
     let help = "Says what keeps the game from starting: files that are missing or damaged, and what \
-                does not go together.";
+                does not go together. Also directional lights that would not shine.";
     all.add(command(("level.check", "Check Level", help), Looks, check));
     let help = "Plays the level as it is now, without a window, and says what its scripts said.";
     all.add(command(("level.play", "Play Level", help), Looks, play));

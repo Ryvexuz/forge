@@ -87,6 +87,9 @@ impl Desk for LevelScreen {
 
     fn ends(&mut self, failed: bool) {
         self.beside.ends(failed);
+        if failed {
+            self.files_changed();
+        }
         self.close_unused();
     }
 

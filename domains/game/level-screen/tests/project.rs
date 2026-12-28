@@ -3,6 +3,7 @@
 use std::fs;
 
 use game_editor::commands::Step;
+use game_editor::level_edit::Shapes as _;
 use game_editor::session::Session;
 use level_screen::{LevelScreen, Outside};
 use reflect::command::{Loose, Refusal};
@@ -274,6 +275,43 @@ fn a_house_is_made_of_simple_shapes() {
 }
 
 #[test]
+fn a_model_that_is_made_again_is_seen_at_once() {
+    let folder = Folder::new("project-again");
+    let mut screen = open(&folder);
+    let tall = |screen: &mut LevelScreen, tall: f64, then: &str| {
+        let text = format!(
+            "model.make({{ path = 'models/post', replace = true, \
+                parts = {{ {{ size = {{ 1, {tall}, 1 }} }} }} }}) {then}"
+        );
+        let text = foundation::json::escape_json_string(&text);
+        call(screen, "script.run", &format!(r#"{{ "text": "{text}" }}"#))
+    };
+    let seen = |screen: &LevelScreen| {
+        let session = screen.session();
+        let assets = &session.editor.level().assets;
+        let (name, _) = (assets.iter())
+            .find(|(_, asset)| asset.path == "models/post.glb")
+            .unwrap();
+        let bounds = session.shapes().model_bounds(name).unwrap();
+        bounds.max.y - bounds.min.y
+    };
+    let place = "object.create({ name = 'Post', model = { file = 'models/post.glb' } })";
+    tall(&mut screen, 1.0, place).unwrap();
+    assert_eq!(seen(&screen), 1.0);
+    // Inside a script, for what the next command reads.
+    tall(&mut screen, 3.0, place).unwrap();
+    assert_eq!(seen(&screen), 3.0);
+    // For the next picture.
+    tall(&mut screen, 5.0, "").unwrap();
+    assert!(screen.session_mut().read_all());
+    assert_eq!(seen(&screen), 5.0);
+    // And the old one, when the script that replaced it failed.
+    tall(&mut screen, 7.0, "error('enough')").unwrap_err();
+    assert!(screen.session_mut().read_all());
+    assert_eq!(seen(&screen), 5.0);
+}
+
+#[test]
 fn a_script_that_fails_leaves_no_new_files() {
     let folder = Folder::new("project-fails");
     let outside = Folder::new("project-fails-shelf");
@@ -365,6 +403,15 @@ fn the_check_says_what_the_game_would_say() {
     assert_eq!(now.get("name").and_then(Loose::text), Some("Hatless"));
     assert_eq!(numbers(&now, "at"), [1.0, 2.0, 3.0]);
     assert!((numbers(&now, "turn")[1] - 90.0).abs() < 1e-3, "{now}");
+
+    // Only one light shines like the sun.
+    assert!(screen.session().editor.level().world.sun.is_some());
+    let light = r#"{ "light": { "kind": "directional" } }"#;
+    let light = done(&mut screen, "object.create", light);
+    let id = light.get("id").and_then(Loose::number).unwrap();
+    let said = problems(&mut screen);
+    let end = format!("the level has a sun and only one is drawn: {id}");
+    assert!(said.len() == 1 && said[0].ends_with(&end), "{said:?}");
 }
 
 #[test]

@@ -288,6 +288,29 @@ fn an_agent_sees_what_it_made() {
     let (failed, _, small) = talk.call("look", r#"{"whole": true, "width": 320, "height": 200}"#);
     assert!(!failed && small[0].len() < camp.len());
 
+    // A model that is made again looks like that at once.
+    let near = r#"{"from": [205, 3, 6], "at": [200, 1.5, 0], "width": 320, "height": 200}"#;
+    let make = |form: &str| {
+        let parts = format!(r#"[{{"form": "{form}", "size": [2, 2, 2], "at": [0, 1, 0]}}]"#);
+        let inputs = format!(r#"{{"path": "models/thing", "replace": true, "parts": {parts}}}"#);
+        format!(r#"{{"command": "model.make", "inputs": {inputs}}}"#)
+    };
+    talk.works("run", &make("box"));
+    let thing = r#"{"command": "object.create", "inputs": {"name": "Thing", "at": [200, 0, 0],
+        "model": {"file": "models/thing.glb"}}}"#;
+    talk.works("run", thing);
+    let (_, _, before) = talk.call("look", near);
+    talk.works("run", &make("cylinder"));
+    let (_, _, after) = talk.call("look", near);
+    assert_ne!(before, after);
+    // One thing that cannot be shown is said, and the rest shows.
+    let light = r#"{"command": "object.create", "inputs": {"light": {"kind": "directional"}}}"#;
+    talk.works("run", light);
+    let (failed, words, pictures) = talk.call("look", near);
+    assert!(!failed && pictures.len() == 1, "{words}");
+    assert!(words.contains("only one directional light"), "{words}");
+    talk.works("run", r#"{"command": "level.undo"}"#);
+
     if let Some(to) = std::env::var_os("STUDIO_PICTURES") {
         std::fs::create_dir_all(&to).unwrap();
         for (name, look) in [

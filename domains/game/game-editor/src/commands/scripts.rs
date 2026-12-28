@@ -460,7 +460,7 @@ fn ready(session: &mut Session, asks: &mut Asks, until: Instant) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(1));
-        session.update();
+        session.read_on();
     }
     true
 }

@@ -36,6 +36,8 @@ pub struct Headless {
     ctx: Context,
     /// Made for the first picture. Without one no graphics card is touched.
     pictures: Option<Pictures>,
+    /// What the picture that is being made cannot show.
+    said: Vec<String>,
     time: f64,
     /// The level is a new one, in which nothing has been done yet after this step.
     empty: Option<u64>,
@@ -112,6 +114,7 @@ impl Headless {
             screen,
             ctx,
             pictures: None,
+            said: Vec::new(),
             time: 0.0,
         })
     }
@@ -207,6 +210,7 @@ impl Headless {
         self.join();
         let done = self.follow().and_then(|()| {
             let session = self.screen.session_mut();
+            session.files_changed();
             session.read_all();
             let project = session.to_play()?;
             rehearse_for(Source::Open(&project), instructions, &mut watched)
@@ -233,6 +237,7 @@ impl Headless {
 
     /// The view of the level as a picture, and why it is less than it should be.
     pub fn picture(&mut self, size: [u32; 2]) -> Result<(Image, Option<String>), String> {
+        self.said.clear();
         let mut problem = None;
         if self.pictures.is_none() {
             let card = GpuOutput::without_window()
@@ -249,6 +254,8 @@ impl Headless {
         }
         self.join();
         self.follow()?;
+        // Whoever asks for a picture may have changed files in ways of their own.
+        self.screen.session_mut().files_changed();
         if !self.screen.session_mut().read_all() {
             problem = Some("Some files of the level are still being read.".to_owned());
         }
@@ -262,7 +269,9 @@ impl Headless {
                 if late && waits {
                     problem = Some("The picture is not finished yet; look again.".to_owned());
                 }
-                return Ok((image, problem));
+                let said = std::mem::take(&mut self.said);
+                let all: Vec<_> = problem.into_iter().chain(said).collect();
+                return Ok((image, (!all.is_empty()).then(|| all.join("\n"))));
             }
             if waits {
                 std::thread::sleep(Duration::from_millis(5));
@@ -286,6 +295,7 @@ impl Headless {
             screen,
             ctx,
             pictures,
+            said,
             ..
         } = self;
         let mut failed = None;
@@ -301,9 +311,12 @@ impl Headless {
                 if let Err(error) = stage.draw(output, screen, out.picture) {
                     failed = Some(error);
                 }
-                failed = failed
-                    .take()
-                    .or_else(|| stage.take_problems().into_iter().next());
+                // One thing that cannot be shown is no reason to show nothing.
+                for problem in stage.take_problems() {
+                    if !said.contains(&problem) {
+                        said.push(problem);
+                    }
+                }
                 waits |= stage.is_sharpening();
             }
         });

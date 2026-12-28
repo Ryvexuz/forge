@@ -24,6 +24,7 @@ impl LevelScreen {
     pub(crate) fn files_changed(&mut self) {
         let ctx = self.ctx.clone();
         self.files.rescan(&ctx, self.session.root());
+        self.session.files_changed();
     }
 
     /// Writes the game into a new folder in this one, while the person goes on. This is the answer

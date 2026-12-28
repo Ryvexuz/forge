@@ -54,6 +54,8 @@ pub struct Session {
     others: Others,
     laid: laid::Laid,
     rehearsing: moment::Rehearsing,
+    /// Something was read since [`Self::update`] was last asked, while a command waited for it.
+    news: bool,
     /// Whether commands wait for files.
     pub(crate) patient: bool,
     /// Whether a script of [`crate::commands`] runs.
@@ -199,6 +201,7 @@ impl Session {
             others: Others::default(),
             laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
+            news: false,
             patient: true,
             scripting: false,
             recorder: None,
@@ -218,6 +221,12 @@ impl Session {
     /// Call this once for each frame. It never waits for a file. `true` if
     /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
+        self.read_on();
+        std::mem::take(&mut self.news)
+    }
+
+    /// The same for commands that wait for files. Whoever draws the level still hears of the change.
+    pub(crate) fn read_on(&mut self) {
         let moment = self.editor.moment();
         let moved = self.laid.moment != Some(moment);
         if moved {
@@ -262,7 +271,7 @@ impl Session {
         if changed {
             self.forget_rehearsed();
         }
-        changed
+        self.news |= changed;
     }
 
     /// The paths of the level that put something into it, with what is known of their files.
@@ -296,6 +305,17 @@ impl Session {
     /// How many models are still being read.
     pub fn loading(&self) -> usize {
         self.files.loading()
+    }
+
+    /// Files of the project were changed just now. Without this it takes up to half a second until
+    /// the session notices.
+    pub fn files_changed(&mut self) {
+        self.files.look_again();
+    }
+
+    /// Whether files may have changed that the session did not look at yet.
+    pub(crate) fn unseen(&self) -> bool {
+        self.files.unseen()
     }
 
     /// Begins to read a model of the project that is not in the level yet, so that nobody has to
