@@ -107,6 +107,8 @@ pub(super) struct Layouts {
     pub blur: wgpu::BindGroupLayout,
     pub resolve: [wgpu::BindGroupLayout; 2],
     pub bloom: wgpu::BindGroupLayout,
+    /// For the first of its pictures.
+    pub glare: wgpu::BindGroupLayout,
     pub present: wgpu::BindGroupLayout,
     /// The material of a model part, and as much of it as a depth pass needs.
     pub finish: wgpu::BindGroupLayout,
@@ -279,6 +281,7 @@ impl Layouts {
             blur: layout("blur", &[image(D2)]),
             resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
             bloom: layout("bloom", &[image(D2), filtering]),
+            glare: layout("glare", &[image(D2), filtering, uniform, storage]),
             present: layout(
                 "present",
                 &[
@@ -494,7 +497,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 40] = [
+pub(super) const SHADERS: [(&str, &str); 41] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -752,6 +755,16 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
         ),
     ),
     ("bloom", wgsl!("fullscreen.wgsl", "bloom.wgsl")),
+    (
+        "glare",
+        wgsl!(
+            "globals.wgsl",
+            "fullscreen.wgsl",
+            "bloom.wgsl",
+            "glare.wgsl",
+            "light_scale.wgsl"
+        ),
+    ),
     (
         "present",
         wgsl!(
@@ -1070,6 +1083,7 @@ impl Pipelines {
             blur,
             resolve,
             bloom,
+            glare,
             present,
             kept,
         ] = [
@@ -1081,6 +1095,7 @@ impl Pipelines {
             "blur",
             "resolve",
             "bloom",
+            "glare",
             "present",
             "sun kept",
         ]
@@ -1357,9 +1372,9 @@ impl Pipelines {
             ),
             bright: full(
                 "bloom bright",
-                &layouts.bloom,
-                &bloom,
-                "fs_bright",
+                &layouts.glare,
+                &glare,
+                "fs_glare",
                 light,
                 None,
             ),

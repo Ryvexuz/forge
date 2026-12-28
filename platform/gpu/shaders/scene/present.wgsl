@@ -43,10 +43,12 @@ fn film(light: vec3<f32>) -> vec3<f32> {
 const TOE: f32 = 0.025;
 
 // Middle grey stays, the dark gets darker as on film, and from half of what a screen can show on all light
-// bends towards white. Both parts have the same height and slope where they meet.
+// bends towards white, which it comes close to six stops above middle grey. Both parts have the same height and
+// slope where they meet.
 fn shoulder(x: vec3<f32>) -> vec3<f32> {
     let low = (1.0 + TOE / 0.18) * x * x / (x + TOE);
-    let bent = 1.0 - 0.457672 * exp(2.483 * (0.5 - x));
+    let over = 1.0 + 1.65533 * max(x - 0.5, vec3<f32>(0.0));
+    let bent = 1.0 - 0.457672 / (over * sqrt(over));
     return select(low, bent, x > vec3<f32>(0.5));
 }
 
@@ -57,9 +59,14 @@ fn natural(light: vec3<f32>) -> vec3<f32> {
     let dim = shoulder(vec3<f32>(whole)).x;
     var kept = light * (dim / max(whole, 1e-6));
     let peak = max(kept.r, max(kept.g, kept.b));
-    if (peak > 1.0) {
-        kept = dim + (kept - dim) * ((1.0 - dim) / (peak - dim));
-    }
+    // A strong colour that would get brighter than the screen gets darker instead, and all the paler the more light
+    // there is. Red cloth in the light of a lamp stays red, and the lamp itself is white with a rim in its colour.
+    let most = max(light.r, max(light.g, light.b));
+    let grey = min(light.r, min(light.g, light.b)) / max(most, 1e-6);
+    let held = select(peak, 1.0 - 0.09 / (max(peak, 0.7) - 0.4), peak > 0.7);
+    let high = mix(held, min(peak, 1.0), grey);
+    kept = kept * (high / max(peak, 1e-6));
+    kept = mix(vec3<f32>(max(dim, high)), kept, 1.0 / (1.0 + 0.06 * max(most - 1.0, 0.0)));
     return mix(shoulder(light), kept, 0.5);
 }
 

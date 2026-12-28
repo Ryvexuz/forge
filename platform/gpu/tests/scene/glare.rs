@@ -2,8 +2,8 @@
 use super::*;
 
 /// The light that Khronos PBR Neutral shows as this pixel, as long as none of it is bright.
-fn light_of(pixel: [u8; 4]) -> Vec3 {
-    let [r, g, b, _] = pixel.map(|v| {
+fn light_of(pixel: [u8; 3]) -> Vec3 {
+    let [r, g, b] = pixel.map(|v| {
         let v = f32::from(v) / 255.0;
         if v <= 0.04045 {
             v / 12.92
@@ -116,4 +116,24 @@ fn glare_has_the_colour_of_its_lamp_and_no_rim() {
         }
         before = Some(r);
     }
+}
+
+#[test]
+fn glare_is_the_same_by_night_and_by_day() {
+    let _gpu = serial();
+    // A lamp far too bright for the screen, and the same with 32 times the light at a 32nd of the exposure.
+    let color = [60.0, 20.0, 4.0];
+    let [night, day] = [1.0, 32.0].map(|by: f32| lamp(color.map(|c| c * by), 0.05, 4.0 / by, 256));
+    let gap = night
+        .rgba
+        .iter()
+        .zip(&day.rgba)
+        .map(|(a, b)| a.abs_diff(*b));
+    let most = gap.max().expect("a picture");
+    println!("{most} of 255 apart");
+    assert!(most <= 2, "{most}");
+    // Three times as far from the middle as the lamp reaches, all around it can still be seen.
+    let [r, g, b] = night.pixel(128 + 15, 128);
+    println!("beside the lamp {r} {g} {b}");
+    assert!(r < 150, "{r}");
 }

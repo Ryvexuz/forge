@@ -3064,7 +3064,18 @@ impl SceneRenderer {
                     self.eyes.state.as_entire_binding(),
                 ],
             ),
-            bright_from: finished.iter().map(glows).collect(),
+            bright_from: finished
+                .iter()
+                .map(|from| {
+                    let what = [
+                        TextureView(from),
+                        Sampler(&self.clamped),
+                        globals.clone(),
+                        self.eyes.state.as_entire_binding(),
+                    ];
+                    bind(device, "glare", &l.glare, &what)
+                })
+                .collect(),
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()

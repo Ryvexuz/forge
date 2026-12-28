@@ -21,23 +21,6 @@ fn fs_halve(in: Quad) -> @location(0) vec4<f32> {
     return textureSampleLevel(source, linear_clamp, in.uv, 0.0);
 }
 
-// Glare is a share of all light, so nothing is taken away from the dim parts here. What is far brighter than all
-// else counts as less, and keeps its colour.
-@fragment
-fn fs_bright(in: Quad) -> @location(0) vec4<f32> {
-    // Where pictures add up the source is up to four times as wide, and four taps have most of it.
-    let wide = fwidth(in.uv);
-    let far = wide * vec2<f32>(textureDimensions(source)) > vec2<f32>(2.5);
-    var c = vec3<f32>(0.0);
-    if (all(far)) {
-        let t = 0.25 * wide;
-        c = 0.25 * (tap(in.uv - t) + tap(in.uv + t) + tap(in.uv + vec2<f32>(t.x, -t.y)) + tap(in.uv + vec2<f32>(-t.x, t.y)));
-    } else {
-        c = shrink(in.uv);
-    }
-    return vec4<f32>(c * min(12.0 / max(max(c.r, max(c.g, c.b)), 1e-3), 1.0), 1.0);
-}
-
 @fragment
 fn fs_shrink(in: Quad) -> @location(0) vec4<f32> {
     return vec4<f32>(shrink(in.uv), 1.0);
