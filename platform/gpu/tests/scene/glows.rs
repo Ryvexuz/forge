@@ -1,7 +1,8 @@
 //! Small things that glow light what is around them.
 use super::bounce::light_of;
+use super::models::{File, HERE, at};
 use super::*;
-use gpu::scene::Panel;
+use gpu::scene::{Panel, Placed};
 
 /// What a floor sends back from beside a bar that glows with a radiance of one, by adding up its side
 /// and its ends as seen from there.
@@ -189,4 +190,209 @@ fn light_from_far_behind_a_low_step_has_no_holes() {
     }
     println!("{holes} pixels are holes");
     assert!(holes < 5, "{holes}");
+}
+
+/// Bars that glow, in one file with these middles.
+fn bars(middles: &[Vec3]) -> File {
+    let one = Mesh::cuboid([0.6, 0.1, 0.1]);
+    let mut all = Mesh::default();
+    for middle in middles {
+        let first = all.vertices.len() as u32;
+        all.indices.extend(one.indices.iter().map(|i| first + i));
+        all.vertices.extend(one.vertices.iter().map(|v| Vertex {
+            position: std::array::from_fn(|k| v.position[k] + middle[k]),
+            ..*v
+        }));
+    }
+    let glow = r#"{"pbrMetallicRoughness":{"baseColorFactor":[0,0,0,1]},"emissiveFactor":[1,0.8,0.5],
+        "extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":3}}}"#;
+    File::new(&all, glow)
+}
+
+#[test]
+fn a_street_in_one_model_is_lit_like_one_in_many() {
+    let _gpu = serial();
+    let middles: Vec<Vec3> = (0..24).map(|i| [8.0 * i as f32, 0.1, 0.0]).collect();
+    let mut scene = capture(&World {
+        meshes: vec![plane(400.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let renderer = scene.renderer_mut();
+    let street = renderer.add_model(&bars(&middles).read()).unwrap();
+    let single = renderer.add_model(&bars(&[[0.0; 3]]).read()).unwrap();
+    let street = [Placed::new(street, HERE)];
+    let singles: Vec<Placed> = (middles.iter())
+        .map(|middle| Placed::new(single, at(*middle)))
+        .collect();
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    for i in [0, 11, 23] {
+        let mut picture = |models: &[Placed]| {
+            let camera = overhead(middles[i][0], 0.0, 2.0);
+            let frame = Frame {
+                models,
+                ..Frame::new(camera, env)
+            };
+            for _ in 0..60 {
+                scene.capture(&frame, 64, 64).expect("render");
+            }
+            scene.capture(&frame, 128, 128).expect("render")
+        };
+        let [one, many] = [picture(&street), picture(&singles)];
+        // Beside the bar and further away.
+        for y in [84, 100, 120] {
+            let [a, b] = [&one, &many].map(|image| light_of(f32::from(image.pixel(64, y)[1])));
+            println!("bar {i}, row {y}: {a:.4} in one model and {b:.4} in many");
+            assert!(b > 0.005 && (a / b - 1.0).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn a_model_of_which_a_part_can_move_is_lit_all_the_same() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(50.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    // The second bar of the file sways, as a lantern does in the wind.
+    let mut file = bars(&[[0.0, 0.1, 0.0]]);
+    let times = file.floats([[0.0], [1.0]].into_iter());
+    let places = file.floats([[4.0, 0.0, 0.0], [4.2, 0.0, 0.0]].into_iter());
+    file.place = r#","children":[1]},{"mesh":0,"translation":[4,0,0]"#.into();
+    file.more = format!(
+        r#","animations":[{{"channels":[{{"sampler":0,"target":{{"node":1,"path":"translation"}}}}],
+        "samplers":[{{"input":{times},"output":{places}}}]}}]"#
+    );
+    let renderer = scene.renderer_mut();
+    let model = file.read();
+    assert_eq!(model.joints(), 1);
+    let whole = renderer.add_model(&model).unwrap();
+    let single = renderer
+        .add_model(&bars(&[[0.0, 0.1, 0.0]]).read())
+        .unwrap();
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    // At rest, and with the second bar half a metre further on.
+    let moved = [at([4.5, 0.0, 0.0])];
+    for (joints, second) in [(&[][..], 4.0), (&moved[..], 4.5)] {
+        let mut picture = |models: &[Placed], x: f32| {
+            let frame = Frame {
+                models,
+                ..Frame::new(overhead(x, 0.0, 2.0), env)
+            };
+            for _ in 0..60 {
+                scene.capture(&frame, 64, 64).expect("render");
+            }
+            let image = scene.capture(&frame, 128, 128).expect("render");
+            light_of(f32::from(image.pixel(64, 100)[1]))
+        };
+        let one = Placed {
+            joints,
+            ..Placed::new(whole, HERE)
+        };
+        let two = [0.0, second].map(|x| Placed::new(single, at([x, 0.0, 0.0])));
+        for x in [0.0, second] {
+            let [a, b] = [picture(&[one], x), picture(&two, x)];
+            println!("beside {x}: {a:.4} in one model and {b:.4} in two");
+            assert!(b > 0.005 && (a / b - 1.0).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn balls_and_blocks_that_glow_light_the_floor_below() {
+    let _gpu = serial();
+    // A ball sends as much to a place as a disc of its size that faces it. A block sends as much on the whole as
+    // a ball with the same surface.
+    let (radius, half, high) = (0.12_f32, 0.08_f32, 0.6_f32);
+    let alike = (6.0 * half * half / PI).sqrt();
+    for (mesh, radius) in [
+        (Mesh::sphere(radius, 12), radius),
+        (Mesh::cuboid([half; 3]), alike),
+    ] {
+        let mut scene = capture(&World {
+            meshes: vec![plane(20.0), mesh],
+            materials: vec![grey(0.5, 1.0), glowing(6.0)],
+            instances: vec![
+                Instance::at(0, 0, [0.0; 3]),
+                Instance::at(1, 1, [0.0, high, 0.0]),
+            ],
+            ..World::default()
+        });
+        let mut env = dark();
+        env.bounce = 1.0;
+        env.sky.ground = [0.0; 3];
+        let frame = Frame::new(overhead(0.0, 0.0, 3.0), env);
+        let image = scene.capture(&frame, 256, 256).expect("render");
+        for column in [168, 188, 208] {
+            let light = light_of(mean(&image, column..column + 2, 127..129)[1]);
+            // The picture shows 1.5 metres each way.
+            let away = (column as f32 + 1.0 - 128.0) / 128.0 * 1.5;
+            let long = away.hypot(high);
+            let exact = 0.5 * 6.0 * (radius / long).powi(2) * high / long;
+            println!("{away:.2} away: {light:.4}, {exact:.4} would be right");
+            assert!((light / exact - 1.0).abs() < 0.2);
+        }
+    }
+}
+
+#[test]
+fn window_bars_in_the_light_of_a_lantern_look_as_they_do_up_close() {
+    let _gpu = serial();
+    // Bars right in front of a wall, and something that glows close to them. Light falls on each side of a bar in
+    // another way.
+    let mut instances = vec![
+        Instance::at(0, 0, [0.0; 3]),
+        Instance::at(1, 0, [0.0, 2.0, 6.0]),
+        Instance::at(3, 1, [0.4, 1.0, 5.3]),
+    ];
+    for i in -14..=14 {
+        let (along, wide) = (0.17 * i as f32, 0.04);
+        let bar = |at, half| Instance::at(2, 0, at).scaled(half);
+        instances.push(bar([along, 1.0, 5.85], [wide, 1.5, 0.05]));
+        instances.push(bar([0.0, 1.0 + along, 5.85], [3.0, wide, 0.05]));
+    }
+    let mut scene = capture(&World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::cuboid([6.0, 2.0, 0.1]),
+            Mesh::cuboid([1.0; 3]),
+            Mesh::cuboid([0.6, 0.1, 0.1]),
+        ],
+        materials: vec![grey(0.5, 1.0), glowing(6.0)],
+        instances,
+        ..World::default()
+    });
+    let mut env = dark();
+    env.bounce = 1.0;
+    env.sky.ground = [0.0; 3];
+    let camera = Camera::look_at([-0.6, 1.4, 0.0], [0.2, 0.7, 6.0], 0.5);
+    let frame = Frame::new(camera, env);
+    let (width, height) = (320, 180);
+    for _ in 0..60 {
+        scene.capture(&frame, 64, 36).expect("render");
+    }
+    let image = scene.capture(&frame, width, height).expect("render");
+    let fine = scene
+        .capture(&frame, 4 * width, 4 * height)
+        .expect("render");
+    let (mut far, mut sum) = (0, 0.0);
+    for (x, y) in (0..height).flat_map(|y| (0..width).map(move |x| (x, y))) {
+        let right = mean(&fine, 4 * x..4 * x + 4, 4 * y..4 * y + 4)[1];
+        let off = (f32::from(image.pixel(x, y)[1]) - right).abs();
+        far += usize::from(off > 40.0);
+        sum += off;
+    }
+    let off = sum / (width * height) as f32;
+    println!("{far} pixels are far off, and all by {off:.2} on average");
+    // One look at a time for four pixels leaves some. Where a bar 10 centimetres in front of the wall counts as the
+    // same surface there are 2,200, and 2,700 where one of the four around is taken as it is.
+    assert!(far < 1100, "{far} pixels are far off");
 }

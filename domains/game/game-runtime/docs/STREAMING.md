@@ -244,9 +244,9 @@ Unity [Grass](https://docs.unity3d.com/Manual/terrain-Grass.html),
 Godot [MultiMeshInstance3D](https://docs.godotengine.org/en/stable/tutorials/3d/using_multi_mesh_instance.html).
 How Unreal's materials move leaves is from general knowledge.
 
-The example [wood](../examples/wood/README.md) has eight kinds on 512 by 512 metres. On an AMD 740M, the small
-graphics unit in a processor, a picture of 1920 by 1080 with four samples takes 32 ms: 13 for the lit surfaces, 9 for
-depth, 8 for shadows of the sun. The resolution control brings that down to what the player allows.
+The example [wood](../examples/wood/README.md) has twelve kinds on 512 by 512 metres. On an AMD 740M, the small
+graphics unit in a processor, a picture of 1920 by 1080 with four samples takes 41 to 46 ms at `high`, measured with
+other programs running. The resolution control brings that down to what the player allows.
 
 The navigation surfaces of walkers come and go with what is loaded, see
 [WORLD](WORLD.md#walking).

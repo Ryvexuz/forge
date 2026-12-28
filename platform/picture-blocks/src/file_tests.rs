@@ -190,8 +190,8 @@ fn blocks_that_are_ready_stay_as_they_are() {
 fn zstd_is_undone_to_the_length_that_the_picture_needs() {
     // What the sample holds without zstd shows the same.
     let first = open(UASTC).unwrap();
-    let levels: Vec<_> = (0..first.levels)
-        .map(|level| first.plain(level).unwrap().into_owned())
+    let levels: Vec<_> = (0..first.count())
+        .map(|level| first.plain(UASTC, level).unwrap().into_owned())
         .map(|bytes| (bytes.clone(), bytes.len()))
         .collect();
     let mut plain = file(0, [32, 32], 0, &levels);

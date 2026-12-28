@@ -18,8 +18,8 @@ asset camera script "scripts/camera.luau"
   bytes 319
 
 asset floor_model model "models/floor.glb"
-  sha256 ba52fc499ad3ff4e935d7d72da089a7b9d1bbb276adfcfebd08934054981c405
-  bytes 249520
+  sha256 1f8cc090da696b305b73dd1d2d918517929d2507f0342c7a23cf9d46d699efa1
+  bytes 180160
 
 asset player script "scripts/player.luau"
   sha256 c357e98a643c51c0de98838ff2df3e9d7d65f153925a98cec208ce210d20175e

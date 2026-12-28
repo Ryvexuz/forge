@@ -7,8 +7,10 @@
 use crate::pack::{Kind, smaller};
 use crate::read::{Blocks, Layout, Stored, ktx2_layout};
 use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
+use foundation::file_bytes::FileBytes;
 use std::borrow::Cow;
 use std::io::Read;
+use std::ops::Range;
 use std::sync::Arc;
 
 const MARK: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
@@ -30,13 +32,15 @@ enum Inside {
     Ready(Layout),
 }
 
-/// A KTX2 file with one picture.
+/// A KTX2 file with one picture. Its bytes stay where they are: if that is on the disk, they are read
+/// each time that somebody wants something of it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct File {
-    bytes: Arc<[u8]>,
+    bytes: FileBytes,
     width: u32,
     height: u32,
-    levels: u32,
+    /// Where each level is in the file.
+    levels: Vec<Range<usize>>,
     inside: Inside,
     /// Whether each level is compressed once more, with zstd.
     zstd: bool,
@@ -55,7 +59,7 @@ impl std::fmt::Debug for File {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("File")
             .field("size", &[self.width, self.height])
-            .field("levels", &self.levels)
+            .field("levels", &self.levels.len())
             .field("inside", &self.inside)
             .finish_non_exhaustive()
     }
@@ -75,6 +79,19 @@ fn long(bytes: &[u8], at: usize) -> Result<usize, String> {
         .ok_or_else(|| DAMAGED.to_owned())
 }
 
+fn held(file: &FileBytes) -> Result<Arc<Vec<u8>>, String> {
+    file.read().map_err(|e| format!("cannot be read: {e}"))
+}
+
+/// Where a level is in a file, and its length without zstd as the file says.
+fn place(bytes: &[u8], level: u32) -> Result<(Range<usize>, usize), String> {
+    let entry = LEVELS + level as usize * ENTRY;
+    let [start, length, whole] = [0, 8, 16].map(|at| long(bytes, entry + at));
+    let start = start?;
+    let end = start.checked_add(length?).ok_or(DAMAGED)?;
+    Ok((start..end, whole?))
+}
+
 impl File {
     #[must_use]
     pub fn is_one(bytes: &[u8]) -> bool {
@@ -82,8 +99,9 @@ impl File {
     }
 
     /// Looks at what the file says about itself. Its pixels are not read yet.
-    pub fn open(bytes: impl Into<Arc<[u8]>>) -> Result<Self, String> {
-        let bytes = bytes.into();
+    pub fn open(file: impl Into<FileBytes>) -> Result<Self, String> {
+        let file = file.into();
+        let bytes = held(&file)?;
         if !Self::is_one(&bytes) {
             return Err("is not a KTX2 file".to_owned());
         }
@@ -115,17 +133,17 @@ impl File {
         if scheme > 2 || (scheme == 1 && inside != Inside::Etc1s) {
             return Err("is compressed in an unknown way".to_owned());
         }
-        let out = Self {
+        let mut out = Self {
             width,
             height,
-            levels,
+            levels: Vec::with_capacity(levels as usize),
             inside,
             zstd: scheme == 2,
-            bytes,
+            bytes: file,
         };
         for level in 0..levels {
-            let (range, whole) = out.place(level)?;
-            let held = out.bytes.get(range).ok_or(DAMAGED)?.len();
+            let (range, whole) = place(&bytes, level)?;
+            let held = bytes.get(range.clone()).ok_or(DAMAGED)?.len();
             // What a level takes follows from its size. ETC1S leaves the number out.
             let right = match inside {
                 Inside::Etc1s => true,
@@ -135,9 +153,10 @@ impl File {
             if !right {
                 return Err(DAMAGED.to_owned());
             }
+            out.levels.push(range);
         }
         if let Inside::Etc1s | Inside::Uastc = inside {
-            out.transcoder()?;
+            out.transcoder(&bytes)?;
         }
         Ok(out)
     }
@@ -148,12 +167,16 @@ impl File {
     }
 
     #[must_use]
-    pub fn bytes(&self) -> &[u8] {
+    pub const fn bytes(&self) -> &FileBytes {
         &self.bytes
     }
 
     fn size_of(&self, level: u32) -> (u32, u32) {
         ((self.width >> level).max(1), (self.height >> level).max(1))
+    }
+
+    const fn count(&self) -> u32 {
+        self.levels.len() as u32
     }
 
     /// Bytes of a level without zstd.
@@ -166,17 +189,8 @@ impl File {
         layout.bytes(width as usize, height as usize)
     }
 
-    /// Where a level is in the file, and its length without zstd as the file says.
-    fn place(&self, level: u32) -> Result<(std::ops::Range<usize>, usize), String> {
-        let entry = LEVELS + level as usize * ENTRY;
-        let [start, length, whole] = [0, 8, 16].map(|at| long(&self.bytes, entry + at));
-        let start = start?;
-        let end = start.checked_add(length?).ok_or(DAMAGED)?;
-        Ok((start..end, whole?))
-    }
-
-    fn transcoder(&self) -> Result<Transcoder<'_>, String> {
-        let out = Transcoder::new(&self.bytes).map_err(|e| format!("{DAMAGED}: {e:?}"))?;
+    fn transcoder<'a>(&self, bytes: &'a [u8]) -> Result<Transcoder<'a>, String> {
+        let out = Transcoder::new(bytes).map_err(|e| format!("{DAMAGED}: {e:?}"))?;
         let right = match out.source_format() {
             SourceFormat::Etc1s => self.inside == Inside::Etc1s,
             SourceFormat::UastcLdr => self.inside == Inside::Uastc,
@@ -189,9 +203,9 @@ impl File {
     }
 
     /// A level as it was before zstd.
-    fn plain(&self, level: u32) -> Result<Cow<'_, [u8]>, String> {
-        let (range, _) = self.place(level)?;
-        let held = self.bytes.get(range).ok_or(DAMAGED)?;
+    fn plain<'a>(&self, bytes: &'a [u8], level: u32) -> Result<Cow<'a, [u8]>, String> {
+        let range = self.levels[level as usize].clone();
+        let held = bytes.get(range).ok_or(DAMAGED)?;
         if !self.zstd {
             return Ok(Cow::Borrowed(held));
         }
@@ -209,7 +223,7 @@ impl File {
             let (width, height) = self.size_of(*level);
             width.max(height) <= most
         };
-        (0..self.levels).find(small).unwrap_or(self.levels - 1)
+        (0..self.count()).find(small).unwrap_or(self.count() - 1)
     }
 
     /// Whether its blocks are good enough for numbers that have nothing to do with each other, such as
@@ -226,7 +240,7 @@ impl File {
     pub fn ready(&self, most: u32) -> Result<Option<Ready>, String> {
         let first = self.first(most);
         let (width, height) = self.size_of(first);
-        let whole = self.levels == self.width.max(self.height).ilog2() + 1;
+        let whole = self.count() == self.width.max(self.height).ilog2() + 1;
         let fits = width.max(height) <= most && width % 4 == 0 && height % 4 == 0;
         if !whole || !fits {
             return Ok(None);
@@ -240,12 +254,14 @@ impl File {
             Inside::Ready(Layout::Blocks(blocks)) => blocks,
             Inside::Ready(_) => return Ok(None),
         };
+        let bytes = held(&self.bytes)?;
         let levels = if let Inside::Ready(_) = self.inside {
-            let all = (first..self.levels).map(|level| Ok(self.plain(level)?.into_owned()));
+            let all =
+                (first..self.count()).map(|level| Ok(self.plain(&bytes, level)?.into_owned()));
             all.collect::<Result<_, String>>()?
         } else {
-            let from = self.transcoder()?;
-            let all = (first..self.levels).map(|level| {
+            let from = self.transcoder(&bytes)?;
+            let all = (first..self.count()).map(|level| {
                 let made = from.transcode(level, TargetFormat::Bc7Rgba, DecodeFlags::NONE);
                 made.map_err(|e| format!("{DAMAGED}: {e:?}"))
             });
@@ -264,13 +280,16 @@ impl File {
     pub fn pixels(&self, most: u32, kind: Kind) -> Result<(u32, u32, Vec<u8>), String> {
         let level = self.first(most);
         let (width, height) = self.size_of(level);
+        let bytes = held(&self.bytes)?;
         let rgba = match self.inside {
             Inside::Uastc | Inside::Etc1s => {
-                let from = self.transcoder()?;
+                let from = self.transcoder(&bytes)?;
                 let made = from.transcode(level, TargetFormat::Rgba32, DecodeFlags::NONE);
                 made.map_err(|e| format!("{DAMAGED}: {e:?}"))?
             }
-            Inside::Ready(layout) => bytes_of(&self.plain(level)?, layout, (width, height))?,
+            Inside::Ready(layout) => {
+                bytes_of(&self.plain(&bytes, level)?, layout, (width, height))?
+            }
         };
         if let Some(less) = smaller((width, height), &rgba, most, kind) {
             return Ok(less);

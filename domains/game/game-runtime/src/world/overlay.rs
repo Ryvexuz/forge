@@ -61,7 +61,8 @@ impl Overlay {
                 Some(Shown::Failed) => return None,
                 Some(Shown::Loading(task)) => task.poll()?.and_then(|read| read),
                 None => match world.level.textures.get(name) {
-                    Some(file) => Picture::from_file(file),
+                    Some(file) => (file.read().map_err(|e| e.to_string()))
+                        .and_then(|bytes| Picture::from_file(&bytes)),
                     None => {
                         let (files, name) = (world.files.clone(), name.clone());
                         let level = world.level.document.clone();

@@ -3,7 +3,7 @@
 @group(1) @binding(0) var distances: texture_2d<f32>;
 // Light on a surface that faces no way in particular, and how much of it probes know.
 @group(1) @binding(1) var light_out: texture_storage_2d<rgba16float, write>;
-// How much more or less a surface gets for facing each axis, as a share. In w how far away it is.
+// How much more or less a surface gets for facing each axis, as a share. In w how far away it is, see `away`.
 @group(1) @binding(2) var lean_out: texture_storage_2d<rgba16float, write>;
 
 const FURTHEST: f32 = 60000.0;
@@ -106,11 +106,11 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     let glows = from_glows(p.xyz, face);
     var away = p.w;
     // The edge of a low step can be thinner than a pixel here and face any way, and the light of small things
-    // often comes in low. What it says is of no use to the pixels next to it.
+    // often comes in low. What it says is of little use to the pixels next to it, and a distance below zero says so.
     let torn = min(off_line(pixel, vec2<i32>(1, 0), limit), off_line(pixel, vec2<i32>(-1, 0), limit))
         + min(off_line(pixel, vec2<i32>(0, 1), limit), off_line(pixel, vec2<i32>(0, -1), limit));
     if (torn * p.w * p.w > 0.002 + 0.0004 * p.w && glows.most > 0.1 * brightness(light.rgb) + 0.001) {
-        away = -FURTHEST;
+        away = -p.w;
     }
     if (glows.light.r + glows.light.g + glows.light.b > 0.0) {
         // Where probes know little, `surrounding_near` takes that much less of it.

@@ -332,7 +332,8 @@ impl Trial {
         let Some(model) = &self.model else {
             return;
         };
-        let corners = model.solid.vertices().iter();
+        let solid = model.solid.triangles();
+        let corners = solid.vertices.iter();
         let all = corners.map(|at| DVec3::new(at.x.into(), at.y.into(), at.z.into()));
         let all = all.fold(foundation::aabb::DAabb3::EMPTY, |all, at| {
             all.expand_point(at)

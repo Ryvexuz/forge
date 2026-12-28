@@ -76,8 +76,11 @@ pub fn export(app: &mut App, path: &Path) -> Result<Vec<u8>, String> {
         .and_then(|i| doc.materials[i].base_color_texture)
         .ok_or("missing hero base color")?;
     let image = &doc.images[doc.textures[texture.index].ok_or("missing base color image")?];
-    let png =
-        decode_png_raw(&image.data, &DecodeLimits::standard_4k()).map_err(|e| e.to_string())?;
+    let png = decode_png_raw(
+        &image.data.read().map_err(|e| e.to_string())?,
+        &DecodeLimits::standard_4k(),
+    )
+    .map_err(|e| e.to_string())?;
     if (png.width, png.height, png.bit_depth, png.color_type) != (64, 64, 8, PngColorType::Rgba) {
         return Err("expected a 64 × 64 RGBA8 base color".into());
     }

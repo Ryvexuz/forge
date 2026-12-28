@@ -8,7 +8,7 @@
 mod shape;
 mod tree;
 
-pub(super) use shape::{Shape, mean, whole};
+pub(super) use shape::{Body, Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
 use super::pipelines::{HDR, Sampling, layout, source};
@@ -77,6 +77,8 @@ struct Thing {
 pub(super) struct Placed<'a> {
     pub shape: &'a Arc<Shape>,
     pub transform: Rows,
+    /// Where the lamps for what glows on it are, if it moves a little.
+    pub lamps: Option<Rows>,
     pub tint: Vec3,
     pub glow: Vec3,
 }
@@ -100,6 +102,8 @@ pub(super) struct Setting<'a> {
 pub(super) struct Rule {
     pub grids: [[f32; 4]; GRIDS],
     pub bounced: [f32; 4],
+    /// How many things light goes through because the card has no room for them.
+    pub left_out: u32,
 }
 
 /// What a probe is known to have.
@@ -939,6 +943,7 @@ impl Works {
             .filter(|(away, ..)| *away < far)
             .collect();
         near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+        let mut left_out = near.len().saturating_sub(THINGS);
         near.truncate(THINGS);
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
@@ -947,6 +952,7 @@ impl Works {
         let mut rows = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
+            left_out += usize::from(kept.is_none());
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
                 continue;
             };
@@ -1063,6 +1069,7 @@ impl Works {
                 [x, y, z, SPACING[i]]
             }),
             bounced: [environment.bounce.max(1e-3), 0.0, 0.0, 0.0],
+            left_out: left_out as u32,
         }
     }
 

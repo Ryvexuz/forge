@@ -2,6 +2,7 @@
 //!
 //! What a thing wears is in `look.rs`, because scripts and cutscenes change that.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
@@ -121,7 +122,7 @@ impl LoadedMaterial {
 /// A picture of a layer of the ground: its file, or what was in one.
 #[derive(Clone, Copy, Debug)]
 pub enum GroundPicture<'a> {
-    File(&'a [u8]),
+    File(&'a FileBytes),
     Read(&'a Arc<scene::PictureFile>),
 }
 

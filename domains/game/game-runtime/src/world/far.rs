@@ -510,7 +510,7 @@ fn color_of(document: &GlbDocument, material: Option<usize>) -> [f32; 4] {
     let image = picture.and_then(|picture| *document.textures.get(picture.index)?);
     let image = image.and_then(|image| document.images.get(image));
     let average = image
-        .and_then(|image| average(&image.data))
+        .and_then(|image| average(&image.data.read().ok()?))
         .unwrap_or([1.0; 3]);
     [r * average[0], g * average[1], b * average[2], 1.0]
 }
@@ -659,7 +659,7 @@ mod tests {
             let low = points.iter().copied().reduce(Vec3::min).unwrap();
             (low, points.iter().copied().reduce(Vec3::max).unwrap())
         };
-        let (low, high) = ends(model.solid.vertices());
+        let (low, high) = ends(&model.solid.triangles().vertices);
         let (far_low, far_high) = ends(&thin_out(&model.document).points);
         assert!((low - far_low).length() < 0.2, "{low:?} {far_low:?}");
         assert!((high - far_high).length() < 0.2, "{high:?} {far_high:?}");
@@ -675,7 +675,7 @@ mod tests {
             radius: 1.0,
         });
         let model = merge(vec![(shape, Transform::IDENTITY)], 0.0).unwrap();
-        let mut document = model.document;
+        let mut document = Arc::unwrap_or_clone(model.document);
         document.meshes[0].primitives = vec![part];
         document
     }

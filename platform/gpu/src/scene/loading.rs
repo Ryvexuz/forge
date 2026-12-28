@@ -512,21 +512,29 @@ impl ModelLoader {
     }
 
     /// Has a picture that is shown as it is compressed in the background. [`Self::improve`] takes it
-    /// from there.
+    /// from there. `again` makes the picture once more, so that nobody has to keep it until then.
     fn compress_later(
         &self,
         store: &Arc<Store>,
         shared: &Arc<Shared>,
-        content: (Kind, Sum),
+        (kind, sum): (Kind, Sum),
         picture: &Picture,
+        again: Option<impl FnOnce() -> Option<Picture> + Send + 'static>,
     ) {
-        let (kind, sum) = content;
-        let (width, height, rgba) = (picture.width, picture.height, picture.rgba.clone());
-        let work = move || {
-            let packed = picture_blocks::pack(width, height, &rgba, kind, Care::Good);
-            Some(packed)
+        let pack = move |picture: &Picture| {
+            let (width, height) = (picture.width, picture.height);
+            picture_blocks::pack(width, height, &picture.rgba, kind, Care::Good)
         };
-        self.better_later(store, shared, sum, bytes_of(width, height, 4), work);
+        match again {
+            Some(again) => {
+                let work = move || again().map(|picture| pack(&picture));
+                self.better_later(store, shared, sum, 0, work);
+            }
+            None => {
+                let (bytes, picture) = (picture.rgba.len(), picture.clone());
+                self.better_later(store, shared, sum, bytes, move || Some(pack(&picture)));
+            }
+        }
     }
 
     /// Has `work` make a compressed picture in the background, which holds on to so many bytes.
@@ -864,7 +872,7 @@ impl ModelLoader {
         } else if size > limits.max_storage_buffer_binding_size {
             cut = None;
         }
-        let traced = super::bounce::Shape::of_model(model, &triangles, &levels).map(Arc::new);
+        let traced = super::bounce::Body::of_model(model, &triangles, &levels).map(Arc::new);
         let read = if cut.is_some() {
             Usage::STORAGE
         } else {
@@ -1045,8 +1053,7 @@ impl ModelLoader {
         };
         let (width, height) = image.file.size();
         let most = most.min(width.max(height));
-        // No picture has a height of zero, so this is never the sum of one.
-        let sum = Sum::of(most, 0, kind, image.file.bytes());
+        let sum = sum_of_file(image, most, kind)?;
         let pixels = exact || !self.reads_blocks();
         let shared = self.share((Content::File(kind, sum, pixels), fits));
         if shared.made.get().is_none() {
@@ -1100,7 +1107,7 @@ impl ModelLoader {
         let shared = self.share((content, fits));
         if shared.made.get().is_none() {
             let pixels = || picture.pixels().map(|whole| whole.within(most, kind));
-            self.fill(&shared, content, pixels)?;
+            self.fill(&shared, content, pixels, picture.later(kind, most))?;
         }
         Ok(shared)
     }
@@ -1145,9 +1152,9 @@ impl ModelLoader {
         };
         let longest = image.file.size().0.max(image.file.size().1);
         let given = || {
-            let whole = || Sum::of(longest, 0, kind, image.file.bytes());
+            let whole = || sum_of_file(image, longest, kind).ok();
             (store.has_given() && longest > most)
-                .then(|| store.given_within(whole(), most))
+                .then(|| store.given_within(whole()?, most))
                 .flatten()
         };
         if let Some(made) = self.first_sizes(store, shared, (kind, sum), 0) {
@@ -1174,7 +1181,7 @@ impl ModelLoader {
                 let packed = picture_blocks::pack(width, height, &rgba, kind, Care::Good);
                 Some(packed)
             };
-            self.better_later(store, shared, sum, image.file.bytes().len(), work);
+            self.better_later(store, shared, sum, image.file.bytes().held(), work);
         }
         let format = format_for(packed.kind);
         let ready = packed.ready().ok_or("is of another kind in the store")?;
@@ -1322,11 +1329,12 @@ impl ModelLoader {
         shared: &'a Arc<Shared>,
         content: Content,
         picture: impl FnOnce() -> Result<Cow<'p, Picture>, E>,
+        again: Option<impl FnOnce() -> Option<Picture> + Send + 'static>,
     ) -> Result<&'a Made, E> {
         if let Some(made) = shared.made.get() {
             return Ok(made);
         }
-        let made = self.made_of(shared, content, picture)?;
+        let made = self.made_of(shared, content, picture, again)?;
         // Another thread may have been faster.
         Ok(shared.made.get_or_init(|| made))
     }
@@ -1336,6 +1344,7 @@ impl ModelLoader {
         shared: &Arc<Shared>,
         content: Content,
         picture: impl FnOnce() -> Result<Cow<'p, Picture>, E>,
+        again: Option<impl FnOnce() -> Option<Picture> + Send + 'static>,
     ) -> Result<Made, E> {
         let (kind, sum) = match content {
             Content::Plain(colored, _) => return Ok(self.upload(&*picture()?, colored)),
@@ -1354,7 +1363,7 @@ impl ModelLoader {
             return Ok(self.upload_packed(&packed));
         }
         let picture = picture()?;
-        self.compress_later(store, shared, (kind, sum), &picture);
+        self.compress_later(store, shared, (kind, sum), &picture, again);
         Ok(self.upload(&picture, kind == Kind::Color))
     }
 
@@ -1496,6 +1505,14 @@ fn blocks_of<'a>(to: &'a wgpu::Texture, levels: &'a [Vec<u8>]) -> Vec<Cargo<'a>>
         }
     }
     cargo
+}
+
+/// What tells a picture from a file that is used for this apart from others, if it has no side longer
+/// than `most`. No picture has a height of zero, so this is never the sum of one.
+fn sum_of_file(image: &Ktx2, most: u32, kind: Kind) -> Result<Sum, String> {
+    let file = image.file.bytes().sum();
+    let file = file.map_err(|e| format!("cannot be read: {e}"))?;
+    Ok(Sum::of(most, 0, kind, &file))
 }
 
 /// The size of a picture that was halved until no side is longer than `most`.

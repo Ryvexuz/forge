@@ -9,6 +9,7 @@ mod burst;
 mod preview;
 mod shared;
 
+use foundation::file_bytes::FileBytes;
 use burst::Burst;
 pub use preview::{CutLine, CutPreview, Cuts};
 pub use shared::{Blast, News, Outline};
@@ -121,7 +122,7 @@ struct Group<'a> {
 }
 
 /// Cuts a model. `picture` is the file for the faces inside.
-pub fn cook(model: &Model, recipe: &Recipe, picture: Option<Vec<u8>>) -> Result<Model, String> {
+pub fn cook(model: &Model, recipe: &Recipe, picture: Option<FileBytes>) -> Result<Model, String> {
     let (mesh, origins, groups) = flatten(&model.document, recipe.scale);
     if origins.is_empty() {
         return Err("it has no triangles to break".to_owned());
@@ -608,7 +609,7 @@ impl<'a> Drawing<'a> {
         self,
         model: &GlbDocument,
         breakable: &Breakable,
-        picture: Option<Vec<u8>>,
+        picture: Option<FileBytes>,
         joints: usize,
     ) -> GlbDocument {
         let mut materials = model.materials.clone();
@@ -634,7 +635,7 @@ impl<'a> Drawing<'a> {
                 name: breakable.inside.clone(),
                 mime_type: None,
                 uri: None,
-                data: data.into(),
+                data,
             });
         }
         let last = self.out.len() - 1;

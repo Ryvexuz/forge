@@ -1,6 +1,7 @@
 //! Draws the picture for the 3D view with the renderer of the game, so that a
 //! level looks the same here as it does when it is played.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -74,8 +75,8 @@ struct Level {
     /// The ground with the roads in it.
     terrain: Option<Arc<Terrain>>,
     /// The pictures of its layers, as far as they are read.
-    pictures: Vec<Option<Arc<[u8]>>>,
-    sky: Option<Arc<[u8]>>,
+    pictures: Vec<Option<FileBytes>>,
+    sky: Option<FileBytes>,
     /// The state of the pictures of particles.
     pictured: u64,
     /// The state of the decals and their pictures.
@@ -391,8 +392,8 @@ impl Stage {
         let pictures: Vec<_> = names
             .map(|name| session.picture(name.as_ref()?).cloned())
             .collect();
-        let same = |a: &Option<Arc<[u8]>>, b: &Option<Arc<[u8]>>| match (a, b) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        let same = |a: &Option<FileBytes>, b: &Option<FileBytes>| match (a, b) {
+            (Some(a), Some(b)) => a.is(b),
             (None, None) => true,
             _ => false,
         };
@@ -405,7 +406,7 @@ impl Stage {
                 && old.pictures.iter().zip(&pictures).all(|(a, b)| same(a, b))
         });
         if !known {
-            let file = |name: &str| session.picture(name).map(|bytes| &**bytes);
+            let file = |name: &str| session.picture(name);
             let done = {
                 let level = session.editor.level();
                 let material = |name: &str| screen.wearing().laid(&asset_path(level, name));
@@ -417,12 +418,12 @@ impl Stage {
         let sky = session.sky();
         let known = old.as_ref().map(|old| old.sky.as_ref());
         let same = known.is_some_and(|known| match (known, sky) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => a.is(b),
             (None, None) => true,
             _ => false,
         });
         if !same {
-            let done = self.show.set_sky(sky.map(|sky| &**sky), &mut self.renderer);
+            let done = self.show.set_sky(sky, &mut self.renderer);
             self.problems
                 .extend(done.err().map(|error| format!("The sky: {error}")));
         }

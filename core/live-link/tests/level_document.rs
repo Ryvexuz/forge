@@ -131,7 +131,7 @@ entity 9 "Rock"
   always
   model gate graph swing
   collider mesh gate static friction 0.5 bounce 0
-  light point 4 color 1 1 1 intensity 1
+  light point 4 color 1 1 1 intensity 1 size 0.3 shadows
   effect blaze
   decal stain
   property look asset gate
@@ -909,7 +909,7 @@ fn words_in_the_wrong_order_are_told_the_right_one() {
         let text = format!("BSLEVEL 2\nlevel \"a\"\n{lines}\n");
         LevelDocument::from_text(&text)
     };
-    let light = "the order in this line is `color`, `intensity`, `shadows`";
+    let light = "the order in this line is `color`, `intensity`, `size`, `shadows`";
     let wheel = "the order in this line is `radius`, `travel`, `hertz`, `damping`, `steered`, `driven`, `braked`";
     for (line, reason) in [
         (
@@ -953,7 +953,7 @@ fn words_in_the_wrong_order_are_told_the_right_one() {
         ),
         (
             "light point 3 colour 1 1 1",
-            "`colour` was not expected here; this line can have `color`, `intensity`, `shadows`, in this order"
+            "`colour` was not expected here; this line can have `color`, `intensity`, `size`, `shadows`, in this order"
                 .to_owned(),
         ),
     ] {
@@ -1231,6 +1231,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             kind: LightKind::Point { range: 3.0 },
             color: [1.0; 3],
             intensity: 1.0,
+            size: Light::SIZE,
             shadows: false,
         }),
         effect: Some(Effect::new("fire.bsfx")),

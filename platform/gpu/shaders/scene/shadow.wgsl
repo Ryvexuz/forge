@@ -18,9 +18,5 @@ fn vs_shadow(
     @location(6) row_z: vec4<f32>,
 ) -> @builtin(position) vec4<f32> {
     let p = vec4<f32>(pos, 1.0);
-    let world = vec3<f32>(dot(row_x, p), dot(row_y, p), dot(row_z, p));
-    let at = caster.light * vec4<f32>(world, 1.0);
-    // The matrix yields texture coordinates, which this pass renders to. Casters that stand
-    // before the map's near end are flattened onto it rather than cut open.
-    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
+    return on_map(caster.light, vec3<f32>(dot(row_x, p), dot(row_y, p), dot(row_z, p)));
 }

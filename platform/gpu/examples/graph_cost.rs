@@ -168,7 +168,7 @@ fn wear(
             .into_iter()
             .find(|(path, _)| Some(*path) == of.file.as_deref());
         let (_, bytes) = found.ok_or("a picture that is not ready-made")?;
-        let picture = PictureFile::open(&Arc::from(*bytes))?;
+        let picture = PictureFile::open(&(*bytes).into())?;
         let loader = scene.renderer().loader();
         pictures.push(Some(loader.graph_picture(&picture, of.kept())?));
     }

@@ -76,6 +76,28 @@ pub(super) fn grow(spans: &[Span], most: usize) -> (Vec<Node>, Vec<u32>) {
     (nodes, order)
 }
 
+/// Sorts things into lists of up to `most`, each of what is close together.
+pub(super) fn parted(spans: &[Span], most: usize) -> Vec<Vec<u32>> {
+    let mut order: Vec<u32> = (0..spans.len() as u32).collect();
+    let mut out = Vec::new();
+    let mut open: Vec<_> = std::iter::once(0..order.len()).collect();
+    while let Some(here) = open.pop() {
+        let list = &mut order[here.clone()];
+        if list.len() <= most.max(1) {
+            out.push(list.to_vec());
+            continue;
+        }
+        let around = list.iter().map(|i| spans[*i as usize]).fold(NOTHING, join);
+        let long: Vec3 = std::array::from_fn(|k| around[1][k] - around[0][k]);
+        let axis = (0..3).fold(0, |most, k| if long[k] > long[most] { k } else { most });
+        let middle = |i: u32| spans[i as usize][0][axis] + spans[i as usize][1][axis];
+        let half = list.len() / 2;
+        list.select_nth_unstable_by(half, |a, b| middle(*a).total_cmp(&middle(*b)));
+        open.extend([here.start + half..here.end, here.start..here.start + half]);
+    }
+    out
+}
+
 /// Sorts a list into two parts that rays seldom both meet, and returns how long the first is.
 fn divide(spans: &[Span], list: &mut [u32]) -> usize {
     let middle = |i: u32, k: usize| {
@@ -225,6 +247,26 @@ mod tests {
             most = most.max(looked);
         }
         assert!(most < 500, "{most} of {}", nodes.len());
+    }
+
+    #[test]
+    fn a_large_heap_comes_apart_into_lists_of_what_is_close() {
+        let spans = boxes(5000, 0.5);
+        let lists = parted(&spans, 100);
+        let mut all: Vec<u32> = lists.concat();
+        all.sort_unstable();
+        assert!(all.iter().copied().eq(0..5000));
+        assert!(lists.iter().all(|list| (50..=100).contains(&list.len())));
+        // Of the room that all take, each has about its share.
+        let room = |list: &[u32]| {
+            let [low, high] = list.iter().map(|i| spans[*i as usize]).fold(NOTHING, join);
+            (0..3).map(|k| high[k] - low[k]).product::<f32>()
+        };
+        let sum: f32 = lists.iter().map(|list| room(list)).sum();
+        assert!(sum < 1.5 * 100.0_f32.powi(3), "{sum}");
+        // What is all in one place comes apart too.
+        assert_eq!(parted(&[[[1.0; 3]; 2]; 9], 4).len(), 3);
+        assert!(parted(&[], 4).iter().all(Vec::is_empty));
     }
 
     #[test]

@@ -89,7 +89,8 @@ fn start() -> Worker {
                 let shape = match old.remove(name) {
                     Some((of, shape)) if Arc::ptr_eq(&of, model) => shape,
                     _ => {
-                        ModelShape::new(model.solid.vertices(), model.solid.indices()).map(Arc::new)
+                        let solid = model.solid.triangles();
+                        ModelShape::new(&solid.vertices, &solid.indices).map(Arc::new)
                     }
                 };
                 known.insert(name.clone(), (model.clone(), shape));

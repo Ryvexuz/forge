@@ -1,7 +1,7 @@
 # A walk in the wood
 
-Hills with oaks, birches, pines, bushes, ferns, flowers, stones and grass, and a path through them. The level says in
-eight lines what grows where ([LEVEL2](../../../../../core/live-link/docs/LEVEL2.md#plants)), and none of the plants is
+Hills with oaks, birches, pines, bushes, ferns, flowers, stones and grass, twigs and fallen leaves on the ground, and a
+path through them. The level says in twelve lines what grows where ([LEVEL2](../../../../../core/live-link/docs/LEVEL2.md#plants)), and none of the plants is
 in it by itself.
 
     broadsword-game --level levels/wood.bslevel

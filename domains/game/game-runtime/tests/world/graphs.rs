@@ -441,7 +441,10 @@ fn a_door_without_a_skeleton_opens_too() {
     );
     // What it collides with stays where the file has it.
     let model = Model::new(hinged_door(), |_| unreachable!()).unwrap();
-    assert_eq!(model.solid.vertices()[1].to_array(), [1.0, 0.0, 3.0]);
+    assert_eq!(
+        model.solid.triangles().vertices[1].to_array(),
+        [1.0, 0.0, 3.0]
+    );
 }
 
 #[test]

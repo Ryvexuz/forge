@@ -1,4 +1,5 @@
 @group(0) @binding(4) var samples: Colors;
+@group(0) @binding(5) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
 
 // Takes a pixel together with a layer that nothing lies in front of. That spares drawing the layer
 // over every sample first.

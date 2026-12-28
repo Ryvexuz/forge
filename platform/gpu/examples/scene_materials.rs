@@ -290,7 +290,10 @@ fn image(document: &scene::gltf::GlbDocument, texture: usize) -> Result<(usize, 
         .copied()
         .flatten()
         .ok_or("texture source")?;
-    let png = decode_png_raw(&document.images[source].data, &DecodeLimits::standard_4k())?;
+    let png = decode_png_raw(
+        &document.images[source].data.read()?,
+        &DecodeLimits::standard_4k(),
+    )?;
     let rgba = png.to_rgba16()?;
     let (w, h) = (png.width as usize, png.height as usize);
     let size = w.max(h).next_power_of_two().min(2048);

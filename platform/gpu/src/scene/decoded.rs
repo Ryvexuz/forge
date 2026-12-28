@@ -1,14 +1,15 @@
-//! Pictures of models once they are decoded. Several models can come with the very same picture, such
-//! as all pieces of a road, and that is decoded once.
+//! Pictures of models and materials. Several models can come with the very same picture, such as all
+//! pieces of a road, and that is only opened once.
 
-use picture_blocks::{Kind, Sum};
+use foundation::file_bytes::{FileBytes, WeakFileBytes};
+use picture_blocks::{File, Kind, Sum};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use super::model::{Picture, decode_picture, picture_size};
+use super::model::{Image, Ktx2, Picture, decode_picture, picture_size};
 
-/// Bytes of pictures that are kept for the next model that has them. A long wall or road is many
-/// models with a dozen pictures at most.
-const KEPT: usize = 128 << 20;
+/// A JPEG file can have a small picture and notes of a camera before it says how large it is.
+const START: usize = 64 << 10;
 
 /// A picture that knows what it is told apart by. One from a file is only unpacked for somebody who
 /// asks for its pixels, because its compressed form may be all that is needed, see
@@ -28,7 +29,7 @@ pub struct PictureFile {
 enum From {
     /// They are there.
     Pixels,
-    File(Arc<[u8]>),
+    File(FileBytes),
     /// They are drawn when somebody needs them. The first says what of.
     Drawn(Box<[u8]>, Drawing),
 }
@@ -59,10 +60,10 @@ impl std::convert::From<Picture> for PictureFile {
 
 impl PictureFile {
     /// Takes a PNG, JPEG or KTX2 file, and only looks at how large it is.
-    pub fn open(file: &Arc<[u8]>) -> Result<Self, String> {
+    pub fn open(file: &FileBytes) -> Result<Self, String> {
         Ok(Self {
             from: From::File(file.clone()),
-            size: picture_size(file)?,
+            size: size_of(file)?,
             picture: OnceLock::new(),
             small: Default::default(),
             sums: Default::default(),
@@ -70,7 +71,7 @@ impl PictureFile {
     }
 
     /// The same with its pixels, for somebody who has the time now and not later.
-    pub fn unpacked(file: &Arc<[u8]>) -> Result<Self, String> {
+    pub fn unpacked(file: &FileBytes) -> Result<Self, String> {
         let new = Self::open(file)?;
         new.pixels()?;
         Ok(new)
@@ -101,10 +102,30 @@ impl PictureFile {
     pub fn pixels(&self) -> Result<&Picture, String> {
         let picture = self.picture.get_or_init(|| match &self.from {
             From::Pixels => Err("has no pixels".to_owned()),
-            From::File(file) => decode_picture(file),
+            From::File(file) => unpack(file),
             From::Drawn(_, draw) => draw(),
         });
         picture.as_ref().map_err(String::clone)
+    }
+
+    /// Unpacks its file once more, for somebody who has to wait with that and should not keep all the
+    /// pixels meanwhile. `None` if it has no file.
+    pub(super) fn later(
+        &self,
+        kind: Kind,
+        most: u32,
+    ) -> Option<impl FnOnce() -> Option<Picture> + Send + 'static> {
+        let From::File(file) = &self.from else {
+            return None;
+        };
+        let file = file.clone();
+        Some(move || {
+            let whole = unpack(&file).ok()?;
+            Some(match whole.within(most, kind) {
+                Cow::Owned(less) => less,
+                Cow::Borrowed(_) => whole,
+            })
+        })
     }
 
     /// Whether somebody has needed its pixels.
@@ -123,12 +144,6 @@ impl PictureFile {
             return Err(format!("a picture of {width} by {height} pixels"));
         }
         Ok(())
-    }
-
-    /// Bytes of its pixels, if they are there.
-    fn bytes(&self) -> usize {
-        let there = self.picture.get().and_then(|picture| picture.as_ref().ok());
-        there.map_or(0, |picture| picture.rgba.len())
     }
 
     /// Its pixels, or the fewer ones that somebody has noted.
@@ -150,9 +165,13 @@ impl PictureFile {
         if let Some(known) = self.sums[kind as usize].get().filter(|_| whole) {
             return Ok(*known);
         }
+        let bytes;
         let name: Option<&[u8]> = match &self.from {
             From::Pixels => None,
-            From::File(file) => Some(file),
+            From::File(file) => {
+                bytes = file.sum().map_err(unread)?;
+                Some(&bytes)
+            }
             From::Drawn(name, _) => Some(name),
         };
         let sum = match name {
@@ -173,49 +192,81 @@ pub(super) fn sum_of(picture: &Picture, kind: Kind) -> Sum {
     Sum::of(picture.width, picture.height, kind, &picture.rgba)
 }
 
-type Slot = Arc<OnceLock<Result<Arc<PictureFile>, String>>>;
-
-/// The file that a picture is from, and what is known of it. The last one that was asked for is at the
-/// end.
-static SHARED: Mutex<Vec<(Weak<[u8]>, Slot)>> = Mutex::new(Vec::new());
-
-/// Opens the file of a picture, unless another model with the same one was just made ready.
-pub(super) fn decoded(file: &Arc<[u8]>) -> Result<Arc<PictureFile>, String> {
-    let fresh = || Ok(Arc::new(PictureFile::open(file)?));
-    if Arc::strong_count(file) < 2 {
-        return fresh();
-    }
-    let slot = {
-        let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-        shared.retain(|(of, _)| of.strong_count() > 0);
-        let same = |(of, _): &(Weak<[u8]>, Slot)| std::ptr::addr_eq(of.as_ptr(), Arc::as_ptr(file));
-        let known = shared.iter().position(same).map(|at| shared.remove(at));
-        let known = known.unwrap_or_else(|| (Arc::downgrade(file), Slot::default()));
-        let slot = known.1.clone();
-        shared.push(known);
-        slot
-    };
-    let picture = slot.get_or_init(fresh).clone();
-    forget(
-        &mut SHARED.lock().unwrap_or_else(PoisonError::into_inner),
-        KEPT,
-    );
-    picture
+/// A picture that somebody has just now.
+enum Known {
+    Pixels(Weak<PictureFile>),
+    File(Weak<Ktx2>),
 }
 
-/// Forgets those that nobody asked for the longest, until the others take no more than `most` bytes.
-fn forget(shared: &mut Vec<(Weak<[u8]>, Slot)>, most: usize) {
-    let bytes = |slot: &Slot| match slot.get() {
-        Some(Ok(picture)) => picture.bytes(),
-        _ => 0,
-    };
-    let mut all: usize = shared.iter().map(|(_, slot)| bytes(slot)).sum();
-    let mut old = 0;
-    while all > most && old + 1 < shared.len() {
-        all -= bytes(&shared[old].1);
-        old += 1;
+impl Known {
+    fn of(image: &Image) -> Self {
+        match image {
+            Image::Pixels(picture) => Self::Pixels(Arc::downgrade(picture)),
+            Image::File(image) => Self::File(Arc::downgrade(image)),
+        }
     }
-    shared.drain(..old);
+
+    fn there(&self) -> Option<Image> {
+        match self {
+            Self::Pixels(picture) => picture.upgrade().map(Image::Pixels),
+            Self::File(image) => image.upgrade().map(Image::File),
+        }
+    }
+}
+
+/// Which file each of them is from.
+static OPENED: Mutex<Vec<(WeakFileBytes, Known)>> = Mutex::new(Vec::new());
+
+/// Opens the file of a picture, unless somebody has it open. What is known of it, and its pixels if
+/// they are needed, go when nobody uses it any more.
+pub(super) fn opened(file: &FileBytes) -> Result<Image, String> {
+    let known = || {
+        let mut all = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(of, _)| of.is_there());
+        all
+    };
+    let find = |all: &[(WeakFileBytes, Known)]| {
+        let mut same = all.iter().filter(|(of, _)| of.is(file));
+        same.find_map(|(_, known)| known.there())
+    };
+    if let Some(there) = find(&known()) {
+        return Ok(there);
+    }
+    let start = file.start(12).map_err(unread)?;
+    let new = if File::is_one(&start) {
+        let (file, small) = (File::open(file.clone())?, OnceLock::new());
+        Image::File(Arc::new(Ktx2 { file, small }))
+    } else {
+        Image::Pixels(Arc::new(PictureFile::open(file)?))
+    };
+    let mut all = known();
+    // Another thread may have been faster.
+    if let Some(there) = find(&all) {
+        return Ok(there);
+    }
+    all.retain(|(of, _)| !of.is(file));
+    all.push((file.downgrade(), Known::of(&new)));
+    Ok(new)
+}
+
+fn unread(error: std::io::Error) -> String {
+    format!("cannot be read: {error}")
+}
+
+/// Reads no more of a file than its first bytes, unless its size is further back.
+fn size_of(file: &FileBytes) -> Result<(u32, u32), String> {
+    let start = file.start(START).map_err(unread)?;
+    if File::is_one(&start) {
+        return Ok(File::open(file.clone())?.size());
+    }
+    match picture_size(&start) {
+        Err(_) if start.len() < file.len() => picture_size(&file.read().map_err(unread)?),
+        known => known,
+    }
+}
+
+fn unpack(file: &FileBytes) -> Result<Picture, String> {
+    decode_picture(&file.read().map_err(unread)?)
 }
 
 #[cfg(test)]
@@ -247,39 +298,51 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_file_is_decoded_once() {
+    fn a_shared_file_is_unpacked_once() {
         let picture = |shade: u8| {
             let png = mediaio::export_rgba_png_bytes(1, 1, &[shade, 0, 0, 255]);
-            Arc::<[u8]>::from(png.unwrap())
+            FileBytes::from(png.unwrap())
+        };
+        let open = |file: &FileBytes| match opened(file) {
+            Ok(Image::Pixels(picture)) => picture,
+            other => panic!("{other:?}"),
         };
         let (red, dark) = (picture(255), picture(9));
-        let other = red.clone();
-        let first = decoded(&red).unwrap();
-        assert_eq!((first.size(), first.bytes()), ((1, 1), 0));
+        let first = open(&red);
+        assert_eq!((first.size(), first.is_unpacked()), ((1, 1), false));
+        let other = open(&red.clone());
+        assert!(Arc::ptr_eq(&first, &other));
         assert_eq!(first.pixels().unwrap().rgba, [255, 0, 0, 255]);
-        assert_eq!(first.bytes(), 4);
-        assert!(Arc::ptr_eq(&first, &decoded(&other).unwrap()));
-        let alone = decoded(&dark).unwrap();
-        assert!(!Arc::ptr_eq(&alone, &decoded(&dark).unwrap()));
-        assert_ne!(first.sum(Kind::Color, 9), alone.sum(Kind::Color, 9));
-        let slot = |shade| {
-            let file = picture(shade);
-            let slot = Slot::default();
-            let made = PictureFile::from(decode_picture(&file).unwrap());
-            slot.set(Ok(Arc::new(made))).unwrap();
-            (Arc::downgrade(&file), slot)
+        assert!(other.is_unpacked());
+        assert!(!Arc::ptr_eq(&first, &open(&dark)));
+        let sums = [&red, &dark, &red].map(|file| open(file).sum(Kind::Color, 9).unwrap());
+        assert_ne!(sums[0], sums[1]);
+        assert_eq!(sums[0], sums[2]);
+        // The file stays, and the pixels go with those who used them.
+        drop((first, other));
+        assert!(!open(&red).is_unpacked());
+        let later = open(&red).later(Kind::Color, 9).unwrap();
+        assert_eq!(later().unwrap().rgba, [255, 0, 0, 255]);
+        for broken in [b"no picture".to_vec(), Vec::new()] {
+            assert!(opened(&broken.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_picture_can_be_far_back_in_its_file() {
+        use mediaio::image::{ColorTag, Image, SampleFormat};
+        use mediaio::jpeg::{ChromaSubsampling, JpegEncodeOptions, encode_jpeg};
+        let texels = vec![90; 5 * 3 * 3];
+        let image = Image::new(5, 3, 3, SampleFormat::U8, ColorTag::Srgb, texels).unwrap();
+        let how = JpegEncodeOptions {
+            quality: 90,
+            subsampling: ChromaSubsampling::Yuv444,
         };
-        let mut many: Vec<_> = (0..5).map(slot).collect();
-        forget(&mut many, 12);
-        let left = many.iter().map(|(_, slot)| slot.get().unwrap());
-        let left: Vec<u8> = left
-            .map(|one| one.as_ref().unwrap().pixels().unwrap().rgba[0])
-            .collect();
-        assert_eq!(left, [2, 3, 4], "the last ones, with four bytes each");
-        forget(&mut many, 0);
-        assert_eq!(many.len(), 1);
-        let broken = Arc::<[u8]>::from(*b"no picture");
-        let _second = broken.clone();
-        assert!(decoded(&broken).is_err());
+        let jpeg = encode_jpeg(&image, how).unwrap();
+        let notes = [&[0xff, 0xe1, 0xff, 0xff][..], &[7; 0xffff - 2]].concat();
+        let file = [&jpeg[..2], &notes, &notes, &jpeg[2..]].concat();
+        let picture = PictureFile::open(&file.into()).unwrap();
+        assert_eq!(picture.size(), (5, 3));
+        assert_eq!(picture.pixels().unwrap().rgba.len(), 5 * 3 * 4);
     }
 }
