@@ -422,6 +422,9 @@ fn bring_in(screen: &mut LevelScreen, what: BringIn) -> Result<BroughtIn, String
         in_project(&screen.session, &into)?;
     }
     let done = at_once::bring_in(screen.session.root(), &paths, &into)?;
+    for path in &done.files {
+        (screen.beside).writes(path, screen.session.root().join(path), None);
+    }
     screen.files_changed();
     Ok(BroughtIn {
         files: done.files,
@@ -474,6 +477,48 @@ fn over(opening: &Opening) -> Result<Vec<[f32; 2]>, String> {
     Ok(points)
 }
 
+/// Opens the outline of a wall where a door stands on its lower edge. What is somewhere else is a hole,
+/// which comes back.
+fn cut(
+    outline: &mut Vec<[f32; 2]>,
+    mut door: Vec<[f32; 2]>,
+) -> Result<Option<Vec<[f32; 2]>>, String> {
+    let ([left, foot], [right, _]) = (door[0], door[door.len() - 1]);
+    let level = |point: [f32; 2]| (point[1] - foot).abs() < 1e-4;
+    let edges = |at: usize| [outline[at], outline[(at + 1) % outline.len()]];
+    let below: Vec<usize> = (0..outline.len())
+        .filter(|&at| edges(at).into_iter().all(level))
+        .collect();
+    if below.is_empty() {
+        return Ok(Some(door));
+    }
+    let around = |at: &usize| {
+        let [a, b] = edges(*at).map(|point| point[0]);
+        a.min(b) < left && right < a.max(b)
+    };
+    let at = below.into_iter().find(around);
+    let at = at.ok_or("a door reaches over the edge or into another one")?;
+    if !door[1..door.len() - 1]
+        .iter()
+        .all(|point| is_inside(outline, *point))
+    {
+        return Err("a door is as high as the wall".to_owned());
+    }
+    if edges(at)[0][0] > left {
+        door.reverse();
+    }
+    outline.splice(at + 1..at + 1, door);
+    Ok(None)
+}
+
+fn is_inside(outline: &[[f32; 2]], [x, y]: [f32; 2]) -> bool {
+    let next = outline.iter().cycle().skip(1);
+    let crossed = outline.iter().zip(next).filter(|([ax, ay], [bx, by])| {
+        (*ay > y) != (*by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax)
+    });
+    crossed.count() % 2 == 1
+}
+
 fn block(part: &Part, look: usize) -> Result<Block, String> {
     let size = small(part.size.unwrap_or([1.0; 3]));
     if size.iter().any(|side| !(*side > 0.0 && *side < 1e4)) {
@@ -493,7 +538,7 @@ fn block(part: &Part, look: usize) -> Result<Block, String> {
             let points = part.outline.as_ref().ok_or("`outline` is missing")?;
             outline.extend(points.iter().map(|point| small(*point)));
             for opening in openings {
-                holes.push(over(opening)?);
+                holes.extend(cut(&mut outline, over(opening)?)?);
             }
             (straight, deep)
         }
@@ -502,35 +547,17 @@ fn block(part: &Part, look: usize) -> Result<Block, String> {
         }
         Form::Box if narrow == 1.0 => {
             let (right, foot) = (wide * 0.5, -high * 0.5);
-            // Those that stand on the lower edge are a part of the outline: they go around the wall
-            // on both sides and above.
-            let mut doors = Vec::new();
+            outline.extend([
+                [-right, foot],
+                [right, foot],
+                [right, -foot],
+                [-right, -foot],
+            ]);
             for opening in openings {
                 let around = over(opening)?;
-                let lifted = around
-                    .iter()
-                    .map(|[x, y]| [*x, y + foot])
-                    .collect::<Vec<_>>();
-                match opening.at[1].abs() < 1e-4 {
-                    true => doors.push(lifted),
-                    false => holes.push(lifted),
-                }
+                let lifted = around.iter().map(|[x, y]| [*x, y + foot]).collect();
+                holes.extend(cut(&mut outline, lifted)?);
             }
-            doors.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
-            let mut left = -right;
-            outline.push([-right, foot]);
-            for door in doors {
-                let ends = [door[0][0], door[door.len() - 1][0]];
-                if ends[0] <= left || ends[1] >= right {
-                    return Err("a door reaches over the edge or into another one".to_owned());
-                }
-                if door.iter().any(|point| point[1] >= -foot) {
-                    return Err("a door is as high as the wall".to_owned());
-                }
-                left = ends[1];
-                outline.extend(door);
-            }
-            outline.extend([[right, foot], [right, -foot], [-right, -foot]]);
             (straight, deep)
         }
         Form::Box | Form::Cylinder if !openings.is_empty() => {
@@ -618,6 +645,8 @@ fn make(screen: &mut LevelScreen, what: Make) -> Result<MadeModel, String> {
     let made = build::build(name.trim_end_matches(".glb"), &looks, &blocks)?;
     make_folder(&screen.session, &path)?;
     // A model that is read just now is the old one or the new one, never a part of it.
+    let before = std::fs::read(&file).ok();
+    screen.beside.writes(&path, file.clone(), before);
     studio_ui::document::write(&file, &made.glb)?;
     screen.files_changed();
     Ok(MadeModel {

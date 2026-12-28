@@ -224,6 +224,22 @@ fn a_house_is_made_of_simple_shapes() {
     let problems = problems.get("problems").and_then(Loose::list).unwrap();
     assert!(problems.is_empty(), "{problems:?}");
 
+    // A gable with a door and a window, whichever way its outline goes around: two times its shape
+    // without them, and the four sides of each outline.
+    let mut gable = |points: &str| {
+        let inputs = format!(
+            r#"{{ "path": "models/gable", "replace": true, "parts": [{{ "form": "outline",
+            "outline": {points}, "size": [1, 1, 0.2], "openings": [
+            {{ "at": [1, 0], "size": [1, 2] }}, {{ "at": [0, 3], "size": [0.5, 0.5] }} ] }}] }}"#
+        );
+        let made = done(&mut screen, "model.make", &inputs);
+        made.get("triangles").and_then(Loose::number).unwrap()
+    };
+    let one = gable("[[-2, 0], [2, 0], [2, 3], [0, 5], [-2, 3]]");
+    let other = gable("[[-2, 3], [0, 5], [2, 3], [2, 0], [-2, 0]]");
+    // Nine points around, four around the window: 13 triangles on each side and two for each edge.
+    assert_eq!((one, other), (52.0, 52.0));
+
     let wrong = |part: &str| format!(r#"{{ "path": "models/w", "parts": [{{}}, {part}] }}"#);
     for (part, why) in [
         (r#"{ "size": [1, 0, 1] }"#, "part 2: `size`"),
@@ -234,6 +250,10 @@ fn a_house_is_made_of_simple_shapes() {
         ),
         (
             r#"{ "openings": [{ "at": [0, 0], "size": [0.5, 1] }] }"#,
+            "as high as the wall",
+        ),
+        (
+            r#"{ "form": "outline", "outline": [[-1, 0], [1, 0], [0, 2]], "openings": [{ "at": [0.6, 0], "size": [0.5, 1] }] }"#,
             "as high as the wall",
         ),
         (
@@ -251,4 +271,62 @@ fn a_house_is_made_of_simple_shapes() {
         r#"{ "path": "../w", "parts": [{}] }"#,
         "..",
     );
+}
+
+#[test]
+fn a_script_that_fails_leaves_no_new_files() {
+    let folder = Folder::new("project-fails");
+    let outside = Folder::new("project-fails-shelf");
+    let shelf = outside.0.join("shelf");
+    fs::create_dir_all(&shelf).unwrap();
+    fs::copy(folder.0.join("sounds/pickup.wav"), shelf.join("lamp.wav")).unwrap();
+    let mut screen = open(&folder);
+    screen.outside = Outside {
+        from: vec![shelf.canonicalize().unwrap()],
+        to: None,
+    };
+    let old = r#"{ "path": "models/crate", "parts": [{ "size": [1, 1, 1] }] }"#;
+    done(&mut screen, "model.make", old);
+    let before = fs::read(folder.0.join("models/crate.glb")).unwrap();
+    let make = |end: &str| {
+        let text = format!(
+            r#"
+            file.create({{ kind = "material", path = "looks/planks", ready = "planks" }})
+            file.create({{ kind = "material", path = "looks/wall", of = "looks/planks.bsmat" }})
+            content.change({{ path = "looks/wall.bsmat", at = "values.tint", to = {{ 1, 0, 0, 1 }} }})
+            file.save({{ path = "looks/wall.bsmat" }})
+            file.bring_in({{ files = {{ "shelf/lamp.wav" }}, into = "sounds/new" }})
+            model.make({{ path = "models/post", parts = {{ {{ size = {{ 1, 3, 1 }} }} }} }})
+            model.make({{ path = "models/crate", replace = true,
+                parts = {{ {{ size = {{ 2, 2, 2 }} }} }} }})
+            {end}"#
+        );
+        format!(
+            r#"{{ "text": "{}" }}"#,
+            foundation::json::escape_json_string(&text)
+        )
+    };
+    let new = [
+        "looks/planks.bsmat",
+        "looks/wall.bsmat",
+        "sounds/new/lamp.wav",
+        "models/post.glb",
+    ];
+    fails(
+        &mut screen,
+        "script.run",
+        &make("error('enough')"),
+        "enough",
+    );
+    for file in new {
+        assert!(!folder.0.join(file).exists(), "{file}");
+    }
+    let now = fs::read(folder.0.join("models/crate.glb")).unwrap();
+    assert!(now == before, "the old model is there again");
+    // So that it can simply be run again.
+    done(&mut screen, "script.run", &make(""));
+    for file in new {
+        assert!(folder.0.join(file).is_file(), "{file}");
+    }
+    assert!(fs::read(folder.0.join("models/crate.glb")).unwrap() != before);
 }

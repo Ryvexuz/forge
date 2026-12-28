@@ -3,7 +3,7 @@
 //! scripts, cutscenes and the settings of the game.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use decal_screen::DecalScreen;
@@ -270,6 +270,8 @@ pub struct Beside {
     under_way: usize,
     /// The files that those have changed, as they were.
     changed: BTreeMap<String, Changed>,
+    /// The files on the disk that those have made or replaced, with what was there before.
+    written: Vec<(String, PathBuf, Option<Vec<u8>>)>,
     /// The steps in files that the last command has made. See [`Contents::last_step`].
     pub made_steps: Vec<u64>,
     /// What files said before somebody changed them, while that is written down.
@@ -368,6 +370,7 @@ impl Beside {
         self.under_way += 1;
         if self.under_way == 1 {
             self.changed.clear();
+            self.written.clear();
             self.made_steps.clear();
         }
     }
@@ -388,6 +391,28 @@ impl Beside {
             let last = contents.last_step();
             (self.made_steps).extend(last.filter(|step| *step > changed.mark));
         }
+        for (path, file, before) in std::mem::take(&mut self.written).into_iter().rev() {
+            if !failed {
+                continue;
+            }
+            // If the disk refuses, there is still only one reason to tell: that of the failure.
+            match before {
+                Some(before) => _ = studio_ui::document::write(&file, &before),
+                None => {
+                    self.open.remove(&path);
+                    if let Some(noted) = &mut self.noted {
+                        noted.made.retain(|(_, made)| *made != path);
+                    }
+                    _ = std::fs::remove_file(&file);
+                }
+            }
+        }
+    }
+
+    /// A command is about to write `file`, or has just made it. If the outermost command fails,
+    /// the file is again as it was `before`, or not there.
+    pub fn writes(&mut self, path: &str, file: PathBuf, before: Option<Vec<u8>>) {
+        self.written.push((path.to_owned(), file, before));
     }
 
     /// Whether nothing would notice if files without a panel were closed.
@@ -410,7 +435,8 @@ impl Beside {
     }
 
     /// A new file, which is of the kind that `file.create` calls so.
-    pub fn made(&mut self, kind: &str, path: &str) {
+    pub fn made(&mut self, session: &Session, kind: &str, path: &str) {
+        self.writes(path, session.root().join(path), None);
         if let Some(noted) = &mut self.noted {
             noted.made.push((kind.to_owned(), path.to_owned()));
         }

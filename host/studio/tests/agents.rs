@@ -171,7 +171,8 @@ fn an_agent_gets_reasons_and_stays_in_the_project() {
     std::fs::write(folder.0.join("secret.luau"), "return 1").unwrap();
     let mut talk = Talk::new(&folder.game(), false);
     let secret = folder.0.join("secret.luau");
-    let secret = secret.display();
+    // As it is written in JSON.
+    let secret = secret.display().to_string().replace('\\', "\\\\");
     talk.fails("run", r#"{"command": "object.creat"}"#, "unknown: ");
     talk.fails(
         "run",
@@ -189,7 +190,7 @@ fn an_agent_gets_reasons_and_stays_in_the_project() {
         "picture_",
     );
     talk.fails("look", r#"{"width": 100000}"#, "width");
-    for path in ["../secret.luau", &secret.to_string()] {
+    for path in ["../secret.luau", &secret] {
         let inputs = format!(r#"{{"path": "{path}"}}"#);
         talk.fails("script", &inputs, "tools/");
         for command in [

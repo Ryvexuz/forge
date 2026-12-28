@@ -760,7 +760,7 @@ fn files(all: &mut Commands<LevelScreen>) {
             }
             _ => return Err("only a material has `ready` or `of`".to_owned()),
         }
-        screen.beside.made(Kind::of(&new), &path);
+        (screen.beside).made(&screen.session, Kind::of(&new), &path);
         screen.files_changed();
         Ok(Path { path })
     };
@@ -777,7 +777,7 @@ fn files(all: &mut Commands<LevelScreen>) {
         let path = new_path(&screen.session, &what.path, graph_screen::ENDING)?;
         make_folder(&screen.session, &path)?;
         graphs::create(&mut screen.session, &path)?;
-        screen.beside.made(Kind::of(&crate::NEW_GRAPH), &path);
+        (screen.beside).made(&screen.session, Kind::of(&crate::NEW_GRAPH), &path);
         screen.files_changed();
         Ok(Path { path })
     };
