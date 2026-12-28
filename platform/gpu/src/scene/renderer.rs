@@ -16,6 +16,7 @@ use super::governor::Governor;
 use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
+use super::hiding::{self, Far, Hiding};
 use super::keep::{Fresh, Kept, PackedShift, Rect, Shift, Still, around, gathered, named};
 use super::lamps::{
     self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile, Shading,
@@ -29,7 +30,7 @@ use super::marks::{Canvas, Marks, Mask, covered};
 use super::mirrors::{Mirrors, ROUGHEST};
 use super::mist;
 use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
-use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Placement, Shelved};
+use super::models::{Drawn, From, ModelBatch, ModelId, Models, Order, Placement, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pieces::Sought;
 use super::pipelines::{
@@ -378,6 +379,8 @@ struct Targets {
     color_texture: wgpu::Texture,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
+    /// How far things are in the last picture.
+    far: Far,
     distance: wgpu::TextureView,
     occlusion: [wgpu::TextureView; 2],
     /// What the samples add up to when each picture stands alone.
@@ -483,6 +486,17 @@ impl Stream {
         Self {
             label,
             usage,
+            buffer: None,
+        }
+    }
+
+    /// The same for what the card writes and draws from.
+    pub(super) const fn indirect(label: &'static str) -> Self {
+        Self {
+            label,
+            usage: wgpu::BufferUsages::STORAGE
+                .union(wgpu::BufferUsages::INDIRECT)
+                .union(wgpu::BufferUsages::COPY_SRC),
             buffer: None,
         }
     }
@@ -629,6 +643,7 @@ pub struct SceneRenderer {
     instances: Stream,
     placements: Stream,
     pieces: Stream,
+    hiding: Hiding,
     soups: Stream,
     sprites: Stream,
     /// What the middle and the far shadow map of the sun hold of still things.
@@ -833,6 +848,7 @@ impl SceneRenderer {
             instances: Stream::new("instances"),
             placements: Stream::new("placements"),
             pieces: Stream::new("ground pieces"),
+            hiding: Hiding::new(device),
             soups: Stream::new("soups"),
             sprites: Stream::new("sprites"),
             kept: Default::default(),
@@ -1601,7 +1617,18 @@ impl SceneRenderer {
                 still: Some(true),
             }));
         }
-        self.models.plan(&ctx, &sight, &placed, &views);
+        let seen = solids.iter().filter(|d| view.sees(d.center, d.radius));
+        let hides = self.quality.hiding
+            && !wire
+            && seen.map(Drawn::triangles).sum::<u64>() >= hiding::WORTH
+            && self.hiding.pays(self.models.hidden());
+        let known = if hides {
+            &targets.far.buffer
+        } else {
+            &self.hiding.nothing
+        };
+        self.models
+            .plan(&ctx, &sight, &placed, &views, (known, hides));
 
         let mut glowing = Vec::new();
         let rule = if bounces {
@@ -1952,7 +1979,7 @@ impl SceneRenderer {
             Some(pipeline) if wire => (Stage::Wire, pipeline),
             _ => (Stage::Scene, &fitted),
         };
-        let solid_models = self.models.batch(
+        let mut solid_models = self.models.batch(
             gpu,
             (scene_stage, Some(0)),
             &placed,
@@ -1960,11 +1987,16 @@ impl SceneRenderer {
             near,
             &mut rows,
         );
-        let deep_models = {
+        let mut deep_models = {
             let seen = seen_by(&solids, &view, |_| true);
             self.models
                 .batch(gpu, (Stage::Depth, Some(0)), &solids, seen, near, &mut rows)
         };
+        self.hiding.begin();
+        if hides {
+            self.hiding.gate(&mut deep_models, &solids, true);
+            self.hiding.gate(&mut solid_models, &placed, false);
+        }
         let displaced = {
             let moved = seen_by(&solids, &view, Drawn::has_moved);
             self.models.movers(gpu, &solids, moved, &mut rows)
@@ -2156,6 +2188,14 @@ impl SceneRenderer {
             globals.before = before;
         }
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        if hides {
+            self.hiding.need(&ctx.device);
+            let places = self.placements.buffer.as_ref();
+            let [x, y, z] = view.forward;
+            let away = [x, y, z, -dot(view.eye, view.forward)];
+            self.hiding
+                .prepare(&ctx, &targets.far, (globals.view_proj, away), places);
+        }
         if bounces || self.quality.occlusion {
             let figures = self.models.figures(&view, frame.models);
             queue.write_buffer(&self.figures, 0, bytemuck::bytes_of(&figures));
@@ -2278,23 +2318,32 @@ impl SceneRenderer {
                 .make(&ctx, &mut encoder, given, false, Some(stamps));
         }
         self.models.choose(&mut encoder, stamps);
+        self.hiding.before(&mut encoder, stamps);
         self.bounce.run(&mut encoder, &targets.before, stamps);
         let models = &self.models;
         let draws = std::cell::Cell::new(0);
+        let supply = |revealed| {
+            let placements = self.placements.buffer.as_ref()?;
+            Some(From {
+                placements,
+                lists: self.hiding.lists(),
+                revealed,
+            })
+        };
         let draw_models = |pass: &mut wgpu::RenderPass, stage, batches: &[ModelBatch]| {
-            if let Some(placements) = &self.placements.buffer {
+            if let Some(from) = supply(false) {
                 draws.set(draws.get() + batches.len() as u32);
                 let list = match stage {
                     Stage::Shadow | Stage::Depth => &solids,
                     _ => &placed,
                 };
-                models.draw(pass, stage, list, batches, placements);
+                models.draw(pass, stage, list, batches, from);
             }
         };
         let draw_plants = |pass: &mut wgpu::RenderPass, stage, batches: &[ModelBatch]| {
-            if let Some(placements) = &self.placements.buffer {
+            if let Some(from) = supply(false) {
                 draws.set(draws.get() + batches.len() as u32);
-                models.draw(pass, stage, &shapes.list, batches, placements);
+                models.draw(pass, stage, &shapes.list, batches, from);
             }
         };
         let draw_ground = |pass: &mut wgpu::RenderPass, stage, batches: &[GroundBatch]| {
@@ -2485,12 +2534,34 @@ impl SceneRenderer {
             pass.draw(0..3, 0..1);
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let measure = |encoder: &mut wgpu::CommandEncoder, part| {
+            let (from, to) = (&targets.distance_from, &targets.distance);
+            full(encoder, "distance", &p.distance, from, to, part, clear);
+        };
+        if hides {
+            measure(&mut encoder, Part::Hidden);
+            self.hiding.measure(&mut encoder, &targets.far, stamps);
+            models.reveal(&mut encoder, stamps);
+            self.hiding.after(&mut encoder, stamps);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("depth of what is revealed"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(depth_target(&targets.depth, None, true)),
+                timestamp_writes: stamps.pass(Part::Depth),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_only, &[]);
+            if let Some(from) = supply(true) {
+                draws.set(draws.get() + deep_models.len() as u32);
+                models.draw(&mut pass, Stage::Depth, &solids, &deep_models, from);
+            }
+        }
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
         if shades || gathers.is_some() || mirrored || wet || globals.mist[0] > 0.0 {
-            let (from, to) = (&targets.distance_from, &targets.distance);
-            full(enc, "distance", &p.distance, from, to, part, clear);
+            measure(enc, part);
         }
         if shades {
             let [rough, smooth] = &targets.occlusion;
@@ -2899,6 +2970,7 @@ impl SceneRenderer {
             self.still_layers.swap(0, 1);
         }
         self.models.submitted();
+        self.hiding.submitted();
         if let (Some(temporal), Some(turns)) = (&mut self.temporal, &targets.turns) {
             temporal.end(view, frame.time, turns.ways[turn].clone());
         }
@@ -2910,7 +2982,9 @@ impl SceneRenderer {
             .chain(&clear_models)
             .chain(veiled_models)
             .map(|b| Models::triangles(&placed, b));
-        let model_triangles = model_triangles.sum::<u64>() + self.models.chosen();
+        let model_triangles = model_triangles.sum::<u64>();
+        let left_out = if hides { self.hiding.left_out } else { 0 };
+        let model_triangles = model_triangles.saturating_sub(left_out) + self.models.chosen();
         let drawn_to = moved.iter().zip([!mixed.is_empty(), false]);
         let drawn_to =
             drawn_to.filter(|(m, mixed)| *mixed || m.shift.is_some() || !m.fresh.is_empty());
@@ -3100,6 +3174,9 @@ impl SceneRenderer {
             },
             color_texture,
             color,
+            far: self
+                .hiding
+                .far(device, (half.width, half.height), &distance),
             depth,
             distance,
             occlusion,

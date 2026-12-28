@@ -561,7 +561,7 @@ step is 1/60 s.
 | `listen` | Forgets all sounds until now, for `heard` |
 | `language de` | What the player reads from now on. It is the source of the texts unless given. Takes a step |
 | `note Rules scrap` | Remembers what a property is now, for checks such as `Rules scrap = noted - 10` |
-| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors`, `mist`, and `large-pictures` for those of what is loaded from then on with more than 1024 pixels on a side |
+| `quality low` | The quality of the picture from now on: `low`, `medium`, `high` or `best`. `quality high without bloom occlusion` leaves out parts, to see what they cost: `soft-shadows`, `occlusion`, `bloom`, `lamp-shadows`, `simpler-models`, `bounce`, `mirrors`, `mist`, `hiding`, and `large-pictures` for those of what is loaded from then on with more than 1024 pixels on a side |
 | `smoothing samples` | How edges get smooth from now on: `temporal` or `samples`. `smoothing normal` is what the quality says |
 | `pictures fitted` | Pictures of models only have the sizes that can be seen, as in a window, and take as little memory. `pictures whole`, as at first, keeps all sizes. Comes before the first picture |
 | `gpu-time 8` | Pictures get fewer pixels when the GPU takes longer than this many milliseconds, as in a window. `gpu-time unlimited` ends that. `measure` says how many pixels are left |

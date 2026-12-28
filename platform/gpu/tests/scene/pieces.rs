@@ -7,7 +7,7 @@ use materials::{MaterialFile, compile};
 const SIZE: (u32, u32) = (640, 360);
 
 /// A ball with bumps of several sizes.
-fn boulder(rings: u32) -> Mesh {
+pub(super) fn boulder(rings: u32) -> Mesh {
     let mut mesh = Mesh::default();
     let sides = 2 * rings;
     let place = |ring: f32, side: f32| {
@@ -266,7 +266,7 @@ fn time_of_large_models() {
             println!(
                 "{name}, {models}: {} triangles, pieces {:.2}, shadows {:.2}, depth {:.2}, scene {:.2}, all {:.2} ms",
                 shown.scene.renderer().stats().triangles,
-                t.part_ms[1],
+                t.part_ms[3],
                 t.shadow_ms,
                 t.depth_ms,
                 t.scene_ms,

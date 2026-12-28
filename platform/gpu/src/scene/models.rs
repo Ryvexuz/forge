@@ -2,6 +2,7 @@
 use super::bounce::{Body, Shape};
 use super::figures::{Figures, Rods, Standing};
 use super::graphs::{Graphs, Tone, Worn, dress_of};
+use super::hiding::{Gate, LIST_BYTES, Lists};
 use super::levels::{Level, Sight, choose};
 use super::light::View;
 use super::loading::{Coming, ModelLoader, Shared};
@@ -447,9 +448,40 @@ impl Order {
 
 pub(super) struct ModelBatch {
     drawn: u32,
+    /// Those that are drawn with it, in order.
+    others: Vec<u32>,
     /// Which list has its triangles, if one does.
     list: Option<u32>,
+    /// Where [`Hiding`](super::hiding::Hiding) says which of its copies are drawn.
+    pub gate: Option<Gate>,
     pub instances: Range<u32>,
+}
+
+impl ModelBatch {
+    pub(super) const fn is_listed(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// The parts that it draws.
+    pub(super) fn each(&self) -> impl Iterator<Item = u32> {
+        std::iter::once(self.drawn).chain(self.others.iter().copied())
+    }
+
+    /// Its first index and how many it has.
+    pub(super) fn range(&self, all: &[Drawn]) -> (u32, u32) {
+        let drawn = &all[self.drawn as usize];
+        (drawn.first_index, drawn.indices)
+    }
+}
+
+/// What batches are drawn from.
+#[derive(Clone, Copy)]
+pub(super) struct From<'a> {
+    pub placements: &'a wgpu::Buffer,
+    /// For batches with a gate.
+    pub lists: Option<Lists<'a>>,
+    /// Only what was wrongly left out of the pass before.
+    pub revealed: bool,
 }
 
 pub(super) struct Models {
@@ -557,13 +589,19 @@ impl ModelBatch {
     pub(super) const fn new(drawn: u32, instances: Range<u32>) -> Self {
         Self {
             drawn,
+            others: Vec::new(),
             list: None,
+            gate: None,
             instances,
         }
     }
 }
 
 impl Drawn {
+    pub(super) fn triangles(&self) -> u64 {
+        u64::from(self.indices / 3)
+    }
+
     pub(super) const fn slot(&self) -> u32 {
         self.slot
     }
@@ -1265,6 +1303,7 @@ impl Models {
                         && same(&all[last.drawn as usize]) == same(drawn) =>
                 {
                     last.instances.end = at + 1;
+                    last.others.push(i);
                 }
                 _ => {
                     self.loader
@@ -1272,7 +1311,9 @@ impl Models {
                         .need(device, layouts, stage, drawn.key);
                     out.push(ModelBatch {
                         drawn: i,
+                        others: Vec::new(),
                         list,
+                        gate: None,
                         instances: at..at + 1,
                     });
                 }
@@ -1331,11 +1372,19 @@ impl Models {
         stage: Stage,
         all: &[Drawn],
         batches: &[ModelBatch],
-        placements: &wgpu::Buffer,
+        from: From,
     ) {
+        let From {
+            placements,
+            lists,
+            revealed,
+        } = from;
         pass.set_vertex_buffer(3, placements.slice(..));
         let mut last = None;
         for b in batches {
+            if revealed && b.list.is_none() && b.gate.is_none() {
+                continue;
+            }
             let d = &all[b.drawn as usize];
             let Some(model) = &self.slots[d.slot as usize].model else {
                 continue;
@@ -1381,9 +1430,21 @@ impl Models {
                 // Not every card can begin with another instance than the first here.
                 let own = u64::from(b.instances.start) * size_of::<Placement>() as u64;
                 pass.set_vertex_buffer(3, placements.slice(own..));
-                self.pieces.draw(pass, list);
+                self.pieces.draw(pass, list, revealed);
                 pass.set_vertex_buffer(3, placements.slice(..));
                 last = None;
+                continue;
+            }
+            if let (Some(gate), Some(lists)) = (b.gate, lists) {
+                let (mut list, mut first) = (gate.list, gate.first);
+                if revealed {
+                    list += lists.revealed.list;
+                    first += lists.revealed.first;
+                }
+                let first = u64::from(first) * size_of::<Placement>() as u64;
+                pass.set_vertex_buffer(3, lists.shown.slice(first..));
+                pass.draw_indexed_indirect(lists.lists, u64::from(list) * LIST_BYTES);
+                pass.set_vertex_buffer(3, placements.slice(..));
                 continue;
             }
             let indices = d.first_index..d.first_index + d.indices;
@@ -1494,7 +1555,7 @@ impl Models {
                 self.graphs.set(pass, Stage::Moved, dress);
             }
             if let Some(list) = b.list {
-                self.pieces.draw(pass, list);
+                self.pieces.draw(pass, list, false);
                 continue;
             }
             pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1510,10 +1571,11 @@ impl Models {
         sight: &Sight,
         parts: &[Drawn],
         views: &[Sought],
+        hiding: (&wgpu::Buffer, bool),
     ) {
         let slots = &self.slots;
         let find = |slot: u32| slots[slot as usize].model.as_ref()?.fine.as_ref();
-        self.pieces.plan(ctx, sight, parts, views, find);
+        self.pieces.plan(ctx, sight, parts, views, hiding, find);
     }
 
     /// Has the lists written.
@@ -1522,8 +1584,19 @@ impl Models {
         self.pieces.run(encoder, stamps, find);
     }
 
+    /// Has what the last picture hides and this one does not added to them.
+    pub(super) fn reveal(&self, encoder: &mut wgpu::CommandEncoder, stamps: Stamps) {
+        let find = |slot: u32| self.slots[slot as usize].model.as_ref()?.fine.as_ref();
+        self.pieces.reveal(encoder, stamps, find);
+    }
+
     pub(super) fn submitted(&self) {
         self.pieces.submitted();
+    }
+
+    /// How many of the last picture were hidden, as far as is known.
+    pub(super) const fn hidden(&self) -> u64 {
+        self.pieces.hidden
     }
 
     /// How many triangles the last picture had from the lists, as far as is known.

@@ -23,6 +23,8 @@ pub(super) enum Part {
     MiddleShadow,
     NearShadow,
     Depth,
+    /// Finding what stands behind other things.
+    Hidden,
     Occlusion,
     Grass,
     Solid,
@@ -56,7 +58,7 @@ pub struct GpuTimes {
 
 impl GpuTimes {
     /// In the order they are drawn.
-    pub const PARTS: [&str; 19] = [
+    pub const PARTS: [&str; 20] = [
         "bounced light",
         "light in the air",
         "clouds",
@@ -66,6 +68,7 @@ impl GpuTimes {
         "shadows of the sun, middle",
         "shadows of the sun, near",
         "depth",
+        "what is hidden",
         "ambient occlusion",
         "blades of grass",
         "solid surfaces",

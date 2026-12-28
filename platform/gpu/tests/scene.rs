@@ -24,6 +24,8 @@ mod glows;
 mod graphs;
 #[path = "scene/ground.rs"]
 mod ground;
+#[path = "scene/hiding.rs"]
+mod hiding;
 #[path = "scene/kept.rs"]
 mod kept;
 #[path = "scene/levels.rs"]

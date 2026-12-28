@@ -1086,6 +1086,8 @@ pub struct Quality {
     /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
     /// of it is worked out in each frame. With zero they are painted on the sky.
     pub clouds: u32,
+    /// Models that stand wholly behind other things are not drawn, where that is quicker. The picture stays the same.
+    pub hiding: bool,
 }
 
 impl Quality {
@@ -1106,6 +1108,7 @@ impl Quality {
         pictures: 1024,
         picture_room: 256 << 20,
         clouds: 0,
+        hiding: true,
     };
     pub const MEDIUM: Self = Self {
         smoothing: Smoothing::Samples,
@@ -1124,6 +1127,7 @@ impl Quality {
         pictures: 2048,
         picture_room: 512 << 20,
         clouds: 512,
+        hiding: true,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,
@@ -1139,6 +1143,7 @@ impl Quality {
         pictures: u32::MAX,
         picture_room: 1 << 30,
         clouds: 1024,
+        hiding: true,
         ..Self::MEDIUM
     };
     pub const BEST: Self = Self {

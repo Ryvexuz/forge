@@ -109,9 +109,32 @@ much memory as the triangles again.
 |---|---|---|
 | Chosen for each | Piece of up to 128 triangles | Cluster of up to 128 triangles |
 | Drawn by | The usual pipelines, from one list for each part | A visibility buffer, small triangles by a compute shader |
-| What is hidden behind other things | Drawn | Left out, by the depth of the picture before |
+| What is hidden behind other things | Left out, by the depth of the picture before | The same |
 | Loaded | As a whole | In pages, as they are needed |
 | Models that bend | Whole versions | Pieces as well |
+
+## What stands behind other things
+
+With `Quality::hiding` models that stand wholly behind something are not drawn, and neither are such pieces of
+large ones (`src/scene/hiding.rs`, `shaders/scene/behind.wgsl`). The card does it in two steps, after
+[Haar and Aaltonen 2015](https://advances.realtimerendering.com/s2015/aaltonenhaar_siggraph2015_combined_final_footer_220dpi.pdf):
+
+1. It keeps how far away the furthest thing is in each square of the last picture, for squares of 4 by 4 pixels
+   and for ever larger ones. What is nearer than that somewhere goes to the pass for depth.
+2. The squares are made anew from the depth that gives. What was left out is held against them once more, and
+   added where it was wrong. So nothing is missing when the eye turns or a door opens.
+
+- It counts for models and pieces, not yet for plants, ground, grass, `World`s and shadows.
+- Only one pixel of four is looked at, and its neighbours always count as well. Something that shows through gaps
+  that are all narrower than two pixels may be left out.
+- It takes about 0.7 ms on a Radeon 740M in 1920 × 1080, as much as 100,000 triangles. So it only runs where the
+  picture has 200,000 or more, and rests for two seconds when it found less than half of that to leave out.
+- `SceneStats::triangles` are those that were drawn, as far as the card has told.
+
+`cargo test -p gpu --test scene hiding::time -- --ignored --nocapture` measures it: in a street with walls on both
+sides and 40 boulders of 28,000 triangles behind them, 0.17 of 1.15 million triangles are left, and the picture takes
+20.6 instead of 23.8 ms. Pictures with and without it are the same to the last bit
+(`pictures_are_the_same_without_what_is_hidden`). Scenes in which pixels cost more than triangles gain nothing.
 
 ## Light that bounces
 

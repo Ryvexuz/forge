@@ -487,7 +487,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 40] = [
+pub(super) const SHADERS: [(&str, &str); 41] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -790,7 +790,8 @@ pub(super) const SHADERS: [(&str, &str); 40] = [
             "cutout.wgsl"
         ),
     ),
-    ("pieces", wgsl!("pieces.wgsl")),
+    ("pieces", wgsl!("behind.wgsl", "pieces.wgsl")),
+    ("hidden", wgsl!("behind.wgsl", "hidden.wgsl")),
     ("pose", wgsl!("packed.wgsl", "pose.wgsl")),
     (
         "surroundings",

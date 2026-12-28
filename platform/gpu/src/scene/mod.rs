@@ -60,6 +60,7 @@ mod governor;
 mod graphs;
 mod grass;
 mod ground;
+mod hiding;
 mod impostor;
 mod keep;
 mod lamps;

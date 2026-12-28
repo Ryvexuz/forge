@@ -23,8 +23,8 @@ const HANDFUL: u32 = 64;
 const GROUPS: usize = 65_535;
 /// As in pieces.wgsl: numbers for each list, those after the last, and those for each errand.
 const ROOM: u64 = 5;
-const AFTER: u64 = 2;
-const COPIES: u64 = 4;
+const AFTER: u64 = 3;
+const COPIES: u64 = 7;
 /// Bytes of a list for an indirect draw.
 const LIST: u64 = 20;
 
@@ -54,8 +54,10 @@ struct Errand {
     draws: u32,
     most: u32,
     shown: u32,
+    room: u32,
+    hides: u32,
     /// They start at multiples of 256 bytes.
-    pad: [u32; 57],
+    pad: [u32; 55],
 }
 
 /// As in pieces.wgsl.
@@ -101,6 +103,8 @@ struct Pipelines {
     place: wgpu::ComputePipeline,
     choose: wgpu::ComputePipeline,
     share: wgpu::ComputePipeline,
+    reveal: wgpu::ComputePipeline,
+    join: wgpu::ComputePipeline,
     copy: wgpu::ComputePipeline,
 }
 
@@ -139,10 +143,14 @@ pub(super) struct Pieces {
     /// Triangles that the last picture of which it is known had from the lists. Those for shadows are
     /// not among them.
     pub triangles: u64,
+    /// And how many it would have had from them but for what stands before them.
+    pub hidden: u64,
     /// Which list has a part of a placed model, in one of the views.
     lists: HashMap<(usize, u32, u32), u32>,
     /// What there is to do for this picture: the model, and how many groups of threads that takes.
     todo: Vec<(u32, u32)>,
+    /// What the last picture hides waits for this one.
+    pub hides: bool,
     groups: Option<[wgpu::BindGroup; 3]>,
 }
 
@@ -181,7 +189,12 @@ impl Pieces {
                 &[uniform, storage(true), storage(true)],
             ),
             model_layout,
-            choosing_layout: layout(device, "pieces chosen", compute, &[written; 3]),
+            choosing_layout: layout(
+                device,
+                "pieces chosen",
+                compute,
+                &[written, written, written, storage(true)],
+            ),
             copying_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pieces copied"),
                 entries: &copying,
@@ -195,15 +208,17 @@ impl Pieces {
             told: Told {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("pieces told"),
-                    size: 4,
+                    size: 8,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
             },
             triangles: 0,
+            hidden: 0,
             lists: HashMap::new(),
             todo: Vec::new(),
+            hides: false,
             groups: None,
         }
     }
@@ -233,6 +248,8 @@ impl Pieces {
             place: pipeline("cs_place", &self.choosing_layout),
             choose: pipeline("cs_choose", &self.choosing_layout),
             share: pipeline("cs_share", &self.choosing_layout),
+            reveal: pipeline("cs_reveal", &self.choosing_layout),
+            join: pipeline("cs_join", &self.choosing_layout),
             copy: pipeline("cs_copy", &self.copying_layout),
         }
     }
@@ -244,21 +261,24 @@ impl Pieces {
     }
 
     /// Starts anew. `parts` are those of the placed models, and `views` the planes around what each of
-    /// them shows. `find` has the pieces of the model in a slot.
+    /// them shows. `far` is how far things are in the last one, if what is behind them is left out. `find` has
+    /// the pieces of the model in a slot.
     pub(super) fn plan<'a>(
         &mut self,
         ctx: &GpuContext,
         sight: &Sight,
         parts: &[Drawn],
         views: &[Sought],
+        (far, hides): (&wgpu::Buffer, bool),
         find: impl Fn(u32) -> Option<&'a Fine>,
     ) {
         self.collect();
+        self.hides = hides;
         self.lists.clear();
         self.todo.clear();
         self.groups = None;
         let Some(allowed) = sight.slope() else {
-            self.triangles = 0;
+            (self.triangles, self.hidden) = (0, 0);
             return;
         };
         let mut most = 0_u64;
@@ -306,7 +326,7 @@ impl Pieces {
                         self.todo.push((*slot, 1));
                         errands.push(Errand {
                             first: handfuls.len() as u32,
-                            listed: handfuls.len() as u32 * HANDFUL,
+                            listed: 2 * handfuls.len() as u32 * HANDFUL,
                             at: errands.len() as u32,
                             ..Zeroable::zeroed()
                         });
@@ -316,14 +336,15 @@ impl Pieces {
             }
         }
         if self.todo.is_empty() {
-            self.triangles = 0;
+            (self.triangles, self.hidden) = (0, 0);
             return;
         }
         let most = most.min(u64::from(3 * MOST));
         let draws = self.lists.len() as u32;
         let shown = self.lists.keys().filter(|(view, ..)| *view == 0).count() as u32;
         let count = errands.len() as u32;
-        for errand in &mut errands {
+        for (errand, (_, groups)) in errands.iter_mut().zip(&self.todo) {
+            (errand.room, errand.hides) = (groups * HANDFUL, u32::from(hides));
             (errand.errands, errand.draws) = (count, draws);
             (errand.most, errand.shown) = (most as u32, shown);
         }
@@ -331,12 +352,19 @@ impl Pieces {
         self.jobs.write(ctx, &jobs);
         self.handfuls.write(ctx, &handfuls);
         self.errands.write(ctx, &errands);
-        let listed = handfuls.len() as u64 * u64::from(HANDFUL);
-        self.make_room(ctx, [u64::from(draws), u64::from(count), listed, most]);
+        // Each may be chosen or wait.
+        let listed = 2 * handfuls.len() as u64 * u64::from(HANDFUL);
+        let sizes = [u64::from(draws), u64::from(count), listed, most];
+        self.make_room(ctx, sizes, far);
     }
 
     /// Has room for so many lists, errands, pieces and indices.
-    fn make_room(&mut self, ctx: &GpuContext, [draws, errands, listed, most]: [u64; 4]) {
+    fn make_room(
+        &mut self,
+        ctx: &GpuContext,
+        [draws, errands, listed, most]: [u64; 4],
+        far: &wgpu::Buffer,
+    ) {
         use wgpu::BufferUsages as Usage;
         let device = &ctx.device;
         let old = self.room.take();
@@ -357,11 +385,11 @@ impl Pieces {
         let counted = Usage::INDIRECT | Usage::COPY_DST | Usage::COPY_SRC;
         let room = Room {
             counts: make("piece counts", a, numbers * 4, counted),
-            draws: make("piece draws", b, draws * LIST, Usage::INDIRECT),
+            draws: make("piece draws", b, 2 * draws * LIST, Usage::INDIRECT),
             chosen: make("pieces chosen", c, listed * 8, Usage::empty()),
             indices: make("piece indices", d, most * 4, Usage::INDEX),
         };
-        let all = [&room.counts, &room.draws, &room.chosen];
+        let all = [&room.counts, &room.draws, &room.chosen, far];
         let choosing = all.map(wgpu::Buffer::as_entire_binding);
         let of = |stream: &'_ Stream| stream.buffer.clone().expect("there is something to do");
         let (errands, jobs, handfuls) = (of(&self.errands), of(&self.jobs), of(&self.handfuls));
@@ -420,13 +448,7 @@ impl Pieces {
         });
         let each = |pass: &mut wgpu::ComputePass,
                     one: &dyn Fn(&mut wgpu::ComputePass, u32, u32)| {
-            for (i, (slot, groups)) in (0..).zip(&self.todo) {
-                if let Some(fine) = find(*slot) {
-                    pass.set_bind_group(0, job, &[i * size_of::<Errand>() as u32]);
-                    pass.set_bind_group(1, &fine.group, &[]);
-                    one(pass, i, *groups);
-                }
-            }
+            self.each(pass, job, &find, one);
         };
         pass.set_bind_group(2, choosing, &[]);
         pass.set_pipeline(&pipelines.count);
@@ -443,15 +465,73 @@ impl Pieces {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_bind_group(2, copying, &[]);
         pass.set_pipeline(&pipelines.copy);
-        let after = self.lists.len() as u64 * ROOM + AFTER;
         each(&mut pass, &|pass, i, _| {
-            let at = (after + u64::from(i) * COPIES) * 4;
-            pass.dispatch_workgroups_indirect(&room.counts, at);
+            pass.dispatch_workgroups_indirect(&room.counts, self.numbers(i));
         });
         drop(pass);
-        if self.told.state.load(Ordering::Acquire) == FREE {
+        if !self.hides {
+            self.tell(encoder);
+        }
+    }
+
+    /// Adds to the lists for the picture what the last one hides and this one does not.
+    pub(super) fn reveal<'a>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        stamps: Stamps,
+        find: impl Fn(u32) -> Option<&'a Fine>,
+    ) {
+        let (Some([job, choosing, copying]), Some(room), Some(pipelines), true) =
+            (&self.groups, &self.room, &self.pipelines, self.hides)
+        else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("pieces revealed"),
+            timestamp_writes: stamps.compute(Part::Hidden),
+        });
+        pass.set_bind_group(2, choosing, &[]);
+        pass.set_pipeline(&pipelines.reveal);
+        self.each(&mut pass, job, &find, &|pass, _, groups| {
+            pass.dispatch_workgroups(groups, 1, 1);
+        });
+        pass.set_pipeline(&pipelines.join);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_bind_group(2, copying, &[]);
+        pass.set_pipeline(&pipelines.copy);
+        self.each(&mut pass, job, &find, &|pass, i, _| {
+            pass.dispatch_workgroups_indirect(&room.counts, self.numbers(i));
+        });
+        drop(pass);
+        self.tell(encoder);
+    }
+
+    /// Does something for each errand, with its number and how many groups of threads it takes.
+    fn each<'a>(
+        &self,
+        pass: &mut wgpu::ComputePass,
+        job: &wgpu::BindGroup,
+        find: &impl Fn(u32) -> Option<&'a Fine>,
+        one: &dyn Fn(&mut wgpu::ComputePass, u32, u32),
+    ) {
+        for (i, (slot, groups)) in (0..).zip(&self.todo) {
+            if let Some(fine) = find(*slot) {
+                pass.set_bind_group(0, job, &[i * size_of::<Errand>() as u32]);
+                pass.set_bind_group(1, &fine.group, &[]);
+                one(pass, i, *groups);
+            }
+        }
+    }
+
+    /// Where the numbers of an errand are, in bytes.
+    fn numbers(&self, errand: u32) -> u64 {
+        (self.lists.len() as u64 * ROOM + AFTER + u64::from(errand) * COPIES) * 4
+    }
+
+    fn tell(&self, encoder: &mut wgpu::CommandEncoder) {
+        if let (Some(room), FREE) = (&self.room, self.told.state.load(Ordering::Acquire)) {
             let at = (self.lists.len() as u64 * ROOM + 1) * 4;
-            encoder.copy_buffer_to_buffer(&room.counts, at, &self.told.buffer, 0, 4);
+            encoder.copy_buffer_to_buffer(&room.counts, at, &self.told.buffer, 0, 8);
         }
     }
 
@@ -476,18 +556,21 @@ impl Pieces {
             return;
         }
         if let Ok(bytes) = self.told.buffer.slice(..).get_mapped_range() {
-            let count = cast_slice::<u8, u32>(&bytes)[0];
-            self.triangles = u64::from(count / 3);
+            let counts = cast_slice::<u8, u32>(&bytes);
+            self.triangles = u64::from(counts[0] / 3);
+            self.hidden = u64::from(counts[1] / 3);
         }
         self.told.buffer.unmap();
         self.told.state.store(FREE, Ordering::Release);
     }
 
-    /// Draws one of the lists. The vertices and the pipeline must be set.
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass, list: u32) {
+    /// Draws one of the lists, or only what [`Self::reveal`] has added to it. The vertices and the pipeline
+    /// must be set.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass, list: u32, revealed: bool) {
         if let Some(room) = &self.room {
+            let list = u64::from(list) + if revealed { self.lists.len() as u64 } else { 0 };
             pass.set_index_buffer(room.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed_indirect(&room.draws, u64::from(list) * LIST);
+            pass.draw_indexed_indirect(&room.draws, list * LIST);
         }
     }
 }
