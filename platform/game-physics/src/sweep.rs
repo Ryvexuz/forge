@@ -368,9 +368,10 @@ impl Sweeper<'_> {
         }
     }
 
-    /// A step of a character in the air.
-    pub(crate) fn fly(&mut self, at: Vector, across: Vector, height: f32) -> Walked {
-        let limit = at.y - self.half_height() + SKIN;
+    /// A step of a character in the air, or in water. Ground up to `climbs` above its foot takes it
+    /// along, as something that floats does not sink onto a slope that it reaches.
+    pub(crate) fn fly(&mut self, at: Vector, across: Vector, height: f32, climbs: f32) -> Walked {
+        let limit = at.y - self.half_height() + climbs + SKIN;
         if height > 0.0 {
             let risen = self.drop(at, height);
             let at = self.slide(risen.at, across, BESIDE, limit);

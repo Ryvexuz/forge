@@ -1,8 +1,8 @@
 //! Particles and trails: which are drawn, and in what order.
+use super::decoded::PictureFile;
 use super::light::View;
-use super::loading::ModelLoader;
+use super::loading::{Changing, ModelLoader};
 use super::marks::covered;
-use super::model::Picture;
 use super::pipelines::{DEPTH, Each, Layouts, PuffPipelines, Sampling, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Blend, Facing, Particle, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
@@ -21,7 +21,7 @@ pub struct PictureId {
 
 struct Slot {
     turn: u32,
-    picture: Option<(wgpu::TextureView, [u32; 2])>,
+    picture: Option<(Changing, [u32; 2])>,
 }
 
 /// `Puffs` in puffs.wgsl.
@@ -199,14 +199,18 @@ impl Particles {
         self.pipelines.set(sampling);
     }
 
-    fn picture(&self, id: PictureId) -> Option<&(wgpu::TextureView, [u32; 2])> {
+    fn picture(&self, id: PictureId) -> Option<&(Changing, [u32; 2])> {
         let slot = self.slots.get(id.slot as usize)?;
         slot.picture.as_ref().filter(|_| slot.turn == id.turn)
     }
 
-    pub(super) fn add(&mut self, loader: &ModelLoader, picture: &Picture) -> PictureId {
-        let size = [picture.width, picture.height];
-        let view = loader.picture_now(picture, Kind::Color);
+    pub(super) fn add(
+        &mut self,
+        loader: &ModelLoader,
+        picture: &PictureFile,
+    ) -> Result<PictureId, String> {
+        let size = picture.size().into();
+        let shown = loader.file_now(picture, Kind::Color)?;
         let free = self.slots.iter().position(|s| s.picture.is_none());
         let slot = free.unwrap_or_else(|| {
             self.slots.push(Slot {
@@ -215,11 +219,11 @@ impl Particles {
             });
             self.slots.len() - 1
         });
-        self.slots[slot].picture = Some((view, size));
-        PictureId {
+        self.slots[slot].picture = Some((shown, size));
+        Ok(PictureId {
             slot: slot as u32,
             turn: self.slots[slot].turn,
-        }
+        })
     }
 
     pub(super) fn remove(&mut self, id: PictureId) {
@@ -393,6 +397,7 @@ impl Particles {
             let layer = layers[usize::from(part.half)]
                 .get_or_insert_with(|| Layer::new(device, layouts, scene, part.half, sampling));
             use wgpu::BindingResource::TextureView;
+            let shown = picture.and_then(|p| p.0.view());
             let group = bind(
                 device,
                 "particles",
@@ -401,7 +406,7 @@ impl Particles {
                     data.as_entire_binding(),
                     points.as_entire_binding(),
                     order.as_entire_binding(),
-                    TextureView(picture.map_or(scene.nothing, |p| &p.0)),
+                    TextureView(shown.as_ref().unwrap_or(scene.nothing)),
                     TextureView(&layer.depth),
                 ],
             );

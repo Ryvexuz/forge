@@ -49,6 +49,7 @@ mod bounce;
 mod capture;
 mod clouds;
 mod cover;
+mod cuts;
 mod decals;
 mod decoded;
 mod describe;
@@ -75,12 +76,14 @@ mod pieces;
 mod pipelines;
 mod plants;
 mod renderer;
+mod sizes;
 mod sky;
 mod surroundings;
 mod temporal;
 mod texture;
 mod timing;
 mod trodden;
+mod water;
 mod wide;
 mod window;
 
@@ -89,6 +92,7 @@ pub use decals::{
     Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
     TrackPoint,
 };
+pub use decoded::PictureFile;
 pub use describe::{
     Adapt, Air, Backdrop, Blade, Blend, Camera, CloudLayer, Clouds, Cone, Cover, Display,
     Environment, Facing, Fog, Frame, Grid, Instance, LightVolume, Line, Material, Mesh, Mist,
@@ -111,6 +115,7 @@ pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use surroundings::Panorama;
 pub use texture::{Texture, noise};
 pub use timing::GpuTimes;
+pub use water::{River, RiverBank, WAVES, Water, WaterShape};
 pub use wide::{
     LoadedTile, MAX_WIDE_TILES, TileLoader, WIDE_TILE, WIDE_TILE_POINTS, WideGround, WideTile,
     WideTileData,

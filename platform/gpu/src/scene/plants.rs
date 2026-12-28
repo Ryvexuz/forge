@@ -133,6 +133,12 @@ impl StandPatch {
         })
     }
 
+    /// A sphere around all copies, and how large the largest of them is beside the model.
+    pub(super) fn around(&self) -> (Vec3, f32, f32) {
+        let scales = self.copies.iter().map(|copy| copy.scale);
+        (self.center, self.radius, scales.fold(0.0, f32::max))
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.copies.len()

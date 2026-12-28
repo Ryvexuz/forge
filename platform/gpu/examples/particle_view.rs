@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ],
         ..World::default()
     })?;
-    let picture = Some(scene.renderer_mut().add_picture(&puffs())?);
+    let picture = Some(scene.renderer_mut().add_picture(&puffs().into())?);
     let mut env = Environment::default();
     env.sun.direction = [-0.6, 0.55, -0.35];
     env.sun.color = [9.0, 7.6, 5.8];

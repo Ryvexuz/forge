@@ -166,7 +166,7 @@ asset concrete_relief_texture texture "materials/pictures/concrete_relief.jpg"
   bytes 182740
 
 asset crane model "models/crane.glb"
-  sha256 08e2c57c80ed81a00ac0ccba6d133989b3866707b74f3631adfc210816c91efa
+  sha256 0d6e61adc81a563666bab8676c7d988f9d7badbdb1b5d09ba9cbf48a0452ae59
   bytes 199644
 
 asset dust_earth effect "materials/effects/dust_earth.bsfx"
@@ -202,8 +202,8 @@ asset foundry sound-bank "audio/foundry.bsbank"
   bytes 17740
 
 asset furnace model "models/furnace.glb"
-  sha256 2fbd4089538f5282ccf7de7fd59255ca5b6b64e83edb8346832f7f0acf83e2b4
-  bytes 915304
+  sha256 ab62c06782eeb6b9dcb97ea8dfc85bfbf50945abb1e156c57ed7af7e2d6b7863
+  bytes 915300
 
 asset furnace_high_1 sound "sounds/furnace_high_1.ogg"
   sha256 e2a63e409e90f6c73436fcd22323212295236969e20405afa35686f6ee81f1d4
@@ -430,7 +430,7 @@ asset metal_rough_texture texture "textures/metal_rough.jpg"
   bytes 18216
 
 asset mouth_fire effect "effects/mouth_fire.bsfx"
-  sha256 9addbdc215c5b2612625202aff047b80eab6632960fa4f1de141a86e7112d3c3
+  sha256 402b3fb4a5d4c865d47332d43f2f16a3d700b824e4889190cdeff7f3f6185128
   bytes 1913
 
 asset music_air sound "sounds/music_air.ogg"
@@ -702,7 +702,7 @@ asset tank model "models/tank.glb"
   bytes 90440
 
 asset throat_fire effect "effects/throat_fire.bsfx"
-  sha256 729eddd628f892b6c370ae63fe4596f6fd91448a5bb8e581a34b2d88747711df
+  sha256 7c0dd73971f0e042387a54fa87331eb06f9dce952c8b0498e25ddaa190c8638c
   bytes 1911
 
 asset tick_1 sound "sounds/tick_1.wav"

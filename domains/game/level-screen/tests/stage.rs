@@ -55,7 +55,8 @@ impl Window {
         let ctx = Context::default();
         studio_ui::install(&ctx, Theme::Dark);
         let output = GpuOutput::new(gpu, FORMAT);
-        let stage = Stage::new(&output).expect("a renderer");
+        // Other programs may keep the computer busy, which would show in the pictures otherwise.
+        let stage = Stage::patient(&output).expect("a renderer");
         let mut screen = LevelScreen::new(Session::open(&folder.level()).unwrap());
         screen.sound = false;
         let mut window = Self {
@@ -311,6 +312,7 @@ fn the_picture_comes_back_with_a_new_graphics_device() {
     let after = window.settled();
     keep(&after, "new device");
     assert_eq!(window.stage.picture(), id);
+    keep(&before, "old device");
     assert_eq!(changed(&before, &after), 0);
 
     window.keys = vec![Key::F5];

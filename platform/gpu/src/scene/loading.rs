@@ -4,14 +4,15 @@
 //! textures and pipelines, copies the bytes to where the card can read them and records what the
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
-use super::decoded::sum_of;
+use super::cuts;
+use super::decoded::PictureFile;
 use super::graphs::OWN_MAPS;
-use super::levels;
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
 use super::models::{Bending, Bound, Job, Look, Shelved, key_of, pack_finish, solids};
 use super::pieces::{self, Fine};
 use super::pipelines::{Layouts, ModelPipelines};
 use super::renderer::{bind, extent, guarded, texture};
+use super::sizes::{self, Change, Laid, Lie, Sizes, Source};
 use crate::{GpuContext, GpuError};
 use bytemuck::cast_slice;
 use picture_blocks::read::Blocks;
@@ -19,7 +20,7 @@ use picture_blocks::{Care, Kind, Packed, Ready as Whole, Store, Sum};
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
@@ -41,15 +42,46 @@ enum Content {
     File(Kind, Sum, bool),
 }
 
-type Pictures = Arc<Mutex<BTreeMap<Content, Weak<Shared>>>>;
+/// Whether a texture may lack some sizes. Whoever cannot do with that has one of their own.
+type Name = (Content, bool);
 
-/// Pictures that were compressed in the background, for models that show them as they are so far.
-type Ready = Arc<Mutex<VecDeque<(Weak<Shared>, Packed)>>>;
+type Pictures = Arc<Mutex<BTreeMap<Name, Weak<Shared>>>>;
+
+/// Pictures that take the place of what models show so far.
+type Ready = Arc<Mutex<VecDeque<Better>>>;
+
+/// A picture that was compressed in the background, or another set of its sizes.
+struct Better {
+    shared: Weak<Shared>,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    levels: Vec<Vec<u8>>,
+    /// How many of the largest sizes it lacks.
+    lacks: u32,
+    /// Where it was put down, if it is the first compressed one.
+    sum: Option<Sum>,
+}
+
+/// Which sizes of pictures are on the card, and what is on its way there from the disk.
+#[derive(Default)]
+struct Fitting {
+    /// Bytes that they may take. At first there is no limit, and all sizes are there.
+    budget: Mutex<Option<u64>>,
+    waiting: Mutex<Waiting>,
+    /// How many are asked for and not yet in [`Ready`].
+    going: AtomicU32,
+}
+
+#[derive(Default)]
+struct Waiting {
+    changes: VecDeque<Change<Weak<Shared>>>,
+    /// Whether a thread goes through them.
+    runs: bool,
+}
 
 /// A compressed picture on its way to the card, a few rows in each frame.
 pub(super) struct Coming {
-    shared: Weak<Shared>,
-    packed: Packed,
+    better: Better,
     texture: wgpu::Texture,
     /// How many pieces of it are there.
     sent: usize,
@@ -59,10 +91,43 @@ pub(super) struct Coming {
 #[derive(Default)]
 pub(super) struct Shared {
     made: OnceLock<Made>,
-    /// Whether a compressed one has taken the place of the first.
-    changed: AtomicBool,
-    /// The colours of a KTX2 file, see [`Ktx2::small`], for the next model that has it.
-    colors: OnceLock<Arc<Picture>>,
+    /// How often another one has taken its place.
+    changed: AtomicU32,
+    /// Whether some sizes may be missing, and which are once it is a compressed one.
+    fits: bool,
+    sizes: OnceLock<Sizes>,
+    /// What it looks like, with a few pixels, for the next one who has it. See [`Ktx2::small`] and
+    /// [`PictureFile::know`].
+    small: OnceLock<Arc<Picture>>,
+}
+
+/// A picture of something that is not a model, such as a material or the ground. It shows the
+/// compressed one as soon as that is there, so whoever binds it looks at [`Self::changes`].
+#[derive(Clone)]
+pub(super) struct Changing(Arc<Shared>);
+
+impl Changing {
+    /// One that stays as it is.
+    pub(super) fn of(view: wgpu::TextureView) -> Self {
+        let shared = Shared::default();
+        let made = Made {
+            view: Mutex::new(view),
+            pieces: Mutex::default(),
+        };
+        let _ = shared.made.set(made);
+        Self(Arc::new(shared))
+    }
+
+    /// What it shows now, unless the card did not get it.
+    pub(super) fn view(&self) -> Option<wgpu::TextureView> {
+        let made = self.0.made.get()?;
+        Some(lock(&made.view).clone())
+    }
+
+    /// How often it has shown something else.
+    pub(super) fn changes(&self) -> u32 {
+        self.0.changed.load(Ordering::Acquire)
+    }
 }
 
 struct Made {
@@ -76,6 +141,10 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    pub(super) fn sizes(&self) -> Option<&Sizes> {
+        self.sizes.get()
+    }
+
     fn pieces(&self) -> Option<MutexGuard<'_, VecDeque<Piece>>> {
         self.made.get().map(|made| lock(&made.pieces))
     }
@@ -90,6 +159,71 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// Shows this from now on.
+    fn show(&self, view: &wgpu::TextureView) {
+        if let Some(made) = self.made.get() {
+            lock(&made.view).clone_from(view);
+            self.changed.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Notes what a picture looks like, so that nobody has to unpack its file for that.
+    fn know(&self, packed: &Packed) {
+        let few = if packed.kind == Kind::Color { FEW } else { 16 };
+        if let Some(mut small) = packed.small(few) {
+            if packed.kind == Kind::Relief {
+                // Only two of its numbers are kept.
+                for [x, y, z, _] in small.2.as_chunks_mut().0 {
+                    let [a, b] = [*x, *y].map(|v| f32::from(v) / 127.5 - 1.0);
+                    *z = ((1.0 - a * a - b * b).max(0.0).sqrt() * 127.5 + 128.0) as u8;
+                }
+            }
+            let _ = self.small.set(Arc::new(Picture::new(small)));
+        }
+    }
+
+    /// Notes where to find the sizes of it, of which it lacks so many.
+    fn fit(&self, source: Source, format: wgpu::TextureFormat, size: (u32, u32), lacks: u32) {
+        if self.fits
+            && let Some(sizes) = Sizes::new(source, size, format, lacks)
+        {
+            let _ = self.sizes.set(sizes);
+        }
+    }
+}
+
+impl Fitting {
+    /// Reads all that is asked for.
+    fn fetch(&self, store: &Arc<Store>, ready: &Weak<Mutex<VecDeque<Better>>>) {
+        loop {
+            let next = {
+                let mut waiting = lock(&self.waiting);
+                let next = waiting.changes.pop_front();
+                waiting.runs = next.is_some();
+                next
+            };
+            let Some((shared, lacks)) = next else { return };
+            // One that cannot be read stays as it is.
+            if let Some(there) = shared.upgrade()
+                && let Some(sizes) = there.sizes()
+                && let Some(read) = sizes.read(store, lacks)
+                && let Some(ready) = ready.upgrade()
+            {
+                lock(&ready).push_back(Better {
+                    shared,
+                    format: sizes.format(),
+                    size: (read.width, read.height),
+                    levels: read.levels,
+                    lacks,
+                    sum: None,
+                });
+            }
+            self.going.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Makes models ready for one [`super::SceneRenderer`], on any thread. Get it from
 /// [`super::SceneRenderer::loader`].
 #[derive(Clone)]
@@ -101,9 +235,12 @@ pub struct ModelLoader {
     pictures: Pictures,
     /// Pictures are compressed if there is one.
     store: Option<Arc<Store>>,
+    /// The same, also for a graphics card that does not read compressed pictures.
+    cuts: Option<Arc<Store>>,
     /// The longest side of a picture. Larger ones lose their largest sizes.
     most: Arc<AtomicU32>,
     ready: Ready,
+    fitting: Arc<Fitting>,
     white: wgpu::TextureView,
     /// For [`Fine`].
     pub(super) fine_layout: wgpu::BindGroupLayout,
@@ -286,8 +423,10 @@ impl ModelLoader {
             samplers: Samplers::default(),
             pictures: Pictures::default(),
             store: None,
+            cuts: None,
             most: Arc::new(AtomicU32::new(u32::MAX)),
             ready: Ready::default(),
+            fitting: Arc::default(),
             white,
             fine_layout: pieces::model_layout(&ctx.device),
             anisotropy,
@@ -313,6 +452,7 @@ impl ModelLoader {
     /// Compresses pictures from now on, unless the card cannot read such ones, and keeps them in
     /// this store.
     pub(super) fn keep_in(&mut self, store: Option<Arc<Store>>) {
+        self.cuts.clone_from(&store);
         self.store = store.filter(|_| self.reads_blocks());
     }
 
@@ -332,20 +472,11 @@ impl ModelLoader {
     }
 
     /// A texture with this picture, whose bytes are all on their way when this returns.
-    pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> wgpu::TextureView {
-        let whole = || sum_of(picture, kind);
-        if let Some(shared) = self.given(picture, whole, kind, self.most())
-            && let Some(made) = shared.made.get()
-        {
-            self.send(made);
-            return lock(&made.view).clone();
-        }
-        let picture = &*picture.within(self.most(), kind);
-        let content = self.content(picture, |kind| sum_of(picture, kind), kind, false);
-        let shared = self.share(content);
-        let made = self.fill(&shared, content, picture);
+    pub(super) fn file_now(&self, picture: &PictureFile, kind: Kind) -> Result<Changing, String> {
+        let shared = self.bring_picture(picture, (kind, false), (self.most(), false))?;
+        let made = (shared.made.get()).ok_or("the graphics card did not get it")?;
         self.send(made);
-        lock(&made.view).clone()
+        Ok(Changing(shared))
     }
 
     /// The same for light, one color for each pixel. `None` if it is not to be compressed, or if
@@ -413,14 +544,96 @@ impl ModelLoader {
             if let Some(ready) = ready.upgrade()
                 && shared.strong_count() > 0
             {
-                lock(&ready).push_back((shared, packed));
+                lock(&ready).push_back(Better {
+                    shared,
+                    format: format_for(packed.kind),
+                    size: (packed.width, packed.height),
+                    levels: packed.levels,
+                    lacks: 0,
+                    sum: Some(sum),
+                });
             }
         });
     }
 
-    /// Whether pictures that were compressed wait for [`Self::improve`].
+    /// Whether pictures wait for [`Self::improve`], or will soon.
     pub(super) fn has_better(&self) -> bool {
-        !lock(&self.ready).is_empty()
+        // They are in one place before they leave the other.
+        self.fitting.going.load(Ordering::Acquire) > 0 || !lock(&self.ready).is_empty()
+    }
+
+    /// See [`super::SceneRenderer::fit_pictures`].
+    pub(super) fn fit(&self, budget: Option<u64>) {
+        *lock(&self.fitting.budget) = budget;
+    }
+
+    /// How many bytes all sizes of pictures may take, if not all of them have to be there.
+    pub(super) fn pictures_within(&self) -> Option<u64> {
+        *lock(&self.fitting.budget)
+    }
+
+    /// Brings all sizes of every picture at once, for one that has to be right now. Returns whether
+    /// some were missing.
+    pub(super) fn complete(&self) -> bool {
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let mut some = false;
+        for shared in self.fitted() {
+            if let Some(sizes) = shared.sizes()
+                && sizes.lacks() > 0
+                && let Some(read) = sizes.read(store, 0)
+                && let Some(made) = shared.made.get()
+            {
+                self.send(made);
+                let size = (read.width, read.height);
+                let whole = self.upload_levels(sizes.format(), size, &read.levels);
+                self.send(&whole);
+                shared.show(&lock(&whole.view));
+                sizes.arrived(0);
+                some = true;
+            }
+        }
+        some
+    }
+
+    fn fitted(&self) -> Vec<Arc<Shared>> {
+        let known = lock(&self.pictures);
+        let all = known.values().filter_map(Weak::upgrade);
+        all.filter(|shared| shared.sizes().is_some()).collect()
+    }
+
+    pub(super) fn fitted_bytes(&self) -> u64 {
+        let all = self.fitted();
+        all.iter().filter_map(|s| Some(s.sizes()?.now())).sum()
+    }
+
+    /// Has other sizes of pictures brought from the disk, by all that was noted in [`Sizes::see`].
+    pub(super) fn ask(&self, budget: u64) {
+        let Some(store) = &self.store else { return };
+        let all = self.fitted();
+        let going = self.fitting.going.load(Ordering::Acquire) + lock(&self.ready).len() as u32;
+        let changes = sizes::balance(&all, |shared| shared.sizes(), budget, going);
+        if changes.is_empty() {
+            return;
+        }
+        let fitting = &self.fitting;
+        fitting
+            .going
+            .fetch_add(changes.len() as u32, Ordering::AcqRel);
+        let mut waiting = lock(&fitting.waiting);
+        let changes = changes.into_iter();
+        (waiting.changes).extend(changes.map(|(shared, lacks)| (Arc::downgrade(&shared), lacks)));
+        if !waiting.runs {
+            let (fitting, store) = (fitting.clone(), store.clone());
+            let ready = Arc::downgrade(&self.ready);
+            let work = move || fitting.fetch(&store, &ready);
+            waiting.runs = threads::spawn_beside("picture sizes", work).is_ok();
+            if !waiting.runs {
+                let lost = waiting.changes.drain(..).count() as u32;
+                self.fitting.going.fetch_sub(lost, Ordering::AcqRel);
+            }
+        }
     }
 
     /// Whether pictures are still being compressed.
@@ -433,26 +646,21 @@ impl ModelLoader {
     pub(super) fn improve(&self, coming: &mut Option<Coming>) -> bool {
         if coming
             .as_ref()
-            .is_some_and(|it| it.shared.strong_count() == 0)
+            .is_some_and(|it| it.better.shared.strong_count() == 0)
         {
             *coming = None;
         }
         if coming.is_none() {
             let next = std::iter::from_fn(|| lock(&self.ready).pop_front())
-                .find(|(shared, _)| shared.strong_count() > 0);
-            *coming = next.map(|(shared, packed)| Coming {
-                shared,
-                texture: self.room_for(
-                    format_for(packed.kind),
-                    (packed.width, packed.height),
-                    packed.levels.len(),
-                ),
-                packed,
+                .find(|better| better.shared.strong_count() > 0);
+            *coming = next.map(|better| Coming {
+                texture: self.room_for(better.format, better.size, better.levels.len()),
+                better,
                 sent: 0,
             });
         }
         let Some(it) = coming else { return false };
-        let cargo = blocks_of(&it.texture, &it.packed.levels);
+        let cargo = blocks_of(&it.texture, &it.better.levels);
         // About as much as a frame can take without being late.
         let mut bytes = 0;
         let some = cargo[it.sent..].iter().take_while(|cargo| {
@@ -468,11 +676,17 @@ impl ModelLoader {
         if next < cargo.len() {
             return false;
         }
-        if let Some(shared) = it.shared.upgrade()
-            && let Some(made) = shared.made.get()
-        {
-            *lock(&made.view) = it.texture.create_view(&Default::default());
-            shared.changed.store(true, Ordering::Release);
+        let better = &it.better;
+        // All of them were called for since.
+        let late = better.lacks > 0 && self.pictures_within().is_none();
+        if let Some(shared) = better.shared.upgrade().filter(|_| !late) {
+            shared.show(&it.texture.create_view(&Default::default()));
+            if let Some(sum) = better.sum {
+                shared.fit(Source::Kept(sum, 0), better.format, better.size, 0);
+            }
+            if let Some(sizes) = shared.sizes() {
+                sizes.arrived(better.lacks);
+            }
         }
         *coming = None;
         true
@@ -483,7 +697,7 @@ impl ModelLoader {
         let same = look
             .wears
             .iter()
-            .map(has_changed)
+            .map(times_changed)
             .eq(look.bound.changed.iter().copied());
         if !same {
             look.bound = self.bound(&look.finish, &look.wears, &look.ways, look.cut);
@@ -500,7 +714,7 @@ impl ModelLoader {
         cut: bool,
     ) -> Bound {
         // First, so that one that changes meanwhile is bound once more rather than never.
-        let changed = wears.iter().map(has_changed).collect();
+        let changed = wears.iter().map(times_changed).collect();
         let view = |shared: &Option<Arc<Shared>>| {
             let made = shared.as_ref().and_then(|shared| shared.made.get());
             made.map_or_else(|| self.white.clone(), |made| lock(&made.view).clone())
@@ -639,7 +853,7 @@ impl ModelLoader {
         );
         let looks = buffer("model looks", cast_slice(&model.looks), Usage::VERTEX);
         let mut triangles = model.indices.clone();
-        let (mut levels, mut cut) = levels::make(model, &mut triangles);
+        let (mut levels, mut cut) = cuts::make(self.cuts.as_ref(), model, &mut triangles);
         let limits = &self.ctx.limits;
         let size = size_of_val(&triangles[..]) as u64;
         if size > limits.max_buffer_size {
@@ -683,6 +897,7 @@ impl ModelLoader {
         LoadedModel {
             shelved: Some(Shelved {
                 fine,
+                laid: Laid::of(model),
                 positions: positions.buffer,
                 frames: frames.buffer,
                 looks: looks.buffer,
@@ -796,13 +1011,14 @@ impl ModelLoader {
         profiler::zone!("pictures to the card");
         let jobs: Vec<_> = uses.iter().collect();
         let most = self.most();
+        let fits = self.compresses() && self.pictures_within().is_some();
         let brought = threads::each(jobs.len(), |at| {
             let (key, how) = jobs[at];
             let Some(image) = &model.images[key.0] else {
                 return Ok(None);
             };
             // Each thread hears only of its own errors.
-            guarded(&self.ctx, || self.bring(image, *how, most))?
+            guarded(&self.ctx, || self.bring(image, *how, (most, fits)))?
                 .map(|shared| Some((*key, shared)))
                 .map_err(|e| GpuError::InvalidInput(format!("image {}: {e}", key.0)))
         });
@@ -818,24 +1034,12 @@ impl ModelLoader {
         &self,
         image: &Image,
         (kind, exact): (Kind, bool),
-        most: u32,
+        (most, fits): (u32, bool),
     ) -> Result<Arc<Shared>, String> {
+        let fits = fits && !exact;
         let image = match image {
             Image::Pixels(picture) => {
-                if !exact
-                    && let Some(shared) = self.given(picture, || picture.sum(kind), kind, most)
-                {
-                    return Ok(shared);
-                }
-                let less = picture.within(most, kind);
-                let sum = |kind| match &less {
-                    Cow::Borrowed(_) => picture.sum(kind),
-                    Cow::Owned(less) => sum_of(less, kind),
-                };
-                let content = self.content(&less, sum, kind, exact);
-                let shared = self.share(content);
-                self.fill(&shared, content, &less);
-                return Ok(shared);
+                return self.bring_picture(picture, (kind, exact), (most, fits));
             }
             Image::File(image) => image,
         };
@@ -844,7 +1048,7 @@ impl ModelLoader {
         // No picture has a height of zero, so this is never the sum of one.
         let sum = Sum::of(most, 0, kind, image.file.bytes());
         let pixels = exact || !self.reads_blocks();
-        let shared = self.share(Content::File(kind, sum, pixels));
+        let shared = self.share((Content::File(kind, sum, pixels), fits));
         if shared.made.get().is_none() {
             let made = if pixels {
                 self.upload_pixels(image, kind, most)?
@@ -856,8 +1060,47 @@ impl ModelLoader {
         }
         if kind == Kind::Color {
             // While there are other threads to share the work with. Another model may have done it.
-            let colors = shared.colors.get_or_init(|| image.colors().clone());
+            let colors = shared.small.get_or_init(|| image.colors().clone());
             let _ = image.small.set(colors.clone());
+        }
+        Ok(shared)
+    }
+
+    /// The same for a PNG or JPEG file or for pixels. A file is not even unpacked if its compressed
+    /// form is there.
+    fn bring_picture(
+        &self,
+        picture: &PictureFile,
+        (kind, exact): (Kind, bool),
+        (most, fits): (u32, bool),
+    ) -> Result<Arc<Shared>, String> {
+        let shared = self.find_picture(picture, (kind, exact), (most, fits))?;
+        if let Some(small) = shared.small.get() {
+            picture.know(kind, small);
+        }
+        Ok(shared)
+    }
+
+    fn find_picture(
+        &self,
+        picture: &PictureFile,
+        (kind, exact): (Kind, bool),
+        (most, fits): (u32, bool),
+    ) -> Result<Arc<Shared>, String> {
+        if !exact && picture.size().0.max(picture.size().1) > most {
+            let whole = picture.sum(kind, u32::MAX)?;
+            if let Some(shared) = self.given(picture.size(), || whole, (kind, fits), most) {
+                return Ok(shared);
+            }
+        }
+        let size = halved(picture.size(), most);
+        // What is not colour is kept the same way whatever it is for.
+        let kept = |kind| picture.sum(kind, most);
+        let content = self.content(size, kept, kind, exact)?;
+        let shared = self.share((content, fits));
+        if shared.made.get().is_none() {
+            let pixels = || picture.pixels().map(|whole| whole.within(most, kind));
+            self.fill(&shared, content, pixels)?;
         }
         Ok(shared)
     }
@@ -877,17 +1120,24 @@ impl ModelLoader {
         most: u32,
     ) -> Result<Made, String> {
         let colored = kind == Kind::Color;
+        let size = halved(image.file.size(), most);
+        let lacks = match shared.fits {
+            true => sizes::lacking(size.0, size.1),
+            false => 0,
+        };
         let ready = if self.store.is_some()
             && kind == Kind::Numbers
             && !image.file.keeps_channels_apart()
         {
             None
         } else {
-            image.file.ready(most)?
+            image.file.ready((size.0.max(size.1) >> lacks).max(1))?
         };
         if let Some(ready) = ready
             && let Some(format) = format_of(ready.blocks, colored)
         {
+            let source = Source::File(image.clone(), most);
+            shared.fit(source, format, size, lacks);
             return Ok(self.upload_blocks(image, &ready, format));
         }
         let Some(store) = &self.store else {
@@ -900,6 +1150,9 @@ impl ModelLoader {
                 .then(|| store.given_within(whole(), most))
                 .flatten()
         };
+        if let Some(made) = self.first_sizes(store, shared, (kind, sum), 0) {
+            return Ok(made);
+        }
         let packed = match store.get(sum).or_else(given) {
             Some(packed) => packed,
             None => {
@@ -944,6 +1197,7 @@ impl ModelLoader {
         let maps = maps_of(material);
         let mut wears = Vec::new();
         let mut ways = Vec::new();
+        let lies = maps.iter().map(|map| map.as_ref().map(Lie::new));
         for (map, kind) in maps.iter().zip(KINDS) {
             let image = map.and_then(|m| model.textures[m.index]);
             let key = image.map(|i| (i, kind == Kind::Color));
@@ -970,33 +1224,61 @@ impl ModelLoader {
             finish,
             wears,
             ways,
+            lies: lies.collect(),
         }
     }
 
     /// How a picture is kept. If it is `exact`, its pixels are to be seen one by one.
-    fn content(
+    fn content<E>(
         &self,
-        picture: &Picture,
-        sum: impl Fn(Kind) -> Sum,
+        (width, height): (u32, u32),
+        sum: impl Fn(Kind) -> Result<Sum, E>,
         kind: Kind,
         exact: bool,
-    ) -> Content {
-        if self.compresses() && !exact && picture_blocks::fits(picture.width, picture.height) {
-            return Content::Packed(kind, sum(kind));
+    ) -> Result<Content, E> {
+        if self.compresses() && !exact && picture_blocks::fits(width, height) {
+            return Ok(Content::Packed(kind, sum(kind)?));
         }
         let colored = kind == Kind::Color;
-        Content::Plain(colored, sum(if colored { kind } else { Kind::Numbers }))
+        let kind = if colored { kind } else { Kind::Numbers };
+        Ok(Content::Plain(colored, sum(kind)?))
+    }
+
+    /// The small sizes of a picture that the store has, if the others may be missing. The largest
+    /// `skipped` ones never come.
+    fn first_sizes(
+        &self,
+        store: &Arc<Store>,
+        shared: &Shared,
+        (kind, sum): (Kind, Sum),
+        skipped: u32,
+    ) -> Option<Made> {
+        if !shared.fits {
+            return None;
+        }
+        let (packed, size, lacks) = sizes::first(store, sum, skipped)?;
+        // Another one has to take its place, and that one is whole.
+        if !packed.good || lacks == 0 {
+            return None;
+        }
+        shared.know(&packed);
+        let source = Source::Kept(sum, skipped);
+        shared.fit(source, format_for(kind), size, lacks);
+        Some(self.upload_packed(&packed))
     }
 
     /// What another model has with the same picture, or something new to fill.
-    fn share(&self, content: Content) -> Arc<Shared> {
+    fn share(&self, name: Name) -> Arc<Shared> {
         let mut known = lock(&self.pictures);
         known.retain(|_, shared| shared.strong_count() > 0);
-        if let Some(there) = known.get(&content).and_then(Weak::upgrade) {
+        if let Some(there) = known.get(&name).and_then(Weak::upgrade) {
             return there;
         }
-        let new = Arc::default();
-        known.insert(content, Arc::downgrade(&new));
+        let new = Arc::new(Shared {
+            fits: name.1,
+            ..Shared::default()
+        });
+        known.insert(name, Arc::downgrade(&new));
         new
     }
 
@@ -1004,43 +1286,76 @@ impl ModelLoader {
     /// compressed form. `sum` is that of the whole picture.
     fn given(
         &self,
-        picture: &Picture,
+        (width, height): (u32, u32),
         sum: impl FnOnce() -> Sum,
-        kind: Kind,
+        (kind, fits): (Kind, bool),
         most: u32,
     ) -> Option<Arc<Shared>> {
         let store = self.store.as_ref().filter(|store| store.has_given())?;
-        if picture.width.max(picture.height) <= most {
+        let longest = width.max(height);
+        if longest <= most {
             return None;
         }
         let sum = sum();
-        let shared = self.share(Content::Smaller(kind, sum, most));
+        let shared = self.share((Content::Smaller(kind, sum, most), fits));
         if shared.made.get().is_none() {
-            let packed = store.given_within(sum, most)?;
+            let skipped = (0..).find(|skipped| longest >> skipped <= most)?;
+            let made = match self.first_sizes(store, &shared, (kind, sum), skipped) {
+                Some(made) => made,
+                None => {
+                    let packed = store.given_within(sum, most)?;
+                    shared.know(&packed);
+                    self.upload_packed(&packed)
+                }
+            };
             // Another thread may have been faster.
-            let _ = shared.made.set(self.upload_packed(&packed));
+            let _ = shared.made.set(made);
         }
         Some(shared)
     }
 
     /// Puts a picture into its texture unless it is there: compressed if the store has it like that,
     /// and otherwise as it is, while it is compressed in the background.
-    fn fill<'a>(&self, shared: &'a Arc<Shared>, content: Content, picture: &Picture) -> &'a Made {
-        shared.made.get_or_init(|| {
-            let (kind, sum) = match content {
-                Content::Plain(colored, _) => return self.upload(picture, colored),
-                Content::Packed(kind, sum)
-                | Content::Smaller(kind, sum, _)
-                | Content::File(kind, sum, _) => (kind, sum),
-            };
-            if let Some(store) = &self.store {
-                if let Some(packed) = store.get(sum) {
-                    return self.upload_packed(&packed);
-                }
-                self.compress_later(store, shared, (kind, sum), picture);
-            }
-            self.upload(picture, kind == Kind::Color)
-        })
+    /// `picture` is only asked for its pixels if they are needed.
+    fn fill<'a, 'p, E>(
+        &self,
+        shared: &'a Arc<Shared>,
+        content: Content,
+        picture: impl FnOnce() -> Result<Cow<'p, Picture>, E>,
+    ) -> Result<&'a Made, E> {
+        if let Some(made) = shared.made.get() {
+            return Ok(made);
+        }
+        let made = self.made_of(shared, content, picture)?;
+        // Another thread may have been faster.
+        Ok(shared.made.get_or_init(|| made))
+    }
+
+    fn made_of<'p, E>(
+        &self,
+        shared: &Arc<Shared>,
+        content: Content,
+        picture: impl FnOnce() -> Result<Cow<'p, Picture>, E>,
+    ) -> Result<Made, E> {
+        let (kind, sum) = match content {
+            Content::Plain(colored, _) => return Ok(self.upload(&*picture()?, colored)),
+            Content::Packed(kind, sum)
+            | Content::Smaller(kind, sum, _)
+            | Content::File(kind, sum, _) => (kind, sum),
+        };
+        let Some(store) = &self.store else {
+            return Ok(self.upload(&*picture()?, kind == Kind::Color));
+        };
+        if let Some(made) = self.first_sizes(store, shared, (kind, sum), 0) {
+            return Ok(made);
+        }
+        if let Some(packed) = store.get(sum) {
+            shared.know(&packed);
+            return Ok(self.upload_packed(&packed));
+        }
+        let picture = picture()?;
+        self.compress_later(store, shared, (kind, sum), &picture);
+        Ok(self.upload(&picture, kind == Kind::Color))
     }
 
     fn upload(&self, picture: &Picture, colored: bool) -> Made {
@@ -1183,14 +1498,22 @@ fn blocks_of<'a>(to: &'a wgpu::Texture, levels: &'a [Vec<u8>]) -> Vec<Cargo<'a>>
     cargo
 }
 
+/// The size of a picture that was halved until no side is longer than `most`.
+fn halved(mut size: (u32, u32), most: u32) -> (u32, u32) {
+    while size.0.max(size.1) > most.max(1) {
+        size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+    }
+    size
+}
+
 /// The memory that this many pixels take.
 const fn bytes_of(width: u32, height: u32, each: usize) -> usize {
     width as usize * height as usize * each
 }
 
-fn has_changed(shared: &Option<Arc<Shared>>) -> bool {
+fn times_changed(shared: &Option<Arc<Shared>>) -> u32 {
     let changed = |shared: &Arc<Shared>| shared.changed.load(Ordering::Acquire);
-    shared.as_ref().is_some_and(changed)
+    shared.as_ref().map_or(0, changed)
 }
 
 /// For each image of a model, once for colours and once for everything else, what to keep it as,

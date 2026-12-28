@@ -1013,7 +1013,7 @@ impl Client {
         // The server does not wait, so this computer cannot either.
         let looks = world.stream.is_time_to_look();
         world.follow_ground(scripts, looks, Wait::Needed);
-        self.control(world, scripts, step, &steering, false);
+        self.control(world, scripts, step, &steering, false)?;
         let said = world.predicted_graphs();
         self.collect_calls(world, step);
 
@@ -1026,6 +1026,9 @@ impl Client {
         world.assets.end_step();
         world.step_sequences(scripts, (view - before) * STEP);
         let contacts = world.simulate()?;
+        for (id, event) in world.splashes() {
+            scripts.send_event(Some(id), event);
+        }
         let kept = self.keep(world, scripts);
         self.history.push_back(Frame {
             step,
@@ -1054,9 +1057,10 @@ impl Client {
         step: Step,
         steering: &Steering,
         replay: bool,
-    ) {
+    ) -> Result<(), String> {
+        world.wade(self.time(step))?;
         let Some(me) = world.party.me else {
-            return;
+            return Ok(());
         };
         world.party.acting = Acting::Player(me, steering.clone());
         world.party.steering = true;
@@ -1065,6 +1069,7 @@ impl Client {
         }
         world.party.steering = false;
         world.party.acting = Acting::Here;
+        Ok(())
     }
 
     fn keep(&self, world: &World, scripts: &ScriptRuntime) -> BTreeMap<EntityId, Kept> {
@@ -1445,7 +1450,7 @@ impl Client {
                 places: self.places.clone(),
                 ..Steering::default()
             };
-            self.control(world, scripts, missing, &nothing, true);
+            self.control(world, scripts, missing, &nothing, true)?;
             world.simulate()?;
             self.report.replayed += 1;
         }
@@ -1454,7 +1459,7 @@ impl Client {
                 continue;
             }
             world.party.said.clone_from(&frame.said);
-            self.control(world, scripts, frame.step, &frame.steering, true);
+            self.control(world, scripts, frame.step, &frame.steering, true)?;
             for id in &near {
                 let known = self.known.get(id);
                 if let Some(place) = known.and_then(|known| known.place_here(frame.view)) {

@@ -1,11 +1,12 @@
 //! Height fields: grids whose points can be changed while they are on the screen, and larger ones
 //! that come in tiles.
+use super::decoded::PictureFile;
 use super::describe::is_finite;
 use super::light::View;
-use super::loading::ModelLoader;
+use super::loading::{Changing, ModelLoader};
 use super::model::Picture;
 use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage, Task};
-use super::renderer::{bind, extent, texture};
+use super::renderer::{bind, extent, guarded, texture};
 use super::texture::half;
 use super::wide::{
     LoadedTile, PackedWindows, TileLoader, TileTextures, Tiles, WIDE_TILE, WideGround, WideTile,
@@ -59,9 +60,9 @@ pub struct Ground<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct GroundLayer<'a> {
     /// sRGB, multiplied with `tint`.
-    pub color: Option<&'a Picture>,
+    pub color: Option<&'a Arc<PictureFile>>,
     /// As in glTF, with green pointing up in the picture.
-    pub normal: Option<&'a Picture>,
+    pub normal: Option<&'a Arc<PictureFile>>,
     /// Metres that one copy of the pictures covers.
     pub tile: f32,
     pub tint: [f32; 3],
@@ -70,7 +71,7 @@ pub struct GroundLayer<'a> {
     pub relief: f32,
     /// Occlusion in red, roughness in green and height in blue, in the place of `roughness`. Where
     /// layers mix, those that are higher there come first. As large as `color`.
-    pub data: Option<&'a Picture>,
+    pub data: Option<&'a Arc<PictureFile>>,
     /// How the pictures are laid so that they never repeat. Without it they do.
     pub laying: Option<GroundLaying>,
 }
@@ -539,33 +540,65 @@ struct PackedLayer {
 
 /// The pictures of a layer as the shader reads them: height in the fourth channel of the colour, and
 /// occlusion and roughness in the last two of the relief, whose third one can be worked out.
-fn packed(layer: &GroundLayer) -> [Option<Picture>; 2] {
+fn packed(layer: &GroundLayer) -> Result<[Option<Arc<PictureFile>>; 2], String> {
     let Some(data) = layer.data else {
-        return [None, None];
+        return Ok([layer.color, layer.normal].map(Option::<&_>::cloned));
     };
-    let with = |picture: Option<&Picture>, plain: [u8; 4], channels: &[(usize, usize)]| {
-        let (width, height) = picture.map_or((data.width, data.height), |p| (p.width, p.height));
-        let mut rgba = match picture {
-            Some(picture) => picture.rgba.clone(),
-            None => plain.repeat(width as usize * height as usize),
+    let with = |picture: Option<&Arc<PictureFile>>, plain: [u8; 4], channels: Channels| {
+        let sum = |of: &Arc<PictureFile>| of.sum(Kind::Numbers, u32::MAX);
+        let sums = (picture.map(sum).transpose()?, sum(data)?);
+        // A name for all that it is made of. Another number if it is made in another way.
+        let name = format!("a layer of ground 1 {sums:?} {plain:?} {channels:?}");
+        let size = picture.map_or(data.size(), |picture| picture.size());
+        let (picture, data) = (picture.cloned(), data.clone());
+        let draw = move || {
+            let picture = picture.as_ref().map(|picture| picture.pixels());
+            Ok(joined(
+                picture.transpose()?,
+                data.pixels()?,
+                plain,
+                channels,
+            ))
         };
-        for (i, texel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (x, y) = (i as u32 % width, i as u32 / width);
-            let at = (y * data.height / height) * data.width + x * data.width / width;
-            for (to, from) in channels {
-                texel[*to] = data.rgba[at as usize * 4 + from];
-            }
-        }
-        Some(Picture {
-            width,
-            height,
-            rgba,
-        })
+        Ok::<_, String>(Some(Arc::new(PictureFile::drawn(
+            name.as_bytes(),
+            size,
+            draw,
+        ))))
     };
-    [
-        with(layer.color, [255; 4], &[(3, 2)]),
-        with(layer.normal, [128, 128, 255, 255], &[(2, 0), (3, 1)]),
-    ]
+    Ok([
+        with(layer.color, [255; 4], &[(3, 2)])?,
+        with(layer.normal, [128, 128, 255, 255], &[(2, 0), (3, 1)])?,
+    ])
+}
+
+/// To which channels of a picture those of another one go.
+type Channels = &'static [(usize, usize)];
+
+/// A picture, or a plain one, with some channels of another.
+fn joined(
+    picture: Option<&Picture>,
+    data: &Picture,
+    plain: [u8; 4],
+    channels: Channels,
+) -> Picture {
+    let (width, height) = picture.map_or((data.width, data.height), |p| (p.width, p.height));
+    let mut rgba = match picture {
+        Some(picture) => picture.rgba.clone(),
+        None => plain.repeat(width as usize * height as usize),
+    };
+    for (i, texel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % width, i as u32 / width);
+        let at = (y * data.height / height) * data.width + x * data.width / width;
+        for (to, from) in channels {
+            texel[*to] = data.rgba[at as usize * 4 + from];
+        }
+    }
+    Picture {
+        width,
+        height,
+        rgba,
+    }
 }
 
 /// `Land` in land.wgsl.
@@ -590,6 +623,7 @@ struct Shelved {
     data: wgpu::Buffer,
     shape: wgpu::BindGroup,
     whole: wgpu::BindGroup,
+    skin: Skin,
     /// Different after every change.
     revision: u64,
 }
@@ -613,12 +647,7 @@ struct Tones {
 }
 
 impl Tones {
-    fn new(layers: &[GroundLayer], mix: Option<&GroundMix>) -> Self {
-        let tone = |layer: &GroundLayer| {
-            let picture = layer.color.map_or([1.0; 3], super::bounce::mean);
-            std::array::from_fn(|k| picture[k] * layer.tint[k])
-        };
-        let layers: Vec<Vec3> = layers.iter().map(tone).collect();
+    fn new(layers: Vec<Vec3>, mix: Option<&GroundMix>) -> Self {
         let first = layers.first().copied().unwrap_or([0.5; 3]);
         let size = mix.map_or([1, 1], |mix| [mix.columns, mix.rows]);
         let mut out = Self {
@@ -781,8 +810,51 @@ struct Slot {
 struct Cover {
     count: usize,
     layers: [PackedLayer; MAX_GROUND_LAYERS],
-    colors: [wgpu::TextureView; MAX_GROUND_LAYERS],
-    bumps: [wgpu::TextureView; MAX_GROUND_LAYERS],
+    /// The colours of each, and then the reliefs.
+    pictures: Vec<Changing>,
+    /// The colour of each on the whole.
+    tones: Vec<Vec3>,
+}
+
+/// All that one ground shows.
+struct Skin {
+    /// Heights, slopes and the mix.
+    points: [wgpu::TextureView; 4],
+    pictures: Vec<Changing>,
+    /// How often they had changed when they were bound.
+    changes: u32,
+}
+
+impl Skin {
+    fn new(cover: Cover, points: [wgpu::TextureView; 4]) -> Self {
+        Self {
+            points,
+            pictures: cover.pictures,
+            changes: 0,
+        }
+    }
+
+    fn changes(&self) -> u32 {
+        self.pictures.iter().map(Changing::changes).sum()
+    }
+
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        data: &wgpu::Buffer,
+        white: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        // First, so that one that changes meanwhile is bound once more rather than never.
+        self.changes = self.changes();
+        let pictures = self.pictures.iter();
+        let pictures = pictures.map(|picture| picture.view().unwrap_or_else(|| white.clone()));
+        let pictures: Vec<_> = pictures.collect();
+        let mut all = vec![data.as_entire_binding()];
+        let views = self.points.iter().chain(&pictures);
+        all.extend(views.map(wgpu::BindingResource::TextureView));
+        bind(device, "ground", layout, &all)
+    }
 }
 
 impl Cover {
@@ -796,19 +868,6 @@ impl Cover {
             reach: [shape.reach(), f32::from(u8::from(mixed)), last, tiles],
             layers: self.layers,
         }
-    }
-
-    fn bind(
-        &self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        data: &wgpu::Buffer,
-        points: &[wgpu::TextureView; 4],
-    ) -> wgpu::BindGroup {
-        let mut all = vec![data.as_entire_binding()];
-        let views = points.iter().chain(&self.colors).chain(&self.bumps);
-        all.extend(views.map(wgpu::BindingResource::TextureView));
-        bind(device, "ground", layout, &all)
     }
 }
 
@@ -908,9 +967,9 @@ impl Grounds {
         layouts: &Layouts,
         loader: &ModelLoader,
         ground: &Ground,
-    ) -> GroundId {
-        let shelved = self.shelve(ctx, layouts, loader, ground);
-        self.store(shelved)
+    ) -> Result<GroundId, String> {
+        let shelved = self.shelve(ctx, layouts, loader, ground)?;
+        Ok(self.store(shelved))
     }
 
     fn store(&mut self, shelved: Shelved) -> GroundId {
@@ -937,9 +996,10 @@ impl Grounds {
         loader: &ModelLoader,
         id: GroundId,
         ground: &Ground,
-    ) {
-        let shelved = self.shelve(ctx, layouts, loader, ground);
+    ) -> Result<(), String> {
+        let shelved = self.shelve(ctx, layouts, loader, ground)?;
         self.slots[id.slot as usize].ground = Some(shelved);
+        Ok(())
     }
 
     pub(super) fn remove(&mut self, id: GroundId) {
@@ -956,7 +1016,7 @@ impl Grounds {
         layouts: &Layouts,
         loader: &ModelLoader,
         ground: &WideGround,
-    ) -> GroundId {
+    ) -> Result<GroundId, String> {
         let device = &ctx.device;
         self.wide
             .need(|s| GroundPipelines::new(device, layouts, loader.pipelines().light(), (true, s)));
@@ -965,7 +1025,7 @@ impl Grounds {
         shape.measure_tiles(ground.tiles, ground.spans);
         let last = (levels_of(ground.tiles) - 1) as f32;
         let traits = [last, ground.tiles as f32];
-        let cover = self.cover(ctx, loader, ground.layers);
+        let cover = self.cover(ctx, loader, ground.layers)?;
         let mixed = ground.layers.len() > 1;
         let land = cover.land(&shape, mixed, traits);
         let tiles = Tiles::new(ground);
@@ -976,9 +1036,11 @@ impl Grounds {
         });
         let textures = TileTextures::new(device, ground);
         self.changes += 1;
+        let mut skin = Skin::new(cover, textures.views());
         let shelved = Shelved {
             shape: textures.shape(device, layouts, &data),
-            whole: cover.bind(device, &layouts.wide, &data, &textures.views()),
+            whole: skin.bind(device, &layouts.wide, &data, loader.white()),
+            skin,
             body: Body::Wide(Box::new(Wide {
                 shape,
                 tiles,
@@ -990,7 +1052,7 @@ impl Grounds {
             data,
             revision: self.changes,
         };
-        self.store(shelved)
+        Ok(self.store(shelved))
     }
 
     fn wide_mut(&mut self, id: GroundId) -> Result<&mut Wide, String> {
@@ -1121,12 +1183,12 @@ impl Grounds {
         layouts: &Layouts,
         loader: &ModelLoader,
         ground: &Ground,
-    ) -> Shelved {
+    ) -> Result<Shelved, String> {
         let device = &ctx.device;
         self.grid.need(|s| {
             GroundPipelines::new(device, layouts, loader.pipelines().light(), (false, s))
         });
-        let cover = self.cover(ctx, loader, ground.layers);
+        let cover = self.cover(ctx, loader, ground.layers)?;
         self.changes += 1;
 
         let field = Field::new(ground);
@@ -1204,12 +1266,16 @@ impl Grounds {
             data.as_entire_binding(),
             wgpu::BindingResource::TextureView(&views[0]),
         ];
-        Shelved {
-            shape: bind(device, "ground shape", &layouts.land_shape, &shape),
-            whole: cover.bind(device, &layouts.land, &data, &views),
+        let shape = bind(device, "ground shape", &layouts.land_shape, &shape);
+        let tones = cover.tones.clone();
+        let mut skin = Skin::new(cover, views);
+        Ok(Shelved {
+            shape,
+            whole: skin.bind(device, &layouts.land, &data, loader.white()),
+            skin,
             body: Body::Grid(Box::new(Grid {
                 mix: ground.mix.map(|m| (m.columns, m.rows, count)),
-                tones: Tones::new(ground.layers, ground.mix.as_ref()),
+                tones: Tones::new(tones, ground.mix.as_ref()),
                 traced: {
                     let (_, [across, down]) = Grid::traced_size(&field.shape);
                     vec![None; (across * down) as usize]
@@ -1223,13 +1289,18 @@ impl Grounds {
             sight: None,
             data,
             revision: self.changes,
-        }
+        })
     }
 
     /// Uploads the pictures of layers.
-    fn cover(&mut self, ctx: &GpuContext, loader: &ModelLoader, layers: &[GroundLayer]) -> Cover {
+    fn cover(
+        &mut self,
+        ctx: &GpuContext,
+        loader: &ModelLoader,
+        layers: &[GroundLayer],
+    ) -> Result<Cover, String> {
         let device = &ctx.device;
-        let tools = self.tools.get_or_insert_with(|| Tools {
+        self.tools.get_or_insert_with(|| Tools {
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ground indices"),
                 contents: cast_slice(&piece_indices()),
@@ -1246,15 +1317,37 @@ impl Grounds {
         } else {
             layers
         };
-        let packed: Vec<_> = layers.iter().map(packed).collect();
-        let upload = |picture: Option<&Picture>, kind| {
-            picture.map_or_else(
-                || tools.white.clone(),
-                |picture| loader.picture_now(picture, kind),
-            )
+        let packed: Vec<_> = layers.iter().map(packed).collect::<Result<_, _>>()?;
+        let picture = |i: usize| {
+            let (which, kind) = match i.checked_sub(MAX_GROUND_LAYERS) {
+                None => (0, Kind::Color),
+                // How long the normals are where they are mixed says how rough the ground is from
+                // afar, so all numbers count.
+                Some(_) => (1, Kind::Numbers),
+            };
+            let layer = packed.get(i % MAX_GROUND_LAYERS)?;
+            Some((layer[which].as_ref()?, kind))
+        };
+        let shown = threads::each(2 * MAX_GROUND_LAYERS, |i| {
+            let Some((picture, kind)) = picture(i) else {
+                return Ok(Changing::of(loader.white().clone()));
+            };
+            let made = guarded(ctx, || loader.file_now(picture, kind));
+            let made = made.map_err(|e| e.to_string()).flatten();
+            made.map_err(|e| format!("ground layer {}: {e}", i % MAX_GROUND_LAYERS))
+        });
+        let tone = |(layer, [color, _]): (&GroundLayer, &[Option<Arc<PictureFile>>; 2])| {
+            let few = color.as_ref().map(|color| color.few(Kind::Color));
+            let color = few.transpose()?.map_or([1.0; 3], super::bounce::mean);
+            Ok::<_, String>(std::array::from_fn(|k| color[k] * layer.tint[k]))
         };
         let layer = |i: usize| layers.get(i);
-        Cover {
+        Ok(Cover {
+            tones: layers
+                .iter()
+                .zip(&packed)
+                .map(tone)
+                .collect::<Result<_, _>>()?,
             count: layers.len(),
             layers: std::array::from_fn(|i| {
                 layer(i).map_or_else(Zeroable::zeroed, |l| PackedLayer {
@@ -1282,18 +1375,25 @@ impl Grounds {
                     ],
                 })
             }),
-            colors: std::array::from_fn(|i| {
-                let own = packed.get(i).and_then(|[color, _]| color.as_ref());
-                let picture = own.or(layer(i).and_then(|l| l.color));
-                upload(picture, Kind::Color)
-            }),
-            // How long the normals are where they are mixed says how rough the ground is from
-            // afar, so all numbers count.
-            bumps: std::array::from_fn(|i| {
-                let own = packed.get(i).and_then(|[_, bump]| bump.as_ref());
-                let picture = own.or(layer(i).and_then(|l| l.normal));
-                upload(picture, Kind::Numbers)
-            }),
+            pictures: shown.into_iter().collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Binds the pictures of layers anew where one has been compressed since.
+    pub(super) fn renew(&mut self, device: &wgpu::Device, layouts: &Layouts) {
+        let Some(tools) = &self.tools else { return };
+        for ground in self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.ground.as_mut())
+        {
+            if ground.skin.changes() != ground.skin.changes {
+                let layout = match ground.body {
+                    Body::Grid(_) => &layouts.land,
+                    Body::Wide(_) => &layouts.wide,
+                };
+                ground.whole = ground.skin.bind(device, layout, &ground.data, &tools.white);
+            }
         }
     }
 

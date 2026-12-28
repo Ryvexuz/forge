@@ -50,7 +50,7 @@ fn hill(x: f64, z: f64) -> f64 {
 }
 
 /// What is below a place, and how high.
-fn below(game: &Game, x: f32, z: f32) -> (String, f32) {
+pub fn below(game: &Game, x: f32, z: f32) -> (String, f32) {
     let ray = Ray {
         origin: Vec3::new(x, 60.0, z),
         direction: -Vec3::Y,

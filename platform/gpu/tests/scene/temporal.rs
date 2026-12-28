@@ -5,7 +5,7 @@ use super::*;
 use gpu::scene::{
     Adapt, Backdrop, Blend, Display, Line, Meadow, Model, ModelId, Outline, Particle,
     ParticleBatch, ParticleLook, Placed, Post, Rows, Smoothing, Stand, StandCopy, StandLevel,
-    StandPatch,
+    StandPatch, WAVES, Water, WaterShape,
 };
 use materials::{Blend as Sort, Value};
 
@@ -840,4 +840,52 @@ fn mirrors_show_the_same_with_time_as_with_samples() {
     let with = apart(&last(Smoothing::Temporal, 1.0, 1.0), &right);
     println!("{with} with time, {plain} where nothing is mirrored, {without} without mirrors");
     assert!(with < plain + 0.25 * without, "{with} {plain} {without}");
+}
+
+#[test]
+fn waves_leave_nothing_behind_as_they_go() {
+    let _gpu = serial();
+    let mut scene = capture(&lattice());
+    let env = day();
+    // High waves of murky water with foam that go past the posts as fast as such waves do.
+    let water = |t: f32| {
+        let mut waves = [[0.0; 4]; WAVES];
+        waves[0] = [0.4, 2.0, 0.35, -4.5 * t];
+        waves[1] = [-1.1, 2.9, 0.04, -5.5 * t];
+        [Water {
+            shape: WaterShape::Lake {
+                middle: [0.0, -0.5, 0.0],
+                right: [1.0, 0.0],
+                half: [15.0; 2],
+            },
+            waves,
+            time: f64::from(t),
+            flow: [0.0; 2],
+            color: [0.01, 0.05, 0.06],
+            clear: 0.05,
+            foam: 1.0,
+            at_eye: None,
+        }]
+    };
+    let at =
+        |scene: &mut SceneCapture, i: u32, draw: fn(&mut SceneCapture, &Frame) -> CapturedImage| {
+            let t = i as f32 * STEP;
+            let frame = Frame {
+                time: t,
+                cut: i == 0,
+                waters: &water(t),
+                ..Frame::new(view(0.0), env)
+            };
+            draw(scene, &frame)
+        };
+    add_up(&mut scene, 1.0);
+    let time = clip(&mut scene, 30, |scene, i| at(scene, i, shot));
+    let still = at(&mut scene, 0, truth);
+    let right = at(&mut scene, 29, truth);
+    let samples = at(&mut scene, 29, shot);
+    let [time, samples, moved] = [&time, &samples, &still].map(|image| apart(image, &right));
+    println!("{time} with time, {samples} with samples, {moved} from the first to the last");
+    // With the movement of a surface that lies still it is 1.15.
+    assert!(time < 1.1 * samples, "{time} {samples}");
+    assert!(time < 0.5 * moved, "{time} {moved}");
 }

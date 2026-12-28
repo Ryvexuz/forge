@@ -22,6 +22,11 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
   the one before. Plants have [their own](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-the-ground).
 
+Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
+name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
+2.8 million triangles, needs 9.2 s of processor time for them the first time: its first picture is there after
+20 s, and on later starts after 11 s. Who changes how they are made has to raise `VERSION` in `cuts.rs`.
+
 `cargo run --release --example model_levels MODEL.glb` draws a model with and without them at the distances
 where they take over, and says what they save and how much the pictures differ.
 
@@ -92,7 +97,7 @@ choosing the pieces 0.9 to 1.5 ms. For 25 boulders side by side pieces save noth
 (25.0 and 23.4 ms, against 164 ms for all 47 million triangles), so they are not used there.
 
 Cutting takes 0.6 s for each million triangles, on half of the threads there are, and the pieces take about as
-much memory as the triangles again. There is nothing on the disk to spare that the next time.
+much memory as the triangles again.
 
 | | Here | [Unreal's Nanite](https://dev.epicgames.com/documentation/en-us/unreal-engine/nanite-virtualized-geometry-in-unreal-engine) |
 |---|---|---|
@@ -607,6 +612,45 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
 steps between surfaces stay when dark parts come up by two stops.
 
+## Water
+
+`Frame::waters` has the sea, lakes and rivers. A `Water` has a shape, waves, a colour of its own when it is
+deep, and how far one can look into it. It is drawn after everything solid, over a copy of the picture so far.
+What is below the surface shows through it, bent by the waves, and takes on the colour of the water with every
+metre. Smooth water mirrors the sky and, with [mirrors](#mirrors), what stands around it. White water lies
+along shores, on the crests of high waves and where a river is steep.
+
+- The waves are those of `live_link::water::Swell`, on which things float. `shaders/scene/waves.wgsl` adds them
+  up again, and a test compares the two. The same time gives the same picture.
+- A sea or lake is one grid that is finest below the eye. Waves too short for it, or for a pixel, only make
+  the surface rougher. Ripples bend the light but do not move the surface.
+- With the eye below the surface, everything takes on the colour of the water. `Water::at_eye` says how high
+  still water is there. An eye at the surface sees both.
+- Glass, particles and all else that is transparent is drawn after the water. Below the surface it is hidden
+  from above, such as bubbles in a lake.
+- Nothing of the water is in the depth that mirrors, bounced light and occlusion use, so a mirror shows the
+  ground of a lake where it cannot find the picture of its surface.
+- How far it is to the ground comes from a picture of half the size, so the edge of a bank below the surface
+  has small steps where deep water begins behind it.
+- What a mirror cannot find is the sky, never the ground below the horizon, as beyond open water is more water.
+- From close above the surface, what lies on the ground jumps to the side where a post stands before it, as what
+  is in front of the water is not looked through, and edges of what the water mirrors have small steps.
+- Light does not gather on the ground below waves, and nothing that moves leaves a wake.
+
+On a Radeon 740M with 1920 × 1080 pixels at `Quality::HIGH` (`cargo run --release --example water_view FOLDER
+--measure`, in a level with a sea, a lake and a river):
+
+| In view | Samples | Without mirrors | Temporal | Without mirrors |
+|---|---|---|---|---|
+| A lake over half of the picture | 2.5 ms | 1.7 ms | 2.0 ms | 1.2 ms |
+| The same from close to its surface | 2.8 ms | 2.0 ms | 2.2 ms | 1.4 ms |
+| The sea behind a beach | 1.6 ms | 1.3 ms | 1.1 ms | 0.7 ms |
+| The sea over half of the picture, from 40 m above it | 3.2 ms | 2.6 ms | 2.4 ms | 1.8 ms |
+| From below the surface | 2.8 ms | 2.6 ms | 1.5 ms | 1.4 ms |
+
+Of the first one with samples about 0.3 ms are the copy of what is behind the surface, 0.9 ms drawing anything over that many
+pixels with four samples each, 0.5 ms light and waves, and 0.8 ms mirrors.
+
 ## Decals and tracks
 
 `gpu::scene::Decal` is a box that lays a picture onto the surfaces in it, and `Track` draws one out along a
@@ -715,8 +759,8 @@ Studio use `.broadsword/pictures` in the project, or the cache folder of the use
 | Skies | BC6H |
 
 The first start shows every picture as it is. Once nobody has asked for one for two seconds, a single thread compresses
-them with all their smaller sizes and writes them down under a sum of their contents. Models change to them while the
-game runs, 2 MB in each frame. Ground, skies, particles and pictures of node materials have them from the next start on.
+them with all their smaller sizes and writes them down under a sum of their contents. Everything changes to them while
+the game runs, 2 MB in each frame. Only skies have them from the next start on.
 Decals share one texture and are 512 pixels wide, so they are compressed at once, in a quicker way.
 
 These stay as they are: sides that are not multiples of 4, fewer than 64 × 64 pixels, pictures that are to be seen pixel
@@ -748,6 +792,34 @@ and without compressed pictures, so these differences say little:
 
 The images differ by 0.7 of 255 on average in the Foundry (44.7 dB) and by 0.5 in the wood (43.4 dB).
 
+### Only the sizes that can be seen
+
+`SceneRenderer::fit_pictures`, which games use, keeps only those sizes of model pictures on the card that the view has a
+use for. A model comes with sizes up to 256 pixels. Every eight frames the renderer works out what is needed, and a
+thread reads the rest from the store or the KTX2 file. The card takes 2 MB of it in each frame.
+
+When a model is loaded, its triangles are sorted into patches, up to 24 along its longest side. Each patch knows how
+densely pictures lie on nine tenths of its area, for both sets of coordinates. With the distance to the nearest corner of
+the patch this says how many texels a pixel covers, and with two or more the largest size cannot be seen. So the picture
+is the same to the last bit as with all sizes, at six distances from 1.1 to 80 m, once the sizes are there
+(`pictures_have_the_sizes_that_can_be_seen_and_look_the_same`). What is behind the eye counts too, so turning around
+shows nothing coarse.
+
+`Quality::picture_room` is what they may take: 256 MB for `low`, 512 for `medium`, 1 GB for `high` and 2 for `best`. If
+that is not enough, everything gets coarser by the same step. A size that is no longer needed goes after ten seconds, or
+at once if there is no room.
+
+The Bistro street at 1920 × 1080 with `high`, on a Radeon 740M:
+
+| | All sizes | Those that can be seen |
+|---|---|---|
+| Pictures of models, at three places | 245 MB | 85, 142 and 147 MB |
+| Everything on the card | 842 MB | 682, 739 and 744 MB |
+| GPU | 38.6 to 41.9 ms | 38.2 to 41.8 ms |
+
+Pictures that stand alone, as in tests and in Studio, have all sizes. So have those of ground, decals, particles and
+materials of nodes, and those that are not compressed yet.
+
 ### KTX2 files
 
 Models may bring `.ktx2` pictures, named by `KHR_texture_basisu` in their glTF, and so may everything else that reads a
@@ -770,11 +842,26 @@ loaded: 1024 pixels for `low`, 2048 for `medium`, and no limit above.
 
 | | Colours | When | Large pictures |
 |---|---|---|---|
-| Here | BC7 | In the background while the picture shows | Whole |
+| Here | BC7 | In the background while the picture shows | Only the sizes that can be seen |
 | [Unreal](https://docs.unrealengine.com/4.27/RenderingAndGraphics/Textures/TextureCompressionSettings) | BC1 or BC3, BC7 if asked for | At import | [Only the sizes in view](https://dev.epicgames.com/documentation/en-us/unreal-engine/streaming-virtual-texturing-in-unreal-engine) |
 | [Unity](https://docs.unity3d.com/2023.2/Documentation/Manual/texture-compression-formats.html) | BC1 or BC3, BC7 if asked for | At import | |
 | [Godot](https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/importing_images.html) | BC1 or BC3, BC7 if asked for | At import | |
 
-BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: loading only the sizes
-that are in view, packages that bring their compressed pictures along, and skipping the reading of a PNG or JPEG whose
-compressed picture is there.
+BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: tiles of
+very large pictures, as Unreal has them.
+
+A PNG or JPEG file of a model, a material, the ground or a particle is only unpacked if its compressed picture is not there
+yet (`PictureFile`). That is found by the bytes of the file. What bounced light and glowing parts need of its
+colours comes from the small sizes of the compressed picture. A damaged file is therefore named when it goes to the
+card, not when the model is read. Until the first picture of a level, on a Radeon 740M with all compressed pictures
+there (medians of six starts, in turns with the version before, which also cut every model anew and drew the flat
+pictures of plants, while other programs were compiling):
+
+| | First picture | Processor time | Most memory |
+|---|---|---|---|
+| Foundry, day | 1.9 s, was 3.0 s | 1.7 s, was 4.1 s | 352 MB, was 548 MB |
+| Wood | 2.1 s, was 5.0 s | 4.7 s, was 7.5 s | 299 MB, was 463 MB |
+
+The flat pictures that stand in for plants far away (`Model::impostor`) are named after the model that they show, so
+they are only drawn if their compressed form is not there. In the same way the ground names the pictures that it puts
+together from several. Decals and skies are still unpacked every time.

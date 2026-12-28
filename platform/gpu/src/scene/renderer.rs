@@ -3,6 +3,7 @@ use super::bounce::{self, Bounce};
 use super::clouds::{Clouds, Given, Weather};
 use super::cover::Cover;
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
+use super::decoded::PictureFile;
 use super::describe::Projection;
 use super::describe::{
     Air, Environment, Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World,
@@ -26,7 +27,7 @@ use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
 use super::mirrors::{Mirrors, ROUGHEST};
 use super::mist;
-use super::model::{Model, Picture, half_box, pack_direction, sphere, stretch, turned_box};
+use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
 use super::models::{Drawn, ModelBatch, ModelId, Models, Order, Placement, Shelved};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pieces::Sought;
@@ -35,11 +36,13 @@ use super::pipelines::{
     Sampling, Stage, source, without,
 };
 use super::plants;
+use super::sizes::Gaze;
 use super::sky::Atmosphere;
 use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::temporal::{Temporal, Turns};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
+use super::water::{Basin, Waters};
 use super::wide::{LoadedTile, TileLoader, WideGround, WideTile};
 use super::{
     Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Sky, Smoothing, Vec3, dot, sub,
@@ -580,6 +583,8 @@ pub struct SceneRenderer {
     /// Where pictures add up, while they do.
     temporal: Option<Temporal>,
     stills: bool,
+    /// See [`Self::fit_pictures`].
+    fits: bool,
     /// The matrix of each shadow map that is drawn. There are more when more had to be drawn.
     casters: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// All lights, which of them each cell of the view needs, and their shadow maps.
@@ -603,6 +608,7 @@ pub struct SceneRenderer {
     mist: mist::Air,
     eyes: Eyes,
     marks: Marks,
+    waters: Waters,
     particles: Particles,
     quality: Quality,
     waits: bool,
@@ -776,6 +782,7 @@ impl SceneRenderer {
             steady: uniform("steady globals", size_of::<Globals>() as u64),
             temporal: None,
             stills: false,
+            fits: false,
             globals_only: bind(
                 device,
                 "globals",
@@ -806,6 +813,7 @@ impl SceneRenderer {
             mist: mist::Air::new(device),
             eyes: Eyes::new(device),
             marks: Marks::new(format),
+            waters: Waters::default(),
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx, atmosphere.picture()),
             atmosphere,
@@ -869,6 +877,8 @@ impl SceneRenderer {
         let sampling = sampling_of(quality, self.stills);
         self.models.pipelines().set_sampling(sampling);
         self.models.loader.limit_pictures(quality.pictures);
+        let fits = self.fits && !self.stills;
+        self.models.loader.fit(fits.then_some(quality.picture_room));
     }
 
     /// Whether every picture stands alone, as those of a [`super::SceneCapture`] do. Then
@@ -987,11 +997,32 @@ impl SceneRenderer {
         self.models.loader.keep_in(store);
     }
 
-    /// Whether pictures were compressed that models do not show yet. They do after a few more
+    /// Has models that come from now on keep only those sizes of their pictures on the graphics card
+    /// that can be seen from where the eye is. The others follow from the disk within some frames
+    /// when it comes closer, and go again when they take room that is needed elsewhere. All of them
+    /// together take no more than [`Quality::picture_room`]: if that is not enough, all pictures get
+    /// coarser. Otherwise, as at first, all sizes are there from the start.
+    ///
+    /// This is for compressed pictures, see [`Self::compress_pictures`]. Others stay whole, as do
+    /// those of ground, decals, particles and materials made of nodes. Pictures that stand alone
+    /// have all sizes too, see [`Self::set_stills`].
+    pub fn fit_pictures(&mut self, fits: bool) {
+        self.fits = fits;
+        self.set_quality(self.quality);
+    }
+
+    /// Whether pictures were compressed or have come in other sizes that models do not show yet, or
+    /// whether such ones may be asked for. They are there after a few more
     /// images, so somebody who only draws when something has changed draws again.
     #[must_use]
     pub fn has_better_pictures(&self) -> bool {
         self.models.has_better_pictures()
+    }
+
+    /// The bytes on the graphics card that [`Self::fit_pictures`] has a say in.
+    #[must_use]
+    pub fn fitted_bytes(&self) -> u64 {
+        self.models.loader.fitted_bytes()
     }
 
     /// Whether some pictures are still being compressed in the background.
@@ -1074,12 +1105,12 @@ impl SceneRenderer {
 
     /// Uploads a picture for particles. Its colour is sRGB, and should go on under parts that are
     /// see-through, or these show as an edge.
-    pub fn add_picture(&mut self, picture: &Picture) -> Result<PictureId, GpuError> {
+    pub fn add_picture(&mut self, picture: &PictureFile) -> Result<PictureId, GpuError> {
         self.check()?;
         let limit = self.ctx.limits.max_texture_dimension_2d;
         picture.check(limit).map_err(GpuError::InvalidInput)?;
         let loader = self.models.loader();
-        guarded(&self.ctx, || self.particles.add(loader, picture))
+        guarded(&self.ctx, || self.particles.add(loader, picture))?.map_err(GpuError::InvalidInput)
     }
 
     /// Frees a picture. Its id is never used again, and removing it twice does nothing.
@@ -1116,7 +1147,8 @@ impl SceneRenderer {
         ground.check(limit).map_err(GpuError::InvalidInput)?;
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
         let loader = self.models.loader();
-        guarded(&ctx, || self.grounds.add(&ctx, layouts, loader, ground))
+        guarded(&ctx, || self.grounds.add(&ctx, layouts, loader, ground))?
+            .map_err(GpuError::InvalidInput)
     }
 
     /// Puts another ground in the place of one. Its id stays the same.
@@ -1128,8 +1160,9 @@ impl SceneRenderer {
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
         let loader = self.models.loader();
         guarded(&ctx, || {
-            self.grounds.replace(&ctx, layouts, loader, id, ground);
-        })
+            self.grounds.replace(&ctx, layouts, loader, id, ground)
+        })?
+        .map_err(GpuError::InvalidInput)
     }
 
     /// Makes room for ground of many kilometres, of which the graphics card gets the tiles near the
@@ -1146,7 +1179,8 @@ impl SceneRenderer {
         let loader = self.models.loader();
         guarded(&ctx, || {
             self.grounds.add_wide(&ctx, layouts, loader, ground)
-        })
+        })?
+        .map_err(GpuError::InvalidInput)
     }
 
     /// Prepares tiles of a wide ground on any thread, for as long as it is not removed.
@@ -1302,6 +1336,7 @@ impl SceneRenderer {
         for look in looks.chain(frame.ribbons.iter().map(|b| &b.look)) {
             self.particles.check(look).map_err(GpuError::InvalidInput)?;
         }
+        Waters::check(frame.waters)?;
         for id in frame.grounds {
             self.grounds.check(*id).map_err(GpuError::InvalidInput)?;
         }
@@ -1424,9 +1459,12 @@ impl SceneRenderer {
         let queue = &ctx.queue;
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let sight = Sight::new(&view, size.1 as f32, self.quality.models);
+        let gaze = Gaze::new(&view, size.1 as f32);
+        self.models.look_at(frame.models, frame.stands, &gaze);
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
-        if placed.iter().any(|d| d.through)
+        let wet = frame.display != Display::Wire && self.waters.prepare(&ctx, frame.waters, &view);
+        if (wet || placed.iter().any(|d| d.through))
             && let Some(targets) = &self.targets
             && targets.behind.is_none()
         {
@@ -1486,6 +1524,7 @@ impl SceneRenderer {
         let sunlit = lit && frame.environment.sun.color.iter().any(|c| *c > 0.0);
         let wire = frame.display == Display::Wire && p.wire.is_some();
         let sun = unit(frame.environment.sun.direction, [0.0, 1.0, 0.0]);
+        self.grounds.renew(&ctx.device, &self.layouts);
         let spreads = self.grounds.gather(queue, frame.grounds, &view);
         let shadow_distance = frame.environment.sun.shadow_distance;
         let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);
@@ -1694,8 +1733,11 @@ impl SceneRenderer {
         let meshes = !(loaded.items.is_empty() && moving.is_empty());
         let meshes = meshes.then(|| p.mesh.job(lacks)).flatten();
         let others = self.grounds.jobs(lacks).chain(meshes).collect();
-        let compiling =
-            self.models.fit(gpu, lacks, all, others, self.waits) || self.models.graphs.busy();
+        let compiling = self.models.fit(gpu, lacks, all, others, self.waits)
+            | self
+                .waters
+                .fit(gpu, self.light, (sampling, lacks), self.waits)
+            || self.models.graphs.busy();
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches, first_glowing);
         let [all, bits, maps_of] = &self.lights;
@@ -2179,7 +2221,8 @@ impl SceneRenderer {
         }
 
         if let Some(turns) = &mut targets.turns {
-            if !displaced.is_empty() || !swayers.is_empty() || !grass.is_empty() {
+            let moves = !displaced.is_empty() || !swayers.is_empty() || !grass.is_empty();
+            if moves || self.waters.moves() {
                 turns.need_movers(&ctx.device, inner);
             }
             if !clear_models.is_empty() || !glass.is_empty() || !sprites.is_empty() {
@@ -2436,7 +2479,7 @@ impl SceneRenderer {
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
-        if shades || gathers.is_some() || mirrored || globals.mist[0] > 0.0 {
+        if shades || gathers.is_some() || mirrored || wet || globals.mist[0] > 0.0 {
             let (from, to) = (&targets.distance_from, &targets.distance);
             full(enc, "distance", &p.distance, from, to, part, clear);
         }
@@ -2503,7 +2546,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(depth_target(
                     &targets.depth,
                     None,
-                    twice || apart || marked,
+                    twice || apart || marked || wet,
                 )),
                 timestamp_writes: stamps.pass(Part::Solid),
                 occlusion_query_set: None,
@@ -2535,10 +2578,34 @@ impl SceneRenderer {
             } else {
                 sky(&mut pass);
             }
-            if !twice && !apart && !split {
+            if !twice && !apart && !split && !wet {
                 veils(&mut pass, &glass);
                 last(&mut pass);
             }
+        }
+        let basin = Basin {
+            color: &targets.color,
+            depth: &targets.depth,
+            distance: &targets.distance,
+            frame: &targets.frame,
+            world: &loaded.bindings,
+        };
+        if let (true, Some((_, first))) = (wet, &targets.behind) {
+            let times = || stamps.pass(Part::Water);
+            if let Some([x, y, width, height]) = self.waters.seen(inner) {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("behind water"),
+                    color_attachments: &[Some(color_target(first, clear))],
+                    timestamp_writes: times(),
+                    ..Default::default()
+                });
+                pass.set_scissor_rect(x, y, width, height);
+                pass.set_pipeline(&p.resolve);
+                pass.set_bind_group(0, &targets.resolve_from, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let count = self.waters.lay(gpu, enc, &basin, (sampling, lacks), times);
+            draws.set(draws.get() + count);
         }
         let solid_scene = (targets.turns.as_ref()).and_then(|turns| turns.solid.as_ref());
         let solid_scene = solid_scene.filter(|_| twice || apart || split);
@@ -2549,28 +2616,22 @@ impl SceneRenderer {
                 copy.size(),
             );
         }
-        if split {
+        let dims = wet && self.waters.is_around_eye();
+        // Glass and the like have their own pass where something has to know what is behind them.
+        if twice || split || (wet && !apart) {
+            if let (true, Some((copy, first))) = (twice, &targets.behind) {
+                let from = &targets.resolve_from;
+                full(enc, "resolve", &p.resolve, from, first, Part::Clear, clear);
+                models.pipelines().halve(&ctx, &self.layouts, enc, copy);
+            }
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("see-through"),
                 color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, true)),
-                timestamp_writes: stamps.pass(Part::Clear),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &targets.frame, &[]);
-            pass.set_bind_group(1, &loaded.bindings, &[]);
-            veils(&mut pass, &glass);
-            last(&mut pass);
-        }
-        if let (true, Some((copy, first))) = (twice, &targets.behind) {
-            let from = &targets.resolve_from;
-            full(enc, "resolve", &p.resolve, from, first, Part::Clear, clear);
-            models.pipelines().halve(&ctx, &self.layouts, enc, copy);
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("see-through"),
-                color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, apart || marked)),
+                depth_stencil_attachment: Some(depth_target(
+                    &targets.depth,
+                    None,
+                    apart || marked || dims,
+                )),
                 timestamp_writes: stamps.pass(Part::Clear),
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -2600,7 +2661,7 @@ impl SceneRenderer {
                 at += usize::from(next.is_some());
                 let ends = at == groups.len();
                 // With nothing in front, the layer can wait until the samples become one.
-                let waits = ends && next.is_none() && sprites.is_empty() && !adds;
+                let waits = ends && next.is_none() && sprites.is_empty() && !adds && !dims;
                 if let Some(layer) = layer {
                     draws.set(draws.get() + clouds.len() as u32);
                     let world = [&targets.frame, &loaded.bindings];
@@ -2635,6 +2696,20 @@ impl SceneRenderer {
                 }
             }
         }
+        if dims {
+            let times = stamps.pass(Part::Water);
+            let mut count = self.waters.dim(gpu, enc, &basin, (sampling, lacks), times);
+            if let Some((_, solid)) = solid_scene {
+                // Water around the eye is no reason to forget what is behind it.
+                let basin = Basin {
+                    color: solid,
+                    ..basin
+                };
+                let times = stamps.pass(Part::Water);
+                count += self.waters.dim(gpu, enc, &basin, (sampling, lacks), times);
+            }
+            draws.set(draws.get() + count);
+        }
 
         let turn = self.temporal.as_ref().map_or(0, Temporal::turn);
         if let (Some(temporal), Some(turns), Some(adding)) =
@@ -2643,6 +2718,7 @@ impl SceneRenderer {
             // Depth, and what else has to be there, is final by now.
             let moves = grass.iter().any(|patch| patch.away < sways);
             let moves = moves || !displaced.is_empty() || !swayers.is_empty();
+            let moves = moves || self.waters.moves();
             let ways = turns.movers.as_ref().filter(|_| moves && !wire);
             if let Some(ways) = ways {
                 let empty = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
@@ -2667,6 +2743,9 @@ impl SceneRenderer {
                 if grass.iter().any(|patch| patch.away < sways) {
                     self.grass.draw(&mut pass, &adding.blades);
                 }
+                let kind = (sampling, lacks);
+                let count = self.waters.draw_moved(gpu, &mut pass, &basin, kind);
+                draws.set(draws.get() + count);
             }
             use wgpu::BindingResource::{Sampler, TextureView};
             let (none, part) = (&self.nothing, Part::Past);
@@ -3778,7 +3857,7 @@ pub(super) fn color_target(
     }
 }
 
-fn depth_target(
+pub(super) fn depth_target(
     view: &wgpu::TextureView,
     clear: Option<f32>,
     keep: bool,

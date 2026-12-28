@@ -223,6 +223,17 @@ impl Seen {
         }
     }
 
+    /// For a game that has been started before. Its compressed pictures, which look a little
+    /// different, are there from the beginning and do not come at any time.
+    fn again(game: &Game) -> Self {
+        let mut before = Self::new();
+        before.draw(game);
+        while before.capture.renderer().is_compressing() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self::new()
+    }
+
     fn draw(&mut self, game: &Game) -> (SceneStats, CapturedImage) {
         let Self { show, capture } = self;
         show.sync(game, capture.renderer_mut()).unwrap();
@@ -270,13 +281,13 @@ fn garden_with(
 fn the_first_picture_shows_all_that_grows() {
     let folder = Folder::new("plants-first");
     let bare = start(&garden(&folder, 64.0, "", [0.0, 20.0, 0.0]));
-    let mut seen = Seen::new();
-    let (stats, empty) = seen.draw(&bare);
-    assert_eq!((stats.plants, stats.blades), (0, 0));
-
     let plants = "  plant Block model cube every 4 size 0.5 0.5 color 1 0.1 0.1 reach 60\n  \
                   plant Grass on Moss every 0.4 size 0.3 0.6 reach 60\n";
     let game = start(&garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]));
+    let mut seen = Seen::again(&game);
+    let (stats, empty) = seen.draw(&bare);
+    assert_eq!((stats.plants, stats.blades), (0, 0));
+
     let (stats, image) = seen.draw(&game);
     // 60 by 40 metres are in view, and one side of them has little moss.
     assert!((100..=200).contains(&stats.plants), "{stats:?}");
@@ -337,7 +348,7 @@ fn a_brush_moves_only_the_plants_under_it() {
                   plant Grass every 0.5 size 0.3 0.6 reach 40\n";
     let level = garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]);
     let game = start(&level);
-    let mut seen = Seen::new();
+    let mut seen = Seen::again(&game);
     let (before, first) = seen.draw(&game);
     let mut terrain = LevelDocument::load_from_path(&level)
         .unwrap()

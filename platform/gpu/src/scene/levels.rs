@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 /// How far each version may stray, as parts of the radius of the model.
-const STRAYS: [f32; 9] = [
+pub(super) const STRAYS: [f32; 9] = [
     0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
 ];
 /// A version has at most so many percent of the triangles of the one before. Otherwise it is not
@@ -26,7 +26,7 @@ const MANY: usize = 100_000;
 /// [`super::pieces`].
 pub(super) const LARGE: usize = 30_000;
 /// For how much room such a model needs, as parts of the radius.
-const STEPS: [f32; 12] = [
+pub(super) const STEPS: [f32; 12] = [
     0.000_015, 0.000_03, 0.000_06, 0.000_12, 0.000_25, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016,
     0.032,
 ];
@@ -56,13 +56,18 @@ impl<'a> Sight<'a> {
     /// `height` is that of the picture in pixels, and `hundredths` of one of them is how far
     /// something may stray.
     pub(super) fn new(view: &'a View, height: f32, hundredths: u32) -> Self {
+        Self {
+            view,
+            allowed: hundredths as f32 / 100.0 / Self::pixels(view, height),
+        }
+    }
+
+    /// How many pixels a metre has one metre away.
+    pub(super) fn pixels(view: &View, height: f32) -> f32 {
         let pixels = 0.5 * height / view.tan[1];
         // What `looks_away` says for a parallel view is its height.
         let pixels = if view.parallel { height } else { pixels };
-        Self {
-            view,
-            allowed: hundredths as f32 / 100.0 / pixels.max(1e-6),
-        }
+        pixels.max(1e-6)
     }
 
     pub(super) const fn eye(&self) -> [f32; 3] {
@@ -267,14 +272,20 @@ impl<'a> Shapes<'a> {
     }
 }
 
+/// Whether a model can have any.
+pub(super) fn worthwhile(model: &Model) -> bool {
+    let radius = model.bounds().1;
+    !model.flat && model.indices.len() >= 3 * FEW && radius.is_finite() && radius > 0.0
+}
+
 /// Makes them, and adds their triangles after those of the model in `indices`. Large models come in
 /// pieces too. The triangles of the model itself may change places then.
 pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> (Vec<Level>, Option<Cut>) {
     let mut out: Vec<Level> = Vec::new();
-    let radius = model.bounds().1;
-    if model.flat || model.indices.len() < 3 * FEW || !radius.is_finite() || radius <= 0.0 {
+    if !worthwhile(model) {
         return (out, None);
     }
+    let radius = model.bounds().1;
     let shapes = Shapes::new(model, radius);
     let bends = !model.skin.is_empty() || !model.deltas.is_empty();
     if model.indices.len() >= 3 * LARGE && !bends {
@@ -321,7 +332,7 @@ pub(super) struct CutPart {
     pub pieces: Range<u32>,
     /// How many indices it takes when nothing may stray further than some lengths, in the units of the
     /// part, from the shortest on.
-    most: Vec<(f32, u32)>,
+    pub most: Vec<(f32, u32)>,
 }
 
 impl CutPart {

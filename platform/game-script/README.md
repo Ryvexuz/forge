@@ -840,6 +840,41 @@ end
 
 `headless::HeadlessGame` has no paths.
 
+## Water
+
+A level can have a [sea, lakes and rivers](../../core/live-link/docs/LEVEL2.md#water). Things float and characters swim
+in them by themselves. A script decides how somebody swims:
+
+```lua
+function control()
+    local x, z = input.value("right"), -input.value("forward")
+    local up = entity.velocity.y
+    if entity.swimming then
+        if input.down("jump") then up = 2.5 elseif input.down("crouch") then up = -2 end
+    elseif entity.grounded and input.pressed("jump") then
+        up = 5
+    end
+    entity.velocity = vector.create(x * 5, up, z * 5)
+end
+
+function on_event(name, data)
+    if name == "water_enter" and data.speed > 3 then
+        effects.play("splash", entity.position)
+    end
+end
+```
+
+- `entity.swimming` is true for a character that water carries and that does not stand on anything. Left alone it comes
+  up until its head is out. In water everybody is slower across, and is taken along where it flows.
+- `entity.submerged` is the part of something that is below the surface, from 0 to 1.
+- `water.at(point)` gives the surface above or below a place: `height`, `depth` (from the point up to it), `normal`,
+  `flow` in metres per second, and `entity`, which is the water. It is nil where there is none. Waves count.
+- The event `water_enter` comes when something that falls or walks gets into water, with `data.water` and how fast it
+  was as `data.speed`, also for what is in it from the start. `water_exit` comes when it is out of it. The scripts of
+  the water's entity get both too, with `data.other`. On a network they come on the server.
+
+`headless::HeadlessGame` has no water.
+
 ## Worlds that are loaded in parts
 
 A large level is not in memory as a whole. Entities far from every player sleep: they are not in the

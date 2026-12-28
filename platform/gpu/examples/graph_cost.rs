@@ -7,8 +7,8 @@
 //! Draws at 1080p in bursts with as much rest. Set `MESA_SHADER_CACHE_DISABLE=true` for times to
 //! compile, or the driver may know the shaders from an earlier run.
 use gpu::scene::{
-    Camera, Dress, Environment, Frame, GraphId, GraphState, GraphValue, Model, ModelId, Picture,
-    Placed, SceneCapture, check_graph,
+    Camera, Dress, Environment, Frame, GraphId, GraphState, GraphValue, Model, ModelId,
+    PictureFile, Placed, SceneCapture, check_graph,
 };
 use materials::{MaterialDef, MaterialFile, READY_MADE, Value, compile};
 use std::error::Error;
@@ -168,7 +168,7 @@ fn wear(
             .into_iter()
             .find(|(path, _)| Some(*path) == of.file.as_deref());
         let (_, bytes) = found.ok_or("a picture that is not ready-made")?;
-        let picture = Picture::from_file(bytes)?;
+        let picture = PictureFile::open(&Arc::from(*bytes))?;
         let loader = scene.renderer().loader();
         pictures.push(Some(loader.graph_picture(&picture, of.kept())?));
     }

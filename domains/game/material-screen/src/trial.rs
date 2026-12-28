@@ -114,7 +114,7 @@ pub struct Trial {
     /// With the nodes of what it is an instance of.
     whole: Option<MaterialDef>,
     loaded: Option<Arc<LoadedMaterial>>,
-    pictures: BTreeMap<String, Arc<gpu::scene::Picture>>,
+    pictures: BTreeMap<String, Arc<gpu::scene::PictureFile>>,
     solids: BTreeMap<On, Arc<Model>>,
     model: Option<Arc<Model>>,
     /// What stood in the middle when the camera was last brought to it.
@@ -182,7 +182,7 @@ impl Trial {
         self.loaded.as_ref()
     }
 
-    pub fn pictures(&self) -> &BTreeMap<String, Arc<gpu::scene::Picture>> {
+    pub fn pictures(&self) -> &BTreeMap<String, Arc<gpu::scene::PictureFile>> {
         &self.pictures
     }
 

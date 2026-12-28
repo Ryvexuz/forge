@@ -122,7 +122,7 @@ impl LoadedMaterial {
 #[derive(Clone, Copy, Debug)]
 pub enum GroundPicture<'a> {
     File(&'a [u8]),
-    Read(&'a scene::Picture),
+    Read(&'a Arc<scene::PictureFile>),
 }
 
 /// A material as the ground wears it.
@@ -147,16 +147,50 @@ pub struct ShownDress<'a> {
 struct Known {
     from: Arc<LoadedMaterial>,
     /// Those that it was made with. `None` for one that is not there.
-    pictures: Vec<Option<Weak<scene::Picture>>>,
+    pictures: Vec<Option<Weak<scene::PictureFile>>>,
     id: GraphId,
     /// The renderer has said what is wrong with it.
     told: bool,
 }
 
 /// For each picture of a material what it was made of, and what the graphics card has.
-type Given = Vec<(Option<Weak<scene::Picture>>, Option<GraphPicture>)>;
+type Given = Vec<(Option<Weak<scene::PictureFile>>, Option<GraphPicture>)>;
 /// By the name of the asset, and whether they are colours.
-type Pictures = BTreeMap<(String, As), (Weak<scene::Picture>, GraphPicture)>;
+type Pictures = BTreeMap<(String, As), (Weak<scene::PictureFile>, GraphPicture)>;
+
+/// Brings the pictures of these materials to the graphics card that it does not have yet, many at a
+/// time. Leaves out those that fail.
+fn bring<'a>(
+    materials: &[(&str, &Arc<LoadedMaterial>)],
+    kept: &mut Pictures,
+    picture: &impl Fn(&str) -> Option<&'a Arc<scene::PictureFile>>,
+    renderer: &SceneRenderer,
+) {
+    let mut missing = BTreeMap::new();
+    for (_, material) in materials {
+        for (file, of) in material.pictures.iter().zip(&material.compiled.pictures) {
+            let Some((file, found)) = file.as_ref().and_then(|f| Some((f, picture(f)?))) else {
+                continue;
+            };
+            let key = (file.clone(), of.kept());
+            let known = kept.get(&key).map(|(of, _)| of);
+            if known.is_none_or(|of| !of.ptr_eq(&Arc::downgrade(found))) {
+                missing.insert(key, found);
+            }
+        }
+    }
+    let missing: Vec<_> = missing.into_iter().collect();
+    let loader = renderer.loader();
+    let made = threads::each(missing.len(), |at| {
+        let ((_, shows), found) = &missing[at];
+        loader.graph_picture(found, *shows).ok()
+    });
+    for ((key, found), made) in missing.into_iter().zip(made) {
+        if let Some(made) = made {
+            kept.insert(key, (Arc::downgrade(found), made));
+        }
+    }
+}
 
 /// The materials that the renderer has.
 #[derive(Default)]
@@ -172,12 +206,14 @@ impl Wardrobe {
     pub fn set<'a>(
         &mut self,
         materials: impl Iterator<Item = (&'a str, &'a Arc<LoadedMaterial>)>,
-        picture: impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         let mut old = std::mem::take(&mut self.known);
         let mut kept = std::mem::take(&mut self.pictures);
         let mut failed = Vec::new();
+        let materials: Vec<_> = materials.collect();
+        bring(&materials, &mut kept, &picture, renderer);
         for (name, material) in materials {
             let before = old.remove(name);
             let given = self.given(material, &mut kept, &picture, renderer, &mut failed);
@@ -195,7 +231,7 @@ impl Wardrobe {
         &mut self,
         name: &str,
         material: &Arc<LoadedMaterial>,
-        picture: impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        picture: impl Fn(&str) -> Option<&'a Arc<scene::PictureFile>>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         let mut failed = Vec::new();
@@ -211,7 +247,7 @@ impl Wardrobe {
         &mut self,
         material: &LoadedMaterial,
         kept: &mut Pictures,
-        picture: &impl Fn(&str) -> Option<&'a Arc<scene::Picture>>,
+        picture: &impl Fn(&str) -> Option<&'a Arc<scene::PictureFile>>,
         renderer: &SceneRenderer,
         failed: &mut Vec<(String, String)>,
     ) -> Given {
@@ -225,7 +261,7 @@ impl Wardrobe {
             let found = picture(file);
             if let Some(found) = found {
                 let same =
-                    |known: &(Weak<scene::Picture>, _)| known.0.ptr_eq(&Arc::downgrade(found));
+                    |known: &(Weak<scene::PictureFile>, _)| known.0.ptr_eq(&Arc::downgrade(found));
                 if let Some(known) = kept.remove(&key).filter(same) {
                     self.pictures.insert(key.clone(), known);
                 } else if !self.pictures.get(&key).is_some_and(same) {
