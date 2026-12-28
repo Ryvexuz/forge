@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use foundation::json::JsonValue;
 use studio_ui::Context;
-use studio_ui::document::Contents;
+use studio_ui::document::{Contents, next_step};
 
 use crate::text::{Edit, Text, follow};
 
@@ -299,7 +299,7 @@ impl Document {
         });
         let main = self.main.min(carets.len().saturating_sub(1));
         self.put_carets(carets, main);
-        self.states += 1;
+        self.states = next_step();
         self.state = self.states;
         let undone = std::mem::take(&mut self.redo);
         if !undone.is_empty() {
@@ -477,6 +477,14 @@ impl Contents for Document {
         if self.before.0 > mark {
             self.redo = std::mem::take(&mut self.before.1);
         }
+    }
+
+    fn last_step(&self) -> Option<u64> {
+        self.undo.last().map(|step| step.after.0)
+    }
+
+    fn undone_step(&self) -> Option<u64> {
+        self.redo.last().map(|step| step.after.0)
     }
 
     fn follow(&mut self) -> Result<(), String> {

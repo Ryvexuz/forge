@@ -145,6 +145,8 @@ impl LevelScreen {
             Editor::Menu(menu) => (menu.screen().files().into_iter())
                 .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),
+            // Neither of them names a file.
+            Editor::Input(_) | Editor::Network(_) => Vec::new(),
             Editor::Sequence(sequence) => (sequence.def().files().into_iter())
                 .filter_map(|(_, file)| resolve_uri(folder, &file))
                 .collect(),

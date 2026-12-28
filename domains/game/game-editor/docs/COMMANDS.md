@@ -37,10 +37,11 @@ small level out of nothing.
 
 ## Files with an editor of their own
 
-Effects, minds, menus, animation graphs, materials, sound banks, cutscenes, decals, texts and scripts are read and
-changed with the same five commands. A place in a file is written like `emitters.Smoke.size`: an entry of a list goes
+Effects, minds, menus, animation graphs, materials, sound banks, cutscenes, decals, texts, scripts and the settings
+of the game are read and changed with the same five commands. A place in a file is written like `emitters.Smoke.size`: an entry of a list goes
 by its name, by its number from 1, or by its `id` as in `nodes.#7`. The path of the texts is `words`, with one entry
-for each language.
+for each language. The settings are `input.toml` for the controls and `network.toml` for servers, beside the levels.
+They need not be there yet, and count for games that begin after `file.save`.
 
 | Command | What it does |
 |---|---|
@@ -158,6 +159,5 @@ What is missing here, the most useful first:
 1. A panel to change the values of the last command, and to repeat it.
 2. Commands that a project brings itself: a script of `tools/` with typed inputs, in the menu.
 3. Agents in an open window on Windows.
-4. Commands for the settings of a project: `input.toml` and `network.toml`.
-5. Pictures for an agent in a window leave out changes to large ground that are not saved.
-6. Commands for the older desktop studio, whose line script stays beside this table.
+4. Pictures for an agent in a window leave out changes to large ground that are not saved.
+5. Commands for the older desktop studio, whose line script stays beside this table.

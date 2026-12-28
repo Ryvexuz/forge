@@ -1,5 +1,5 @@
 //! What is inside of the files that have an editor of their own: cutscenes, materials, effects,
-//! menus, minds, animation graphs, sound banks, decals, texts and scripts.
+//! menus, minds, animation graphs, sound banks, decals, texts, scripts and settings.
 //!
 //! All of them are one tree of plain values, so the same few commands read and change every kind.
 //! What a file may say is up to its editor, which checks each change ([`Desk::set_content`]).
@@ -505,7 +505,8 @@ fn remove<D: Desk>(desk: &mut D, what: Remove) -> Result<Nothing, String> {
 pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     use Effect::{Changes, Looks};
     let help = "Says what a file like this one can say: a cutscene, material, effect, menu, mind, \
-                animation graph, sound bank, decal or the texts.";
+                animation graph, sound bank, decal, the texts, or `input.toml` and `network.toml` \
+                beside the levels, which need not be there yet.";
     let describe = |desk: &mut D, what: File| {
         let text = desk.describe_content(&what.path)?;
         Ok(Described { text })
@@ -516,7 +517,7 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
         describe,
     ));
     let help = "What is in a cutscene, material, effect, menu, mind, animation graph, sound bank, \
-                decal, script or the texts, also if it is not saved yet.";
+                decal, script, the texts or settings, also if it is not saved yet.";
     let read = |desk: &mut D, what: Within| {
         let values = desk.content(&what.path)?;
         let place = find(&values, what.at.as_deref().unwrap_or(""))?;
@@ -530,7 +531,7 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
         read,
     ));
     let help = "Changes fields in a cutscene, material, effect, menu, mind, animation graph, sound \
-                bank, decal or the texts, with the checks of its editor. `file.save` writes it.";
+                bank, decal, the texts or settings, with the checks of its editor. `file.save` writes it.";
     let new = ("content.change", "Change Contents", help);
     all.add(command(new, Changes, change));
     let help = "Replaces all of a script or another file, or something in it.";

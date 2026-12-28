@@ -1490,6 +1490,40 @@ fn a_menu_is_made_and_put_into_the_level_for_scripts() {
     assert_eq!(level(&h).assets.len(), files);
 }
 
+#[test]
+fn the_controls_and_the_network_have_panels() {
+    let folder = Folder::new("settings");
+    let mut h = open(&folder);
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Controls of the Game");
+    // One that the game has already, one with its usual controls, and a new one.
+    fill(&mut h, Role::TextInput, "language", "k, pad:back");
+    fill(&mut h, Role::TextInput, "jump", "j");
+    fill(&mut h, Role::TextInput, "New Action", "whistle");
+    fill(&mut h, Role::TextInput, "whistle", "no_such_key");
+    fill(&mut h, Role::TextInput, "whistle", "q");
+    h.click(Role::Button, "Remove move_x");
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    let text = fs::read_to_string(folder.0.join("levels/input.toml")).unwrap();
+    for line in [
+        "language = [\"k\", \"pad:back\"]\n",
+        "jump = [\"j\"]\n",
+        "whistle = [\"q\"]\n",
+    ] {
+        assert!(text.contains(line), "{line}{text}");
+    }
+    assert!(!text.contains("move_x"), "{text}");
+
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Network of the Game");
+    fill(&mut h, Role::SpinButton, "Most Players", "8");
+    h.key_with(ctrl(), Key::S);
+    h.settle();
+    let text = fs::read_to_string(folder.0.join("levels/network.toml")).unwrap();
+    assert!(text.contains("max_players = 8\n"), "{text}");
+}
+
 /// Turns the surfaces on or off, as from the menu.
 fn navigation(h: &mut Screen) {
     h.click(Role::MenuItem, "View");

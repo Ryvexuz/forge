@@ -50,6 +50,7 @@ mod messages;
 mod navigation;
 mod outline;
 mod playing;
+mod settings;
 mod stage;
 mod stepping;
 mod texts;

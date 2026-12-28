@@ -23,7 +23,7 @@ use crate::{
     DEBUGGER, Editor, FILES, GROUND, LevelScreen, MESSAGES, NewFile, Next, OBJECTS, PROPERTIES,
     Question, Request, SEARCH, arrangement, bank_of_selection, beside, cutscene,
     decal_of_selection, effect_of_selection, graphs, material_of_selection, script_of_selection,
-    thinking,
+    settings, thinking,
 };
 
 impl Desk for LevelScreen {
@@ -99,8 +99,8 @@ impl Desk for LevelScreen {
         self.beside.noted()
     }
 
-    fn may(&self, command: &CommandDesc, inputs: &Loose) -> Result<(), Refusal> {
-        self.guest_may(command, inputs)
+    fn may(&self, command: &CommandDesc, _: &Loose) -> Result<(), Refusal> {
+        self.guest_may(command)
     }
 
     fn reloaded(&mut self) {
@@ -197,7 +197,9 @@ reflect! {
 }
 
 reflect! {
-    pub enum Window { Objects, Files, Properties, Ground, Messages, Debugger, Texts }
+    pub enum Window {
+        Objects, Files, Properties, Ground, Messages, Debugger, Texts, Controls, Network
+    }
 }
 
 reflect! {
@@ -594,6 +596,11 @@ fn views(all: &mut Commands<LevelScreen>) {
                 Window::Messages => MESSAGES,
                 Window::Debugger => DEBUGGER,
                 Window::Texts => return screen.open_file(words_screen::FOLDER),
+                Window::Controls | Window::Network => {
+                    let [input, network] = settings::paths(&screen.session);
+                    let controls = what.panel == Window::Controls;
+                    return screen.open_file(if controls { &input } else { &network });
+                }
             });
         },
     ));
@@ -651,8 +658,8 @@ fn files(all: &mut Commands<LevelScreen>) {
     };
     all.add(Command::new("file.open", "Open File", help, Shows, open));
     let help = "Writes changed files with an editor of their own: cutscenes, materials, effects, \
-                menus, minds, animation graphs, sound banks, decals, texts and scripts. `level.save` \
-                writes the level.";
+                menus, minds, animation graphs, sound banks, decals, texts, scripts and settings. \
+                `level.save` writes the level.";
     let save = |screen: &mut LevelScreen, what: Save| {
         let paths = match what.path {
             Some(path) => vec![screen.file_at(&path)?],
@@ -949,7 +956,7 @@ fn questions(all: &mut Commands<LevelScreen>) {
 
 impl LevelScreen {
     /// The path of a file with an editor of its own. The texts are one file.
-    fn file_at(&self, path: &str) -> Result<String, String> {
+    pub(crate) fn file_at(&self, path: &str) -> Result<String, String> {
         in_project(&self.session, path)?;
         Ok(crate::texts::opened_as(path).to_owned())
     }

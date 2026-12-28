@@ -291,6 +291,75 @@ fn files_are_shared_as_well() {
 }
 
 #[test]
+fn an_agent_takes_back_only_its_own_steps_in_files() {
+    let folder = Folder::new("files-undo");
+    let mut window = window(&folder);
+    const PATH: &str = "effects/fire.bsfx";
+    let step = |command: &str| format!(r#"{{"path": "{PATH}", "command": "{command}"}}"#);
+    let warm = |to: u32| format!(r#"{{"path": "{PATH}", "to": {{"warm_up": {to}}}}}"#);
+    let read = |agent: &mut Headless| {
+        let at = format!(r#"{{"path": "{PATH}", "at": "warm_up"}}"#);
+        let read = run(agent, "content.read", &at);
+        read.get("value").and_then(Loose::number)
+    };
+    // One connection for all of it, as an agent has it. The person acts in between.
+    let (ask, asked) = channel::<(&str, String)>();
+    let (tell, told) = channel::<()>();
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| {
+            // They end the loop below if something goes wrong here.
+            let (ask, told) = (ask, told);
+            let by_hand = |name: &'static str, inputs: String| {
+                ask.send((name, inputs)).unwrap();
+                told.recv().unwrap();
+            };
+            let mut agent = agent(&folder);
+            let new = r#"{"kind": "effect", "path": "effects/fire"}"#;
+            run(&mut agent, "file.create", new);
+            run(&mut agent, "content.change", &warm(4));
+            run(&mut agent, "content.change", &warm(5));
+            run(&mut agent, "panel.run", &step("undo"));
+            assert_eq!(read(&mut agent), Some(4.0));
+            run(&mut agent, "panel.run", &step("redo"));
+            assert_eq!(read(&mut agent), Some(5.0));
+            // The person goes on in the same file.
+            by_hand("content.change", warm(9));
+            let why = refused(&mut agent, "panel.run", &step("undo"));
+            assert!(why.contains("the person"), "{why}");
+            assert_eq!(read(&mut agent), Some(9.0));
+            by_hand("panel.run", step("undo"));
+            // That one is theirs to do again, and the one before is of the agent.
+            refused(&mut agent, "panel.run", &step("redo"));
+            run(&mut agent, "panel.run", &step("undo"));
+            assert_eq!(read(&mut agent), Some(4.0));
+            // A script is one step in the file.
+            let text = format!(
+                r#"{{"text": "for n = 1, 2 do content.change({{path = '{PATH}', to = {{warm_up = n}}}}) end"}}"#
+            );
+            run(&mut agent, "script.run", &text);
+            assert_eq!(read(&mut agent), Some(2.0));
+            run(&mut agent, "panel.run", &step("undo"));
+            assert_eq!(read(&mut agent), Some(4.0));
+            // What the person has taken back stays so.
+            by_hand("panel.run", step("undo"));
+            refused(&mut agent, "panel.run", &step("redo"));
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        while !work.is_finished() {
+            assert!(Instant::now() < end, "it takes too long");
+            window.frame();
+            if let Ok((name, inputs)) = asked.recv_timeout(Duration::from_millis(2)) {
+                let screen = window.state.level_mut().unwrap();
+                let done = screen.run_command(name, &json(&inputs), Step::default());
+                done.unwrap();
+                tell.send(()).unwrap();
+            }
+        }
+        work.join().unwrap();
+    });
+}
+
+#[test]
 fn an_agent_waits_while_the_person_drags_something() {
     let folder = Folder::new("drag");
     let mut window = window(&folder);

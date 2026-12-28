@@ -22,6 +22,9 @@ pub struct Guest {
     /// Steps that are its own, so that it can take them back.
     steps: BTreeSet<u64>,
     undone: Vec<u64>,
+    /// The same for files with a panel of their own.
+    file_steps: BTreeSet<u64>,
+    undone_in_files: BTreeSet<u64>,
     readings: u64,
     changed: bool,
 }
@@ -43,6 +46,18 @@ impl Guest {
     }
 }
 
+const NOT_YOURS: &str = "that step was made by the person at the window, who alone can take it back \
+                         or do it again";
+
+/// Whether a call of `panel.run` goes back or forth, if it does.
+fn way(inputs: &Loose) -> Option<bool> {
+    match inputs.get("command").and_then(Loose::text)? {
+        "undo" => Some(true),
+        "redo" => Some(false),
+        _ => None,
+    }
+}
+
 fn not_now(why: impl Into<String>) -> Refusal {
     Refusal::NotNow(why.into())
 }
@@ -54,16 +69,14 @@ impl LevelScreen {
         editor.dragging() || editor.stroking() || editor.grouping()
     }
 
-    pub(crate) fn guest_may(&self, command: &CommandDesc, inputs: &Loose) -> Result<(), Refusal> {
+    pub(crate) fn guest_may(&self, command: &CommandDesc) -> Result<(), Refusal> {
         if !self.guest {
             return Ok(());
         }
         let name = command.name.as_str();
-        let steps = || inputs.get("command").and_then(Loose::text);
         let own = match command.effect {
             Effect::Asks => true,
             Effect::Shows => !LENT.contains(&name) && !name.starts_with("object.choose"),
-            _ if name == "panel.run" => matches!(steps(), Some("undo" | "redo")),
             _ => OWN.contains(&name),
         };
         match own {
@@ -102,6 +115,7 @@ impl LevelScreen {
         let label = format!("{} ({who})", desc.title);
         let done = match desc.name.as_str() {
             "level.undo" | "level.redo" => self.steps_of_guest(guest, desc, inputs),
+            "panel.run" if way(inputs).is_some() => self.file_step_of_guest(guest, inputs),
             _ => {
                 let before = self.session.editor.last_step();
                 let done = self.run_command(name, inputs, Step::once(&label));
@@ -109,6 +123,7 @@ impl LevelScreen {
                 if last != before && desc.effect == Effect::Changes {
                     guest.steps.insert(last);
                 }
+                guest.file_steps.extend(self.beside.made_steps.drain(..));
                 done
             }
         };
@@ -121,6 +136,34 @@ impl LevelScreen {
         (self.viewport.camera, self.framed) = (camera, framed);
         self.ctx.request_repaint();
         done
+    }
+
+    /// The same for a file with a panel of its own.
+    fn file_step_of_guest(&mut self, guest: &mut Guest, inputs: &Loose) -> Result<Loose, Refusal> {
+        let path = inputs.get("path").and_then(Loose::text).unwrap_or_default();
+        let path = self.file_at(path).unwrap_or_default();
+        let back = way(inputs) == Some(true);
+        let contents = self.beside.get_mut(&path).map(|editor| editor.contents());
+        let step = contents.and_then(|contents| match back {
+            true => contents.last_step(),
+            false => contents.undone_step(),
+        });
+        let own = match back {
+            true => &guest.file_steps,
+            false => &guest.undone_in_files,
+        };
+        // If there is nothing to undo, the command does nothing, as in the panel.
+        if step.is_some_and(|step| !own.contains(&step)) {
+            return Err(not_now(NOT_YOURS));
+        }
+        let done = self.run_command("panel.run", inputs, Step::default())?;
+        if let Some(step) = step {
+            match back {
+                true => _ = guest.undone_in_files.insert(step),
+                false => _ = guest.undone_in_files.remove(&step),
+            }
+        }
+        Ok(done)
     }
 
     /// Goes back or forth, as far as the steps are those of the guest.
@@ -154,10 +197,7 @@ impl LevelScreen {
             };
             if step.is_none() && label.is_some() {
                 if went.is_empty() {
-                    return Err(not_now(
-                        "that step was made by the person at the window, who alone can take it \
-                         back or do it again",
-                    ));
+                    return Err(not_now(NOT_YOURS));
                 }
                 break;
             }
