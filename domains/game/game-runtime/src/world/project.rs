@@ -45,7 +45,7 @@ pub fn is_level(path: &Path) -> bool {
         && matches!(start.last(), Some(b'\n' | b'\r' | b' '))
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Project {
     /// What the paths of assets start from.
     pub root: PathBuf,

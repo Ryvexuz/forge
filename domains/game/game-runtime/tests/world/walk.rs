@@ -1,11 +1,15 @@
 //! Walkers in whole levels: real files, scripts and physics.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, NetSettings, Project, STEP};
+use game_runtime::world::{
+    Game, GameOptions, NetSettings, PACKAGE_MANIFEST, Player, Project, STEP, Source, export, smoke,
+};
 use game_script::{GameHost as _, NavHost as _, Walking};
 use threads::Pool;
 
@@ -583,4 +587,113 @@ fn a_walk_lives_in_the_saved_game_and_the_drawing_shows_it() {
     assert_eq!(*walker, id(&game, "W"));
     assert!(path.len() >= 2 && path.last().unwrap().distance(Vec3::new(6.0, 0.0, 0.0)) < 0.5);
     assert!(game.world().navigation_drawing(1).is_none());
+}
+
+/// The built tiles in a folder, by the names of their files.
+fn tiles(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let entries = fs::read_dir(folder).into_iter().flatten();
+    let files = entries.map(|entry| {
+        let entry = entry.unwrap();
+        (entry.file_name().into_string().unwrap(), entry.path())
+    });
+    let tiles = files.filter(|(name, _)| name.ends_with(".made"));
+    tiles
+        .map(|(name, path)| (name, fs::read(path).unwrap()))
+        .collect()
+}
+
+/// Where a walker goes around a wall of this length, step by step.
+fn around(wall: f32) -> Case {
+    let wall = solid(2, "Wall", [0.0, 1.0, 0.0], [0.5, 2.0, wall]);
+    let body = floor() + &wall + &walker(10, "W", [-6.0, 0.0, 0.0], &goer([6.0, 0.0, 0.0]));
+    Case::new("kept", "", &body)
+}
+
+fn way_of(case: &Case) -> Vec<Vec3> {
+    let mut game = case.start();
+    (0..240)
+        .map(|_| {
+            step(&mut game);
+            position(&game, "W")
+        })
+        .collect()
+}
+
+/// The surfaces are kept with the compressed pictures of the project, and the next start takes
+/// them from there.
+#[test]
+fn surfaces_are_built_once_and_taken_from_then_on() {
+    let case = around(10.0);
+    let root = case.level.parent().unwrap().parent().unwrap().to_path_buf();
+    let (own, brought) = (root.join(".broadsword/pictures"), root.join("packed"));
+    let first = way_of(&case);
+    let kept = tiles(&own);
+    assert!(kept.len() > 2, "{}", kept.len());
+
+    // Where a game brings them, nothing has to be built, and so nothing is written.
+    fs::rename(&own, &brought).unwrap();
+    assert_eq!(way_of(&case), first);
+    assert_eq!(tiles(&own), BTreeMap::new());
+
+    // Damaged ones are built again, as they were.
+    for name in kept.keys() {
+        fs::write(brought.join(name), b"something else").unwrap();
+    }
+    assert_eq!(way_of(&case), first);
+    assert_eq!(tiles(&own), kept);
+
+    // A longer wall gives new tiles where it lies.
+    let level = fs::read_to_string(&case.level).unwrap();
+    let longer = level.replace(
+        "collider box 0.5 2 10 static",
+        "collider box 0.5 2 12 static",
+    );
+    assert_ne!(level, longer);
+    fs::write(&case.level, longer).unwrap();
+    assert_ne!(way_of(&case), first);
+    let now = tiles(&own);
+    assert!(now.len() > kept.len(), "{} and {}", now.len(), kept.len());
+}
+
+/// What a script pushes around is not written down.
+#[test]
+fn what_moves_in_a_game_leaves_no_tiles_behind() {
+    let door = "entity 4 \"Door\"\n  position 0 1 0\n  collider box 0.5 2 2 kinematic\n";
+    let body = floor() + door + &walker(10, "W", [-6.0, 0.0, 0.0], &goer([6.0, 0.0, 0.0]));
+    let case = Case::new("pushed", "", &body);
+    let root = case.level.parent().unwrap().parent().unwrap().to_path_buf();
+    let mut game = case.start();
+    wait(&mut game, 5);
+    drop(game);
+    let at_start = tiles(&root.join(".broadsword/pictures"));
+    assert!(!at_start.is_empty());
+
+    game = case.start();
+    for place in 1..6 {
+        move_to(&mut game, "Door", [0.0, 1.0, place as f32]);
+        // It has rested, and is ground again where it is now.
+        wait(&mut game, 30);
+    }
+    drop(game);
+    assert_eq!(tiles(&root.join(".broadsword/pictures")), at_start);
+}
+
+#[test]
+fn an_exported_game_brings_its_surfaces() {
+    let case = around(10.0);
+    let target = case._folder.0.join("out/game");
+    let project = Project::open(&case.level).unwrap();
+    let player = Player {
+        program: PathBuf::from(env!("CARGO_BIN_EXE_broadsword-game")),
+        sdl3: None,
+        pictures: false,
+    };
+    let package = export(&project, &target, "walk", &player).unwrap();
+    let brought = tiles(&target.join("packed"));
+    assert!(brought.len() > 2, "{}", brought.len());
+    assert!(package.paths().any(|path| path.ends_with(".made")));
+    let manifest = target.join(PACKAGE_MANIFEST);
+    smoke(Source::Package(&manifest), 30).unwrap();
+    // It built none of its own.
+    assert_eq!(tiles(&target.join(".broadsword/pictures")), BTreeMap::new());
 }

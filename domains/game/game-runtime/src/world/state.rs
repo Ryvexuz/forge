@@ -68,7 +68,7 @@ use super::solid::{SolidGround, could_fall, lots};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::touch::{felt, layer_at, surfaces};
-use super::walk::Walk;
+use super::walk::{Tiles, Walk};
 use super::water::Waters;
 
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
@@ -176,6 +176,8 @@ pub(super) struct Setup {
     pub pool: Pool,
     pub meet: Meet,
     pub spoken: Spoken,
+    /// Where the tiles of walking surfaces are kept.
+    pub tiles: Arc<Tiles>,
 }
 
 impl World {
@@ -193,6 +195,7 @@ impl World {
             pool,
             meet,
             spoken,
+            tiles,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -204,7 +207,7 @@ impl World {
             stream: Stream::new(&level.document, smooth),
             solid: None,
             far: Far::new(level.document.world.parts, &level.map),
-            walk: Walk::new(&level.document, pool.clone()),
+            walk: Walk::new(&level.document, pool.clone(), Some(tiles)),
             minds: Minds::new(seed),
             files,
             crew,
@@ -273,7 +276,8 @@ impl World {
         self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
-        self.walk = Walk::new(&level.document, self.pool.clone());
+        let tiles = self.walk.kept().cloned();
+        self.walk = Walk::new(&level.document, self.pool.clone(), tiles);
         self.minds.restart();
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(

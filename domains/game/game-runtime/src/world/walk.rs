@@ -9,10 +9,13 @@
 
 mod ground;
 mod preview;
+mod tiles;
 mod water;
 mod wide;
 
 pub use preview::NavPreview;
+pub(super) use tiles::of_all_levels;
+pub use tiles::Tiles;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -127,8 +130,8 @@ enum Surfaces {
     None,
     /// The level is being put together.
     Collecting(Vec<Change>),
-    /// Built beside the game, with what changes meanwhile.
-    Building(Task<Result<Vec<NavMesh>, String>>, Vec<Change>),
+    /// Built beside the game, with what changes meanwhile and whether that comes of play.
+    Building(Task<Result<Vec<NavMesh>, String>>, Vec<(Change, bool)>),
     Ready(Vec<NavMesh>, Option<Task<Batch>>),
 }
 
@@ -290,6 +293,8 @@ pub(super) struct Walk {
     events: Vec<(EntityId, WalkEvent)>,
     asked: Asked,
     steps: u32,
+    /// Where built tiles are kept from one start to the next. It stays from level to level.
+    kept: Option<Arc<Tiles>>,
 }
 
 impl std::fmt::Debug for Walk {
@@ -323,6 +328,15 @@ fn meshes(sizes: &[NavSize], pool: &Pool) -> Result<Vec<NavMesh>, String> {
                 .map_err(|e| format!("navigation: {e}"))
         })
         .collect()
+}
+
+fn keep_in(meshes: &mut [NavMesh], kept: Option<&Arc<Tiles>>) {
+    let Some(kept) = kept else {
+        return;
+    };
+    for mesh in meshes {
+        mesh.keep_in(kept.clone());
+    }
 }
 
 /// The number of each area type of a level, and what crossing it costs.
@@ -369,14 +383,27 @@ fn apply(meshes: &mut [NavMesh], change: &Change) -> Result<(), String> {
     Ok(())
 }
 
+/// [`apply`] in a game. What comes of play, such as where something has been pushed, has no end
+/// of places it could be: tiles with that are looked up but not kept.
+fn apply_in_game(meshes: &mut [NavMesh], change: &Change, of_play: bool) -> Result<(), String> {
+    meshes
+        .iter_mut()
+        .for_each(|mesh| mesh.keep_changes(!of_play));
+    let done = apply(meshes, change);
+    meshes.iter_mut().for_each(|mesh| mesh.keep_changes(true));
+    done
+}
+
 /// The whole of a level at once.
 fn whole(
     sizes: &[NavSize],
     pool: Pool,
     changes: Vec<Change>,
     terrain: Option<Ground>,
+    kept: Option<&Arc<Tiles>>,
 ) -> Result<Vec<NavMesh>, String> {
     let mut meshes = meshes(sizes, &pool)?;
+    keep_in(&mut meshes, kept);
     if let Some(terrain) = terrain {
         let geometry = Arc::new(ground::terrain(&terrain, None));
         apply(&mut meshes, &Change::Source(TERRAIN_ENTITY, Some(geometry)))?;
@@ -412,10 +439,13 @@ fn across(a: Vec3, b: Vec3) -> f32 {
 }
 
 impl Walk {
-    pub fn new(document: &LevelDocument, pool: Pool) -> Self {
+    pub fn new(document: &LevelDocument, pool: Pool, kept: Option<Arc<Tiles>>) -> Self {
         let sizes = document.world.navigation.clone();
         if sizes.is_empty() {
-            return Self::default();
+            return Self {
+                kept,
+                ..Self::default()
+            };
         }
         let (areas, filter) = areas_of(&document.world);
         Self {
@@ -428,6 +458,7 @@ impl Walk {
                 ..CrowdSettings::default()
             })),
             cell: document.world.parts.map(|parts| parts.cell),
+            kept,
             ..Self::default()
         }
     }
@@ -436,14 +467,18 @@ impl Walk {
         matches!(self.surfaces, Surfaces::None)
     }
 
-    fn change(&mut self, change: Change) -> Result<(), String> {
+    fn change(&mut self, change: Change, of_play: bool) -> Result<(), String> {
         match &mut self.surfaces {
             Surfaces::None => Ok(()),
-            Surfaces::Collecting(later) | Surfaces::Building(_, later) => {
+            Surfaces::Collecting(later) => {
                 later.push(change);
                 Ok(())
             }
-            Surfaces::Ready(meshes, _) => apply(meshes, &change),
+            Surfaces::Building(_, later) => {
+                later.push((change, of_play));
+                Ok(())
+            }
+            Surfaces::Ready(meshes, _) => apply_in_game(meshes, &change, of_play),
         }
     }
 
@@ -514,6 +549,18 @@ impl Walk {
         }
     }
 
+    /// How far the surfaces have got: changes of them so far, and tiles that wait.
+    pub fn built(&self) -> (u64, usize) {
+        let meshes = self.meshes().iter();
+        let each = meshes.map(|mesh| (mesh.revision(), mesh.pending_tiles()));
+        each.fold((0, 0), |all, one| (all.0 + one.0, all.1 + one.1))
+    }
+
+    /// Where the built tiles are kept.
+    pub fn kept(&self) -> Option<&Arc<Tiles>> {
+        self.kept.as_ref()
+    }
+
     /// Takes a walker out of the crowd and forgets what it was told about going.
     fn halt(&mut self, id: EntityId) {
         if let Some(crowd) = &mut self.crowd {
@@ -566,6 +613,7 @@ impl World {
         if self.walk.cell.is_some() {
             self.walk.terrain = self.level.ground.clone().map(Arc::new);
             let mut meshes = meshes(&sizes, &pool)?;
+            keep_in(&mut meshes, self.walk.kept.as_ref());
             for change in &changes {
                 apply(&mut meshes, change)?;
             }
@@ -578,11 +626,13 @@ impl World {
                 changes.push(planted(lot, &area, grove)?);
             }
         }
+        let kept = self.walk.kept.clone();
         self.walk.surfaces = if self.stream.is_smooth() {
-            let work = move || whole(&sizes, pool, changes, terrain);
+            let work = move || whole(&sizes, pool, changes, terrain, kept.as_ref());
             Surfaces::Building(self.crew.run(work), Vec::new())
         } else {
-            Surfaces::Ready(whole(&sizes, pool, changes, terrain)?, None)
+            let meshes = whole(&sizes, pool, changes, terrain, kept.as_ref())?;
+            Surfaces::Ready(meshes, None)
         };
         Ok(())
     }
@@ -599,7 +649,14 @@ impl World {
     }
 
     fn walk_change(&mut self, change: Change) {
-        if let Err(error) = self.walk.change(change) {
+        if let Err(error) = self.walk.change(change, false) {
+            self.log(game_script::LogLevel::Error, &error);
+        }
+    }
+
+    /// A change that comes of what happens in the game, not of what the level puts there.
+    fn walk_played(&mut self, change: Change) {
+        if let Err(error) = self.walk.change(change, true) {
             self.log(game_script::LogLevel::Error, &error);
         }
     }
@@ -708,13 +765,13 @@ impl World {
             crowd.remove_obstacle(id);
         }
         if thing.ground {
-            self.walk_change(Change::Source(id, None));
+            self.walk_played(Change::Source(id, None));
         }
         if thing.link {
-            self.walk_change(Change::Link(id, None));
+            self.walk_played(Change::Link(id, None));
         }
         if thing.volume {
-            self.walk_change(Change::Volume(id, None));
+            self.walk_played(Change::Volume(id, None));
         }
     }
 
@@ -759,7 +816,7 @@ impl World {
                 ground = Some(self.solid_of(&collider, at));
             }
             if let Some(ground) = ground {
-                self.walk_change(Change::Source(id, ground));
+                self.walk_played(Change::Source(id, ground));
             }
             let Some(entity) = self.entities.get(id) else {
                 continue;
@@ -776,10 +833,10 @@ impl World {
                 .filter(|_| volume)
                 .map(|volume| ground::volume(volume, at, &self.walk.areas));
             if let Some(link) = link {
-                self.walk_change(Change::Link(id, Some(link)));
+                self.walk_played(Change::Link(id, Some(link)));
             }
             if let Some(volume) = volume {
-                self.walk_change(Change::Volume(id, Some(volume)));
+                self.walk_played(Change::Volume(id, Some(volume)));
             }
         }
     }
@@ -810,7 +867,7 @@ impl World {
             }
         }
         for (id, geometry) in changed {
-            self.walk_change(Change::Source(id, Some(Arc::new(geometry))));
+            self.walk_played(Change::Source(id, Some(Arc::new(geometry))));
         }
     }
 
@@ -879,7 +936,7 @@ impl World {
             if let Some(crowd) = &mut self.walk.crowd {
                 crowd.remove_obstacle(id);
             }
-            self.walk_change(Change::Source(id, Some(geometry)));
+            self.walk_played(Change::Source(id, Some(geometry)));
         }
     }
 
@@ -985,7 +1042,7 @@ impl World {
         }
         for (piece, laid) in next.new {
             self.walk_lay(square_source(piece), laid);
-            self.walk_plant(piece);
+            self.walk_plant(piece, false);
         }
         if let Some(problem) = next.problem {
             let text = format!("navigation: {problem}");
@@ -1004,11 +1061,11 @@ impl World {
     fn walk_square(&mut self, cell: Cell, laid: Laid) {
         self.walk.squares.insert(cell);
         self.walk_lay(square_source(cell), laid);
-        self.walk_plant(cell);
+        self.walk_plant(cell, false);
     }
 
     /// Puts what stands on a square of the ground into the surfaces.
-    fn walk_plant(&mut self, square: Cell) {
+    fn walk_plant(&mut self, square: Cell, of_play: bool) {
         let Some(grove) = &self.planted.grove else {
             return;
         };
@@ -1018,6 +1075,7 @@ impl World {
             (None, None) => return,
         };
         match planted(square, &area, grove) {
+            Ok(change) if of_play => self.walk_played(change),
             Ok(change) => self.walk_change(change),
             Err(error) => {
                 self.log(
@@ -1043,7 +1101,7 @@ impl World {
                 let lots = lots(grove.size(), area);
                 let all = lots.map(|(_, lot, area)| planted(lot, &area, grove));
                 for change in all.collect::<Result<Vec<_>, _>>()? {
-                    self.walk_change(change);
+                    self.walk_played(change);
                 }
                 return Ok(());
             }
@@ -1054,7 +1112,7 @@ impl World {
                 (None, size) => Area::of_cell(square, size.unwrap_or(1.0)).into(),
             };
             if place.meets(area) {
-                self.walk_plant(square);
+                self.walk_plant(square, true);
             }
         }
         Ok(())
@@ -1089,8 +1147,8 @@ impl World {
                     return Ok(());
                 };
                 let mut meshes = built.and_then(|built| built)?;
-                for change in later.iter() {
-                    apply(&mut meshes, change)?;
+                for (change, of_play) in later.iter() {
+                    apply_in_game(&mut meshes, change, *of_play)?;
                 }
                 self.walk.surfaces = Surfaces::Ready(meshes, None);
             }

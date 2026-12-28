@@ -124,7 +124,12 @@ impl World {
         let waters = self.waters.basins();
         let waters = waters.map(|(id, basin, at)| (id, &**basin, at));
         for change in self.walk.flooded.follow(waters, soon) {
-            self.walk_change(change);
+            // Taken at once is the water as the level has it.
+            if soon {
+                self.walk_change(change);
+            } else {
+                self.walk_played(change);
+            }
         }
     }
 }
