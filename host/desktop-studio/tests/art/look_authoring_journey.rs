@@ -488,7 +488,7 @@ fn cpu_masked_layer_survives_reopen_and_changes_linear_planes_and_measured_crop_
     let mat = glb.meshes[0].primitives[0].material.unwrap();
     let albedo = glb.materials[mat].base_color_texture.unwrap();
     let embedded = glb.textures[albedo.index].unwrap();
-    assert!(rgba(&glb.images[embedded].data, 64, 64) == canvas);
+    assert!(rgba(&glb.images[embedded].data.read().unwrap(), 64, 64) == canvas);
     app.save_project().unwrap();
     drop(app);
     let mut cold = cpu();
@@ -841,7 +841,7 @@ fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_fai
     assert_eq!(primary.positions, CORNERS);
     assert_eq!(primary.indices, [0, 1, 2, 0, 2, 3]);
     assert_eq!(primary.texcoords[2], [1., 1.]);
-    assert_eq!(rgba(&decoded.images[0].data, 1, 1), BLUE);
+    assert_eq!(rgba(&decoded.images[0].data.read().unwrap(), 1, 1), BLUE);
 
     let mut cold = cpu();
     cold.open_project(&project.session()).unwrap();

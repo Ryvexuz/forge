@@ -331,7 +331,7 @@ impl Bodies {
     }
 
     /// The body that counts as an entity.
-    fn body(&self, id: EntityId) -> Option<u64> {
+    pub(super) fn body(&self, id: EntityId) -> Option<u64> {
         self.limps.body(id).or_else(|| self.breaking.body(id))
     }
 
@@ -343,7 +343,7 @@ impl Bodies {
     }
 
     /// The entity that a body belongs to.
-    fn owner(&self, body: u64) -> EntityId {
+    pub(super) fn owner(&self, body: u64) -> EntityId {
         let limp = self.limps.owner(body);
         limp.unwrap_or_else(|| self.breaking.owner(body))
     }
@@ -516,6 +516,13 @@ impl Bodies {
     /// What an entity is for physics.
     pub fn kind(&self, id: EntityId) -> Option<Body> {
         self.kinds.get(&id).copied()
+    }
+
+    /// Everybody who walks here, in ascending order.
+    pub(super) fn characters(&self) -> impl Iterator<Item = EntityId> {
+        let all = self.kinds.iter();
+        all.filter(|(id, kind)| matches!(kind, Body::Character { .. }) && !self.limps.is_limp(**id))
+            .map(|(id, _)| *id)
     }
 
     /// Puts something there without the way in between, whatever it is.

@@ -19,7 +19,7 @@ use game_script::{
     LookHost, MeetHost, Menu, MindHost, MusicRequest, NavHost, NetRules, PathHost, PlantHost,
     PlayerId, PlayerInfo, Ray, RayHit, ScreenOptions, ScreenText, ScriptBinding, ScriptRuntime,
     ScriptValue, SequenceHost, Shove, Side, SightHost, SoundRequest, Spawned, StingerRequest,
-    WarpTo, WordHost,
+    WarpTo, WaterHost, WordHost,
 };
 use gpu::scene::{Quality, Smoothing};
 use live_link::level_document::{
@@ -68,7 +68,8 @@ use super::solid::{SolidGround, could_fall, lots};
 use super::sound::Sounds;
 use super::stream::{Scripts, Stream, copy_of, needs_of};
 use super::touch::{felt, layer_at, surfaces};
-use super::walk::Walk;
+use super::walk::{Tiles, Walk};
+use super::water::Waters;
 
 /// Shapes are kept and sent like the values of an animation graph, under names that begin with this
 /// and that no graph has.
@@ -104,6 +105,7 @@ pub struct World {
     pub(super) sequences: Sequences,
     pub(super) rides: Rides,
     pub(super) moved_paths: MovedPaths,
+    pub(super) waters: Waters,
     pub(super) input: Input,
     pub(super) screen: Screen,
     pub(super) spoken: Spoken,
@@ -174,6 +176,8 @@ pub(super) struct Setup {
     pub pool: Pool,
     pub meet: Meet,
     pub spoken: Spoken,
+    /// Where the tiles of walking surfaces are kept.
+    pub tiles: Arc<Tiles>,
 }
 
 impl World {
@@ -191,6 +195,7 @@ impl World {
             pool,
             meet,
             spoken,
+            tiles,
         } = setup;
         let mut world = Self {
             bodies: Bodies::new(
@@ -202,7 +207,7 @@ impl World {
             stream: Stream::new(&level.document, smooth),
             solid: None,
             far: Far::new(level.document.world.parts, &level.map),
-            walk: Walk::new(&level.document, pool.clone()),
+            walk: Walk::new(&level.document, pool.clone(), Some(tiles)),
             minds: Minds::new(seed),
             files,
             crew,
@@ -214,6 +219,7 @@ impl World {
             sequences: Sequences::default(),
             rides: Rides::default(),
             moved_paths: MovedPaths::default(),
+            waters: Waters::default(),
             input,
             screen: Screen::default(),
             spoken,
@@ -270,7 +276,8 @@ impl World {
         self.entered = self.entered.wrapping_add(1);
         self.stream = Stream::new(&level.document, self.stream.is_smooth());
         self.far = Far::new(level.document.world.parts, &level.map);
-        self.walk = Walk::new(&level.document, self.pool.clone());
+        let tiles = self.walk.kept().cloned();
+        self.walk = Walk::new(&level.document, self.pool.clone(), tiles);
         self.minds.restart();
         self.assets = Assets::new(self.files.clone(), self.crew.clone(), &level);
         self.bodies = Bodies::new(
@@ -288,6 +295,7 @@ impl World {
         self.sequences.clear();
         self.rides.clear();
         self.moved_paths = MovedPaths::default();
+        self.waters = Waters::default();
         self.screen.enter(&self.level)?;
         self.sounds.restart();
         self.effects.restart();
@@ -476,6 +484,7 @@ impl World {
         if parts.vehicle.is_some() {
             self.bodies.vehicles.add(id);
         }
+        self.waters.add(id, parts, entity.world());
         if self.thinks(id) {
             self.minds.add(id, parts);
         }
@@ -833,6 +842,7 @@ impl World {
         profiler::zone!("physics");
         self.mend_joints();
         self.mend_vehicles();
+        self.float()?;
         let contacts = self.bodies.step(STEP as f32)?;
         let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
         for (id, at) in self.bodies.moved() {
@@ -1127,6 +1137,7 @@ impl World {
             self.animations.remove(&id);
             self.sequences.entity_gone(id);
             self.rides.entity_gone(id);
+            self.waters.entity_gone(id);
             self.sounds.entity_gone(id);
             self.effects.entity_gone(id);
             self.looks.forget(id);
@@ -1245,6 +1256,10 @@ impl GameHost for World {
     }
 
     fn paths(&mut self) -> Option<&mut dyn PathHost> {
+        Some(self)
+    }
+
+    fn water(&mut self) -> Option<&mut dyn WaterHost> {
         Some(self)
     }
 

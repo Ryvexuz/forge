@@ -325,7 +325,8 @@ pub struct Now<'a> {
 
 /// Show all of a figure, from its front.
 fn frame(camera: &mut Camera, model: &Model) {
-    let corners = model.solid.vertices().iter();
+    let solid = model.solid.triangles();
+    let corners = solid.vertices.iter();
     let bounds = corners.map(|at| DVec3::new(at.x.into(), at.y.into(), at.z.into()));
     let bounds = bounds.fold(DAabb3::EMPTY, |bounds, at| bounds.expand_point(at));
     let (centre, radius) = if bounds.is_empty() {

@@ -8,6 +8,7 @@ use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use foundation::vec::Vec3;
 use game_net::{Conditions, PublicKey, ServerKey, SimNet};
@@ -99,6 +100,8 @@ enum Act {
     /// What the player reads from now on.
     Language(String),
     Smoothing(Option<Smoothing>),
+    /// Whether pictures of models only have the sizes that are seen, as in a window.
+    Fitted(bool),
     /// How long the GPU may take for a picture from now on.
     GpuTime(Option<f64>),
     Picture(PathBuf),
@@ -476,6 +479,8 @@ impl Act {
             ["quality", level, "without", ref parts @ ..] => Self::Quality(quality(level, parts)?),
             ["smoothing", "normal"] => Self::Smoothing(None),
             ["smoothing", way] => Self::Smoothing(Some(smoothing(way)?)),
+            ["pictures", "whole"] => Self::Fitted(false),
+            ["pictures", "fitted"] => Self::Fitted(true),
             ["gpu-time", ms] => Self::GpuTime(ms.parse::<GpuTime>()?.0),
             ["picture", path] => Self::Picture(path.into()),
             ["picture", path, "after", count] => Self::Film(path.into(), steps(count)?.max(1)),
@@ -705,6 +710,7 @@ struct Seat {
     name: String,
     game: Game,
     size: (u32, u32),
+    fitted: bool,
     /// Sounds that began since a check asked for them.
     memory: Memory,
     /// Controls that were pressed or let go since the last step.
@@ -734,6 +740,7 @@ impl Seat {
             name: name.to_owned(),
             game: Game::new(project, options)?,
             size: (1280, 720),
+            fitted: false,
             memory: Memory::default(),
             touched: Vec::new(),
             pointer: (0, 0),
@@ -1164,6 +1171,10 @@ impl Rehearsal<'_> {
                 self.step()?;
             }
             Act::Smoothing(way) => self.game_mut().set_smoothing(*way),
+            Act::Fitted(fitted) => {
+                self.seats[self.at].fitted = *fitted;
+                self.add_up(false);
+            }
             Act::GpuTime(ms) => {
                 self.draw()?;
                 let stage = self.seats[self.at].stage.as_mut();
@@ -1536,9 +1547,14 @@ impl Rehearsal<'_> {
             self.draw()?;
         }
         self.add_up(true);
-        let last = self.play_drawn(count);
+        let mut last = self.play_drawn(count)?;
         self.add_up(false);
-        self.save(path, last?)?;
+        // Those that somebody would see a moment later.
+        let since = Instant::now();
+        while self.waits_for_pictures() && since.elapsed() < Duration::from_secs(10) {
+            last = self.draw()?;
+        }
+        self.save(path, last)?;
         Ok(())
     }
 
@@ -1551,11 +1567,21 @@ impl Rehearsal<'_> {
         Ok(self.draw()?)
     }
 
+    fn waits_for_pictures(&self) -> bool {
+        let seat = &self.seats[self.at];
+        let better = |stage: &Stage| stage.capture.renderer().has_better_pictures();
+        seat.fitted && seat.stage.as_ref().is_some_and(better)
+    }
+
     /// Whether the pictures from now on are one after the other, as in a window. Otherwise each stands
     /// alone, so that it does not matter what was drawn before.
     fn add_up(&mut self, add: bool) {
-        if let Some(stage) = &mut self.seats[self.at].stage {
-            stage.capture.renderer_mut().set_stills(!add);
+        let seat = &mut self.seats[self.at];
+        if let Some(stage) = &mut seat.stage {
+            stage
+                .capture
+                .renderer_mut()
+                .set_stills(!add && !seat.fitted);
         }
     }
 
@@ -1569,8 +1595,10 @@ impl Rehearsal<'_> {
                 // As a window on this computer would draw it.
                 let ctx = gpu::shared_context().map_err(wrong)?;
                 let detail = Detail::suited_to(&ctx);
+                let mut capture = SceneCapture::with_context(ctx, detail).map_err(wrong)?;
+                capture.renderer_mut().set_stills(!seat.fitted);
                 empty.insert(Stage {
-                    capture: SceneCapture::with_context(ctx, detail).map_err(wrong)?,
+                    capture,
                     show: Show::default(),
                     overlay: Overlay::default(),
                     limited: false,
@@ -1674,6 +1702,10 @@ impl Rehearsal<'_> {
         );
         if let Some(bytes) = stage.capture.renderer().context().memory() {
             println!("  {:.0} MB on the graphics card", bytes as f64 / 1e6);
+            let fitted = stage.capture.renderer().fitted_bytes();
+            if fitted > 0 {
+                println!("  {:.0} MB of it pictures of models", fitted as f64 / 1e6);
+            }
         }
         let scale = stage.capture.renderer().scale();
         if scale < 1.0 {

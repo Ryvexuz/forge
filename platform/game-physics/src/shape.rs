@@ -147,7 +147,7 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
         Shape::TriMesh { vertices, indices } if hollow => surface(vertices, indices, scale)?,
         Shape::Mesh(mesh) if hollow => mesh.at(scale)?,
         Shape::TriMesh { vertices, .. } => hull(vertices, scale)?,
-        Shape::Mesh(mesh) => hull(mesh.vertices(), scale)?,
+        Shape::Mesh(mesh) => hull(&mesh.triangles().vertices, scale)?,
         Shape::Heightfield {
             heights,
             columns,

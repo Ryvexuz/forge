@@ -436,7 +436,7 @@ fn inspect_game_files(dir: &Path, rgba: &[u8]) {
         .unwrap();
     let embedded = &glb.images[glb.textures[texture.index].unwrap()];
     assert!(
-        mediaio::png::decode_png_raw(&embedded.data, &limits)
+        mediaio::png::decode_png_raw(&embedded.data.read().unwrap(), &limits)
             .unwrap()
             .data
             == rgba

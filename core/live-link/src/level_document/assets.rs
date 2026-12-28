@@ -3,8 +3,10 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use asset_db::catalog::{check_path, gltf_json, resolve_uri};
+use foundation::file_bytes::FileBytes;
 use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
 use foundation::sha256::{sha256_hex, sha256_reader};
@@ -187,6 +189,21 @@ impl Asset {
         }
         asset.sha256 = sha256;
         Ok(asset)
+    }
+
+    /// The same as [`Self::read`] for somebody who may need the file again later: where it is, and what
+    /// is in it.
+    pub fn hold(&self, root: &Path) -> Result<(FileBytes, Arc<Vec<u8>>), LevelError> {
+        self.check().map_err(refuse)?;
+        let (_, len) = open(root, &self.path)?;
+        self.check_size(len)?;
+        let full = resolve_under_root(root, "asset table", &self.path);
+        let full = full.map_err(|e| refuse(e.to_string()))?;
+        let (file, data) = FileBytes::open(&full, self.bytes)
+            .map_err(|e| LevelError::Io(format!("{}: {e}", self.path)))?;
+        self.check_size(data.len() as u64)?;
+        self.check_hash(&sha256_hex(&data))?;
+        Ok((file, data))
     }
 
     /// Reads the whole file and refuses it unless size and hash match the table.

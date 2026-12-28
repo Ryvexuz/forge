@@ -23,7 +23,7 @@ struct Part {
 #[derive(Default)]
 pub struct Puffs {
     /// By asset name. Without an id, the renderer refused it.
-    pictures: BTreeMap<String, (Weak<scene::Picture>, Option<PictureId>)>,
+    pictures: BTreeMap<String, (Weak<scene::PictureFile>, Option<PictureId>)>,
     particles: Vec<Particle>,
     clouds: Vec<Part>,
     points: Vec<RibbonPoint>,
@@ -37,7 +37,7 @@ impl Puffs {
     /// that it refused.
     pub fn set_pictures<'a>(
         &mut self,
-        pictures: impl Iterator<Item = (&'a str, &'a Arc<scene::Picture>)>,
+        pictures: impl Iterator<Item = (&'a str, &'a Arc<scene::PictureFile>)>,
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         let mut old = std::mem::take(&mut self.pictures);
@@ -180,7 +180,10 @@ impl Puffs {
     }
 }
 
-fn remove(known: Option<(Weak<scene::Picture>, Option<PictureId>)>, renderer: &mut SceneRenderer) {
+fn remove(
+    known: Option<(Weak<scene::PictureFile>, Option<PictureId>)>,
+    renderer: &mut SceneRenderer,
+) {
     if let Some(id) = known.and_then(|(_, id)| id) {
         renderer.remove_picture(id);
     }

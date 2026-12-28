@@ -364,6 +364,59 @@ fn leaves_on_cards_fade_before_they_are_seen_from_the_side() {
     }
 }
 
+/// Needles that are much smaller than a pixel: neither do they grow together to a sheet, nor do they vanish.
+#[test]
+fn leaves_too_small_to_see_cover_their_share() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    // Squares of two by two texels, of which so many are there, 64 times along each side.
+    let paint = |there: usize, through: f32| {
+        let of = format!(
+            r#"{{"alphaMode":"MASK","alphaCutoff":0.4,"doubleSided":true,
+            "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}},"metallicFactor":0}},
+            "extensions":{{"KHR_materials_diffuse_transmission":{{"diffuseTransmissionFactor":{through:?}}}}}}}"#
+        );
+        let mut sheet = File::new(&plane(1.0), &of);
+        let corners = plane(1.0).vertices;
+        sheet.attributes.clear();
+        sheet.attribute("POSITION", corners.iter().map(|v| v.position));
+        sheet.attribute("NORMAL", corners.iter().map(|v| v.normal));
+        sheet.attribute("TEXCOORD_0", corners.iter().map(|v| v.uv.map(|c| c * 64.0)));
+        let texels = [0, 1, 2, 3].map(|i| [90, 160, 60, 255 * u8::from(i < there)]);
+        sheet.image(2, &texels, 9729);
+        sheet.read()
+    };
+    // From as far up as one of the flat pictures shows it. The flat ones stand in for it with `far`.
+    let mut seen = |model: &Model, far: bool| {
+        let renderer = scene.renderer_mut();
+        let id = renderer.add_model(model).unwrap();
+        let flat = far.then(|| renderer.add_model(&model.impostor()).unwrap());
+        let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, 1.0))], model.bounds()).unwrap();
+        let levels = if far { never(id) } else { always(id) };
+        let (up, back) = 66_f32.to_radians().sin_cos();
+        let frame = Frame {
+            stands: &[stand(&patch, &levels, flat)],
+            backdrop: Backdrop::Clear,
+            ..Frame::new(looking([0.0, 6.0 * up, 6.0 * back], [0.0; 3]), day())
+        };
+        covered(&shot(&mut scene, &frame)).0
+    };
+    let whole = [false, true].map(|far| seen(&paint(4, 0.5), far));
+    for there in 1..4 {
+        let wanted = there as f32 / 4.0;
+        for far in [false, true] {
+            let share = seen(&paint(there, 0.5), far) / whole[usize::from(far)];
+            assert!(
+                (share - wanted).abs() < 0.06,
+                "{share} instead of {wanted}, far: {far}"
+            );
+        }
+    }
+    // Other materials end where they say.
+    assert_eq!(seen(&paint(1, 0.0), false), 0.0);
+    assert!((seen(&paint(2, 0.0), false) / whole[0] - 1.0).abs() < 0.01);
+}
+
 #[test]
 fn a_crown_keeps_the_light_of_the_sky_from_what_is_below() {
     let _gpu = serial();

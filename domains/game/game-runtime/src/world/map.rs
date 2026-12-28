@@ -126,7 +126,9 @@ impl Map {
             }
             let members = map.members(document, *id);
             let members: Vec<_> = members.into_iter().filter_map(find).collect();
-            let home = match cell.filter(|_| !entity.always) {
+            // Water is far wider than the place it stands in.
+            let water = members.iter().any(|e| e.components.water.is_some());
+            let home = match cell.filter(|_| !entity.always && !water) {
                 None => Home::Always,
                 Some(cell) => {
                     let at = entity.transform.translation;

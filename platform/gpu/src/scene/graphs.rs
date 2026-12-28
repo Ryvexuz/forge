@@ -5,8 +5,9 @@
 //! poses and copies. Shaders take long to compile, so another thread does that, and a thing keeps the
 //! look that it had until all of its shaders are there.
 use super::bounce::whole;
-use super::loading::ModelLoader;
-use super::model::{Part, Picture, after, mirrors};
+use super::decoded::PictureFile;
+use super::loading::{Changing, ModelLoader};
+use super::model::{Part, after, mirrors};
 use super::models::{Look, ModelId, Shelved, Tailor, feature, pack_finish};
 use super::pipelines::{Faces, GraphKey, GraphModules, ModelKey, Stage};
 use super::renderer::{bind, guarded, texture};
@@ -79,7 +80,7 @@ pub enum GraphState {
 /// A picture for a material, on the graphics card. [`ModelLoader::graph_picture`] makes them.
 #[derive(Clone)]
 pub struct GraphPicture {
-    pub(super) view: wgpu::TextureView,
+    pub(super) picture: Changing,
     /// What it has on the whole.
     mean: Vec4,
 }
@@ -130,7 +131,7 @@ pub(super) fn text(compiled: &Compiled, [before, after]: [&str; 2], group: u32) 
              fn picture_level_{i}(uv: vec2<f32>, level: f32) -> vec4<f32> {{\n    \
                  return textureSampleLevel({map}_map, {map}_way, uv, level);\n}}\n\
              fn picture_wide_{i}(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{\n    \
-                 return textureSampleGrad({map}_map, {map}_way, uv, dx * g.past.y, dy * g.past.y);\n}}\n"
+                 return textureSampleGrad({map}_map, {map}_way, uv, dx * exp2(sharper), dy * exp2(sharper));\n}}\n"
         );
     }
     let first = text.matches('\n').count();
@@ -193,7 +194,7 @@ struct Module {
 struct Version {
     compiled: Arc<Compiled>,
     module: u32,
-    pictures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    pictures: Vec<(Changing, wgpu::Sampler)>,
     means: Vec<Vec4>,
     /// Another one for other pictures.
     serial: u32,
@@ -596,12 +597,12 @@ impl Graphs {
         let plain = self.plain.get_or_insert_with(|| Plain::new(loader));
         let pictures = compiled.pictures.iter().enumerate().map(|(i, of)| {
             let given = pictures.get(i).and_then(Option::as_ref);
-            let view = given.map_or_else(
+            let picture = given.map_or_else(
                 || match of.shows {
-                    As::Relief => plain.flat.clone(),
-                    As::Color | As::Data => loader.white().clone(),
+                    As::Relief => Changing::of(plain.flat.clone()),
+                    As::Color | As::Data => Changing::of(loader.white().clone()),
                 },
-                |picture| picture.view.clone(),
+                |given| given.picture.clone(),
             );
             let wrap = match of.wrap {
                 Wrap::Repeat => GlbWrap::Repeat,
@@ -612,7 +613,7 @@ impl Graphs {
                 wrap: [wrap; 2],
                 ..GlbSampler::default()
             });
-            (view, way)
+            (picture, way)
         });
         self.serial += 1;
         Version {
@@ -885,9 +886,15 @@ impl Graphs {
         } else {
             &[]
         };
+        // As they are now. When one of them changes, all groups are made anew.
+        let shown = version.pictures.iter().map(|(picture, way)| {
+            let view = picture.view().unwrap_or_else(|| usual.0.clone());
+            (view, way.clone())
+        });
+        let shown: Vec<_> = shown.collect();
         let mut maps: Vec<&(wgpu::TextureView, wgpu::Sampler)> = given.iter().collect();
         maps.resize(OWN_MAPS, &usual);
-        maps.extend(&version.pictures);
+        maps.extend(&shown);
         maps.resize(OWN_MAPS + FREE.len(), &usual);
         let finish = match own {
             Some(_) => &look.finish,
@@ -1009,24 +1016,23 @@ impl ModelLoader {
     /// large. Models with the same picture share it.
     pub fn graph_picture(
         &self,
-        picture: &Picture,
+        picture: &PictureFile,
         shows: As,
     ) -> Result<GraphPicture, crate::GpuError> {
         let limit = self.context().limits.max_texture_dimension_2d;
-        picture
-            .check(limit)
-            .map_err(crate::GpuError::InvalidInput)?;
-        guarded(self.context(), || GraphPicture {
-            view: self.picture_now(
-                picture,
-                match shows {
-                    As::Color => Kind::Color,
-                    As::Data => Kind::Numbers,
-                    As::Relief => Kind::Relief,
-                },
-            ),
-            mean: whole(picture, shows == As::Color),
-        })
+        let kind = match shows {
+            As::Color => Kind::Color,
+            As::Data => Kind::Numbers,
+            As::Relief => Kind::Relief,
+        };
+        let bring = || -> Result<GraphPicture, String> {
+            picture.check(limit)?;
+            Ok(GraphPicture {
+                picture: self.file_now(picture, kind)?,
+                mean: whole(picture.few(kind)?, shows == As::Color),
+            })
+        };
+        guarded(self.context(), bring)?.map_err(crate::GpuError::InvalidInput)
     }
 }
 

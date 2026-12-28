@@ -8,14 +8,11 @@ world
   wind 0.8 0 0.3
   bounce 1
   mirrors 1
-  sky-top 0.03 0.05 0.12
-  sky-horizon 0.16 0.12 0.16
-  sky-ambient 0.6
-  sky-texture sky_night_texture
-  sun -0.45 -0.75 0.50 color 0.50 0.62 1 intensity 0.8 shadows
-  fog 0.05 0.05 0.08 density 0.006 start 25
-  mist 0.014 height 15
-  look natural adapt 0.4 even 0.1 0.15
+  sky-ambient 0.3
+  sky-air 2 clouds 0.35 stars 1 land 0.12 0.1 0.09
+  sun -0.45 -0.75 0.50 color 0.62 0.74 1 intensity 0.4 shadows
+  mist 0.008 height 15
+  look natural adapt 0.25 even 0.1 0.15
   navigation small radius 0.55 height 2.2 climb 0.45 slope 40 cell 0.275
   navigation big radius 1 height 2.4 climb 0.45 slope 40 cell 0.5
   navigation giant radius 1 height 4.3 climb 0.45 slope 40 cell 0.5
@@ -185,7 +182,7 @@ asset coal_heap model "models/coal_heap.glb"
   bytes 424484
 
 asset colossus model "models/colossus.glb"
-  sha256 46c97372a0580b8687edf813b0dcd1afb90a0886c7152b26e495b6fb61b135d1
+  sha256 fb6087d80916bc4039de5818cd274e86bebb499281c97efa0fc4774d8b9799d2
   bytes 346348
 
 asset colossus_1 sound "sounds/colossus_1.ogg"
@@ -217,7 +214,7 @@ asset concrete_relief_texture texture "materials/pictures/concrete_relief.jpg"
   bytes 182740
 
 asset crane model "models/crane.glb"
-  sha256 08e2c57c80ed81a00ac0ccba6d133989b3866707b74f3631adfc210816c91efa
+  sha256 0d6e61adc81a563666bab8676c7d988f9d7badbdb1b5d09ba9cbf48a0452ae59
   bytes 199644
 
 asset crate model "models/crate.glb"
@@ -277,8 +274,8 @@ asset foundry sound-bank "audio/foundry.bsbank"
   bytes 17740
 
 asset furnace model "models/furnace.glb"
-  sha256 2fbd4089538f5282ccf7de7fd59255ca5b6b64e83edb8346832f7f0acf83e2b4
-  bytes 915304
+  sha256 ab62c06782eeb6b9dcb97ea8dfc85bfbf50945abb1e156c57ed7af7e2d6b7863
+  bytes 915300
 
 asset furnace_high_1 sound "sounds/furnace_high_1.ogg"
   sha256 e2a63e409e90f6c73436fcd22323212295236969e20405afa35686f6ee81f1d4
@@ -517,7 +514,7 @@ asset metal_rough_texture texture "textures/metal_rough.jpg"
   bytes 18216
 
 asset mouth_fire effect "effects/mouth_fire.bsfx"
-  sha256 9addbdc215c5b2612625202aff047b80eab6632960fa4f1de141a86e7112d3c3
+  sha256 402b3fb4a5d4c865d47332d43f2f16a3d700b824e4889190cdeff7f3f6185128
   bytes 1913
 
 asset music_air sound "sounds/music_air.ogg"
@@ -692,12 +689,8 @@ asset site_script script "scripts/site.luau"
   sha256 f3effa0860869a1fca8c14bd37d6e9236c5ad615ce6439c494944fc462ebaf7d
   bytes 532
 
-asset sky_night_texture texture "textures/sky_night.jpg"
-  sha256 9b718c69f25df3dbc797671249a6df50be427901e996b2062f1bbfd1dcd1ed73
-  bytes 147200
-
 asset slag_ball model "models/slag_ball.glb"
-  sha256 b326088c70f5c3944476c6fa1e7c851644fbc3d78a172a928df6f1635bf94792
+  sha256 3cd02418b8ee92217e25e0318b1539aa158168ace5e6f8cad78b4a67a0113314
   bytes 7272
 
 asset slag_color_texture texture "textures/slag_color.jpg"
@@ -761,8 +754,8 @@ asset spit_1 sound "sounds/spit_1.wav"
   bytes 33640
 
 asset spitter model "models/spitter.glb"
-  sha256 8d3b48269819e19a32fcfe9f5b8e294eb8af202c9329aea0512ae2933ca61edb
-  bytes 175048
+  sha256 a8eebc849ad6d0404147378b58072a4bb29be235904839952c78d672209610a9
+  bytes 175044
 
 asset splash_1 sound "sounds/splash_1.wav"
   sha256 3ae9f69c23b564ffe12ee9ffe1d0f8c948ece798bacf924d525bf5b472cbe32b
@@ -865,7 +858,7 @@ asset tank model "models/tank.glb"
   bytes 90440
 
 asset throat_fire effect "effects/throat_fire.bsfx"
-  sha256 729eddd628f892b6c370ae63fe4596f6fd91448a5bb8e581a34b2d88747711df
+  sha256 7c0dd73971f0e042387a54fa87331eb06f9dce952c8b0498e25ddaa190c8638c
   bytes 1911
 
 asset tick_1 sound "sounds/tick_1.wav"

@@ -42,7 +42,7 @@ struct Known {
     loaded: Option<Arc<LoadedMaterial>>,
 }
 
-type Shown = BTreeMap<String, Arc<gpu::scene::Picture>>;
+type Shown = BTreeMap<String, Arc<gpu::scene::PictureFile>>;
 
 pub struct Wearing {
     files: Materials,
@@ -99,14 +99,11 @@ impl Wearing {
     /// What a layer of the ground wears, once its pictures have been read.
     pub fn laid(&self, path: &str) -> Option<LaidMaterial<'_>> {
         let material = self.known.get(path)?.loaded.as_ref()?;
-        material.laid(|path| {
-            self.picture(path)
-                .map(|picture| GroundPicture::Read(picture))
-        })
+        material.laid(|path| self.picture(path).map(GroundPicture::Read))
     }
 
     /// A picture that one of [`Self::loaded`] names, once it has been read.
-    pub fn picture(&self, path: &str) -> Option<&Arc<gpu::scene::Picture>> {
+    pub fn picture(&self, path: &str) -> Option<&Arc<gpu::scene::PictureFile>> {
         self.shown.get(path)
     }
 

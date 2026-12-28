@@ -133,6 +133,12 @@ impl StandPatch {
         })
     }
 
+    /// A sphere around all copies, and how large the largest of them is beside the model.
+    pub(super) fn around(&self) -> (Vec3, f32, f32) {
+        let scales = self.copies.iter().map(|copy| copy.scale);
+        (self.center, self.radius, scales.fold(0.0, f32::max))
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.copies.len()
@@ -378,8 +384,8 @@ pub(super) fn traced<'a>(
     };
     stands.iter().filter(near).flat_map(move |stand| {
         // The simplest one will do.
-        let shape = stand.levels.last().and_then(|l| models.traced(l.model));
-        let copies = shape.into_iter().flat_map(|shape| {
+        let shapes = stand.levels.last().map(|l| models.traced(l.model));
+        let copies = shapes.into_iter().flatten().flat_map(|shape| {
             let copies = stand.patch.copies.iter();
             copies.map(move |copy| (shape, copy))
         });
@@ -390,6 +396,7 @@ pub(super) fn traced<'a>(
                 let placed = bounce::Placed {
                     shape,
                     transform: copy.place,
+                    lamps: None,
                     tint: copy.color,
                     glow: [0.0; 3],
                 };

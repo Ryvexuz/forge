@@ -7,6 +7,8 @@
 //! agents over such surfaces and keeps them out of each other's way; it says
 //! how fast each wants to go and leaves the moving to the game.
 //!
+//! Built tiles can be kept in a [`TileStore`], so that the next start has them at once.
+//!
 //! +Y is up and the units are metres and seconds. The same calls with the same
 //! input give the same results on the same build, with any number of threads.
 //!
@@ -47,6 +49,7 @@ mod build;
 mod crowd;
 mod erode;
 mod geom;
+mod kept;
 mod mesh;
 mod orca;
 mod path;
@@ -57,6 +60,7 @@ mod tile;
 mod types;
 
 pub use crowd::{AgentParams, AgentState, Crowd, CrowdSettings, Status};
+pub use kept::TileStore;
 pub use mesh::{BuildReport, BuiltTile, NavMesh, Sorted, Sorter, TileJob};
 pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 pub use query::PathQuery;

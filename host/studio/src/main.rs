@@ -21,6 +21,7 @@ profiler::follow_memory!();
 
 fn main() -> ExitCode {
     // Levels are edited and played in here.
+    foundation::heap::give_back_large_blocks();
     threads::for_frames();
     let mut arguments = std::env::args_os().skip(1);
     let level = arguments.next().map(PathBuf::from);

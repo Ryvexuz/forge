@@ -14,11 +14,12 @@ use studio_ui::Context;
 use vfx::{Air, Blend, Effect, EffectDef, Place, Running, Solid, Tuning};
 
 /// Pictures of particles.
-pub type Library = studio_ui::loading::Library<gpu::scene::Picture>;
+pub type Library = studio_ui::loading::Library<gpu::scene::PictureFile>;
 
-pub fn read(root: &Path, path: &str) -> Result<gpu::scene::Picture, String> {
+pub fn read(root: &Path, path: &str) -> Result<gpu::scene::PictureFile, String> {
     let bytes = std::fs::read(root.join(path)).map_err(|e| e.to_string())?;
-    gpu::scene::Picture::from_file(&bytes)
+    let file = gpu::scene::PictureFile::unpacked(&bytes.into());
+    file.map_err(|error| format!("the picture {error}"))
 }
 
 /// The paths in the project of the pictures that the effect at `path` names,
@@ -148,7 +149,7 @@ pub struct Trial {
     looked: Option<Looked>,
     waiting: bool,
     going: Option<(LoadedEffect, Running)>,
-    pictures: BTreeMap<String, Arc<gpu::scene::Picture>>,
+    pictures: BTreeMap<String, Arc<gpu::scene::PictureFile>>,
     floor: Terrain,
     seed: u32,
     /// Seconds since it began, for how it moves.

@@ -50,6 +50,8 @@ mod sky;
 mod temporal;
 #[path = "scene/views.rs"]
 mod views;
+#[path = "scene/water.rs"]
+mod water;
 
 type Vec3 = [f32; 3];
 

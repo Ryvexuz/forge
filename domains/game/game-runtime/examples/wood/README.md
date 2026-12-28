@@ -12,5 +12,6 @@ mushrooms beside the path. The left mouse button, E or the right trigger fells t
     broadsword-game --level levels/wood.bslevel --rehearse rehearsals/walk.txt
     broadsword-game --level levels/wood.bslevel --rehearse rehearsals/chop.txt
 
-[make_plants.py](make_plants.py) grows the plants with their pictures from numbers alone, and
-[make_wood.py](make_wood.py) writes the ground, the mushrooms and the level.
+[make_plants.py](make_plants.py) grows the plants from numbers and lays scanned leaves, bark and stone on them, and
+[make_wood.py](make_wood.py) writes the ground, the mushrooms and the level. [ASSETS.md](ASSETS.md) says where the scans
+come from.

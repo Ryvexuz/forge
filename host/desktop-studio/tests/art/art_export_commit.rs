@@ -101,7 +101,7 @@ fn verify(app: &App, kind: Kind, path: &Path, expected: &[u8]) {
                 .base_color_texture
                 .expect("base color");
             let image = doc.textures[texture.index].expect("embedded albedo");
-            (GLB, doc.images[image].data.to_vec())
+            (GLB, doc.images[image].data.read().unwrap().to_vec())
         }
         _ => unreachable!(),
     };

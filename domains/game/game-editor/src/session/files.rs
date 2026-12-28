@@ -1,6 +1,7 @@
 //! The files of a level: read away from the window's thread, and read again
 //! when another program changes them.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,14 +59,14 @@ struct Read {
 
 enum Job {
     Read(String),
-    /// A file whose bytes are wanted as they are.
+    /// A file that is wanted as it is.
     Bytes(AssetKind, String),
     Look(BTreeSet<String>),
 }
 
 enum Done {
     Read(String, Read),
-    Bytes(String, Option<Stamp>, Result<Arc<[u8]>, String>),
+    Bytes(String, Option<Stamp>, Result<FileBytes, String>),
     Looked(Stamps),
 }
 
@@ -78,13 +79,13 @@ struct Slot {
     problem: Option<String>,
 }
 
-/// A file that is kept as it is.
+/// A file that is wanted as it is.
 #[derive(Default)]
 struct Plain {
     reading: bool,
     /// Whether it was read at all, and which version of it.
     read: Option<Option<Stamp>>,
-    bytes: Option<Arc<[u8]>>,
+    file: Option<FileBytes>,
     problem: Option<String>,
 }
 
@@ -109,15 +110,17 @@ impl Files {
         let (jobs, queue) = channel();
         let (results, done) = channel();
         let queue = Arc::new(Mutex::new(queue));
+        let held = Arc::<Held>::default();
         let cores = std::thread::available_parallelism().map_or(2, usize::from);
         for _ in 0..(cores / 2).clamp(1, 4) {
             let (root, queue, results) = (root.clone(), queue.clone(), results.clone());
+            let held = held.clone();
             // They end when `Files` is dropped, because that closes the queue.
             let thread = threads::spawn_beside("project files", move || {
                 loop {
                     let next = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
                     let Ok(job) = next else { return };
-                    if results.send(run(&root, job)).is_err() {
+                    if results.send(run(&root, &held, job)).is_err() {
                         return;
                     }
                 }
@@ -157,9 +160,9 @@ impl Files {
         self.models.values().filter(|slot| slot.reading).count()
     }
 
-    /// The bytes of a picture that [`Self::update`] was asked for, once they are read.
-    pub fn picture(&self, path: &str) -> Option<&Arc<[u8]>> {
-        self.pictures.get(path)?.bytes.as_ref()
+    /// The file of a picture that [`Self::update`] was asked for, once it was read.
+    pub fn picture(&self, path: &str) -> Option<&FileBytes> {
+        self.pictures.get(path)?.file.as_ref()
     }
 
     pub fn known(&self) -> BTreeMap<String, Arc<Model>> {
@@ -196,8 +199,8 @@ impl Files {
                         plain.reading = false;
                         plain.read = Some(stamp);
                         plain.problem = match result {
-                            Ok(bytes) => {
-                                plain.bytes = Some(bytes);
+                            Ok(file) => {
+                                plain.file = Some(file);
                                 None
                             }
                             Err(problem) => Some(problem),
@@ -273,15 +276,18 @@ impl Files {
     }
 }
 
-fn run(root: &Path, job: Job) -> Done {
+/// Files by their paths. Many models can have the same picture, and all of them get the same one.
+type Held = Mutex<BTreeMap<String, FileBytes>>;
+
+fn run(root: &Path, held: &Held, job: Job) -> Done {
     match job {
         Job::Read(path) => {
-            let read = read(root, &path);
+            let read = read(root, held, &path);
             Done::Read(path, read)
         }
         Job::Bytes(kind, path) => {
-            let (stamp, bytes) = bytes(root, &path, kind);
-            Done::Bytes(path, stamp, bytes.map(Arc::from))
+            let (stamp, file) = open(root, held, &path, kind);
+            Done::Bytes(path, stamp, file)
         }
         Job::Look(paths) => {
             let look = |path: String| {
@@ -293,8 +299,13 @@ fn run(root: &Path, job: Job) -> Done {
     }
 }
 
-/// A file of the project, and which version of it was read.
-fn bytes(root: &Path, path: &str, kind: AssetKind) -> (Option<Stamp>, Result<Vec<u8>, String>) {
+/// A file of the project, and which version of it that is.
+fn open(
+    root: &Path,
+    held: &Held,
+    path: &str,
+    kind: AssetKind,
+) -> (Option<Stamp>, Result<FileBytes, String>) {
     let full = match resolve_under_root(root, "level", path) {
         Ok(full) => full,
         Err(error) => return (None, Err(error.to_string())),
@@ -305,15 +316,27 @@ fn bytes(root: &Path, path: &str, kind: AssetKind) -> (Option<Stamp>, Result<Vec
         Some(Stamp { bytes, .. }) if bytes > kind.max_bytes() => {
             Err(format!("`{path}` has {bytes} bytes, which is too much"))
         }
-        Some(_) => fs::read(&full).map_err(|e| format!("`{path}`: {e}")),
+        Some(_) => {
+            let all = || held.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = all().get(path).cloned();
+            match known.filter(FileBytes::is_current) {
+                Some(file) => Ok(file),
+                None => (FileBytes::open(&full, kind.max_bytes()))
+                    .map_err(|e| format!("`{path}`: {e}"))
+                    .map(|(file, _)| {
+                        all().insert(path.to_owned(), file.clone());
+                        file
+                    }),
+            }
+        }
     };
     (stamp, result)
 }
 
-fn read(root: &Path, path: &str) -> Read {
+fn read(root: &Path, held: &Held, path: &str) -> Read {
     let stamps = std::cell::RefCell::new(Stamps::new());
-    let bytes = |path: &str, kind: AssetKind| {
-        let (stamp, result) = bytes(root, path, kind);
+    let open = |path: &str, kind: AssetKind| {
+        let (stamp, result) = open(root, held, path, kind);
         stamps.borrow_mut().insert(path.to_owned(), stamp);
         result
     };
@@ -321,14 +344,15 @@ fn read(root: &Path, path: &str) -> Read {
     // A broken file may surprise the code that reads it. That must not take
     // the editor with it.
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let data = bytes(path, AssetKind::Model)?;
+        let file = open(path, AssetKind::Model)?;
+        let data = file.read().map_err(|e| format!("`{path}`: {e}"))?;
         let sha256 = sha256_hex(&data);
-        let model = Model::new(data, |uri| {
+        let model = Model::held(&file, |uri| {
             let part = resolve_uri(folder, uri)
                 .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
-            bytes(&part, AssetKind::Data)
+            open(&part, AssetKind::Data)
         })?;
-        let solid = &model.solid;
+        let solid = model.solid.triangles();
         let joints = model.rig.iter().flat_map(|rig| {
             let places = rig.at_rest();
             let names = rig.joint_names().map(str::to_owned).enumerate();
@@ -338,7 +362,7 @@ fn read(root: &Path, path: &str) -> Read {
         let limbs = model.doll.as_ref();
         let limbs = limbs.map_or_else(|_| Vec::new(), |doll| doll.at_rest());
         Ok(Ready {
-            shape: ModelShape::new(solid.vertices(), solid.indices())
+            shape: ModelShape::new(&solid.vertices, &solid.indices)
                 .map(|shape| Arc::new(shape.with_limbs(limbs))),
             alone: (stamps.borrow().len() == 1).then_some(sha256),
             joints: Arc::new(joints),

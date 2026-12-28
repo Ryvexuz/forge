@@ -53,6 +53,7 @@ mod package;
 mod picture;
 mod planted;
 mod plants;
+mod pools;
 mod project;
 mod puffs;
 mod refresh;
@@ -73,6 +74,7 @@ mod touch;
 mod translating;
 mod vehicles;
 mod walk;
+mod water;
 mod window;
 
 pub use bank::{
@@ -99,9 +101,7 @@ pub use looks::{GpuTime, Looks, smoothing};
 pub use materials::{GroundPicture, LaidMaterial, LoadedMaterial, ShownDress, Wardrobe};
 pub use meet::Doors;
 pub use minds::MindReport;
-pub use models::{
-    Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip, Triangles,
-};
+pub use models::{Animation, GraphEvent, Model, ReadyGraph, Rig, Rows, ShownPose, ToldClip};
 pub use nav_picture::{NAV_AREA_COLORS, nav_area_color};
 pub use net::{Connection, HostOptions, JoinOptions, NETWORK_FILE, NetReport, NetSettings, Role};
 pub use online::{Company, Online, USUAL_PORT, attend, invitation, serve};
@@ -110,6 +110,7 @@ pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
 pub use picture::{
     Finishing, Lens, Picture, ShownEffect, ShownLight, ShownModel, View, lamps_of, looking, seen_by,
 };
+pub use pools::ShownWater;
 pub use project::{LoadedLevel, Project, is_level};
 pub use refresh::refresh;
 pub use rehearse::{Rehearsed, rehearse};

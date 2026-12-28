@@ -38,13 +38,15 @@ mod shape;
 mod sweep;
 mod types;
 mod vehicle;
+mod water;
 mod world;
 
 pub use cover::Surface;
 pub use gap::{hull_faces, hull_gaps, shape_gap, shape_ray};
 pub use ground::{GroundTile, Post};
-pub use mesh::{Mesh, Prepared};
+pub use mesh::{Make, Mesh, Prepared, Triangles};
 pub use shape::ReadyShape;
 pub use types::*;
 pub use vehicle::guess_engine;
+pub use water::{Swim, WATER_DENSITY, WaterSurface, Wet};
 pub use world::World;

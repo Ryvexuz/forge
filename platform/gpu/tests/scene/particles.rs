@@ -28,7 +28,7 @@ fn cells(scene: &mut SceneCapture, colors: &[[u8; 4]]) -> PictureId {
         height: 16,
         rgba: row.repeat(16),
     };
-    scene.renderer_mut().add_picture(&picture).unwrap()
+    scene.renderer_mut().add_picture(&picture.into()).unwrap()
 }
 
 fn shot(
@@ -605,5 +605,5 @@ fn bad_looks_are_refused() {
         height: 4,
         rgba: vec![0; 3],
     };
-    assert!(scene.renderer_mut().add_picture(&empty).is_err());
+    assert!(scene.renderer_mut().add_picture(&empty.into()).is_err());
 }

@@ -12,7 +12,6 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / "foundry"))
 
 import levelfile  # noqa: E402
-from make_plants import painted, relief, smooth_noise  # noqa: E402
 from shapes import Look, Model  # noqa: E402
 
 levelfile.HERE = HERE
@@ -68,25 +67,6 @@ def shares(x, z):
     return whole
 
 
-def pictures():
-    folder = HERE / "textures"
-    folder.mkdir(exist_ok=True)
-    rng = np.random.default_rng(11)
-    size = (512, 512)
-
-    def layers(cells, less=0.55):
-        return sum(smooth_noise(rng, size, (c, c)) * less**i for i, c in enumerate(cells))
-
-    litter = np.clip(0.5 + 0.4 * layers((7, 19, 41, 83, 150), 0.8), 0, 1)
-    turf = np.clip(0.5 + 0.35 * layers((9, 31, 77, 170), 0.85), 0, 1)
-    earth = np.clip(0.55 + 0.3 * layers((5, 13, 37, 101), 0.6), 0, 1)
-    for name, bumps, dark, light, strength in (
-            ("litter", litter, (38, 29, 19), (112, 86, 54), 2.5), ("turf", turf, (30, 38, 14), (82, 94, 38), 2.0),
-            ("earth", earth, (74, 58, 41), (138, 114, 84), 1.6)):
-        painted(bumps, dark, light).save(folder / f"{name}.jpg", quality=88)
-        relief(bumps, strength).save(folder / f"{name}_normal.jpg", quality=92)
-
-
 def mushroom():
     m = Model()
     m.node("mushroom")
@@ -99,7 +79,7 @@ def mushroom():
 PLANTS = """
 plant oak model @models/oak.glb on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.12 color 0.72 0.76 0.6 varied 0.2 sway 1 reach 900 solid 0.36 4
 plant birch model @models/birch.glb every 10 size 0.7 1.25 slope 0 34 groups 45 0.6 sink 0.1 color 0.72 0.76 0.6 varied 0.15 sway 1.2 reach 900 solid 0.2 5
-plant pine model @models/pine.glb on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 varied 0.2 sway 0.8 reach 900 solid 0.24 6
+plant pine model @models/pine.glb on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 color 0.62 0.56 0.56 varied 0.2 sway 0.8 reach 900 solid 0.24 6
 plant bush model @models/bush.glb on Turf every 5 size 0.7 1.5 slope 0 35 groups 14 0.6 sink 0.05 color 0.72 0.76 0.6 varied 0.25 sway 0.8 reach 200
 plant fern model @models/fern.glb on Litter every 1.5 size 0.7 1.3 slope 0 40 groups 9 0.55 leans 0.7 varied 0.25 sway 0.6 reach 70 no-shadows
 plant flower model @models/flower.glb on Turf every 0.7 size 0.8 1.4 slope 0 30 groups 6 0.65 leans 0.3 varied 0.1 sway 0.6 reach 45 no-shadows
@@ -119,8 +99,10 @@ def level():
     ground = [f"size {SIZE}", "height-scale 1", "surface Grass", f"heights {HEIGHTS} {HEIGHTS}"]
     for i, z in enumerate(points):
         ground.append(f"row {i} " + " ".join(levelfile.num(round(h, 2)) for h in height(points, np.full(HEIGHTS, z))))
-    for name, file, tile in (("Litter", "litter", 2.6), ("Turf", "turf", 2.2), ("Path", "earth", 2.8)):
-        ground.append(f"layer {name} tile {tile} color 1 1 1 roughness 0.95 texture @textures/{file}.jpg "
+    # The turf is as green as the grass on it, so that a meadow stays one where its blades end.
+    for name, file, tile, color in (("Litter", "litter", 1.6, "0.85 0.8 0.75"), ("Turf", "turf", 2.4, "0.6 0.72 0.4"),
+                                    ("Path", "earth", 2.0, "0.9 0.9 0.9")):
+        ground.append(f"layer {name} tile {tile} color {color} roughness 0.95 texture @textures/{file}.jpg "
                       f"normal @textures/{file}_normal.jpg")
     ground += PLANTS.strip().splitlines()
     points = np.linspace(-SIZE / 2, SIZE / 2, MIX)
@@ -145,6 +127,5 @@ def level():
 
 
 if __name__ == "__main__":
-    pictures()
     print(f"mushroom: {mushroom().save(HERE / 'models' / 'mushroom.glb')} triangles")
     level()

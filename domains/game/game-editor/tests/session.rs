@@ -223,7 +223,14 @@ fn models_follow_their_files() {
     let key = folder.0.join("models/key.glb");
     let mut session = folder.open();
     until(&mut session, "the models", loaded);
-    let corners = |s: &Session| s.model("key_model").unwrap().solid.vertices().len();
+    let corners = |s: &Session| {
+        s.model("key_model")
+            .unwrap()
+            .solid
+            .triangles()
+            .vertices
+            .len()
+    };
     let old = corners(&session);
 
     // Another program writes a new version, first only a part of it.

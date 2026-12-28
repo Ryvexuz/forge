@@ -16,32 +16,32 @@ const VERSION: u32 = 1;
 const HEADER: usize = 16;
 const DIGEST: usize = 32;
 
-struct Writer(Vec<u8>);
+pub(crate) struct Writer(pub Vec<u8>);
 
 impl Writer {
-    fn u8(&mut self, value: u8) {
+    pub fn u8(&mut self, value: u8) {
         self.0.push(value);
     }
-    fn u16(&mut self, value: u16) {
+    pub fn u16(&mut self, value: u16) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
-    fn u32(&mut self, value: u32) {
+    pub fn u32(&mut self, value: u32) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
-    fn u64(&mut self, value: u64) {
+    pub fn u64(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
-    fn f32(&mut self, value: f32) {
+    pub fn f32(&mut self, value: f32) {
         self.u32(value.to_bits());
     }
-    fn point(&mut self, value: Vec3) {
+    pub fn point(&mut self, value: Vec3) {
         self.f32(value.x);
         self.f32(value.y);
         self.f32(value.z);
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub &'a [u8]);
 
 impl Reader<'_> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
@@ -118,26 +118,7 @@ impl NavMesh {
             out.u32(coord.0 as u32);
             out.u32(coord.1 as u32);
             out.u64(tile.input_hash);
-            let data = &tile.data;
-            out.u32(data.vertices.len() as u32);
-            for &vertex in &data.vertices {
-                out.point(vertex);
-            }
-            out.u32(data.polys.len() as u32);
-            for (poly, detail) in data.polys.iter().zip(&data.details) {
-                for value in poly.corners.iter().chain(&poly.neighbors) {
-                    out.u16(*value);
-                }
-                out.u8(poly.count);
-                out.u8(poly.area);
-                out.u32(detail.count);
-            }
-            out.u32(data.detail_triangles.len() as u32);
-            for triangle in &data.detail_triangles {
-                for &corner in triangle {
-                    out.point(corner);
-                }
-            }
+            write_tile(&mut out, &tile.data);
         }
         out.u32(self.links.len() as u32);
         for (&id, state) in &self.links {
@@ -224,7 +205,29 @@ impl NavMesh {
     }
 }
 
-fn read_tile(input: &mut Reader<'_>) -> Result<TileData, Error> {
+pub(crate) fn write_tile(out: &mut Writer, data: &TileData) {
+    out.u32(data.vertices.len() as u32);
+    for &vertex in &data.vertices {
+        out.point(vertex);
+    }
+    out.u32(data.polys.len() as u32);
+    for (poly, detail) in data.polys.iter().zip(&data.details) {
+        for value in poly.corners.iter().chain(&poly.neighbors) {
+            out.u16(*value);
+        }
+        out.u8(poly.count);
+        out.u8(poly.area);
+        out.u32(detail.count);
+    }
+    out.u32(data.detail_triangles.len() as u32);
+    for triangle in &data.detail_triangles {
+        for &corner in triangle {
+            out.point(corner);
+        }
+    }
+}
+
+pub(crate) fn read_tile(input: &mut Reader<'_>) -> Result<TileData, Error> {
     let mut data = TileData::default();
     for _ in 0..input.count(12)? {
         data.vertices.push(input.point()?);

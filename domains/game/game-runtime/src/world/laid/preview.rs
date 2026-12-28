@@ -1,6 +1,7 @@
 //! What paths put into a level that is not running, for an editor to show it. It keeps what it
 //! made, so that a path that changes does not make those of the others again.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ pub struct PathScene {
     /// The models that bend, by asset name, as far as they are read.
     pub models: BTreeMap<String, Arc<Model>>,
     /// The pictures of roads, by asset name, as far as they are read.
-    pub pictures: BTreeMap<String, Arc<[u8]>>,
+    pub pictures: BTreeMap<String, FileBytes>,
 }
 
 /// Something that a path put into the level: a piece of its road, or what stands along it.
@@ -67,7 +68,7 @@ struct Cause {
     /// Only if something of it is on the ground.
     relief: Option<Arc<Relief>>,
     models: BTreeMap<String, Arc<Model>>,
-    pictures: BTreeMap<String, Arc<[u8]>>,
+    pictures: BTreeMap<String, FileBytes>,
     prefabs: BTreeMap<String, Prefab>,
 }
 
@@ -91,9 +92,13 @@ fn same<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
     }
 }
 
-fn all_same<T: ?Sized>(a: &BTreeMap<String, Arc<T>>, b: &BTreeMap<String, Arc<T>>) -> bool {
+fn all_same<T>(
+    a: &BTreeMap<String, T>,
+    b: &BTreeMap<String, T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
     a.len() == b.len()
-        && (a.iter().zip(b)).all(|((a_name, a), (b_name, b))| a_name == b_name && Arc::ptr_eq(a, b))
+        && (a.iter().zip(b)).all(|((a_name, a), (b_name, b))| a_name == b_name && same(a, b))
 }
 
 /// The same files count as equal, and not files with the same in them.
@@ -102,8 +107,8 @@ impl PartialEq for PathScene {
         self.paths == other.paths
             && same(self.ground.as_ref(), other.ground.as_ref())
             && self.prefabs == other.prefabs
-            && all_same(&self.models, &other.models)
-            && all_same(&self.pictures, &other.pictures)
+            && all_same(&self.models, &other.models, Arc::ptr_eq)
+            && all_same(&self.pictures, &other.pictures, FileBytes::is)
     }
 }
 
@@ -111,8 +116,8 @@ impl PartialEq for Cause {
     fn eq(&self, other: &Self) -> bool {
         same(self.relief.as_ref(), other.relief.as_ref())
             && self.path == other.path
-            && all_same(&self.models, &other.models)
-            && all_same(&self.pictures, &other.pictures)
+            && all_same(&self.models, &other.models, Arc::ptr_eq)
+            && all_same(&self.pictures, &other.pictures, FileBytes::is)
             && self.prefabs == other.prefabs
     }
 }
@@ -150,7 +155,7 @@ impl PathScene {
         path: PathInLevel,
         prefabs: &BTreeMap<String, Prefab>,
         model: impl Fn(&str) -> Option<&'a Arc<Model>>,
-        picture: impl Fn(&str) -> Option<&'a Arc<[u8]>>,
+        picture: impl Fn(&str) -> Option<&'a FileBytes>,
     ) {
         let [models, pictures, copies] = needs(&path.path);
         for name in models {

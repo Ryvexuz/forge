@@ -129,6 +129,10 @@ pub(super) struct Layouts {
     /// How pictures add up.
     pub past: wgpu::BindGroupLayout,
     pub upscale: wgpu::BindGroupLayout,
+    /// One body of water, how far away everything is, and what stands around in the mirror of it.
+    pub water: wgpu::BindGroupLayout,
+    /// The same for what is below the surface.
+    pub under: [wgpu::BindGroupLayout; 2],
 }
 
 pub(super) fn layout(
@@ -205,6 +209,7 @@ impl Layouts {
                 depth(D2, false),
                 depth(D2, several),
                 plain(several),
+                storage,
             ]
         };
         Self {
@@ -272,7 +277,7 @@ impl Layouts {
                 layout("occlusion", &types)
             },
             blur: layout("blur", &[image(D2)]),
-            resolve: both("resolve", &|several| vec![plain(several), uniform]),
+            resolve: both("resolve", &|several| vec![plain(several), uniform, storage]),
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
@@ -321,6 +326,8 @@ impl Layouts {
                     storage,
                 ],
             ),
+            water: layout("water", &[uniform, plain(false), image(D2)]),
+            under: both("under water", &|several| vec![uniform, depth(D2, several)]),
         }
     }
 }
@@ -477,7 +484,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 38] = [
+pub(super) const SHADERS: [(&str, &str); 40] = [
     ("sun kept", wgsl!("fullscreen.wgsl", "sun_kept.wgsl")),
     (
         "eyes tiles",
@@ -626,6 +633,33 @@ pub(super) const SHADERS: [(&str, &str); 38] = [
         ),
     ),
     (
+        "water",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "waves.wgsl",
+            "water_shape.wgsl",
+            "water.wgsl"
+        ),
+    ),
+    (
+        "water moved",
+        wgsl!(
+            "globals.wgsl",
+            "waves.wgsl",
+            "water_shape.wgsl",
+            "way.wgsl",
+            "water_moved.wgsl"
+        ),
+    ),
+    (
         "veil",
         wgsl!(
             "globals.wgsl",
@@ -642,6 +676,7 @@ pub(super) const SHADERS: [(&str, &str); 38] = [
             "stored.wgsl",
             "lens.wgsl",
             "fullscreen.wgsl",
+            "light_scale.wgsl",
             "average.wgsl",
             "veil.wgsl",
             "veiled.wgsl"
@@ -701,6 +736,7 @@ pub(super) const SHADERS: [(&str, &str); 38] = [
             "globals.wgsl",
             "stored.wgsl",
             "fullscreen.wgsl",
+            "light_scale.wgsl",
             "average.wgsl",
             "resolve.wgsl"
         ),
@@ -841,7 +877,8 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
 }
 
 /// The modules that read or draw to what the scene pass does.
-const SAMPLED: [&str; 8] = [
+const SAMPLED: [&str; 9] = [
+    "water",
     "scene",
     "cutout",
     "veil",
@@ -1975,6 +2012,103 @@ impl GroundPipelines {
             (Stage::Scene, _) => Some(self.scene.get(without)),
             (Stage::Wire, _) => self.wire.clone(),
             (Stage::MarkAll | Stage::MarkSeen | Stage::Moved, _) => None,
+        }
+    }
+}
+
+/// Draw water.
+pub(super) struct WaterPipelines {
+    /// The surface, for what is wide and for rivers.
+    pub surface: [wgpu::RenderPipeline; 2],
+    /// What stands around in the mirror of it.
+    pub stands: [wgpu::RenderPipeline; 2],
+    /// What everything looks like from below the surface.
+    pub under: wgpu::RenderPipeline,
+    /// How far the surface has come since the last picture, if pictures add up.
+    pub moved: Option<[wgpu::RenderPipeline; 2]>,
+}
+
+impl WaterPipelines {
+    /// They leave out what of [`without`] is in `lacks`.
+    pub(super) fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        light: wgpu::TextureFormat,
+        (sampling, lacks): (Sampling, u32),
+    ) -> Self {
+        let [module, ways] = ["water", "water moved"].map(|name| module(device, sampling, name));
+        let points = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x2, 2 => Float32x2, 3 => Float32, 4 => Float32
+        ];
+        let buffers = [wgpu::VertexBufferLayout {
+            array_stride: size_of::<super::water::RiverPoint>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &points,
+        }];
+        let switches = [("without", f64::from(lacks | without::UNSEEN))];
+        let wide = Recipe {
+            label: "water",
+            layouts: &[&layouts.frame, &layouts.world, &layouts.water],
+            module: &module,
+            vertex: "vs_wide",
+            fragment: Some("fs_water"),
+            buffers: &[],
+            strip: false,
+            format: light,
+            blend: None,
+            depth: depth_state(true, wgpu::CompareFunction::Greater),
+            samples: sampling.count(),
+            cull: None,
+            front: wgpu::FrontFace::Ccw,
+            switches: &switches,
+            wire: false,
+        };
+        let river = Recipe {
+            label: "river",
+            vertex: "vs_river",
+            buffers: &buffers,
+            ..wide.clone()
+        };
+        let under = Recipe {
+            label: "under water",
+            layouts: &[
+                &layouts.frame,
+                &layouts.world,
+                &layouts.under[sampling as usize],
+            ],
+            vertex: "vs_under",
+            fragment: Some("fs_under"),
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            depth: None,
+            ..wide.clone()
+        };
+        let stands = |recipe: &Recipe| {
+            let recipe = Recipe {
+                fragment: Some("fs_stands"),
+                format: super::water::STANDS,
+                samples: 1,
+                ..recipe.clone()
+            };
+            recipe.build(device)
+        };
+        let moved = |recipe: &Recipe| {
+            let recipe = Recipe {
+                label: "way of water",
+                layouts: &[&layouts.globals, &layouts.world, &layouts.water],
+                module: &ways,
+                fragment: Some("fs_moved"),
+                format: WAY,
+                depth: depth_state(false, wgpu::CompareFunction::Equal),
+                switches: &[],
+                ..recipe.clone()
+            };
+            recipe.build(device)
+        };
+        Self {
+            surface: [wide.build(device), river.build(device)],
+            stands: [stands(&wide), stands(&river)],
+            under: under.build(device),
+            moved: (sampling == Sampling::One).then(|| [moved(&wide), moved(&river)]),
         }
     }
 }

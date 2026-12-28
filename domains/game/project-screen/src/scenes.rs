@@ -1,5 +1,6 @@
 //! Pictures of levels, particle effects, decals and materials, drawn with the renderer of the game.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -16,10 +17,11 @@ use game_runtime::world::{
     place_of, tuning_of,
 };
 use game_script::space::place;
-use gpu::scene::Picture;
+use gpu::scene::PictureFile;
 use live_link::LevelError;
 use live_link::land::Land;
 use live_link::level_document::{LevelDocument, ResolvedEntity, Sky, Sun, Terrain};
+use live_link::water::Basin;
 use materials::MaterialFile;
 use preview_stage::{Floor, LOOK_STEP, extent, solids};
 use vfx::{Air, Place, Running, Tuning};
@@ -39,8 +41,8 @@ const BURNING: u32 = 60;
 /// How long shaders may take on a busy computer.
 const SHADERS: Duration = Duration::from_secs(30);
 
-type Pictures = BTreeMap<String, Arc<Picture>>;
-type Files = BTreeMap<String, Vec<u8>>;
+type Pictures = BTreeMap<String, Arc<PictureFile>>;
+type Files = BTreeMap<String, FileBytes>;
 
 /// The effect at `path` in the project.
 fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<LoadedEffect, String> {
@@ -59,7 +61,7 @@ fn read_effect(root: &Path, path: &str, pictures: &mut Pictures) -> Result<Loade
 fn read_picture(root: &Path, path: &str, pictures: &mut Pictures) -> Result<(), String> {
     if !pictures.contains_key(path) {
         let bytes = fs::read(root.join(path)).map_err(|e| format!("`{path}`: {e}"))?;
-        let picture = Picture::from_file(&bytes).map_err(|e| format!("`{path}`: {e}"))?;
+        let picture = PictureFile::unpacked(&bytes.into()).map_err(|e| format!("`{path}`: {e}"))?;
         pictures.insert(path.to_owned(), Arc::new(picture));
     }
     Ok(())
@@ -175,6 +177,7 @@ impl Painter {
             effects,
             decals: Vec::new(),
             tracks: Vec::new(),
+            waters: Vec::new(),
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -237,6 +240,7 @@ impl Painter {
             effects: Vec::new(),
             decals,
             tracks: Vec::new(),
+            waters: Vec::new(),
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -263,7 +267,8 @@ impl Painter {
         let material = read_material(root, path, &mut pictures).map_err(Failed::File)?;
         let materials = BTreeMap::from([(path.to_owned(), Arc::new(material))]);
         let ball = Arc::new(solids::ball().map_err(Failed::File)?);
-        let (middle, radius) = bounds(ball.solid.vertices()).unwrap_or((Vec3::ZERO, 1.0));
+        let (middle, radius) =
+            bounds(&ball.solid.triangles().vertices).unwrap_or((Vec3::ZERO, 1.0));
         let models = BTreeMap::from([(BALL.to_owned(), ball)]);
         let [x, y, z, _] = Transform::IDENTITY.to_mat4().to_rows();
         let mut shown = ShownModel::new(1, BALL, [x, y, z]);
@@ -290,6 +295,7 @@ impl Painter {
             effects: Vec::new(),
             decals: Vec::new(),
             tracks: Vec::new(),
+            waters: Vec::new(),
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -374,6 +380,7 @@ impl Painter {
         }
 
         let (mut shown, mut lights, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut waters = Vec::new();
         let mut burning: Vec<(&LoadedEffect, Running)> = Vec::new();
         let begin = Instant::now();
         for entity in &entities {
@@ -397,6 +404,10 @@ impl Painter {
                     }
                 }
                 shown.push(one);
+            }
+            if let Some(water) = &parts.water {
+                let basin = Arc::new(Basin::new(water, parts.path.as_ref(), at));
+                waters.push(world::ShownWater { basin, time: 0.0 });
             }
             if let Some(light) = &parts.light {
                 lights.push(ShownLight {
@@ -436,7 +447,9 @@ impl Painter {
         lights.extend(lamps_of(&effects));
 
         let bounds: BTreeMap<&str, (Vec3, f32)> = (models.iter())
-            .filter_map(|(name, model)| Some((name.as_str(), bounds(model.solid.vertices())?)))
+            .filter_map(|(name, model)| {
+                Some((name.as_str(), bounds(&model.solid.triangles().vertices)?))
+            })
             .collect();
         let round: Vec<(Vec3, f32)> = (entities.iter())
             .filter_map(|entity| {
@@ -447,6 +460,7 @@ impl Painter {
                 let scale = scale.x.max(scale.y).max(scale.z);
                 Some((at.transform_point(*middle), radius * scale))
             })
+            .chain(waters.iter().filter_map(|water| pool(&water.basin)))
             .collect();
         let size = [edge as u32 * 2, edge as u32 * 9 / 8];
         let view = view_of(&entities, &places, &round, size)
@@ -456,7 +470,10 @@ impl Painter {
             })
             .ok_or_else(|| Failed::File(NO_CAMERA.to_owned()))?;
 
-        let read = |name: &str| fs::read(root.join(path_of(name)?)).ok();
+        let read = |name: &str| {
+            let (file, _) = FileBytes::open(&root.join(path_of(name)?), u64::MAX).ok()?;
+            Some(file)
+        };
         let mut ground = level.terrain.clone();
         if let Some(terrain) = &mut ground
             && let Some(file) = &terrain.file
@@ -487,6 +504,7 @@ impl Painter {
             effects,
             decals: marks,
             tracks: Vec::new(),
+            waters,
             finishing: world::Finishing::default(),
             presses: Vec::new(),
         };
@@ -496,7 +514,7 @@ impl Painter {
             pictures: &pictures,
             ground: ground.as_ref(),
             files: &files,
-            sky: sky.as_deref(),
+            sky: sky.as_ref(),
         };
         self.scene(&there, &picture, size, edge)
     }
@@ -525,9 +543,9 @@ impl Painter {
         let worn = there.materials.into_iter().flatten();
         let worn = worn.map(|(name, material)| (name.as_str(), material));
         show.set_materials(worn, |name| there.pictures.get(name), renderer);
-        let file = |name: &str| there.files.get(name).map(Vec::as_slice);
+        let file = |name: &str| there.files.get(name);
         let material = |name: &str| {
-            let picture = |name: &str| there.pictures.get(name).map(|p| GroundPicture::Read(p));
+            let picture = |name: &str| there.pictures.get(name).map(GroundPicture::Read);
             there.materials?.get(name)?.laid(picture)
         };
         let set = (show.set_ground(there.ground, file, material, renderer)).and_then(|()| {
@@ -582,7 +600,7 @@ struct There<'a> {
     ground: Option<&'a Terrain>,
     /// The pictures of the ground, by the names of their assets.
     files: &'a Files,
-    sky: Option<&'a [u8]>,
+    sky: Option<&'a FileBytes>,
 }
 
 fn read_model(root: &Path, path: &str) -> Result<Model, String> {
@@ -627,6 +645,18 @@ fn bounds(points: &[Vec3]) -> Option<(Vec3, f32)> {
     Some((middle, (high - middle).length()))
 }
 
+/// Where a lake or river is, and how large. The sea is everywhere.
+fn pool(basin: &Basin) -> Option<(Vec3, f32)> {
+    let [low, high] = basin.bounds();
+    let middle = DVec3::new(
+        (low[0] + high[0]) * 0.5,
+        basin.highest(),
+        (low[1] + high[1]) * 0.5,
+    );
+    let radius = 0.5 * (high[0] - low[0]).hypot(high[1] - low[1]);
+    radius.is_finite().then(|| (middle.into(), radius as f32))
+}
+
 fn around(round: &[(Vec3, f32)]) -> Option<(Vec3, f32)> {
     let ends = |&(middle, radius): &(Vec3, f32)| {
         let reach = Vec3::new(radius, radius, radius);
@@ -637,7 +667,7 @@ fn around(round: &[(Vec3, f32)]) -> Option<(Vec3, f32)> {
     bounds(&points).map(|(middle, radius)| (middle, radius / 3_f32.sqrt()))
 }
 
-/// Through the camera that the level begins with, if it sees any model from there. Often a script
+/// Through the camera that the level begins with, if it sees any model or water from there. Often a script
 /// moves it to its place first.
 fn view_of(
     entities: &[ResolvedEntity],

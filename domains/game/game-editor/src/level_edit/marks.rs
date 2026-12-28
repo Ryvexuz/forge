@@ -184,6 +184,7 @@ impl LevelEditor {
             line(Role::Navigation, self.navigation_lines(id));
             line(Role::Moving, self.moving_lines(id, shapes));
             line(Role::Path, self.path_lines(id));
+            line(Role::Path, self.shores(id));
             if let Some(rides) = self.rides(id) {
                 line(Role::Path, self.path_lines(rides.path));
             }

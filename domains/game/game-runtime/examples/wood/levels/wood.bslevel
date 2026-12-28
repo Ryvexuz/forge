@@ -150,12 +150,12 @@ terrain
   row 126 7.74 7.6 7.32 7.07 7.01 7.13 7.3 7.43 7.42 7.36 7.28 7.16 7.01 6.86 6.76 6.67 6.47 6.15 5.86 5.77 5.81 5.88 5.92 5.92 6.01 6.11 6.1 5.93 5.73 5.52 5.31 5.09 4.86 4.64 4.43 4.16 3.84 3.56 3.39 3.39 3.43 3.44 3.32 3.09 2.83 2.63 2.5 2.35 2.2 2.05 1.91 1.79 1.67 1.63 1.7 1.87 2.07 2.23 2.42 2.63 2.77 2.74 2.98 2.96 2.95 2.96 2.97 2.95 2.88 2.81 2.74 2.63 2.45 2.2 1.9 1.62 1.37 1.1 0.78 0.4 -0.03 -0.53 -1.04 -1.53 -2.07 -2.65 -3.17 -3.55 -3.64 -3.58 -3.53 -3.66 -3.84 -3.98 -3.99 -3.88 -3.72 -3.56 -3.41 -3.29 -3.21 -3.18 -3.2 -3.29 -3.48 -3.75 -4.07 -4.31 -4.56 -4.9 -5.37 -5.89 -6.37 -6.75 -7.09 -7.41 -7.6 -7.55 -7.26 -6.81 -6.34 -5.92 -5.42 -4.9 -4.45 -4.18 -4.15 -4.23 -4.28
   row 127 7.67 7.54 7.26 7 6.93 7.03 7.17 7.26 7.26 7.31 7.37 7.35 7.18 6.95 6.76 6.65 6.48 6.2 5.96 5.91 5.97 6.02 6.05 6.08 6.16 6.25 6.22 6.05 5.89 5.71 5.51 5.3 5.12 4.94 4.74 4.41 4.01 3.65 3.46 3.42 3.41 3.38 3.26 3.11 2.94 2.79 2.65 2.47 2.28 2.11 2 1.94 1.89 1.85 1.85 1.91 2.02 2.17 2.32 2.47 2.63 2.56 2.97 3.14 3.2 3.13 2.99 2.82 2.71 2.65 2.61 2.53 2.37 2.19 1.99 1.78 1.5 1.14 0.71 0.28 -0.18 -0.73 -1.29 -1.81 -2.32 -2.83 -3.3 -3.68 -3.78 -3.74 -3.7 -3.8 -3.87 -3.88 -3.82 -3.7 -3.55 -3.39 -3.23 -3.2 -3.29 -3.4 -3.45 -3.5 -3.63 -3.85 -4.14 -4.33 -4.5 -4.8 -5.27 -5.81 -6.32 -6.71 -7.01 -7.27 -7.41 -7.36 -7.05 -6.6 -6.12 -5.72 -5.3 -4.87 -4.48 -4.23 -4.21 -4.3 -4.36
   row 128 7.65 7.51 7.23 6.97 6.9 6.98 7.11 7.18 7.19 7.29 7.42 7.44 7.26 7 6.77 6.64 6.48 6.22 6 5.96 6.02 6.06 6.1 6.12 6.21 6.28 6.24 6.08 5.93 5.77 5.58 5.38 5.22 5.06 4.86 4.51 4.07 3.68 3.48 3.42 3.39 3.33 3.22 3.1 2.99 2.86 2.71 2.52 2.31 2.13 2.04 2.01 1.98 1.95 1.92 1.93 2 2.14 2.27 2.4 2.55 2.56 2.94 3.22 3.31 3.21 3 2.76 2.62 2.58 2.56 2.49 2.33 2.19 2.04 1.86 1.57 1.17 0.69 0.23 -0.24 -0.82 -1.41 -1.93 -2.43 -2.91 -3.35 -3.72 -3.84 -3.8 -3.77 -3.85 -3.87 -3.83 -3.73 -3.6 -3.46 -3.3 -3.15 -3.16 -3.33 -3.51 -3.57 -3.6 -3.69 -3.9 -4.17 -4.33 -4.48 -4.76 -5.23 -5.78 -6.3 -6.69 -6.98 -7.21 -7.33 -7.27 -6.96 -6.5 -6.02 -5.63 -5.24 -4.85 -4.49 -4.24 -4.23 -4.33 -4.39
-  layer Litter tile 2.6 color 1 1 1 roughness 0.95 texture litter_texture normal litter_normal_texture
-  layer Turf tile 2.2 color 1 1 1 roughness 0.95 texture turf_texture normal turf_normal_texture
-  layer Path tile 2.8 color 1 1 1 roughness 0.95 texture earth_texture normal earth_normal_texture
+  layer Litter tile 1.6 color 0.85 0.8 0.75 roughness 0.95 texture litter_texture normal litter_normal_texture
+  layer Turf tile 2.4 color 0.6 0.72 0.4 roughness 0.95 texture turf_texture normal turf_normal_texture
+  layer Path tile 2.0 color 0.9 0.9 0.9 roughness 0.95 texture earth_texture normal earth_normal_texture
   plant oak model oak on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.12 color 0.72 0.76 0.6 varied 0.2 sway 1 reach 900 solid 0.36 4
   plant birch model birch every 10 size 0.7 1.25 slope 0 34 groups 45 0.6 sink 0.1 color 0.72 0.76 0.6 varied 0.15 sway 1.2 reach 900 solid 0.2 5
-  plant pine model pine on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 varied 0.2 sway 0.8 reach 900 solid 0.24 6
+  plant pine model pine on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 color 0.62 0.56 0.56 varied 0.2 sway 0.8 reach 900 solid 0.24 6
   plant bush model bush on Turf every 5 size 0.7 1.5 slope 0 35 groups 14 0.6 sink 0.05 color 0.72 0.76 0.6 varied 0.25 sway 0.8 reach 200
   plant fern model fern on Litter every 1.5 size 0.7 1.3 slope 0 40 groups 9 0.55 leans 0.7 varied 0.25 sway 0.6 reach 70 no-shadows
   plant flower model flower on Turf every 0.7 size 0.8 1.4 slope 0 30 groups 6 0.65 leans 0.3 varied 0.1 sway 0.6 reach 45 no-shadows
@@ -421,60 +421,60 @@ terrain
   mix-row 256 ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000f00f00b649007c83004ab5002cd30024db0022dd0015ea0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0039c60042bd0030cf001ce30021de003ec1004bb40052ad00629d008c7300df2000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000fd0200af5000b74800fa0500ff0000ff0000ff0000fd02008b74002dd2000bf40007f8000cf30011ee000ef1002dd200758a00c03f00e71800cc3300837c0029d60000ff0000ff0000ff000119e50000ff00ff0011ee003ac500649b00906f00c43b00fd0200ff0000ff0000ff0000ff0000ff0000e51a00e71800ee1100f20d00f40b00f80700ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000f60900de2100b04f007e81005ba40058a700748b009b6400bb4400c13e00a659007c830054ab0044bb00629d00a15e00e31c00ff0000f70800c93600926d006b9400619e0050af003bc4002ad50021de0004fb0000ff0000ff0000ff0000ff0016e900778800b14e00b74800c83700dc2300ed1200f50a00ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000e21d00ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000e51a00ab5400708f003cc30015ea0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff00
 
 asset birch model "models/birch.glb"
-  sha256 d779900082a08613aa132616a65bc5bc952f21e4ad266d3312f6e5828b066d78
-  bytes 1120780
+  sha256 42e02716ab11ec6ebbd601c7c04bf7a80ee233fb73a240a7fc2b246a3f3c3699
+  bytes 2456856
 
 asset boulder model "models/boulder.glb"
-  sha256 c3ccccc6729cbf38ceb4892f6342a6e0d83ea4beddf344514fcd5bb5aeba5858
-  bytes 228644
+  sha256 51589bec8247dd6b91c75d1237105f78d0e0c88b511ad92960f4ed1e6f68f015
+  bytes 1068316
 
 asset bush model "models/bush.glb"
-  sha256 815a2abc118d5e5cb8b271d497126cba7c4a8e89b9ce90742ba413bac10970f6
-  bytes 417408
+  sha256 2f43c348bf35267ee18b1c4586feb2730c608b8bc83e7bd3b247448578ac403e
+  bytes 1538900
 
 asset earth_normal_texture texture "textures/earth_normal.jpg"
-  sha256 482efcf78348e680a0c24861358a5d06cab78308da65fcbaf306ba20bda81e08
-  bytes 35753
+  sha256 8e9a787144b6d0ca567b3a6c311d7b55191dfa7400aa6513dec4446544beb56e
+  bytes 325740
 
 asset earth_texture texture "textures/earth.jpg"
-  sha256 bbfc8d8fcc9d812a0a16751bb954a83c6c46a8619c9f02f25c456fb48a3ac0fa
-  bytes 18911
+  sha256 9696cd6e8b71f4dcd7bb9ab32b6003ca27940f5d66c301360fe92974fee6bb6d
+  bytes 419984
 
 asset fern model "models/fern.glb"
   sha256 8210bde0ddf55065e50136eb2f9c423f6577ae05147af54d2b90af707a9318f6
   bytes 59280
 
 asset flower model "models/flower.glb"
-  sha256 f7b3f5689d0f49b2d475ed57405695df90b1e857331bd5c123e5e3f9fce9b324
-  bytes 32860
+  sha256 167d40fc52a6222a44bfc79e4a3650bc769436dadab19d52f1e3ed3b068e63d8
+  bytes 33420
 
 asset litter_normal_texture texture "textures/litter_normal.jpg"
-  sha256 cad291196ae92e380f44404245a6f3d9190493e2b0f80e323d02cdb3cf16610a
-  bytes 107277
+  sha256 2d01b5190685a566d5b29e123e8345070514f7b44463c515db5b576816216876
+  bytes 494126
 
 asset litter_texture texture "textures/litter.jpg"
-  sha256 7fbc69f46e5dce9763db37816bbe5f6bc830ce22b8d098019d55887e43f1bd45
-  bytes 41061
+  sha256 05842352d8f9f77afd9320f1e079dbc174ee7e20b61174d791b9366994eb32f3
+  bytes 443982
 
 asset mushroom model "models/mushroom.glb"
   sha256 b7669cf66b0fbf3fb9313812f3d8cb358870c947610efe17e23ef0ba5f50c091
   bytes 13256
 
 asset oak model "models/oak.glb"
-  sha256 ed0f4053b4f40acd67296296d422aa2759d083a04952e635f128e90cf2389028
-  bytes 1114932
+  sha256 5416a0a37558831057063efcb385d45b923979419e27311853ce311df04263ec
+  bytes 2575904
 
 asset pine model "models/pine.glb"
-  sha256 49981216c09cf0b6c6498aed7282d66cfb451a67af719c0f56508b1ed0be0c32
-  bytes 537324
+  sha256 3eb39cfc3473bab4aef5a3f361061aec88e4ddf0f786a2480fadd4c7b14596ec
+  bytes 2128024
 
 asset turf_normal_texture texture "textures/turf_normal.jpg"
-  sha256 15b810c60e576b98ada186e1b896293bd63838fd2f86c48074488301d24fd025
-  bytes 120690
+  sha256 3283ddd3cc11a5f7f5371b6d95df5da57fbb1f44617447d092feea9fe9877904
+  bytes 573991
 
 asset turf_texture texture "textures/turf.jpg"
-  sha256 8b87107290dbc21493148b24c2777c7c3dada7dc5b04e19ef999349b1c6c578c
-  bytes 43700
+  sha256 0c5f233ef1763e21aded56a779bcd185ee3480e8886aa6d3cff57e5cffc58251
+  bytes 518619
 
 asset walker_script script "scripts/walker.luau"
   sha256 31bc262cf9caab3fcd180747bdeaa79e6dae2fabb017f077005104d58aedb571

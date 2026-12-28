@@ -34,7 +34,7 @@ pub(super) fn def(nodes: &[Short]) -> MaterialDef {
     def
 }
 
-fn word(text: &str) -> Value {
+pub(super) fn word(text: &str) -> Value {
     Value::Text(text.to_owned())
 }
 
@@ -487,7 +487,7 @@ fn pictures_are_read_as_they_are_meant() {
         }];
         let compiled = Arc::new(compile(&show, false).unwrap());
         let loader = scene.renderer().loader();
-        let picture = loader.graph_picture(&gray, shows).unwrap();
+        let picture = loader.graph_picture(&gray.clone().into(), shows).unwrap();
         let id = scene.renderer_mut().add_graph(compiled, &[Some(picture)]);
         let dress = [all(id, &[])];
         let models = [Placed {

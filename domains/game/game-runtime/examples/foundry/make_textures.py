@@ -351,28 +351,24 @@ def write_sky(path, light, white):
 SUN_TURN, SUN_HEIGHT = 205.0, 13.0
 
 
-def sky(name, night):
-    """The evening over the works, or the same later on."""
+def sky(name):
+    """The evening over the works."""
     width, height = 2048, 1024
     v, u = np.mgrid[0:height, 0:width]
     up = 90 - (v + 0.5) / height * 180
     turn = (u + 0.5) / width * 360
-    if night:
-        low, middle, high = (0.16, 0.115, 0.13), (0.05, 0.06, 0.11), (0.012, 0.018, 0.045)
-    else:
-        low, middle, high = (0.62, 0.40, 0.40), (0.36, 0.33, 0.45), (0.085, 0.155, 0.32)
+    low, middle, high = (0.62, 0.40, 0.40), (0.36, 0.33, 0.45), (0.085, 0.155, 0.32)
     light = mix(low, middle, ramp(up, 0, 24))
     light = mix(light, high, ramp(up, 12, 75))
     away = np.radians((turn - SUN_TURN + 180) % 360 - 180)
     height_sun = math.radians(SUN_HEIGHT)
     e = np.radians(up)
     near = np.sin(e) * math.sin(height_sun) + np.cos(e) * math.cos(height_sun) * np.cos(away)
-    if not night:
-        glow = np.exp((near - 1) * 2.6)[..., None] * np.array([0.75, 0.24, 0.03])
-        glow = glow + np.exp((near - 1) * 9)[..., None] * np.array([1.6, 0.62, 0.2])
-        glow = glow + np.exp((near - 1) * 140)[..., None] * np.array([5.0, 2.6, 1.0])
-        light = light + glow
-    # Long clouds, lit from below by the sun or by the furnaces of the town.
+    glow = np.exp((near - 1) * 2.6)[..., None] * np.array([0.75, 0.24, 0.03])
+    glow = glow + np.exp((near - 1) * 9)[..., None] * np.array([1.6, 0.62, 0.2])
+    glow = glow + np.exp((near - 1) * 140)[..., None] * np.array([5.0, 2.6, 1.0])
+    light = light + glow
+    # Long clouds, lit from below by the sun.
     # They lie on a flat ceiling, so they shrink towards the horizon.
     band = np.zeros((height, width))
     far = 1 / np.tan(np.radians(np.clip(up, 4, 89.9)))
@@ -382,29 +378,21 @@ def sky(name, night):
         b = (far * np.sin(np.radians(turn)) * scale).astype(int) % 1024
         band += part[a, b] * share
     cover = ramp(band, 0.46, 0.64) * ramp(up, 5, 13) * (0.85 - 0.35 * ramp(up, 40, 80))
-    if night:
-        tone = mix((0.10, 0.065, 0.06), (0.03, 0.032, 0.05), ramp(up, 5, 45))
-    else:
-        side = ramp(near, 0.2, 1.0)
-        tone = mix((0.30, 0.20, 0.25), (1.7, 0.72, 0.34), side * 0.85)
-        tone = mix(tone, (0.17, 0.155, 0.22), ramp(up, 14, 60) * 0.8)
-        tone = tone * (0.75 + 0.7 * ramp(band, 0.75, 0.5))[..., None]
+    side = ramp(near, 0.2, 1.0)
+    tone = mix((0.30, 0.20, 0.25), (1.7, 0.72, 0.34), side * 0.85)
+    tone = mix(tone, (0.17, 0.155, 0.22), ramp(up, 14, 60) * 0.8)
+    tone = tone * (0.75 + 0.7 * ramp(band, 0.75, 0.5))[..., None]
     light = mix(light, tone, cover)
-    dice = np.random.default_rng(77)
-    if night:
-        for _ in range(900):
-            x, y = dice.integers(0, width), int(dice.uniform(0, 0.42) * height)
-            light[y, x] += (1 - cover[y, x]) * dice.uniform(0.1, 1.2) * np.array([0.9, 0.95, 1.1])
     # Two rows of roofs, the far one paler.
-    haze = light[int(height * 0.485)].mean(0) if night else light[int(height * 0.485)][None, :, :]
+    haze = light[int(height * 0.485)][None, :, :]
     for number, (share, tall) in enumerate(((0.42, 1.25), (0.16, 0.8))):
         top = skyline(width, np.random.default_rng(90 + number)) * tall
         inside = up < top[None, :]
         dark = haze * share + np.array([0.012, 0.012, 0.018])
         light = np.where(inside[..., None], dark, light)
-    ground = np.array([0.055, 0.045, 0.045]) * (0.4 if night else 1.0)
+    ground = np.array([0.055, 0.045, 0.045])
     light = np.where((up < 0)[..., None], haze * 0.10 * (1 - ramp(-up, 0, 25))[..., None] + ground, light)
-    write_sky(OUT / f"{name}.jpg", light * (0.45 if night else 1), 0.35 if night else 1.5)
+    write_sky(OUT / f"{name}.jpg", light, 1.5)
 
 
 def main():
@@ -412,8 +400,7 @@ def main():
     for make in (brick, setts, slag, plate, iron, metal, paint, hazard, wood, cast, sheet, melt, cloth,
                  sprites):
         make()
-    sky("sky_dusk", False)
-    sky("sky_night", True)
+    sky("sky_dusk")
 
 
 if __name__ == "__main__":
