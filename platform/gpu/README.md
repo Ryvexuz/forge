@@ -545,8 +545,10 @@ new one. In Foundry, where workers walk under 26 of those maps, their shadows to
 
 To keep a surface from shading itself, its place is usually moved off it along the normal before the map is read.
 Under a low sun that moves the edge of a shadow by five times as much, 25 centimetres on the ground of a square, and what
-stands on the ground has a gap in front of its shadow. So where a soft shadow has a wide edge, the map is read at the
-place itself, and only what is closer to it along the light than the moved place would be casts none.
+stands on the ground has a gap in front of its shadow. So the edge of a soft shadow is looked for from the place
+itself, and what is too close to it along the light to be told from the surface is left out there. That can be a metre
+under a low sun, or a real pillar. It is looked for once more from the moved place, where its shadow has had no room to
+move, and the darker of the two counts.
 
 ## Corners, and small things in the sun
 

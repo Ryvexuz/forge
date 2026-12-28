@@ -266,20 +266,40 @@ fn cascade_field(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field 
     return f;
 }
 
+// Metres along the light within which something that lies in front of a surface could be that surface: its depth in map
+// `i` is only known for each texel, and the flat sides of something round may face the light less than it looks, by three
+// degrees with 64 of them around.
+fn unsure(normal: vec3<f32>, lift: f32, i: i32) -> f32 {
+    return g.texels[i] * lift / clamp(dot(normal, g.sun_dir.xyz) - 0.05, 0.05, 1.0);
+}
+
+fn depth_per_metre(i: i32) -> f32 {
+    let m = g.shadow[i];
+    return length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+}
+
 // The same around the surface itself and not in front of it, where the edge of a shadow is somewhere else: under a low
-// sun by five times as much as that is. What is just as far from the light in the map as the surface could not be told
-// from it. So what lies closer to it along the light than the place in front of it would be casts no shadow here. The
-// flat sides of something round may face the light less than it looks, by three degrees with 64 of them around.
+// sun by five times as much as that is. What is closer to it than is sure casts no shadow here, see `touched`.
 fn cascade_field_on(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field {
     var f = cascade_field(pos, normal, 0.0, i);
-    let m = g.shadow[i];
-    let near = g.texels[i] * lift / clamp(dot(normal, g.sun_dir.xyz) - 0.05, 0.05, 1.0);
-    f.at.z = f.at.z - near * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+    f.at.z = f.at.z - unsure(normal, lift, i) * depth_per_metre(i);
     return f;
 }
 
 // Metres to what casts a shadow within which it may touch the surface.
 const TOUCHING: f32 = 0.3;
+
+// What is left of the sun by things within `near` metres of a surface. They are looked for from a place in front of it,
+// from where it cannot be taken for one of them. Their shadows have hardly had room to get soft or to move.
+fn touched(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, near: f32) -> f32 {
+    let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
+    let place = at.xy * g.air.w;
+    let lit = shadow_tent(place, at.z, i);
+    if (lit >= 1.0) {
+        return 1.0;
+    }
+    return 1.0 + lit - shadow_tent(place, at.z - near * depth_per_metre(i), i);
+}
 
 // Shadows whose edge widens with the distance from what casts them.
 fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> f32 {
@@ -291,28 +311,24 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     var f = cascade_field_on(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
     let reach = clamp(search / g.texels[f.layer], 3.0, 24.0);
     let found = casters_near(f, reach, turn);
-    if (agreed(f, found.y, reach)) {
-        return 1.0 - found.y;
-    }
-    let m = g.shadow[f.layer];
-    let depth_per_metre = length(vec3<f32>(m[0].z, m[1].z, m[2].z));
-    let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre;
-    let narrow = width < 5.0 * g.texels[i];
-    if (found.y <= 0.0 || (narrow && f.at.z - found.x > TOUCHING * depth_per_metre)) {
-        if (f.layer != i) {
-            f = cascade_field_on(pos, normal, lift, i);
+    var lit = 1.0 - found.y;
+    if (!agreed(f, found.y, reach)) {
+        let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre(f.layer);
+        let narrow = found.y <= 0.0 || width < 5.0 * g.texels[i];
+        let layer = select(i, 1, !narrow && wider && width > 12.0 * g.texels[i]);
+        if (layer != f.layer) {
+            f = cascade_field_on(pos, normal, lift, layer);
         }
-        return shadow_tent(f.at.xy, f.at.z, i);
+        if (narrow) {
+            lit = shadow_tent(f.at.xy, f.at.z, i);
+        } else {
+            lit = shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
+        }
     }
-    if (narrow) {
-        let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
-        return shadow_tent(at.xy * g.air.w, at.z, i);
+    if (lit <= 0.0) {
+        return 0.0;
     }
-    let layer = select(i, 1, wider && width > 12.0 * g.texels[i]);
-    if (layer != f.layer) {
-        f = cascade_field_on(pos, normal, lift, layer);
-    }
-    return shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
+    return min(lit, touched(pos, normal, lift, i, max(unsure(normal, lift, f.layer), TOUCHING)));
 }
 
 // Share of the sun that reaches a point. The finest cascade that holds the point decides, and

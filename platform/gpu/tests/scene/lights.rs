@@ -106,6 +106,32 @@ fn a_wide_edge_under_a_low_sun_lies_where_it_should() {
 }
 
 #[test]
+fn the_ground_behind_a_wall_is_dark_up_to_it_under_a_low_sun() {
+    let _gpu = serial();
+    // Half a metre of wall in a sun four degrees high, whose shadow is seven metres long. What is less than about a
+    // metre away along such light can hardly be told from the ground itself in a map of shadows.
+    let low = 4.0_f32.to_radians();
+    let mut world = sheet_over_ground(0.01, 0.0);
+    world.meshes.push(Mesh::cuboid([0.02, 0.25, 8.0]));
+    world.instances[1] = Instance::at(2, 0, [-2.0, 0.25, 0.0]);
+    let mut scene = capture(&world);
+    let mut env = sunny([-low.cos(), low.sin(), 0.0], 12.0);
+    env.sun.size = 0.03;
+    env.sun.shadow_distance = 100.0;
+    let mut camera = overhead(0.0, 0.0, 10.2);
+    camera.fov_y = 2.0 * (2.5_f32 / 10.2).atan();
+    let image = scene.capture(&Frame::new(camera, env), 256, 256).unwrap();
+    let row = profile(&image);
+    let column = |metres: f32| (128.0 + metres * 256.0 / 5.0) as usize;
+    let behind = &row[column(-1.9)..column(2.0)];
+    let most = behind.iter().copied().fold(0.0, f32::max);
+    let lit = behind.iter().filter(|v| **v > 0.05).count();
+    println!("behind the wall {most} of the light, more than 0.05 in {lit} columns");
+    assert!(row[4] > 0.8, "{}", row[4]);
+    assert!(most < 0.05, "{most}");
+}
+
+#[test]
 fn light_through_a_narrow_gap_has_no_dark_specks() {
     let _gpu = serial();
     // Ten centimetres between two sheets, half a metre up.
