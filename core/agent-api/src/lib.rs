@@ -10,6 +10,7 @@ pub mod json_patch;
 pub mod json_pointer;
 pub mod level_brief;
 pub mod mcp;
+pub mod mcp_server;
 pub mod percent_codec;
 pub mod protocol;
 pub mod workflow_diff;
@@ -28,8 +29,8 @@ pub use brief_exec::{
     encode_command_log_json, execute_brief_to_playable_level,
 };
 pub use capabilities::{
-    BackendDescriptor, BackendMaturity, BoundsPolicy, CAPABILITY_SCHEMA_VERSION,
-    CapabilityBudget, CapabilityContract, CapabilityDescriptor, CapabilityDomain, CapabilityOutcome,
+    BackendDescriptor, BackendMaturity, BoundsPolicy, CAPABILITY_SCHEMA_VERSION, CapabilityBudget,
+    CapabilityContract, CapabilityDescriptor, CapabilityDomain, CapabilityOutcome,
     CapabilityProvider, CapabilityRegistry, ContractParameter, MAX_WASM_FUEL_CEILING,
     MAX_WASM_MEMORY_BYTES, MAX_WASM_PAYLOAD_BYTES, OutputFieldSpec, OutputShapeSpec, ParamValue,
     ParameterSpec, PermissionBoundary, PermissionScope, ProviderRegistry, ValidatedParams,
@@ -38,10 +39,9 @@ pub use capabilities::{
 pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial, preflight_request};
 pub use json::{AgentJsonValueExt, JsonValue, parse_json, to_json_canonical, to_json_pretty};
 pub use protocol::{
-    AgentErrorPayload, AgentOperation, AgentRequest, AgentResponse, AssetQueryReport,
-    AssetSummary, BackendExecutionReport, CandidateComparisonMetrics, ComparisonReport,
-    ControlledComparisonSpec, EnhancementMetrics, FidelityMode, LightKind, RenderMetrics,
-    ResponsePayload, ResponseStatus,
+    AgentErrorPayload, AgentOperation, AgentRequest, AgentResponse, AssetQueryReport, AssetSummary,
+    BackendExecutionReport, CandidateComparisonMetrics, ComparisonReport, ControlledComparisonSpec,
+    EnhancementMetrics, FidelityMode, LightKind, RenderMetrics, ResponsePayload, ResponseStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +247,9 @@ impl AgentSession {
         }
         let kind_name = format!("{:?}", cmd.kind);
         if self.budget.denied_commands.contains(&kind_name) {
-            return Err(AgentError::PolicyDenied(format!("{kind_name} blocked by policy")));
+            return Err(AgentError::PolicyDenied(format!(
+                "{kind_name} blocked by policy"
+            )));
         }
         if cmd.kind == CommandKind::RemoveEntity && !self.budget.allow_destructive {
             return Err(AgentError::PolicyDenied(
