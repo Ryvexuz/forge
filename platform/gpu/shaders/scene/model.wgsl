@@ -581,19 +581,21 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
     let once = s.f0 * table.x + s.f90 * table.y;
     let shown = shown_in(in.world, smooth_normal, lobe, s.view, roughness, once);
-    let near = nearby(gaps, in.world, smooth_normal, s.view);
+    let across = cross(dx, dy);
+    let flat_face = across * (sign(dot(across, smooth_normal)) / max(length(across), 1e-20));
+    let near = nearby(gaps, in.world, smooth_normal, flat_face, s.view);
     let indirect = baked(in.world, smooth_normal);
     let open = min(baked_open, gaps.open);
-    let mirror = reflected_near(shown, near, lobe, roughness, indirect,
+    let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,
         narrowed(s.n_dot_v, open, roughness));
-    let around = surrounding_near(near, s.normal, indirect) * open;
+    let around = surrounding_near(near, s.normal, indirect);
     let again = scattered_again(s.f0, table);
     var glossy = 1.0;
     if (has(LEAF)) {
         let same = 0.5 + 0.5 * dot(s.view, near.lean / max(length(near.lean), 1e-6));
         glossy = same * same;
     }
-    color = color + mirror * once + around * again + s.albedo * left * around
+    color = color + mirror * once + around * (again * open + s.albedo * left * kept_in(open, s.albedo))
         + nearby_shine(near, s, once, gain(s) * glossy) * open;
 
     if (has(LEAF)) {
@@ -622,7 +624,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has(SHEEN)) {
         let share = split_at(fuzz_rough, s.n_dot_v).z;
         color = color * (1.0 - max(fuzz.r, max(fuzz.g, fuzz.b)) * share)
-            + fuzz * (fuzz_light + around * share);
+            + fuzz * (fuzz_light + around * (open * share));
     }
     if (has(COAT)) {
         let coat_rough = sqrt(c.alpha);
@@ -631,7 +633,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
         let once = c.f0 * shine.x + shine.y;
         let glow = reflected_near(shown_in(in.world, smooth_normal, coat_lobe, c.view, coat_rough, once), near,
-            coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
+            c.normal, coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * once + nearby_shine(near, c, once, vec3<f32>(1.0)) * open);
     }

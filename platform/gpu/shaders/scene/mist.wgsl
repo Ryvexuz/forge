@@ -101,7 +101,8 @@ fn from_around(pos: vec3<f32>, dice: vec3<f32>) -> vec3<f32> {
             }
             let below = textureSampleLevel(probe_light, clamped,
                 (square * 8.0 + unfolded(-up) * 6.0 + 1.0) / (squares * 8.0), i, 0.0);
-            found = 0.5 * (above.rgb + below.rgb);
+            let lean = textureLoad(probe_lean, vec2<i32>(square), i, 0);
+            found = 0.5 * (above.rgb * sloped(lean, up) + below.rgb * sloped(lean, -up));
             let gap = at - probe;
             let seen = textureSampleLevel(probe_reach, clamped,
                 (square * 16.0 + unfolded(gap) * 14.0 + 1.0) / (squares * 16.0), i, 0.0).r;

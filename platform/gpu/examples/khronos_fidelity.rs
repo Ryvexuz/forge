@@ -1,11 +1,16 @@
 //! Draws the scenarios of the Khronos glTF render fidelity set as its viewers do, for
 //! comparison with their published pictures.
 //!
-//! Usage: `khronos_fidelity <set directory> <output directory> [part of a scenario name...]`.
+//! Usage: `khronos_fidelity [--bounced] [--all-triangles] <set directory> <output directory> [part of a scenario name...]`.
 //! The set directory holds `config.json`, `Models` and `environments`. Writes
 //! `<scenario>.png`, twice the size of the scenario like the published pictures.
+//!
+//! The light of the surroundings goes through everything, as it does in those viewers that do not trace rays. With
+//! `--bounced` surfaces block it and pass it on, as they do in games. Models are never made simpler with
+//! `--all-triangles`.
 use gpu::scene::{
-    Backdrop, Camera, Environment, Frame, Model, Panorama, Placed, SceneCapture, Surrounded, Tone,
+    Backdrop, Camera, Environment, Frame, Model, Panorama, Placed, Quality, SceneCapture,
+    Surrounded, Tone,
 };
 use mediaio::png::export_rgba_png_bytes;
 use scene::json::{self, Value};
@@ -15,8 +20,18 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// Frames in which light finds its way.
+const LEARNING: u32 = 500;
+
 fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut flag = |name: &str| {
+        let before = args.len();
+        args.retain(|arg| arg != name);
+        args.len() < before
+    };
+    let (bounced, whole) = (flag("--bounced"), flag("--all-triangles"));
+    let mut args = args.into_iter();
     let mut path = |what| args.next().map(PathBuf::from).ok_or(what);
     let set = path("expected the directory of the set")?;
     let out = path("expected an output directory")?;
@@ -30,6 +45,13 @@ fn main() -> Result<()> {
     let mut scene = SceneCapture::new()?;
     let adapter = scene.renderer().context().adapter_info.name.clone();
     gpu::require_named_adapter(&adapter)?;
+    if whole {
+        let quality = Quality {
+            models: 0,
+            ..Quality::default()
+        };
+        scene.renderer_mut().set_quality(quality);
+    }
     println!("Adapter: {adapter}");
     let mut light = PathBuf::new();
     let mut failed = 0;
@@ -40,7 +62,7 @@ fn main() -> Result<()> {
         if !wanted || !model.is_file() {
             continue;
         }
-        match draw(&mut scene, scenario, &set, &model, &mut light) {
+        match draw(&mut scene, scenario, (&set, &model), &mut light, bounced) {
             Ok((png, note)) => {
                 std::fs::write(out.join(format!("{name}.png")), png)?;
                 println!("{name}: {note}");
@@ -62,9 +84,9 @@ fn main() -> Result<()> {
 fn draw(
     scene: &mut SceneCapture,
     scenario: &Value,
-    set: &Path,
-    model: &Path,
+    (set, model): (&Path, &Path),
     light: &mut PathBuf,
+    bounced: bool,
 ) -> Result<(Vec<u8>, String)> {
     let lighting = text(scenario, "lighting").unwrap_or("environments/lightroom_14b.hdr");
     let lighting = local(set, lighting);
@@ -108,7 +130,12 @@ fn draw(
     environment.fog.limit = 0.0;
     environment.post.tone = Tone::Film;
     environment.post.bloom = 0.0;
-    environment.post.occlusion = 0.0;
+    if bounced {
+        environment.bounce = 1.0;
+        environment.mirrors = 1.0;
+    } else {
+        environment.post.occlusion = 0.0;
+    }
     let id = scene.renderer_mut().add_model(&model)?;
     let here = [
         [1.0, 0.0, 0.0, 0.0],
@@ -122,6 +149,10 @@ fn draw(
         backdrop: if sky { Backdrop::Sky } else { Backdrop::Clear },
         ..Frame::new(camera, environment)
     };
+    // Light needs some time to get everywhere, and that does not depend on the size of the picture.
+    for _ in 0..if bounced { LEARNING } else { 0 } {
+        scene.capture(&frame, width / 8, height / 8)?;
+    }
     let image = scene.capture(&frame, width, height);
     scene.renderer_mut().remove_model(id);
     let png = export_rgba_png_bytes(width, height, &image?.rgba)?;

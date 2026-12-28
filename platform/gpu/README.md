@@ -16,7 +16,8 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - What bends keeps the rings it bends at. The way joints and morph targets move a vertex counts like a place it
   is at, so an elbow stays round although the arm was straight when it was made simpler.
 - Pictures move no further on the surface than the surface itself, and light may fall a little differently only
-  as far as the shape changes.
+  as far as the shape changes. A flat face next to a round one stays flat: meshoptimizer weighs how much a direction
+  turns by the area that turns, so a large face that tips a little counts as much as a small one that tips far.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
 - No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
@@ -175,6 +176,14 @@ street that is one model, are in the upper tree with several of their branches, 
   in the right place. That is as soft as a surface of roughness 0.25. Rougher ones mix it with the even light
   around them, and from 0.65 on they take only that. [Mirrors](#mirrors) and [outlooks](#outlooks) add what is
   sharp.
+- What the sky gives without anything in front of it is known exactly, and 64 rays are a poor measure of it. So rays
+  say which part of it is open, and that part is taken of the exact light. On surfaces it is the same: where the light
+  is about as bright as that of the open sky and of the same colour, straight on the surface and from the side that most
+  comes from, how it changes with the direction and what is mirrored come from the sky itself.
+- A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
+  only hold how much each differs from an even slope, which is put back after blending.
+- Corners and gaps in bright things are less dark than in dark ones, as light goes on from side to side there
+  (Jimenez et al. 2016, "Practical Realtime Strategies for Accurate Indirect Occlusion").
 - Small things that glow light what is around them as [lamps](#things-that-glow) do.
 - `Quality::bounce` says how many probes have a turn in each frame: 96 at `medium`, 192 at `high`, 512 at
   `best`. At `low` there is no bounced light.
@@ -381,6 +390,26 @@ A lit plane that fills the picture takes 5 to 6 ms with four samples:
 bounced light, and 0.3 to 0.5 each for clouds, clear air and what corners shut out. Ground with four painted layers
 mixed everywhere takes 13 ms, which grows with the number of pictures it reads. In the wood that is 1.2 ms of a
 picture.
+
+## Against published pictures
+
+Khronos publishes [44 scenes](https://github.com/KhronosGroup/glTF-Render-Fidelity) with pictures from path tracers and
+from the renderers that people use in browsers. `cargo run --release --example khronos_fidelity SET OUT` draws them as
+those do. Measured is the mean difference in colour (CIE76) from Blender Cycles, and compared with the median of
+Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
+
+| | As close to Cycles as that median, or closer |
+|---|---|
+| Light of the surroundings goes through everything, as in those five | 34 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 30 of 44 |
+
+- The hall of Sponza is where it matters most: 1.9 off with bounced light, and 50 without, as in the other five.
+  A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
+  half of the light that they should.
+- With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
+  renderers light with the exact picture of that studio, and probes with 64 rays of it.
+- What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
+  highlight that ended in a hard line, and shaded sides that were 15 % too bright.
 
 ## What `high` costs, part by part
 

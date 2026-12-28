@@ -2258,7 +2258,8 @@ impl SceneRenderer {
         let seen_before = targets.mirrors.as_mut().and_then(|m| m.turn(&view));
         if seen_before.is_some() {
             let share = frame.environment.mirrors.min(1.0);
-            globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, 0.0];
+            let bare = f32::from(u8::from(frame.backdrop == Backdrop::Clear));
+            globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, bare];
         }
         if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
             && self.mist.ready()

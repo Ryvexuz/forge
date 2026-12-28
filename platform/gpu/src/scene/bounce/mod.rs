@@ -33,7 +33,7 @@ const GRIDS: usize = 3;
 /// floors and walls are at round numbers.
 const SPACING: [f32; GRIDS] = [1.25, 3.75, 11.25];
 /// As in rays.wgsl.
-const RAYS: u64 = 64;
+const FOUND: u64 = 164;
 /// Texels of a probe with their border, and without: its light, and how far things are.
 const LIGHT: (u32, u32) = (8, 6);
 const REACH: (u32, u32) = (16, 14);
@@ -1206,7 +1206,7 @@ impl Works {
         ctx.queue.write_buffer(&self.hunt, 0, bytes_of(&hunt));
         ctx.queue.write_buffer(&self.lamps, 0, cast_slice(&packed));
         ctx.queue.write_buffer(&self.turns, 0, cast_slice(&turns));
-        let ends = sending as u64 * RAYS * 16;
+        let ends = sending as u64 * FOUND * 16;
         if self.found.size() < ends {
             self.found = storage(device, "ends of rays", ends.next_power_of_two());
             renewed = true;
