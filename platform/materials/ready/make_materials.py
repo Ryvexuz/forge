@@ -37,7 +37,7 @@ DIFFER = {"planks": (0.012, 0.10, 0.06), "bricks": (0.008, 0.08, 0.05), "concret
 EDGE = {"planks": 0.03, "metal": 0.03, "concrete": 0.04}
 # Metres between the lowest and the highest that the pictures of heights know, for those that show it from close by.
 # Joints of bricks and slabs are about a centimetre deep in that, and stones stand out by two.
-DEPTH = {"stones": 0.035, "paving": 0.016, "bricks": 0.016, "gravel": 0.018}
+DEPTH = {"stones": 0.035, "paving": 0.016, "bricks": 0.016, "gravel": 0.018, "soil": 0.015, "moss": 0.02}
 # Those that stand on something. The others lie.
 STANDS = ("stones", "concrete", "plaster", "bricks", "planks", "bark", "metal")
 
@@ -69,8 +69,10 @@ class Graph:
         return self.node(0, "parameter", sets={"name": name})
 
 
-def material(name):
-    size, cells, lay, pieces, broad, tint, dirt, dirt_color, wear, grip, touch = ALL[name]
+def material(name, row=None, depth=None, folder=HERE):
+    """Writes one. Examples with pictures of their own give the row of their material, its depth and their folder."""
+    size, cells, lay, pieces, broad, tint, dirt, dirt_color, wear, grip, touch = row or ALL[name]
+    depth = depth or DEPTH.get(name)
     g = Graph()
     paint = "The colour of the paint" if name == "metal" else "What its colour is multiplied with"
     tint = g.parameter("tint", tint + [1], paint)
@@ -85,8 +87,8 @@ def material(name):
     wires = {"scale": scale, "strength": relief, "moves": moves, "along": along}
     if cells != [1, 1] and lay != "roof":
         wires["turn"] = g.parameter("turn", 0, "1 for a quarter turn, such as boards that stand", 1)
-    if name in DEPTH:
-        wires["depth"] = g.parameter("depth", DEPTH[name], "Metres from its highest places to its lowest. 0 is flat", 0.1)
+    if depth:
+        wires["depth"] = g.parameter("depth", depth, "Metres from its highest places to its lowest. 0 is flat", 0.1)
     if name in DIFFER:
         hue, bright, dull = DIFFER[name]
         hue = g.parameter("each_hue", hue, "How far the hue of one thing is from another, 1 for all the way around", 0.5)
@@ -180,7 +182,7 @@ def material(name):
             lines.append(f"  ]{comma}")
         else:
             lines.append(f'  "{key}": {json.dumps(value)}{comma}')
-    (HERE / f"{name}.bsmat").write_text("\n".join(lines + ["}", ""]))
+    (Path(folder) / f"{name}.bsmat").write_text("\n".join(lines + ["}", ""]))
 
 
 if __name__ == "__main__":

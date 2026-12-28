@@ -10,9 +10,11 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / "foundry"))
+sys.path.insert(0, str(HERE.parent / "wood"))
 sys.path.insert(0, str(HERE.parents[4] / "platform/materials/ready"))
 
 import levelfile  # noqa: E402
+import make_plants  # noqa: E402
 from building import bring, instance, paint, worn_box  # noqa: E402
 from shapes import Look, Model  # noqa: E402
 
@@ -199,7 +201,30 @@ def ground():
             line.append("".join(f"{s:02x}" for s in shares))
         lines.append(f"mix-row {row} " + "".join(line))
     lines.append("plant grass on Moss every 0.07 size 0.05 0.17 groups 0.7 0.5 color 0.15 0.20 0.07 reach 25")
+    # What the wind brings and boots leave.
+    lines += ["plant pebbles model @models/pebbles.glb on Gravel every 1.1 size 0.7 1.5 groups 4 0.35 leans 1 varied 0.25 reach 20 no-shadows",
+              "plant sticks model @models/sticks.glb on Soil every 1.3 size 0.6 1.1 groups 5 0.4 leans 1 varied 0.25 reach 24 no-shadows",
+              "plant leaves model @models/litter.glb on Soil every 1 size 0.6 1.1 groups 4 0.35 leans 1 color 0.8 0.8 0.85 varied 0.35 reach 24 no-shadows",
+              "plant cushion model @models/cushion.glb on Moss every 1.5 size 0.5 1.1 groups 5 0.5 leans 1 varied 0.2 reach 30"]
     return lines
+
+
+# What people left standing: the prop, its place, how it is turned, and the box around it where it is in the way.
+PROPS = [
+    # Beside the west wall, under the eyes of the watchman there.
+    ("wine_barrel", (-18.1, 0, 5.2), 20, (0.7, 0.87, 0.7)), ("wine_barrel", (-18.0, 0, 6.1), 130, (0.7, 0.87, 0.7)),
+    ("wine_barrel", (-17.3, 0.37, 5.3), (90, 35, 0), None), ("wooden_bucket", (-17.5, 0, 7.1), 60, None), ("wooden_broom", (-18.38, 0, 4.2), (-14, 90, 0), None),
+    # In the corner on the left of the gate.
+    ("wooden_crate", (-5.4, 0, 18.1), 95, (0.53, 0.46, 1.17)), ("wooden_crate", (-5.6, 0.46, 18.15), 84, None), ("metal_jug", (-5.1, 0.92, 18.1), 40, None),
+    ("wicker_basket", (-6.75, 0, 17.8), 25, None), ("wooden_bucket", (-7.4, 0, 18.2), 150, None),
+    # Beside the east wall.
+    ("wooden_ladder", (17.9, 0, -5.2), 75, (0.5, 1.33, 0.96)), ("axe", (18.42, 0, -3.9), (17, 90, 0), None), ("wooden_crate", (18.1, 0, -7.2), 4, (0.53, 0.46, 1.17)),
+    ("wine_barrel", (18.0, 0, -8.6), 200, (0.7, 0.87, 0.7)), ("wooden_bucket", (17.3, 0, -8.0), 10, None),
+    # Where the watch rests, at a lamp and at the wall behind the chest.
+    ("wooden_stool", (9.7, 0, 2.9), 30, None), ("metal_jug", (9.25, 0, 3.1), 200, None), ("wicker_basket", (10.1, 0, 2.2), 70, None),
+    ("wooden_stool", (-1.9, 0, -7.6), 10, None), ("wooden_crate", (1.2, 0, -17.9), 88, (0.53, 0.46, 1.17)), ("wine_barrel", (2.6, 0, -18.1), 70, (0.7, 0.87, 0.7)),
+    ("wooden_broom", (3.3, 0, -18.38), (-13, 0, 0), None),
+]
 
 
 def level():
@@ -251,6 +276,9 @@ def level():
     e("Camera", (0, 3, 24), 0, "camera fov 60 near 0.1 far 200 active", "script @scripts/camera.luau")
     for x, z in ((-19, -19), (19, -19), (-19, 19), (19, 19), (-4.25, 19), (4.25, 19), (-6, -8.75), (6, -8.75)):
         e("Pier", (x, 0, z), 0, f"model @models/pier.glb {stone}")
+    for prop, at, turn, box in PROPS:
+        solid = [f"collider box {levelfile.nums(*box)} static offset 0 {levelfile.num(box[1] / 2)} 0"] if box else []
+        e(prop.replace("_", " ").capitalize(), at, turn, f"model @props/{prop}.glb", *solid)
     level.write("yard")
 
 
@@ -262,6 +290,8 @@ def main():
     instance(materials, "iron", "metal", scale=0.6, tint=[0.05, 0.055, 0.06], wear=0.6)
     for make in (wall, pier, crate, post, chest, pebble):
         print(f"{make.__name__}: {make().save(HERE / 'models' / f'{make.__name__}.glb')} triangles")
+    for name, plant in dict(pebbles=make_plants.pebbles(4), sticks=make_plants.sticks(7), litter=make_plants.litter(5), cushion=make_plants.cushion(3)).items():
+        print(f"{name}: {plant.save(HERE / 'models' / f'{name}.glb')} triangles")
     level()
 
 

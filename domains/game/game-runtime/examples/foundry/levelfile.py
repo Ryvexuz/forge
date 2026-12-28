@@ -98,10 +98,10 @@ class Level:
         self.prefabs.append("\n".join(text))
 
     def entity(self, title, at=(0, 0, 0), turn=0, *lines, copy=None):
-        """`turn` is in degrees around the upright axis. Returns the number of the entity."""
+        """`turn` is in degrees around the upright axis, or in degrees around x, then y, then z. Returns the number of the entity."""
         text = [f'entity {self.next} "{title}"', f"  position {nums(*at)}"]
         if turn:
-            text.append(f"  rotation-degrees 0 {num(turn)} 0")
+            text.append(f"  rotation-degrees {nums(*(turn if isinstance(turn, tuple) else (0, turn, 0)))}")
         if copy:
             text.append(f"  copy-of {copy}")
         text += ["  " + line for line in self.body(lines)]
