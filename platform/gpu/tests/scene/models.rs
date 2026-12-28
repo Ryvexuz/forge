@@ -693,8 +693,14 @@ fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
             let mut sent = over_all(n, v, |l| {
                 light(l) * reflect(n, v, l, [metallic; 3], metallic, roughness)[0]
             });
-            // Later bounces come from all sides, and plastic takes nearly all of them.
-            let later = metallic * (1.0 - first_bounce(n, v, roughness));
+            // Later bounces come from all sides, and each of them takes its share (Fdez-Aguera 2019).
+            let front = if metallic > 0.0 { 1.0 } else { 0.04 };
+            let mean = front + (1.0 - front) / 21.0;
+            let even = over_all(n, v, |l| {
+                reflect(n, v, l, [metallic; 3], metallic, roughness)[0]
+            });
+            let lost = 1.0 - first_bounce(n, v, roughness);
+            let later = even * mean * lost / (1.0 - mean * lost);
             sent += later * (0.3 + 0.27 * n[0] * 2.0 / 3.0);
             let expected = shown([sent * strength; 3])[1];
             let got = f32::from(image.pixel(x, 64)[1]);
