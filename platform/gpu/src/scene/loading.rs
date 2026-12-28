@@ -1552,6 +1552,11 @@ fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
             };
             let way = model.samplers[map.index];
             let exact = way.nearest_mag || way.nearest_min;
+            // There they have how it answers light, in four numbers. See impostor.rs.
+            let kind = match kind {
+                Kind::Single if model.flat => Kind::Numbers,
+                _ => kind,
+            };
             let known = out
                 .entry((image, kind == Kind::Color))
                 .or_insert((kind, exact));

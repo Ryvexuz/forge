@@ -184,6 +184,9 @@ fn a_flat_picture_stands_in_for_a_model_from_every_side() {
     let flat = renderer.add_model(&model.impostor()).unwrap();
     // Turned, so that the side has to be chosen as the tree has it.
     let patch = StandPatch::new(&[copy(put([5.0, 1.0, -2.0], 1.1, 1.5))], model.bounds()).unwrap();
+    // The flat one knows how its parts keep the sky from each other.
+    let mut light = day();
+    light.post.occlusion = 1.0;
     let mut worst = (0.0_f32, 0.0_f32);
     for i in 0..12 {
         let around = i as f32 * 0.55;
@@ -203,7 +206,7 @@ fn a_flat_picture_stands_in_for_a_model_from_every_side() {
                     fov_y: 0.13,
                     ..looking(eye, middle)
                 },
-                day(),
+                light,
             )
         };
         let mut take = |levels: &[StandLevel], flat| {
@@ -227,6 +230,97 @@ fn a_flat_picture_stands_in_for_a_model_from_every_side() {
         assert!(shade < 16.0, "side {i}: {real:?} and {pretended:?}");
     }
     println!("at most {worst:?} apart");
+}
+
+/// A ball full of leaves that face any way.
+fn crown() -> Model {
+    let mut mesh = Mesh::default();
+    let mut dice = 7_u32;
+    let mut roll = || {
+        dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (dice >> 8) as f32 / (1 << 23) as f32 - 1.0
+    };
+    while mesh.vertices.len() < 4 * 1200 {
+        let [middle, across, other] = [(); 3].map(|()| [roll(), roll(), roll()]);
+        if dot(middle, middle) > 1.0 || dot(across, across) > 1.0 || dot(other, other) > 1.0 {
+            continue;
+        }
+        let across = unit(across);
+        let lean = dot(across, other);
+        let along = unit(std::array::from_fn(|k| other[k] - across[k] * lean));
+        let normal = [
+            across[1] * along[2] - across[2] * along[1],
+            across[2] * along[0] - across[0] * along[2],
+            across[0] * along[1] - across[1] * along[0],
+        ];
+        let first = mesh.vertices.len() as u32;
+        for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let at = |k: usize| middle[k] + 0.07 * (across[k] * a + along[k] * b);
+            let corner = Vertex::new(std::array::from_fn(at), normal);
+            mesh.vertices.push(corner);
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|n| first + n));
+    }
+    let green = factors([0.12, 0.3, 0.05], 0.0, 0.8);
+    let leaf = r#""extensions":{"KHR_materials_diffuse_transmission":{
+        "diffuseTransmissionFactor":0.4,"diffuseTransmissionColorFactor":[0.2,0.4,0.05]}}"#;
+    let of = format!(
+        r#"{{"alphaMode":"MASK","doubleSided":true,{leaf},{}"#,
+        &green[1..]
+    );
+    File::new(&mesh, &of).read()
+}
+
+/// Leaves shade each other, and those that are smaller than a pixel still face any way.
+#[test]
+fn a_flat_crown_is_as_bright_as_its_leaves() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = crown();
+    let renderer = scene.renderer_mut();
+    let id = renderer.add_model(&model).unwrap();
+    let flat = renderer.add_model(&model.impostor()).unwrap();
+    let patch = StandPatch::new(&[copy(put([0.0; 3], 0.0, 1.0))], model.bounds()).unwrap();
+    // With the sun behind the eye, beside it and in front of it, and without.
+    let sun = |turn: f32| Environment {
+        sun: super::sunny(unit([turn.sin(), 0.8, turn.cos()]), 3.0).sun,
+        ..dark()
+    };
+    let lights = [sun(0.4), sun(1.6), sun(2.8), uniform(0.6)];
+    for (i, mut env) in lights.into_iter().enumerate() {
+        env.post.occlusion = 1.0;
+        env.sun.shadow_distance = 8.0;
+        let mut take = |away: f32, levels: &[StandLevel], flat| {
+            let stands = [stand(&patch, levels, flat)];
+            let camera = looking([0.0, 0.1 * away, away], [0.0; 3]);
+            let frame = Frame {
+                backdrop: Backdrop::Clear,
+                stands: &stands,
+                ..Frame::new(
+                    Camera {
+                        fov_y: 2.4 / away,
+                        ..camera
+                    },
+                    env,
+                )
+            };
+            // From further away lit and dark leaves become one as light, not as what a screen is told.
+            let image = shot(&mut scene, &frame);
+            let (mut count, mut sum) = (0.0, 0.0);
+            for (x, y) in (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))) {
+                let share = f32::from(cover(&image, x, y)) / 255.0;
+                count += share;
+                sum += (f32::from(image.pixel(x, y)[1]) / 255.0).powf(2.2) * share;
+            }
+            (sum / count).powf(1.0 / 2.2) * 255.0
+        };
+        let real = take(4.0, &always(id), None);
+        let near = take(20.0, &never(id), Some(flat));
+        let far = take(100.0, &never(id), Some(flat));
+        println!("light {i}: {real} for the leaves, {near} and {far} flat");
+        assert!((near - real).abs() < 10.0, "{near} instead of {real}");
+        assert!((far - near).abs() < 3.0, "{far} from further away");
+    }
 }
 
 #[test]

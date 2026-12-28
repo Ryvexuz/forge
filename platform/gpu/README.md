@@ -892,6 +892,12 @@ pictures of plants, while other programs were compiling):
 The street of the Bistro takes 5.0 s and 10 s of processor time, on a quiet computer (three starts within 0.3 s), and
 3.4 GB at most.
 
+The flat pictures that stand in for plants far away (`Model::impostor`) keep three things for each of 48 sides: colours,
+directions, and how much of the light from each way a spot sends on. The last is worked out from the depth of all 48:
+what falls on the leaves there from a way, on their front or through them, and only if that spot was seen from there. Four
+numbers keep it, the mean and how it grows along each axis, so it stays right when the picture gets smaller. Without it a
+crown was up to four times as bright as its leaves, which shade each other and face any way (`a_flat_crown_is_as_bright_as_its_leaves`).
+
 The flat pictures that stand in for plants far away (`Model::impostor`) are named after the model that they show, so
 they are only drawn if their compressed form is not there. In the same way the ground names the pictures that it puts
 together from several. Decals and skies are still unpacked every time.
