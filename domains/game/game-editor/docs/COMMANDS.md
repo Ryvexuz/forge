@@ -117,6 +117,9 @@ person sees each change at once, and the agent sees what the person does, saved 
 - What is chosen, the camera and the panels stay with the person. The agent has its own, in a copy that follows the
   window. Pictures and `level.play` are made there, so the window does not stand still for them.
 - While the person drags something, the agent waits.
+- A script gets 8 milliseconds of each frame, so the window goes on. Until it is done the person can look around, and
+  *Stop Script* above the view ends it. Then, or if the agent is gone, it has done nothing. One command is not split:
+  a slow one holds the window for as long as it takes. Models are read before the command that needs them.
 - `level.save` writes all of the level, with what the person has done.
 - `level.save_as`, `level.reload` and starting a game are up to the person.
 - The line at the bottom says how many agents are there. **Tools › Let Agents Work Here** turns it off, and it stays off.

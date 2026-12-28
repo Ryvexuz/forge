@@ -155,6 +155,18 @@ impl Files {
         (self.seen.get(path) == Some(&None)).then_some("the file is missing")
     }
 
+    /// Reads a model that something is about to use, if it was never read.
+    pub fn expect(&mut self, path: &str) {
+        if !self.models.contains_key(path) {
+            let reading = self.jobs.send(Job::Read(path.to_owned())).is_ok();
+            let slot = Slot {
+                reading,
+                ..Slot::default()
+            };
+            self.models.insert(path.to_owned(), slot);
+        }
+    }
+
     /// Models that are still being read.
     pub fn loading(&self) -> usize {
         self.models.values().filter(|slot| slot.reading).count()

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_runtime::world::{GameOptions, STEP};
+use game_runtime::world::{Game, GameOptions, STEP};
 use game_script::LogLevel;
 use live_link::level_document::{
     Components, Content, Entity, MAX_PREFAB_NODE_ID, Prefab as Parts, PrefabInstance, PrefabNode,
@@ -264,30 +264,55 @@ const NODES: f64 = MAX_PREFAB_NODE_ID as f64;
 /// Lines of a game that are kept.
 const MOST_LINES: usize = 1_000;
 
-/// Plays the level as it is now, without a window, sound or input, as fast as it goes.
-fn play<D: Desk>(desk: &mut D, what: Play) -> Result<Played, String> {
-    let mut game = desk.session_mut().play(GameOptions::default())?;
-    let (mut printed, mut errors) = (Vec::new(), Vec::new());
-    let frames = (what.seconds / STEP).round().max(1.0) as u32;
-    let mut played = 0;
-    while played < frames && !game.wants_to_quit() {
-        game.frame(STEP)?;
-        played += 1;
-        for (level, line) in game.world_mut().take_log() {
+/// The level as it is now while it plays, without a window, sound or input, as fast as it goes.
+pub(super) struct Playing {
+    game: Game,
+    frames: u32,
+    played: u32,
+    printed: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Playing {
+    pub fn start(session: &mut Session, what: &Play) -> Result<Self, String> {
+        Ok(Self {
+            game: session.play(GameOptions::default())?,
+            frames: (what.seconds / STEP).round().max(1.0) as u32,
+            played: 0,
+            printed: Vec::new(),
+            errors: Vec::new(),
+        })
+    }
+
+    /// One step. `false` if it was the last one.
+    pub fn go_on(&mut self) -> Result<bool, String> {
+        self.game.frame(STEP)?;
+        self.played += 1;
+        for (level, line) in self.game.world_mut().take_log() {
             let lines = match level {
-                LogLevel::Error => &mut errors,
-                _ => &mut printed,
+                LogLevel::Error => &mut self.errors,
+                _ => &mut self.printed,
             };
             if lines.len() < MOST_LINES {
                 lines.push(line);
             }
         }
+        Ok(self.played < self.frames && !self.game.wants_to_quit())
     }
-    Ok(Played {
-        seconds: f64::from(played) * STEP,
-        printed,
-        errors,
-    })
+
+    pub fn finish(self) -> Played {
+        Played {
+            seconds: f64::from(self.played) * STEP,
+            printed: self.printed,
+            errors: self.errors,
+        }
+    }
+}
+
+fn play<D: Desk>(desk: &mut D, what: Play) -> Result<Played, String> {
+    let mut playing = Playing::start(desk.session_mut(), &what)?;
+    while playing.go_on()? {}
+    Ok(playing.finish())
 }
 
 /// Where the level is in its project.

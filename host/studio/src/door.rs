@@ -8,12 +8,12 @@
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{BufRead as _, BufReader, Read as _, Write as _},
     os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
     os::unix::net::{UnixListener, UnixStream},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
+    sync::mpsc::{Receiver, Sender, channel},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -22,7 +22,7 @@ use foundation::json::{JsonValue, parse_json, to_json_compact};
 use foundation::sha256::sha256_hex;
 use level_screen::LevelScreen;
 #[cfg(unix)]
-use level_screen::guests::Guest;
+use level_screen::{guests::Guest, working::SLICE};
 use reflect::command::{Loose, Refusal};
 
 /// Changes with the questions and answers. Programs that differ in it do not talk to each other.
@@ -94,9 +94,27 @@ enum Wish {
     Asks {
         guest: u64,
         question: JsonValue,
-        answer: SyncSender<String>,
+        answer: Sender<String>,
         since: Instant,
     },
+}
+
+/// What a door has to do still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    Nothing,
+    /// Somebody waits until the person at the window is done.
+    Waits,
+    /// A script goes on as soon as the window has time.
+    Works,
+}
+
+/// A script of a guest that is not done yet.
+#[cfg(unix)]
+struct Works {
+    guest: u64,
+    who: &'static str,
+    answer: Sender<String>,
 }
 
 /// The door of a level that is open in a window. It is closed when this is dropped.
@@ -105,8 +123,10 @@ pub struct Door {
     level: PathBuf,
     path: PathBuf,
     wishes: Receiver<Wish>,
-    /// One that has to wait until the person is done.
-    waits: Option<Wish>,
+    /// Those that have to wait until the person or a script is done.
+    waits: VecDeque<Wish>,
+    /// Whose script works on the level, and where its answer goes.
+    works: Option<Works>,
     guests: BTreeMap<u64, Guest>,
     closed: Arc<AtomicBool>,
     /// Those that are connected, to send them away.
@@ -155,7 +175,8 @@ impl Door {
             level: level.to_owned(),
             path,
             wishes,
-            waits: None,
+            waits: VecDeque::new(),
+            works: None,
             guests: BTreeMap::new(),
             closed,
             streams,
@@ -170,39 +191,87 @@ impl Door {
         self.guests.len()
     }
 
-    /// Does what guests want. Says who has changed something here for the first time, and whether
-    /// somebody has to wait for the person at the window.
-    pub fn serve(&mut self, screen: &mut LevelScreen) -> (Vec<String>, bool) {
+    /// Does what guests want, without keeping the window waiting for long. Says who has changed
+    /// something here for the first time, and what is left to do.
+    pub fn serve(&mut self, screen: &mut LevelScreen) -> (Vec<String>, Rest) {
         let mut new = Vec::new();
-        while let Some(wish) = self.waits.take().or_else(|| self.wishes.try_recv().ok()) {
+        self.waits.extend(self.wishes.try_iter());
+        if let Some(works) = &self.works
+            && (self.waits.iter()).any(|wish| matches!(wish, Wish::Left(id) if *id == works.guest))
+        {
+            screen.stop_script();
+        }
+        self.go_on(screen, &mut new);
+        while self.works.is_none()
+            && let Some(wish) = self.waits.pop_front()
+        {
             match wish {
                 Wish::Came(guest) => _ = self.guests.insert(guest, Guest::default()),
                 Wish::Left(guest) => _ = self.guests.remove(&guest),
                 Wish::Asks { since, .. } if screen.is_busy() && since.elapsed() < PATIENCE => {
-                    self.waits = Some(wish);
+                    self.waits.push_front(wish);
                     break;
                 }
                 Wish::Asks {
-                    guest,
+                    guest: id,
                     question,
                     answer,
                     ..
                 } => {
-                    let guest = self.guests.entry(guest).or_default();
+                    let guest = self.guests.entry(id).or_default();
                     let (known, who) = (guest.has_changed(), who(&question));
+                    if question.get("run").and_then(JsonValue::as_str) == Some("script.run") {
+                        guest.chosen = ids_in(&question);
+                        match screen.start_for_guest(guest, &inputs_in(&question), who) {
+                            Ok(()) => {
+                                let guest = id;
+                                self.works = Some(Works { guest, who, answer });
+                                self.go_on(screen, &mut new);
+                            }
+                            Err(problem) => tell(&answer, &refused(&problem)),
+                        }
+                        continue;
+                    }
                     let words = answered(screen, guest, &question);
                     if !known && guest.has_changed() {
                         new.push(who.to_owned());
                     }
-                    let words = to_json_compact(&words);
-                    // If it is gone, what it did stays as a step.
-                    let _ = answer.send(words.unwrap_or_else(|_| "{}".to_owned()));
+                    tell(&answer, &words);
                 }
             }
         }
         screen.guests = self.guests.len();
-        (new, self.waits.is_some())
+        let rest = match (&self.works, self.waits.is_empty()) {
+            (Some(_), _) => Rest::Works,
+            (None, false) => Rest::Waits,
+            (None, true) => Rest::Nothing,
+        };
+        (new, rest)
     }
+
+    /// Goes on with the script of a guest.
+    fn go_on(&mut self, screen: &mut LevelScreen, new: &mut Vec<String>) {
+        let Some(works) = &self.works else {
+            return;
+        };
+        let guest = self.guests.entry(works.guest).or_default();
+        let known = guest.has_changed();
+        let Some(done) = screen.go_on_for_guest(guest, Instant::now() + SLICE) else {
+            return;
+        };
+        if !known && guest.has_changed() {
+            new.push(works.who.to_owned());
+        }
+        tell(&works.answer, &said(done, guest));
+        self.works = None;
+    }
+}
+
+/// If the one who asked is gone, what was done stays as a step.
+#[cfg(unix)]
+fn tell(answer: &Sender<String>, words: &JsonValue) {
+    let words = to_json_compact(words);
+    let _ = answer.send(words.unwrap_or_else(|_| "{}".to_owned()));
 }
 
 #[cfg(unix)]
@@ -264,6 +333,8 @@ fn listen(
     }
 }
 
+/// Reads what a guest asks until it hangs up, which has to be noticed while a script of it runs. So
+/// another thread writes the answers.
 #[cfg(unix)]
 fn talk(
     stream: UnixStream,
@@ -271,26 +342,43 @@ fn talk(
     send: &Sender<Wish>,
     wake: &impl Fn(),
 ) -> std::io::Result<()> {
+    let (answer, answers) = channel::<String>();
+    let mut out = stream.try_clone()?;
+    // It asks one thing at a time.
+    let waits = Arc::new(AtomicBool::new(false));
+    let waited = Arc::clone(&waits);
+    let write = move || {
+        for words in answers {
+            waited.store(false, Ordering::Release);
+            if write_line(&mut out, &words).is_err() {
+                // The reader ends as well then.
+                let _ = out.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .name("studio answers".to_owned())
+        .spawn(write)?;
+    let gone = || std::io::Error::other("the window is closed");
     let mut lines = BufReader::new(stream);
     while let Some(question) = read_line(&mut lines)? {
-        let words = match question.get("hello") {
-            Some(_) => to_json_compact(&greeting()).unwrap_or_default(),
-            None => {
-                let (answer, wait) = sync_channel(1);
-                let since = Instant::now();
-                let wish = Wish::Asks {
-                    guest,
-                    question,
-                    answer,
-                    since,
-                };
-                let gone = |_| std::io::Error::other("the window is closed");
-                send.send(wish).map_err(|_| gone(()))?;
-                wake();
-                wait.recv().map_err(|_| gone(()))?
-            }
+        if waits.swap(true, Ordering::AcqRel) {
+            return Err(std::io::Error::other("it does not wait for the answer"));
+        }
+        if question.get("hello").is_some() {
+            let words = to_json_compact(&greeting()).unwrap_or_default();
+            answer.send(words).map_err(|_| gone())?;
+            continue;
+        }
+        let wish = Wish::Asks {
+            guest,
+            question,
+            answer: answer.clone(),
+            since: Instant::now(),
         };
-        write_line(lines.get_mut(), &words)?;
+        send.send(wish).map_err(|_| gone())?;
+        wake();
     }
     Ok(())
 }
@@ -344,9 +432,19 @@ fn answered(screen: &mut LevelScreen, guest: &mut Guest, question: &JsonValue) -
         return failed("that is no question".to_owned());
     };
     guest.chosen = ids_in(question);
+    let done = screen.run_for_guest(guest, name, &inputs_in(question), who(question));
+    said(done, guest)
+}
+
+#[cfg(unix)]
+fn inputs_in(question: &JsonValue) -> Loose {
     let inputs = question.get("inputs").map(Loose::from_json);
-    let inputs = inputs.unwrap_or_default();
-    match screen.run_for_guest(guest, name, &inputs, who(question)) {
+    inputs.unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn said(done: Result<Loose, Refusal>, guest: &Guest) -> JsonValue {
+    match done {
         Ok(answer) => object([("answer", answer.json()), ("chosen", ids(&guest.chosen))]),
         Err(problem) => refused(&problem),
     }
@@ -374,7 +472,7 @@ impl Door {
         match *self {}
     }
 
-    pub fn serve(&mut self, _screen: &mut LevelScreen) -> (Vec<String>, bool) {
+    pub fn serve(&mut self, _screen: &mut LevelScreen) -> (Vec<String>, Rest) {
         match *self {}
     }
 }

@@ -16,7 +16,7 @@ use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::debug::Go;
 use game_script::{LogLevel, TOOL_FOLDER, is_tool};
 use live_link::level_document::{AssetKind, Components, MAX_AUTHORED_ENTITY_ID, Script};
-use reflect::command::Loose;
+use reflect::command::{Loose, Refusal};
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
@@ -57,6 +57,7 @@ mod texts;
 mod thinking;
 mod view;
 mod wearing;
+pub mod working;
 
 pub use doing::table;
 pub use stage::Stage;
@@ -234,6 +235,8 @@ pub struct LevelScreen {
     live: bool,
     /// Whether what runs now was asked for by somebody outside of this window.
     guest: bool,
+    /// A script that has more to do.
+    working: Option<working::Working>,
     /// How often the level was read again, which gives its steps other numbers.
     readings: u64,
     /// Whether agents and scripts outside of this window may work on the level in it.
@@ -244,6 +247,8 @@ pub struct LevelScreen {
 
 /// The panels, with what they show and change.
 struct Panels<'a> {
+    /// A script works on the level, so the person can only look.
+    locked: bool,
     session: &'a mut Session,
     viewport: &'a mut Viewport,
     wearing: &'a Wearing,
@@ -355,6 +360,9 @@ impl DockContent for Panels<'_> {
                 .show(ui, self.session, self.viewport, self.commands, show);
             self.seen = Some(seen);
             return;
+        }
+        if self.locked && panel != MESSAGES {
+            ui.disable();
         }
         if let Some(path) = beside::path_of(panel) {
             let files = self.files.by_kind();
@@ -473,6 +481,7 @@ impl LevelScreen {
             messages: Messages::default(),
             view_only: false,
             guest: false,
+            working: None,
             readings: 0,
             shares: true,
             guests: 0,
@@ -724,6 +733,7 @@ impl LevelScreen {
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.ctx = ctx.clone();
+        self.go_on_with_own_script();
         self.watch(&ctx);
         self.texts.update(&ctx, self.beside.words());
         self.choose_cutscene();
@@ -734,9 +744,12 @@ impl LevelScreen {
         let p = Palette::of(ui);
         if !self.view_only {
             picked.extend(self.bars(ui));
+            self.script_bar(ui);
         }
         let active = self.active_file().map(str::to_owned);
+        self.view.locked = self.working.is_some();
         let mut panels = Panels {
+            locked: self.working.is_some(),
             session: &mut self.session,
             wearing: &self.wearing,
             viewport: &mut self.viewport,
@@ -1008,7 +1021,11 @@ impl LevelScreen {
             self.burning.refresh();
             self.hanging.refresh();
             self.wearing.refresh();
-            if !self.told && self.question.is_none() && self.session.changed_outside() {
+            if !self.told
+                && self.question.is_none()
+                && self.working.is_none()
+                && self.session.changed_outside()
+            {
                 self.told = true;
                 self.question = Some(Question::Changed);
             }
@@ -1283,6 +1300,7 @@ impl LevelScreen {
         if let Some(path) = file.map(str::to_owned)
             && let Some(file) = self.beside.get_mut(&path)
             && file.takes(id)
+            && self.working.is_none()
         {
             if id == "save" {
                 self.save_file(&path);
@@ -1759,7 +1777,15 @@ impl LevelScreen {
         let inputs = [("path", path.into()), ("arguments", Loose::List(words))];
         let name = path.rsplit('/').next().unwrap_or(path);
         let step = format!("Run {}", name.trim_end_matches(".luau"));
-        match self.act("script.run", inputs, Step::once(&step)) {
+        let owner = working::Owner::Person(path.to_owned());
+        if let Err(problem) = self.start_script(&inputs.into(), &step, owner) {
+            self.tool_is_over(path, Err(problem));
+        }
+    }
+
+    fn tool_is_over(&mut self, path: &str, done: Result<Loose, Refusal>) {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        match done {
             Ok(answer) => {
                 let printed = answer.get("printed").and_then(Loose::list);
                 let returned = answer.get("returned");

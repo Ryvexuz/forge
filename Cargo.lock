@@ -1570,6 +1570,7 @@ dependencies = [
  "agent-api",
  "animation-core",
  "asset-db",
+ "corosensei",
  "decals",
  "foundation",
  "game-runtime",

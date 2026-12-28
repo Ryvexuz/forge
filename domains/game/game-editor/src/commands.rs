@@ -22,7 +22,7 @@ use reflect::macros::Field;
 use reflect::value::Value;
 
 pub use levels::prefab_name;
-pub use scripts::definitions;
+pub use scripts::{Script, definitions};
 
 use crate::level_edit::{EditError, LevelEditor, Shapes};
 use crate::session::{Session, kind_of};

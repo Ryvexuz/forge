@@ -46,6 +46,8 @@ pub struct ViewPanel {
     speed_changed: f64,
     /// Buttons that went down in the view and are still held.
     held: Option<PointerButton>,
+    /// Only the camera moves, because a script works on the level.
+    pub locked: bool,
     pub id: Option<Id>,
     /// Pixels the picture should have.
     pub pixels: [u32; 2],
@@ -61,6 +63,7 @@ impl Default for ViewPanel {
             speed: SPEED,
             speed_changed: f64::NEG_INFINITY,
             held: None,
+            locked: false,
             id: None,
             pixels: [1, 1],
         }
@@ -144,7 +147,7 @@ impl ViewPanel {
         seen.picked = context_menu(&response, commands, &commands::on_objects());
 
         let held = drag::over(ui, &response, |carried| placeable(carried).is_some());
-        let dropped = held.as_ref().filter(|held| held.dropped);
+        let dropped = held.as_ref().filter(|held| held.dropped && !self.locked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let over = pointer.filter(|_| response.contains_pointer() || dropped.is_some());
         seen.under = over.and_then(|at| session.surface(viewport, inside(rect, at)));
@@ -227,6 +230,9 @@ impl ViewPanel {
                     let Some(pressed) = button(which) else {
                         continue;
                     };
+                    if self.locked && pressed == Button::Primary && !modifiers.alt {
+                        continue;
+                    }
                     ui.memory_mut(|memory| memory.request_focus(id));
                     self.held = Some(which);
                     let at = inside(rect, pos);

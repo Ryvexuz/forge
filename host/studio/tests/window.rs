@@ -396,6 +396,153 @@ fn an_agent_waits_while_the_person_drags_something() {
     assert!(editor.name(stool).is_some());
 }
 
+/// Enough to do for many frames.
+const LONG: &str = r#"{"text": "for n = 1, 4000 do object.create({ name = 'Post ' .. n, at = {n % 60, 0, n // 60} }) end content.change({ path = 'effects/fire.bsfx', to = { warm_up = 4 } }) return 'done'"}"#;
+
+/// Runs [`LONG`] for an agent while `each` sees every frame. Gives its answer.
+fn long_script(
+    window: &mut Window,
+    folder: &Folder,
+    mut each: impl FnMut(&mut Window),
+) -> Result<Loose, Refusal> {
+    let end = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| agent(folder).run("script.run", &json(LONG)));
+        while !work.is_finished() {
+            assert!(Instant::now() < end, "it takes too long");
+            window.frame();
+            each(window);
+        }
+        work.join().unwrap()
+    })
+}
+
+fn working(window: &mut Window) -> bool {
+    let screen = window.state.level_mut().unwrap();
+    screen.working().is_some_and(|(_, commands)| commands > 50)
+}
+
+#[test]
+fn a_long_script_of_an_agent_leaves_the_window_alive_and_is_one_step() {
+    let folder = Folder::new("long");
+    let mut window = window(&folder);
+    let stool = make(&mut window, "Stool");
+    let screen = window.state.level_mut().unwrap();
+    let new = r#"{"kind": "effect", "path": "effects/fire"}"#;
+    let done = screen.run_command("file.create", &json(new), Step::default());
+    done.unwrap();
+    let before = screen.session().editor.level().clone();
+
+    let (mut frames, mut slices, mut said) = (0, Vec::new(), false);
+    let done = long_script(&mut window, &folder, |window| {
+        if !working(window) {
+            return;
+        }
+        frames += 1;
+        let begin = Instant::now();
+        window.state.serve();
+        slices.push(begin.elapsed());
+        said |= window.tree_text().contains("An agent works on the level");
+        if frames != 5 || !working(window) {
+            return;
+        }
+        // The person can look, and nothing else.
+        let screen = window.state.level_mut().unwrap();
+        let mut ask =
+            |name: &str, inputs: &str| screen.run_command(name, &json(inputs), Step::default());
+        let look = r#"{"from": [30, 30, 30], "at": [0, 0, 0]}"#;
+        ask("view.look", look).unwrap();
+        ask("object.choose", &format!(r#"{{"ids": [{stool}]}}"#)).unwrap();
+        for (name, inputs) in [
+            ("object.create", r#"{"name": "Mine"}"#),
+            ("level.undo", "{}"),
+            ("level.save", "{}"),
+            ("play.run", "{}"),
+        ] {
+            let why = ask(name, inputs).unwrap_err().to_string();
+            assert!(why.contains("a script works"), "{name}: {why}");
+        }
+    });
+    let done = done.unwrap();
+    assert_eq!(done.get("returned").and_then(Loose::text), Some("\"done\""));
+    assert!(frames > 10 && said, "{frames} frames, said: {said}");
+    // One command can take longer than its share, and this machine has other work to do.
+    slices.sort();
+    let middle = slices[slices.len() / 2];
+    println!(
+        "{frames} frames, slices of {middle:?}, longest {:?}",
+        slices.last()
+    );
+    assert!(middle < Duration::from_millis(30), "{middle:?}");
+
+    let screen = window.state.level_mut().unwrap();
+    assert_eq!(screen.unsaved(), ["effects/fire.bsfx"]);
+    let editor = &mut screen.session_mut().editor;
+    assert_eq!(editor.level().entities.len(), before.entities.len() + 4000);
+    assert_eq!(editor.undo_label(), Some("Run Script (agent)"));
+    let chosen: Vec<u64> = editor.selection().iter().copied().collect();
+    assert_eq!(chosen, [stool]);
+    assert!(editor.undo());
+    assert_eq!(*editor.level(), before);
+}
+
+#[test]
+fn a_script_that_is_stopped_or_left_alone_has_done_nothing() {
+    let folder = Folder::new("stop");
+    let mut window = window(&folder);
+    let screen = window.state.level_mut().unwrap();
+    let new = r#"{"kind": "effect", "path": "effects/fire"}"#;
+    let done = screen.run_command("file.create", &json(new), Step::default());
+    done.unwrap();
+    let before = screen.session().editor.level().clone();
+    let same = |window: &mut Window| {
+        let screen = window.state.level_mut().unwrap();
+        assert_eq!(*screen.session().editor.level(), before);
+        assert!(!screen.session().editor.grouping());
+        assert_eq!(screen.unsaved(), Vec::<String>::new());
+        make(window, "Afterwards");
+        let editor = &mut window.state.level_mut().unwrap().session_mut().editor;
+        assert!(editor.undo());
+    };
+
+    // The button of the person.
+    let done = long_script(&mut window, &folder, |window| {
+        if window.tree_text().contains("Stop Script") {
+            window.click(studio_ui::accesskit::Role::Button, "Stop Script");
+        }
+    });
+    let why = done.unwrap_err().to_string();
+    assert!(why.contains("was stopped"), "{why}");
+    same(&mut window);
+
+    // The agent is gone in the middle of it.
+    let mut stream = UnixStream::connect(folder.door().unwrap()).unwrap();
+    let question = format!(r#"{{"run": "script.run", "inputs": {LONG}, "chosen": []}}"#);
+    stream.write_all(question.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut stream = Some(stream);
+    loop {
+        assert!(Instant::now() < end, "it takes too long");
+        window.frame();
+        match (&stream, working(&mut window)) {
+            (Some(_), true) => stream = None,
+            (None, false) => break,
+            _ => {}
+        }
+    }
+    same(&mut window);
+
+    // The person lets nobody in any more.
+    let done = long_script(&mut window, &folder, |window| {
+        if working(window) {
+            window.state.level_mut().unwrap().shares = false;
+        }
+    });
+    assert!(done.is_err());
+    same(&mut window);
+}
+
 #[test]
 fn when_the_window_closes_the_agent_goes_on_alone() {
     let folder = Folder::new("close");

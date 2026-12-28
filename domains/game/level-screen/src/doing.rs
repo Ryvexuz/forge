@@ -100,6 +100,7 @@ impl Desk for LevelScreen {
     }
 
     fn may(&self, command: &CommandDesc, _: &Loose) -> Result<(), Refusal> {
+        self.waits_for_script(command)?;
         self.guest_may(command)
     }
 

@@ -5,6 +5,7 @@
 //! stands and which panels are open stays with the person.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 use game_editor::commands::{Desk as _, Step};
@@ -13,6 +14,7 @@ use reflect::command::{CommandDesc, Effect, Loose, Refusal};
 
 use crate::LevelScreen;
 use crate::beside::Beside;
+use crate::working::Owner;
 
 /// One of them.
 #[derive(Debug, Default)]
@@ -63,7 +65,7 @@ fn not_now(why: impl Into<String>) -> Refusal {
 }
 
 impl LevelScreen {
-    /// Whether the person is in the middle of something, such as a drag.
+    /// Whether the person or a script is in the middle of something, such as a drag.
     pub fn is_busy(&self) -> bool {
         let editor = &self.session.editor;
         editor.dragging() || editor.stroking() || editor.grouping()
@@ -95,12 +97,77 @@ impl LevelScreen {
         inputs: &Loose,
         who: &str,
     ) -> Result<Loose, Refusal> {
-        if self.is_busy() {
-            return Err(not_now(
-                "the person at the window is in the middle of a step",
-            ));
-        }
+        self.free_for_guest()?;
         let desc = Self::table().get(name)?.desc();
+        let label = format!("{} ({who})", desc.title);
+        self.lend(guest, |screen, guest| {
+            let done = match desc.name.as_str() {
+                "level.undo" | "level.redo" => screen.steps_of_guest(guest, desc, inputs),
+                "panel.run" if way(inputs).is_some() => screen.file_step_of_guest(guest, inputs),
+                _ => {
+                    let before = screen.session.editor.last_step();
+                    let done = screen.run_command(name, inputs, Step::once(&label));
+                    if desc.effect == Effect::Changes {
+                        screen.steps_since(before, guest);
+                    }
+                    done
+                }
+            };
+            guest.changed |= done.is_ok() && matches!(desc.effect, Effect::Changes | Effect::Files);
+            done
+        })
+    }
+
+    /// Begins `script.run` for a guest. Go on with [`Self::go_on_for_guest`].
+    pub fn start_for_guest(
+        &mut self,
+        guest: &mut Guest,
+        inputs: &Loose,
+        who: &str,
+    ) -> Result<(), Refusal> {
+        self.free_for_guest()?;
+        let label = format!("Run Script ({who})");
+        self.lend(guest, |screen, _| {
+            screen.start_script(inputs, &label, Owner::Guest(who.to_owned()))
+        })
+    }
+
+    /// Goes on with the script of a guest until that time. Gives what it answers when it is over.
+    pub fn go_on_for_guest(
+        &mut self,
+        guest: &mut Guest,
+        until: Instant,
+    ) -> Option<Result<Loose, Refusal>> {
+        self.lend(guest, |screen, guest| {
+            let (before, done) = screen.go_on_with_script(until)?;
+            screen.steps_since(before, guest);
+            guest.changed |= done.is_ok();
+            Some(done)
+        })
+    }
+
+    fn free_for_guest(&self) -> Result<(), Refusal> {
+        match self.is_busy() {
+            false => Ok(()),
+            true if self.working().is_some() => Err(not_now("a script works on the level now")),
+            true => Err(not_now(
+                "the person at the window is in the middle of a step",
+            )),
+        }
+    }
+
+    /// Notes the steps that something has made for a guest.
+    fn steps_since(&mut self, before: u64, guest: &mut Guest) {
+        let last = self.session.editor.last_step();
+        if last != before {
+            guest.steps.insert(last);
+        }
+        guest.file_steps.extend(self.beside.made_steps.drain(..));
+    }
+
+    /// Does something for a guest with what it has chosen. What the person has chosen, and where
+    /// their camera is, stays as it is.
+    fn lend<R>(&mut self, guest: &mut Guest, work: impl FnOnce(&mut Self, &mut Guest) -> R) -> R {
         if guest.readings != self.readings {
             guest.steps.clear();
             guest.undone.clear();
@@ -112,22 +179,7 @@ impl LevelScreen {
         // Nobody can tell the guest to try again when a model is read.
         self.session.set_patient(true);
         self.guest = true;
-        let label = format!("{} ({who})", desc.title);
-        let done = match desc.name.as_str() {
-            "level.undo" | "level.redo" => self.steps_of_guest(guest, desc, inputs),
-            "panel.run" if way(inputs).is_some() => self.file_step_of_guest(guest, inputs),
-            _ => {
-                let before = self.session.editor.last_step();
-                let done = self.run_command(name, inputs, Step::once(&label));
-                let last = self.session.editor.last_step();
-                if last != before && desc.effect == Effect::Changes {
-                    guest.steps.insert(last);
-                }
-                guest.file_steps.extend(self.beside.made_steps.drain(..));
-                done
-            }
-        };
-        guest.changed |= done.is_ok() && matches!(desc.effect, Effect::Changes | Effect::Files);
+        let done = work(self, guest);
         self.guest = false;
         self.session.set_patient(false);
         let editor = &mut self.session.editor;

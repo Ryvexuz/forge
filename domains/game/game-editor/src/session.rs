@@ -298,6 +298,15 @@ impl Session {
         self.files.loading()
     }
 
+    /// Begins to read a model of the project that is not in the level yet, so that nobody has to
+    /// wait for it later. [`Self::loading`] counts it.
+    pub fn expect(&mut self, path: &str) {
+        let there = |path| resolve_under_root(&self.root, "level", path).is_ok_and(|p| p.is_file());
+        if kind_of(path) == Some(AssetKind::Model) && there(path) {
+            self.files.expect(path);
+        }
+    }
+
     /// What clicks test against.
     pub fn shapes(&self) -> &ModelShapes {
         &self.shapes
