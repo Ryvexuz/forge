@@ -816,10 +816,9 @@ fn interrupted_stream_never_replaces_the_last_verified_blob() {
                 self.started = true;
                 return Ok(4);
             }
-            assert!(matches!(
-                self.reader.get_bytes(self.key),
-                Err(AssetDbError::LockContention { .. })
-            ));
+            // Until it is complete others get what was there before.
+            let bytes = self.reader.get_bytes(self.key).unwrap();
+            assert_eq!(bytes.unwrap(), b"last complete");
             Err(std::io::Error::other("source interrupted"))
         }
     }
@@ -851,6 +850,73 @@ fn interrupted_stream_never_replaces_the_last_verified_blob() {
     );
     assert!(!dir.path().join("journal.wal").exists());
     assert_eq!(fs::read_dir(dir.path().join("blobs")).unwrap().count(), 1);
+}
+
+/// Gives the first half, and the second once everybody else is done.
+struct Halves<'a> {
+    left: usize,
+    half: usize,
+    between: &'a mut dyn FnMut(),
+}
+
+impl Read for Halves<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == self.half {
+            (self.between)();
+        }
+        let next = if self.left > self.half {
+            self.left - self.half
+        } else {
+            self.left
+        };
+        let n = next.min(buf.len());
+        buf[..n].fill(7);
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn others_use_the_cache_while_something_large_is_written() {
+    let dir = TempDir::new("derived_while_written");
+    let source = sha256_hex(b"source");
+    let key = |name: &[u8]| DerivedKey::from_params(&source, "bake", name).unwrap();
+    let made = || ProvenanceRecord::new("tool", "1", "bake", vec![source.clone()], BTreeMap::new());
+    let mut writer = DerivedCache::open_with_policy(dir.path(), LockPolicy::try_once()).unwrap();
+    writer.put(key(b"old"), b"old", made()).unwrap();
+    let blobs = dir.path().join("blobs");
+    fs::write(blobs.join(".tmp.derived.from-a-crash"), b"half").unwrap();
+
+    const LARGE: usize = 1 << 20;
+    let mut others = || {
+        // Nobody waits, and those who clean up leave alone what is being written.
+        let policy = LockPolicy::try_once();
+        let mut other = DerivedCache::open_with_policy(dir.path(), policy).unwrap();
+        assert_eq!(other.get_bytes(&key(b"old")).unwrap().unwrap(), b"old");
+        other.put(key(b"new"), b"new", made()).unwrap();
+        assert_eq!(other.gc_unreferenced_blobs().unwrap().removed_blobs, 0);
+        let names = fs::read_dir(&blobs).unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let staged: Vec<String> = names.filter(|name| name.starts_with(".tmp.")).collect();
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        assert!(!staged[0].contains("crash"));
+    };
+    let mut halves = Halves {
+        left: LARGE,
+        half: LARGE / 2,
+        between: &mut others,
+    };
+    writer
+        .put_streaming(key(b"large"), &mut halves, made())
+        .unwrap();
+
+    let mut after = DerivedCache::open(dir.path()).unwrap();
+    assert_eq!(after.entries().count(), 3);
+    assert_eq!(
+        after.get_bytes(&key(b"large")).unwrap().unwrap(),
+        vec![7; LARGE]
+    );
+    assert_eq!(after.get_bytes(&key(b"new")).unwrap().unwrap(), b"new");
 }
 
 #[test]

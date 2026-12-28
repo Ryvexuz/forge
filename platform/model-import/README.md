@@ -35,6 +35,11 @@ look towards -Z like those of the engine. Where the joints of their left and rig
 the names have to tell the sides: `LeftArm`, `arm_l`, `Bip01 L UpperArm` and the like. Without such names a figure
 stays as it was made, and so does everything without joints.
 
+Figures of glTF files are turned in the same way when they come into a project (`turned`), together with their
+movements. A `.gltf` that was turned becomes one `.glb` with its buffers and pictures inside; those that look the
+right way already, and everything else, stay the files they were. In a folder that comes in, the buffers and pictures
+beside such a `.gltf` come along, as other models may use them.
+
 ## When the original changes
 
 Studio remembers where a file came from. When it is different there, its details say so, and **Bring In Again** puts

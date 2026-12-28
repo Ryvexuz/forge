@@ -157,13 +157,20 @@ terrain
   plant birch model birch every 10 size 0.7 1.25 slope 0 34 groups 45 0.6 sink 0.1 color 0.72 0.76 0.6 varied 0.15 sway 1.2 reach 900 solid 0.2 5
   plant pine model pine on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 color 0.62 0.56 0.56 varied 0.2 sway 0.8 reach 900 solid 0.24 6
   plant bush model bush on Turf every 5 size 0.7 1.5 slope 0 35 groups 14 0.6 sink 0.05 color 0.72 0.76 0.6 varied 0.25 sway 0.8 reach 200
-  plant fern model fern on Litter every 1.5 size 0.7 1.3 slope 0 40 groups 9 0.55 leans 0.7 varied 0.25 sway 0.6 reach 70 no-shadows
+  plant fern model fern_wide on Litter every 2 size 0.7 1.4 slope 0 40 groups 9 0.5 leans 0.7 varied 0.25 sway 0.5 reach 90
+  plant fern_low model fern_low on Litter every 1.6 size 0.6 1.2 slope 0 40 groups 7 0.6 leans 0.8 varied 0.25 sway 0.4 reach 60
+  plant nettles model nettles on Turf every 4 size 0.8 1.5 slope 0 34 groups 10 0.75 leans 0.3 varied 0.2 sway 0.7 reach 90
   plant flower model flower on Turf every 0.7 size 0.8 1.4 slope 0 30 groups 6 0.65 leans 0.3 varied 0.1 sway 0.6 reach 45 no-shadows
-  plant boulder model boulder every 24 size 0.35 2 slope 0 50 leans 0.8 sink 0.2 varied 0.2 reach 300 solid 0.7 0.9
-  plant pebble model boulder on Litter every 1.7 size 0.03 0.16 slope 0 50 groups 7 0.5 leans 0.8 sink 0.2 color 0.8 0.78 0.72 varied 0.3 reach 40
-  plant sapling model pine on Litter every 5 size 0.05 0.16 slope 0 38 groups 12 0.6 sink 0.12 color 0.72 0.7 0.6 varied 0.2 sway 0.5 reach 90
+  plant stone_low model stone_low every 27 size 0.35 1.3 slope 0 50 leans 0.8 varied 0.2 reach 400 solid 0.8 0.7
+  plant stone_high model stone_high every 34 size 0.3 1.2 slope 0 50 leans 0.6 varied 0.2 reach 400 solid 0.8 1
+  plant stone_small model stone_small every 11 size 0.4 1.5 slope 0 50 groups 18 0.4 leans 0.8 varied 0.2 reach 120
+  plant pebble model stone_small on Litter every 1.7 size 0.07 0.28 slope 0 50 groups 7 0.5 leans 0.8 varied 0.3 reach 40
+  plant fir_young model fir_young on Litter every 4.5 size 0.5 2 slope 0 38 groups 12 0.55 varied 0.2 sway 0.4 reach 160
+  plant stump model stump on Litter every 19 size 0.7 1.2 slope 0 32 leans 0.8 varied 0.2 reach 200 solid 0.4 0.4
+  plant trunk model trunk on Litter every 21 size 0.9 2.2 slope 0 28 leans 1 varied 0.25 reach 200
+  plant roots model roots on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
   plant litter model litter on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
-  plant branch model branch on Litter every 7 size 0.4 1.2 slope 0 35 leans 1 varied 0.3 reach 70
+  plant twigs model twigs on Litter every 3.2 size 0.5 1.1 slope 0 38 leans 1 varied 0.3 reach 60
   plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
   mix 257 257
   mix-row 0 00ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff001ce3002ed10043bc0056a900669900639c0043bc001ae50000ff0000ff0000ff0000ff0000ff0000ff0000ff004bb4009f6000ca3500b44b0076890033cc0010ef001ce3002ed10041be0052ad006a9500be4100ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000e61900d32c00d82700f90600ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ea1500b04f005ea10005fa0000ff000113eb0000ff011ee00ef10032cd00689700b24d00f70800ff0000ff0000d52a0086790053ac005ca3008c7300c73800f30c00fa0500e81700ce3100b74800ae5100ba4500d22d00ea1500f60900ff0000ff0000ff0000ff0000ff0000ff0000db2400a758009b6400976800916e00906f00966900c63900ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000fb0400c73800926d005ca3000ef10000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff00
@@ -428,14 +435,6 @@ asset birch model "models/birch.glb"
   sha256 e2a3d3b6ba62e5c9883190c063ee6805735a7e20538c4d7fcaecda4cc39bc3fe
   bytes 2474892
 
-asset boulder model "models/boulder.glb"
-  sha256 51589bec8247dd6b91c75d1237105f78d0e0c88b511ad92960f4ed1e6f68f015
-  bytes 1068316
-
-asset branch model "models/branch.glb"
-  sha256 7704635a5661769bb63aa8eeafa490f1a61a970c51b2c14f19cb17856ffe9d2f
-  bytes 1000168
-
 asset bush model "models/bush.glb"
   sha256 2f43c348bf35267ee18b1c4586feb2730c608b8bc83e7bd3b247448578ac403e
   bytes 1538900
@@ -448,9 +447,17 @@ asset earth_texture texture "textures/earth.jpg"
   sha256 9696cd6e8b71f4dcd7bb9ab32b6003ca27940f5d66c301360fe92974fee6bb6d
   bytes 419984
 
-asset fern model "models/fern.glb"
-  sha256 e1f863de0d75325183bebcbd1a50f2e9b0f11dd7ff6f47e31dfb4c2448e03834
-  bytes 253012
+asset fern_low model "models/fern_low.glb"
+  sha256 1e7eafba98aa3f5709bcc853085eb43d32bf5d7eb1c98b1d02654238e87116ab
+  bytes 1075248
+
+asset fern_wide model "models/fern_wide.glb"
+  sha256 2ea7bfe47dce2a511285d6006c063b6e27c17ea9d03811ddc3a253bf7b05065a
+  bytes 1077536
+
+asset fir_young model "models/fir_young.glb"
+  sha256 737a83a0fd5d5b971b94ce16a940df3ae4a2bbf013e91eca8fde7431ad7d8e9e
+  bytes 6545316
 
 asset flower model "models/flower.glb"
   sha256 167d40fc52a6222a44bfc79e4a3650bc769436dadab19d52f1e3ed3b068e63d8
@@ -472,6 +479,10 @@ asset mushroom model "models/mushroom.glb"
   sha256 b7669cf66b0fbf3fb9313812f3d8cb358870c947610efe17e23ef0ba5f50c091
   bytes 13256
 
+asset nettles model "models/nettles.glb"
+  sha256 a8c4873400a03b7cab2438213723791cb0db049832185b8825908f602846fed3
+  bytes 1998692
+
 asset oak model "models/oak.glb"
   sha256 67b263806c23dcc1fa6e296357479bd424be4213842af437d5ea3eadd3fb53d8
   bytes 2593940
@@ -480,6 +491,30 @@ asset pine model "models/pine.glb"
   sha256 3427351f4c28c0404553601b245734c79143c3b6187a3bc9ed736fea325c504f
   bytes 2146060
 
+asset roots model "models/roots.glb"
+  sha256 c8aeb8fa0e09902a379ce94084ba16c082148503ebbe80f6318dabb348adbb3d
+  bytes 2090556
+
+asset stone_high model "models/stone_high.glb"
+  sha256 9b359902f2b9f4cb88fac6dbc8f6dba4bf1cdd7279411af11456d10b31f45eaf
+  bytes 626072
+
+asset stone_low model "models/stone_low.glb"
+  sha256 c819d6bd14d07f4615a8fee71dd4d7825bf2f76a882d485e43a21af5ab5b7446
+  bytes 5110248
+
+asset stone_small model "models/stone_small.glb"
+  sha256 d87a8e881136d7a2030813e6ec8386b352e9d0edde840c544ac0c062d9a6cad4
+  bytes 715400
+
+asset stump model "models/stump.glb"
+  sha256 4031e72755570840d3bb50f547d60399370cacc6c5533646eaee319de86f7d8c
+  bytes 1551440
+
+asset trunk model "models/trunk.glb"
+  sha256 b449fd2a4534ad18e347825aad3a8da24752aa35fe307d0a428be6c6cdc8520a
+  bytes 2162760
+
 asset turf_normal_texture texture "textures/turf_normal.jpg"
   sha256 3283ddd3cc11a5f7f5371b6d95df5da57fbb1f44617447d092feea9fe9877904
   bytes 573991
@@ -487,6 +522,10 @@ asset turf_normal_texture texture "textures/turf_normal.jpg"
 asset turf_texture texture "textures/turf.jpg"
   sha256 0c5f233ef1763e21aded56a779bcd185ee3480e8886aa6d3cff57e5cffc58251
   bytes 518619
+
+asset twigs model "models/twigs.glb"
+  sha256 0a836f6abef1d27ea6403e73ca67292559dfc677a106bcaa926f77089dc6b5db
+  bytes 1219200
 
 asset walker_script script "scripts/walker.luau"
   sha256 31bc262cf9caab3fcd180747bdeaa79e6dae2fabb017f077005104d58aedb571

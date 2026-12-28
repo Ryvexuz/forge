@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grows the trees, bushes, ferns and stones of this example from numbers, and lays the leaves, bark and stone in
+"""Grows the trees, bushes and flowers of this example from numbers, and lays the leaves and bark in
 `scans/` on them. Every plant has its foot at the origin and +Y up. Needs numpy and Pillow.
 """
 
@@ -192,35 +192,6 @@ def needles(seed, width=1024):
         twigs.lay(rng.integers(99), (width * t, middle), turn, length, shade, rng.normal(0, 0.2, 2))
     twigs.lay(2, (width * 0.68, middle), np.pi, width * 0.31, 1.05, (0, 0))
     return twigs.done()
-
-
-def frond(seed, size=512):
-    """A leaf of a fern from the bottom to the top: feathers of feathers."""
-    rng = np.random.default_rng(seed)
-    big = size * 2
-    image = Image.new("RGBA", (big // 2, big))
-    draw = ImageDraw.Draw(image)
-    middle = big / 4
-    pairs = 24
-    for i in range(pairs):
-        t = (i + 0.5) / pairs
-        reach = big * 0.235 * np.sin(np.pi * min(t * 0.78 + 0.22, 1.0)) ** 0.8
-        for side in (-1, 1):
-            foot = np.array([middle, big * (0.98 - 0.94 * t)])
-            angle = -np.pi / 2 + side * (1.3 - 0.4 * t) + rng.normal(0, 0.03)
-            way = np.array([np.cos(angle), np.sin(angle)])
-            shade = rng.uniform(0.75, 1.05)
-            draw.line([tuple(foot), tuple(foot + way * reach)], fill=(92, 112, 48, 255), width=max(2, big // 340))
-            count = max(3, round(reach / (big * 0.017)))
-            for k in range(count):
-                s = (k + 0.5) / count
-                length = big * 0.026 * (1.05 - s) ** 0.6 * (0.55 + 0.45 * reach / (big * 0.235))
-                color = tuple(int(c * shade * rng.uniform(0.9, 1.1)) for c in (84, 128, 48))
-                for up in (-1, 1):
-                    leaf = leaf_shape(foot + way * reach * s, angle + up * 1.15, length, big * 0.0125)
-                    draw.polygon(leaf, fill=(*color, 255))
-    draw.line([(middle, big), (middle, big * 0.05)], fill=(110, 112, 56, 255), width=big // 150)
-    return spread(image.resize((size // 2, size), Image.LANCZOS))
 
 
 def dead_leaves(names, size=512):
@@ -556,22 +527,6 @@ def bush(seed, tall):
     return plant
 
 
-def fern(seed):
-    rng = np.random.default_rng(seed)
-    plant = Plant()
-    green = plant.look("frond", frond(seed), cut=True, rough=0.7, through=0.45)
-    for i in range(11):
-        angle = i * 2 * np.pi / 11 + rng.normal(0, 0.15)
-        rise = rng.uniform(0.9, 1.7)
-        ahead = unit([np.cos(angle), rise, np.sin(angle)])
-        side = unit(np.cross(ahead, UP))
-        length = rng.uniform(0.6, 0.85)
-        normals = lambda p: unit(np.asarray(p) * [1, 0, 1] + UP * 0.7)
-        shade = lambda p: np.clip(0.45 + np.linalg.norm(p) * 0.75, 0.4, 1)
-        plant.card(green, np.zeros(3), ahead, side, length, length * 0.5, normals, shade, 5, rng.uniform(0.5, 0.75))
-    return plant
-
-
 def flower(seed):
     rng = np.random.default_rng(seed)
     plant = Plant()
@@ -587,43 +542,6 @@ def flower(seed):
         side, other = across(way)
         size = rng.uniform(0.055, 0.075)
         plant.card(petals, tip - other * size / 2, other, side, size, size, lambda p: way, lambda p: 1.0)
-    return plant
-
-
-def boulder(seed, detail=16):
-    rng = np.random.default_rng(seed)
-    plant = Plant()
-    look = plant.look("stone", *scan("stone"), rough=0.92)
-    cuts = [(unit(rng.normal(0, 1, 3)), rng.uniform(0.62, 0.95)) for _ in range(14)]
-    for axis in range(3):
-        for sign in (-1, 1):
-            u, v = (axis + 1) % 3, (axis + 2) % 3
-            at, uv = [], []
-            for a in np.linspace(-1, 1, detail + 1):
-                for b in np.linspace(-1, 1, detail + 1):
-                    p = np.zeros(3)
-                    p[axis], p[u], p[v] = sign, np.tan(a * np.pi / 4), np.tan(b * np.pi / 4)
-                    way = unit(p)
-                    # A ball that has been cut flat many times.
-                    far = min([1.0] + [reach / max(np.dot(way, n), 1e-6) for n, reach in cuts if np.dot(way, n) > 0])
-                    far *= 1 + 0.02 * np.sin(way @ [9, 7, 11] + seed) + 0.012 * np.sin(way @ [-23, 31, 17])
-                    at.append(way * far * [1, 0.7, 0.85] + UP * 0.35)
-                    uv.append((a, b))
-            at = np.array(at)
-            index = []
-            for i in range(detail):
-                for k in range(detail):
-                    q = i * (detail + 1) + k
-                    index += [q, q + detail + 1, q + 1, q + 1, q + detail + 1, q + detail + 2]
-            index = np.array(index).reshape(-1, 3)
-            index = index if sign > 0 else index[:, ::-1]
-            normal = np.zeros_like(at)
-            faces = np.cross(at[index[:, 1]] - at[index[:, 0]], at[index[:, 2]] - at[index[:, 0]])
-            for k in range(3):
-                np.add.at(normal, index[:, k], faces)
-            normal /= np.linalg.norm(normal, axis=1, keepdims=True)
-            shade = np.clip(0.6 + at[:, 1] * 0.5, 0.55, 1)
-            plant.add(look, at, normal, uv, shade, index.ravel())
     return plant
 
 
@@ -681,15 +599,6 @@ def litter(seed):
     return plant
 
 
-def branch(seed):
-    """A limb that a storm has broken off."""
-    rng = np.random.default_rng(seed)
-    plant = Plant()
-    wood = plant.look("bark", *scan("oak_bark"), tint=(0.85, 0.8, 0.72))
-    twig(plant, wood, rng, np.array([-1.0, 0.03, 0]), np.array([1.0, 0, 0]), 2.1, 0.042)
-    return plant
-
-
 def main():
     folder = HERE / "models"
     folder.mkdir(exist_ok=True)
@@ -698,11 +607,8 @@ def main():
         birch=broadleaf(8, 11.0, "birch", 0.13, 60, 0.62),
         pine=pine(4, 15.0),
         bush=bush(6, 1.3),
-        fern=fern(2),
         flower=flower(9),
-        boulder=boulder(12),
         litter=litter(5),
-        branch=branch(7),
     )
     for name, plant in grown.items():
         path = folder / f"{name}.glb"

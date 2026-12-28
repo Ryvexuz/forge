@@ -6,10 +6,17 @@ use std::collections::{HashMap, HashSet};
 
 use ufbx::{CoordinateAxes, CoordinateAxis as Axis, Scene};
 
+/// Where a figure looks that does not look towards -Z.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ahead {
+    PlusZ,
+    PlusX,
+    MinusX,
+}
+
 /// The axes that make the figure in `scene` look towards -Z, as those of the engine do. `None` if it does so
 /// already, or if there are no joints that say which side they are on.
 pub fn axes(scene: &Scene) -> Option<CoordinateAxes> {
-    let mut sides: HashMap<Vec<String>, [Option<[f64; 2]>; 2]> = HashMap::new();
     // Some files do not mark their joints, and only surfaces that hang on them show what they are.
     let held = scene.skin_clusters.iter();
     let held: HashSet<u32> = held
@@ -19,35 +26,50 @@ pub fn axes(scene: &Scene) -> Option<CoordinateAxes> {
         let is_held = held.contains(&node.element.typed_id);
         is_held || node.bone.is_some()
     });
-    for node in joints {
-        if let Some((side, rest)) = side(&node.element.name) {
-            let at = &node.node_to_world;
-            sides.entry(rest).or_default()[side].get_or_insert([at.m03, at.m23]);
-        }
-    }
-    let (mut x, mut z) = (0.0, 0.0);
-    for pair in sides.values() {
-        if let [Some(left), Some(right)] = pair {
-            // With Y up, what is ahead of somebody lies a quarter turn from their left.
-            x -= left[1] - right[1];
-            z += left[0] - right[0];
-        }
-    }
-    // Hands that are one above the other say nothing.
-    if x.hypot(z) < 1e-3 {
-        return None;
-    }
-    let (right, front) = match x.abs() > z.abs() {
-        true if x > 0.0 => (Axis::NegativeZ, Axis::PositiveX),
-        true => (Axis::PositiveZ, Axis::NegativeX),
-        false if z > 0.0 => (Axis::NegativeX, Axis::NegativeZ),
-        false => return None,
+    let joints = joints.map(|node| {
+        let at = &node.node_to_world;
+        (&*node.element.name, [at.m03, at.m23])
+    });
+    let (right, front) = match ahead(joints, 1)? {
+        Ahead::PlusX => (Axis::NegativeZ, Axis::PositiveX),
+        Ahead::MinusX => (Axis::PositiveZ, Axis::NegativeX),
+        Ahead::PlusZ => (Axis::NegativeX, Axis::NegativeZ),
     };
     Some(CoordinateAxes {
         right,
         up: Axis::PositiveY,
         front,
     })
+}
+
+/// Where a figure looks, by the names of its joints and their places along X and Z. `None` for -Z, and if fewer
+/// than `least` pairs of joints say it.
+pub fn ahead<'a>(joints: impl Iterator<Item = (&'a str, [f64; 2])>, least: usize) -> Option<Ahead> {
+    let mut sides: HashMap<Vec<String>, [Option<[f64; 2]>; 2]> = HashMap::new();
+    for (name, at) in joints {
+        if let Some((side, rest)) = side(name) {
+            sides.entry(rest).or_default()[side].get_or_insert(at);
+        }
+    }
+    let (mut x, mut z, mut pairs) = (0.0, 0.0, 0);
+    for pair in sides.values() {
+        if let [Some(left), Some(right)] = pair {
+            // With Y up, what is ahead of somebody lies a quarter turn from their left.
+            x -= left[1] - right[1];
+            z += left[0] - right[0];
+            pairs += 1;
+        }
+    }
+    // Hands that are one above the other say nothing.
+    if pairs < least || x.hypot(z) < 1e-3 {
+        return None;
+    }
+    match x.abs() > z.abs() {
+        true if x > 0.0 => Some(Ahead::PlusX),
+        true => Some(Ahead::MinusX),
+        false if z > 0.0 => Some(Ahead::PlusZ),
+        false => None,
+    }
 }
 
 /// 0 for a name of the left side and 1 for the right one, with what is left of the name.

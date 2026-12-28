@@ -2,8 +2,10 @@
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, RgbImage};
-use model_import::{Converted, Options, convert, reads};
-use scene::gltf::{GlbAlphaMode, GlbDocument, GlbTrackValues, import_glb};
+use model_import::{Converted, Options, convert, one_file, reads, turned};
+use scene::gltf::{
+    GlbAlphaMode, GlbDocument, GlbInterpolation, GlbTrackValues, import_glb, import_gltf_file,
+};
 
 type Rows = [[f64; 4]; 4];
 
@@ -81,10 +83,15 @@ fn corners(document: &GlbDocument, clip: Option<usize>) -> Vec<[f64; 3]> {
         .flat_map(|clip| &document.animations[*clip].tracks)
     {
         let place = &mut places[track.node];
+        // The last key; that of a cubic movement has a slope behind it.
+        let back = match track.interpolation {
+            GlbInterpolation::CubicSpline => 2,
+            _ => 1,
+        };
         match &track.values {
-            GlbTrackValues::Translation(v) => place.translation = *v.last().unwrap(),
-            GlbTrackValues::Rotation(v) => place.rotation = *v.last().unwrap(),
-            GlbTrackValues::Scale(v) => place.scale = *v.last().unwrap(),
+            GlbTrackValues::Translation(v) => place.translation = v[v.len() - back],
+            GlbTrackValues::Rotation(v) => place.rotation = v[v.len() - back],
+            GlbTrackValues::Scale(v) => place.scale = v[v.len() - back],
             GlbTrackValues::MorphWeights(v) => {
                 weights[track.node] = Some(v[v.len() - v.len() / track.times.len()..].to_vec());
             }
@@ -406,4 +413,186 @@ fn what_is_no_model_is_refused_in_words() {
         }
     }
     assert!(refused > 10, "{refused}");
+}
+
+/// Somebody with two arms, held by a skeleton that walks and turns, beside a post that a matrix puts there. The
+/// left arm is at `left`, seen from the hips.
+fn somebody(left: [f32; 2]) -> (String, Vec<u8>) {
+    let mut bin: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut add = |bytes: Vec<u8>| {
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        views.push(format!(
+            r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#,
+            bin.len(),
+            bytes.len()
+        ));
+        bin.extend(bytes);
+    };
+    let floats = |all: &[f32]| {
+        all.iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let [x, z] = left;
+    add(floats(&[
+        0.0, 1.0, 0.0, x, 1.5, z, -x, 1.5, -z, 0.1, 2.0, 0.3,
+    ]));
+    add(vec![0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    add(floats(&[1.0, 0.0, 0.0, 0.0].repeat(4)));
+    add([0_u16, 1, 2, 0, 1, 3]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect());
+    // By column, from the world to each joint.
+    let back = |x: f32, y: f32, z: f32| {
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -x, -y, -z, 1.0,
+        ]
+    };
+    add(floats(
+        &[back(0.0, 1.0, 0.0), back(x, 1.5, z), back(-x, 1.5, -z)].concat(),
+    ));
+    add(floats(&[0.0, 1.0]));
+    add(floats(&[0.0, 1.0, 0.0, 0.7, 1.1, 2.0]));
+    // Each key has two slopes beside it.
+    let still = [0.0; 4];
+    let turns = [
+        still,
+        [0.0, 0.0, 0.0, 1.0],
+        still,
+        still,
+        [0.36, 0.48, 0.0, 0.8],
+        still,
+    ];
+    add(floats(turns.as_flattened()));
+    let views = views.join(",");
+    let text = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,3,4]}}],
+        "buffers":[{{"uri":"some%20body.bin","byteLength":{}}}],"bufferViews":[{views}],
+        "accessors":[
+            {{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},
+            {{"bufferView":1,"componentType":5121,"count":4,"type":"VEC4"}},
+            {{"bufferView":2,"componentType":5126,"count":4,"type":"VEC4"}},
+            {{"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"}},
+            {{"bufferView":4,"componentType":5126,"count":3,"type":"MAT4"}},
+            {{"bufferView":5,"componentType":5126,"count":2,"type":"SCALAR"}},
+            {{"bufferView":6,"componentType":5126,"count":2,"type":"VEC3"}},
+            {{"bufferView":7,"componentType":5126,"count":6,"type":"VEC4"}}],
+        "images":[{{"uri":"skin.png"}}],"textures":[{{"source":0}}],
+        "materials":[{{"name":"skin","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},
+            "extensions":{{"KHR_materials_sheen":{{"sheenRoughnessFactor":0.5}}}}}}],
+        "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}},"indices":3,"material":0}}]}},
+            {{"primitives":[{{"attributes":{{"POSITION":0}},"indices":3}}]}}],
+        "skins":[{{"joints":[0,1,2],"inverseBindMatrices":4}}],
+        "nodes":[{{"name":"Hips","translation":[0,1,0],"children":[1,2]}},
+            {{"name":"LeftArm","translation":[{x:?},0.5,{z:?}]}},
+            {{"name":"RightArm","translation":[{:?},0.5,{:?}]}},
+            {{"mesh":0,"skin":0}},
+            {{"mesh":1,"matrix":[0,0,-2,0,0,1,0,0,1,0,0,0,3,0,1,1]}}],
+        "animations":[{{"name":"walk","samplers":[{{"input":5,"output":6}},
+            {{"input":5,"output":7,"interpolation":"CUBICSPLINE"}}],
+            "channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}},
+            {{"sampler":1,"target":{{"node":0,"path":"rotation"}}}},
+            {{"sampler":0,"target":{{"node":1,"path":"translation"}}}}]}}]}}"#,
+        bin.len(),
+        -x,
+        -z
+    );
+    (text, bin)
+}
+
+#[test]
+fn gltf_figures_are_turned_with_their_movements() {
+    let folder = Folder::new("turned");
+    let picture = bytes_of(&paint([200, 90, 40]), image::ImageFormat::Png);
+    folder.put("skin.png", &picture);
+    let read = |name: &str| std::fs::read(folder.0.join(name)).map_err(|it| it.to_string());
+    // Where the left arm is, and what turns it to -X.
+    for (left, turn) in [
+        ([0.6, 0.0], Some([[-1.0, 0.0], [0.0, -1.0]])),
+        ([0.0, -0.6], Some([[0.0, 1.0], [-1.0, 0.0]])),
+        ([0.0, 0.6], Some([[0.0, -1.0], [1.0, 0.0]])),
+        ([-0.6, 0.0], None),
+    ] {
+        let (text, bin) = somebody(left);
+        folder.put("some body.bin", &bin);
+        let file = folder.put("figure.gltf", &text);
+        let before = import_gltf_file(text.as_bytes(), read).unwrap();
+        let glb = turned(&file).unwrap();
+        assert_eq!(glb.is_some(), turn.is_some());
+        let one = one_file(&file).unwrap();
+        assert_eq!(glb.unwrap_or_else(|| one.clone()), one);
+        let after = import_glb(&one).expect("the game reads it");
+        let [[a, b], [c, d]] = turn.unwrap_or([[1.0, 0.0], [0.0, 1.0]]);
+        for clip in [None, Some(0)] {
+            let wanted: Vec<[f64; 3]> = corners(&before, clip)
+                .iter()
+                .map(|[x, y, z]| [a * x + b * z, *y, c * x + d * z])
+                .collect();
+            let found = corners(&after, clip);
+            assert_eq!(found.len(), wanted.len());
+            for (found, wanted) in found.iter().zip(&wanted) {
+                let off = (0..3).map(|k| (found[k] - wanted[k]).abs());
+                assert!(
+                    off.fold(0.0, f64::max) < 1e-5,
+                    "{left:?} {clip:?}: {found:?} {wanted:?}"
+                );
+            }
+        }
+        // The rest is what it was, and all of it in one file.
+        assert_eq!(after.materials, before.materials);
+        assert_eq!(**after.images[0].data.read().unwrap(), picture);
+        assert_eq!(after.images[0].name.as_deref(), Some("skin"));
+        let paths = |document: &GlbDocument| {
+            let tracks = document.animations[0].tracks.iter();
+            tracks
+                .map(|it| (it.node, it.interpolation, it.times.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&after), paths(&before));
+        // Once is enough, and a GLB is turned like the other.
+        let glb = folder.put("figure.glb", &one);
+        assert!(turned(&glb).unwrap().is_none());
+    }
+}
+
+#[test]
+fn what_is_no_figure_stays_as_it_is() {
+    let folder = Folder::new("doors");
+    let (text, bin) = somebody([0.6, 0.0]);
+    folder.put("some body.bin", bin);
+    folder.put(
+        "skin.png",
+        bytes_of(&paint([1, 2, 3]), image::ImageFormat::Png),
+    );
+    // Two doors that open: things with sides, but no skeleton holds a surface.
+    let text = text.replace(
+        r#""skins":[{"joints":[0,1,2],"inverseBindMatrices":4}],"#,
+        "",
+    );
+    let doors = text.replace(r#","skin":0"#, "").replace("Arm", "Door");
+    assert!(turned(&folder.put("house.gltf", doors)).unwrap().is_none());
+    // Views that are packed stay packed.
+    let sample =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/scene/tests/fixtures/gltf/meshopt");
+    let packed = std::fs::read_to_string(sample.join("MeshoptCubeTest.gltf")).unwrap();
+    for name in ["MeshoptCubeTest.bin", "MeshoptCubeTestFallback.bin"] {
+        folder.put(name, std::fs::read(sample.join(name)).unwrap());
+    }
+    for name in ["row", "col"] {
+        for i in 0..5 {
+            folder.put(&format!("{name}{i}.png"), [0x89, b'P', b'N', b'G']);
+        }
+    }
+    let read = |name: &str| std::fs::read(folder.0.join(name)).map_err(|it| it.to_string());
+    for text in [
+        packed.clone(),
+        packed.replace(r#""uri": "MeshoptCubeTestFallback.bin","#, ""),
+    ] {
+        let before = import_gltf_file(text.as_bytes(), read).unwrap();
+        let after = import_glb(&one_file(&folder.put("cubes.gltf", text)).unwrap()).unwrap();
+        assert!(after.meshes == before.meshes && after.nodes == before.nodes);
+        assert_eq!(after.animations, before.animations);
+    }
 }

@@ -19,8 +19,14 @@ one is drawn for depth and shadows, so that a surface never shades itself.
   as far as the shape changes.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
+- No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
+  pixel, but the tree would be bare without all of them. Parts that are mostly such small pieces keep all of their
+  triangles, which `Model::lighter` is for.
 - Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
-  the one before. Plants have [their own](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-the-ground).
+  the one before.
+- Copies of plants and stones (`Stand`) take them too, each by its own distance and size. Plants also have [versions with
+  fewer leaves](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-it) (`Model::lighter`): needles and leaves
+  are small pieces beside each other, which cannot be joined into larger ones without changing the plant.
 
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
@@ -852,6 +858,13 @@ The Bistro street at 1920 × 1080 with `high`, on a Radeon 740M:
 
 Pictures that stand alone, as in tests and in Studio, have all sizes. So have those of ground, decals, particles and
 materials of nodes, and those that are not compressed yet.
+
+### Packed models
+
+glTF files may have their vertices, triangles and movements packed with `EXT_meshopt_compression` or
+`KHR_meshopt_compression`, as `gltfpack` writes them, with all filters, and as small numbers with
+`KHR_mesh_quantization`. They are unpacked while the file is read, 350 MB a second on one core. `KHR_draco_mesh_compression` is
+not read, and a file that needs it says so.
 
 ### KTX2 files
 
