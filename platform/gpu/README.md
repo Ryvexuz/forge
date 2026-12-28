@@ -757,7 +757,7 @@ the horizon at sunset, where light that was scattered more than once counts as c
 of the method, and more steps do not change it. What the sun and the sky together give to the ground is within 2 % at
 noon, 10 % with the sun 2 degrees high, and up to 17 % too bright when it is 3 below the horizon.
 
-Four degrees below the horizon the sky is a thousandth as bright as at noon. `Post::adapt` finds what is as dark as that,
+With the sun three degrees below the horizon the ground has about a five hundredth of the light of noon. `Post::adapt` finds what is as dark as that,
 but goes no further than its `stops`: ten or so show an evening until the blue is gone.
 
 The tables are 192 × 160, 256 × 64 and 32 × 32 texels, and are only made again when the sun or the air changes.
