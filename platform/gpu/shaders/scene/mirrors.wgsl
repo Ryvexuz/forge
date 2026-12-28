@@ -145,7 +145,8 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
 // the back of what is drawn there, which looks different. The ray has to go away from the eye faster than
 // the surface does.
 fn rises(cell: vec2<i32>, level: i32, pace: vec3<f32>, here: f32) -> bool {
-    let along = round(normalize(pace.xy) * 1.5);
+    // To one of the eight cells around it. By 1.5, a ray straight up would look two cells far.
+    let along = round(normalize(pace.xy) * 1.49);
     let by = vec2<i32>(along);
     let next = textureLoad(nearest_stored, cell + by, level).r - here;
     let before = here - textureLoad(nearest_stored, cell - by, level).r;

@@ -15,6 +15,8 @@ use wgpu::util::{DeviceExt, TextureDataOrder};
 /// Levels of the cube that surfaces reflect. The last is what a fully rough one shows.
 const LEVELS: u32 = 6;
 const MATTE_SIDE: u32 = 32;
+/// The cells of a sky and the ways to its bright ones, as `sky_cells.wgsl` lays them out.
+const PARTS: (u32, u32) = (192, 32 + 6);
 /// Raised whenever the same picture would light the scene another way for a reason that the shader
 /// does not show, so that what was kept of it is made anew.
 const MADE: u32 = 1;
@@ -111,6 +113,8 @@ pub(super) struct Surroundings {
     pub mirror_view: wgpu::TextureView,
     pub matte_view: wgpu::TextureView,
     pub picture: wgpu::TextureView,
+    /// For the rays of probes, see `sky_cells.wgsl`. Empty for a painted sky.
+    pub parts: wgpu::TextureView,
 }
 
 /// Turns panoramas and the painted sky into [`Surroundings`].
@@ -121,6 +125,9 @@ pub(super) struct Blurrer {
     shrink: wgpu::ComputePipeline,
     blur: wgpu::ComputePipeline,
     soften: wgpu::ComputePipeline,
+    parts_layout: wgpu::BindGroupLayout,
+    average: wgpu::ComputePipeline,
+    parts: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
     clamped: wgpu::Sampler,
     globals: wgpu::Buffer,
@@ -139,6 +146,15 @@ fn whole(t: &wgpu::Texture, level: Option<u32>) -> wgpu::TextureView {
 
 impl Surroundings {
     fn new(device: &wgpu::Device, side: u32, picture: wgpu::TextureView) -> Self {
+        let parts = device.create_texture(&wgpu::TextureDescriptor {
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            ..texture(
+                "bright parts of the sky",
+                extent(PARTS.0, PARTS.1, 1),
+                wgpu::TextureFormat::Rgba32Float,
+                1,
+            )
+        });
         let cube = |label, side: u32, levels| {
             use wgpu::TextureUsages as Use;
             device.create_texture(&wgpu::TextureDescriptor {
@@ -156,6 +172,7 @@ impl Surroundings {
             mirror,
             matte,
             picture,
+            parts: parts.create_view(&Default::default()),
         }
     }
 }
@@ -173,11 +190,12 @@ fn upload_picture(ctx: &GpuContext, width: u32, height: u32, texels: &[u32]) -> 
 
 impl Blurrer {
     /// `globals` holds the colours of the painted sky.
-    pub(super) fn new(device: &wgpu::Device, source: &str, globals: wgpu::Buffer) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("surroundings"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+    pub(super) fn new(
+        device: &wgpu::Device,
+        source: &str,
+        parts: &str,
+        globals: wgpu::Buffer,
+    ) -> Self {
         use wgpu::TextureViewDimension::{Cube, D2, D2Array};
         let image = |view_dimension| wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -206,27 +224,52 @@ impl Blurrer {
         ];
         let layout =
             super::pipelines::layout(device, "surroundings", wgpu::ShaderStages::COMPUTE, &types);
-        let pipelines = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("surroundings"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipelines),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+        let made = |label, source: &str, layout: &wgpu::BindGroupLayout| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let pipelines = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            move |entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&pipelines),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            }
         };
+        let pipeline = made("surroundings", source, &layout);
+        let written = |format| wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: D2,
+        };
+        let types = [
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            image(Cube),
+            written(HDR),
+            image(D2),
+            written(wgpu::TextureFormat::Rgba32Float),
+        ];
+        let parts_layout =
+            super::pipelines::layout(device, "sky parts", wgpu::ShaderStages::COMPUTE, &types);
+        let look = made("sky parts", parts, &parts_layout);
         Self {
             unroll: pipeline("cs_unroll"),
             paint: pipeline("cs_paint"),
             shrink: pipeline("cs_shrink"),
             blur: pipeline("cs_blur"),
             soften: pipeline("cs_soften"),
+            average: look("cs_average"),
+            parts: look("cs_parts"),
+            parts_layout,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("panorama"),
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -259,6 +302,7 @@ impl Blurrer {
         let picture = picture_of(loader, sum, panorama);
         let out = Surroundings::new(&loader.context().device, side_for(width), picture);
         self.fill(loader.context(), &self.unroll, 256, None, &out);
+        self.find_parts(loader.context(), &out);
         out
     }
 
@@ -287,6 +331,7 @@ impl Blurrer {
             let picture = loader.picture_now(&picture);
             let out = Surroundings::new(&ctx.device, side_for(light.size.0), picture);
             light.put(ctx, &out);
+            self.find_parts(ctx, &out);
             return Ok(out);
         }
         let bytes = file.read().map_err(|e| format!("cannot be read: {e}"))?;
@@ -304,7 +349,49 @@ impl Blurrer {
                 }
             }
         }
+        self.find_parts(ctx, &out);
         Ok(out)
+    }
+
+    /// Finds what is bright in a photographed sky once its cubes are filled.
+    fn find_parts(&self, ctx: &GpuContext, out: &Surroundings) {
+        let device = &ctx.device;
+        let made = |width, height| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING,
+                    ..texture("cells of the sky", extent(width, height, 1), HDR, 1)
+                })
+                .create_view(&Default::default())
+        };
+        let (width, height) = (PARTS.0, PARTS.0 / 6);
+        let (averages, spare) = (made(width, height), made(1, 1));
+        let sky = whole(&out.mirror, Some(0));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (pipeline, into, from, groups) in [
+            (&self.average, &averages, &spare, (width / 8, height / 8)),
+            (&self.parts, &spare, &averages, (1, 1)),
+        ] {
+            use wgpu::BindingResource::{Sampler, TextureView};
+            let group = bind(
+                device,
+                "sky parts",
+                &self.parts_layout,
+                &[
+                    Sampler(&self.sampler),
+                    TextureView(&sky),
+                    TextureView(into),
+                    TextureView(from),
+                    TextureView(&out.parts),
+                ],
+            );
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        }
+        crate::submit(&ctx.queue, Some(encoder.finish()));
     }
 
     /// Takes the light of the sky that the globals describe. `clouds` are those of [`super::clouds::Clouds`].

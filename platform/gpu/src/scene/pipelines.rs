@@ -508,7 +508,7 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 48] = [
+pub(super) const SHADERS: [(&str, &str); 49] = [
     (
         "shutter",
         wgsl!(
@@ -860,6 +860,7 @@ pub(super) const SHADERS: [(&str, &str); 48] = [
             "surroundings.wgsl"
         ),
     ),
+    ("sky parts", wgsl!("sky_cells.wgsl", "sky_parts.wgsl")),
     (
         "trace",
         wgsl!(
@@ -873,6 +874,7 @@ pub(super) const SHADERS: [(&str, &str); 48] = [
             "light.wgsl",
             "mirrors.wgsl",
             "rays.wgsl",
+            "sky_cells.wgsl",
             "there_by_chance.wgsl",
             "trace.wgsl"
         ),
@@ -890,6 +892,7 @@ pub(super) const SHADERS: [(&str, &str); 48] = [
             "light.wgsl",
             "mirrors.wgsl",
             "rays.wgsl",
+            "sky_cells.wgsl",
             "there_by_chance.wgsl",
             "trace.wgsl",
             "outlook_find.wgsl"
@@ -927,6 +930,7 @@ pub(super) const SHADERS: [(&str, &str); 48] = [
             "light.wgsl",
             "mirrors.wgsl",
             "rays.wgsl",
+            "sky_cells.wgsl",
             "trace.wgsl",
             "packed.wgsl",
             "glance_told.wgsl",

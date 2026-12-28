@@ -41,7 +41,7 @@ const GRIDS: usize = 3;
 /// floors and walls are at round numbers.
 const SPACING: [f32; GRIDS] = [1.25, 3.75, 11.25];
 /// As in rays.wgsl.
-const FOUND: u64 = 164;
+const FOUND: u64 = 228;
 /// Texels of a probe with their border, and without: its light, and how far things are.
 const LIGHT: (u32, u32) = (8, 6);
 const REACH: (u32, u32) = (16, 14);
@@ -56,6 +56,8 @@ const STEADY: u16 = 250;
 /// How much of what they knew probes keep when the light on them changes, when something near them
 /// moves, and when either changes only a little.
 const FEW: u16 = 1;
+/// A sky that changes at once does so for the first time when it has not for so many frames.
+const LEAPS: u64 = 60;
 const SOME: u16 = 6;
 const MOST: u16 = 22;
 /// From so many rounds on a probe hardly changes. All of those together get at most a quarter of the turns,
@@ -73,7 +75,9 @@ struct Turn {
     grid: i32,
     weight: f32,
     seed: u32,
-    pad: [u32; 2],
+    /// With no weight, what a probe keeps of the light that it knows.
+    fades: f32,
+    pad: u32,
 }
 
 /// As in trace.wgsl.
@@ -107,6 +111,8 @@ pub(super) struct Setting<'a> {
     /// Whether any of a ball is in the picture.
     pub seen: &'a dyn Fn(Vec3, f32) -> bool,
     pub environment: &'a Environment,
+    /// Which parts of a photographed sky are bright.
+    pub sky: Option<&'a wgpu::TextureView>,
     pub lights: &'a [PointLight],
     /// Those that stand for what glows.
     pub glows: &'a [PointLight],
@@ -162,12 +168,28 @@ struct Grids {
     marks: Marks,
     frame: u64,
     outlooks: Outlooks,
+    /// The part of all light that is left after the sky has changed at once.
+    fades: Option<f32>,
 }
 
 fn slot(grid: usize, cell: [i32; 3]) -> usize {
     let [x, y, z]: [usize; 3] = std::array::from_fn(|k| (cell[k] & (CELLS[k] - 1)) as usize);
     let [across, up, _] = CELLS.map(|n| n as usize);
     grid * PROBES + (z * up + y) * across + x
+}
+
+/// Roughly how much light arrives from outside, to tell how much less it is than before.
+fn daylight(environment: &Environment) -> f32 {
+    let (sun, sky) = (&environment.sun, &environment.sky);
+    let bright = |c: Vec3| dot(c, [0.2126, 0.7152, 0.0722]);
+    let sunny = if sun.direction[1] > 0.0 { 0.5 } else { 0.0 };
+    let above = match (sky.panorama, sky.air) {
+        (Some(panorama), _) => panorama.strength,
+        // The sky is as much brighter as the sun that lights it.
+        (None, Some(_)) => 0.05 * bright(sun.color),
+        (None, None) => 0.5 * (bright(sky.zenith) + bright(sky.horizon)),
+    };
+    (sunny * bright(sun.color) + std::f32::consts::PI * sky.ambient * above).max(1e-6)
 }
 
 /// How much what a probe finds counts against what it knows after so many rounds. At first it
@@ -194,6 +216,7 @@ impl Grids {
             marks: [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS],
             frame: 0,
             outlooks: Outlooks::new(),
+            fades: None,
         }
     }
 
@@ -282,6 +305,21 @@ impl Grids {
         }
     }
 
+    /// Turns for all that know something, which only keep a part of their light.
+    fn faded(&self, part: f32) -> Vec<Turn> {
+        let known = self.known.iter().enumerate();
+        let known = known.filter(|(_, known)| known.cell != NOWHERE);
+        let turn = |(at, known): (usize, &Known)| Turn {
+            cell: known.cell,
+            grid: (at / PROBES) as i32,
+            weight: 0.0,
+            seed: 0,
+            fades: part,
+            pad: 0,
+        };
+        known.map(turn).collect()
+    }
+
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
     /// as enough probes have much to learn. `seen` says whether the eye sees any of a ball.
@@ -301,7 +339,8 @@ impl Grids {
                         let is_new = known.cell != cell;
                         if row >> x & 1 == 1 {
                             // New ones first, and the nearer grids more often.
-                            let due = if is_new {
+                            let due = if is_new || known.rounds == 0 {
+                                // What a probe knew before the sky changed at once stands until its turn comes.
                                 fresh += 1;
                                 u64::MAX - grid as u64
                             } else if known.rounds < STEADY {
@@ -359,7 +398,8 @@ impl Grids {
                 grid: grid as i32,
                 weight: weight(known.rounds, known.haste),
                 seed,
-                pad: [0; 2],
+                fades: 0.0,
+                pad: 0,
             });
             *known = Known {
                 cell,
@@ -377,7 +417,8 @@ impl Grids {
                 grid: grid as i32,
                 weight: 0.0,
                 seed: 0,
-                pad: [0; 2],
+                fades: 0.0,
+                pad: 0,
             });
         }
         (turns, sending)
@@ -388,6 +429,8 @@ impl Grids {
 #[derive(Default)]
 struct Before {
     environment: Option<Environment>,
+    /// The frame in which the sky last changed at once.
+    leapt: Option<u64>,
     lights: Vec<PointLight>,
     /// Each of them as it was when probes last forgot its light.
     learned: Vec<PointLight>,
@@ -506,6 +549,7 @@ impl Before {
         [lights, left_out]: [Vec<PointLight>; 2],
         things: Vec<([u32; 20], Span)>,
     ) {
+        let mut fades = None;
         if let Some(before) = &self.environment
             && (before.sun, before.sky, before.bounce)
                 != (environment.sun, environment.sky, environment.bounce)
@@ -530,9 +574,21 @@ impl Before {
                 && (c.ambient - d.ambient).abs() < 0.02
                 && before.bounce == environment.bounce
                 && c.panorama == d.panorama;
-            grids.unsettle_all(if slow { MOST } else { FEW });
+            if slow {
+                grids.unsettle_all(MOST);
+            } else {
+                // Nobody expects it to fade when day becomes night at once. Where it goes on, as with lightning or
+                // when hours pass in seconds, nothing would be known for long enough.
+                let is_first = (self.leapt).is_none_or(|last| grids.frame - last > LEAPS);
+                grids.unsettle_all(if is_first { 0 } else { FEW });
+                self.leapt = Some(grids.frame);
+                if is_first {
+                    fades = Some((daylight(environment) / daylight(before)).clamp(0.02, 1.0));
+                }
+            }
         }
         self.environment = Some(*environment);
+        grids.fades = fades;
         let frame = grids.frame;
         self.flashes.retain(|flash| {
             let goes_on = frame - flash.last <= FLASHES.1;
@@ -875,6 +931,9 @@ struct Works {
     lamps: wgpu::Buffer,
     turns: wgpu::Buffer,
     found: wgpu::Buffer,
+    /// What is bright in the sky, and what stands for it where that makes no difference.
+    sky: Option<wgpu::TextureView>,
+    no_sky: wgpu::TextureView,
     trace_from: Option<wgpu::BindGroup>,
     keep_from: Option<wgpu::BindGroup>,
     spacings: wgpu::Buffer,
@@ -1139,17 +1198,17 @@ impl Works {
                 vertex_return: false,
             },
         };
-        let trace = [uniform, boxes, read, read, read, read, read, write];
-        let trace_layout = layout(device, "rays", compute, &trace);
-        let keep = [
-            uniform, read, read, write, write, shown, shown, shown, write, shown,
-        ];
-        let keep_layout = layout(device, "probes", compute, &keep);
         let plain = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let trace = [uniform, boxes, read, read, read, read, read, write, plain];
+        let trace_layout = layout(device, "rays", compute, &trace);
+        let keep = [
+            uniform, read, read, write, write, shown, shown, shown, write, shown,
+        ];
+        let keep_layout = layout(device, "probes", compute, &keep);
         let flat = wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
             format: HDR,
@@ -1206,6 +1265,10 @@ impl Works {
             ),
             turns: storage(device, "turns", (PROBES * GRIDS * size_of::<Turn>()) as u64),
             found: storage(device, "ends of rays", 0),
+            sky: None,
+            no_sky: device
+                .create_texture(&texture("no sky", extent(1, 1, 1), HDR, 1))
+                .create_view(&Default::default()),
             trace_from: None,
             keep_from: None,
             spacings: uniform_of(ctx, &spacings.map(f32::to_bits)),
@@ -1254,6 +1317,7 @@ impl Works {
             eye,
             seen,
             environment,
+            sky,
             lights,
             glows,
             things,
@@ -1363,7 +1427,11 @@ impl Works {
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
-        let (turns, sending) = grids.turns(most, seen);
+        let (turns, sending) = match grids.fades.take() {
+            // Rays would bring back what is left of the light before.
+            Some(part) => (grids.faded(part), 0),
+            None => grids.turns(most, seen),
+        };
         self.now = [sending as u32, turns.len() as u32];
 
         let device = &ctx.device;
@@ -1415,6 +1483,10 @@ impl Works {
             self.found = storage(device, "ends of rays", ends.next_power_of_two());
             renewed = true;
         }
+        if self.sky.as_ref() != sky {
+            self.sky = sky.cloned();
+            renewed = true;
+        }
         if renewed || self.trace_from.is_none() {
             let rays = |turns: &wgpu::Buffer, found: &wgpu::Buffer| {
                 let units = self.pool.units.as_ref().map(Units::binding);
@@ -1429,6 +1501,8 @@ impl Works {
                 let boxes = units.unwrap_or_else(|| self.pool.quads.as_entire_binding());
                 let mut all = vec![self.hunt.as_entire_binding(), boxes];
                 all.extend(buffers.map(wgpu::Buffer::as_entire_binding));
+                let sky = self.sky.as_ref().unwrap_or(&self.no_sky);
+                all.push(wgpu::BindingResource::TextureView(sky));
                 bind(device, "rays", &self.trace_layout, &all)
             };
             self.trace_from = Some(rays(&self.turns, &self.found));

@@ -178,6 +178,9 @@ wgpu calls this part of it experimental, so nothing depends on it.
 
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
+- When the sky changes at once, as from day to night, all that probes know is first made as much darker as the sky has
+  become, and then they learn it anew. A room is right within a frame or two, and within 3 of 255 after a third of
+  a second where a lamp stays on. A sky that jumps again within a second, as with lightning, fades instead.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
   frame of a window, light is less exact.
 - Leaves with a diffuse transmission pass on what falls on their other side, in its own colour. Rays see a crown of
@@ -198,6 +201,10 @@ wgpu calls this part of it experimental, so nothing depends on it.
   say which part of it is open, and that part is taken of the exact light. Probes keep for each direction how much of
   the light is that of the open sky. On surfaces where it is nearly all, how it changes with the direction and what is
   mirrored come from the sky itself.
+- What is small and bright in a photographed sky, as the lamps of a studio, a ray seldom meets by chance. Up to half of
+  the rays look for it, the more the more of the light comes from there, and all count less the more likely they were to
+  go where they did (Veach and Guibas 1995). A room with one such lamp outside its windows is 7.7 of 255 off paths of
+  light, and 11.3 without that.
   The pass for one pixel in four finds that out, as it knows how the triangle faces. Doing it in the scene pass costs
   1 ms more in the Foundry (740M, 1080p), as so large a shader then runs for a fifth fewer pixels at once.
 - A probe keeps its light for 36 directions, and blending four of them levels what is brightest and darkest. So they
@@ -435,12 +442,13 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
 | Light of the surroundings goes through everything, as in those five | 34 of 44 |
 | With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
 
-- The hall of Sponza is where it matters most: 1.9 off with bounced light, and 50 without, as in the other five.
+- The hall of Sponza is where it matters most: 2.1 off with bounced light, and 50 without, as in the other five.
   A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
-  half of the light that they should. Above the hall that studio is dark, and its lamps are as narrow as 5 degrees and
-  low at the sides. Less than one of the 64 rays of a probe meets them through the roof, and what a probe seldom sees
-  it holds as noise. Finer grids and more time change nothing about that. In a game the sun and lamps are found
-  directly.
+  half of the light that they should. That studio has small lamps low at the sides, which shine on the upper walls. A
+  probe knows what of them reaches it, but where a ray ends, their light comes from probes that stand metres apart. The
+  sun and the lamps of a level are found exactly there: a court of about the same size is 4 of 255 off paths of light
+  when a sun lights it, and 13 when the picture of the sky does. So the sun of a photographed sky should also be the
+  sun of the level. Shading of corners takes about a tenth, on top of what probes know of them.
 - With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
   renderers light with the exact picture of that studio, and probes with 64 rays of it.
 - What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
