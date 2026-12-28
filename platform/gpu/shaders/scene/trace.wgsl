@@ -16,7 +16,7 @@ struct Triangle {
     b: vec3<f32>,
     glow: u32,      // shared exponent
     c: vec3<f32>,
-    both: u32,      // BOTH and LAMP
+    both: u32,      // BOTH and LAMP, and above them what comes through of the light on the other side, as `color`
 };
 
 const BOTH: u32 = 1u;   // it has two outsides
@@ -239,15 +239,24 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     let pos = start + dir * hit.away + normal * 0.01;
     let root = unpack4x8unorm(t.color).rgb;
     let base = min(root * root * things[hit.thing].tint, vec3<f32>(0.95));
+    let thin = unpack4x8unorm(t.both).yzw;
+    let leaf = min(thin * thin * things[hit.thing].tint, vec3<f32>(0.95));
+    let is_leaf = (t.both >> 8u) != 0u;
 
     // Where probes know nothing yet it counts as dark. Light that is not there would go from wall to
     // wall for seconds, and light that is there comes by itself.
     let near = probed(pos, normal, normal, normal);
-    var light = near.light.rgb * near.light.w + hemisphere(normal, 1.0) * (1.0 - near.inside);
+    var light = (near.light.rgb * near.light.w + hemisphere(normal, 1.0) * (1.0 - near.inside)) * base;
+    // Where the other side of a leaf is.
+    let beyond = pos - normal * 0.02;
+    if (is_leaf) {
+        let there = probed(beyond, -normal, -normal, -normal);
+        light = light + (there.light.rgb * there.light.w + hemisphere(-normal, 1.0) * (1.0 - there.inside)) * leaf;
+    }
     let sunny = dot(normal, g.sun_dir.xyz);
-    if (sunny > 0.0 && max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0
-        && is_open(pos, g.sun_dir.xyz, FAR)) {
-        light = light + g.sun_color.rgb * (sunny * under_clouds(pos) / PI);
+    if ((sunny > 0.0 || is_leaf) && max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0
+        && is_open(select(beyond, pos, sunny > 0.0), g.sun_dir.xyz, FAR)) {
+        light = light + select(leaf, base, sunny > 0.0) * g.sun_color.rgb * (abs(sunny) * under_clouds(pos) / PI);
     }
     // One lamp stands for all, chosen in proportion to what it gives when nothing is in its way.
     var total = 0.0;
@@ -256,7 +265,8 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     for (var i = 0u; i < hunt.lamps; i = i + 1u) {
         let ray = local_light(lamps[i], pos, normal, 1.0);
         let color = lamps[i].color.rgb;
-        let power = ray.power * max(dot(normal, ray.matte), 0.0) * max(color.r, max(color.g, color.b));
+        let facing = dot(normal, ray.matte);
+        let power = ray.power * max(facing, select(0.0, -facing, is_leaf)) * max(color.r, max(color.g, color.b));
         if (power > 0.0) {
             total = total + power;
             if (chance() * total < power) {
@@ -268,13 +278,15 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     if (share > 0.0) {
         let lamp = lamps[chosen];
         let ray = local_light(lamp, pos, normal, 1.0);
-        let gap = lamp.position.xyz - pos;
+        let facing = dot(normal, ray.matte);
+        let begin = select(beyond, pos, facing > 0.0);
+        let gap = lamp.position.xyz - begin;
         let away = length(gap);
         // As in its shadow maps, what is this close to it casts no shadow.
         let limit = away - max(lamp.size.x, lamp.position.w * 0.01) - 0.01;
-        if (lamp.size.y < 0.0 || limit <= 0.0 || is_open(pos, gap / away, limit)) {
-            light = light + lamp.color.rgb
-                * (ray.power * max(dot(normal, ray.matte), 0.0) / PI * total / share);
+        if (lamp.size.y < 0.0 || limit <= 0.0 || is_open(begin, gap / away, limit)) {
+            light = light + select(leaf, base, facing > 0.0) * lamp.color.rgb
+                * (ray.power * abs(facing) / PI * total / share);
         }
     }
     var glow = things[hit.thing].glow;
@@ -284,7 +296,7 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     if (clear) {
         glow = glow + unpack_glow(things[hit.thing].lamps);
     }
-    return vec4<f32>(light * base * g.bounced.x + glow, hit.away);
+    return vec4<f32>(light * g.bounced.x + glow, hit.away);
 }
 
 @compute @workgroup_size(64)

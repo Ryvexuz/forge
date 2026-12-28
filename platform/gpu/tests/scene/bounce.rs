@@ -1,4 +1,5 @@
 //! Light that surfaces pass on to each other.
+use super::models::File;
 use super::*;
 
 /// A room between -2 and 2 and from 0 to 3, whose walls are half a metre thick. The materials are
@@ -358,6 +359,117 @@ fn a_room_with_windows_looks_as_paths_of_light_say() {
         with < 8.0 && with < 0.35 * without,
         "{with} against {without}"
     );
+}
+
+/// Under a roof of one leaf that sends nothing back, all light is what comes through it.
+#[test]
+fn leaves_in_the_sun_light_what_is_below_them() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(40.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let through = [0.3, 0.5, 0.1];
+    // Drawn from one side only, as many are. The floor is lit all the same where probes see the others.
+    let of = format!(
+        r#"{{"alphaMode":"MASK","doubleSided":false,
+        "pbrMetallicRoughness":{{"baseColorFactor":[0.8,0.8,0.8,1],"metallicFactor":0,"roughnessFactor":1}},
+        "extensions":{{"KHR_materials_diffuse_transmission":{{
+        "diffuseTransmissionFactor":1.0,"diffuseTransmissionColorFactor":{through:?}}}}}}}"#
+    );
+    // So wide that it makes no difference that probes stand a little nearer to it than the floor.
+    let (half, high) = (6.0, 2.0);
+    let model = File::new(&plane(half), &of).read();
+    let model = scene.renderer_mut().add_model(&model).unwrap();
+    let place = |up: f32| {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, up, 0.0, high],
+            [0.0, 0.0, up, 0.0],
+        ]
+    };
+    let sun = 6.0;
+    let camera = Camera::look_at([0.0, 1.2, 1.6], [0.0; 3], 0.3);
+    // How much of what a place on the floor sees is the roof above its middle.
+    let x = half / high;
+    let wide = (1.0 + x * x).sqrt();
+    let part = 4.0 * x / wide * (x / wide).atan() / std::f32::consts::PI;
+    // With either of its sides up.
+    for up in [1.0, -1.0] {
+        let models = [gpu::scene::Placed::new(model, place(up))];
+        let frame = Frame {
+            models: &models,
+            ..Frame::new(camera, bouncing(sunny([0.0, 1.0, 0.0], sun)))
+        };
+        let image = after(&mut scene, &frame, 200);
+        let is = mean(&image, 24..40, 24..40).map(light_of);
+        println!("{is:?} of the sun, side {up}");
+        for (is, through) in is.into_iter().zip(through) {
+            let wanted = 0.5 * through * part * sun / std::f32::consts::PI;
+            assert!(
+                (is - wanted).abs() < 0.1 * wanted + 0.01,
+                "{is} instead of {wanted}, side {up}"
+            );
+        }
+    }
+}
+
+/// Rays meet fewer leaves than there are, but as much of them.
+#[test]
+fn leaves_that_are_there_by_a_part_let_the_rest_of_the_sky_through() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(40.0)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    // A roof two metres up, which reaches far to all sides.
+    let (half, high, count) = (8.0, 2.0, 40);
+    let mut roof = Mesh {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+    };
+    for (i, k) in (0..count).flat_map(|i| (0..count).map(move |k| (i, k))) {
+        let first = roof.vertices.len() as u32;
+        let side = 2.0 * half / count as f32;
+        for (a, b) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+            let at = [i + a, k + b].map(|n| n as f32 * side - half);
+            roof.vertices.push(Vertex {
+                uv: [a as f32, b as f32],
+                ..Vertex::new([at[0], high, at[1]], [0.0, 1.0, 0.0])
+            });
+        }
+        roof.indices.extend([0, 2, 1, 0, 3, 2].map(|n| first + n));
+    }
+    let sky = 0.8;
+    let camera = Camera::look_at([0.0, 1.2, 1.6], [0.0; 3], 0.3);
+    let still = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    for there in [0.25, 0.6] {
+        // Black leaves, so that all light is that of the sky.
+        let of = r#"{"alphaMode":"MASK","alphaCutoff":0.1,"doubleSided":true,
+            "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0},
+            "extensions":{"KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.5,
+            "diffuseTransmissionColorFactor":[0,0,0]}}}"#;
+        let mut file = File::new(&roof, of);
+        file.image(1, &[[0, 0, 0, (there * 255.0) as u8]], 9729);
+        let model = scene.renderer_mut().add_model(&file.read()).unwrap();
+        let models = [gpu::scene::Placed::new(model, still)];
+        let frame = Frame {
+            models: &models,
+            ..Frame::new(camera, bouncing(uniform(sky)))
+        };
+        let is = light_of(mean(&after(&mut scene, &frame, 200), 24..40, 24..40)[1]);
+        let wanted = 0.5 * sky * (1.0 - there);
+        println!("{is} where {wanted} should be, {there} there");
+        assert!((is - wanted).abs() < 0.08 * 0.5 * sky, "{is} and {wanted}");
+    }
 }
 
 #[test]
