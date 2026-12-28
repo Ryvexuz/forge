@@ -351,8 +351,10 @@ fn fs_stands(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) v
     // Of what is straight below, so little comes back that nobody sees what it is.
     let wanted = smoothstep(0.025, 0.05, skin.mirrors);
     let lobe = lobe_at(skin, view);
-    // Ripples break up what is seen, so that nobody sees larger steps along the ray.
-    let met = met_along(pos, skin.face, lobe.way, 0.0, wanted, 2, 1.0,
+    // Ripples break up what is seen, so that nobody sees larger steps along the ray, least of all from high above. Far
+    // away they would miss low shores.
+    let finest = select(2, 3, lobe.way.y > 0.15);
+    let met = met_along(pos, skin.face, lobe.way, 0.0, wanted, finest, 1.0,
         select(1.5, 0.25, is_bounced() && g.outlooks[0].w > 0.0));
     var there = met.share * met.firm;
     var sum = vec4<f32>(0.0);
