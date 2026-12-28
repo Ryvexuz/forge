@@ -12,9 +12,13 @@ fn is_computed() -> bool {
     return g.tint.w > 0.5;
 }
 
-// The computed sky at this height above the horizontal in radians, towards `way` as seen from above.
-fn computed_at(height: f32, way: vec2<f32>) -> vec3<f32> {
-    let size = vec2<f32>(textureDimensions(panorama));
+// The size of each of the two tables of a computed sky.
+const SEEN: vec2<f32> = vec2<f32>(192.0, 160.0);
+
+// What a light in the direction `source` makes of the sky at this height above the horizontal in radians, towards
+// `way` as seen from above. The table of the second light is below the first.
+fn computed_of(height: f32, way: vec2<f32>, source: vec2<f32>, second: f32) -> vec3<f32> {
+    let size = SEEN;
     let dip = g.below.w;
     let above = height + dip;
     let half = 0.5 * size.y;
@@ -22,10 +26,20 @@ fn computed_at(height: f32, way: vec2<f32>) -> vec3<f32> {
     if (above < 0.0) {
         line = half + 0.5 + sqrt(clamp(-above / (1.5707963 - dip), 0.0, 1.0)) * (half - 1.0);
     }
-    let flat = max(length(way) * length(g.sun_dir.xz), 1e-6);
-    let around = clamp(dot(way, g.sun_dir.xz) / flat, -1.0, 1.0);
+    let flat = max(length(way) * length(source), 1e-6);
+    let around = clamp(dot(way, source) / flat, -1.0, 1.0);
     let across = 0.5 + sqrt(0.5 - 0.5 * around) * (size.x - 1.0);
-    return textureSampleLevel(panorama, tiled, vec2<f32>(across, line) / size, 0.0).rgb * g.glow.rgb;
+    let at = vec2<f32>(across, line + second * size.y) / vec2<f32>(textureDimensions(panorama));
+    return textureSampleLevel(panorama, tiled, at, 0.0).rgb;
+}
+
+// The computed sky, of the sun and the moon if there is one.
+fn computed_at(height: f32, way: vec2<f32>) -> vec3<f32> {
+    let light = computed_of(height, way, g.sun_dir.xz, 0.0) * g.glow.rgb;
+    if (g.moon[2].w > 0.5) {
+        return light + computed_of(height, way, g.moon[2].xz, 1.0) * g.moon[3].rgb;
+    }
+    return light;
 }
 
 // The same along a unit direction, without the sun itself.

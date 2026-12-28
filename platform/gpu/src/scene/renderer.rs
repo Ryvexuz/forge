@@ -50,8 +50,8 @@ use super::timing::{GpuTimes, Part, Timer};
 use super::water::{Basin, Waters};
 use super::wide::{LoadedTile, TileLoader, WideGround, WideTile};
 use super::{
-    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Sky, Smoothing, Vec3, dot, sub,
-    unit,
+    Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Sky, Smoothing, Sun, Vec3, dot,
+    sub, unit,
 };
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -123,6 +123,7 @@ struct Globals {
     clouds: [Vec4; 5],
     grade: [Vec4; 6],
     outlooks: [Vec4; 2],
+    moon: [Vec4; 5],
 }
 
 /// Position, octahedral normal, texture coordinates, and the square root of colour and openness.
@@ -418,7 +419,9 @@ struct Targets {
     mask: Option<Mask>,
     /// For particles at full and at half size, once there are any.
     layers: [Option<Layer>; 2],
-    frame: wgpu::BindGroup,
+    /// For each of the two sets of pictures with light nearby, and which of them this frame reads.
+    frame: [wgpu::BindGroup; 2],
+    now: usize,
     /// The same for passes that make what `frame` reads.
     before: wgpu::BindGroup,
     /// Bounced light, while there is any.
@@ -604,6 +607,8 @@ pub struct SceneStats {
     pub lamp_maps: u32,
     /// Shadow maps of the sun that something was drawn to.
     pub sun_maps: u32,
+    /// Whether one half of the pixels kept the light that the last frame had found for them.
+    pub light_kept: bool,
     /// Things nearby that light goes through and does not bounce off, because the card has no room for them.
     pub left_out: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
@@ -665,8 +670,8 @@ pub struct SceneRenderer {
     atmosphere: Atmosphere,
     clouds: Clouds,
     cover: Cover,
-    /// The sky and the direction of the sun that are in `painted`.
-    painted_as: Option<(Sky, Vec3, Vec3)>,
+    /// The sky, the direction of the sun, and the light of that and the moon that are in `painted`.
+    painted_as: Option<(Sky, Vec3, [Vec3; 2])>,
     panorama: Option<Surroundings>,
     /// The table for finished colours, and whether somebody has set it.
     lookup: (wgpu::TextureView, bool),
@@ -839,7 +844,7 @@ impl SceneRenderer {
         let quality = Quality::HIGH;
         models.set_sampling(sampling_of(quality, false));
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
-        let atmosphere = Atmosphere::new(device, &text("sky"));
+        let atmosphere = Atmosphere::new(&ctx, &text("sky"));
         Self {
             steady: uniform("steady globals", size_of::<Globals>() as u64),
             temporal: None,
@@ -941,6 +946,9 @@ impl SceneRenderer {
 
     /// Which costly parts to draw. All of them at first.
     pub fn set_quality(&mut self, quality: Quality) {
+        if quality != self.quality {
+            self.find_anew();
+        }
         self.quality = quality;
         // Models that are loaded from now on get ready for that.
         let sampling = sampling_of(quality, self.stills);
@@ -1017,8 +1025,16 @@ impl SceneRenderer {
         self.loaded = guarded(&self.ctx, upload)?;
         self.kept.iter_mut().for_each(Kept::forget);
         self.lamp_shadows.forget();
+        self.find_anew();
         self.stats.loads += 1;
         Ok(())
+    }
+
+    /// The next frame keeps nothing of the light on what the last one showed.
+    fn find_anew(&mut self) {
+        if let Some(nearby) = self.targets.as_mut().and_then(|t| t.nearby.as_mut()) {
+            nearby.forget();
+        }
     }
 
     /// Uploads a model. Place it with [`Frame::models`].
@@ -1466,18 +1482,19 @@ impl SceneRenderer {
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
         profiler::zone!("scene");
         let choose = profiler::open!("what to draw");
-        // Above the air the sun has the colour that it was given, and on the ground what gets through.
-        let above = frame.environment.sun.color;
+        // What shines on the ground is the sun, and when that has set the moon, with what of its light gets through.
+        let asked = frame.environment;
         let mut through = *frame;
-        let (sun, sky) = (&mut through.environment.sun, &frame.environment.sky);
-        if let (Some(air), None) = (sky.air, sky.panorama) {
-            let up = unit(sun.direction, [0.0, 1.0, 0.0])[1];
-            let part = air.sunlight(air.height * 1e-3, up, sun.size);
-            sun.color = std::array::from_fn(|k| sun.color[k] * part[k]);
-            self.atmosphere.prepare(&self.ctx, air, up, sun.size);
+        let suns = Suns::of(&asked);
+        if let (Some(air), None) = (asked.sky.air, asked.sky.panorama) {
+            through.environment.sun = suns.shining(&air, air.height * 1e-3).0;
+            let up = |sun: Sun| sun.direction[1];
+            let shining = (up(suns.first()), asked.sun.size, suns.second().map(up));
+            self.atmosphere.prepare(&self.ctx, air, shining);
         }
+        let above = suns.first().color;
         let frame = &through;
-        let weather = weather(frame, above).filter(|_| self.quality.clouds > 0);
+        let weather = weather(frame, &suns).filter(|_| self.quality.clouds > 0);
         let all_clouds = if let Some(weather) = weather {
             let source = || source(Sampling::Four, "clouds");
             if self.clouds.fit(&self.ctx, source, self.quality.clouds) {
@@ -2307,6 +2324,21 @@ impl SceneRenderer {
             }
             self.eyes.forget();
         }
+        let mut light_kept = false;
+        if let Some(nearby) = &mut targets.nearby {
+            if globals.bounced[0] > 0.0 {
+                if self.stills || frame.cut {
+                    // Pictures that stand alone have nothing from others.
+                    nearby.forget();
+                }
+                let lamps = &packed[placed_lamps..];
+                let leading = first_glowing - placed_lamps;
+                targets.now = nearby.turn(&ctx, &view, lamps, leading);
+                light_kept = nearby.keeps();
+            } else {
+                nearby.forget();
+            }
+        }
         let seen_before = targets.mirrors.as_mut().and_then(|m| m.turn(&view));
         if seen_before.is_some() {
             let share = frame.environment.mirrors.min(1.0);
@@ -2323,7 +2355,7 @@ impl SceneRenderer {
         globals.finish[2] = f32::from(u8::from(self.format.is_srgb()));
         globals.finish[3] = f32::from(u8::from(inner != size));
         if let (Some(air), None) = (frame.environment.sky.air, frame.environment.sky.panorama) {
-            compute_sky(&mut globals, &air, &frame.environment, above);
+            compute_sky(&mut globals, &air, &asked, &suns);
         }
         globals.clouds = self.clouds.numbers();
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
@@ -2388,7 +2420,11 @@ impl SceneRenderer {
             self.painted_as = None;
         }
         // The land around is part of a computed sky, and that is lit by the sun.
-        let lit_by = if sky.air.is_some() { above } else { [0.0; 3] };
+        let lit_by = if sky.air.is_some() {
+            [above, suns.second().map_or([0.0; 3], |other| other.color)]
+        } else {
+            [[0.0; 3]; 2]
+        };
         if sky.panorama.is_none() && self.painted_as != Some((sky, sun, lit_by)) {
             self.blurrer
                 .paint(&self.ctx, &self.clouds.views, &self.painted);
@@ -2747,6 +2783,11 @@ impl SceneRenderer {
         }
         if let Some(nearby) = gathers {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
+        } else if let Some(nearby) = targets.nearby.as_ref().filter(|_| shades) {
+            // The scene pass reads it there even as long as shaders for bounced light are not ready.
+            let [.., open] = &nearby.views[targets.now];
+            let [from, to] = [&targets.occlusion[1], open].map(wgpu::TextureView::texture);
+            enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
         }
         if let Some(cells) = targets.mist.as_ref().filter(|_| globals.mist[0] > 0.0) {
             self.mist.fill(enc, &targets.before, cells, stamps);
@@ -2770,7 +2811,7 @@ impl SceneRenderer {
             &ctx,
             enc,
             &self.layouts,
-            [&targets.frame, &loaded.bindings],
+            [&targets.frame[targets.now], &loaded.bindings],
             &grass,
             |away| globals.right[3] * if view.parallel { 1.0 } else { away },
             self.quality.plants,
@@ -2821,7 +2862,7 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &targets.frame, &[]);
+            pass.set_bind_group(0, &targets.frame[targets.now], &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
             let sky = |pass: &mut wgpu::RenderPass| {
                 if frame.backdrop == Backdrop::Sky {
@@ -2856,7 +2897,7 @@ impl SceneRenderer {
             color: &targets.color,
             depth: &targets.depth,
             distance: &targets.distance,
-            frame: &targets.frame,
+            frame: &targets.frame[targets.now],
             world: &loaded.bindings,
         };
         if let (true, Some((_, first))) = (wet, &targets.behind) {
@@ -2905,7 +2946,7 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &targets.frame, &[]);
+            pass.set_bind_group(0, &targets.frame[targets.now], &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
             draw_models(&mut pass, Stage::Scene, &clear_models);
             if !apart {
@@ -2933,7 +2974,7 @@ impl SceneRenderer {
                 let waits = ends && next.is_none() && sprites.is_empty() && !adds && !dims;
                 if let Some(layer) = layer {
                     draws.set(draws.get() + clouds.len() as u32);
-                    let world = [&targets.frame, &loaded.bindings];
+                    let world = [&targets.frame[targets.now], &loaded.bindings];
                     let times = stamps.pass(Part::Clear);
                     self.particles.fill(enc, layer, world, &clouds, times);
                     if waits {
@@ -2957,7 +2998,7 @@ impl SceneRenderer {
                     self.particles.lay(&mut pass, layer, &clouds);
                     pass.set_scissor_rect(0, 0, inner.0, inner.1);
                 }
-                pass.set_bind_group(0, &targets.frame, &[]);
+                pass.set_bind_group(0, &targets.frame[targets.now], &[]);
                 pass.set_bind_group(1, &loaded.bindings, &[]);
                 veils(&mut pass, next.map_or(&[], |g| *g));
                 if ends {
@@ -3236,6 +3277,7 @@ impl SceneRenderer {
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
             left_out: rule.left_out,
+            light_kept,
             sun_maps: drawn_to as u32,
             loads: self.stats.loads,
             compiling,
@@ -3280,8 +3322,16 @@ impl SceneRenderer {
         let depth = view(make("scene depth", full, DEPTH, samples, read, 1));
         let adds = sampling == Sampling::One;
         let distance = view(make("scene distance", half, DISTANCE, 1, read, 1));
-        let occlusion = ["occlusion", "occlusion blurred"]
-            .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
+        let occlusion = ["occlusion", "occlusion blurred"].map(|label| {
+            view(make(
+                label,
+                half,
+                OCCLUSION,
+                1,
+                read | wgpu::TextureUsages::COPY_SRC,
+                1,
+            ))
+        });
 
         // Where pictures add up it is made from one of the full size, and still no larger.
         let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
@@ -3362,9 +3412,10 @@ impl SceneRenderer {
             behind: None,
             mask: None,
             layers: [None, None],
-            frame: self.frame_group(&occlusion[1], nothing, near, surrounded),
-            before: self.frame_group(nothing, nothing, (None, None, None, None), surrounded),
-            glancing: self.frame_group(nothing, nothing, sees, surrounded),
+            frame: self.frame_groups(&occlusion[1], nothing, near, surrounded),
+            before: self.frame_group(nothing, nothing, (None, None, None, None), 0, surrounded),
+            now: 0,
+            glancing: self.frame_group(nothing, nothing, sees, 0, surrounded),
             glances,
             nearby,
             mirrors,
@@ -3495,12 +3546,23 @@ impl SceneRenderer {
         self.marks.set_sampling(sampling);
     }
 
-    /// What every shader of the scene pass reads.
+    fn frame_groups(
+        &self,
+        occlusion: &wgpu::TextureView,
+        behind: &wgpu::TextureView,
+        near: Near<'_>,
+        surrounded: bool,
+    ) -> [wgpu::BindGroup; 2] {
+        [0, 1].map(|now| self.frame_group(occlusion, behind, near, now, surrounded))
+    }
+
+    /// What every shader of the scene pass reads, with one of the two sets of light nearby.
     fn frame_group(
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
         (nearby, mirrors, mist, glances): Near<'_>,
+        now: usize,
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -3508,8 +3570,9 @@ impl SceneRenderer {
         let around = panorama.unwrap_or(&self.painted);
         let [colors, details] = &self.decals.views();
         let nothing = &self.nothing;
-        let [light, lean, part] = nearby.map_or([nothing; 3], |near| near.views.each_ref());
-        let [open, names] = nearby.map_or([nothing; 2], |near| near.lamps.each_ref());
+        let [light, lean, part, open, names, shade] =
+            nearby.map_or([nothing; 6], |near| near.views[now].each_ref());
+        let occlusion = nearby.map_or(occlusion, |_| shade);
         let [nearest, seen] = mirrors.map_or([nothing; 2], |m| [&m.nearest, &m.seen]);
         bind(
             &self.ctx.device,
@@ -3561,7 +3624,10 @@ impl SceneRenderer {
     fn create_behind(
         &self,
         targets: &Targets,
-    ) -> (Option<(wgpu::Texture, wgpu::TextureView)>, wgpu::BindGroup) {
+    ) -> (
+        Option<(wgpu::Texture, wgpu::TextureView)>,
+        [wgpu::BindGroup; 2],
+    ) {
         use wgpu::TextureUsages as Usage;
         let (width, height) = targets.shown.inner;
         let copy = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -3584,13 +3650,13 @@ impl SceneRenderer {
             targets.mist.as_ref(),
             targets.glances.as_ref(),
         );
-        let group = self.frame_group(
+        let groups = self.frame_groups(
             &targets.occlusion[1],
             &whole,
             near,
             targets.shown.surrounded,
         );
-        (Some((copy, first)), group)
+        (Some((copy, first)), groups)
     }
 }
 
@@ -4159,53 +4225,152 @@ fn pack_globals(
         clouds: [[0.0; 4]; 5],
         grade: grade::packed(&post.grade, post.white, (post.grain, post.fringe)),
         outlooks: [[0.0; 4]; 2],
+        moon: [[0.0; 4]; 5],
     }
 }
 
-/// The clouds with depth of a picture, if it has any. `above` is the sun over the air.
-fn weather(frame: &Frame, above: Vec3) -> Option<Weather> {
-    let (sun, sky) = (&frame.environment.sun, &frame.environment.sky);
+/// The sun, and the moon if there is one, with their light above the air.
+#[derive(Clone, Copy, Debug)]
+struct Suns {
+    sun: Sun,
+    moon: Option<Sun>,
+    /// The moon lights the ground, as the sun has set.
+    moonlit: bool,
+}
+
+impl Suns {
+    fn of(environment: &Environment) -> Self {
+        let turned = |sun: Sun| Sun {
+            direction: unit(sun.direction, [0.0, 1.0, 0.0]),
+            ..sun
+        };
+        let (sun, sky) = (environment.sun, &environment.sky);
+        let air = sky.air.filter(|_| sky.panorama.is_none());
+        let moon = sky.moon.filter(|_| air.is_some());
+        let mut suns = Self {
+            sun: turned(sun),
+            moon: moon.map(|moon| {
+                turned(Sun {
+                    direction: moon.direction,
+                    color: moon.light(sun.direction),
+                    size: moon.size,
+                    ..sun
+                })
+            }),
+            moonlit: false,
+        };
+        if let Some(air) = air {
+            suns.moonlit = suns.shining(&air, air.height * 1e-3).1;
+        }
+        suns
+    }
+
+    /// The one that shines at this height in kilometres, with what of its light gets there, and if it is the moon.
+    fn shining(&self, air: &Air, height_km: f32) -> (Sun, bool) {
+        let there = |sun: Sun| {
+            let part = air.sunlight(height_km, sun.direction[1], sun.size);
+            Sun {
+                color: std::array::from_fn(|k| sun.color[k] * part[k]),
+                ..sun
+            }
+        };
+        let sun = there(self.sun);
+        let Some(moon) = self.moon else {
+            return (sun, false);
+        };
+        if sun.color.iter().any(|c| *c > 0.0) {
+            return (sun, false);
+        }
+        // Its light comes while the sky gets darker by far more, so that nobody sees when shadows turn from the one to
+        // the other. Without a sun there is nothing to wait for.
+        let set = Air::set(height_km, self.sun.direction[1], self.sun.size);
+        let part = if self.sun.color.iter().any(|c| *c > 0.0) {
+            let t = (set / 1.5_f32.to_radians()).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        let moon = there(moon);
+        let color = moon.color.map(|c| c * part);
+        (Sun { color, ..moon }, true)
+    }
+
+    /// The one whose light falls on the ground.
+    fn first(&self) -> Sun {
+        self.moon.filter(|_| self.moonlit).unwrap_or(self.sun)
+    }
+
+    /// The other of the two, if there are two.
+    fn second(&self) -> Option<Sun> {
+        self.moon
+            .map(|moon| if self.moonlit { self.sun } else { moon })
+    }
+}
+
+/// The clouds with depth of a picture, if it has any.
+fn weather(frame: &Frame, suns: &Suns) -> Option<Weather> {
+    let sky = &frame.environment.sky;
     let (air, clouds) = (sky.air?, sky.clouds?);
     let layer = clouds.layer?;
     if sky.panorama.is_some() || clouds.cover <= 0.0 {
         return None;
     }
-    let toward = unit(sun.direction, [0.0, 1.0, 0.0]);
     let middle = air.height + layer.from + 0.5 * layer.high;
-    let lit = air.sunlight(middle * 1e-3, toward[1], sun.size);
+    let (sun, _) = suns.shining(&air, middle * 1e-3);
     let [air, dust] = air.parts();
     Some(Weather {
         layer,
         cover: clouds.cover.min(1.0),
-        sun: toward,
-        light: std::array::from_fn(|k| above[k] * lit[k]),
+        sun: sun.direction,
+        light: sun.color,
         air,
         dust,
     })
 }
 
-/// Has the shaders take the sky from its tables. `above` is the sun over the air.
-fn compute_sky(globals: &mut Globals, air: &Air, environment: &Environment, above: Vec3) {
+/// Has the shaders take the sky from its tables.
+fn compute_sky(globals: &mut Globals, air: &Air, environment: &Environment, suns: &Suns) {
     /// Light does not get brighter than this in the picture, so that the bloom of the sun stays in bounds.
     const DISC: f32 = 400.0;
     /// Kilometres. There it still shines on clouds when it has set on the ground.
     const CLOUDS: f32 = 3.0;
+    /// How much of its light the face of the moon sends back.
+    const FACE: f32 = 0.12 / std::f32::consts::PI;
     let sun = &environment.sun;
-    let up = globals.sun_dir[1];
     let size = sun.size.clamp(1e-3, 0.2);
-    let [x, y, z] = above;
+    let [x, y, z] = suns.first().color;
     globals.glow = [x, y, z, air.stars.max(0.0)];
     globals.tint[3] = 1.0;
     let [x, y, z] = air.land;
     globals.below = [x, y, z, air.dip()];
     let [x, y, z] = air.thickness();
     globals.haze = [x, y, z, size];
+    let seen = |toward: Vec3, size: f32| {
+        air.sunlight(air.height * 1e-3, unit(toward, [0.0, 1.0, 0.0])[1], size)
+    };
+    let with = |v: Vec3, w: f32| [v[0], v[1], v[2], w];
     if environment.sky.disc > 0.0 {
         let round = std::f32::consts::PI * size * size;
-        globals.sun_color[3] = (1.0 / round).min(DISC);
+        let disc = (1.0 / round).min(DISC);
+        let part = seen(sun.direction, size);
+        globals.moon[4] = std::array::from_fn(|k| match k {
+            3 => 0.0,
+            _ => sun.color[k] * part[k] * disc,
+        });
     }
-    let lit = air.sunlight(CLOUDS, up, size);
-    let color: Vec3 = std::array::from_fn(|k| (0.2 * above[k] * lit[k]).max(0.0).powf(1.0 / 2.2));
+    if let (Some(moon), Some(second)) = (&environment.sky.moon, suns.second()) {
+        let size = moon.size.clamp(1e-3, 0.2);
+        let part = seen(moon.direction, size);
+        let face = std::array::from_fn(|k| sun.color[k] * part[k] * FACE * moon.face.max(0.0));
+        let full = f32::from(u8::from(moon.full));
+        globals.moon[0] = with(unit(moon.direction, [0.0, 1.0, 0.0]), size);
+        globals.moon[1] = with(face, full);
+        globals.moon[2] = with(second.direction, 1.0);
+        globals.moon[3] = with(second.color, 0.0);
+        globals.moon[4][3] = f32::from(u8::from(suns.moonlit));
+    }
+    let up_there = suns.shining(air, CLOUDS).0.color;
+    let color: Vec3 = up_there.map(|c| (0.2 * c).max(0.0).powf(1.0 / 2.2));
     globals.cloud[..3].copy_from_slice(&color);
 }
 

@@ -709,3 +709,101 @@ fn a_sun_that_jumps_leaves_no_light_behind() {
         assert!(off[2] < most, "{name}: {off:?}");
     }
 }
+
+/// How far off the picture of blocks under an even sky is on average, how much of that is too dark, and the most any
+/// place is too dark. Paths know of no highlights, so what they find counts `gain` times.
+fn shade_off(blocks: &[Block], view: (Vec3, Vec3), gain: f32) -> [f32; 3] {
+    let camera = Camera::look_at(view.0, view.1, 1.2);
+    let truth = truth_of(blocks, view, ([0.0, 1.0, 0.0], 0.0), 0.8);
+    let mut scene = capture(&world_of(blocks));
+    let mut environment = bouncing(uniform(0.8));
+    environment.post.occlusion = 1.0;
+    let frame = Frame::new(camera, environment);
+    after(&mut scene, &frame, 200);
+    let is = scene.capture(&frame, 512, 512).expect("capture");
+    let (mut all, mut dark, mut worst) = (0.0, 0.0, 0.0_f32);
+    let share = 1.0 / truth.len() as f32;
+    for (i, truth) in truth.iter().enumerate() {
+        let (x, y) = ((i % SIDE) as u32 * 8, (i / SIDE) as u32 * 8);
+        let truth = shown(truth.map(|light| light * gain))[1];
+        let gap = mean(&is, x..x + 8, y..y + 8)[1] - truth;
+        all += gap.abs() * share;
+        dark += (-gap).max(0.0) * share;
+        worst = worst.max(-gap);
+    }
+    [all, dark, worst]
+}
+
+#[test]
+fn shade_around_things_is_as_paths_say() {
+    let _gpu = serial();
+    let ground: Block = ([[-40.0, -0.5, -40.0], [40.0, 0.0, 40.0]], [0.4; 3]);
+    let block = |low: Vec3, high: Vec3| ([low, high], [0.4; 3]);
+    let scenes: [(&str, Vec<Block>, (Vec3, Vec3)); 6] = [
+        (
+            "a box above the ground",
+            vec![ground, block([-0.85, 0.35, -0.3], [0.85, 0.9, 0.3])],
+            ([0.0, 1.6, 4.0], [0.0, 0.2, 0.0]),
+        ),
+        (
+            "the same from above",
+            vec![ground, block([-0.85, 0.35, -0.3], [0.85, 0.9, 0.3])],
+            ([1.6, 1.6, 1.6], [0.0; 3]),
+        ),
+        (
+            "a crate",
+            vec![ground, block([-0.5, 0.0, -0.5], [0.5, 1.0, 0.5])],
+            ([1.8, 1.6, 2.4], [0.0, 0.3, 0.0]),
+        ),
+        (
+            "a corner",
+            vec![
+                ground,
+                block([-4.0, 0.0, -2.3], [4.0, 3.0, -2.0]),
+                block([-2.3, 0.0, -2.0], [-2.0, 3.0, 4.0]),
+            ],
+            ([1.0, 1.6, 1.5], [-1.5, 0.6, -1.5]),
+        ),
+        (
+            "posts",
+            (0..5)
+                .map(|i| {
+                    let x = i as f32 * 0.4 - 0.8;
+                    block([x, 0.0, -0.05], [x + 0.08, 1.2, 0.03])
+                })
+                .chain([ground])
+                .collect(),
+            ([0.6, 1.5, 2.6], [0.0, 0.4, 0.0]),
+        ),
+        (
+            "a table before a wall",
+            vec![
+                ground,
+                block([-4.0, 0.0, -1.3], [4.0, 3.0, -1.0]),
+                block([-0.8, 0.7, -0.8], [0.8, 0.75, 0.1]),
+                block([-0.75, 0.0, -0.75], [-0.69, 0.7, -0.69]),
+                block([0.69, 0.0, -0.75], [0.75, 0.7, -0.69]),
+                block([-0.75, 0.0, 0.0], [-0.69, 0.7, 0.06]),
+                block([0.69, 0.0, 0.0], [0.75, 0.7, 0.06]),
+            ],
+            ([0.4, 1.5, 2.6], [0.0, 0.4, -0.4]),
+        ),
+    ];
+    // What a highlight adds to open ground, which sends back that much of the light of the sky.
+    let bare = Frame::new(
+        Camera::look_at([0.0, 2.0, 0.5], [0.0; 3], 0.5),
+        bouncing(uniform(0.8)),
+    );
+    let open = after(&mut capture(&world_of(&[ground])), &bare, 200);
+    let gain = light_of(mean(&open, 28..36, 28..36)[1]) / (0.4 * 0.8);
+    println!("highlights add {:.3} to open ground", gain - 1.0);
+    let mut sum = 0.0;
+    for (name, blocks, view) in scenes {
+        let [off, dark, worst] = shade_off(&blocks, view, gain);
+        println!("{name}: {off:.2} off, {dark:.2} of it too dark, by {worst:.0} at most");
+        sum += off / 6.0;
+    }
+    println!("{sum:.2} off");
+    // 4.2 without any corners, and 3.7 where they take a second time what bounced light knows.
+    assert!(sum < 3.4, "{sum}");
+}

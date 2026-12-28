@@ -33,7 +33,8 @@ fn cs_ask(@builtin(global_invocation_id) id: vec3<u32>) {
     let pos = wished_at(id.xy, size, wish.away);
     let dir = above(reflect(-toward_eye(pos), wish.normal), wish.face);
     let found = mirrored_in(pos, wish.face, dir, wish.roughness, wish.once, 0, 0.25);
-    if (found.share > 0.99) {
+    let sure = found.share * found.firm;
+    if (sure > 0.99) {
         textureStore(light_out, id.xy, vec4<f32>(found.light, 1.0));
         return;
     }
@@ -45,6 +46,6 @@ fn cs_ask(@builtin(global_invocation_id) id: vec3<u32>) {
     if (i % 64u == 0u) {
         atomicAdd(&order.groups, 1u);
     }
-    let light = vec2<u32>(pack2x16float(found.light.rg), pack2x16float(vec2<f32>(found.light.b, found.share)));
+    let light = vec2<u32>(pack2x16float(found.light.rg), pack2x16float(vec2<f32>(found.light.b, sure)));
     asked[i] = Asked(light, id.x | (id.y << 16u), 0u);
 }

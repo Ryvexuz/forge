@@ -267,6 +267,41 @@ fn cascade_field(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field 
     return f;
 }
 
+// Metres along the light within which something that lies in front of a surface could be that surface: its depth in map
+// `i` is only known for each texel, and the flat sides of something round may face the light less than it looks, by three
+// degrees with 64 of them around.
+fn unsure(normal: vec3<f32>, lift: f32, i: i32) -> f32 {
+    return g.texels[i] * lift / clamp(dot(normal, g.sun_dir.xyz) - 0.05, 0.05, 1.0);
+}
+
+fn depth_per_metre(i: i32) -> f32 {
+    let m = g.shadow[i];
+    return length(vec3<f32>(m[0].z, m[1].z, m[2].z));
+}
+
+// The same around the surface itself and not in front of it, where the edge of a shadow is somewhere else: under a low
+// sun by five times as much as that is. What is closer to it than is sure casts no shadow here, see `touched`.
+fn cascade_field_on(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field {
+    var f = cascade_field(pos, normal, 0.0, i);
+    f.at.z = f.at.z - unsure(normal, lift, i) * depth_per_metre(i);
+    return f;
+}
+
+// Metres to what casts a shadow within which it may touch the surface.
+const TOUCHING: f32 = 0.3;
+
+// What is left of the sun by things within `near` metres of a surface. They are looked for from a place in front of it,
+// from where it cannot be taken for one of them. Their shadows have hardly had room to get soft or to move.
+fn touched(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, near: f32) -> f32 {
+    let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
+    let place = at.xy * g.air.w;
+    let lit = shadow_tent(place, at.z, i);
+    if (lit >= 1.0) {
+        return 1.0;
+    }
+    return 1.0 + lit - shadow_tent(place, at.z - near * depth_per_metre(i), i);
+}
+
 // Shadows whose edge widens with the distance from what casts them.
 fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> f32 {
     // Wide edges come from the next map, whose texels are larger. The last one lacks what moves.
@@ -274,24 +309,27 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     let wider = i == 0 && all(next.xy > vec2<f32>(0.03)) && all(next.xy < vec2<f32>(0.97));
     // Wide enough for what is twelve metres away.
     let search = g.tint.z * 12.0;
-    var f = cascade_field(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
+    var f = cascade_field_on(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
     let reach = clamp(search / g.texels[f.layer], 3.0, 24.0);
     let found = casters_near(f, reach, turn);
-    if (agreed(f, found.y, reach)) {
-        return 1.0 - found.y;
+    var lit = 1.0 - found.y;
+    if (!agreed(f, found.y, reach)) {
+        let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre(f.layer);
+        let narrow = found.y <= 0.0 || width < 5.0 * g.texels[i];
+        let layer = select(i, 1, !narrow && wider && width > 12.0 * g.texels[i]);
+        if (layer != f.layer) {
+            f = cascade_field_on(pos, normal, lift, layer);
+        }
+        if (narrow) {
+            lit = shadow_tent(f.at.xy, f.at.z, i);
+        } else {
+            lit = shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
+        }
     }
-    let m = g.shadow[f.layer];
-    let depth_per_metre = length(vec3<f32>(m[0].z, m[1].z, m[2].z));
-    let width = 2.0 * g.tint.z * (f.at.z - found.x) / depth_per_metre;
-    if (found.y <= 0.0 || width < 5.0 * g.texels[i]) {
-        let at = in_cascade(pos + normal * (g.texels[i] * lift), i);
-        return shadow_tent(at.xy * g.air.w, at.z, i);
+    if (lit <= 0.0) {
+        return 0.0;
     }
-    let layer = select(i, 1, wider && width > 12.0 * g.texels[i]);
-    if (layer != f.layer) {
-        f = cascade_field(pos, normal, lift, layer);
-    }
-    return shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
+    return min(lit, touched(pos, normal, lift, i, max(unsure(normal, lift, f.layer), TOUCHING)));
 }
 
 // Share of the sun that reaches a point. The finest cascade that holds the point decides, and
@@ -530,7 +568,7 @@ fn shown_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>, ro
     once: vec3<f32>) -> Shown {
     let most = max(once.r, max(once.g, once.b));
     var out = Shown(mirrored_scene(pos, face, dir, roughness, most), Sighted(vec4<f32>(0.0), 0.0), 0.0);
-    if (is_bounced() && out.scene.share < 1.0) {
+    if (is_bounced() && out.scene.share * out.scene.firm < 1.0) {
         out.share = by_sight(roughness, most);
         let clear = by_outlook(roughness, most);
         var seen = vec4<f32>(0.0);
@@ -568,7 +606,7 @@ fn kept_in(open: f32, albedo: vec3<f32>) -> vec3<f32> {
 // from it.
 fn reflected_near(shown: Shown, near: Nearby, normal: vec3<f32>, dir: vec3<f32>, roughness: f32, known: Indirect,
     shut: f32) -> vec3<f32> {
-    if (shown.scene.share >= 1.0) {
+    if (shown.scene.share * shown.scene.firm >= 1.0) {
         return shown.scene.light;
     }
     let exact = reflected(dir, roughness, known.open);
@@ -602,7 +640,7 @@ fn reflected_near(shown: Shown, near: Nearby, normal: vec3<f32>, dir: vec3<f32>,
                 shown.share * smoothstep(0.0, 0.5, seen.w));
         }
     }
-    return mix(other * shut, shown.scene.light, shown.scene.share);
+    return with_scene(other * shut, shown.scene);
 }
 
 // For something small, such as a blade of grass: what is known at the pixel that shows its place, if that
@@ -914,53 +952,54 @@ fn unseen(mark: f32, alpha: f32) -> f32 {
 
 // Light from a lamp or a panel. `mirror` is where the view ends up after the surface, whose
 // roughness squared is `alpha`.
+//
+// It has a single way out. With more of them compilers hold all of what it returns from one lamp to the next, eight
+// registers in the place that needs the most of them. The corners of a panel come one after the other for the same reason.
 fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> Ray {
-    var out: Ray;
     let d = light.position.xyz - pos;
     let dist2 = dot(d, d);
     let dist = sqrt(max(dist2, 1e-6));
     let x = dist2 / (light.position.w * light.position.w);
     let window = clamp(1.0 - x * x, 0.0, 1.0);
-    out.matte = d / dist;
-    out.shine = out.matte;
-    out.focus = 1.0;
-    if (window <= 0.0) {
-        return out;
-    }
     let radius = light.size.x;
-    var aim: vec3<f32>;
-    if (!lacks(SPECIAL_LAMPS) && light.across.w > 0.5) {
-        let right = light.across.xyz;
-        let up = light.along.xyz;
+    var matte = d / dist;
+    var power = 0.0;
+    var aim = d;
+    if (window <= 0.0) {
+        // Out of its reach.
+    } else if (!lacks(SPECIAL_LAMPS) && light.across.w > 0.5) {
         let depth = -dot(d, light.axis.xyz);
-        if (depth <= 0.0) {
-            return out;
+        if (depth > 0.0) {
+            let right = light.across.xyz;
+            let up = light.along.xyz;
+            let first = normalize(d - right - up);
+            var last = first;
+            var next = normalize(d + right - up);
+            var sum = edge_of(last, next);
+            last = next;
+            next = normalize(d + right + up);
+            sum = sum + edge_of(last, next);
+            last = next;
+            next = normalize(d - right + up);
+            sum = sum + edge_of(last, next) + edge_of(next, first);
+            let size = length(sum);
+            // The panel has a radiance of one over its area.
+            power = size * 2.0 * PI / (8.0 * length(cross(right, up)));
+            matte = sum / max(size, 1e-9) * sign(dot(sum, d));
+            // Where the mirrored view meets the plane of the panel, or far along it if it never does.
+            let toward = -dot(mirror, light.axis.xyz);
+            let hit = mirror * (depth / max(toward, 0.02)) - d;
+            aim = d + right * clamp(dot(hit, right) / dot(right, right), -1.0, 1.0)
+                + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
         }
-        let v0 = normalize(d - right - up);
-        let v1 = normalize(d + right - up);
-        let v2 = normalize(d + right + up);
-        let v3 = normalize(d - right + up);
-        let sum = edge_of(v0, v1) + edge_of(v1, v2) + edge_of(v2, v3) + edge_of(v3, v0);
-        let size = length(sum);
-        // The panel has a radiance of one over its area.
-        out.power = size * 2.0 * PI / (8.0 * length(cross(right, up)));
-        out.matte = sum / max(size, 1e-9) * sign(dot(sum, d));
-        // Where the mirrored view meets the plane of the panel, or far along it if it never does.
-        let toward = -dot(mirror, light.axis.xyz);
-        let hit = mirror * (depth / max(toward, 0.02)) - d;
-        aim = d + right * clamp(dot(hit, right) / dot(right, right), -1.0, 1.0)
-            + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
     } else {
-        let cone = clamp((dot(-out.matte, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
-        out.power = cone * cone / max(dist2, radius * radius);
+        let cone = clamp((dot(-matte, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
+        power = cone * cone / max(dist2, radius * radius);
         let off = mirror * dot(d, mirror) - d;
         aim = d + off * min(radius * inverseSqrt(max(dot(off, off), 1e-9)), 1.0);
     }
-    out.power = out.power * window * window;
-    out.shine = normalize(aim);
     let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
-    out.focus = wide * wide * unseen(light.along.w, alpha);
-    return out;
+    return Ray(matte, power * window * window, normalize(aim), wide * wide * unseen(light.along.w, alpha));
 }
 
 // What a surface sends to the eye of lamp `i`, which is neither a panel nor has shadow maps. The

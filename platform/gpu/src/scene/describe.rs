@@ -504,10 +504,61 @@ pub struct Sky {
     pub panorama: Option<Surrounded>,
     /// Works out the colours above, and those of the sun and the clouds, from where the sun stands.
     pub air: Option<Air>,
+    /// Shines at night beside the sun, which has set by then. Needs [`Sky::air`].
+    pub moon: Option<Moon>,
+}
+
+/// The sun lights its face, so where the two stand says how much of it there is to see, and how much light it gives:
+/// all across from the sun, half at a right angle and nothing beside it. Shadows are those of the sun until all of it
+/// has set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moon {
+    /// Towards it.
+    pub direction: [f32; 3],
+    /// Irradiance that a full one sends to the top of the air on a surface that faces it. The real one gives
+    /// 400,000 times less than the sun, which takes eyes that adapt. Its light is a little warmer than that of the sun
+    /// and looks blue only to eyes that are used to the dark, which is what the usual one is like.
+    pub color: [f32; 3],
+    /// Half its width in the sky, in radians. The real one has 0.0045.
+    pub size: f32,
+    /// How bright its face is, 1 as the sun makes it. In the dark it looks brighter, as it does to eyes.
+    pub face: f32,
+    /// It is full wherever the sun is.
+    pub full: bool,
+}
+
+impl Default for Moon {
+    fn default() -> Self {
+        Self {
+            direction: [-0.45, 0.5, -0.30],
+            color: [0.04, 0.045, 0.055],
+            size: 0.0045,
+            face: 1.0,
+            full: false,
+        }
+    }
+}
+
+impl Moon {
+    /// What it sends to the top of the air with the sun in this direction. Its light falls off faster than what is
+    /// to see of it, as its dust sends most of it back the way it came (Allen 1976).
+    #[must_use]
+    pub fn light(&self, sun: [f32; 3]) -> [f32; 3] {
+        let long = |v: [f32; 3]| super::dot(v, v).sqrt().max(1e-9);
+        let along = super::dot(self.direction, sun) / (long(self.direction) * long(sun));
+        // Between the sun and the eye as seen from there.
+        let angle = if self.full {
+            0.0
+        } else {
+            (-along).clamp(-1.0, 1.0).acos().to_degrees()
+        };
+        let dimmer = 0.4 * (0.026 * angle + 4e-9 * angle.powi(4));
+        self.color.map(|c| c.max(0.0) * 10.0_f32.powf(-dimmer))
+    }
 }
 
 /// The air around the planet. With it [`Sun::color`] is what the sun sends to the top of it, and the light
-/// that gets through is less and redder the lower the sun stands. The sun may be a moon.
+/// that gets through is less and redder the lower the sun stands. The sun may be a moon, or have [`Sky::moon`] beside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Air {
     /// How much there is, 1 as on Earth. It makes the sky blue, and red in the evening.
@@ -520,7 +571,8 @@ pub struct Air {
     pub height: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
-    /// How bright the stars are, 1 as they look to eyes that are used to the dark. A bright sky hides them.
+    /// How bright the stars are, 1 as they look to eyes that are used to the dark. A bright sky hides them. With
+    /// [`Post::adapt`] over many stops they get brighter as well, and need less.
     pub stars: f32,
 }
 
@@ -750,6 +802,7 @@ impl Default for Environment {
                 tint: 1.0,
                 panorama: None,
                 air: None,
+                moon: None,
             },
             fog: Fog {
                 start: 40.0,

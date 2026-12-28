@@ -50,6 +50,8 @@ mod mirrors;
 mod mist;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/moon.rs"]
+mod moon;
 #[path = "scene/outlooks.rs"]
 mod outlooks;
 #[path = "scene/packed.rs"]
