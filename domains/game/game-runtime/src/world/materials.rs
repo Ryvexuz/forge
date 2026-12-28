@@ -122,7 +122,7 @@ impl LoadedMaterial {
 #[derive(Clone, Copy, Debug)]
 pub enum GroundPicture<'a> {
     File(&'a [u8]),
-    Read(&'a scene::PictureFile),
+    Read(&'a Arc<scene::PictureFile>),
 }
 
 /// A material as the ground wears it.

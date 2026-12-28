@@ -527,7 +527,7 @@ impl Painter {
         show.set_materials(worn, |name| there.pictures.get(name), renderer);
         let file = |name: &str| there.files.get(name).map(Vec::as_slice);
         let material = |name: &str| {
-            let picture = |name: &str| there.pictures.get(name).map(|p| GroundPicture::Read(p));
+            let picture = |name: &str| there.pictures.get(name).map(GroundPicture::Read);
             there.materials?.get(name)?.laid(picture)
         };
         let set = (show.set_ground(there.ground, file, material, renderer)).and_then(|()| {

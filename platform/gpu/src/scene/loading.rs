@@ -5,7 +5,7 @@
 //! card has to do. What is left for the renderer is to submit that, in pieces small enough for the
 //! time between two images.
 use super::cuts;
-use super::decoded::{PictureFile, sum_of};
+use super::decoded::PictureFile;
 use super::graphs::OWN_MAPS;
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
 use super::models::{Bending, Bound, Job, Look, Shelved, key_of, pack_finish, solids};
@@ -20,7 +20,6 @@ use picture_blocks::{Care, Kind, Packed, Ready as Whole, Store, Sum};
 use scene::gltf::{GlbAlphaMode, GlbSampler, GlbWrap};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
@@ -472,34 +471,12 @@ impl ModelLoader {
         self.ctx.features.contains(able)
     }
 
-    /// The same for one that may still be in its file.
+    /// A texture with this picture, whose bytes are all on their way when this returns.
     pub(super) fn file_now(&self, picture: &PictureFile, kind: Kind) -> Result<Changing, String> {
         let shared = self.bring_picture(picture, (kind, false), (self.most(), false))?;
         let made = (shared.made.get()).ok_or("the graphics card did not get it")?;
         self.send(made);
         Ok(Changing(shared))
-    }
-
-    /// A texture with this picture, whose bytes are all on their way when this returns.
-    pub(super) fn picture_now(&self, picture: &Picture, kind: Kind) -> Changing {
-        let size = (picture.width, picture.height);
-        let whole = || sum_of(picture, kind);
-        if let Some(shared) = self.given(size, whole, (kind, false), self.most())
-            && let Some(made) = shared.made.get()
-        {
-            self.send(made);
-            return Changing(shared);
-        }
-        let picture = &*picture.within(self.most(), kind);
-        let size = (picture.width, picture.height);
-        let sum = |kind| Ok::<_, Infallible>(sum_of(picture, kind));
-        let Ok(content) = self.content(size, sum, kind, false);
-        let shared = self.share((content, false));
-        let Ok(made) = self.fill(&shared, content, || {
-            Ok::<_, Infallible>(Cow::Borrowed(picture))
-        });
-        self.send(made);
-        Changing(shared)
     }
 
     /// The same for light, one color for each pixel. `None` if it is not to be compressed, or if

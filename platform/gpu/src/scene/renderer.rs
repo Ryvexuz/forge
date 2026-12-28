@@ -1140,7 +1140,8 @@ impl SceneRenderer {
         ground.check(limit).map_err(GpuError::InvalidInput)?;
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
         let loader = self.models.loader();
-        guarded(&ctx, || self.grounds.add(&ctx, layouts, loader, ground))
+        guarded(&ctx, || self.grounds.add(&ctx, layouts, loader, ground))?
+            .map_err(GpuError::InvalidInput)
     }
 
     /// Puts another ground in the place of one. Its id stays the same.
@@ -1152,8 +1153,9 @@ impl SceneRenderer {
         let (ctx, layouts) = (self.ctx.clone(), &self.layouts);
         let loader = self.models.loader();
         guarded(&ctx, || {
-            self.grounds.replace(&ctx, layouts, loader, id, ground);
-        })
+            self.grounds.replace(&ctx, layouts, loader, id, ground)
+        })?
+        .map_err(GpuError::InvalidInput)
     }
 
     /// Makes room for ground of many kilometres, of which the graphics card gets the tiles near the
@@ -1170,7 +1172,8 @@ impl SceneRenderer {
         let loader = self.models.loader();
         guarded(&ctx, || {
             self.grounds.add_wide(&ctx, layouts, loader, ground)
-        })
+        })?
+        .map_err(GpuError::InvalidInput)
     }
 
     /// Prepares tiles of a wide ground on any thread, for as long as it is not removed.

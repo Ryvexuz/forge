@@ -789,7 +789,7 @@ loaded: 1024 pixels for `low`, 2048 for `medium`, and no limit above.
 BC1 takes half of the memory of BC7 and shows more steps in soft colours. What is missing here: tiles of
 very large pictures, as Unreal has them.
 
-A PNG or JPEG file of a model, a material or a particle is only unpacked if its compressed picture is not there
+A PNG or JPEG file of a model, a material, the ground or a particle is only unpacked if its compressed picture is not there
 yet (`PictureFile`). That is found by the bytes of the file. What bounced light and glowing parts need of its
 colours comes from the small sizes of the compressed picture. A damaged file is therefore named when it goes to the
 card, not when the model is read. Until the first picture of a level, on a Radeon 740M with all compressed pictures
@@ -802,4 +802,5 @@ pictures of plants, while other programs were compiling):
 | Wood | 2.1 s, was 5.0 s | 4.7 s, was 7.5 s | 299 MB, was 463 MB |
 
 The flat pictures that stand in for plants far away (`Model::impostor`) are named after the model that they show, so
-they are only drawn if their compressed form is not there. Pictures of grounds and decals, which are put together from several, and skies are still unpacked every time.
+they are only drawn if their compressed form is not there. In the same way the ground names the pictures that it puts
+together from several. Decals and skies are still unpacked every time.

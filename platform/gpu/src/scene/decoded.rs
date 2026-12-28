@@ -30,8 +30,10 @@ enum From {
     Pixels,
     File(Arc<[u8]>),
     /// They are drawn when somebody needs them. The first says what of.
-    Drawn(Box<[u8]>, Box<dyn Fn() -> Picture + Send + Sync>),
+    Drawn(Box<[u8]>, Drawing),
 }
+
+type Drawing = Box<dyn Fn() -> Result<Picture, String> + Send + Sync>;
 
 impl std::fmt::Debug for From {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -79,7 +81,7 @@ impl PictureFile {
     pub(super) fn drawn(
         name: &[u8],
         size: (u32, u32),
-        draw: impl Fn() -> Picture + Send + Sync + 'static,
+        draw: impl Fn() -> Result<Picture, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             from: From::Drawn(name.into(), Box::new(draw)),
@@ -100,9 +102,14 @@ impl PictureFile {
         let picture = self.picture.get_or_init(|| match &self.from {
             From::Pixels => Err("has no pixels".to_owned()),
             From::File(file) => decode_picture(file),
-            From::Drawn(_, draw) => Ok(draw()),
+            From::Drawn(_, draw) => draw(),
         });
         picture.as_ref().map_err(String::clone)
+    }
+
+    /// Whether somebody has needed its pixels.
+    pub fn is_unpacked(&self) -> bool {
+        self.picture.get().is_some()
     }
 
     /// Says what is wrong with it, as far as that shows without its pixels, for a graphics card with
@@ -223,7 +230,7 @@ mod tests {
             let count = count.clone();
             PictureFile::drawn(name, (2, 1), move || {
                 count.fetch_add(1, Ordering::Relaxed);
-                Picture::new((2, 1, vec![7; 8]))
+                Ok(Picture::new((2, 1, vec![7; 8])))
             })
         };
         let (one, same, other) = (drawn(b"one"), drawn(b"one"), drawn(b"other"));

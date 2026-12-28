@@ -6,7 +6,7 @@ use super::models::{File, HERE, ball, front, shot, surrounded};
 use super::*;
 use gpu::scene::{
     Decal, DecalPicture, GroundLayer, Model, ModelId, Panorama, Particle, ParticleBatch,
-    ParticleLook, Picture, Placed,
+    ParticleLook, Picture, PictureFile, Placed,
 };
 use gpu::{GpuContext, GpuContextOptions};
 use materials::{As, Parameter, ParameterKind, PictureOf, Wrap, compile};
@@ -350,10 +350,13 @@ fn cards_without_compressed_pictures_get_them_as_they_are() {
 fn ground_and_skies_are_compressed_too() {
     let _gpu = serial();
     let folder = Folder::new("ground");
-    let picture = |color: fn(f32, f32) -> [f32; 4]| Picture {
-        width: 256,
-        height: 256,
-        rgba: painted(256, color).concat(),
+    let picture = |color: fn(f32, f32) -> [f32; 4]| {
+        let picture = Picture {
+            width: 256,
+            height: 256,
+            rgba: painted(256, color).concat(),
+        };
+        Arc::new(PictureFile::from(picture))
     };
     let (color, normal) = (picture(stone), picture(bumps));
     let layers = [GroundLayer {
@@ -429,8 +432,9 @@ fn ground_materials_and_particles_show_their_compressed_pictures_when_those_are_
         rgba: painted(256, stone).concat(),
     };
     let heights = [0.0; 33 * 33];
+    let laid = Arc::new(PictureFile::from(picture.clone()));
     let layers = [GroundLayer {
-        color: Some(&picture),
+        color: Some(&laid),
         tile: 4.0,
         ..GroundLayer::default()
     }];
@@ -756,6 +760,62 @@ fn a_file_is_not_unpacked_if_its_compressed_picture_is_there() {
     let got = shown(&mut scene, &model);
     let (near, _) = gap(&want, &got);
     assert!(near < 1.0, "{near}");
+}
+
+/// Height and roughness go into the other pictures of a layer, which are kept as they are then.
+#[test]
+fn pictures_of_ground_are_not_unpacked_on_the_next_start() {
+    let _gpu = serial();
+    let folder = Folder::new("ground-files");
+    let file = |color: fn(f32, f32) -> [f32; 4]| -> Arc<[u8]> {
+        let texels = painted(256, color);
+        let png = mediaio::png::export_rgba_png_bytes(256, 256, texels.as_flattened());
+        png.unwrap().into()
+    };
+    let files = [file(stone), file(bumps), file(|x, y| [1.0, y, x, 1.0])];
+    let heights = hills(33, 33, 0.5);
+    let shot = || {
+        let pictures = files.each_ref();
+        let pictures = pictures.map(|file| Arc::new(PictureFile::open(file).unwrap()));
+        let [color, normal, data] = pictures.each_ref();
+        let layers = [(None, 4.0), (Some(data), 3.0)].map(|(data, tile)| GroundLayer {
+            color: Some(color),
+            normal: Some(normal),
+            data,
+            tile,
+            ..GroundLayer::default()
+        });
+        let mut scene = capture(&World::default());
+        let store = folder.hold(&mut scene);
+        let renderer = scene.renderer_mut();
+        let ids = [renderer
+            .add_ground(&gpu::scene::Ground {
+                layers: &layers,
+                mix: Some(gpu::scene::GroundMix {
+                    columns: 2,
+                    rows: 2,
+                    shares: &[255, 0, 0, 255].repeat(2),
+                }),
+                ..ground(33, 33, 0.5, &heights)
+            })
+            .unwrap()];
+        store.finish();
+        let camera = Camera::look_at([0.0, 5.0, 12.0], [0.0, 2.5, 0.0], 1.0);
+        let mut frame = Frame::new(camera, lit());
+        frame.grounds = &ids;
+        let mut image = scene.capture(&frame, 200, 200).unwrap();
+        while scene.renderer().has_better_pictures() {
+            image = scene.capture(&frame, 200, 200).unwrap();
+        }
+        (image, pictures.map(|picture| picture.is_unpacked()))
+    };
+    let (first, unpacked) = shot();
+    assert_eq!(unpacked, [true; 3]);
+    let (next, unpacked) = shot();
+    assert_eq!(unpacked, [false; 3]);
+    // What bounces off the ground comes from fewer pixels then.
+    let (_, most) = gap(&first, &next);
+    assert!(most <= 1, "{most}");
 }
 
 #[test]

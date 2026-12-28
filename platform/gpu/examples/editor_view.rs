@@ -6,11 +6,12 @@
 use gpu::scene::noise::fbm;
 use gpu::scene::{
     Camera, Display, Environment, Frame, Grid, Ground, GroundLayer, GroundMix, Instance, Line,
-    Mesh, Outline, Picture, Region, SceneCapture, Surface, World,
+    Mesh, Outline, Picture, PictureFile, Region, SceneCapture, Surface, World,
 };
 use mediaio::png::export_rgba_png_bytes;
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SIDE: u32 = 2049;
@@ -116,7 +117,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut heights: Vec<f32> = (0..SIDE * SIDE)
         .map(|i| height(side(i % SIDE, SIDE), side(i / SIDE, SIDE)))
         .collect();
-    let pictures = [(1, 0.7), (2, 0.9), (4, 0.5)].map(|(seed, strength)| picture(seed, strength));
+    let pictures = [(1, 0.7), (2, 0.9), (4, 0.5)]
+        .map(|(seed, strength)| Arc::new(PictureFile::from(picture(seed, strength))));
     let layer = |i: usize, tint, tile, roughness| GroundLayer {
         color: Some(&pictures[i]),
         tint,

@@ -283,7 +283,7 @@ impl Model {
         let both = Arc::new(OnceLock::new());
         let picture = |which: usize| {
             let (model, both) = (model.clone(), both.clone());
-            let draw = move || both.get_or_init(|| model.draw_all())[which].clone();
+            let draw = move || Ok(both.get_or_init(|| model.draw_all())[which].clone());
             let name = [&name[..], &[which as u8]].concat();
             let file = PictureFile::drawn(&name, size, draw);
             Some(Image::Pixels(Arc::new(file)))
