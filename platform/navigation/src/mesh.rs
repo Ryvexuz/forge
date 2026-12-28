@@ -9,6 +9,7 @@ use foundation::vec::Vec3;
 use crate::build::{Grid, Triangle, build_tile};
 use crate::kept::{self, TileStore};
 use crate::path::Step;
+use crate::survey::Surveyor;
 use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
 use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, MAX_COORDINATE,
@@ -32,7 +33,55 @@ pub(crate) struct Bucket {
 pub struct Sorted {
     grid: Grid,
     geometry: Arc<Geometry>,
-    tiles: BTreeMap<(i32, i32), Bucket>,
+    tiles: Arc<BTreeMap<(i32, i32), Bucket>>,
+}
+
+impl Sorted {
+    pub(crate) fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+
+    /// The triangles of the tiles from column `first` to column `last`, tile by tile. The rows
+    /// are for the caller to look at.
+    pub(crate) fn within(
+        &self,
+        first: [i32; 2],
+        last: [i32; 2],
+    ) -> impl Iterator<Item = ((i32, i32), &[u32])> {
+        let range = (first[0], first[1])..=(last[0], last[1]);
+        let tiles = self.tiles.range(range);
+        tiles.map(|(&coord, bucket)| (coord, bucket.triangles.as_slice()))
+    }
+}
+
+/// Adds the triangles `indices` of a geometry, in ascending order, to what a tile is built from.
+/// `bodies` counts the solid bodies in it.
+pub(crate) fn add_triangles(
+    geometry: &Geometry,
+    indices: impl Iterator<Item = u32>,
+    bodies: &mut u32,
+    triangles: &mut Vec<Triangle>,
+) {
+    let mut last = None;
+    for index in indices {
+        let index = index as usize;
+        let body = geometry.bodies.get(index).copied();
+        let mut solid = 0;
+        if geometry.solid && body != Some(LOOSE) {
+            if last != Some(body) {
+                last = Some(body);
+                *bodies += 1;
+            }
+            solid = *bodies;
+        }
+        let corners = geometry.triangles[index].map(|vertex| geometry.vertices[vertex as usize]);
+        let area = geometry.areas.get(index).copied().unwrap_or_default();
+        triangles.push(Triangle {
+            corners,
+            area,
+            solid,
+        });
+    }
 }
 
 /// Sorts geometry for a mesh on any thread. For a large piece of ground this takes much longer
@@ -44,7 +93,7 @@ impl Sorter {
     pub fn sort(self, geometry: Arc<Geometry>) -> Result<Sorted, Error> {
         Ok(Sorted {
             grid: self.0,
-            tiles: self.tiles(&geometry)?,
+            tiles: Arc::new(self.tiles(&geometry)?),
             geometry,
         })
     }
@@ -354,6 +403,20 @@ impl NavMesh {
         Sorter(self.grid)
     }
 
+    /// What a [`Surveyor`] needs, with the geometry of those sources that `takes` says, and
+    /// with all volumes. Ground that `filter` does not allow counts as not there.
+    pub fn surveyor(&self, takes: impl Fn(u64) -> bool, filter: Filter) -> Surveyor {
+        let sources = self.sources.iter().filter(|(id, _)| takes(**id));
+        Surveyor::new(
+            self.shape,
+            self.settings.clone(),
+            self.grid,
+            sources.map(|(_, sorted)| sorted.clone()).collect(),
+            self.volumes.values().cloned().collect(),
+            filter,
+        )
+    }
+
     /// The same as [`NavMesh::set_source`], with what a [`Sorter`] of this mesh made, or of one
     /// with the same shape and settings.
     pub fn set_sorted(&mut self, id: u64, sorted: Sorted) -> Result<(), Error> {
@@ -363,7 +426,7 @@ impl NavMesh {
         let tiles = &sorted.tiles;
         let old = self.sources.remove(&id);
         let old_tiles = old.as_ref().map(|source| &source.tiles);
-        for (coord, bucket) in tiles {
+        for (coord, bucket) in tiles.iter() {
             let before = old_tiles.and_then(|tiles| tiles.get(coord));
             if before.is_none_or(|before| before.hash != bucket.hash) {
                 self.mark(*coord);
@@ -621,31 +684,8 @@ impl NavMesh {
         let mut bodies = 0;
         for id in self.tile_sources.get(&coord).into_iter().flatten() {
             let source = &self.sources[id];
-            let mut last = None;
-            for &index in &source.tiles[&coord].triangles {
-                let body = source.geometry.bodies.get(index as usize).copied();
-                let mut solid = 0;
-                if source.geometry.solid && body != Some(LOOSE) {
-                    if last != Some(body) {
-                        last = Some(body);
-                        bodies += 1;
-                    }
-                    solid = bodies;
-                }
-                let corners = source.geometry.triangles[index as usize]
-                    .map(|vertex| source.geometry.vertices[vertex as usize]);
-                let area = source
-                    .geometry
-                    .areas
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or_default();
-                triangles.push(Triangle {
-                    corners,
-                    area,
-                    solid,
-                });
-            }
+            let indices = source.tiles[&coord].triangles.iter().copied();
+            add_triangles(&source.geometry, indices, &mut bodies, &mut triangles);
         }
         triangles
     }

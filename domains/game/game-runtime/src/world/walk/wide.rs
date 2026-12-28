@@ -72,6 +72,16 @@ impl Raster {
         all.filter(|&piece| away(piece) <= reach).collect()
     }
 
+    /// The pieces that reach into the rectangle from `low` to `high`, x first, then z.
+    pub fn pieces_over(self, low: [f32; 2], high: [f32; 2]) -> impl Iterator<Item = Piece> {
+        let side = self.cell() * CELLS as f32;
+        let count = (self.tiles * PIECES) as f32;
+        let end = |v: f32| ((v + self.size * 0.5) / side).clamp(0.0, count);
+        let [columns, rows] =
+            [0, 1].map(|axis| end(low[axis]).floor() as i32..end(high[axis]).ceil() as i32);
+        rows.flat_map(move |row| columns.clone().map(move |column| [column, row]))
+    }
+
     /// The tile that a piece belongs to.
     pub fn tile_of(self, [column, row]: Piece) -> TileId {
         TileId {

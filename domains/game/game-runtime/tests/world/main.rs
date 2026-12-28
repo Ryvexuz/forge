@@ -46,3 +46,4 @@ mod time;
 mod touch;
 mod walk;
 mod water;
+mod wide;

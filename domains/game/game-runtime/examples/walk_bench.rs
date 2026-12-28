@@ -15,6 +15,7 @@
 //! - `--minds` gives the walkers minds in place of scripts, half of them against the other half: they
 //!   look around, chase whom they see, search, and else go about
 //! - `--threads 4` for the surfaces and the walkers
+//! - `--cross SPEED` drives the player and sends the walkers across large ground at that speed
 //! - `--costs` says what the parts of a step cost, and what the longest steps spent their time on
 
 use std::error::Error;
@@ -100,6 +101,8 @@ struct Options {
     minds: bool,
     threads: Option<usize>,
     costs: bool,
+    /// Metres per second at which the player and the walkers cross large ground.
+    cross: Option<f32>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -117,6 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         minds: false,
         threads: None,
         costs: false,
+        cross: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -134,6 +138,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--driven" => options.driven = true,
             "--minds" => options.minds = true,
             "--costs" => options.costs = true,
+            "--cross" => {
+                options.cross = Some(value()?.parse()?);
+                options.land = true;
+            }
             _ => return Err(format!("`{arg}` is not known").into()),
         }
     }
@@ -142,7 +150,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         options.size = (tiles.next_power_of_two() * TILE) as f32;
     }
     let folder = std::env::temp_dir().join(format!("forge-walk-bench-{}", std::process::id()));
-    let result = make(&folder, &options).and_then(|level| run(&level, &options));
+    let level = match options.cross {
+        Some(speed) => crossing(&folder, &options, speed),
+        None => make(&folder, &options),
+    };
+    let result = level.and_then(|level| run(&level, &options));
     fs::remove_dir_all(&folder)?;
     result
 }
@@ -166,6 +178,7 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let begin = Instant::now();
     let mut most_walking = 0;
     let (mut told, mut thinks) = (Vec::new(), 0);
+    let mut crossers = Crossers::new(&game, options.cross);
     while times.len() < count {
         let frame = Instant::now();
         let steps = if options.played {
@@ -191,6 +204,9 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
                 Walking::Unreachable if thinks > 0 => told.push(std::mem::take(&mut thinks)),
                 _ => {}
             }
+        }
+        if steps > 0 {
+            crossers.look(&game, times.len());
         }
         if times.len() % 60 == 0 {
             most_walking = most_walking.max(walking(&game));
@@ -225,7 +241,73 @@ fn run(level: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     if options.costs {
         println!("{}", game.take_costs());
     }
+    crossers.tell();
+    if let Some((squares, bytes)) = game.world().navigation_map() {
+        println!("map of long ways: {squares} squares, {} KiB", bytes / 1024);
+    }
     Ok(())
+}
+
+/// How the walkers that cross large ground get on.
+struct Crossers {
+    speed: f32,
+    /// Where each started, was a step ago, and in how many steps it hardly moved.
+    all: Vec<(u64, [f32; 2], [f32; 2], usize)>,
+    /// Steps looked at.
+    steps: usize,
+}
+
+impl Crossers {
+    /// The steps that a walker has to get going.
+    const START: usize = 120;
+
+    fn new(game: &Game, speed: Option<f32>) -> Self {
+        let ids = speed.map_or_else(Vec::new, |_| game.world().find_by_tag("walker"));
+        let all = ids.into_iter().filter_map(|id| {
+            let at = game.world().transform(id)?.translation;
+            Some((id, [at.x, at.z], [at.x, at.z], 0))
+        });
+        Self {
+            speed: speed.unwrap_or_default(),
+            all: all.collect(),
+            steps: 0,
+        }
+    }
+
+    fn look(&mut self, game: &Game, step: usize) {
+        self.steps += usize::from(step > Self::START);
+        let least = self.speed * STEP as f32 * 0.25;
+        for (id, _, before, slow) in &mut self.all {
+            let Some(at) = game.world().transform(*id) else {
+                continue;
+            };
+            let at = [at.translation.x, at.translation.z];
+            let moved = (at[0] - before[0]).hypot(at[1] - before[1]);
+            let there = matches!(game.world().walking(*id), Walking::Arrived);
+            *slow += usize::from(step > Self::START && !there && moved < least);
+            *before = at;
+        }
+    }
+
+    fn tell(&self) {
+        if self.all.is_empty() {
+            return;
+        }
+        let gone = |(_, from, at, _): &(u64, [f32; 2], [f32; 2], usize)| {
+            (at[0] - from[0]).hypot(at[1] - from[1])
+        };
+        let count = self.all.len() as f32;
+        let mean = self.all.iter().map(gone).sum::<f32>() / count;
+        let least = self.all.iter().map(gone).fold(f32::MAX, f32::min);
+        let slow: usize = self.all.iter().map(|walker| walker.3).sum();
+        let worst = self.all.iter().map(|walker| walker.3).max().unwrap_or(0);
+        println!(
+            "walkers got {mean:.0} m on the average and {least:.0} m at least; slower than a \
+             quarter of their speed in {:.1} % of their steps, the worst in {worst} of {}",
+            100.0 * slow as f32 / (count * self.steps.max(1) as f32),
+            self.steps
+        );
+    }
 }
 
 fn walking(game: &Game) -> usize {
@@ -236,6 +318,88 @@ fn walking(game: &Game) -> usize {
 }
 
 // ---------------------------------------------------------------- the world
+
+/// Sent far off at the start.
+const CROSSER: &str = "
+local P = parameters({ to = vector.zero, speed = 1 })
+function start() entity:walk_to(P.to, { speed = P.speed }) end
+";
+
+/// Hills of large ground, a player who drives across them, and walkers beside who are sent to
+/// the far end at the same speed.
+fn crossing(folder: &Path, options: &Options, speed: f32) -> Result<PathBuf, Box<dyn Error>> {
+    fs::create_dir_all(folder.join("levels"))?;
+    let size = options.size;
+    let edge = size / 2.0;
+    let height = |x: f32, z: f32| 8.0 * (x / 60.0).sin() * (z / 45.0).cos();
+    let mut text = "BSLEVEL 2\nlevel \"Across\"\n".to_owned();
+    let _ = writeln!(text, "world\n  size {size} 200 {size}");
+    text += "  navigation radius 0.4 height 1.8 climb 0.35 slope 50\n";
+    let driver = format!(
+        "function control(dt) entity.velocity = vector.create({speed}, entity.velocity.y, 0) end"
+    );
+    for (name, code) in [("crosser", CROSSER), ("driver", driver.as_str())] {
+        let file = format!("{name}.luau");
+        fs::write(folder.join(&file), code)?;
+        let asset = Asset::from_file(folder, AssetKind::Script, &file)?;
+        let _ = write!(
+            text,
+            "asset {name} {} \"{file}\"\n  sha256 {}\n  bytes {}\n",
+            AssetKind::Script.as_str(),
+            asset.sha256,
+            asset.bytes
+        );
+    }
+    let place = |point: usize| point as f32 - edge;
+    Land::build(
+        &folder.join("hills.land"),
+        size as usize / TILE,
+        0,
+        |x, z, to| {
+            *to.height = height(place(x), place(z));
+        },
+    )?;
+    let asset = Asset::from_file(folder, AssetKind::Ground, "hills.land")?;
+    let _ = write!(
+        text,
+        "asset hills {} \"hills.land\"\n  sha256 {}\n  bytes {}\n\
+         terrain\n  size {size}\n  file hills\n",
+        AssetKind::Ground.as_str(),
+        asset.sha256,
+        asset.bytes
+    );
+    let from = -edge + 40.0;
+    let _ = write!(
+        text,
+        "entity 2 \"Driver\"\n  position {from} {:.3} 0\n  always\n  script driver\n  \
+         collider capsule 0.4 1.8 character 70 offset 0 0.9 0\n\
+         entity 3 \"Eye\"\n  parent 2\n  position 0 1.7 0\n  \
+         camera fov 60 near 0.1 far 500 active\n",
+        height(from, 0.0) + 0.2
+    );
+    // Half of them by the player, half far apart where nobody is.
+    for n in 0..options.walkers {
+        let z = if n % 2 == 0 {
+            4.0 + n as f32
+        } else {
+            (n as f32 / options.walkers as f32 - 0.5) * (size - 200.0)
+        };
+        let (to_x, to_z) = (edge - 40.0, z);
+        let _ = write!(
+            text,
+            "entity {} \"Crosser {n}\"\n  position {from} {:.3} {z}\n  tags walker\n  \
+             walker speed {speed}\n  \
+             collider capsule 0.3 1.8 character 70 offset 0 0.9 0\n  script crosser\n  \
+             param speed number {speed}\n  param to vec3 {to_x} {:.3} {to_z}\n",
+            n + 10,
+            height(from, z) + 0.2,
+            height(to_x, to_z)
+        );
+    }
+    let level = folder.join("levels/across.bslevel");
+    fs::write(&level, text)?;
+    Ok(level)
+}
 
 fn make(folder: &Path, options: &Options) -> Result<PathBuf, Box<dyn Error>> {
     fs::create_dir_all(folder.join("levels"))?;

@@ -18,6 +18,8 @@ const STRAYS: (f32, f32) = (0.02, 0.08);
 const MOST: usize = 40_000;
 /// All pieces of a model have no more triangles than this if any version of the model has fewer.
 const MOST_IN_ALL: usize = 800_000;
+/// With at least as many triangles as this, leaves are a crown, see [`Body::of_model`].
+const CROWN: usize = 256;
 /// Sides of the pictures that colours are taken from.
 const SMALL: usize = 32;
 
@@ -32,7 +34,8 @@ pub(super) struct Triangle {
     /// Light that it gives off, see [`pack_light`].
     pub glow: u32,
     pub c: Vec3,
-    /// [`BOTH`] and [`LAMP`].
+    /// [`BOTH`] and [`LAMP`], and in the upper three bytes what comes through of the light that falls on the other
+    /// side, as in `color`.
     pub both: u32,
 }
 
@@ -255,8 +258,8 @@ impl Body {
             let shape = &part.geometry;
             let (first, count) = level.map_or((shape.first_index, shape.indices), |l| l.parts[at]);
             let own = &indices[first as usize..(first + count) as usize];
-            // Colour, and glow as in `maps_of`.
-            for info in [maps[0], maps[4]].into_iter().flatten() {
+            // Colour, glow, and how much of the light comes through leaves, as in `maps_of`.
+            for info in [maps[0], maps[4], maps[17], maps[18]].into_iter().flatten() {
                 if let Some(image) = model.textures[info.index]
                     && let Some(picture) = &model.images[image]
                 {
@@ -287,6 +290,10 @@ impl Body {
                 .emissive_factor
                 .map(|v| v * material.emissive_strength);
             let cut = material.alpha_mode == GlbAlphaMode::Mask;
+            // Of a heap of leaves that are there by a third, a third are there. To light that goes through all of
+            // it this is the same, and rays have less to look at.
+            let crown = material.diffuse_transmission.is_some() && own.len() / 3 >= CROWN;
+            let mut owed = 0.5;
             let (triangles, materials) = heap(&mut limbs, hangs);
             for corners in own.as_chunks::<3>().0 {
                 let [a, b, c] = corners.map(|i| moved(place, model.positions[i as usize]));
@@ -306,14 +313,33 @@ impl Body {
                     factor[k] * texel[k] * paint
                 });
                 let light = shown(maps[4], *corners).unwrap_or([1.0; 4]);
-                let there = if cut { factor[3] * texel[3] } else { 1.0 };
+                let mut there = if cut { factor[3] * texel[3] } else { 1.0 };
+                // Leaves and what has holes are often made to be drawn from one side, but nothing is ever inside of them.
+                let sheet = material.double_sided
+                    || material.diffuse_transmission.is_some()
+                    || there < 0.95;
+                if crown {
+                    owed += there.min(1.0);
+                    if owed < 1.0 {
+                        continue;
+                    }
+                    (owed, there) = (owed - 1.0, 1.0);
+                }
+                // As in model.wgsl.
+                let (kept, leaf) = material.diffuse_transmission.map_or((1.0, 0), |leaf| {
+                    let share = leaf.factor * shown(maps[17], *corners).unwrap_or([1.0; 4])[3];
+                    let share = share.clamp(0.0, 1.0);
+                    let texel = shown(maps[18], *corners).unwrap_or([1.0; 4]);
+                    let through = std::array::from_fn(|k| leaf.color[k] * texel[k] * share);
+                    (1.0 - share, pack_color(through, 0.0) << 8)
+                });
                 triangles.push(Triangle {
                     a,
-                    color: pack_color(color, there),
+                    color: pack_color(color.map(|v| v * kept), there),
                     b,
                     glow: pack_light(std::array::from_fn(|k| glow[k] * light[k])),
                     c,
-                    both: u32::from(material.double_sided),
+                    both: u32::from(sheet) | leaf,
                 });
                 materials.push(part.material as u32);
             }
@@ -340,7 +366,7 @@ impl Body {
                     continue;
                 }
                 let triangle = Triangle {
-                    both: piece.triangles[at].both & BOTH,
+                    both: piece.triangles[at].both & !LAMP,
                     ..piece.triangles[at]
                 };
                 let white = |sides| Triangle {
