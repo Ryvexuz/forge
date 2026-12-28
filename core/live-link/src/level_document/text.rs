@@ -104,12 +104,7 @@ impl Writer {
                 }
                 None => {}
             }
-            for (part, asset) in &model.materials {
-                let _ = write!(line, " material {asset}");
-                if !part.is_empty() {
-                    let _ = write!(line, " on {}", quoted(part));
-                }
-            }
+            wear(&mut line, &model.materials);
             self.line(&line);
         }
         if let Some(collider) = &c.collider {
@@ -972,8 +967,18 @@ fn breakable(line: &mut Line<'_>) -> Read<Breakable> {
     Ok(out)
 }
 
+/// Writes what [`materials`] reads.
+pub(super) fn wear(line: &mut String, materials: &BTreeMap<String, String>) {
+    for (part, asset) in materials {
+        let _ = write!(line, " material {asset}");
+        if !part.is_empty() {
+            let _ = write!(line, " on {}", quoted(part));
+        }
+    }
+}
+
 /// The materials that a model wears in place of its own.
-fn materials(line: &mut Line<'_>) -> Read<BTreeMap<String, String>> {
+pub(super) fn materials(line: &mut Line<'_>) -> Read<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     while line.take("material") {
         let asset = line.name("a material asset")?;

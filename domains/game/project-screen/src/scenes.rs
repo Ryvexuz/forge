@@ -337,7 +337,10 @@ impl Painter {
             }
         }
         let layers = level.terrain.iter().flat_map(|ground| &ground.layers);
-        for asset in layers.filter_map(|layer| layer.material.as_ref()) {
+        let plants = level.terrain.iter().flat_map(|terrain| &terrain.plants);
+        let plants = plants.flat_map(|plant| plant.materials.values());
+        let layers = layers.filter_map(|layer| layer.material.as_ref());
+        for asset in layers.chain(plants) {
             if let Some(Ok(read)) =
                 path_of(asset).map(|path| read_material(root, path, &mut pictures))
             {

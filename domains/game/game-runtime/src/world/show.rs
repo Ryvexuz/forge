@@ -24,7 +24,7 @@ use super::crew::{Crew, Task};
 use super::decals::LoadedDecal;
 use super::floor::Floor;
 use super::game::Game;
-use super::greenery::Greenery;
+use super::greenery::{ClothOf, Greenery, ModelOf};
 use super::marks::Marks;
 use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
@@ -116,6 +116,8 @@ pub struct Show {
     puffs: Puffs,
     marks: Marks,
     wardrobe: Wardrobe,
+    /// Materials that the ground has under another name than [`Self::set_materials`].
+    names: BTreeMap<String, String>,
     /// Materials that somebody edits while the game goes on, by asset name.
     tried: BTreeMap<String, Tried>,
     pools: Pools,
@@ -164,9 +166,10 @@ impl Show {
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
         }
+        // Plants wear some of these, and the first picture has all plants.
+        self.sync_pictures(level, renderer);
         self.follow_ground(game.picture().view.eye, renderer);
         self.lay_sky(level, renderer)?;
-        self.sync_pictures(level, renderer);
         self.level = Some(level.clone());
         Ok(())
     }
@@ -335,6 +338,12 @@ impl Show {
         self.wardrobe.set(materials, picture, renderer)
     }
 
+    /// Says what [`Self::set_materials`] calls the materials that plants name in what
+    /// [`Self::set_ground`] is given. Without it the names are the same.
+    pub fn set_names(&mut self, names: BTreeMap<String, String>) {
+        self.names = names;
+    }
+
     /// The materials that the renderer has, to ask how far they have come.
     pub fn wardrobe(&mut self) -> &mut Wardrobe {
         &mut self.wardrobe
@@ -457,8 +466,14 @@ impl Show {
         }
         let models = &self.models;
         let model = |name: &str| models.get(name).map(|(model, look)| (model, look.id()));
+        let (wardrobe, names) = (&self.wardrobe, &self.names);
+        let cloth = |name: &str| {
+            let name = names.get(name).map_or(name, String::as_str);
+            wardrobe.cloth(name)
+        };
         let mut budget = UPLOADS;
-        let grows = (self.greenery).follow(eye, model, renderer, &mut budget, &mut self.notes);
+        let all = (&model as ModelOf<'_>, &cloth as ClothOf<'_>);
+        let grows = (self.greenery).follow(eye, all, renderer, &mut budget, &mut self.notes);
         grows
             | match self.floor.follow(eye, renderer) {
                 Ok((changed, goes_on)) => changed || goes_on,
@@ -514,6 +529,7 @@ impl Show {
         self.puffs.forget();
         self.marks.forget();
         self.wardrobe.forget();
+        self.names.clear();
         self.told = false;
     }
 

@@ -1,10 +1,14 @@
 //! Many copies of a model, the flat pictures that stand in for them, and grass.
+use super::graphs::{all, def, wear, word};
 use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{
-    Backdrop, Ground, GroundLayer, Meadow, Model, ModelId, Particle, ParticleBatch, ParticleLook,
-    Placed, Press, Quality, Rows, Smoothing, Stand, StandCopy, StandLevel, StandPatch,
+    Backdrop, Cloth, Dress, GraphId, Ground, GroundLayer, Meadow, Model, ModelId, Particle,
+    ParticleBatch, ParticleLook, Placed, Press, Quality, Rows, Smoothing, Stand, StandCopy,
+    StandLevel, StandPatch,
 };
+use materials::{Blend, MaterialDef, Sides, Value, compile};
+use std::sync::Arc;
 
 /// A trunk, a crown that is not in the middle and a red fruit, so every side looks different. The
 /// crown has the material of leaves, which are cut out.
@@ -92,6 +96,7 @@ fn stand<'a>(patch: &'a StandPatch, levels: &'a [StandLevel], flat: Option<Model
         patch,
         levels,
         flat,
+        dresses: &[],
         reach: 1000.0,
         shadows: true,
     }
@@ -1158,6 +1163,7 @@ fn small_plants_give_way_and_trees_do_not() {
             patch: &patch,
             levels: &always(id),
             flat: None,
+            dresses: &[],
             reach: 100.0,
             shadows: false,
         };
@@ -1341,6 +1347,151 @@ fn time_of_grass() {
     }
 }
 
+/// Blue all over, with holes above a height of the model if there is one.
+fn blue(cut: Option<f32>) -> MaterialDef {
+    let color = ("color", Value::of(&[0.05, 0.1, 0.9]));
+    let Some(cut) = cut else {
+        return def(&[("output", &[], &[color])]);
+    };
+    let mut def = def(&[
+        ("position", &[], &[("in", word("model"))]),
+        (
+            "subtract",
+            &[("b", "1.y")],
+            &[("a", Value::Number(cut + 0.5))],
+        ),
+        ("output", &[("alpha", "2")], &[color]),
+    ]);
+    (def.blend, def.sides) = (Blend::Cut, Sides::Both);
+    def
+}
+
+fn on(material: u32, graph: GraphId) -> Dress<'static> {
+    Dress {
+        material: Some(material),
+        ..all(graph, &[])
+    }
+}
+
+/// Copies in a material of nodes look like models that wear it one by one, and others do not notice.
+#[test]
+fn a_stand_wears_materials_of_nodes_and_its_neighbour_stays_as_it_was() {
+    let _gpu = serial();
+    let world = World {
+        meshes: vec![plane(20.0)],
+        materials: vec![grey(0.6, 0.9)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    };
+    let mut scene = capture(&world);
+    let model = tree(r#","translation":[0.3,0.1,-0.2],"scale":[0.8,0.8,0.8]"#);
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    let camera = looking([0.0, 3.0, 11.0], [0.0, 1.2, 0.0]);
+    let places = [[-2.5, 0.0, 0.0], [2.5, 0.0, 0.0]].map(|p| put(p, 0.7, 1.0));
+    let patches = places.map(|place| StandPatch::new(&[copy(place)], model.bounds()).unwrap());
+    let levels = always(id);
+    let mut planted = |scene: &mut SceneCapture, dresses: [&[Dress]; 2]| {
+        let mut stands = [0, 1].map(|i| stand(&patches[i], &levels, None));
+        for (stand, dresses) in stands.iter_mut().zip(dresses) {
+            stand.dresses = dresses;
+        }
+        let frame = Frame {
+            stands: &stands,
+            ..Frame::new(camera, day())
+        };
+        shot(scene, &frame)
+    };
+    let before = planted(&mut scene, [&[], &[]]);
+    let [plain, holes] = [blue(None), blue(Some(1.6))].map(|def| wear(&mut scene, &def));
+    assert!(planted(&mut scene, [&[], &[]]).rgba == before.rgba);
+    // On all of it, on its crown alone, and with holes that let the light through.
+    let whole = [all(plain, &[])];
+    let crown = [on(1, plain)];
+    let some = [on(1, holes), on(0, plain)];
+    for (which, dresses) in [&whole[..], &crown, &some].into_iter().enumerate() {
+        let after = planted(&mut scene, [&[], dresses]);
+        let half = |image: &CapturedImage, right: bool| {
+            let rows = image.rgba.chunks(image.width as usize * 4);
+            let split = image.width as usize * 2;
+            rows.flat_map(|row| if right { &row[split..] } else { &row[..split] })
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert!(half(&after, false) == half(&before, false), "{which}");
+        assert!(half(&after, true) != half(&before, true), "{which}");
+        let mut models = places.map(|place| Placed::new(id, place));
+        models[1].dresses = dresses;
+        let frame = Frame {
+            models: &models,
+            ..Frame::new(camera, day())
+        };
+        let off = furthest(&shot(&mut scene, &frame), &after);
+        assert!(off <= 2, "{which}: {off} levels apart");
+    }
+    let again = planted(&mut scene, [&[], &[]]);
+    assert!(again.rgba == before.rgba, "something was left behind");
+}
+
+/// From far away its flat picture wears the same, with the same holes.
+#[test]
+fn a_flat_picture_shows_what_the_plant_wears() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let model = tree("");
+    let id = scene.renderer_mut().add_model(&model).unwrap();
+    // Stripes of the model's own colour and of none, in the coordinates of the crown.
+    let mut stripes = def(&[
+        ("own", &[], &[]),
+        ("coordinates", &[], &[("scale", Value::of(&[6.0, 6.0]))]),
+        ("fraction", &[("x", "2.x")], &[]),
+        ("output", &[("color", "1.color"), ("alpha", "3")], &[]),
+    ]);
+    (stripes.blend, stripes.sides) = (Blend::Cut, Sides::Both);
+    for (name, def, on_crown) in [("blue", blue(None), false), ("stripes", stripes, true)] {
+        let graph = wear(&mut scene, &def);
+        let dress = [if on_crown {
+            on(1, graph)
+        } else {
+            all(graph, &[])
+        }];
+        let cloth = Cloth {
+            material: dress[0].material,
+            compiled: Arc::new(compile(&def, false).unwrap()),
+            pictures: Vec::new(),
+        };
+        let flat = model.dressed(&[cloth]).impostor();
+        let flat = scene.renderer_mut().add_model(&flat).unwrap();
+        let bounds = model.bounds();
+        let patch = StandPatch::new(&[copy(at([0.0; 3]))], bounds).unwrap();
+        let mut take = |levels: &[StandLevel], flat, dresses: &[Dress]| {
+            let stands = [Stand {
+                dresses,
+                ..stand(&patch, levels, flat)
+            }];
+            let camera = Camera {
+                fov_y: 0.12,
+                ..looking([20.0, 6.0, 55.0], [0.0, 1.8, 0.0])
+            };
+            let frame = Frame {
+                backdrop: Backdrop::Clear,
+                stands: &stands,
+                ..Frame::new(camera, day())
+            };
+            covered(&shot(&mut scene, &frame))
+        };
+        let plain = take(&always(id), None, &[]);
+        let real = take(&always(id), None, &dress);
+        let pretended = take(&never(id), Some(flat), &dress);
+        println!("{name}: {plain:?}, {real:?} and {pretended:?}");
+        assert!((pretended.0 / real.0 - 1.0).abs() < 0.12, "{name}");
+        for k in 0..3 {
+            assert!((pretended.1[k] - real.1[k]).abs() < 20.0, "{name}");
+        }
+        let apart = (0..3).map(|k| (plain.1[k] - real.1[k]).abs());
+        assert!(apart.fold(0.0, f32::max) > 40.0 || real.0 < plain.0 * 0.8);
+    }
+}
+
 #[test]
 fn stands_that_cannot_be_drawn_are_refused() {
     let _gpu = serial();
@@ -1368,6 +1519,12 @@ fn stands_that_cannot_be_drawn_are_refused() {
     assert!(refused(Stand { reach: 0.0, ..good }));
     assert!(refused(Stand {
         flat: Some(id),
+        ..good
+    }));
+    let mut other = capture(&World::default());
+    let nobodys = [all(wear(&mut other, &blue(None)), &[])];
+    assert!(refused(Stand {
+        dresses: &nobodys,
         ..good
     }));
     let mut bad = copy(at([0.0; 3]));

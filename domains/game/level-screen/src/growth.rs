@@ -1,5 +1,7 @@
 //! What grows on the ground: the kinds of plants of a level and where each likes to be.
 
+use std::collections::BTreeSet;
+
 use game_editor::commands::{Step, changes};
 use game_editor::level_edit::EditError;
 use game_editor::session::Session;
@@ -32,6 +34,46 @@ fn keep(to: &mut [f32; 2], before: [f64; 2], after: [f64; 2]) {
         if after[end] != before[end] {
             to[end] = after[end] as f32;
         }
+    }
+}
+
+/// What plants wear in place of the materials in the file of their model: on all of it, and on each that
+/// has a name.
+fn wears(
+    rows: &mut Rows<'_, '_>,
+    session: &mut Session,
+    steps: &mut Steps,
+    files: &Files,
+    (index, plant): (usize, &Plant),
+) {
+    let Some(model) = &plant.model else {
+        return;
+    };
+    let model = session.model(model);
+    let named = model.iter().flat_map(|model| &model.document.materials);
+    let mut names: BTreeSet<String> = named.filter_map(|m| m.name.clone()).collect();
+    // One that the file does not have any more can still be taken away.
+    names.extend(plant.materials.keys().cloned());
+    names.remove("");
+    for part in std::iter::once(String::new()).chain(names) {
+        let label = match part.is_empty() {
+            true => "Material".to_owned(),
+            false => format!("Material on “{part}”"),
+        };
+        let level = session.editor.level();
+        let known = plant.materials.get(&part);
+        let mut path = [known.map(|name| asset_path(level, name))];
+        let edit = file_row(rows, &label, AssetKind::Material, files, &mut path);
+        steps.apply(session, edit, |session, token| {
+            let step = Step::live("Plant Material", token);
+            let [path] = path;
+            changes::change_plant(session, step, index, |plant| {
+                match path {
+                    Some(path) => plant.materials.insert(part, path),
+                    None => plant.materials.remove(&part),
+                };
+            })
+        });
     }
 }
 
@@ -131,6 +173,7 @@ impl Growth {
             let [path] = path;
             changes::change_plant(session, step, index, |plant| plant.model = path)
         });
+        wears(rows, session, steps, files, (index, plant));
 
         let before = plant.size.map(tidy);
         let (label, spec) = match plant.model {

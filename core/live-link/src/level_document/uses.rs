@@ -21,6 +21,7 @@ impl LevelDocument {
         }
         for plant in self.terrain.iter().flat_map(|ground| &ground.plants) {
             out.extend(plant.model.as_deref());
+            out.extend(plant.materials.values().map(String::as_str));
         }
         for prefab in self.prefabs.values() {
             for node in prefab.nodes.values() {

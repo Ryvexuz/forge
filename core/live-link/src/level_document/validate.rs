@@ -128,6 +128,7 @@ impl LevelDocument {
                 if let Some(model) = &plant.model {
                     let at = format!("plant `{}`", plant.name);
                     self.check_asset(&at, model, AssetKind::Model)?;
+                    self.check_worn(&at, &plant.materials)?;
                 }
             }
             for layer in &terrain.layers {
@@ -397,6 +398,17 @@ impl LevelDocument {
         self.check_values("the world", &world.properties, &|id| self.names_entity(id))
     }
 
+    /// What a model or a plant wears in place of its own materials.
+    fn check_worn(&self, at: &str, materials: &BTreeMap<String, String>) -> Checked {
+        for (part, material) in materials {
+            self.check_asset(at, material, AssetKind::Material)?;
+            if !part.is_empty() {
+                display_name(part)?;
+            }
+        }
+        Ok(())
+    }
+
     fn check_components(
         &self,
         at: &str,
@@ -412,12 +424,7 @@ impl LevelDocument {
                 }
                 None => {}
             }
-            for (part, material) in &model.materials {
-                self.check_asset(at, material, AssetKind::Material)?;
-                if !part.is_empty() {
-                    display_name(part)?;
-                }
-            }
+            self.check_worn(at, &model.materials)?;
         }
         if let Some(collider) = &c.collider {
             self.check_collider(at, collider)?;

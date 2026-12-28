@@ -3,17 +3,21 @@
 //! [`super::plants`] says where everything stands. This works it out beside the game, for squares of
 //! the ground in reach of the eye, and makes simpler versions of each model for the distance.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use foundation::vec::Vec3;
 use gpu::scene::{
-    Blade, LoadedModel, Meadow, ModelId, SceneRenderer, Stand, StandCopy, StandLevel, StandPatch,
+    Blade, Cloth, Dress, GraphId, LoadedModel, Meadow, ModelId, SceneRenderer, Stand, StandCopy,
+    StandLevel, StandPatch,
 };
 use live_link::level_document::{Plant, Terrain};
+use materials::Blend;
 
 use super::crew::{Crew, Task};
+use super::look::materials_named;
+use super::materials::LoadedMaterial;
 use super::models::Model;
 use super::plants::{Area, Cleared, Grown, Soil, grow};
 use super::project::LoadedLevel;
@@ -64,7 +68,8 @@ enum Form {
     Blades,
     /// Its model is not there yet.
     Waiting,
-    Coming(Task<Result<Simpler, String>>),
+    /// With what its flat picture wears.
+    Coming(Task<Result<(Simpler, Vec<Cloth>), String>>),
     Landing(Box<Simpler>, Ready),
     Ready(Ready),
     /// It cannot be drawn.
@@ -76,7 +81,21 @@ struct Ready {
     /// The first is the model itself.
     levels: Vec<StandLevel>,
     flat: Option<ModelId>,
+    /// What `flat` wears, or what the one that comes in its place does.
+    worn: Vec<Cloth>,
+    other: Option<Flat>,
 }
+
+/// Another flat picture for a plant that wears something else now.
+enum Flat {
+    Coming(Task<Result<LoadedModel, String>>),
+    Landing(Box<LoadedModel>),
+}
+
+/// Finds a model of the level, and what the renderer calls it.
+pub type ModelOf<'a> = &'a dyn Fn(&str) -> Option<(&'a Arc<Model>, Option<ModelId>)>;
+/// Finds a material by the name that a plant has for it.
+pub type ClothOf<'a> = &'a dyn Fn(&str) -> Option<(GraphId, Cloth)>;
 
 impl Ready {
     /// Says how large copies are that each version is drawn for, of a model with so many triangles.
@@ -104,6 +123,10 @@ impl Ready {
 
 struct Kind {
     plant: Arc<Plant>,
+    /// What it wears, for the renderer.
+    dresses: Vec<Dress<'static>>,
+    /// It has been said that a material cannot be on it.
+    told: bool,
     form: Form,
     /// The model that `form` was made from.
     model: Option<Arc<Model>>,
@@ -128,7 +151,49 @@ fn worth(pixels: f32, triangles: u32) -> f32 {
     pixels * (triangles as f32 / HEAVY).sqrt().clamp(0.2, 1.0)
 }
 
-fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, String> {
+/// Whether something would look the same in these.
+fn alike(a: &[Cloth], b: &[Cloth]) -> bool {
+    let same = |(a, b): (&Cloth, &Cloth)| {
+        let pictures = a.pictures.iter().zip(&b.pictures);
+        a.material == b.material
+            && Arc::ptr_eq(&a.compiled, &b.compiled)
+            && a.pictures.len() == b.pictures.len()
+            && pictures.into_iter().all(|pair| match pair {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+    };
+    a.len() == b.len() && a.iter().zip(b).all(same)
+}
+
+/// The numbers of the materials of a model that a plant wears something in place of, with the name of that.
+/// `None` stands for all others.
+fn worn<'a>(plant: &'a Plant, model: &'a Model) -> Vec<(Option<u32>, &'a String)> {
+    let parts = plant.materials.iter().flat_map(|(part, material)| {
+        let all = part.is_empty().then_some(None);
+        let named = materials_named(model, part).filter(|_| !part.is_empty());
+        all.into_iter()
+            .chain(named.map(Some))
+            .map(move |part| (part, material))
+    });
+    parts.collect()
+}
+
+/// The picture for the distance.
+fn flat_of(whole: &gpu::scene::Model, worn: &[Cloth]) -> gpu::scene::Model {
+    if worn.is_empty() {
+        whole.impostor()
+    } else {
+        whole.dressed(worn).impostor()
+    }
+}
+
+fn simplify(
+    model: &Model,
+    worn: &[Cloth],
+    loader: &gpu::scene::ModelLoader,
+) -> Result<Simpler, String> {
     let whole = gpu::scene::Model::from_document(&model.document)?;
     let load = |model: &gpu::scene::Model| loader.load(model).map_err(|e| e.to_string());
     let heavy = whole.triangles() as f32 > HEAVY;
@@ -144,7 +209,7 @@ fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, 
         lighter: lighter
             .map(|model| load(&model))
             .collect::<Result<_, _>>()?,
-        flat: load(&whole.impostor())?,
+        flat: load(&flat_of(&whole, worn))?,
     })
 }
 
@@ -152,10 +217,40 @@ fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, 
 /// them from now on. What is wrong with one shows when somebody plays.
 pub(super) fn prepare(level: &LoadedLevel, loader: &gpu::scene::ModelLoader) {
     let plants = level.document.terrain.iter().flat_map(|t| &t.plants);
-    let names: BTreeSet<&String> = plants.filter_map(|plant| plant.model.as_ref()).collect();
-    for model in names.into_iter().filter_map(|name| level.models.get(name)) {
-        let _ = simplify(model, loader);
+    let looks = plants.filter_map(|plant| Some(((plant.model.as_ref()?, &plant.materials), plant)));
+    let looks: BTreeMap<_, _> = looks.collect();
+    for ((name, _), plant) in looks {
+        let Some(model) = level.models.get(name) else {
+            continue;
+        };
+        let worn = worn(plant, model).into_iter().filter_map(|(part, name)| {
+            let material = level.materials.get(name)?;
+            suits(material).then(|| Cloth {
+                material: part,
+                compiled: material.compiled.clone(),
+                pictures: pictures_of(level, material),
+            })
+        });
+        let _ = simplify(model, &worn.collect::<Vec<_>>(), loader);
     }
+}
+
+/// The pictures of a material, without those that cannot be read.
+fn pictures_of(
+    level: &LoadedLevel,
+    material: &LoadedMaterial,
+) -> Vec<Option<Arc<gpu::scene::PictureFile>>> {
+    let files = material.pictures.iter();
+    let read = |name: &Option<String>| {
+        let file = level.textures.get(name.as_ref()?)?;
+        Some(Arc::new(gpu::scene::PictureFile::open(file).ok()?))
+    };
+    files.map(read).collect()
+}
+
+/// Whether plants can wear it. The renderer draws nothing of them that lets see what is behind it.
+fn suits(material: &LoadedMaterial) -> bool {
+    material.compiled.blend != Blend::Blended
 }
 
 /// How a plant stands, from its model to the world.
@@ -214,6 +309,8 @@ impl Kind {
                 None => Form::Blades,
             },
             model: None,
+            dresses: Vec::new(),
+            told: false,
             side: (f64::from(plant.reach) / ACROSS).clamp(SIDES[0], SIDES[1]),
             patches: BTreeMap::new(),
             plant: Arc::new(plant),
@@ -257,11 +354,12 @@ impl Kind {
     /// Follows the model that the renderer has. Returns whether something is still on its way.
     fn follow_model(
         &mut self,
-        model: Option<(&Arc<Model>, Option<ModelId>)>,
+        (model, cloth): (Option<(&Arc<Model>, Option<ModelId>)>, ClothOf<'_>),
         crew: &Crew,
         renderer: &mut SceneRenderer,
         budget: &mut u64,
         waits: bool,
+        notes: &mut Vec<String>,
     ) -> Result<bool, String> {
         if matches!(self.form, Form::Blades) {
             return Ok(false);
@@ -273,11 +371,15 @@ impl Kind {
             }
             return Ok(false);
         };
+        let worn = self.wear(model, cloth, notes);
         if !(self.model.as_ref()).is_some_and(|known| Arc::ptr_eq(known, model)) {
             self.remove(renderer);
             self.model = Some(model.clone());
-            let (model, loader) = (model.clone(), renderer.loader());
-            self.form = Form::Coming(crew.run(move || simplify(&model, &loader)));
+            let (model, loader, worn) = (model.clone(), renderer.loader(), worn.clone());
+            self.form = Form::Coming(crew.run(move || {
+                let simpler = simplify(&model, &worn, &loader)?;
+                Ok((simpler, worn))
+            }));
         }
         let form = std::mem::replace(&mut self.form, Form::Broken);
         self.form = match form {
@@ -292,7 +394,7 @@ impl Kind {
         self.form = match form {
             Form::Landing(mut simpler, mut ready) => {
                 let mut all = u64::MAX;
-                let most = if waits { &mut all } else { budget };
+                let most = if waits { &mut all } else { &mut *budget };
                 let mut take = |model: &mut LoadedModel| {
                     renderer.take_model(model, most).map_err(|e| e.to_string())
                 };
@@ -320,11 +422,89 @@ impl Kind {
         if let Form::Landing(_, ready) | Form::Ready(ready) = &mut self.form {
             ready.levels[0].model = id;
         }
+        if let Form::Ready(ready) = &mut self.form
+            && ready.change(model, worn, crew, renderer, budget)?
+        {
+            return Ok(true);
+        }
         Ok(matches!(self.form, Form::Coming(_) | Form::Landing(..)))
+    }
+
+    /// Finds what it wears now.
+    fn wear(&mut self, model: &Model, cloth: ClothOf<'_>, notes: &mut Vec<String>) -> Vec<Cloth> {
+        self.dresses.clear();
+        let mut out = Vec::new();
+        for (part, name) in worn(&self.plant, model) {
+            // An editor may still be reading it.
+            let Some((graph, cloth)) = cloth(name) else {
+                continue;
+            };
+            if cloth.compiled.blend == Blend::Blended {
+                if !std::mem::replace(&mut self.told, true) {
+                    notes.push(format!(
+                        "plant `{}` keeps its own material, because `{name}` blends, which plants cannot",
+                        self.plant.name
+                    ));
+                }
+                continue;
+            }
+            self.dresses.push(Dress {
+                material: part,
+                graph,
+                values: &[],
+            });
+            out.push(Cloth {
+                material: part,
+                ..cloth
+            });
+        }
+        out
     }
 }
 
-fn landing(simpler: Simpler, id: ModelId) -> Form {
+impl Ready {
+    /// Has the flat picture follow what the plant wears, one after another while somebody drags a number.
+    /// Returns whether that goes on.
+    fn change(
+        &mut self,
+        model: &Arc<Model>,
+        worn: Vec<Cloth>,
+        crew: &Crew,
+        renderer: &mut SceneRenderer,
+        budget: &mut u64,
+    ) -> Result<bool, String> {
+        if self.other.is_none() {
+            if alike(&self.worn, &worn) {
+                return Ok(false);
+            }
+            self.worn.clone_from(&worn);
+            let (model, loader) = (model.clone(), renderer.loader());
+            self.other = Some(Flat::Coming(crew.run(move || {
+                let whole = gpu::scene::Model::from_document(&model.document)?;
+                let flat = loader.load(&flat_of(&whole, &worn));
+                flat.map_err(|e| e.to_string())
+            })));
+        }
+        self.other = match self.other.take() {
+            Some(Flat::Coming(task)) => Some(match task.poll() {
+                None => Flat::Coming(task),
+                Some(done) => Flat::Landing(Box::new(done??)),
+            }),
+            other => other,
+        };
+        if let Some(Flat::Landing(flat)) = &mut self.other
+            && let Some(id) = (renderer.take_model(flat, budget)).map_err(|e| e.to_string())?
+        {
+            if let Some(old) = self.flat.replace(id) {
+                renderer.remove_model(old);
+            }
+            self.other = None;
+        }
+        Ok(true)
+    }
+}
+
+fn landing((simpler, worn): (Simpler, Vec<Cloth>), id: ModelId) -> Form {
     let mut ready = Ready {
         bounds: simpler.bounds,
         levels: vec![StandLevel {
@@ -332,6 +512,8 @@ fn landing(simpler: Simpler, id: ModelId) -> Form {
             from: 0.0,
         }],
         flat: None,
+        worn,
+        other: None,
     };
     ready.share_out(simpler.triangles);
     Form::Landing(Box::new(simpler), ready)
@@ -369,13 +551,17 @@ impl Greenery {
                 continue;
             };
             let mut kind = old.swap_remove(known);
-            let same = *kind.plant == *plant;
+            // What it wears changes no place.
+            let same = Plant {
+                materials: plant.materials.clone(),
+                ..(*kind.plant).clone()
+            } == *plant;
             let new = Kind::new(plant.clone());
             if kind.side != new.side {
                 // Its patches are others now.
                 kind.patches.clear();
             }
-            (kind.side, kind.plant) = (new.side, new.plant);
+            (kind.side, kind.plant, kind.told) = (new.side, new.plant, false);
             let cells: Vec<Cell> = kind.patches.keys().copied().collect();
             for cell in cells {
                 let area = kind.area(cell);
@@ -432,13 +618,12 @@ impl Greenery {
         self.soil = Some(soil);
     }
 
-    /// Goes on around `eye`, a little in each frame. `model` finds a model of the level and what the
-    /// renderer calls it. Returns whether the next picture will be another one. An error is said
-    /// once.
-    pub fn follow<'a>(
+    /// Goes on around `eye`, a little in each frame. Returns whether the next picture will be another
+    /// one. An error is said once.
+    pub fn follow(
         &mut self,
         eye: Vec3,
-        model: impl Fn(&str) -> Option<(&'a Arc<Model>, Option<ModelId>)>,
+        (model, cloth): (ModelOf<'_>, ClothOf<'_>),
         renderer: &mut SceneRenderer,
         budget: &mut u64,
         notes: &mut Vec<String>,
@@ -451,7 +636,8 @@ impl Greenery {
         let mut goes_on = false;
         for kind in &mut self.kinds {
             let known = kind.plant.model.as_ref().and_then(|name| model(name));
-            let done = kind.follow_model(known, &self.crew, renderer, budget, begins);
+            let known = (known, cloth);
+            let done = kind.follow_model(known, &self.crew, renderer, budget, begins, notes);
             goes_on |= done.unwrap_or_else(|error| {
                 notes.push(format!("plant `{}`: {error}", kind.plant.name));
                 kind.form = Form::Broken;
@@ -547,6 +733,7 @@ impl Greenery {
                             patch: stand,
                             levels: &ready.levels,
                             flat: ready.flat,
+                            dresses: &kind.dresses,
                             reach: kind.plant.reach,
                             shadows: kind.plant.shadows,
                         }),

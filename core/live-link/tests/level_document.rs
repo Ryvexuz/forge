@@ -180,7 +180,7 @@ fn text_round_trips_without_loss_and_is_stable() {
 
 #[test]
 fn plants_are_kept_exactly_and_checked() {
-    let text = "BSLEVEL 2\n\nlevel \"Wood\"\n\nterrain\n  size 300\n  layer grass\n  plant Blades on grass\n  plant Pine model pine on grass every 7 size 0.7 1.4 slope 5 30 heights -10 400 groups 60 0.4 leans 0.2 sink 0.1 color 1 0.9 0.8 varied 0.4 sway 0.5 reach 900 no-shadows solid 0.25 4\n  clear 12.5 -40 radius 6\n  clear 0 0 radius 2.5 of Pine\n\nasset pine model \"pine.glb\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
+    let text = "BSLEVEL 2\n\nlevel \"Wood\"\n\nterrain\n  size 300\n  layer grass\n  plant Blades on grass\n  plant Pine model pine on grass every 7 size 0.7 1.4 slope 5 30 heights -10 400 groups 60 0.4 leans 0.2 sink 0.1 color 1 0.9 0.8 varied 0.4 sway 0.5 reach 900 no-shadows solid 0.25 4 material frost material mossy on \"Old Bark\"\n  clear 12.5 -40 radius 6\n  clear 0 0 radius 2.5 of Pine\n\nasset pine model \"pine.glb\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n\nasset frost material \"frost.bsmat\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n\nasset mossy material \"mossy.bsmat\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
     let doc = LevelDocument::from_text(text).unwrap();
     let plants = &doc.terrain.as_ref().unwrap().plants;
     let blades = Plant {
@@ -207,6 +207,9 @@ fn plants_are_kept_exactly_and_checked() {
             radius: 0.25,
             height: 4.0,
         }),
+        materials: [("", "frost"), ("Old Bark", "mossy")]
+            .map(|(part, material)| (part.to_owned(), material.to_owned()))
+            .into(),
         ..Plant::of("Pine", "pine")
     };
     assert_eq!(plants[1], pine);
@@ -223,7 +226,12 @@ fn plants_are_kept_exactly_and_checked() {
     assert_eq!(clearings[..], expected);
     let saved = doc.to_text().unwrap();
     assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
-    assert!(doc.used_assets().contains("pine"));
+    let used = doc.used_assets();
+    assert!(
+        ["pine", "frost", "mossy"]
+            .iter()
+            .all(|name| used.contains(name))
+    );
     for (change, problem) in [
         ("plant Pine on grass", "given twice"),
         ("plant Fern on moss", "no layer of the ground"),
@@ -234,8 +242,14 @@ fn plants_are_kept_exactly_and_checked() {
         ("plant Fern size 2 1", "smaller than the smallest"),
         ("plant Fern leans 1.5", "must be 0 to 1"),
         (
-            "plant Fern material moss",
-            "materials in the file of their model",
+            "plant Fern material frost",
+            "blades of grass wear no material",
+        ),
+        ("plant Fern model pine material moss", "not listed"),
+        ("plant Fern model pine material pine", "is a model"),
+        (
+            "plant Fern model pine material frost material mossy",
+            "two materials for the same part",
         ),
         ("clear 0 0", "`radius` is missing"),
         ("clear 0 0 radius 0", "radius of a clearing"),

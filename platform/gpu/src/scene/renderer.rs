@@ -1598,6 +1598,7 @@ impl SceneRenderer {
         self.models.look_at(frame.models, frame.stands, &gaze);
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
+        self.models.finish(&ctx);
         let wet = frame.display != Display::Wire && self.waters.prepare(&ctx, frame.waters, &view);
         if (wet || placed.iter().any(|d| d.through))
             && let Some(targets) = &self.targets
@@ -1720,7 +1721,7 @@ impl SceneRenderer {
                     // They sway before one's eyes.
                     Default::default()
                 } else {
-                    plants::names(frame.stands, &maps[map], map == far)
+                    shapes.names(frame.stands, &maps[map], map == far)
                 };
                 still.plants = names;
                 let turns = match map {
@@ -1795,6 +1796,7 @@ impl SceneRenderer {
                 })
             });
             let models = self.models.met(frame.models);
+            let clothes = plants::clothes(frame.stands, &mut self.models);
             let models = models.iter().map(|p| bounce::Placed {
                 shape: &p.shape,
                 transform: p.transform,
@@ -1804,7 +1806,7 @@ impl SceneRenderer {
                 has_lamps: false,
             });
             let (plants, crowns): (Vec<_>, Vec<_>) =
-                plants::traced(frame.stands, &self.models, view.eye).unzip();
+                plants::traced(frame.stands, (&self.models, &clothes), view.eye).unzip();
             let boxes = loaded.items.iter().chain(&moving);
             let boxes = boxes.map(|i| (i.center, i.half)).chain(crowns);
             let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
@@ -1985,7 +1987,7 @@ impl SceneRenderer {
                         model.sign(frame.models, &mut hash);
                     });
                 }
-                for name in plants::lamp_names(frame.stands, &map.view) {
+                for name in shapes.lamp_names(frame.stands, &map.view) {
                     add(everywhere, &|hash| name.hash(hash));
                 }
                 for spread in &spreads {

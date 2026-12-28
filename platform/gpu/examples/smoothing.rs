@@ -269,6 +269,7 @@ impl Stage {
                 patch: &p.patch,
                 levels: &p.level,
                 flat: Some(p.flat),
+                dresses: &[],
                 reach: 200.0,
                 shadows: true,
             })

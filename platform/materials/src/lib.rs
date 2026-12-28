@@ -18,7 +18,7 @@ mod kinds;
 mod library;
 mod ready;
 
-pub use average::Average;
+pub use average::{Average, Places};
 pub use compile::{
     Compiled, Fault, MAX_PICTURES, MAX_ROWS, PictureUse, Place, Slot, compile, gives, literal,
     widths,

@@ -1,7 +1,7 @@
 //! Models on the GPU: their buffers and materials, their poses, and what a frame draws of them.
 use super::bounce::{Body, Shape};
 use super::figures::{Figures, Rods, Standing};
-use super::graphs::{Graphs, Tone, Worn, dress_of};
+use super::graphs::{Dress, Graphs, Tone, Worn, dress_of};
 use super::hiding::{Gate, LIST_BYTES, Lists};
 use super::levels::{Level, Sight, choose};
 use super::light::View;
@@ -563,6 +563,56 @@ fn subset(
     body
 }
 
+/// A shape of a model that wears something, for bounced light.
+pub(super) struct Clothed {
+    pub shape: Arc<Shape>,
+    pub tint: Vec3,
+    pub glow: Vec3,
+}
+
+/// The parts of a model by what they wear, for bounced light: those that look alike in one piece, and what a
+/// piece looks like unless it keeps its own colours. `None` when nothing shows of its dresses.
+fn pieces(
+    (graphs, subsets): (&mut Graphs, &mut Vec<Subset>),
+    (id, model, body): (ModelId, &Shelved, &Body),
+    dresses: &[Dress],
+) -> Option<Vec<(Arc<Body>, Option<Average>)>> {
+    let mut groups: Vec<(Tone, Vec<u32>)> = Vec::new();
+    for material in 0..model.materials.len() as u32 {
+        let Some(dress) = dress_of(dresses, material) else {
+            continue;
+        };
+        let own = match graphs.shows_own(dress) {
+            true => body.tone(material),
+            false => Average::default(),
+        };
+        let Some(tone) = graphs.tone(dress, own) else {
+            continue;
+        };
+        let same = |(known, _): &&mut (Tone, Vec<u32>)| {
+            (known.of, known.sides, known.clear) == (tone.of, tone.sides, tone.clear)
+        };
+        match groups.iter_mut().find(same) {
+            Some((_, materials)) => materials.push(material),
+            None => groups.push((tone, vec![material])),
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let dressed = |m: &u32| groups.iter().any(|(_, all)| all.contains(m));
+    let rest: Vec<u32> = (0..model.materials.len() as u32)
+        .filter(|material| !dressed(material))
+        .collect();
+    let rest = subset(subsets, id, body, rest, None).map(|rest| (rest, None));
+    let mut out: Vec<_> = rest.into_iter().collect();
+    for (tone, materials) in groups.into_iter().filter(|(tone, _)| !tone.clear) {
+        let some = subset(subsets, id, body, materials, Some(tone.sides));
+        out.extend(some.map(|some| (some, Some(tone.of))));
+    }
+    Some(out)
+}
+
 /// Compiles pipelines while pictures go on without them.
 #[derive(Default)]
 pub(super) struct Tailor(Option<JoinHandle<()>>);
@@ -916,46 +966,45 @@ impl Models {
                     }
                 }));
             };
-            // Materials that look alike are one piece.
-            let mut groups: Vec<(Tone, Vec<u32>)> = Vec::new();
-            for material in 0..model.materials.len() as u32 {
-                let Some(dress) = dress_of(p.dresses, material) else {
-                    continue;
-                };
-                let own = match self.graphs.shows_own(dress) {
-                    true => body.tone(material),
-                    false => Average::default(),
-                };
-                let Some(tone) = self.graphs.tone(dress, own) else {
-                    continue;
-                };
-                let same = |(known, _): &&mut (Tone, Vec<u32>)| {
-                    (known.of, known.sides, known.clear) == (tone.of, tone.sides, tone.clear)
-                };
-                match groups.iter_mut().find(same) {
-                    Some((_, materials)) => materials.push(material),
-                    None => groups.push((tone, vec![material])),
-                }
-            }
-            if groups.is_empty() {
-                put(body, [1.0; 3], [0.0; 3]);
-                continue;
-            }
-            let dressed = |m: &u32| groups.iter().any(|(_, all)| all.contains(m));
-            let rest: Vec<u32> = (0..model.materials.len() as u32)
-                .filter(|material| !dressed(material))
-                .collect();
-            if let Some(rest) = subset(&mut self.subsets, p.model, body, rest, None) {
-                put(&rest, [1.0; 3], [0.0; 3]);
-            }
-            for (tone, materials) in groups.into_iter().filter(|(tone, _)| !tone.clear) {
-                let sides = Some(tone.sides);
-                if let Some(some) = subset(&mut self.subsets, p.model, body, materials, sides) {
-                    put(&some, tone.of.color, tone.of.glow);
-                }
+            let worn = pieces(
+                (&mut self.graphs, &mut self.subsets),
+                (p.model, model, body),
+                p.dresses,
+            );
+            match worn {
+                None => put(body, [1.0; 3], [0.0; 3]),
+                Some(all) => all.iter().for_each(|(body, tone)| {
+                    let [color, glow] = tone.map_or([[1.0; 3], [0.0; 3]], |of| [of.color, of.glow]);
+                    put(body, color, glow);
+                }),
             }
         }
         out
+    }
+
+    /// What bounced light meets of a model that wears something, and how its colours change.
+    pub(super) fn clothed(&mut self, id: ModelId, dresses: &[Dress]) -> Vec<Clothed> {
+        let slot = self.slots.get(id.slot as usize);
+        let slot = slot.filter(|slot| slot.turn == id.turn);
+        let Some(model) = slot.and_then(|slot| slot.model.as_ref()) else {
+            return Vec::new();
+        };
+        let Some(body) = &model.traced else {
+            return Vec::new();
+        };
+        let shapes = |body: &Body, tone: Option<Average>| {
+            let [tint, glow] = tone.map_or([[1.0; 3], [0.0; 3]], |of| [of.color, of.glow]);
+            let limbs = body.limbs.iter().map(|limb| limb.shape.clone());
+            let all = limbs.map(|shape| Clothed { shape, tint, glow });
+            all.collect::<Vec<_>>()
+        };
+        let kept = (&mut self.graphs, &mut self.subsets);
+        match pieces(kept, (id, model, body), dresses) {
+            None => shapes(body, None),
+            Some(all) => (all.iter())
+                .flat_map(|(body, tone)| shapes(body, *tone))
+                .collect(),
+        }
     }
 
     /// The placed models that bend, for what they keep bounced light from.
@@ -1024,8 +1073,12 @@ impl Models {
         if let Some(last) = &mut self.known {
             *last = known;
         }
-        self.graphs.end(ctx, &self.loader);
         (parts, solids)
+    }
+
+    /// Sends what the dresses of all things need, once all of them have been asked for.
+    pub(super) fn finish(&mut self, ctx: &GpuContext) {
+        self.graphs.end(ctx, &self.loader);
     }
 
     /// Remembers from now on what moves, or forgets it.
@@ -1064,8 +1117,10 @@ impl Models {
     }
 
     /// How far each simpler version of a model strays from it, in its own units.
-    pub(super) fn strays(&self, id: ModelId) -> Vec<f32> {
+    pub(super) fn strays(&self, id: ModelId, dresses: &[Dress]) -> Vec<f32> {
+        // Nodes that move points count on having all of them.
         let model = self.get(id);
+        let model = model.filter(|_| !dresses.iter().any(|d| self.graphs.moves_points(d)));
         model.map_or(Vec::new(), |m| m.levels.iter().map(|l| l.error).collect())
     }
 
@@ -1153,6 +1208,14 @@ impl Models {
             let own = parts.split_off(first);
             parts.extend(own.into_iter().filter(|part| part.indices > 0));
         }
+    }
+
+    /// Another number for each look that these dresses can have, and zero without any.
+    pub(super) fn mark(&self, dresses: &[Dress]) -> u64 {
+        let marks = dresses.iter().map(|dress| self.graphs.mark(dress));
+        marks.fold(0, |all, mark| {
+            (all ^ mark).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        })
     }
 
     pub(super) fn parts(&self, id: ModelId) -> usize {

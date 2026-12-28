@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use gpu::scene::{
-    self as scene, Dress, GraphId, GraphPicture, GraphState, GraphValue, SceneRenderer,
+    self as scene, Cloth, Dress, GraphId, GraphPicture, GraphState, GraphValue, SceneRenderer,
 };
 use live_link::level_document::GroundLayer;
 use materials::{As, Compiled, Fault, MaterialDef, ParameterKind, Touch};
@@ -149,13 +149,15 @@ struct Known {
     from: Arc<LoadedMaterial>,
     /// Those that it was made with. `None` for one that is not there.
     pictures: Vec<Option<Weak<scene::PictureFile>>>,
+    /// The same, for somebody who follows the nodes on the processor.
+    files: Vec<Option<Arc<scene::PictureFile>>>,
     id: GraphId,
     /// The renderer has said what is wrong with it.
     told: bool,
 }
 
 /// For each picture of a material what it was made of, and what the graphics card has.
-type Given = Vec<(Option<Weak<scene::PictureFile>>, Option<GraphPicture>)>;
+type Given = Vec<(Option<Arc<scene::PictureFile>>, Option<GraphPicture>)>;
 /// By the name of the asset, and whether they are colours.
 type Pictures = BTreeMap<(String, As), (Weak<scene::PictureFile>, GraphPicture)>;
 
@@ -276,7 +278,7 @@ impl Wardrobe {
                 }
             }
             let made = self.pictures.get(&key).map(|(_, made)| made.clone());
-            given.push((found.map(Arc::downgrade), made));
+            given.push((found.cloned(), made));
         }
         given
     }
@@ -289,8 +291,24 @@ impl Wardrobe {
         given: Given,
         renderer: &mut SceneRenderer,
     ) {
-        let (pictures, given): (Vec<_>, Vec<_>) = given.into_iter().unzip();
+        let (files, given): (Vec<_>, Vec<_>) = given.into_iter().unzip();
+        let pictures: Vec<_> = files
+            .iter()
+            .map(|f| f.as_ref().map(Arc::downgrade))
+            .collect();
         let compiled = &material.compiled;
+        // One that was not named is as it was.
+        let kept = |at: usize| {
+            let (known, name) = (before.as_ref()?, material.pictures[at].as_ref()?);
+            let mut old = known.from.pictures.iter().zip(&known.files);
+            let old = old.find(|(of, _)| of.as_ref() == Some(name))?;
+            old.1.clone()
+        };
+        let files = files.iter().enumerate().map(|(at, file)| match file {
+            Some(file) => Some(file.packed()),
+            None => kept(at),
+        });
+        let files: Vec<_> = files.collect();
         let known = match before {
             Some(known) => {
                 let same = known.pictures.len() == pictures.len()
@@ -306,6 +324,7 @@ impl Wardrobe {
                 Known {
                     from: material.clone(),
                     pictures,
+                    files: if same { known.files } else { files },
                     told: known.told && same,
                     ..known
                 }
@@ -313,6 +332,7 @@ impl Wardrobe {
             None => Known {
                 from: material.clone(),
                 pictures,
+                files,
                 id: renderer.add_graph(compiled.clone(), &given),
                 told: false,
             },
@@ -341,6 +361,17 @@ impl Wardrobe {
 
     pub fn id(&self, name: &str) -> Option<GraphId> {
         self.known.get(name).map(|known| known.id)
+    }
+
+    /// The same with what somebody needs who draws it on the processor, on all of a model.
+    pub(super) fn cloth(&self, name: &str) -> Option<(GraphId, Cloth)> {
+        let known = self.known.get(name)?;
+        let cloth = Cloth {
+            material: None,
+            compiled: known.from.compiled.clone(),
+            pictures: known.files.clone(),
+        };
+        Some((known.id, cloth))
     }
 
     /// What the renderer is told about one model.

@@ -668,12 +668,22 @@ The words come in this order, and all but the name may be left out:
 | `reach METRES` | how far away the last ones are drawn | 250 | 60 |
 | `shadows` or `no-shadows` | | shadows | none |
 | `solid RADIUS HEIGHT` | an upright capsule for size 1 that walkers, bodies and rays run into and paths lead around | nothing | nothing |
+| `material ASSET on "NAME"` | a material of nodes in place of the one with this name in the file of the model, or without `on` of all that are not named. The words can come several times | its own | not for blades |
 
 A level has at most 32 kinds. Two solid ones are at least 0.5 m apart, others 0.05 m, and `reach` is at most 1,000
 times `every`. The foot of a model is its origin, and +Y is up. A model needs no simpler versions for the
-distance: the game makes them. It wears the materials in its own file: a [material of
-nodes](../../../platform/materials/docs/MATERIALS.md) cannot be put on plants. A material whose light goes through (`KHR_materials_diffuse_transmission`) makes
-leaves glow against the sun.
+distance: the game makes them. In its own file, a material whose light goes through
+(`KHR_materials_diffuse_transmission`) makes leaves glow against the sun.
+
+A plant can wear [materials of nodes](../../../platform/materials/docs/MATERIALS.md) as a thing does: frost on all of
+it, or moss on its bark alone. All of a kind wear the same, so two kinds with the same model are two looks of it. The
+flat pictures of the distance show the colours and the holes that the nodes make from pictures and coordinates. They
+do not show glow, shine, time, and what depends on where a plant stands. Materials that blend cannot be on plants, which
+then keep their own.
+
+```terrain
+plant pine model pine on Turf every 7 reach 900 material frost material moss on "Bark"
+```
 
 A `clear` line keeps plants away from a round place: where a house stands, along a path, at a camp. With `of` it is
 for one kind only.

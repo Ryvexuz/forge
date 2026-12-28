@@ -128,6 +128,31 @@ impl PictureFile {
         })
     }
 
+    /// Its pixels, with no side longer than `most`, and without keeping those of a file.
+    pub(super) fn fewer(&self, kind: Kind, most: u32) -> Option<Cow<'_, Picture>> {
+        if !self.is_unpacked()
+            && let Some(unpack) = self.later(kind, most)
+        {
+            return unpack().map(Cow::Owned);
+        }
+        Some(self.pixels().ok()?.within(most, kind))
+    }
+
+    /// The same, but without the pixels that somebody has unpacked from a file.
+    #[must_use]
+    pub fn packed(self: &Arc<Self>) -> Arc<Self> {
+        match &self.from {
+            From::File(file) if self.is_unpacked() => Arc::new(Self {
+                from: From::File(file.clone()),
+                size: self.size,
+                picture: OnceLock::new(),
+                small: self.small.clone(),
+                sums: self.sums.clone(),
+            }),
+            _ => self.clone(),
+        }
+    }
+
     /// Whether somebody has needed its pixels.
     pub fn is_unpacked(&self) -> bool {
         self.picture.get().is_some()

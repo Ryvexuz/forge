@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use game_runtime::world::{Cover, CoverScreen, Overlay, Show, View as GameView, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
-use live_link::level_document::Terrain;
+use live_link::level_document::{AssetKind, Terrain};
 use preview_stage::{PreviewStage, SheetStage};
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
@@ -380,6 +380,10 @@ impl Stage {
         let failed = failed.into_iter();
         self.problems
             .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
+        let assets = session.editor.level().assets.iter();
+        let worn = assets.filter(|(_, asset)| asset.kind == AssetKind::Material);
+        let names = worn.map(|(name, asset)| (name.clone(), asset.path.clone()));
+        self.show.set_names(names.collect());
         let failed = self.show.set_models(session.models(), &mut self.renderer);
         let failed = failed
             .into_iter()

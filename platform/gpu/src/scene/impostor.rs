@@ -10,7 +10,10 @@ use super::model::{
 use super::{Picture, Rows, Vec3, cross, dot, sub, unit};
 use bytemuck::cast_slice;
 use picture_blocks::{Kind, Sum};
-use scene::gltf::{GlbAlphaMode, GlbDiffuseTransmission, GlbMaterial, GlbSampler, GlbTextureInfo};
+use scene::gltf::{
+    GlbAlphaMode, GlbDiffuseTransmission, GlbMaterial, GlbSampler, GlbTextureInfo,
+    GlbTextureTransform,
+};
 use std::sync::{Arc, OnceLock};
 
 /// Raise this when the same model gets other pictures than before.
@@ -63,8 +66,30 @@ pub(super) fn side_for(toward: Vec3) -> usize {
     row.count() * AROUND + around
 }
 
+/// Coordinates on a picture that lies on its model like this.
+pub(super) fn lying(way: &GlbTextureTransform, uv: [f32; 2]) -> [f32; 2] {
+    let (sin, cos) = way.rotation.sin_cos();
+    let [u, v] = [uv[0] * way.scale[0], uv[1] * way.scale[1]];
+    [
+        cos * u + sin * v + way.offset[0],
+        cos * v - sin * u + way.offset[1],
+    ]
+}
+
+/// What tells the colours of an image apart from others.
+pub(super) fn sum_of_image(image: &Image) -> Result<Sum, String> {
+    match image {
+        Image::Pixels(picture) => picture.sum(Kind::Color, u32::MAX),
+        Image::File(image) => {
+            let sum = image.file.bytes().sum();
+            sum.map(|sum| Sum::of_all(&[&sum]))
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
 /// Pictures of ever smaller size, each half as wide as the one before.
-struct Shrunk(Vec<(usize, usize, Vec<[f32; 4]>)>);
+pub(super) struct Shrunk(Vec<(usize, usize, Vec<[f32; 4]>)>);
 
 impl Shrunk {
     /// Whether its texels are smaller than pixels that are so far apart in it.
@@ -73,13 +98,16 @@ impl Shrunk {
         across * (*width.max(height) as f32) > 1.0
     }
 
-    fn new(picture: &Picture) -> Self {
+    pub(super) fn new(picture: &Picture) -> Self {
+        // Close enough to linear light, and quick.
+        Self::of(picture, |v| (f32::from(v) / 255.0).powi(2))
+    }
+
+    /// `light` says what the bytes of the first three channels stand for.
+    pub(super) fn of(picture: &Picture, light: impl Fn(u8) -> f32) -> Self {
         let texels = picture.rgba.as_chunks::<4>().0.iter();
-        let first = texels.map(|&[r, g, b, a]| {
-            // Close enough to linear light, and quick.
-            let light = |v: u8| (f32::from(v) / 255.0).powi(2);
-            [light(r), light(g), light(b), f32::from(a) / 255.0]
-        });
+        let first =
+            texels.map(|&[r, g, b, a]| [light(r), light(g), light(b), f32::from(a) / 255.0]);
         let size = (picture.width as usize, picture.height as usize);
         let mut all = vec![(size.0, size.1, first.collect::<Vec<_>>())];
         while let Some((width, height, texels)) = all.last()
@@ -112,7 +140,7 @@ impl Shrunk {
     }
 
     /// The texel at some coordinates, where a pixel covers `across` of the picture.
-    fn at(&self, [u, v]: [f32; 2], across: f32) -> [f32; 4] {
+    pub(super) fn at(&self, [u, v]: [f32; 2], across: f32) -> [f32; 4] {
         let widest = self.0[0].0.max(self.0[0].1) as f32;
         let level = (across * widest).max(1.0).log2().round() as usize;
         let (width, height, texels) = &self.0[level.min(self.0.len() - 1)];
@@ -354,17 +382,7 @@ impl Model {
         let images = self.images.iter().enumerate();
         let images = images.filter(|(at, _)| self.colors_something(*at));
         let images: Vec<_> = images
-            .map(|(at, image)| {
-                let sum = image.as_ref().map(|image| match image {
-                    Image::Pixels(picture) => picture.sum(Kind::Color, u32::MAX),
-                    Image::File(image) => {
-                        let sum = image.file.bytes().sum();
-                        sum.map(|sum| Sum::of_all(&[&sum]))
-                            .map_err(|e| e.to_string())
-                    }
-                });
-                (at, sum)
-            })
+            .map(|(at, image)| (at, image.as_ref().map(sum_of_image)))
             .collect();
         let rest = (&self.parts, &self.materials, &self.samplers, &self.textures);
         let rest = format!("{VERSION} {images:?} {rest:?}");
@@ -476,12 +494,7 @@ impl Model {
                         }
                         let mut uv = [0, 1].map(|k| mix(corners.map(|corner| corner.uv[k])));
                         if let Some(way) = &way {
-                            let (sin, cos) = way.rotation.sin_cos();
-                            let [u, v] = [uv[0] * way.scale[0], uv[1] * way.scale[1]];
-                            uv = [
-                                cos * u + sin * v + way.offset[0],
-                                cos * v - sin * u + way.offset[1],
-                            ];
+                            uv = lying(way, uv);
                         }
                         let texel = picture.map_or([1.0; 4], |picture| picture.at(uv, across));
                         let own = |k: usize| {

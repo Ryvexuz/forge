@@ -188,6 +188,8 @@ impl Wearing {
             let worn = worn.chain(ground.filter_map(|layer| layer.material.as_ref()));
             let things = editor.laid().things.iter();
             let worn = worn.chain(things.flat_map(|thing| thing.materials.values()));
+            let plants = level.terrain.iter().flat_map(|terrain| &terrain.plants);
+            let worn = worn.chain(plants.flat_map(|plant| plant.materials.values()));
             worn.map(|asset| asset_path(level, asset)).collect()
         };
         self.learn(ctx, beside, &paths);

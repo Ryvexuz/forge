@@ -323,6 +323,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 patch,
                 levels: &kind.levels,
                 flat: Some(kind.flat),
+                dresses: &[],
                 reach: kind.reach,
                 shadows: kind.shadows,
             })

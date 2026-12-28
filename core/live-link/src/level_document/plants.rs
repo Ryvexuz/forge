@@ -3,10 +3,11 @@
 //! A level names kinds of plants and where each likes to be, and no single one. Whoever shows the
 //! ground works out from that where they stand, always at the same places.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::Terrain;
-use super::text::{Line, Read, number, numbers};
+use super::text::{Line, Read, materials, number, numbers, wear};
 use super::validate::{
     Checked, at_least_zero, finite, identifier, limit, malformed, positive, range,
 };
@@ -74,6 +75,9 @@ pub struct Plant {
     pub name: String,
     /// A model from the asset table. Blades of grass without one.
     pub model: Option<String>,
+    /// What it wears in place of the materials of its model, by their names there, and by an empty
+    /// one for all others. Blades of grass cannot.
+    pub materials: BTreeMap<String, String>,
     /// The layer of the ground it grows on: as many of its places are taken as the layer has
     /// shares there. Without one it grows on all.
     pub on: Option<String>,
@@ -107,15 +111,16 @@ pub struct Plant {
 }
 
 impl Plant {
-    /// What to say to somebody who wants to put a material of the project on one.
-    pub const NO_MATERIAL: &str = "plants wear the materials in the file of their model, and none of the project: \
-        put the pictures into the model, or give it another `color`";
+    /// What to say to somebody who wants to put a material on blades of grass.
+    pub const NO_MATERIAL: &str =
+        "blades of grass wear no material: give them a `color`, or a model";
 
     /// Grass, one blade at a time.
     pub fn blades(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             model: None,
+            materials: BTreeMap::new(),
             on: None,
             every: 0.16,
             size: [0.15, 0.4],
@@ -199,6 +204,7 @@ impl Plant {
         if let Some(trunk) = &self.solid {
             let _ = write!(line, " solid {}", numbers(&[trunk.radius, trunk.height]));
         }
+        wear(&mut line, &self.materials);
         line
     }
 
@@ -254,9 +260,7 @@ impl Plant {
             let [radius, height] = line.floats("a radius and a height")?;
             plant.solid = Some(Trunk { radius, height });
         }
-        if line.take("material") {
-            return Err(line.error(Self::NO_MATERIAL));
-        }
+        plant.materials = materials(line)?;
         Ok(plant)
     }
 }
@@ -276,6 +280,9 @@ pub(super) fn check(terrain: &Terrain) -> Checked {
             return Err(malformed(format!(
                 "{at} grows on `{on}`, which is no layer of the ground"
             )));
+        }
+        if plant.model.is_none() && !plant.materials.is_empty() {
+            return Err(malformed(format!("{at}: {}", Plant::NO_MATERIAL)));
         }
         positive(format_args!("{at} distance"), &[plant.every])?;
         positive(format_args!("{at} size"), &plant.size)?;

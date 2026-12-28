@@ -10,7 +10,7 @@ use game_script::{
 use gpu::scene::{CapturedImage, Press, Quality, SceneCapture, SceneStats, Smoothing};
 use live_link::land::Land;
 use live_link::level::TerrainHeightfield;
-use live_link::level_document::{LevelDocument, Terrain};
+use live_link::level_document::{Asset, AssetKind, LevelDocument, Terrain};
 
 use crate::support::{Folder, cube, position, start, wait};
 
@@ -303,6 +303,76 @@ fn the_first_picture_shows_all_that_grows() {
     let (stats, last) = seen.draw(&bare);
     assert_eq!((stats.plants, stats.blades), (0, 0));
     assert!(last.rgba == empty.rgba);
+}
+
+/// The same colour everywhere, without any light.
+fn paint(color: &str, blend: &str) -> String {
+    format!(
+        r#"{{ "format": "material", "version": 1, "unlit": true, "blend": "{blend}", "nodes": [],
+        "output": {{ "set": {{ "color": [{color}] }} }} }}"#
+    )
+}
+
+#[test]
+fn plants_wear_materials_of_the_level_near_and_far() {
+    let folder = Folder::new("plants-dressed");
+    folder.write("red.bsmat", paint("1, 0, 0", "solid").as_bytes());
+    folder.write("glass.bsmat", paint("0, 0, 1", "blended").as_bytes());
+    let level = |worn: &str, height: f32| {
+        let plants = format!("  plant Block model cube every 4 size 0.5 0.5 reach 400{worn}\n");
+        let garden = garden(&folder, 128.0, &plants, [0.0, height, 0.0]);
+        let mut text = std::fs::read_to_string(&garden).unwrap();
+        for name in ["red", "glass"] {
+            let file = format!("{name}.bsmat");
+            let asset = Asset::from_file(&folder.0, AssetKind::Material, &file).unwrap();
+            text += &format!(
+                "\nasset {name} material \"{}\"\n  sha256 {}\n  bytes {}\n",
+                asset.path, asset.sha256, asset.bytes
+            );
+        }
+        std::fs::write(&garden, text).unwrap();
+        garden
+    };
+    // How many pixels are clearly red.
+    let red = |image: &CapturedImage| {
+        let pixels = image.rgba.as_chunks::<4>().0.iter();
+        pixels
+            .filter(|[r, g, b, _]| *r > 90 && *g < *r / 3 && *b < *r / 3)
+            .count()
+    };
+    let mut seen = Seen::new();
+    let mut settled = |game: &Game| {
+        seen.settle(game);
+        let begin = Instant::now();
+        while seen.show.wardrobe().waits(seen.capture.renderer()) {
+            assert!(begin.elapsed() < Duration::from_secs(60), "no shaders");
+            seen.draw(game);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        seen.settle(game)
+    };
+    // From 100 metres they are flat pictures.
+    for height in [10.0, 100.0] {
+        let (stats, plain) = settled(&start(&level("", height)));
+        assert!(stats.plants > 5, "{stats:?}");
+        assert_eq!(red(&plain), 0);
+        let (_, worn) = settled(&start(&level(" material red", height)));
+        assert!(red(&worn) > 20, "{height}: {}", red(&worn));
+    }
+    let wrong = Project::open(&level(" material red on \"Bark\"", 10.0));
+    let wrong = wrong.err().unwrap().to_string();
+    assert!(
+        wrong.contains("model `cube` has no material `Bark`"),
+        "{wrong}"
+    );
+    // One that blends stays off, and that is said once.
+    let game = start(&level(" material glass", 10.0));
+    let Seen { show, capture } = &mut seen;
+    show.sync(&game, capture.renderer_mut()).unwrap();
+    show.sync(&game, capture.renderer_mut()).unwrap();
+    let notes = show.take_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("because `glass` blends"), "{notes:?}");
 }
 
 #[test]

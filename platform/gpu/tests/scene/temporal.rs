@@ -601,6 +601,7 @@ fn wind_moves_grass_and_plants_without_a_blur() {
         patch: &patch,
         levels: &levels,
         flat: None,
+        dresses: &[],
         reach: 100.0,
         shadows: true,
     }];

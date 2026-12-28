@@ -540,6 +540,10 @@ fn grow<D: Desk>(desk: &mut D, plant: &mut Plant, change: Value) -> Result<(), S
         next = become_of(plant, next.model);
         write(&mut next, change, &mut table(desk), world::plant)?;
     }
+    // Names of materials belong to their file.
+    if next.model != plant.model && next.materials == plant.materials {
+        next.materials.retain(|part, _| part.is_empty());
+    }
     let least = match next.solid {
         Some(_) => LEAST_SOLID_SPACING,
         None => LEAST_SPACING,

@@ -2139,14 +2139,64 @@ const CHEST: &str = r#"{ "asset": { "version": "2.0" },
     ] }],
     "nodes": [{ "mesh": 0 }], "scenes": [{ "nodes": [0] }], "scene": 0 }"#;
 
-#[test]
-fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
-    const MATERIAL: &str = "materials/material.bsmat";
-    let folder = Folder::new("material-panel");
+fn write_chest(folder: &Folder) {
     let corners = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let bytes: Vec<u8> = corners.iter().flat_map(|n| n.to_le_bytes()).collect();
     fs::write(folder.0.join("chest.bin"), bytes).unwrap();
     fs::write(folder.0.join("chest.gltf"), CHEST).unwrap();
+}
+
+#[test]
+fn plants_wear_materials_that_are_picked_in_the_ground_panel() {
+    let folder = Folder::new("plant-material");
+    write_chest(&folder);
+    let red = r#"{ "format": "material", "version": 1, "nodes": [],
+        "output": { "set": { "color": [1, 0, 0] } } }"#;
+    fs::write(folder.0.join("red.bsmat"), red).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Wood"));
+    pick_menu(&mut h, "Create", "Ground");
+    for (role, name) in [
+        (Role::MenuItem, "View"),
+        (Role::MenuItem, "Panels"),
+        (Role::MenuItem, "Ground"),
+        (Role::Button, "Add Plants"),
+    ] {
+        until(&mut h, name, |h| h.try_find(role, name).is_some());
+        h.click(role, name);
+    }
+    let plant = |h: &Screen| level(h).terrain.as_ref().unwrap().plants[0].clone();
+    assert!(
+        h.try_find(Role::ComboBox, "Material").is_none(),
+        "grass has none"
+    );
+    let mut pick = |h: &mut Screen, label: &str, file: &str| {
+        until(h, label, |h| h.try_find(Role::ComboBox, label).is_some());
+        h.click(Role::ComboBox, label);
+        h.type_text(file);
+        h.key(Key::Enter);
+        h.settle();
+    };
+    pick(&mut h, "Model", "chest.gltf");
+    pick(&mut h, "Material on “iron”", "red.bsmat");
+    let worn = plant(&h).materials;
+    let paths: Vec<_> = worn
+        .iter()
+        .map(|(part, asset)| (part.as_str(), level(&h).assets[asset].path.as_str()))
+        .collect();
+    assert_eq!(paths, [("iron", "red.bsmat")], "{}", text(&h));
+    until(&mut h, "the material", |h| {
+        h.state.screen.wearing().loaded().count() == 1
+    });
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+    h.key_with(ctrl(), Key::Z);
+    assert!(plant(&h).materials.is_empty() && plant(&h).model.is_some());
+}
+
+#[test]
+fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
+    const MATERIAL: &str = "materials/material.bsmat";
+    let folder = Folder::new("material-panel");
+    write_chest(&folder);
     let mut h = new(&folder, LevelDocument::new("Chest"));
     let session = h.state.screen.session_mut();
     let id = session.place("chest.gltf", DVec3::ZERO).unwrap();

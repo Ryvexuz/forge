@@ -588,14 +588,14 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     assert!(bench.session.editor.ground_shares([32.0, 0.0])[1] > 0.5);
     bench.run("plant.add", [("on", "Grass".into())]);
     bench.fails("plant.change", [("plant", "Moss".into())], "only Plant1");
-    let wears = [
-        ("plant", "Plant1".into()),
-        ("material", "moss.bsmat".into()),
-    ];
+    let wears = |on: &str| {
+        let file = map([("file", "moss.bsmat".into())]);
+        [("plant", "Plant1".into()), ("materials", map([(on, file)]))]
+    };
     bench.fails(
         "plant.change",
-        wears,
-        "materials in the file of their model",
+        wears(""),
+        "blades of grass wear no material",
     );
     bench.run(
         "plant.change",

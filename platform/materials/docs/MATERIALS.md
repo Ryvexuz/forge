@@ -286,7 +286,7 @@ Numbers change without another shader, so the preview, the level and a running g
 - An offset does not turn the normals. A `bump` or the normal of a wave has to say that, as in `water.bsmat`.
 - "Place of the Thing" is the origin of the part of a model that it is on.
 - On something with a skeleton, `position` in the model is the place after the pose.
-- Plants and grass cannot wear one, and the editor says so: the pictures have to be in the file of their model, the ground only wears [surfaces](#on-the-ground), and in the far pictures of a large world things have their own materials.
+- Blades of grass cannot wear one. On plants it can not be one that blends, and their flat pictures far away show its colours and holes alone. The ground only wears [surfaces](#on-the-ground), and in the far pictures of a large world things have their own materials.
 - There is no refraction, clear coat, cloth or light through leaves in nodes. A model's own material can have these.
 - Nodes cannot be collected into a node of one's own.
 

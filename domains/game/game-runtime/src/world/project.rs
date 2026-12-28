@@ -878,6 +878,11 @@ impl LoadedLevel {
             let named = model.materials.keys().filter(|part| !part.is_empty());
             worn.extend(named.map(|part| (&model.asset, part)));
         }
+        let plants = self.document.terrain.iter().flat_map(|t| &t.plants);
+        for (model, plant) in plants.filter_map(|plant| Some((plant.model.as_ref()?, plant))) {
+            let named = plant.materials.keys().filter(|part| !part.is_empty());
+            worn.extend(named.map(|part| (model, part)));
+        }
         for (name, part) in worn {
             // A model that is not there has been said already.
             let model = self.models.get(name);

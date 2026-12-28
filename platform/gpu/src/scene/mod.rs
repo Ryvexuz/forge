@@ -53,6 +53,7 @@ mod cuts;
 mod decals;
 mod decoded;
 mod describe;
+mod dressed;
 mod edges;
 mod eyes;
 mod figures;
@@ -106,6 +107,7 @@ pub use describe::{
     PointLight, Post, Press, Projection, Quality, RibbonBatch, RibbonPoint, Sky, Smoothing, Soup,
     Sprite, Sun, Surface, SurfaceTexture, Surrounded, Tone, Vertex, World,
 };
+pub use dressed::Cloth;
 pub use grade::Lookup;
 pub use graphs::{Dress, GraphId, GraphPicture, GraphState, GraphValue, check_graph};
 pub use grass::Meadow;

@@ -763,6 +763,20 @@ impl Graphs {
         out
     }
 
+    /// Another number for each look that a dress can have, and zero as long as it does not show.
+    pub(super) fn mark(&self, dress: &Dress) -> u64 {
+        let version = self.get(dress.graph).and_then(Graph::shown);
+        version.map_or(0, |version| u64::from(version.serial) + 1)
+    }
+
+    /// Whether a dress moves the points of what wears it.
+    pub(super) fn moves_points(&self, dress: &Dress) -> bool {
+        let graph = self.get(dress.graph);
+        let versions = graph.map(|graph| [&graph.now, &graph.next]);
+        let mut versions = versions.into_iter().flatten().flatten();
+        versions.any(|version| version.compiled.offset)
+    }
+
     /// Whether a dress shows something of the model's own material.
     pub(super) fn shows_own(&self, dress: &Dress) -> bool {
         let version = self.get(dress.graph).and_then(Graph::shown);
@@ -1022,11 +1036,7 @@ impl ModelLoader {
         shows: As,
     ) -> Result<GraphPicture, crate::GpuError> {
         let limit = self.context().limits.max_texture_dimension_2d;
-        let kind = match shows {
-            As::Color => Kind::Color,
-            As::Data => Kind::Numbers,
-            As::Relief => Kind::Relief,
-        };
+        let kind = kind_of(shows);
         let bring = || -> Result<GraphPicture, String> {
             picture.check(limit)?;
             Ok(GraphPicture {
@@ -1035,6 +1045,15 @@ impl ModelLoader {
             })
         };
         guarded(self.context(), bring)?.map_err(crate::GpuError::InvalidInput)
+    }
+}
+
+/// How the picture of a node is kept.
+pub(super) const fn kind_of(shows: As) -> Kind {
+    match shows {
+        As::Color => Kind::Color,
+        As::Data => Kind::Numbers,
+        As::Relief => Kind::Relief,
     }
 }
 

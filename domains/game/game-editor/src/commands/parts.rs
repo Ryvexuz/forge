@@ -68,6 +68,21 @@ pub fn parts(f: &mut Fields<'_>, c: &mut Components) {
     );
 }
 
+/// What a model or a plant wears.
+pub fn worn(f: &mut Fields<'_>, materials: &mut BTreeMap<String, String>) {
+    f.map(
+        of("materials", "What it wears instead of its own materials."),
+        "ModelMaterial",
+        of(
+            "on",
+            "The material in the file, or an empty text for all that are not named.",
+        ),
+        materials,
+        String::new,
+        |f, file| f.file(of("file", ""), AssetKind::Material, file),
+    );
+}
+
 fn model(f: &mut Fields<'_>, c: &mut Components) {
     let help = "What it looks like.";
     let usual = || Model::new("");
@@ -96,17 +111,7 @@ fn model(f: &mut Fields<'_>, c: &mut Components) {
                 (_, Some(graph)) => Some(Animation::Graph(graph)),
                 (clip, None) => clip.map(Animation::Clip),
             };
-            f.map(
-                of("materials", "What it wears instead of its own materials."),
-                "ModelMaterial",
-                of(
-                    "on",
-                    "The material in the file, or an empty text for all that are not named.",
-                ),
-                &mut model.materials,
-                String::new,
-                |f, file| f.file(of("file", ""), AssetKind::Material, file),
-            );
+            worn(f, &mut model.materials);
         },
     );
 }

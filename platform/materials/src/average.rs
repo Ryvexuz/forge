@@ -449,17 +449,30 @@ impl Order<'_> {
     }
 }
 
-impl Compiled {
-    /// What it looks like on the whole. `rows` are its values as [`Self::put`] changed them,
-    /// `pictures` the averages of its pictures, white if there is none, and `own` is what the
-    /// material of the model looks like.
-    pub fn average(&self, rows: &[Four], pictures: &[Four], own: &Average) -> Average {
-        let steps = &self.steps;
-        let all: Vec<(Does, &Step)> = (steps.all.iter())
-            .map(|step| (does(step.word).unwrap_or(|i, _, _, _| i[0]), step))
-            .collect();
-        let mut done = vec![[0.0; 4]; all.len()];
-        let read = |from: &Source, want: usize, at: &At, done: &[Four]| -> Four {
+/// What the material of the model has, for nodes that ask for it.
+struct Own {
+    color: [f32; 3],
+    glow: [f32; 3],
+    alpha: f32,
+}
+
+/// Works a material out for one place after another.
+pub struct Places<'a> {
+    of: &'a Compiled,
+    rows: &'a [Four],
+    all: Vec<(Does, &'a Step)>,
+    done: Vec<Four>,
+}
+
+/// What one of the pictures has, by its number, and at some coordinates if the node has any.
+type Looked<'a> = &'a dyn Fn(usize, Option<[f32; 2]>) -> Four;
+
+impl Places<'_> {
+    /// Its colour and its glow, or `None` in a hole.
+    fn at(&mut self, at: &At, own: &Own, picture: Looked<'_>) -> Option<(Four, Four)> {
+        let steps = &self.of.steps;
+        let rows = self.rows;
+        let read = |from: &Source, want: usize, done: &[Four]| -> Four {
             match from {
                 Source::Fixed(numbers) => *numbers,
                 Source::Row(place) => {
@@ -475,6 +488,7 @@ impl Compiled {
                 Source::Own(what) => match *what {
                     "color" => [own.color[0], own.color[1], own.color[2], 1.0],
                     "glow" => [own.glow[0], own.glow[1], own.glow[2], 1.0],
+                    "alpha" => [own.alpha; 4],
                     "normal" => at.normal,
                     "metallic" => [0.0; 4],
                     "roughness" => [0.5; 4],
@@ -486,33 +500,89 @@ impl Compiled {
                 Source::Frame => [at.seconds * 12.0; 4],
             }
         };
+        let mut seed = at.chance;
+        for (which, (does, step)) in self.all.iter().enumerate() {
+            let mut inputs = [[0.0; 4]; MOST];
+            for (to, (from, want)) in inputs.iter_mut().zip(&step.inputs) {
+                *to = read(from, *want, &self.done);
+            }
+            self.done[which] = if is_picture(step.word) {
+                let [u, v, ..] = inputs[0];
+                picture(step.picture, (step.word == "picture").then_some([u, v]))
+            } else {
+                does(&inputs, at, step, &mut seed)
+            };
+        }
+        let alpha = (steps.alpha.as_ref()).map(|from| read(from, 1, &self.done)[0]);
+        if alpha.is_some_and(|alpha| alpha < steps.cut) {
+            return None;
+        }
+        let usual = [0.8, 0.8, 0.8, 1.0];
+        let color = (steps.color.as_ref()).map_or(usual, |from| read(from, 3, &self.done));
+        let glow = (steps.glow.as_ref()).map_or([0.0; 4], |from| read(from, 3, &self.done));
+        // `max` takes away what is not a number.
+        Some((
+            color.map(|v| v.max(0.0).clamp(0.0, 1.0)),
+            glow.map(|v| v.max(0.0).clamp(0.0, 65408.0)),
+        ))
+    }
+
+    /// The colour at some coordinates, or `None` in a hole. Nothing is known there of directions, places in
+    /// the world and time, so chance says them. `own` is what the material of the model has there, with how much
+    /// of it is there, and `picture` what a picture has, on the whole if there are no coordinates.
+    pub fn color(
+        &mut self,
+        uv: [f32; 2],
+        own: [f32; 4],
+        picture: &dyn Fn(usize, Option<[f32; 2]>) -> [f32; 4],
+    ) -> Option<[f32; 3]> {
+        let number = uv[0].to_bits().rotate_left(13) ^ uv[1].to_bits();
+        let mut at = At::new(number);
+        at.uv = [uv[0], uv[1], 0.0, 0.0];
+        let own = Own {
+            color: [own[0], own[1], own[2]],
+            glow: [0.0; 3],
+            alpha: own[3],
+        };
+        let (color, _) = self.at(&at, &own, picture)?;
+        Some([color[0], color[1], color[2]])
+    }
+}
+
+impl Compiled {
+    /// To work out what it looks like at some places. `rows` are its values as [`Self::put`] changed them.
+    pub fn places<'a>(&'a self, rows: &'a [[f32; 4]]) -> Places<'a> {
+        let all: Vec<(Does, &Step)> = (self.steps.all.iter())
+            .map(|step| (does(step.word).unwrap_or(|i, _, _, _| i[0]), step))
+            .collect();
+        Places {
+            of: self,
+            rows,
+            done: vec![[0.0; 4]; all.len()],
+            all,
+        }
+    }
+
+    /// What it looks like on the whole. `rows` are its values as [`Self::put`] changed them,
+    /// `pictures` the averages of its pictures, white if there is none, and `own` is what the
+    /// material of the model looks like.
+    pub fn average(&self, rows: &[Four], pictures: &[Four], own: &Average) -> Average {
+        let mut places = self.places(rows);
+        let own = Own {
+            color: own.color,
+            glow: own.glow,
+            alpha: 1.0,
+        };
+        let picture = |which: usize, _| pictures.get(which).copied().unwrap_or([1.0; 4]);
         let (mut color, mut glow, mut there) = ([0.0; 3], [0.0; 3], 0.0);
         for number in 0..PLACES {
-            let at = At::new(number);
-            let mut seed = at.chance;
-            for (which, (does, step)) in all.iter().enumerate() {
-                done[which] = if is_picture(step.word) {
-                    pictures.get(step.picture).copied().unwrap_or([1.0; 4])
-                } else {
-                    let mut inputs = [[0.0; 4]; MOST];
-                    for (to, (from, want)) in inputs.iter_mut().zip(&step.inputs) {
-                        *to = read(from, *want, &at, &done);
-                    }
-                    does(&inputs, &at, step, &mut seed)
-                };
-            }
-            let alpha = (steps.alpha.as_ref()).map(|from| read(from, 1, &at, &done)[0]);
-            if alpha.is_some_and(|alpha| alpha < steps.cut) {
+            let Some((own, shine)) = places.at(&At::new(number), &own, &picture) else {
                 continue;
-            }
+            };
             there += 1.0;
-            let usual = [0.8, 0.8, 0.8, 1.0];
-            let own = (steps.color.as_ref()).map_or(usual, |from| read(from, 3, &at, &done));
-            let shine = (steps.glow.as_ref()).map_or([0.0; 4], |from| read(from, 3, &at, &done));
             for k in 0..3 {
-                // `max` takes away what is not a number.
-                color[k] += own[k].max(0.0).clamp(0.0, 1.0);
-                glow[k] += shine[k].max(0.0).clamp(0.0, 65408.0);
+                color[k] += own[k];
+                glow[k] += shine[k];
             }
         }
         let share = over(there);
@@ -629,6 +699,31 @@ mod tests {
         let average = made.average(&made.rows, &[[0.5, 0.25, 1.0, 1.0]], &own);
         close(average.color, [0.25, 0.25, 1.0], 1e-4);
         close(average.glow, own.glow, 1e-4);
+    }
+
+    #[test]
+    fn a_place_has_what_its_pictures_have_there() {
+        let made = of(r#"
+            "blend": "cut",
+            "nodes": [
+                {"id": 1, "kind": "own"},
+                {"id": 2, "kind": "coordinates", "set": {"scale": [2, 2]}},
+                {"id": 3, "kind": "picture", "set": {"picture": "a.png"}, "in": {"uv": "2"}},
+                {"id": 4, "kind": "multiply", "in": {"a": "1.color", "b": "3.color"}}
+            ],
+            "output": {"in": {"color": "4", "alpha": "1.alpha"}}"#);
+        let mut places = made.places(&made.rows);
+        // Red to the right, and green downwards.
+        let picture = |which: usize, uv: Option<[f32; 2]>| {
+            assert_eq!(which, 0);
+            let [u, v] = uv.unwrap();
+            [u.rem_euclid(1.0), v.rem_euclid(1.0), 1.0, 1.0]
+        };
+        let own = [0.5, 0.5, 0.25, 1.0];
+        let there = places.color([0.125, 0.75], own, &picture).unwrap();
+        close(there, [0.125, 0.25, 0.25], 1e-4);
+        let hole = places.color([0.125, 0.75], [0.5, 0.5, 0.25, 0.1], &picture);
+        assert_eq!(hole, None);
     }
 
     #[test]

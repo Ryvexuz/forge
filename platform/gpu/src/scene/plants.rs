@@ -10,9 +10,9 @@ use super::keep::{Ball, Patch};
 use super::levels::Sight;
 use super::light::{Cascade, Tile, View};
 use super::model::{IDENTITY, moved, sphere, stretch};
-use super::models::{Drawn, ModelBatch, Models, Placement, halves};
+use super::models::{Clothed, Drawn, ModelBatch, Models, Placement, halves};
 use super::trodden::Trodden;
-use super::{ModelId, Placed, Rows, Vec3, dot, sub};
+use super::{Dress, ModelId, Placed, Rows, Vec3, dot, sub};
 use crate::GpuContext;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -64,6 +64,9 @@ pub struct Stand<'a> {
     /// Made with [`super::Model::impostor`], for copies that are smaller than any of the levels
     /// asks for. Without it the last level is drawn for them.
     pub flat: Option<ModelId>,
+    /// Materials made of nodes that all copies wear in place of those of the levels, which have the same materials.
+    /// `flat` has to show them already, see [`super::Model::dressed`]. What they blend is left out.
+    pub dresses: &'a [Dress<'a>],
     /// Nothing is drawn beyond this many metres from the eye.
     pub reach: f32,
     pub shadows: bool,
@@ -238,24 +241,29 @@ impl Heap {
     }
 }
 
+/// A model, and what it wears.
+type Look<'a> = (ModelId, &'a [Dress<'a>]);
+
 /// All shapes that the stands of a frame need.
-pub(super) struct Shapes {
+pub(super) struct Shapes<'a> {
     pub list: Vec<Drawn>,
     /// What copies are collected by. A model has one for each of its versions, and a flat one has one
     /// for each side.
     slots: Vec<Vec<Group>>,
-    known: Vec<Known>,
+    known: Vec<Known<'a>>,
 }
 
 /// Where a model is among the slots.
-struct Known {
-    model: ModelId,
+struct Known<'a> {
+    look: Look<'a>,
     slot: usize,
+    /// Another one for each look that its dresses can have.
+    mark: u64,
     /// How far each simpler version of it strays, in its own units. They have the slots after its own.
     strays: Vec<f32>,
 }
 
-impl Known {
+impl Known<'_> {
     /// The slot of the version that is good enough for a copy. Shadows ask for the same one: what strays further
     /// than what is seen, or less far, throws a shadow on it.
     fn fit(&self, copy: &Copy, sight: &Sight) -> usize {
@@ -265,8 +273,8 @@ impl Known {
     }
 }
 
-impl Shapes {
-    pub(super) fn new(models: &mut Models, ctx: &GpuContext, stands: &[Stand]) -> Self {
+impl<'a> Shapes<'a> {
+    pub(super) fn new(models: &mut Models, ctx: &GpuContext, stands: &[Stand<'a>]) -> Self {
         let mut shapes = Self {
             list: Vec::new(),
             slots: Vec::new(),
@@ -274,28 +282,29 @@ impl Shapes {
         };
         for stand in stands {
             for level in stand.levels {
-                shapes.add(models, ctx, level.model, false);
+                shapes.add(models, ctx, (level.model, stand.dresses), false);
             }
             if let Some(flat) = stand.flat {
-                shapes.add(models, ctx, flat, true);
+                shapes.add(models, ctx, (flat, &[]), true);
             }
         }
         shapes
     }
 
-    fn add(&mut self, models: &mut Models, ctx: &GpuContext, model: ModelId, flat: bool) {
-        if self.known.iter().any(|known| known.model == model) {
+    fn add(&mut self, models: &mut Models, ctx: &GpuContext, look: Look<'a>, flat: bool) {
+        if self.known(look).is_some() {
             return;
         }
         let slot = self.slots.len();
-        let strays = models.strays(model);
-        self.add_version(models, ctx, (model, None), flat);
+        let strays = models.strays(look.0, look.1);
+        self.add_version(models, ctx, (look, None), flat);
         for version in 0..strays.len() {
-            self.add_version(models, ctx, (model, Some(version)), false);
+            self.add_version(models, ctx, (look, Some(version)), false);
         }
         self.known.push(Known {
-            model,
+            look,
             slot,
+            mark: models.mark(look.1),
             strays,
         });
     }
@@ -304,11 +313,14 @@ impl Shapes {
         &mut self,
         models: &mut Models,
         ctx: &GpuContext,
-        (model, version): (ModelId, Option<usize>),
+        ((model, dresses), version): (Look<'a>, Option<usize>),
         flat: bool,
     ) {
         let (mut parts, mut solids) = (Vec::new(), Vec::new());
-        let placed = Placed::new(model, IDENTITY);
+        let placed = Placed {
+            dresses,
+            ..Placed::new(model, IDENTITY)
+        };
         models.plain_shape(ctx, (&placed, version), &mut parts, &mut solids);
         // What is seen through would have to be sorted among everything else.
         parts.retain(|part: &Drawn| !part.blended && !part.through);
@@ -348,8 +360,18 @@ impl Shapes {
     }
 
     /// `new` got to know all models of its stands.
-    fn known(&self, model: ModelId) -> Option<&Known> {
-        self.known.iter().find(|known| known.model == model)
+    fn known(&self, look: Look) -> Option<&Known<'a>> {
+        self.known.iter().find(|known| known.look == look)
+    }
+
+    /// The simplest level of a stand.
+    fn last(&self, stand: &Stand) -> Option<&Known<'a>> {
+        let last = stand.levels.last()?;
+        self.known((last.model, stand.dresses))
+    }
+
+    fn flat(&self, stand: &Stand) -> Option<&Known<'a>> {
+        self.known((stand.flat?, &[]))
     }
 
     fn heap(&self) -> Heap {
@@ -420,10 +442,28 @@ fn blocks(radius: f32) -> f32 {
     }
 }
 
+/// What bounced light meets of a model with what it wears.
+pub(super) type Clothes<'a> = (Look<'a>, Vec<Clothed>);
+
+/// That of all stands that wear something.
+pub(super) fn clothes<'a>(stands: &[Stand<'a>], models: &mut Models) -> Vec<Clothes<'a>> {
+    let mut out: Vec<Clothes<'a>> = Vec::new();
+    for stand in stands.iter().filter(|stand| !stand.dresses.is_empty()) {
+        let Some(last) = stand.levels.last() else {
+            continue;
+        };
+        let look = (last.model, stand.dresses);
+        if !out.iter().any(|(known, _)| *known == look) {
+            out.push((look, models.clothed(last.model, stand.dresses)));
+        }
+    }
+    out
+}
+
 /// Plants that light bounces off, each with the box around it.
 pub(super) fn traced<'a>(
     stands: &'a [Stand],
-    models: &'a Models,
+    (models, clothes): (&'a Models, &'a [Clothes<'a>]),
     eye: Vec3,
 ) -> impl Iterator<Item = (bounce::Placed<'a>, (Vec3, Vec3))> {
     let away = move |center: Vec3| {
@@ -436,12 +476,19 @@ pub(super) fn traced<'a>(
     };
     stands.iter().filter(near).flat_map(move |stand| {
         // The simplest one will do.
-        let shapes = stand.levels.last().map(|l| models.traced(l.model));
-        let copies = shapes.into_iter().flatten().flat_map(|shape| {
+        let last = stand.levels.last().map(|level| level.model);
+        let own = last.filter(|_| stand.dresses.is_empty());
+        let own = own.into_iter().flat_map(|model| models.traced(model));
+        let own = own.map(|shape| (shape, [1.0; 3], [0.0; 3]));
+        let worn = clothes.iter().filter(move |(look, _)| {
+            !stand.dresses.is_empty() && (Some(look.0), look.1) == (last, stand.dresses)
+        });
+        let worn = worn.flat_map(|(_, all)| all.iter().map(|c| (&c.shape, c.tint, c.glow)));
+        let copies = own.chain(worn).flat_map(|shape| {
             let copies = stand.patch.copies.iter();
             copies.map(move |copy| (shape, copy))
         });
-        copies.filter_map(move |(shape, copy)| {
+        copies.filter_map(move |((shape, tint, glow), copy)| {
             let far = blocks(copy.radius).min(stand.reach * (0.7 + 0.3 * copy.luck));
             let blocks = copy.radius > LARGE && away(copy.center) < far;
             blocks.then(|| {
@@ -449,8 +496,8 @@ pub(super) fn traced<'a>(
                     shape,
                     transform: copy.place,
                     lamps: None,
-                    tint: copy.color,
-                    glow: [0.0; 3],
+                    tint: std::array::from_fn(|k| tint[k] * copy.color[k]),
+                    glow,
                     has_lamps: false,
                 };
                 (placed, (copy.center, [copy.radius; 3]))
@@ -468,7 +515,7 @@ fn in_reach(stand: &Stand, view: &View) -> bool {
     view.parallel || view.looks_away(stand.patch.center) < stand.reach + stand.patch.radius
 }
 
-impl Shapes {
+impl Shapes<'_> {
     /// What the eye sees of the stands, and their shadows in the nearest map, `near`. `height` is that of the
     /// picture in pixels, and `sways` how far away one still sees plants sway from one picture to the next.
     pub(super) fn seen(
@@ -507,10 +554,9 @@ impl Shapes {
                 continue;
             }
             let levels: Vec<&Known> = (stand.levels.iter())
-                .filter_map(|level| self.known(level.model))
+                .filter_map(|level| self.known((level.model, stand.dresses)))
                 .collect();
-            let flat = stand.flat.and_then(|model| self.known(model));
-            let flat = flat.map(|known| known.slot);
+            let flat = self.flat(stand).map(|known| known.slot);
             for copy in &patch.copies {
                 let away = view.looks_away(copy.center);
                 let grow = grown(stand, copy, view);
@@ -593,9 +639,8 @@ impl Shapes {
         let mut heap = self.heap();
         let stands = (stands.iter()).filter(|stand| shades(stand, map) && in_reach(stand, view));
         for stand in stands {
-            let flat = stand.flat.and_then(|model| self.known(model));
-            let last = stand.levels.last();
-            let Some(last) = last.and_then(|level| self.known(level.model)) else {
+            let flat = self.flat(stand);
+            let Some(last) = self.last(stand) else {
                 continue;
             };
             let copies = stand.patch.copies.iter();
@@ -635,12 +680,12 @@ impl Shapes {
         for stand in (stands.iter()).filter(|stand| falls_in(stand, map, reach)) {
             let copies = stand.patch.copies.iter();
             let copies = copies.filter(|copy| map.holds(copy.center, copy.radius));
-            if let Some(flat) = stand.flat.and_then(|model| self.known(model)) {
+            if let Some(flat) = self.flat(stand) {
                 for copy in copies {
                     let (side, rows) = copy.flat(sun, 1.0, PUSHED);
                     heap.put(flat.slot + side, 0.0, copy.placement(rows));
                 }
-            } else if let Some(last) = stand.levels.last().and_then(|l| self.known(l.model)) {
+            } else if let Some(last) = self.last(stand) {
                 for copy in copies {
                     heap.put(last.fit(copy, sight), 0.0, copy.placement(copy.place));
                 }
@@ -659,8 +704,8 @@ impl Shapes {
         rows: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
         let mut heap = self.heap();
-        for (stand, level) in by_lamp(stands, tile) {
-            let Some(known) = self.known(level) else {
+        for (stand, _) in by_lamp(stands, tile) {
+            let Some(known) = self.last(stand) else {
                 continue;
             };
             let copies = stand.patch.copies.iter();
@@ -694,27 +739,6 @@ fn falls_in(stand: &Stand, map: &Cascade, reach: f32) -> bool {
     stand.reach * 0.7 > reach && shades(stand, map)
 }
 
-/// Names all that has a shadow in a map, and says where it is. `far` as in [`Shapes::far`].
-pub(super) fn names(stands: &[Stand], map: &Cascade, far: bool) -> (Vec<Patch>, Vec<Ball>) {
-    let stands = stands.iter().filter(|stand| {
-        if far {
-            falls_in(stand, map, map.reaches())
-        } else {
-            shades(stand, map)
-        }
-    });
-    let model = |stand: &Stand| {
-        let last = stand.levels.last().map(|level| level.model);
-        stand.flat.or(last)
-    };
-    stands
-        .map(|stand| {
-            let patch = stand.patch;
-            ((patch.id, model(stand)), (patch.center, patch.radius))
-        })
-        .unzip()
-}
-
 /// The stands that a lamp shines on, and which model of each throws the shadow.
 fn by_lamp<'a>(
     stands: &'a [Stand],
@@ -728,12 +752,48 @@ fn by_lamp<'a>(
     })
 }
 
-/// Names all that [`Shapes::lamp`] draws.
-pub(super) fn lamp_names<'a>(
-    stands: &'a [Stand],
-    tile: &'a Tile,
-) -> impl Iterator<Item = (u64, ModelId)> {
-    by_lamp(stands, tile).map(|(stand, model)| (stand.patch.id, model))
+impl Shapes<'_> {
+    /// Names a patch with all that its shadow depends on.
+    fn name(&self, stand: &Stand) -> u64 {
+        let mark = self.last(stand).map_or(0, |known| known.mark);
+        stand.patch.id ^ mark
+    }
+
+    /// Names all that has a shadow in a map, and says where it is. `far` as in [`Shapes::far`].
+    pub(super) fn names(
+        &self,
+        stands: &[Stand],
+        map: &Cascade,
+        far: bool,
+    ) -> (Vec<Patch>, Vec<Ball>) {
+        let stands = stands.iter().filter(|stand| {
+            if far {
+                falls_in(stand, map, map.reaches())
+            } else {
+                shades(stand, map)
+            }
+        });
+        let model = |stand: &Stand| {
+            let last = stand.levels.last().map(|level| level.model);
+            stand.flat.or(last)
+        };
+        stands
+            .map(|stand| {
+                let patch = stand.patch;
+                let name = (self.name(stand), model(stand));
+                (name, (patch.center, patch.radius))
+            })
+            .unzip()
+    }
+
+    /// Names all that [`Shapes::lamp`] draws.
+    pub(super) fn lamp_names<'b>(
+        &'b self,
+        stands: &'b [Stand],
+        tile: &'b Tile,
+    ) -> impl Iterator<Item = (u64, ModelId)> + 'b {
+        by_lamp(stands, tile).map(|(stand, model)| (self.name(stand), model))
+    }
 }
 
 /// Spheres around all patches whose shadows can be seen.
@@ -759,7 +819,10 @@ pub(super) fn check(stand: &Stand, models: &Models) -> Result<(), String> {
         return Err(format!("a stand that reaches {} m", stand.reach));
     }
     for level in stand.levels {
-        models.check(&Placed::new(level.model, IDENTITY))?;
+        models.check(&Placed {
+            dresses: stand.dresses,
+            ..Placed::new(level.model, IDENTITY)
+        })?;
     }
     if let Some(flat) = stand.flat {
         models.check(&Placed::new(flat, IDENTITY))?;
