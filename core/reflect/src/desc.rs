@@ -36,6 +36,15 @@ impl Kind {
         }
     }
 
+    /// What a list, an array or an option holds in the end.
+    pub fn innermost(&self) -> &Kind {
+        let mut kind = self;
+        while let Self::List(inner) | Self::Array(inner, _) | Self::Option(inner) = kind {
+            kind = inner;
+        }
+        kind
+    }
+
     /// Checks shape recursively, without numeric conversion or range checks.
     pub fn accepts(&self, value: &Value) -> bool {
         match (self, value) {
@@ -69,7 +78,11 @@ pub struct FieldDesc {
     pub name: String,
     pub kind: Kind,
     pub label: Option<String>,
+    /// A sentence for people about what it does.
+    pub help: Option<String>,
     pub unit: Option<String>,
+    /// The least and the most that a number may be. On a list, an array or an option of numbers
+    /// they count for each of them.
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub readonly: bool,
@@ -87,6 +100,7 @@ impl FieldDesc {
             name: name.to_string(),
             kind,
             label: None,
+            help: None,
             unit: None,
             min: None,
             max: None,
@@ -169,7 +183,7 @@ impl TypeDesc {
                 });
             }
             if (field.min.is_some() || field.max.is_some())
-                && (!matches!(field.kind, Kind::I64 | Kind::U64 | Kind::F64)
+                && (!matches!(field.kind.innermost(), Kind::I64 | Kind::U64 | Kind::F64)
                     || field.min.is_some_and(|v| !v.is_finite())
                     || field.max.is_some_and(|v| !v.is_finite())
                     || matches!((field.min, field.max), (Some(a), Some(b)) if a > b))
@@ -191,7 +205,7 @@ impl TypeDesc {
                     });
                 }
             }
-            for text in [&field.label, &field.unit].into_iter().flatten() {
+            for text in [&field.label, &field.help, &field.unit].into_iter().flatten() {
                 if text.is_empty() || text.chars().any(char::is_control) {
                     return Err(DescError::BadText {
                         field: field.name.clone(),

@@ -112,6 +112,12 @@ macro_rules! __reflect_attrs {
         field.label = ::core::option::Option::Some(value.to_string());
         $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
     }};
+    ($desc:expr, $ty:ty; help = $value:expr $(, $($rest:tt)*)?) => {{
+        let mut field = $desc;
+        let value: &str = $value;
+        field.help = ::core::option::Option::Some(value.to_string());
+        $crate::__reflect_attrs!(field, $ty; $($($rest)*)?)
+    }};
     ($desc:expr, $ty:ty; unit = $value:expr $(, $($rest:tt)*)?) => {{
         let mut field = $desc;
         let value: &str = $value;
