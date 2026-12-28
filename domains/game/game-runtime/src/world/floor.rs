@@ -1,5 +1,6 @@
 //! Draws the ground of a level, small as one grid or large in tiles that come and go.
 
+use foundation::file_bytes::FileBytes;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,11 +26,10 @@ type Seen = (GroundLayer, [Option<(usize, usize)>; 3], Option<Laying>);
 impl GroundPicture<'_> {
     /// Where it is, which is another place for another one.
     fn place(&self) -> (usize, usize) {
-        let bytes = match self {
-            Self::File(bytes) => bytes,
-            Self::Read(picture) => &picture.rgba[..],
-        };
-        (bytes.as_ptr().addr(), bytes.len())
+        match self {
+            Self::File(file) => (file.id(), file.len()),
+            Self::Read(picture) => (picture.rgba.as_ptr().addr(), picture.rgba.len()),
+        }
     }
 }
 
@@ -102,12 +102,14 @@ impl<'a> Looks<'a> {
     /// Pictures that cannot be read are left out and named in `notes`.
     fn new(layers: &[GroundLayer], found: Vec<Found<'a>>, notes: &mut Vec<String>) -> Self {
         let mut decode = |layer: &GroundLayer, picture: Option<GroundPicture<'a>>| {
-            let bytes = match picture? {
+            let file = match picture? {
                 GroundPicture::Read(picture) => return Some(Cow::Borrowed(picture)),
-                GroundPicture::File(bytes) => bytes,
+                GroundPicture::File(file) => file,
             };
-            let picture = Picture::from_file(bytes).map(Cow::Owned);
+            let bytes = file.read().map_err(|e| e.to_string());
+            let picture = bytes.and_then(|bytes| Picture::from_file(&bytes));
             picture
+                .map(Cow::Owned)
                 .map_err(|e| notes.push(format!("a picture of the ground `{}`: {e}", layer.name)))
                 .ok()
         };
@@ -236,7 +238,7 @@ impl Floor {
     pub fn set<'a>(
         &mut self,
         terrain: Option<&Terrain>,
-        file: impl Fn(&str) -> Option<&'a [u8]>,
+        file: impl Fn(&str) -> Option<&'a FileBytes>,
         material: impl Fn(&str) -> Option<LaidMaterial<'a>>,
         renderer: &mut SceneRenderer,
         notes: &mut Vec<String>,

@@ -1,8 +1,9 @@
 //! Pictures of models once they are decoded. Several models can come with the very same picture, such
 //! as all pieces of a road, and that is decoded once.
 
+use foundation::file_bytes::{FileBytes, WeakFileBytes};
 use picture_blocks::{Kind, Sum};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::model::{Picture, decode_picture};
 
@@ -49,20 +50,23 @@ type Slot = Arc<OnceLock<Result<Arc<Decoded>, String>>>;
 
 /// The file that a picture is from, and what became of it. The last one that was asked for is at the
 /// end.
-static SHARED: Mutex<Vec<(Weak<[u8]>, Slot)>> = Mutex::new(Vec::new());
+static SHARED: Mutex<Vec<(WeakFileBytes, Slot)>> = Mutex::new(Vec::new());
 
 /// Decodes the file of a picture, unless another model with the same one was just made ready.
-pub(super) fn decoded(file: &Arc<[u8]>) -> Result<Arc<Decoded>, String> {
-    let fresh = || Ok(Arc::new(Decoded::new(decode_picture(file)?)));
-    if Arc::strong_count(file) < 2 {
+pub(super) fn decoded(file: &FileBytes) -> Result<Arc<Decoded>, String> {
+    let fresh = || {
+        let bytes = file.read().map_err(|e| format!("cannot be read: {e}"))?;
+        Ok(Arc::new(Decoded::new(decode_picture(&bytes)?)))
+    };
+    if file.copies() < 2 {
         return fresh();
     }
     let slot = {
         let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-        shared.retain(|(of, _)| of.strong_count() > 0);
-        let same = |(of, _): &(Weak<[u8]>, Slot)| std::ptr::addr_eq(of.as_ptr(), Arc::as_ptr(file));
+        shared.retain(|(of, _)| of.is_there());
+        let same = |(of, _): &(WeakFileBytes, Slot)| of.is(file);
         let known = shared.iter().position(same).map(|at| shared.remove(at));
-        let known = known.unwrap_or_else(|| (Arc::downgrade(file), Slot::default()));
+        let known = known.unwrap_or_else(|| (file.downgrade(), Slot::default()));
         let slot = known.1.clone();
         shared.push(known);
         slot
@@ -76,7 +80,7 @@ pub(super) fn decoded(file: &Arc<[u8]>) -> Result<Arc<Decoded>, String> {
 }
 
 /// Forgets those that nobody asked for the longest, until the others take no more than `most` bytes.
-fn forget(shared: &mut Vec<(Weak<[u8]>, Slot)>, most: usize) {
+fn forget(shared: &mut Vec<(WeakFileBytes, Slot)>, most: usize) {
     let bytes = |slot: &Slot| match slot.get() {
         Some(Ok(picture)) => picture.rgba.len(),
         _ => 0,
@@ -98,7 +102,7 @@ mod tests {
     fn a_shared_file_is_decoded_once() {
         let picture = |shade: u8| {
             let png = mediaio::export_rgba_png_bytes(1, 1, &[shade, 0, 0, 255]);
-            Arc::<[u8]>::from(png.unwrap())
+            FileBytes::from(png.unwrap())
         };
         let (red, dark) = (picture(255), picture(9));
         let other = red.clone();
@@ -111,9 +115,9 @@ mod tests {
         let slot = |shade| {
             let file = picture(shade);
             let slot = Slot::default();
-            let made = Decoded::new(decode_picture(&file).unwrap());
+            let made = Decoded::new(decode_picture(&file.read().unwrap()).unwrap());
             slot.set(Ok(Arc::new(made))).unwrap();
-            (Arc::downgrade(&file), slot)
+            (file.downgrade(), slot)
         };
         let mut many: Vec<_> = (0..5).map(slot).collect();
         forget(&mut many, 12);
@@ -122,7 +126,7 @@ mod tests {
         assert_eq!(left, [2, 3, 4], "the last ones, with four bytes each");
         forget(&mut many, 0);
         assert_eq!(many.len(), 1);
-        let broken = Arc::<[u8]>::from(*b"no picture");
+        let broken = FileBytes::from(b"no picture".to_vec());
         let _second = broken.clone();
         assert!(decoded(&broken).is_err());
     }

@@ -12,7 +12,10 @@ use crate::math::{Quat, Vec3};
 use crate::scene::{Mesh, Scene};
 use crate::transform::Transform;
 use foundation::base64_codec::{self, Alphabet, Padding};
+use foundation::file_bytes::FileBytes;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -819,8 +822,8 @@ pub struct GlbImage {
     pub name: Option<String>,
     pub mime_type: Option<String>,
     pub uri: Option<String>,
-    /// The file as it is. Copies of the image share it.
-    pub data: Arc<[u8]>,
+    /// The file as it is, in memory or on the disk.
+    pub data: FileBytes,
 }
 
 /// What one morph target adds to each vertex at full weight. A part the file leaves out is empty.
@@ -1626,14 +1629,15 @@ fn parse_glb_sampler(v: &Value, path: &str) -> Result<GlbSampler, GltfError> {
 /// Reads a file that a glTF names: out of the name itself for a `data:` URI, else with `read`.
 fn glb_resource(
     uri: &str,
-    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, GltfError> {
+    read: ReadResource<'_>,
+) -> Result<FileBytes, GltfError> {
     let failed = |uri: &str, reason: String| GltfError::Resource { uri: uri.chars().take(64).collect(), reason };
     if let Some(data) = uri.strip_prefix("data:") {
         let (_, data) = data
             .split_once(";base64,")
             .ok_or_else(|| failed(uri, "is not base64".into()))?;
         return base64_codec::decode(data, Alphabet::Standard, Padding::Optional)
+            .map(FileBytes::from)
             .map_err(|e| failed(uri, e.to_string()));
     }
     // Names in a URI write spaces and the like as %20.
@@ -1656,15 +1660,34 @@ fn glb_resource(
 
 /// Parses a glTF 2.0 file, binary or text. `read` gets the path of every buffer and image that the
 /// file keeps outside itself, as written there but without URI escapes, and returns its bytes.
-pub fn import_gltf_file(
+pub fn import_gltf_file<B: Into<FileBytes>>(
     bytes: &[u8],
-    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    read: impl FnMut(&str) -> Result<B, String>,
 ) -> Result<GlbDocument, GltfError> {
+    import_gltf_from(None, bytes, read)
+}
+
+/// The same for a file whose bytes are `bytes`. Its pictures stay where the file is, so that they
+/// take no memory if that is the disk.
+pub fn import_gltf_held<B: Into<FileBytes>>(
+    file: &FileBytes,
+    bytes: &[u8],
+    read: impl FnMut(&str) -> Result<B, String>,
+) -> Result<GlbDocument, GltfError> {
+    import_gltf_from(Some(file), bytes, read)
+}
+
+fn import_gltf_from<B: Into<FileBytes>>(
+    file: Option<&FileBytes>,
+    bytes: &[u8],
+    mut read: impl FnMut(&str) -> Result<B, String>,
+) -> Result<GlbDocument, GltfError> {
+    let mut read = |uri: &str| read(uri).map(Into::into);
     if bytes.starts_with(b"glTF") {
         let (json, bin) = glb_chunks(bytes)?;
-        import_glb_parts(json, bin, Some(&mut read))
+        import_glb_parts(json, bytes, bin, file, Some(&mut read))
     } else {
-        import_glb_parts(bytes, &[], Some(&mut read))
+        import_glb_parts(bytes, bytes, 0..0, file, Some(&mut read))
     }
 }
 
@@ -1672,11 +1695,11 @@ pub fn import_gltf_file(
 /// files stays unread: use [`import_gltf_file`] for that.
 pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
     let (json, bin) = glb_chunks(bytes)?;
-    import_glb_parts(json, bin, None)
+    import_glb_parts(json, bytes, bin, None, None)
 }
 
-/// The JSON and the binary chunk of a `.glb`.
-fn glb_chunks(bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfError> {
+/// The JSON of a `.glb`, and where in it the binary chunk is.
+fn glb_chunks(bytes: &[u8]) -> Result<(&[u8], Range<usize>), GltfError> {
     if bytes.len() < 20 {
         return Err(invalid("glb header truncated"));
     }
@@ -1695,7 +1718,7 @@ fn glb_chunks(bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfError> {
 
     let mut offset = 12_usize;
     let mut json_slice: Option<&[u8]> = None;
-    let mut bin_slice: &[u8] = &[];
+    let mut bin = 0..0;
     while offset < total_len {
         if offset + 8 > total_len {
             return Err(GltfError::OutOfRange("glb chunk header".into()));
@@ -1719,23 +1742,43 @@ fn glb_chunks(bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfError> {
             .ok_or_else(|| GltfError::OutOfRange("glb chunk length".into()))?;
         match chunk_type {
             0x4E4F_534A if json_slice.is_none() => json_slice = Some(&bytes[offset..end]),
-            0x004E_4942 if bin_slice.is_empty() => bin_slice = &bytes[offset..end],
+            0x004E_4942 if bin.is_empty() => bin = offset..end,
             _ => {}
         }
         offset = end;
     }
 
     let json_bytes = json_slice.ok_or_else(|| invalid("glb missing JSON chunk"))?;
-    Ok((json_bytes, bin_slice))
+    Ok((json_bytes, bin))
 }
 
-type ReadResource<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<u8>, String>;
+type ReadResource<'a> = &'a mut dyn FnMut(&str) -> Result<FileBytes, String>;
 
+/// A buffer of a glTF file.
+struct GlbBuffer {
+    /// Where it is among all of them together.
+    within: Range<usize>,
+    /// The file that it is from, if that is known.
+    from: Option<GlbOrigin>,
+}
+
+struct GlbOrigin {
+    file: FileBytes,
+    /// All of that file, or none if it is the one with the JSON.
+    bytes: Option<Arc<Vec<u8>>>,
+    /// Where in it the buffer begins.
+    start: usize,
+}
+
+/// `inside` is where in `bytes`, all of the file, its own buffer is.
 fn import_glb_parts(
     json_bytes: &[u8],
-    bin: &[u8],
+    bytes: &[u8],
+    inside: Range<usize>,
+    file: Option<&FileBytes>,
     mut read: Option<ReadResource<'_>>,
 ) -> Result<GlbDocument, GltfError> {
+    let bin = &bytes[inside.clone()];
     let json_text = std::str::from_utf8(json_bytes).map_err(|_| GltfError::Utf8)?;
     let root = json::read(json_text).map_err(GltfError::Json)?;
     for name in array(glb_field(&root, "extensionsRequired"), "extensionsRequired")? {
@@ -1744,24 +1787,49 @@ fn import_glb_parts(
         }
     }
 
-    // Buffers outside the file go behind its own, so that one slice holds them all.
-    let mut joined = Vec::new();
-    let mut starts = Vec::new();
+    let own = || file.map(|file| GlbOrigin { file: file.clone(), bytes: None, start: inside.start });
+    let mut buffers: Vec<GlbBuffer> = Vec::new();
     if let Some(read) = &mut read {
+        let mut end = 0;
         for (i, v) in array(glb_field(&root, "buffers"), "buffers")?.iter().enumerate() {
             let p = format!("buffers[{i}]");
             let length = glb_usize(glb_field(v, "byteLength"), &member(&p, "byteLength"))?
                 .ok_or_else(|| invalid(&member(&p, "byteLength")))?;
             let outside = glb_str(glb_field(v, "uri")).map(|uri| glb_resource(uri, read)).transpose()?;
-            let data = outside.as_deref().unwrap_or(if i == 0 { bin } else { &[] });
-            let data = data.get(..length).ok_or(GltfError::BinLength { declared: length, actual: data.len() })?;
-            starts.push(joined.len()..joined.len() + length);
-            joined.extend_from_slice(data);
+            let (actual, from) = match outside {
+                Some(file) => {
+                    let bytes = file.read().map_err(|e| GltfError::Resource {
+                        uri: p.clone(),
+                        reason: e.to_string(),
+                    })?;
+                    (bytes.len(), Some(GlbOrigin { file, bytes: Some(bytes), start: 0 }))
+                }
+                None if i == 0 => (bin.len(), own()),
+                None => (0, None),
+            };
+            if length > actual {
+                return Err(GltfError::BinLength { declared: length, actual });
+            }
+            buffers.push(GlbBuffer { within: end..end + length, from });
+            end += length;
         }
     } else {
-        starts.push(0..bin.len());
+        buffers.push(GlbBuffer { within: 0..bin.len(), from: own() });
     }
-    let bin_slice = if read.is_some() { &joined[..] } else { bin };
+    // One slice holds them all. Mostly there is only one.
+    let parts = buffers.iter().map(|buffer| {
+        let data = match &buffer.from {
+            Some(GlbOrigin { bytes: Some(bytes), .. }) => &bytes[..],
+            _ => bin,
+        };
+        &data[..buffer.within.len()]
+    });
+    let parts: Vec<&[u8]> = parts.collect();
+    let joined = match parts[..] {
+        [one] => Cow::Borrowed(one),
+        _ => Cow::Owned(parts.concat()),
+    };
+    let bin_slice = &joined[..];
 
     let mut views = Vec::new();
     for (i, v) in array(glb_field(&root, "bufferViews"), "bufferViews")?.iter().enumerate() {
@@ -1771,8 +1839,9 @@ fn import_glb_parts(
         let off = glb_usize(glb_field(v, "byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0);
         let stride = glb_usize(glb_field(v, "byteStride"), &member(&p, "byteStride"))?;
         let buffer = glb_usize(glb_field(v, "buffer"), &member(&p, "buffer"))?.unwrap_or(0);
-        let within = starts
+        let within = buffers
             .get(buffer)
+            .map(|buffer| &buffer.within)
             .ok_or(GltfError::BadIndex { kind: "buffer", index: buffer })?;
         if off.checked_add(len).is_none_or(|e| e > within.len()) {
             return Err(GltfError::OutOfRange(p));
@@ -1833,13 +1902,22 @@ fn import_glb_parts(
             let view = views
                 .get(bv)
                 .ok_or(GltfError::BadIndex { kind: "bufferView", index: bv })?;
-            bin_slice[view.offset..view.offset + view.length].to_vec()
+            let range = view.offset..view.offset + view.length;
+            let holds = |b: &&GlbBuffer| b.within.start <= range.start && range.end <= b.within.end;
+            // It stays in its file, if there is one.
+            let place = buffers.iter().find(holds).and_then(|buffer| {
+                let from = buffer.from.as_ref()?;
+                let start = from.start + range.start - buffer.within.start;
+                let whole = from.bytes.as_ref().map_or(bytes, |bytes| &bytes[..]);
+                from.file.part(whole, start..start + range.len())
+            });
+            place.unwrap_or_else(|| bin_slice[range].into())
         } else if let (Some(uri), Some(read)) = (&uri, &mut read) {
             glb_resource(uri, read)?
         } else {
-            Vec::new()
+            FileBytes::from(Vec::new())
         };
-        images.push(GlbImage { name, mime_type, uri, data: data.into() });
+        images.push(GlbImage { name, mime_type, uri, data });
     }
 
     let ways = array(glb_field(&root, "samplers"), "samplers")?

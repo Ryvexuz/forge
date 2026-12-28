@@ -232,7 +232,9 @@ fn a_figure_comes_with_skeleton_face_movement_and_pictures() {
         .expect("its picture")
         .index;
     let picture = &document.images[document.textures[texture].unwrap()];
-    let picture = image::load_from_memory(&picture.data).unwrap().to_rgba8();
+    let picture = image::load_from_memory(&picture.data.read().unwrap())
+        .unwrap()
+        .to_rgba8();
     let sides = [picture.get_pixel(1, 4).0, picture.get_pixel(6, 4).0];
     assert_eq!(sides, [[200, 40, 30, 0], [200, 40, 30, 255]]);
     assert_eq!(
@@ -352,7 +354,9 @@ fn an_obj_comes_with_its_materials() {
 
     let open = |index: usize| {
         let picture = &document.images[document.textures[index].unwrap()];
-        image::load_from_memory(&picture.data).unwrap().to_rgba8()
+        image::load_from_memory(&picture.data.read().unwrap())
+            .unwrap()
+            .to_rgba8()
     };
     let painted = &document.materials[0];
     assert_eq!(painted.alpha_mode, GlbAlphaMode::Mask);

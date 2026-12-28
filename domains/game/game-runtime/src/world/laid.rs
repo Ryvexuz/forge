@@ -6,6 +6,7 @@
 //! other players like everything else. Models of roads and bent ones have no files. The level has
 //! them under names that nothing else can have, and they are made when they are needed.
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -76,7 +77,6 @@ pub struct Laid {
     recipes: BTreeMap<String, Recipe>,
     /// Models that get bent, so that they are read once.
     straight: Mutex<BTreeMap<String, Arc<Model>>>,
-    pictures: Mutex<BTreeMap<String, Arc<[u8]>>>,
     /// What the paths of the level put into it, by their entities.
     owned: BTreeMap<EntityId, Owned>,
     /// Prefabs whose roads would lie on the ground of a level, but do not where a script puts them.
@@ -475,7 +475,7 @@ impl Lane {
 }
 
 /// Finds a picture by its asset name.
-type Pictures<'a> = dyn Fn(&str) -> Result<Arc<[u8]>, String> + 'a;
+type Pictures<'a> = dyn Fn(&str) -> Result<FileBytes, String> + 'a;
 
 impl Recipe {
     fn lane(&self) -> &Arc<Lane> {
@@ -628,11 +628,7 @@ impl Laid {
         let Some(recipe) = self.recipes.get(name) else {
             return files.model(document, name);
         };
-        let picture = |name: &str| {
-            once(&self.pictures, name, || {
-                files.bytes(document, name).map(Into::into)
-            })
-        };
+        let picture = |name: &str| files.held(document, name);
         let straight = |name: &str| {
             let read = once(&self.straight, name, || {
                 files.model(document, name).map(Arc::new)

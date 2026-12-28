@@ -1019,8 +1019,7 @@ impl ModelLoader {
         };
         let (width, height) = image.file.size();
         let most = most.min(width.max(height));
-        // No picture has a height of zero, so this is never the sum of one.
-        let sum = Sum::of(most, 0, kind, image.file.bytes());
+        let sum = sum_of_file(image, most, kind)?;
         let pixels = exact || !self.reads_blocks();
         let shared = self.share((Content::File(kind, sum, pixels), fits));
         if shared.made.get().is_none() {
@@ -1083,9 +1082,9 @@ impl ModelLoader {
         };
         let longest = image.file.size().0.max(image.file.size().1);
         let given = || {
-            let whole = || Sum::of(longest, 0, kind, image.file.bytes());
+            let whole = || sum_of_file(image, longest, kind).ok();
             (store.has_given() && longest > most)
-                .then(|| store.given_within(whole(), most))
+                .then(|| store.given_within(whole()?, most))
                 .flatten()
         };
         if let Some(made) = self.first_sizes(store, shared, (kind, sum), 0) {
@@ -1407,6 +1406,14 @@ fn blocks_of<'a>(to: &'a wgpu::Texture, levels: &'a [Vec<u8>]) -> Vec<Cargo<'a>>
         }
     }
     cargo
+}
+
+/// What tells a picture from a file that is used for this apart from others, if it has no side longer
+/// than `most`. No picture has a height of zero, so this is never the sum of one.
+fn sum_of_file(image: &Ktx2, most: u32, kind: Kind) -> Result<Sum, String> {
+    let file = image.file.bytes().sum();
+    let file = file.map_err(|e| format!("cannot be read: {e}"))?;
+    Ok(Sum::of(most, 0, kind, &file))
 }
 
 /// The memory that this many pixels take.

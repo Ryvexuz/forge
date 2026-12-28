@@ -1,7 +1,6 @@
 //! The surface of a road: a strip along a path, with sides that go down into the ground.
 
-use std::sync::Arc;
-
+use foundation::file_bytes::FileBytes;
 use foundation::vec::DVec3;
 use live_link::curve::Spot;
 use live_link::level_document::{Lies, Road, RoadSurface};
@@ -37,7 +36,7 @@ pub fn piece(
     lane: &Lane,
     [from, to]: [f64; 2],
     middle: DVec3,
-    picture: impl Fn(&str) -> Result<Arc<[u8]>, String>,
+    picture: impl Fn(&str) -> Result<FileBytes, String>,
 ) -> Result<GlbDocument, String> {
     let road = lane.path.road.as_ref();
     let (Some(road), Some(surface)) = (road, road.and_then(|road| road.surface.as_ref())) else {
@@ -190,7 +189,7 @@ impl Out {
 fn finish(
     part: GlbPrimitive,
     surface: &RoadSurface,
-    picture: impl Fn(&str) -> Result<Arc<[u8]>, String>,
+    picture: impl Fn(&str) -> Result<FileBytes, String>,
 ) -> Result<GlbDocument, String> {
     let [r, g, b] = surface.color;
     let mut material = GlbMaterial {

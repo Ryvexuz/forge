@@ -560,7 +560,8 @@ impl Model {
         let jobs: Vec<usize> = (0..wanted.len()).filter(|&i| wanted[i]).collect();
         let pictures = threads::each(jobs.len(), |at| {
             let image = &document.images[jobs[at]];
-            let picture = if File::is_one(&image.data) {
+            let ktx2 = image.data.start(12).is_ok_and(|start| File::is_one(&start));
+            let picture = if ktx2 {
                 let small = OnceLock::new();
                 let file = File::open(image.data.clone());
                 file.map(|file| Image::File(Arc::new(Ktx2 { file, small })))

@@ -58,42 +58,6 @@ fn another_size_use_or_pixel_is_another_picture() {
 }
 
 #[test]
-fn sums_differ_wherever_a_byte_does() {
-    // Starts with no zero, or its first byte alone would be one of the black ones below.
-    let bytes: Vec<u8> = (0..200).map(|at| (at * 7 + 1) as u8).collect();
-    let mut sums = std::collections::BTreeSet::new();
-    let mut add = |bytes: &[u8]| assert!(sums.insert(mixed(bytes, [1, 2])), "{bytes:?}");
-    for length in 0..=bytes.len() {
-        add(&bytes[..length]);
-    }
-    for at in 0..bytes.len() {
-        for bit in 0..8 {
-            let mut other = bytes.clone();
-            other[at] ^= 1 << bit;
-            add(&other);
-        }
-    }
-    // Much of a picture may be black, and two parts of it may trade places.
-    for length in 1..200 {
-        add(&vec![0; length]);
-    }
-    let mut turned = bytes.clone();
-    turned.swap(3, 70);
-    add(&turned);
-    turned[..128].rotate_left(64);
-    add(&turned);
-    // Each bit of the sum is set about half of the time.
-    let count = sums.len() as f32;
-    for bit in 0..128 {
-        let set = sums
-            .iter()
-            .filter(|sum| sum[bit / 64] >> (bit % 64) & 1 == 1);
-        let share = set.count() as f32 / count;
-        assert!((0.43..0.57).contains(&share), "{bit}: {share}");
-    }
-}
-
-#[test]
 fn the_next_start_has_a_better_one() {
     let folder = Folder::new("better");
     let store = store(&folder);

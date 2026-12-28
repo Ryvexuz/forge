@@ -10,6 +10,7 @@ description = "Pictures as graphics cards keep them: compressed in blocks, with 
 ctt-bc7f = { workspace = true }
 basisu = { workspace = true }
 ruzstd = { workspace = true }
+foundation = { path = "../../core/foundation" }
 threads = { path = "../../core/threads" }
 
 [dev-dependencies]

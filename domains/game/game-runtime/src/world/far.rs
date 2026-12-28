@@ -510,7 +510,7 @@ fn color_of(document: &GlbDocument, material: Option<usize>) -> [f32; 4] {
     let image = picture.and_then(|picture| *document.textures.get(picture.index)?);
     let image = image.and_then(|image| document.images.get(image));
     let average = image
-        .and_then(|image| average(&image.data))
+        .and_then(|image| average(&image.data.read().ok()?))
         .unwrap_or([1.0; 3]);
     [r * average[0], g * average[1], b * average[2], 1.0]
 }

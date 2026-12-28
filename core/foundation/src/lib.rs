@@ -7,6 +7,7 @@ pub mod bench;
 pub mod bvh;
 pub mod dynlib;
 pub mod f16;
+pub mod file_bytes;
 pub mod file_id;
 pub mod flat_toml;
 pub mod free_file;

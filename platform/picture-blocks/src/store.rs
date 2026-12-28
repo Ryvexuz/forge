@@ -4,6 +4,7 @@
 //! and everything in the folder can be deleted at any time.
 
 use crate::pack::{Care, Kind, Packed, pack};
+use foundation::hash::sum128;
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -38,60 +39,8 @@ impl Sum {
     #[must_use]
     pub fn of(width: u32, height: u32, kind: Kind, bytes: &[u8]) -> Self {
         let about = u64::from(width) << 32 | u64::from(height);
-        Self(mixed(bytes, [about, kind as u64]))
+        Self(sum128(bytes, [about, kind as u64]))
     }
-}
-
-/// Any odd numbers without a pattern. These are digits of pi.
-const DIGITS: [u64; 8] = [
-    0x243f_6a88_85a3_08d3,
-    0x1319_8a2e_0370_7345,
-    0xa409_3822_299f_31d1,
-    0x082e_fa98_ec4e_6c89,
-    0x4528_21e6_38d0_1377,
-    0xbe54_66cf_34e9_0c6d,
-    0xc0ac_29b7_c97c_50dd,
-    0x3f84_d5b5_b547_0917,
-];
-
-/// Both halves of a product, which depend on every bit that goes in.
-fn folded(a: u64, b: u64) -> u64 {
-    let product = u128::from(a) * u128::from(b);
-    product as u64 ^ (product >> 64) as u64
-}
-
-/// A sum of 128 bits that goes through several gigabytes in a second, for large pictures have to
-/// be looked up on every start. Products of neighbours are folded, as in wyhash. It tells pictures
-/// apart, and is no protection against somebody who looks for two with the same sum.
-fn mixed(bytes: &[u8], start: [u64; 2]) -> [u64; 2] {
-    let word = |part: &[u8]| {
-        let mut all = [0; 8];
-        all[..part.len()].copy_from_slice(part);
-        u64::from_le_bytes(all)
-    };
-    let mut lanes: [u64; 4] = std::array::from_fn(|i| start[i % 2] ^ DIGITS[i]);
-    let mut add = |words: [u64; 8]| {
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let [a, b] = [words[i * 2], words[i * 2 + 1]];
-            // The sum keeps what a factor of zero would lose.
-            *lane = folded(*lane ^ a, b ^ DIGITS[i + 4]).wrapping_add(a.rotate_left(29) ^ b);
-        }
-    };
-    let (whole, rest) = bytes.as_chunks::<64>();
-    for part in whole {
-        add(std::array::from_fn(|i| word(&part[i * 8..i * 8 + 8])));
-    }
-    let mut last = [0; 64];
-    last[..rest.len()].copy_from_slice(rest);
-    add(std::array::from_fn(|i| word(&last[i * 8..i * 8 + 8])));
-    let [a, b, c, d] = lanes;
-    let length = bytes.len() as u64;
-    let one = folded(a ^ DIGITS[0], b ^ length) ^ folded(c ^ DIGITS[1], d);
-    let two = folded(a ^ DIGITS[2], c ^ DIGITS[3]) ^ folded(b, d ^ length);
-    [
-        folded(one ^ DIGITS[5], DIGITS[6]),
-        folded(two ^ DIGITS[7], DIGITS[4]),
-    ]
 }
 
 impl std::fmt::Debug for Store {
@@ -484,7 +433,7 @@ fn files(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
 }
 
 fn sum_of(levels: &[u8]) -> u64 {
-    mixed(levels, [0; 2])[0]
+    sum128(levels, [0; 2])[0]
 }
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {

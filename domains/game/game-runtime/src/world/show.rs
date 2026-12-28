@@ -3,6 +3,7 @@
 //! The renderer reads the models of a level itself. This keeps the ones that the next level uses
 //! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
+use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -179,7 +180,7 @@ impl Show {
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
         }
-        let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
+        let file = |name: &str| level.textures.get(name);
         let material = |name: &str| {
             let material = level.materials.get(name)?;
             material.laid(|name| file(name).map(GroundPicture::File))
@@ -195,7 +196,7 @@ impl Show {
             }
             None => None,
         };
-        self.set_sky(sky.map(|bytes| &**bytes), renderer)
+        self.set_sky(sky, renderer)
             .map_err(|e| format!("the sky: {e}"))
     }
 
@@ -259,9 +260,10 @@ impl Show {
                 pictures.insert(name.as_str(), given.clone());
                 continue;
             }
-            let bytes = level.textures.get(name);
-            let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
-                .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
+            let file = level.textures.get(name);
+            let read = (file.ok_or_else(|| "it is not loaded".to_owned()))
+                .and_then(|file| file.read().map_err(|e| e.to_string()))
+                .and_then(|bytes| gpu::scene::Picture::from_file(&bytes));
             match read {
                 Ok(picture) => {
                     pictures.insert(name.as_str(), Arc::new(picture));
@@ -412,7 +414,7 @@ impl Show {
     pub fn set_ground<'a>(
         &mut self,
         terrain: Option<&Terrain>,
-        file: impl Fn(&str) -> Option<&'a [u8]>,
+        file: impl Fn(&str) -> Option<&'a FileBytes>,
         material: impl Fn(&str) -> Option<LaidMaterial<'a>>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
@@ -441,15 +443,17 @@ impl Show {
             }
     }
 
-    /// Surrounds the level with a picture, given as the bytes of its file.
+    /// Surrounds the level with a picture, given as its file.
     pub fn set_sky(
         &mut self,
-        file: Option<&[u8]>,
+        file: Option<&FileBytes>,
         renderer: &mut SceneRenderer,
     ) -> Result<(), String> {
         self.level = None;
         self.surrounded = false;
-        let panorama = file.map(Panorama::from_file).transpose()?;
+        let bytes = file.map(FileBytes::read).transpose();
+        let bytes = bytes.map_err(|e| e.to_string())?;
+        let panorama = bytes.map(|bytes| Panorama::from_file(&bytes)).transpose()?;
         let set = renderer.set_panorama(panorama.as_ref());
         set.map_err(|e| e.to_string())?;
         self.surrounded = panorama.is_some();

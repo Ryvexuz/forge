@@ -8,6 +8,7 @@ mod carry;
 mod decals;
 mod effects;
 mod feet;
+mod files;
 mod graphs;
 mod grips;
 mod ground;

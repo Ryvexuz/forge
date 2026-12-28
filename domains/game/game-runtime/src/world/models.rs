@@ -16,6 +16,7 @@ use animation_core::graph::AnimGraph;
 use animation_core::graph_def::{ClipDef, GraphDef};
 use animation_core::math::Mat4;
 use animation_core::skeleton::Pose;
+use foundation::file_bytes::FileBytes;
 use foundation::json::{JsonValue, parse_json};
 use foundation::mat::Mat3;
 use foundation::quat::Quat;
@@ -23,7 +24,7 @@ use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_physics::Mesh;
 use game_script::{Goal, GraphValue};
-use scene::gltf::{GlbDocument, import_gltf_file};
+use scene::gltf::{GlbDocument, import_gltf_file, import_gltf_held};
 use vfx::Air;
 
 use super::breaking::Pieces;
@@ -65,6 +66,15 @@ impl Model {
         other_file: impl Fn(&str) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
         Self::of(import_gltf_file(&bytes, &other_file).map_err(|e| e.to_string())?)
+    }
+
+    /// The same for one whose files others may have, too. Its pictures stay in them.
+    pub fn held(
+        file: &FileBytes,
+        other_file: impl Fn(&str) -> Result<FileBytes, String>,
+    ) -> Result<Self, String> {
+        let bytes = file.read().map_err(|e| e.to_string())?;
+        Self::of(import_gltf_held(file, &bytes, &other_file).map_err(|e| e.to_string())?)
     }
 
     /// A model that is in memory already.
@@ -137,7 +147,7 @@ impl Model {
         }
     }
 
-    /// Roughly what it takes in memory, with its pictures as they are in the file.
+    /// Roughly what it takes in memory, with those of its pictures that are not on the disk.
     pub fn bytes(&self) -> usize {
         fn of<T>(list: &[T]) -> usize {
             size_of_val(list)
@@ -161,7 +171,7 @@ impl Model {
                 + of(&part.indices)
                 + targets.sum::<usize>()
         });
-        let images = self.document.images.iter().map(|image| image.data.len());
+        let images = self.document.images.iter().map(|image| image.data.held());
         let solid = of(self.solid.vertices()) + of(self.solid.indices());
         // The pieces hold about the same once more, and hulls to collide with.
         let twice = if self.pieces.is_some() { 2 } else { 1 };
