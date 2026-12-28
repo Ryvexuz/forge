@@ -268,11 +268,12 @@ fn cascade_field(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field 
 
 // The same around the surface itself and not in front of it, where the edge of a shadow is somewhere else: under a low
 // sun by five times as much as that is. What is just as far from the light in the map as the surface could not be told
-// from it, so what lies closer to it than this along the light casts no shadow here.
-fn cascade_field_on(pos: vec3<f32>, normal: vec3<f32>, i: i32) -> Field {
+// from it, nor could the flat sides of something round that looks smooth. So what lies closer to it along the light
+// than the place in front of it would be casts no shadow here.
+fn cascade_field_on(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32) -> Field {
     var f = cascade_field(pos, normal, 0.0, i);
     let m = g.shadow[i];
-    let near = 1.5 * g.texels[i] / clamp(dot(normal, g.sun_dir.xyz), 0.16, 1.0);
+    let near = g.texels[i] * lift / clamp(dot(normal, g.sun_dir.xyz), 0.05, 1.0);
     f.at.z = f.at.z - near * length(vec3<f32>(m[0].z, m[1].z, m[2].z));
     return f;
 }
@@ -287,7 +288,7 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     let wider = i == 0 && all(next.xy > vec2<f32>(0.03)) && all(next.xy < vec2<f32>(0.97));
     // Wide enough for what is twelve metres away.
     let search = g.tint.z * 12.0;
-    var f = cascade_field_on(pos, normal, select(i, 1, wider && search > 24.0 * g.texels[i]));
+    var f = cascade_field_on(pos, normal, lift, select(i, 1, wider && search > 24.0 * g.texels[i]));
     let reach = clamp(search / g.texels[f.layer], 3.0, 24.0);
     let found = casters_near(f, reach, turn);
     if (agreed(f, found.y, reach)) {
@@ -299,7 +300,7 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     let narrow = width < 5.0 * g.texels[i];
     if (found.y <= 0.0 || (narrow && f.at.z - found.x > TOUCHING * depth_per_metre)) {
         if (f.layer != i) {
-            f = cascade_field_on(pos, normal, i);
+            f = cascade_field_on(pos, normal, lift, i);
         }
         return shadow_tent(f.at.xy, f.at.z, i);
     }
@@ -309,7 +310,7 @@ fn sun_soft(pos: vec3<f32>, normal: vec3<f32>, lift: f32, i: i32, turn: f32) -> 
     }
     let layer = select(i, 1, wider && width > 12.0 * g.texels[i]);
     if (layer != f.layer) {
-        f = cascade_field_on(pos, normal, layer);
+        f = cascade_field_on(pos, normal, lift, layer);
     }
     return shadow_wide(f, clamp(width / g.texels[layer], 4.0, 40.0));
 }

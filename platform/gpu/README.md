@@ -353,6 +353,14 @@ in a picture with four channels. Lamps next to each other have different ones, a
 gives the most there leads its channel. So every place has its own four, however many there are in the picture.
 What the others give, and that of a lamp that is about to be overtaken, comes the other way.
 
+In motion the pass for one pixel in four finds the light of every second one, like the fields of a chessboard, and
+the rest takes what the last frame found there, moved to where it is now. That goes for what is still in view, at
+the same distance and not next to a figure that moves; all else is found at once. A lamp that suddenly gives more
+or less than a twentieth of the brightest one starts everything anew, as do a cut and a change of quality. What is kept
+came from the pass itself and never from what was kept before, so nothing trails or fades in. A moving picture is on
+average 0.1 of 255 off one that finds all of it, and stills find all of it (`light_that_is_kept_for_a_frame…` in
+`tests/scene/glows.rs`).
+
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
   beside it.
@@ -515,6 +523,11 @@ The maps of lamps stay as well, and one is drawn again when something in it has 
 around where that was and where it is now are, with all that throws a shadow there, and the map is the same as a
 new one. In Foundry, where workers walk under 26 of those maps, their shadows took 1.2 to 1.7 ms before at
 1920 × 1080 and 0.5 to 0.7 ms since then, and at half of the size 1.2 to 1.6 and 0.7 to 1.0.
+
+To keep a surface from shading itself, its place is usually moved off it along the normal before the map is read.
+Under a low sun that moves the edge of a shadow by five times as much, 25 centimetres on the ground of a square, and what
+stands on the ground has a gap in front of its shadow. So where a soft shadow has a wide edge, the map is read at the
+place itself, and only what is closer to it along the light than the moved place would be casts none.
 
 ## Corners, and small things in the sun
 
