@@ -1,0 +1,21 @@
+# The keeper goes round by day, has a word for who comes near, and a pause stops the evening.
+until 60 open title
+press "Begin"
+until 60 closed title
+note Keeper z
+repeat 1500 until Keeper z < noted - 4
+    wait 10
+end
+go Walker -2.6 14 by camera
+repeat 2400 until reads lamps
+    wait 20
+end
+tap escape
+until 30 open pause
+note Evening left
+wait 120
+expect Evening left = noted
+press "Go on"
+until 30 closed pause
+wait 60
+expect Evening left < noted

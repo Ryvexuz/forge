@@ -1,0 +1,13 @@
+{
+  "format": "material",
+  "of": "gravel.bsmat",
+  "values": {
+    "tint": [
+      1.55,
+      1.42,
+      1.2,
+      1
+    ]
+  },
+  "version": 1
+}

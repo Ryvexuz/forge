@@ -1,5 +1,6 @@
 //! Games that are played by the instructions of a file.
 
+use std::path::Path;
 use std::time::Duration;
 
 use game_runtime::world::{CostReport, Outcome, Rehearsed, Source, refresh, rehearse};
@@ -37,6 +38,26 @@ fn the_other_rehearsals_of_the_example_game_go_well() {
         assert_eq!(first.outcome, Outcome::Playing);
         assert_eq!(rehearse(Source::Level(&level), &file).unwrap(), first);
     }
+}
+
+/// The level that an agent has made can be won and lost, and its keeper goes about.
+#[test]
+fn the_last_ferry_lands_or_goes_by() {
+    let ferry = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/ferry");
+    let level = ferry.join("levels/landing.bslevel");
+    std::thread::scope(|scope| {
+        for name in ["lands.txt", "goes_by.txt", "keeper.txt"] {
+            let (level, file) = (&level, ferry.join("rehearsals").join(name));
+            scope.spawn(move || {
+                let done = rehearse(Source::Level(level), &file);
+                assert_eq!(
+                    done.map(|done| done.outcome),
+                    Ok(Outcome::Playing),
+                    "{name}"
+                );
+            });
+        }
+    });
 }
 
 #[test]

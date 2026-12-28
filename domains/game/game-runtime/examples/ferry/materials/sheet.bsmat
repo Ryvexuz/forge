@@ -1,0 +1,21 @@
+{
+  "format": "material",
+  "of": "rusty_metal.bsmat",
+  "values": {
+    "metal": [
+      0.3,
+      0.27,
+      0.23,
+      1
+    ],
+    "rust": 0.86,
+    "rust color": [
+      0.105,
+      0.045,
+      0.022,
+      1
+    ],
+    "scale": 0.7
+  },
+  "version": 1
+}

@@ -1,0 +1,14 @@
+{
+  "format": "material",
+  "of": "plaster.bsmat",
+  "values": {
+    "dirt": 0.5,
+    "tint": [
+      1,
+      0.86,
+      0.66,
+      1
+    ]
+  },
+  "version": 1
+}

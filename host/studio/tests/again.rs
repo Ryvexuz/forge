@@ -270,6 +270,11 @@ fn scripts_make_night_watch_again() {
 }
 
 #[test]
+fn scripts_make_the_ferry_again() {
+    made_again("ferry");
+}
+
+#[test]
 fn scripts_make_the_foundry_again() {
     made_again("foundry");
 }
