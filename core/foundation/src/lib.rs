@@ -12,6 +12,7 @@ pub mod file_id;
 pub mod flat_toml;
 pub mod free_file;
 pub mod hash;
+pub mod heap;
 pub mod intersect;
 pub mod json;
 pub mod json_form;
