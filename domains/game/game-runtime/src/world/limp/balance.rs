@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use animation_core::figure::balance::{Balance, Footed};
+use animation_core::figure::balance::{BALANCE, Balance, Footed};
 use animation_core::figure::legs::Footwork;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -16,6 +16,7 @@ use foundation::vec::Vec3;
 use game_script::{EntityId, Fall, GameHost as _, LimpHost as _, Ray};
 
 use super::super::entities::Entity;
+use super::super::models::Animation;
 use super::super::state::{STEP, World, is_character};
 use super::{Doll, out_of_world, single, size_of, wide};
 
@@ -70,6 +71,29 @@ impl Stagger {
     /// Whether it still needs its feet for this.
     pub fn is_busy(&self) -> bool {
         self.ends.is_none()
+    }
+}
+
+/// Numbers before those of the [`Balance`]: five places, two times, whether it is over, and the
+/// feet a step ago and now.
+const OWN: usize = 5 * 3 + 3 + 2 * 10;
+const NUMBERS: usize = OWN + BALANCE;
+
+fn numbers_of(work: Footwork) -> impl Iterator<Item = f64> {
+    let Footwork { soles, lean, part } = work;
+    let places = soles.into_iter().chain([lean]);
+    let places = places.flat_map(|v| [v.x, v.y, v.z]);
+    places.chain([part])
+}
+
+fn feet_of(numbers: &[f64; 10]) -> Footwork {
+    let place = |i: usize| {
+        animation_core::math::Vec3::new(numbers[3 * i], numbers[3 * i + 1], numbers[3 * i + 2])
+    };
+    Footwork {
+        soles: [place(0), place(1)],
+        lean: place(2),
+        part: numbers[9],
     }
 }
 
@@ -147,6 +171,80 @@ impl World {
         self.walk_off(id, speed)?;
         self.bodies.unsteady.insert(id, one);
         Ok(())
+    }
+
+    /// How somebody keeps their balance, for later.
+    pub(in super::super) fn kept_balance(&self, id: EntityId) -> Option<Vec<f64>> {
+        let one = self.bodies.unsteady.get(&id)?;
+        let feet = self
+            .animations
+            .get(&one.figure)?
+            .footed()
+            .unwrap_or_default();
+        let [left, right] = one.homes;
+        let places = [left, right, one.at, one.middle, one.lean].map(wide);
+        let own = places.into_iter().flat_map(|v| [v.x, v.y, v.z]);
+        let own = own.chain([one.since, one.floats, f64::from(u8::from(!one.is_busy()))]);
+        let own = own.chain(feet.into_iter().flat_map(numbers_of));
+        Some(own.chain(one.balance.numbers()).collect())
+    }
+
+    /// Lets somebody go on with that. Whoever has another model since then just stands.
+    pub(in super::super) fn balance_again(
+        &mut self,
+        id: EntityId,
+        numbers: &[f64],
+    ) -> Result<(), String> {
+        let numbers: Option<&[f64; NUMBERS]> = numbers.try_into().ok();
+        let Some((own, balance)) = numbers.and_then(|all| all.split_first_chunk::<OWN>()) else {
+            return Ok(());
+        };
+        let balance = balance.try_into().ok().and_then(Balance::from_numbers);
+        let (Some(balance), Ok((figure, doll))) = (balance, self.doll_of(id)) else {
+            return Ok(());
+        };
+        if doll.legs().is_none() || !own.iter().all(|v| v.is_finite()) {
+            return Ok(());
+        }
+        let place = |i: usize| {
+            let of = |axis: usize| own[3 * i + axis] as f32;
+            Vec3::new(of(0), of(1), of(2))
+        };
+        let (_, feet) = own.split_at(OWN - 20);
+        let [before, now] = [0, 10].map(|at| feet[at..].first_chunk().map(feet_of));
+        let (Some(before), Some(now)) = (before, now) else {
+            return Ok(());
+        };
+        let ends = own[17] != 0.0;
+        if let Some(animation) = self.animations.get_mut(&figure) {
+            animation.stand(&doll, Some(before));
+            animation.stand(&doll, Some(now));
+        }
+        let speed = single(balance.speed());
+        let one = Stagger {
+            balance,
+            figure,
+            doll,
+            homes: [place(0), place(1)],
+            at: place(2),
+            middle: place(3),
+            lean: place(4),
+            since: own[15],
+            floats: own[16],
+            ends: ends.then_some(now),
+        };
+        self.bodies.unsteady.insert(id, one);
+        self.walk_off(id, if ends { Vec3::ZERO } else { speed })
+    }
+
+    /// Gives a figure the blows back that it had not got over.
+    pub(in super::super) fn blows_again(&mut self, figure: EntityId, blows: &[f64]) {
+        if let Ok((figure, doll)) = self.doll_of(figure) {
+            let rig = doll.rig.clone();
+            let animation = self.animations.entry(figure);
+            let animation = animation.or_insert_with(|| Animation::still(rig));
+            animation.put_back_blows(&doll, blows);
+        }
     }
 
     /// Moves somebody as fast as they fall over their feet.

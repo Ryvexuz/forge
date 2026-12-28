@@ -234,6 +234,11 @@ impl Doll {
         Ok(())
     }
 
+    /// Blows from [`Flinch::numbers`], unless they are of another figure.
+    pub fn flinching(&self, numbers: &[f64]) -> Option<Flinch> {
+        Flinch::from_numbers(&self.limbs, numbers)
+    }
+
     /// Bends a pose after the blows on it.
     pub fn bend(&self, flinch: &Flinch, pose: &mut Pose, part: f32) {
         // Both were made for this figure.

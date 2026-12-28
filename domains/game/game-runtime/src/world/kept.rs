@@ -13,6 +13,7 @@ use super::breaking::BrokenState;
 use super::entities::Tie;
 use super::joints::KeptJoint;
 use super::limp::KeptLimp;
+use super::models::KeptGraph;
 use super::rides::KeptRide;
 use super::sequences::KeptSequence;
 use super::walk::WalkGoal;
@@ -41,8 +42,18 @@ pub struct Member {
     pub properties: Option<BTreeMap<String, ScriptValue>>,
     pub script: Option<KeptScript>,
     pub clip: Option<AnimationRequest>,
-    /// What scripts gave its animation graph, except for triggers. The graph begins anew.
+    /// The clip that it plays, whoever said so, and how many seconds into it.
+    pub clip_time: Option<(String, f64)>,
+    /// What scripts gave its animation graph, except for triggers.
     pub graph_values: BTreeMap<String, GraphValue>,
+    /// Where that is.
+    pub graph: Option<KeptGraph>,
+    /// Blows that it has not got over yet, see [`Animation::kept_blows`].
+    ///
+    /// [`Animation::kept_blows`]: super::models::Animation::kept_blows
+    pub blows: Option<Vec<f64>>,
+    /// How it keeps its balance, if it was pushed.
+    pub balance: Option<Vec<f64>>,
     /// What its head and hands follow.
     pub goals: Vec<Goal>,
     pub owner: Option<PlayerId>,

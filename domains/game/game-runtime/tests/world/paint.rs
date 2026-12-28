@@ -201,7 +201,10 @@ fn saved_games_have_the_colour_that_comes() {
     wait(&mut game, 5);
     game.save().unwrap();
     drop(game);
-    let game = play();
+    let mut game = play();
+    // It is still on its way there.
+    assert!(heat(&game) < 3.9, "{}", heat(&game));
+    wait(&mut game, 60);
     let (.., paints) = look(&game);
     assert_eq!(paints, paint([0.5, 1.0, 1.0], [4.0, 0.0, 0.0]));
 }

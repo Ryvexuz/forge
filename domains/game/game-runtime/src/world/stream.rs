@@ -24,7 +24,6 @@ use live_link::level_document::{
 use super::assets::{Need, needs};
 use super::kept::{Kept, Member};
 use super::laid::spawned_as;
-use super::look::is_on_the_way;
 use super::map::{Area, Cell, Home, Map, cell_of, places};
 use super::memory::Memory;
 use super::models::Animation;
@@ -780,8 +779,25 @@ impl World {
             if let Some(clip) = &member.clip {
                 self.play_animation(*id, clip.clone())?;
             }
+            if let Some((clip, time)) = &member.clip_time
+                && let Some(animation) = self.animations.get_mut(id)
+            {
+                animation.set_clip_time(clip, *time);
+            }
             for (name, value) in &member.graph_values {
-                self.set_graph_value(*id, name, *value, true)?;
+                let value = self.look_again(*id, name, *value);
+                self.set_graph_value(*id, name, value, true)?;
+            }
+            if let Some(graph) = &member.graph
+                && let Some(animation) = self.animations.get_mut(id)
+            {
+                animation.go_on_from(graph)?;
+            }
+            if let Some(blows) = &member.blows {
+                self.blows_again(*id, blows);
+            }
+            if let Some(balance) = &member.balance {
+                self.balance_again(*id, balance)?;
             }
             for goal in &member.goals {
                 self.goal_as_told(*id, goal.clone(), true, true);
@@ -857,7 +873,7 @@ impl World {
             let moved = tie.is_some() || local != entity.start();
             let velocity = match self.bodies.kind(id) {
                 Some(Body::Kinematic) => Some(self.bodies.drive(id)),
-                // Nobody goes on falling over their feet later.
+                // Who keeps their balance has that in it.
                 _ if self.bodies.is_lifted(id) || self.bodies.is_unsteady(id) => None,
                 _ => self.bodies.velocity(id),
             };
@@ -874,8 +890,10 @@ impl World {
                 played.request.clip.is_some() && (played.request.looping || !has_graph)
             });
             let values = self.party.graph_values.get(&id).into_iter().flatten();
-            let values = values
-                .filter(|(name, given)| given.value != GraphValue::Trigger && !is_on_the_way(name));
+            let values = values.filter(|(_, given)| given.value != GraphValue::Trigger);
+            let values = values.filter_map(|(name, given)| {
+                Some((name.clone(), self.kept_look(id, name, given.value)?))
+            });
             let member = Member {
                 place: moved.then_some(local),
                 velocity: velocity.filter(|v| v.length() > STILL),
@@ -888,9 +906,11 @@ impl World {
                 properties: (!same).then(|| entity.properties.clone()),
                 script: script(id),
                 clip: clip.map(|played| played.request.clone()),
-                graph_values: values
-                    .map(|(name, given)| (name.clone(), given.value))
-                    .collect(),
+                clip_time: self.animation(id).and_then(Animation::clip_time),
+                graph_values: values.collect(),
+                graph: self.animation(id).and_then(Animation::kept_graph),
+                blows: self.animation(id).and_then(Animation::kept_blows),
+                balance: self.kept_balance(id),
                 goals: {
                     let goals = self.party.goals.get(&id).into_iter().flatten();
                     goals.map(|(_, (goal, _))| goal.clone()).collect()

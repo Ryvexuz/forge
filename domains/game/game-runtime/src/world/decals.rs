@@ -9,7 +9,7 @@ use std::sync::Arc;
 use decals::{DecalDef, MAX_MARKS, Mark, Spot, Track, TrackPoint, left};
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_script::{DecalHost, DecalRequest, EntityId, TrackRequest};
+use game_script::{DecalHost, DecalRequest, EntityId, FIRST_LOCAL_ID, TrackRequest};
 
 use super::net::party::NewDecal;
 use super::state::{STEP, World};
@@ -63,6 +63,30 @@ pub struct Stuck {
     pub tint: [f32; 4],
     /// Another time than in the file until it fades.
     pub seconds: Option<f32>,
+}
+
+/// All marks for a saved game.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeptMarks {
+    /// The last handle that was given. Scripts may have kept those of marks that are gone.
+    pub last: u64,
+    /// What their times count to. They go on from here, because the seconds that are left would
+    /// round otherwise and let one fade a step later.
+    pub now: f64,
+    pub all: Vec<KeptMark>,
+}
+
+/// A mark for a saved game, with its handle, which scripts may still have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptMark {
+    pub handle: u64,
+    pub stuck: Stuck,
+    /// Since when it has been there, and when it begins to fade, unless it stays.
+    pub since: f64,
+    pub until: Option<f64>,
+    /// How many seconds it takes to fade.
+    pub fade: f32,
+    pub everyone: bool,
 }
 
 #[derive(Debug)]
@@ -217,6 +241,60 @@ impl Decals {
         told.map(|(handle, placed)| (*handle, &placed.stuck, self.now - placed.since))
     }
 
+    /// The own marks that are still to be seen, for later. `of` says whether an entity will be there
+    /// then.
+    pub fn kept(&self, of: impl Fn(EntityId) -> bool) -> KeptMarks {
+        let own = self.placed.iter().filter(|(handle, placed)| {
+            *handle & THEIRS == 0 && placed.stuck.entity.is_none_or(&of)
+        });
+        let marks = own.map(|(handle, placed)| KeptMark {
+            handle: *handle,
+            stuck: placed.stuck.clone(),
+            since: placed.since,
+            until: Some(placed.until).filter(|until| until.is_finite()),
+            fade: placed.fade,
+            everyone: placed.everyone,
+        });
+        KeptMarks {
+            last: self.last,
+            now: self.now,
+            all: marks.collect(),
+        }
+    }
+
+    /// Goes on from there with handles and times, before there are any marks.
+    pub fn go_on_from(&mut self, last: u64, now: f64) {
+        self.last = self.last.max(last & !THEIRS);
+        self.now = now;
+    }
+
+    /// Puts a mark back where it was.
+    pub fn put_back(&mut self, loaded: &Arc<LoadedDecal>, kept: KeptMark) {
+        let KeptMark {
+            handle,
+            stuck,
+            since,
+            until,
+            fade,
+            everyone,
+        } = kept;
+        self.last = self.last.max(handle & !THEIRS);
+        let until = until.unwrap_or(f64::INFINITY);
+        if until > self.now {
+            let kind = self.kinds.entry(stuck.decal.clone()).or_default();
+            kind.insert(handle);
+        }
+        let placed = Placed {
+            loaded: loaded.clone(),
+            since,
+            until,
+            fade,
+            everyone,
+            stuck,
+        };
+        self.placed.insert(handle, placed);
+    }
+
     /// It is gone and never comes back.
     pub fn entity_gone(&mut self, entity: EntityId) {
         let on = |placed: &Placed| placed.stuck.entity == Some(entity);
@@ -321,6 +399,30 @@ impl World {
     fn decal(&self, name: &str) -> Result<Arc<LoadedDecal>, String> {
         let loaded = self.level.decals.get(name).cloned();
         loaded.ok_or_else(|| format!("the level has no decal `{name}`"))
+    }
+
+    /// Marks for the saved game. What players own is not there next time.
+    pub(super) fn kept_marks(&self) -> KeptMarks {
+        self.decals.kept(|entity| {
+            let root = match self.entities.get(entity) {
+                Some(_) => self.entities.outermost(entity),
+                None => return self.sleeps(entity),
+            };
+            root < FIRST_LOCAL_ID && !self.party.owners.contains_key(&root)
+        })
+    }
+
+    /// Puts marks back, except for those of which the level no longer knows the decal or the entity.
+    pub(super) fn put_back_marks(&mut self, marks: &KeptMarks) {
+        self.decals.go_on_from(marks.last, marks.now);
+        for kept in &marks.all {
+            let on = kept.stuck.entity;
+            if on.is_none_or(|id| self.entities.get(id).is_some() || self.sleeps(id))
+                && let Ok(loaded) = self.decal(&kept.stuck.decal)
+            {
+                self.decals.put_back(&loaded, kept.clone());
+            }
+        }
     }
 
     pub(super) fn step_decals(&mut self) {
