@@ -92,7 +92,7 @@ fn run_with(
     sources: &[(&str, &str)],
     limits: ScriptLimits,
     seed: u64,
-) -> (Result<Loose, game_script::Fault>, Host) {
+) -> (Result<Loose, Box<game_script::Fault>>, Host) {
     let mut host = Host {
         all: commands(),
         bench: Bench::default(),
@@ -115,7 +115,7 @@ fn run_with(
     (done, host)
 }
 
-fn run(text: &str) -> (Result<Loose, game_script::Fault>, Host) {
+fn run(text: &str) -> (Result<Loose, Box<game_script::Fault>>, Host) {
     run_with(&[("tools/a.luau", text)], ScriptLimits::default(), 0)
 }
 

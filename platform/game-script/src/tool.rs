@@ -68,7 +68,7 @@ pub fn run_tool(
     tool: Tool<'_>,
     commands: &[&CommandDesc],
     host: &mut dyn ToolHost,
-) -> std::result::Result<Loose, Fault> {
+) -> std::result::Result<Loose, Box<Fault>> {
     let shared = Rc::new(Shared::new(tool.limits));
     *shared.rng.borrow_mut() = Rng::from_seed(tool.seed);
     let sources = tool.sources.iter();
@@ -79,7 +79,10 @@ pub fn run_tool(
     let done = run(&tool, commands, host, &shared, &sources).map(|value| returned = value);
     match shared.verdict(done) {
         None => Ok(returned),
-        Some((kind, error)) => Err(Fault::new(&error, kind, tool.path, None, "tool")),
+        Some((kind, error)) => {
+            let fault = Fault::new(&error, kind, tool.path, None, "tool");
+            Err(Box::new(fault))
+        }
     }
 }
 
@@ -244,8 +247,8 @@ fn written(lua: &Lua, shared: &Shared, value: &Value) -> Result<String> {
         value => show(value)?,
     };
     if text.len() > LONGEST {
-        let end = text.floor_char_boundary(LONGEST);
-        text.truncate(end);
+        let end = (0..=LONGEST).rev().find(|&at| text.is_char_boundary(at));
+        text.truncate(end.unwrap_or(0));
         text += " …";
     }
     Ok(text)
