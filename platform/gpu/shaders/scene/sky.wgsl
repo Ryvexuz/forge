@@ -3,7 +3,7 @@
 // Kilometres, and light as shares of what the sun sends to the top of the air. The three colours are those of sky.rs, and
 // only become those of a screen at the end.
 struct Job {
-    sun: vec4<f32>,     // sine of its height, half its width, height of the eye
+    sun: vec4<f32>,     // sine of its height, half its width, height of the eye, 1 for the second table of the sky
     air: vec4<f32>,     // how much air, dust and ozone there is, for 1 as on Earth on a clear day
     ground: vec4<f32>,  // how much of each colour the land around sends back
 };
@@ -142,10 +142,13 @@ fn cs_many(@builtin(global_invocation_id) id: vec3<u32>) {
 // ---- The sky from the ground --------------------------------------------------------------------
 
 // Across is the way around from the sun, on both sides alike. Down is the height, finest at the horizon: the
-// upper half is the sky, the lower half what is below. `air.wgsl` finds its way back.
+// upper half is the sky, the lower half what is below. `air.wgsl` finds its way back. There are two such tables, one
+// below the other, for the sun and the moon.
+const SEEN: vec2<f32> = vec2<f32>(192.0, 160.0);
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_seen(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = vec2<f32>(textureDimensions(table));
+    let size = SEEN;
     let r = LAND + max(job.sun.z, 0.001);
     let half = size.y * 0.5;
     let dip = acos(LAND / r);
@@ -202,5 +205,6 @@ fn cs_seen(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let mixed = vec3<f32>(dot(light, vec3<f32>(1.11408, -0.09559, -0.01849)),
         dot(light, vec3<f32>(-0.05021, 1.06754, -0.01733)), dot(light, vec3<f32>(-0.06928, 0.08560, 0.98368)));
-    textureStore(table, id.xy, vec4<f32>(max(mixed, vec3<f32>(0.0)), 1.0));
+    let at = id.xy + vec2<u32>(0u, u32(SEEN.y * job.sun.w));
+    textureStore(table, at, vec4<f32>(max(mixed, vec3<f32>(0.0)), 1.0));
 }
