@@ -148,6 +148,7 @@ fn light(kind: LightKind) -> Components {
             kind,
             color: [1.0; 3],
             intensity: 1.0,
+            size: Light::SIZE,
             shadows: false,
         });
     })

@@ -48,8 +48,6 @@ const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
 /// How much faster it blows where clouds are.
 const ALOFT: f32 = 2.0;
-/// Radius of a lamp in metres. The format does not have one.
-const LAMP: f32 = 0.05;
 
 /// What there is of a model to draw.
 enum Look {
@@ -562,7 +560,7 @@ impl Show {
                 position: light.position.to_array(),
                 color,
                 range,
-                radius: LAMP,
+                radius: 0.5 * light.size,
                 shadow: light.shadows,
                 cone,
                 ..PointLight::default()

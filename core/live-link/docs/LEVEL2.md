@@ -88,8 +88,8 @@ collider SHAPE BODY [friction F] [bounce B] [offset X Y Z]
 falling [drag D] [spin-drag D] [gravity G] [center X Y Z] [hold AXES] [hold-turn AXES]
 breakable PATTERN [again N] [strength S] [density D] [bears PASCALS] [held HOW] [seed N] [inside TEXTURE] [color R G B] [dust EFFECT] [sound SOUND]
 light directional [color R G B] [intensity I] [shadows]
-light point RANGE [color R G B] [intensity I] [shadows]
-light spot RANGE INNER OUTER [color R G B] [intensity I] [shadows]
+light point RANGE [color R G B] [intensity I] [size METRES] [shadows]
+light spot RANGE INNER OUTER [color R G B] [intensity I] [size METRES] [shadows]
 effect ASSET [amount A] [size S] [speed S] [tint R G B OPACITY]
 decal ASSET [size S] [picture N] [tint R G B OPACITY]
 sound ASSET [event "NAME"] [volume V] [pitch P] [range METRES] [loop] [autoplay]
@@ -124,7 +124,7 @@ property NAME TYPE VALUE
 | `collider` | SHAPE is `box X Y Z` (whole sides), `sphere RADIUS`, `capsule RADIUS HEIGHT` (with both round ends) or `mesh MODEL`. BODY is `static`, `dynamic KILOGRAMS`, `kinematic`, `character KILOGRAMS` or `sensor`. `friction` is 0.5 and `bounce` 0 without the word. A `character` has to be a capsule. It stays upright, and its game moves it |
 | `falling` | How something `dynamic` moves, where it differs. `drag` and `spin-drag` slow it down, in parts of its speed per second. `gravity` is 1 without the word, 0 floats and less rises. `center` is where its weight is, next to its middle: low makes it hard to tip over. `hold` and `hold-turn` with some of `x y z` keep it from moving along or turning about these axes of the world |
 | `breakable` | See [Breaking](#breaking) |
-| `light` | Shines along -Z. Angles are from the middle to the side: full within INNER, nothing beyond OUTER. The colour is linear and 1 1 1 without the word, `intensity` 1 |
+| `light` | Shines along -Z. Angles are from the middle to the side: full within INNER, nothing beyond OUTER. The colour is linear and 1 1 1 without the word, `intensity` 1. `size` is how wide what glows is, 0.1 without the word: a small lamp throws sharp shadows, a wide one soft ones, and shows wider in what shines |
 | `effect` | Particles from the start. All numbers are factors, 1 without the word |
 | `decal` | A mark on everything below: it points along -Y, and the top of its picture along -Z. `size` and `tint` are factors, 1 without the word. `picture` is which one of a file with several, counted from 0 |
 | `sound` | A sound, an event of a bank, or a bank with `event`. Without `range` it is as loud everywhere. It waits for a script unless it says `autoplay` |
