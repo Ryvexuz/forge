@@ -1,0 +1,508 @@
+//! One table of commands for everything that can be done to a level.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use game_editor::commands::fields::{self, Files};
+use game_editor::commands::{Paths, Step, call, level_commands, parts, world};
+use game_editor::session::Session;
+use live_link::level_document::{
+    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape,
+};
+use reflect::command::{Commands, Effect, Loose, Refusal, read, write};
+use reflect::desc::Kind;
+use reflect::value::Value;
+
+/// An empty project that is gone when the test is over.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let to = std::env::temp_dir().join(format!("forge-commands-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&to);
+        fs::create_dir_all(to.join("levels")).unwrap();
+        Self(to.canonicalize().unwrap())
+    }
+
+    fn with_game(name: &str) -> Self {
+        let folder = Self::new(name);
+        copy(
+            &forge().join("platform/game-script/examples/key_and_door"),
+            &folder.0,
+        );
+        folder
+    }
+
+    fn session(&self) -> Session {
+        let level = LevelDocument::new("New");
+        Session::create(&self.0.join("levels/new.bslevel"), level).unwrap()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn forge() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+struct Bench {
+    all: Commands<Session>,
+    session: Session,
+}
+
+impl Bench {
+    fn new(session: Session) -> Self {
+        let all = level_commands();
+        Self { all, session }
+    }
+
+    fn try_to(&mut self, name: &str, inputs: impl Into<Loose>) -> Result<Loose, Refusal> {
+        call(
+            &self.all,
+            &mut self.session,
+            name,
+            &inputs.into(),
+            Step::default(),
+        )
+    }
+
+    #[track_caller]
+    fn run(&mut self, name: &str, inputs: impl Into<Loose>) -> Loose {
+        match self.try_to(name, inputs) {
+            Ok(answer) => answer,
+            Err(problem) => panic!("{name}: {problem}"),
+        }
+    }
+
+    #[track_caller]
+    fn made(&mut self, name: &str, inputs: impl Into<Loose>) -> u64 {
+        let answer = self.run(name, inputs);
+        answer.get("id").and_then(Loose::number).unwrap() as u64
+    }
+
+    #[track_caller]
+    fn fails(&mut self, name: &str, inputs: impl Into<Loose>, why: &str) {
+        let before = self.session.editor.level().clone();
+        let steps = self.session.editor.undo_label().map(str::to_owned);
+        let problem = match self.try_to(name, inputs) {
+            Ok(answer) => panic!("{name} worked: {answer:?}"),
+            Err(problem) => problem,
+        };
+        assert!(problem.why().contains(why), "{problem}");
+        assert_eq!(
+            *self.session.editor.level(),
+            before,
+            "{name} has changed something"
+        );
+        assert_eq!(self.session.editor.undo_label().map(str::to_owned), steps);
+    }
+
+    fn parts(&self, id: u64) -> Components {
+        self.session.editor.components(id).unwrap().into_owned()
+    }
+}
+
+fn map<const N: usize>(values: [(&str, Loose); N]) -> Loose {
+    values.into()
+}
+
+fn list<const N: usize>(values: [f64; N]) -> Loose {
+    Loose::List(values.map(Loose::Number).to_vec())
+}
+
+const NONE: [(&str, Loose); 0] = [];
+
+#[test]
+fn the_table_says_all_that_somebody_has_to_know() {
+    let all = level_commands::<Session>();
+    let mut count = 0;
+    for command in all.iter() {
+        count += 1;
+        let desc = command.desc();
+        assert!(desc.help.ends_with('.'), "{}: {}", desc.name, desc.help);
+        assert!(!desc.title.ends_with('.'), "{}", desc.name);
+        let words = desc.title.split(' ').all(|word| {
+            word.starts_with(|c: char| c.is_uppercase())
+                || matches!(word, "on" | "from" | "by" | "to")
+        });
+        assert!(words, "{}: {}", desc.name, desc.title);
+    }
+    assert!(count > 50, "{count}");
+    // Nobody has to give anything to look at a level.
+    for name in [
+        "level.read",
+        "world.read",
+        "object.list",
+        "file.list",
+        "prefab.list",
+    ] {
+        assert_eq!(all.get(name).unwrap().desc().effect, Effect::Looks);
+        let inputs = &all.get(name).unwrap().desc().inputs;
+        read(inputs, &map([])).unwrap();
+    }
+}
+
+fn levels(folder: &Path, into: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            levels(&path, into);
+        } else if path.extension().is_some_and(|ending| ending == "bslevel") {
+            into.push(path);
+        }
+    }
+}
+
+/// Files of the example levels, whose models nobody has read here.
+struct Known<'a>(Paths<'a>);
+
+impl Files for Known<'_> {
+    fn path(&self, asset: &str) -> String {
+        self.0.path(asset)
+    }
+
+    fn asset(&mut self, kind: Option<AssetKind>, path: &str) -> Result<String, String> {
+        // An event of a sound bank is no file.
+        self.0.asset(kind, path).or_else(|_| Ok(path.to_owned()))
+    }
+
+    fn bounds(&self, _: &str) -> Option<[[f32; 3]; 2]> {
+        None
+    }
+}
+
+/// As a script gets it, and as it comes back from there.
+#[track_caller]
+fn through_a_script(kind: &Kind, value: Value) -> Value {
+    let Kind::Struct(desc) = kind else {
+        panic!("{kind:?}");
+    };
+    let loose = write(kind, &value);
+    read(desc, &loose).unwrap_or_else(|why| panic!("{why}\n{loose:?}"))
+}
+
+#[test]
+fn whatever_a_level_has_can_be_read_and_written_again() {
+    let mut files = Vec::new();
+    for folder in [
+        "domains/game/game-runtime/examples",
+        "platform/game-script/examples",
+        "host/studio/templates",
+    ] {
+        levels(&forge().join(folder), &mut files);
+    }
+    assert!(files.len() >= 9, "{files:?}");
+    let mut count = 0;
+    for file in files {
+        let level = LevelDocument::load_from_path(&file).unwrap();
+        let own = level
+            .entities
+            .values()
+            .filter_map(|entity| match &entity.content {
+                Content::Own(parts) => Some(&**parts),
+                Content::Instance(_) => None,
+            });
+        let inside = level
+            .prefabs
+            .values()
+            .flat_map(|prefab| prefab.nodes.values());
+        for before in own.chain(inside.map(|node| &node.components)) {
+            let change =
+                fields::compare(&Components::default(), before, &Paths(&level), parts::parts);
+            let change = through_a_script(&parts::kind(), change);
+            let mut after = Components::default();
+            let mut files = Known(Paths(&level));
+            fields::write(&mut after, change, &mut files, parts::parts).unwrap();
+            assert_eq!(after, *before, "{}", file.display());
+            count += 1;
+        }
+        let mut world_after = Default::default();
+        let mut files = Known(Paths(&level));
+        let change = fields::compare(&world_after, &level.world, &Paths(&level), world::world);
+        let change = through_a_script(&world::kind(), change);
+        fields::write(&mut world_after, change, &mut files, world::world).unwrap();
+        assert_eq!(world_after, level.world, "{}", file.display());
+        if let Some(ground) = &level.terrain {
+            for before in &ground.layers {
+                let mut after = GroundLayer::new(before.name.clone());
+                let change = fields::compare(&after, before, &Paths(&level), world::layer);
+                let change = through_a_script(&world::layer_kind(), change);
+                fields::write(&mut after, change, &mut files, world::layer).unwrap();
+                assert_eq!(after, *before);
+            }
+            for before in &ground.plants {
+                let mut after = Plant::blades(before.name.clone());
+                let change = fields::compare(&after, before, &Paths(&level), world::plant);
+                let change = through_a_script(&world::plant_kind(), change);
+                fields::write(&mut after, change, &mut files, world::plant).unwrap();
+                assert_eq!(after, *before);
+            }
+        }
+    }
+    assert!(count > 350, "{count}");
+}
+
+#[test]
+fn an_object_is_made_changed_and_taken_away() {
+    let folder = Folder::new("objects");
+    let mut bench = Bench::new(folder.session());
+    let before = bench.session.editor.level().clone();
+    let wall = bench.made(
+        "object.create",
+        [
+            ("name", "Wall".into()),
+            ("at", list([1.0, 1.5, -2.0])),
+            ("turn", list([0.0, 90.0, 0.0])),
+            ("collider", map([("size", list([4.0, 3.0, 0.5]))])),
+        ],
+    );
+    let editor = &bench.session.editor;
+    assert_eq!(editor.name(wall), Some("Wall"));
+    assert_eq!(editor.undo_label(), Some("Create Object"));
+    let collider = bench.parts(wall).collider.unwrap();
+    assert_eq!(collider.body, Body::Static);
+    let Shape::Box(size) = collider.shape else {
+        panic!("{:?}", collider.shape);
+    };
+    assert_eq!(size, [4.0, 3.0, 0.5]);
+
+    // What is not named stays.
+    bench.run(
+        "object.change",
+        [("collider", map([("friction", 0.9.into())]))],
+    );
+    let collider = bench.parts(wall).collider.unwrap();
+    assert_eq!(collider.friction, 0.9);
+    assert_eq!(collider.shape, Shape::Box([4.0, 3.0, 0.5]));
+    bench.run(
+        "object.change",
+        [
+            ("collider", false.into()),
+            ("light", map([("intensity", 8.0.into())])),
+        ],
+    );
+    let parts = bench.parts(wall);
+    assert_eq!(parts.collider, None);
+    assert_eq!(parts.light.unwrap().intensity, 8.0);
+
+    let about = bench.run("object.read", NONE);
+    assert_eq!(about.get("name"), Some(&"Wall".into()));
+    assert_eq!(about.get("turn"), Some(&list([0.0, 90.0, 0.0])));
+    assert_eq!(about.get("collider"), None);
+    assert_eq!(
+        about.get("light").unwrap().get("intensity"),
+        Some(&8.0.into())
+    );
+
+    // Every command was one step.
+    for label in ["Change Object", "Change Object", "Create Object"] {
+        assert_eq!(bench.session.editor.undo_label(), Some(label));
+        bench.run("level.undo", NONE);
+    }
+    assert_eq!(*bench.session.editor.level(), before);
+    bench.fails("level.undo", NONE, "nothing to undo");
+}
+
+#[test]
+fn a_command_that_fails_says_why_and_changes_nothing() {
+    let folder = Folder::new("fails");
+    let mut bench = Bench::new(folder.session());
+    bench.fails(
+        "object.change",
+        [("light", true.into())],
+        "nothing is chosen",
+    );
+    bench.fails(
+        "object.create",
+        [("lihgt", true.into())],
+        "Did you mean `light`",
+    );
+    bench.fails(
+        "object.create",
+        [("light", map([("intensity", (-1.0).into())]))],
+        "intensity",
+    );
+    bench.fails("object.remove", [("ids", list([7.0]))], "no object 7");
+    bench.fails(
+        "object.create",
+        [("model", map([("file", "../../secret.glb".into())]))],
+        "",
+    );
+    bench.fails(
+        "object.create",
+        [("model", map([("file", "/etc/passwd".into())]))],
+        "does not end with",
+    );
+    bench.fails("file.add", [("path", "../outside.glb".into())], "");
+    bench.fails(
+        "level.save_as",
+        [("path", "../../outside.bslevel".into())],
+        "",
+    );
+    bench.fails("ground.add_layer", NONE, "no ground");
+    bench.fails("object.make", NONE, "object.");
+    // The good half goes with the bad one.
+    let one = bench.made("object.create", NONE);
+    let ids = Loose::List(vec![(one as f64).into(), 99.0.into()]);
+    bench.fails(
+        "object.place",
+        [("ids", ids), ("by", list([1.0, 0.0, 0.0]))],
+        "no object 99",
+    );
+}
+
+#[test]
+fn everything_that_a_part_can_be_added_with_works() {
+    let folder = Folder::with_game("parts");
+    let mut bench = Bench::new(folder.session());
+    bench.made("object.create", [("path", true.into())]);
+    let words = [
+        "collider",
+        "falling",
+        "breakable",
+        "light",
+        "reverb",
+        "camera",
+        "spawn",
+        "walker",
+        "senses",
+        "nav_link",
+        "nav_volume",
+        "path",
+        "rides",
+        "water",
+        "vehicle",
+    ];
+    for word in words {
+        let id = bench.made("object.from_file", [("path", "models/door.glb".into())]);
+        bench.run("object.add_part", [("part", word.into())]);
+        let listed = bench.run("object.list", [("part", word.into())]);
+        let ids = listed.get("objects").and_then(Loose::list).unwrap();
+        let there = ids
+            .iter()
+            .any(|object| object.get("id") == Some(&(id as f64).into()));
+        assert!(there, "{word}: {listed:?}");
+        // All of it can be written in the words that it is read in.
+        let level = bench.session.editor.level();
+        let before = bench.parts(id);
+        let all = fields::read(&before, &Paths(level), parts::parts);
+        let mut after = Components::default();
+        let mut files = Known(Paths(level));
+        fields::write(
+            &mut after,
+            through_a_script(&parts::kind(), all),
+            &mut files,
+            parts::parts,
+        )
+        .unwrap();
+        assert_eq!(after, before, "{word}");
+    }
+}
+
+#[test]
+fn a_level_is_made_from_nothing_and_opened_again() {
+    let folder = Folder::with_game("whole");
+    let mut bench = Bench::new(folder.session());
+    bench.run("level.rename", [("name", "Meadow".into())]);
+    bench.run("ground.create", [("size", 120.0.into())]);
+    let shape = [
+        ("tool", "raise".into()),
+        (
+            "through",
+            Loose::List(vec![list([20.0, 0.0]), list([30.0, 10.0])]),
+        ),
+        ("radius", 12.0.into()),
+        ("seconds", 2.0.into()),
+    ];
+    bench.run("ground.shape", shape);
+    let heights = bench.run(
+        "ground.height",
+        [(
+            "at",
+            Loose::List(vec![list([25.0, 5.0]), list([-40.0, 0.0])]),
+        )],
+    );
+    let heights = heights
+        .get("heights")
+        .and_then(Loose::list)
+        .unwrap()
+        .to_vec();
+    assert!(heights[0].number().unwrap() > 1.0, "{heights:?}");
+    assert_eq!(heights[1].number(), Some(0.0));
+    for (name, color) in [("Grass", [0.1, 0.3, 0.05]), ("Rock", [0.3, 0.3, 0.3])] {
+        bench.run(
+            "ground.add_layer",
+            [("name", name.into()), ("color", list(color))],
+        );
+    }
+    let steep = [("layer", "Rock".into()), ("slope", list([10.0, 90.0]))];
+    bench.run("ground.paint_by_shape", steep);
+    assert!(bench.session.editor.ground_shares([32.0, 0.0])[1] > 0.5);
+    bench.run("plant.add", [("on", "Grass".into())]);
+    bench.fails("plant.change", [("plant", "Moss".into())], "only Plant1");
+    bench.run(
+        "plant.change",
+        [("plant", "Plant1".into()), ("name", "Blades".into())],
+    );
+    bench.run(
+        "world.change",
+        [
+            ("fog", true.into()),
+            ("sun", map([("intensity", 3.0.into())])),
+        ],
+    );
+    let road = [
+        ("kind", "road".into()),
+        ("on_ground", true.into()),
+        (
+            "through",
+            Loose::List(vec![
+                list([-40.0, 0.0, 0.0]),
+                list([0.0, 0.0, 0.0]),
+                list([20.0, 0.0, 0.0]),
+            ]),
+        ),
+    ];
+    let road = bench.run("path.create", road);
+    assert_eq!(road.get("points"), Some(&3.0.into()));
+    let door = bench.made("object.from_file", [("path", "models/door.glb".into())]);
+    bench.run("object.add_part", [("part", "collider".into())]);
+    bench.run("prefab.make", [("name", "Door".into())]);
+    bench.run(
+        "prefab.place",
+        [("name", "Door".into()), ("at", list([5.0, 0.0, 0.0]))],
+    );
+    let ids = Loose::List(vec![(door as f64).into()]);
+    bench.run("object.remove", [("ids", ids)]);
+    assert_eq!(
+        bench.run("level.check", NONE).get("problems"),
+        Some(&Loose::List(vec![]))
+    );
+    bench.run("level.save", NONE);
+
+    let again = LevelDocument::load_from_path(&folder.0.join("levels/new.bslevel")).unwrap();
+    assert_eq!(again, *bench.session.editor.level());
+    assert_eq!(again.name, "Meadow");
+    assert_eq!(again.prefabs.len(), 1);
+    assert_eq!(again.terrain.unwrap().plants[0].name, "Blades");
+    let about = bench.run("level.read", NONE);
+    assert_eq!(about.get("path"), Some(&"levels/new.bslevel".into()));
+    assert_eq!(about.get("unsaved"), Some(&false.into()));
+}

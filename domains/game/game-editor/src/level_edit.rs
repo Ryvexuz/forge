@@ -42,7 +42,7 @@ mod water;
 pub use acting::{Act, Acted, ByHand, Look, Posed};
 pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
-pub use navigation::{NavKind, NavShape, WALKER_SIZE};
+pub use navigation::{NavKind, NavShape, WALKER_SIZE, new_link, new_volume};
 pub use paint::ShapeRule;
 pub use paths::NewPath;
 pub use shapes::{Limb, ModelShape, ModelShapes};

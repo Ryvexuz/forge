@@ -53,6 +53,8 @@ pub struct Session {
     others: Others,
     laid: laid::Laid,
     rehearsing: moment::Rehearsing,
+    /// Whether commands wait for files.
+    pub(crate) patient: bool,
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -190,6 +192,7 @@ impl Session {
             others: Others::default(),
             laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
+            patient: true,
         })
     }
 
