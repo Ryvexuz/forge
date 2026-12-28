@@ -713,6 +713,17 @@ points all over the opening of the lens or from many moments. This is how far pi
 | The camera turns | 3.1 | 1.5 |
 | Ball and camera | 5.0 | 1.7 |
 
+What they take in [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at 1920 × 1080 on a Radeon
+740M, all pixels drawn, two rounds each while another game used the card as well:
+
+| | |
+|---|---|
+| A lens at f/1.4 focused at 4 m and then at 25 m | 2.7 and 3.0 ms |
+| A camera that turns by 126° in a second, shutter open for half of the time | 2.9 and 3.3 ms |
+
+Where everything around a pixel goes the same way, within 15 % of its length, one look at each moment is enough. A
+camera that turns took 4.8 ms before that. Nothing is looked at where nothing moves or everything is sharp.
+
 ## Colours of the finished picture
 
 `Post::grade` bends colours after exposure: warmer or colder as the light of another lamp would
