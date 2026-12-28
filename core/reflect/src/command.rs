@@ -12,6 +12,7 @@ use crate::desc::{FieldDesc, Kind, Reflect, TypeDesc};
 use crate::ident_case::{Case, convert};
 use crate::macros::Field;
 use crate::value::Value;
+use foundation::json::{JsonValue, to_json_compact};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -37,6 +38,49 @@ impl Loose {
             Self::Text(_) => "a text",
             Self::List(_) => "a list",
             Self::Map(_) => "a table with names",
+        }
+    }
+
+    /// One line of JSON. Nothing is `null`, and so are numbers that JSON cannot hold.
+    pub fn to_json(&self) -> String {
+        to_json_compact(&self.json()).unwrap_or_else(|_| "null".to_owned())
+    }
+
+    pub fn json(&self) -> JsonValue {
+        match self {
+            Self::None => JsonValue::Null,
+            Self::Bool(value) => JsonValue::Bool(*value),
+            Self::Number(value) if !value.is_finite() => JsonValue::Null,
+            // Without a point, as people write whole numbers.
+            Self::Number(value) if value.fract() == 0.0 && value.abs() <= EXACT => {
+                JsonValue::Int(*value as i64)
+            }
+            Self::Number(value) => JsonValue::Float(*value),
+            Self::Text(text) => JsonValue::String(text.clone()),
+            Self::List(items) => JsonValue::Array(items.iter().map(Self::json).collect()),
+            Self::Map(map) => {
+                let items = map.iter().map(|(name, item)| (name.clone(), item.json()));
+                JsonValue::Object(items.collect())
+            }
+        }
+    }
+
+    pub fn from_json(json: &JsonValue) -> Self {
+        match json {
+            JsonValue::Null => Self::None,
+            JsonValue::Bool(value) => Self::Bool(*value),
+            JsonValue::Int(value) => Self::Number(*value as f64),
+            JsonValue::Float(value) => Self::Number(*value),
+            JsonValue::String(text) => Self::Text(text.clone()),
+            JsonValue::Array(items) => Self::List(items.iter().map(Self::from_json).collect()),
+            JsonValue::Object(map) => {
+                let items = map.iter();
+                Self::Map(
+                    items
+                        .map(|(name, item)| (name.clone(), Self::from_json(item)))
+                        .collect(),
+                )
+            }
         }
     }
 
@@ -66,6 +110,32 @@ impl Loose {
         match self {
             Self::List(list) => Some(list),
             _ => None,
+        }
+    }
+}
+
+/// As Luau writes it.
+impl fmt::Display for Loose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("nil"),
+            Self::Bool(value) => write!(f, "{value}"),
+            Self::Number(value) => write!(f, "{value}"),
+            Self::Text(text) => write!(f, "{text:?}"),
+            Self::List(items) => {
+                f.write_str("{")?;
+                for (i, item) in items.iter().enumerate() {
+                    write!(f, "{}{item}", if i > 0 { ", " } else { "" })?;
+                }
+                f.write_str("}")
+            }
+            Self::Map(map) => {
+                f.write_str("{")?;
+                for (i, (name, item)) in map.iter().enumerate() {
+                    write!(f, "{}{name} = {item}", if i > 0 { ", " } else { " " })?;
+                }
+                f.write_str(if map.is_empty() { "}" } else { " }" })
+            }
         }
     }
 }
