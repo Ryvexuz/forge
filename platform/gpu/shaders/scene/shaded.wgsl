@@ -10,12 +10,13 @@ struct Bare {
     sun: f32,               // share of the sun that what stands on it leaves
     even: f32,              // and of the light from all around
     thin: f32,              // share of sunlight that passes through
+    glow: vec3<f32>,        // its own light
 };
 
 // Light that a surface sends to the eye.
 fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     if (is_flat()) {
-        return b.base;
+        return b.base + b.glow;
     }
     var s: Lit;
     s.view = toward_eye(pos);
@@ -37,7 +38,11 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     s.more = regained(table);
     s.gloss = relief_seen(s.normal, b.face, s.view);
 
-    let gaps = gaps_near(clip, pos);
+    var gaps = gaps_near(clip, pos);
+    let glow_held = pack_color(b.glow, b.even);
+    let place_held = pack2x16unorm(gaps.at);
+    // Corners of its own colour pass light on. What stands on it, such as grass, has another one.
+    let free = b.open * gaps.open;
     let turn = turn_at(clip.xy);
     var lit = 0.0;
     let facing = dot(b.face, g.sun_dir.xyz);
@@ -63,20 +68,28 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
 
     let lobe = above(leaning(mirror_dir, s, roughness, table), b.face);
     let once = s.f0 * table.x + table.y;
-    let shown = shown_in(pos, b.face, lobe, s.view, roughness, once);
-    let near = nearby(gaps, pos, b.face, s.view);
-    let indirect = baked(pos, b.face);
-    // Corners of its own colour pass light on. What stands on it, such as grass, has another one.
-    let own = b.open * gaps.open;
-    let open = own * b.even;
-    let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,
-        narrowed(s.n_dot_v, open, roughness));
-    let around = surrounding_near(near, s.normal, indirect);
-    let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
-    color = color + mirror * once + around * (again * open + s.albedo * (1.0 - plain) * b.even * kept_in(own, s.albedo))
-        + nearby_shine(near, s, once, gain(s)) * open;
+    let held = hold(s, b.face, roughness, table, 1.0 - plain, free);
+    let color_held = pack_color(color, 0.0);
+    let here = once_more(pos);
+    let shown = hold_shown(shown_in(here, b.face, lobe, s.view, roughness, once));
+
+    let face = unpack_direction(held.ways.y);
+    gaps.at = unpack2x16unorm(place_held);
+    let near = nearby(gaps, here, face, toward_eye(here));
+    let indirect = baked(here, face);
+    let r = release(held, toward_eye(here));
+    let own = unpack_color(glow_held);
+    let open = r.open * own.w;
+    let mirrors = r.s.f0 * r.table.x + r.table.y;
+    let mirror = reflected_near(release_shown(shown), near, r.s.normal, lobe, r.roughness, indirect,
+        narrowed(r.s.n_dot_v, open, r.roughness));
+    let around = surrounding_near(near, r.s.normal, indirect);
+    let again = scattered_again(r.s.f0, r.table);
+    color = unpack_color(color_held).rgb + own.rgb + mirror * mirrors
+        + around * (again * open + r.s.albedo * r.left * own.w * kept_in(r.open, r.s.albedo))
+        + nearby_shine(near, r.s, mirrors, gain(r.s)) * open;
     // Last, where little else is held.
-    return glow_lamps(color, s, pos, gaps);
+    return glow_lamps(color, r.s, here, gaps);
 }

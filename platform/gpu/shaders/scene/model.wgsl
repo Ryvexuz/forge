@@ -376,11 +376,15 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     var share_through = 0.0;
+    // Of what is behind: its colour on the way through and how thick this is, held until the end.
+    var beyond_held = vec2<u32>(0u);
     if (has(THROUGH)) {
         share_through = finish.through.w * textureSampleBias(through_map, through_way,
             map_at(finish.maps[12], in.uv), g.shift.w).r;
+        let thickness = finish.body.x * in.scale * textureSampleBias(thickness_map, thickness_way,
+            map_at(finish.maps[13], in.uv), g.shift.w).g;
+        beyond_held = pack_color(s.albedo * share_through, thickness);
     }
-    let matte = s.albedo;
     // What comes out of this side of the light that falls on the other.
     var leaf = vec3<f32>(0.0);
     if (has(LEAF)) {
@@ -475,7 +479,9 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // ---- Lights ----
     let turn = turn_at(in.clip.xy);
-    let gaps = gaps_near(in.clip, in.world);
+    var gaps = gaps_near(in.clip, in.world);
+    let glow_held = pack_color(glow, min(baked_open, gaps.open));
+    let place_held = pack2x16unorm(gaps.at);
     let table = split_at(roughness, s.n_dot_v).xy;
     let mirror_dir = reflect(-s.view, mirror_normal);
     // What the surface layer sends back does not reach the matte body below it.
@@ -584,52 +590,63 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // ---- Surroundings ----
     let lobe = above(leaning(mirror_dir, s, roughness, table), smooth_normal);
     let once = s.f0 * table.x + s.f90 * table.y;
-    let shown = shown_in(in.world, smooth_normal, lobe, s.view, roughness, once);
-    let near = nearby(gaps, in.world, smooth_normal, s.view);
-    let indirect = baked(in.world, smooth_normal);
-    let open = min(baked_open, gaps.open);
-    let mirror = reflected_near(shown, near, s.normal, lobe, roughness, indirect,
-        narrowed(s.n_dot_v, open, roughness));
+    let held = hold(s, smooth_normal, roughness, table, left, 0.0);
+    let color_held = pack_color(color, 0.0);
+    let here = once_more(in.world);
+    let shown = hold_shown(shown_in(here, smooth_normal, lobe, s.view, roughness, once));
+
+    let face = unpack_direction(held.ways.y);
+    gaps.at = unpack2x16unorm(place_held);
+    let near = nearby(gaps, here, face, toward_eye(here));
+    let indirect = baked(here, face);
+    let r = release(held, toward_eye(here));
+    s = r.s;
+    let own = unpack_color(glow_held);
+    let open = own.w;
+    let mirrors = s.f0 * r.table.x + s.f90 * r.table.y;
+    let mirror = reflected_near(release_shown(shown), near, s.normal, lobe, r.roughness, indirect,
+        narrowed(s.n_dot_v, open, r.roughness));
     let around = surrounding_near(near, s.normal, indirect);
-    let again = scattered_again(s.f0, table);
+    let again = scattered_again(s.f0, r.table);
     var glossy = 1.0;
     if (has(LEAF)) {
         let same = 0.5 + 0.5 * dot(s.view, near.lean / max(length(near.lean), 1e-6));
         glossy = same * same;
     }
-    color = color + mirror * once + around * (again * open + s.albedo * left * kept_in(open, s.albedo))
-        + nearby_shine(near, s, once, gain(s) * glossy) * open;
+    color = unpack_color(color_held).rgb + mirror * mirrors
+        + around * (again * open + s.albedo * r.left * kept_in(open, s.albedo))
+        + nearby_shine(near, s, mirrors, gain(s) * glossy) * open;
 
     if (has(LEAF)) {
-        color = color + leaf * (left * open)
+        color = color + leaf * (r.left * open)
             * surrounding_near(near, -s.normal, indirect);
     }
     // After all that needs more than a few registers.
-    color = glow_lamps(color, s, in.world, gaps);
+    color = glow_lamps(color, s, here, gaps);
     if (has(LEAF)) {
-        color = color + leaf * glow_matte(in.world, -s.normal, gaps);
+        color = color + leaf * glow_matte(here, -s.normal, gaps);
     }
     if (has(COAT)) {
-        coat_light = glow_lamps(coat_light, c, in.world, gaps);
+        coat_light = glow_lamps(coat_light, c, here, gaps);
     }
     if (has(THROUGH)) {
-        let thickness = finish.body.x * in.scale * textureSampleBias(thickness_map, thickness_way,
-            map_at(finish.maps[13], in.uv), g.shift.w).g;
+        let through = unpack_color(beyond_held);
+        let thickness = through.w;
         let ray = refract(-s.view, s.normal, 1.0 / finish.body.y);
-        let exit = in.world + ray * thickness;
+        let exit = here + ray * thickness;
         let seen = g.view_proj * vec4<f32>(exit, 1.0);
         let uv = seen.xy / seen.w * vec2<f32>(0.5, -0.5) + 0.5;
         // A body that hardly bends light hardly scatters it either.
-        let blur = roughness * clamp(finish.body.y * 2.0 - 2.0, 0.0, 1.0);
+        let blur = r.roughness * clamp(finish.body.y * 2.0 - 2.0, 0.0, 1.0);
         let level = log2(f32(textureDimensions(behind).x)) * blur;
         var beyond = behind_at(uv, level);
         if (beyond.a < 1.0 && g.surround.w > 0.5) {
             beyond = beyond + vec4<f32>(reflected(ray, blur, 1.0), 1.0) * (1.0 - beyond.a);
         }
         let passed = exp(-finish.through.rgb * thickness);
-        color = color + beyond.rgb * passed * matte * (share_through * left);
+        color = color + beyond.rgb * passed * through.rgb * r.left;
     }
-    color = color + glow;
+    color = color + own.rgb;
 
     if (has(SHEEN)) {
         let share = split_at(fuzz_rough, s.n_dot_v).z;
@@ -640,12 +657,12 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let coat_rough = sqrt(c.alpha);
         let shine = split_at(coat_rough, c.n_dot_v);
         let coat_mirror = reflect(-c.view, c.normal);
-        let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), smooth_normal);
+        let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), face);
         let once = c.f0 * shine.x + shine.y;
-        let glow = reflected_near(shown_in(in.world, smooth_normal, coat_lobe, c.view, coat_rough, once), near,
+        let glow = reflected_near(shown_in(here, face, coat_lobe, c.view, coat_rough, once), near,
             c.normal, coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * once + nearby_shine(near, c, once, vec3<f32>(1.0)) * open);
     }
-    return vec4<f32>(stored(hazed(color, in.world) * alpha, in.clip.xy), alpha);
+    return vec4<f32>(stored(hazed(color, here) * alpha, in.clip.xy), alpha);
 }

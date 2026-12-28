@@ -934,53 +934,54 @@ fn unseen(mark: f32, alpha: f32) -> f32 {
 
 // Light from a lamp or a panel. `mirror` is where the view ends up after the surface, whose
 // roughness squared is `alpha`.
+//
+// It has a single way out. With more of them compilers hold all of what it returns from one lamp to the next, eight
+// registers in the place that needs the most of them. The corners of a panel come one after the other for the same reason.
 fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> Ray {
-    var out: Ray;
     let d = light.position.xyz - pos;
     let dist2 = dot(d, d);
     let dist = sqrt(max(dist2, 1e-6));
     let x = dist2 / (light.position.w * light.position.w);
     let window = clamp(1.0 - x * x, 0.0, 1.0);
-    out.matte = d / dist;
-    out.shine = out.matte;
-    out.focus = 1.0;
-    if (window <= 0.0) {
-        return out;
-    }
     let radius = light.size.x;
-    var aim: vec3<f32>;
-    if (!lacks(SPECIAL_LAMPS) && light.across.w > 0.5) {
-        let right = light.across.xyz;
-        let up = light.along.xyz;
+    var matte = d / dist;
+    var power = 0.0;
+    var aim = d;
+    if (window <= 0.0) {
+        // Out of its reach.
+    } else if (!lacks(SPECIAL_LAMPS) && light.across.w > 0.5) {
         let depth = -dot(d, light.axis.xyz);
-        if (depth <= 0.0) {
-            return out;
+        if (depth > 0.0) {
+            let right = light.across.xyz;
+            let up = light.along.xyz;
+            let first = normalize(d - right - up);
+            var last = first;
+            var next = normalize(d + right - up);
+            var sum = edge_of(last, next);
+            last = next;
+            next = normalize(d + right + up);
+            sum = sum + edge_of(last, next);
+            last = next;
+            next = normalize(d - right + up);
+            sum = sum + edge_of(last, next) + edge_of(next, first);
+            let size = length(sum);
+            // The panel has a radiance of one over its area.
+            power = size * 2.0 * PI / (8.0 * length(cross(right, up)));
+            matte = sum / max(size, 1e-9) * sign(dot(sum, d));
+            // Where the mirrored view meets the plane of the panel, or far along it if it never does.
+            let toward = -dot(mirror, light.axis.xyz);
+            let hit = mirror * (depth / max(toward, 0.02)) - d;
+            aim = d + right * clamp(dot(hit, right) / dot(right, right), -1.0, 1.0)
+                + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
         }
-        let v0 = normalize(d - right - up);
-        let v1 = normalize(d + right - up);
-        let v2 = normalize(d + right + up);
-        let v3 = normalize(d - right + up);
-        let sum = edge_of(v0, v1) + edge_of(v1, v2) + edge_of(v2, v3) + edge_of(v3, v0);
-        let size = length(sum);
-        // The panel has a radiance of one over its area.
-        out.power = size * 2.0 * PI / (8.0 * length(cross(right, up)));
-        out.matte = sum / max(size, 1e-9) * sign(dot(sum, d));
-        // Where the mirrored view meets the plane of the panel, or far along it if it never does.
-        let toward = -dot(mirror, light.axis.xyz);
-        let hit = mirror * (depth / max(toward, 0.02)) - d;
-        aim = d + right * clamp(dot(hit, right) / dot(right, right), -1.0, 1.0)
-            + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
     } else {
-        let cone = clamp((dot(-out.matte, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
-        out.power = cone * cone / max(dist2, radius * radius);
+        let cone = clamp((dot(-matte, light.axis.xyz) - light.color.w) * light.axis.w, 0.0, 1.0);
+        power = cone * cone / max(dist2, radius * radius);
         let off = mirror * dot(d, mirror) - d;
         aim = d + off * min(radius * inverseSqrt(max(dot(off, off), 1e-9)), 1.0);
     }
-    out.power = out.power * window * window;
-    out.shine = normalize(aim);
     let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
-    out.focus = wide * wide * unseen(light.along.w, alpha);
-    return out;
+    return Ray(matte, power * window * window, normalize(aim), wide * wide * unseen(light.along.w, alpha));
 }
 
 // What a surface sends to the eye of lamp `i`, which is neither a panel nor has shadow maps. The

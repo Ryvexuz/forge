@@ -284,8 +284,9 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         b.roughness = m.roughness;
         b.normal = m.normal;
     }
-    let color = shaded(b, in.world, in.clip) + m.glow;
-    return vec4<f32>(stored(hazed(color, in.world) * info.z, in.clip.xy), info.z);
+    b.glow = m.glow;
+    let color = shaded(b, in.world, in.clip);
+    return vec4<f32>(stored(hazed(color, once_more(in.world)) * info.z, in.clip.xy), info.z);
 }
 
 // ---- Grass --------------------------------------------------------------------------------------

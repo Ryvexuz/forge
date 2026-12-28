@@ -361,6 +361,8 @@ or less than a twentieth of the brightest one starts everything anew, as do a cu
 came from the pass itself and never from what was kept before, so nothing trails or fades in. A moving picture is on
 average 0.1 of 255 off one that finds all of it, and stills find all of it (`light_that_is_kept_for_a_frame…` in
 `tests/scene/glows.rs`).
+In Bistro at night that saves 1.4 of 6.9 ms (740M, 1920 × 1080). Where nothing glows all of it is found, as looking up
+what was found takes longer than that saves.
 
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
@@ -391,6 +393,13 @@ many registers the busiest place of the shader needs, as that says how many pixe
 
 - What needs the most, looking into the picture and the probes for smooth surfaces, comes before all that only
   the end needs. New work belongs where little else is held.
+- What is known of a surface and is needed after that is held as half floats, and directions as two numbers of 16 bits
+  (`held.wgsl`). That takes 16 registers instead of 40, and no pixel of Bistro at night gets more than 21 of 255 apart
+  by it, 65 of 2 million more than 4.
+- A function in a loop has a single way out. With several, compilers hold all that it returns from one round to the
+  next. For a lamp that was eight registers.
+- Compilers put the same steps together wherever they are, and hold what they find in between. `once_more` keeps them
+  from that where three registers cost more than three steps.
 - What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
   draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
 - Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
@@ -398,7 +407,7 @@ many registers the busiest place of the shader needs, as that says how many pixe
   0.3 ms of 14 in a street where most have none.
 
 `RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
-VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
+VGPRs"). With `ps,ir,shaderstats,nocache` and `ACO_DEBUG=liveinfo` it prints how many are held at each instruction. Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
 other programs were compiling:
 
 | | Samples, all pixels | Temporal, all pixels | Samples, half | Temporal, half |
