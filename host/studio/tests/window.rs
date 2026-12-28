@@ -360,6 +360,59 @@ fn an_agent_takes_back_only_its_own_steps_in_files() {
 }
 
 #[test]
+fn an_agent_sees_large_ground_that_is_not_saved() {
+    let folder = Folder::new("ground");
+    let mut window = window(&folder);
+    let by_hand = |window: &mut Window, name: &str, inputs: &str| {
+        let screen = window.state.level_mut().unwrap();
+        let done = screen.run_command(name, &json(inputs), Step::default());
+        done.unwrap_or_else(|why| panic!("{name}: {why}"));
+    };
+    // How high the ground is in the level of the window, and in the copy that pictures are of.
+    let heights = |screen: &mut level_screen::LevelScreen| {
+        let at = json(r#"{"at": [[20, 20], [-90, 5], [0, 0]]}"#);
+        let answer = screen.run_command("ground.height", &at, Step::default());
+        words(&answer.unwrap())
+    };
+    let seen = |window: &mut Window| {
+        let wanted = heights(window.state.level_mut().unwrap());
+        meanwhile(window, || {
+            let mut agent = agent(&folder);
+            let look = r#"{"from": [9, 9, 9], "at": [0, 0, 0]}"#;
+            run(&mut agent, "view.look", look);
+            assert_eq!(heights(&mut agent.screen), wanted);
+            // The second time nothing has changed.
+            run(&mut agent, "view.look", look);
+            assert_eq!(heights(&mut agent.screen), wanted);
+        });
+        wanted
+    };
+    by_hand(
+        &mut window,
+        "ground.create",
+        r#"{"size": 256, "large": true}"#,
+    );
+    let flat = seen(&mut window);
+    by_hand(&mut window, "level.save", "{}");
+    let raise = r#"{"tool": "raise", "through": [[20, 20]], "radius": 12, "strength": 5}"#;
+    by_hand(&mut window, "ground.shape", raise);
+    let hill = seen(&mut window);
+    assert_ne!(hill, flat);
+    by_hand(&mut window, "level.save", "{}");
+    assert_eq!(seen(&mut window), hill);
+    // The file has the hill, and the level in the window has not any more.
+    by_hand(&mut window, "level.undo", "{}");
+    assert_eq!(seen(&mut window), flat);
+    // With a layer the land is another one than that in the file.
+    by_hand(&mut window, "ground.add_layer", r#"{"name": "Sand"}"#);
+    by_hand(&mut window, "ground.add_layer", r#"{"name": "Rock"}"#);
+    let raise = raise.replace("20, 20", "0, 0");
+    by_hand(&mut window, "ground.shape", &raise);
+    let other = seen(&mut window);
+    assert!(other != flat && other != hill);
+}
+
+#[test]
 fn an_agent_waits_while_the_person_drags_something() {
     let folder = Folder::new("drag");
     let mut window = window(&folder);

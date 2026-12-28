@@ -1110,18 +1110,44 @@ impl Session {
         Ok(true)
     }
 
+    /// What large ground has that its file does not have, for somebody who opens that file. `None` if
+    /// it is all there.
+    pub fn tell_ground(&self) -> Option<Result<Vec<u8>, String>> {
+        let terrain = self.editor.level().terrain.as_ref()?;
+        terrain.land.as_ref()?.tell(self.land.as_ref())
+    }
+
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
         let file = Stamp::of(&self.path);
-        self.go_on_with(LevelDocument::load_from_path(&self.path)?)?;
+        self.go_on_with(LevelDocument::load_from_path(&self.path)?, None)?;
         self.file = file;
         Ok(())
     }
 
     /// Goes on with another state of the level, which somebody else works on. Steps are forgotten,
-    /// and files that are read already are kept.
-    pub fn go_on_with(&mut self, mut level: LevelDocument) -> Result<(), EditError> {
-        let land = open_land(&self.root, &mut level);
+    /// and files that are read already are kept. `ground` is what [`Self::tell_ground`] gave there.
+    pub fn go_on_with(
+        &mut self,
+        mut level: LevelDocument,
+        ground: Option<&[u8]>,
+    ) -> Result<(), EditError> {
+        let land = match ground {
+            None => open_land(&self.root, &mut level),
+            Some(told) => {
+                let root = &self.root;
+                let known = level.clone();
+                let file = move || {
+                    let mut known = known;
+                    open_land(root, &mut known)?.ok_or_else(|| "the level has no land".to_owned())
+                };
+                let land = Land::from_told(told, file).map_err(EditError::Refused)?;
+                if let Some(terrain) = &mut level.terrain {
+                    terrain.land = Some(land.clone());
+                }
+                Ok(Some(land))
+            }
+        };
         self.editor = LevelEditor::new(level)?;
         self.land_problem = land.as_ref().err().cloned();
         self.land = land.unwrap_or_default();

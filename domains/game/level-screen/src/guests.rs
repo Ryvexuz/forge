@@ -7,14 +7,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use foundation::base64_codec::{self, Alphabet, Padding};
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 use game_editor::commands::{Desk as _, Step};
+use live_link::land::Land;
 use live_link::level_document::LevelDocument;
 use reflect::command::{CommandDesc, Effect, Loose, Refusal};
 
 use crate::LevelScreen;
 use crate::beside::Beside;
 use crate::working::Owner;
+
+/// Unsaved changes of large ground, as they were told last.
+pub(crate) type Told = Option<(Land, String)>;
 
 /// One of them.
 #[derive(Debug, Default)]
@@ -280,11 +285,32 @@ impl LevelScreen {
         for path in self.unsaved() {
             files.insert(path.clone(), self.content(&path)?);
         }
-        let all = [
+        let mut all = BTreeMap::from([
             ("level".to_owned(), JsonValue::String(level)),
             ("files".to_owned(), JsonValue::Object(files)),
-        ];
-        to_json_compact(&JsonValue::Object(all.into())).map_err(|e| e.to_string())
+        ]);
+        if let Some(ground) = self.tell_ground()? {
+            all.insert("ground".to_owned(), JsonValue::String(ground));
+        }
+        to_json_compact(&JsonValue::Object(all)).map_err(|e| e.to_string())
+    }
+
+    fn tell_ground(&mut self) -> Result<Option<String>, String> {
+        let terrain = self.session.editor.level().terrain.as_ref();
+        let Some(land) = terrain.and_then(|terrain| terrain.land.clone()) else {
+            return Ok(None);
+        };
+        if let Some((known, told)) = &self.told_ground
+            && *known == land
+        {
+            return Ok(Some(told.clone()));
+        }
+        let Some(told) = self.session.tell_ground().transpose()? else {
+            return Ok(None);
+        };
+        let told = base64_codec::encode(&told, Alphabet::Standard, true);
+        self.told_ground = Some((land, told.clone()));
+        Ok(Some(told))
     }
 
     /// Shows what [`Self::state`] gave in another window. All that was not saved here is gone.
@@ -294,7 +320,11 @@ impl LevelScreen {
         let level = LevelDocument::from_text(level.ok_or("there is no level")?);
         let level = level.map_err(|e| e.to_string())?;
         let chosen = self.session.editor.selection().clone();
-        self.session.go_on_with(level).map_err(|e| e.to_string())?;
+        let ground = state.get("ground").and_then(JsonValue::as_str);
+        let decode = |text| base64_codec::decode(text, Alphabet::Standard, Padding::Required);
+        let ground = ground.map(decode).transpose().map_err(|e| e.to_string())?;
+        let done = self.session.go_on_with(level, ground.as_deref());
+        done.map_err(|e| e.to_string())?;
         self.session.editor.select(chosen);
         self.forget_files();
         let files = state.get("files").and_then(JsonValue::as_object);

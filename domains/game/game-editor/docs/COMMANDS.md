@@ -162,5 +162,4 @@ What is missing here, the most useful first:
 1. A panel to change the values of the last command, and to repeat it.
 2. Commands that a project brings itself: a script of `tools/` with typed inputs, in the menu.
 3. Agents in an open window on Windows.
-4. Pictures for an agent in a window leave out changes to large ground that are not saved.
-5. Commands for the older desktop studio, whose line script stays beside this table.
+4. Commands for the older desktop studio, whose line script stays beside this table.

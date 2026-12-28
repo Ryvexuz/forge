@@ -235,6 +235,7 @@ pub struct LevelScreen {
     live: bool,
     /// Whether what runs now was asked for by somebody outside of this window.
     guest: bool,
+    told_ground: guests::Told,
     /// A script that has more to do.
     working: Option<working::Working>,
     /// How often the level was read again, which gives its steps other numbers.
@@ -481,6 +482,7 @@ impl LevelScreen {
             messages: Messages::default(),
             view_only: false,
             guest: false,
+            told_ground: None,
             working: None,
             readings: 0,
             shares: true,
