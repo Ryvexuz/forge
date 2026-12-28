@@ -60,7 +60,7 @@ impl Sight {
 }
 
 /// The numbers of a daylight. The last three are the way to the moon, zeros where that follows from its day.
-const LIGHT: usize = 16;
+const LIGHT: usize = 17;
 /// Those of a saved game from before there was a moon.
 const MOONLESS: usize = 11;
 
@@ -164,6 +164,7 @@ pub(super) fn daylight_of(world: &WorldSettings) -> Daylight {
         moonlight: air.map_or(usual.moonlight, |air| air.moon.light),
         moon: air.map_or(usual.moon, |air| air.moon.day),
         moon_from: air.and_then(|air| air.moon.from.map(Vec3::from_array)),
+        ice: air.map_or(0.0, |air| air.ice),
     }
 }
 

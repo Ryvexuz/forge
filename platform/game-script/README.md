@@ -278,7 +278,8 @@ world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -
 - **`world.picture`** takes the words of [`finish`](../../core/live-link/docs/LEVEL2.md) in a level. What a call does
   not name is as the level has it.
 - **`world.daylight`** moves the sun and changes the sky: `from` is the way to the sun, `color` and `strength` are
-  its light, `sky` the light of the sky, then `clouds`, `stars` and `mist`. `moon` is the day of the month,
+  its light, `sky` the light of the sky, then `clouds`, `ice` (thin clouds, far above the others),
+  `stars` and `mist`. `moon` is the day of the month,
   `moonlight` how strong the moon shines, and `moon_from` the way to it. Without them it is as in the level, by itself a
   full moon that comes up when the sun sets. In a sky with
   [`air`](../../core/live-link/docs/LEVEL2.md) a low sun is red by itself, and it is night when it is well below the horizon.

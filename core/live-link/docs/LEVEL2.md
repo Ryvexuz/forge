@@ -149,7 +149,7 @@ property NAME TYPE VALUE
 The lines of `world` that have several words:
 
 ```world
-sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METRES] [above METRES] [stars STRENGTH] [land R G B] [moon DAY] [moonlight STRENGTH] [moon-from X Y Z] [moon-color R G B] [moon-size DEGREES] [moon-full]
+sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METRES] [ice SHARE] [above METRES] [stars STRENGTH] [land R G B] [moon DAY] [moonlight STRENGTH] [moon-from X Y Z] [moon-color R G B] [moon-size DEGREES] [moon-full]
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
@@ -539,7 +539,9 @@ there is, 1 as on Earth, `above` how high the level is over the sea, `stars` how
 night, 1 as they look to eyes that are used to the dark, and `land` the colour of the land around it.
 `clouds` is the share of the sky behind clouds, 0.25 if nothing is said. They begin at a height of `clouds-from`
 metres in the level, 1200 if nothing is said, and the highest are `clouds-high` metres high, 1400 if nothing is said.
-They go with the `wind`, and their shade goes over the land. At the quality `low` they are flat. With a sun that is no line in `world` but a
+They go with the `wind`, and their shade goes over the land. At the quality `low` they are flat.
+`ice` is how much of the sky has thin clouds of ice, far above the others: single threads at 0.2, many at 0.5, and a
+veil over all of it at 1. There is none if nothing is said. They shade nothing, and `clouds 0` leaves them alone. With a sun that is no line in `world` but a
 `light directional` of an entity, a script that turns the entity makes days and nights.
 [How it works and what it costs](../../../platform/gpu/README.md#computed-sky).
 

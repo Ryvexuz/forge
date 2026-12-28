@@ -53,6 +53,8 @@ pub struct Daylight {
     pub moon: f32,
     /// The way to the moon, if it is not the one that follows from its day. Need not have length one.
     pub moon_from: Option<Vec3>,
+    /// How much of the sky has thin clouds of ice.
+    pub ice: f32,
 }
 
 impl Default for Daylight {
@@ -68,13 +70,14 @@ impl Default for Daylight {
             moonlight: Moon::default().light,
             moon: Moon::default().day,
             moon_from: None,
+            ice: 0.0,
         }
     }
 }
 
 impl Daylight {
     /// By their names for scripts, with the most that each can be.
-    pub fn numbers(&mut self) -> [(&'static str, &mut f32, f32); 7] {
+    pub fn numbers(&mut self) -> [(&'static str, &mut f32, f32); 8] {
         [
             ("strength", &mut self.strength, 100.0),
             ("sky", &mut self.sky, 100.0),
@@ -83,6 +86,7 @@ impl Daylight {
             ("mist", &mut self.mist, 1.0),
             ("moonlight", &mut self.moonlight, Moon::MOST_LIGHT),
             ("moon", &mut self.moon, Moon::MONTH),
+            ("ice", &mut self.ice, 1.0),
         ]
     }
 

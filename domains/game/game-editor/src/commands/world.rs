@@ -195,6 +195,9 @@ fn sky(f: &mut Fields<'_>, sky: &mut Sky) {
                 high("clouds_high", "From there to their top."),
                 &mut air.clouds_high,
             );
+            let help = "How much of the sky has thin clouds of ice, far above the others: 0.2 are single \
+                        threads, 1 is a veil.";
+            f.number(of("ice", help).range(0.0, 1.0), &mut air.ice);
             let help = "From the sea to the height zero of the level.";
             f.number(
                 of("above", help).unit("m").range(0.0, 50_000.0),

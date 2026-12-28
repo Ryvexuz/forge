@@ -342,6 +342,8 @@ fn a_level_gets_another_moon() {
     h.key_with(ctrl(), Key::Z);
     h.key_with(ctrl(), Key::Z);
     assert_eq!(moon(&h), now);
+    fill(&mut h, Role::SpinButton, "Clouds of Ice", "0.5");
+    assert_eq!(level(&h).world.sky.air.unwrap().ice, 0.5);
     // Without its light there is nothing else to say about it.
     fill(&mut h, Role::SpinButton, "Moonlight", "0");
     assert_eq!(moon(&h).light, 0.0);

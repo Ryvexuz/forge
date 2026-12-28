@@ -391,6 +391,7 @@ impl Writer {
             ("clouds", air.clouds, usual.clouds),
             ("clouds-from", air.clouds_from, usual.clouds_from),
             ("clouds-high", air.clouds_high, usual.clouds_high),
+            ("ice", air.ice, usual.ice),
             ("above", air.above, usual.above),
             ("stars", air.stars, usual.stars),
         ] {
@@ -1600,6 +1601,9 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             }
             if line.take("clouds-high") {
                 air.clouds_high = line.parse("a number of metres")?;
+            }
+            if line.take("ice") {
+                air.ice = line.parse("a share")?;
             }
             if line.take("above") {
                 air.above = line.parse("a number of metres")?;

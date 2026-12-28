@@ -318,11 +318,11 @@ fn a_script_moves_the_sun() {
     let folder = Folder::new("time-day");
     folder.write(
         "day.luau",
-        b"function start() world.daylight({ from = vector.create(0, 0, 5), sky = 0.5, stars = 3 }, 1) end\n\
+        b"function start() world.daylight({ from = vector.create(0, 0, 5), sky = 0.5, stars = 3, ice = 0.75 }, 1) end\n\
           function on_event(name)\n\
           if name == 'night' then world.daylight({ strength = 0, clouds = 1 }) else world.daylight() end end",
     );
-    let world = "world\n  sky-ambient 0.25\n  sky-air 1 clouds 0.5\n  sun 0 -2 0 intensity 4\n\
+    let world = "world\n  sky-ambient 0.25\n  sky-air 1 clouds 0.5 ice 0.25\n  sun 0 -2 0 intensity 4\n\
                  entity 1 \"Hall\"\n  script day\n";
     let level = folder.level("day", &[("day", "day.luau")], world);
     let mut game = start(&level);
@@ -341,6 +341,7 @@ fn a_script_moves_the_sun() {
     assert!(near(sun.intensity, 4.0));
     assert!(near(half.sky.ambient, 0.375), "{}", half.sky.ambient);
     assert!(near(half.sky.air.unwrap().clouds, 0.5));
+    assert!(near(half.sky.air.unwrap().ice, 0.5));
     let event = |name: &str| game_script::Event {
         name: name.to_owned(),
         data: None,
@@ -353,6 +354,7 @@ fn a_script_moves_the_sun() {
     assert_eq!(night.sun.unwrap().intensity, 0.0);
     assert_eq!(night.sky.ambient, 0.25);
     assert_eq!(night.sky.air.unwrap().clouds, 1.0);
+    assert_eq!(night.sky.air.unwrap().ice, 0.25);
     game.send_event(None, event("day"));
     wait(&mut game, 2);
     let day = game.picture();

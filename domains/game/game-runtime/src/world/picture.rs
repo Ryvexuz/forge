@@ -495,6 +495,7 @@ fn daylit(settings: &WorldSettings, light: Daylight) -> (Sky, Option<Sun>, Optio
     sky.ambient = light.sky;
     if let Some(air) = &mut sky.air {
         air.clouds = light.clouds;
+        air.ice = light.ice;
         air.stars = light.stars;
         air.moon = Moon {
             day: light.moon,

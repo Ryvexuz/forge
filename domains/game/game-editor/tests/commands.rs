@@ -387,7 +387,7 @@ fn lenses_and_the_finish_of_pictures_are_set() {
 }
 
 #[test]
-fn a_level_gets_another_moon_by_a_command() {
+fn a_level_gets_another_moon_and_ice_by_a_command() {
     let folder = Folder::new("moon");
     let mut bench = Bench::new(folder.session());
     fn sky<const N: usize>(moon: [(&str, Loose); N]) -> [(&'static str, Loose); 1] {
@@ -418,6 +418,11 @@ fn a_level_gets_another_moon_by_a_command() {
     bench.fails("world.change", sky([("day", 31.0.into())]), "day");
     let nowhere = sky([("from", list([0.0; 3]))]);
     bench.fails("world.change", nowhere, "moon direction");
+    let ice = |share: f64| [("sky", map([("air", map([("ice", share.into())]))]))];
+    bench.run("world.change", ice(0.5));
+    let air = bench.session.editor.level().world.sky.air.unwrap();
+    assert_eq!((air.ice, air.moon.day), (0.5, 7.5));
+    bench.fails("world.change", ice(1.5), "ice");
 }
 
 #[test]

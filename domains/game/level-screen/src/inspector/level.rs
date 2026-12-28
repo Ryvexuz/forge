@@ -240,7 +240,7 @@ fn air(rows: &mut Rows<'_, '_>, world: &mut World<'_>, air: Air) {
     type Set = fn(&mut Air, f32);
     // The bounds that a level is held to.
     let high = NumberSpec::length().range(100.0, 10_000.0);
-    let numbers: [(&str, NumberSpec, f32, Set); 7] = [
+    let numbers: [(&str, NumberSpec, f32, Set); 8] = [
         ("Dust", amount, air.dust, |air, to| air.dust = to),
         ("Air", amount, air.density, |air, to| air.density = to),
         ("Clouds", share, air.clouds, |air, to| air.clouds = to),
@@ -250,6 +250,7 @@ fn air(rows: &mut Rows<'_, '_>, world: &mut World<'_>, air: Air) {
         ("Height of Clouds", high, air.clouds_high, |air, to| {
             air.clouds_high = to;
         }),
+        ("Clouds of Ice", share, air.ice, |air, to| air.ice = to),
         ("Above the Sea", far, air.above, |air, to| air.above = to),
         ("Stars", strength(), air.stars, |air, to| air.stars = to),
     ];

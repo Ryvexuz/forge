@@ -9,7 +9,7 @@ world
   sky-top 0.18 0.36 0.72
   sky-horizon 0.62 0.74 0.88
   sky-ambient 0.6
-  sky-air 1.1 clouds 0.2 above 600 stars 0 moon-size 1.4 moon-full
+  sky-air 1.1 clouds 0.2 ice 0.35 above 600 stars 0 moon-size 1.4 moon-full
   bounce 1
   mirrors 1
   sun 0.96 -0.155 0.17 color 1 1 1 intensity 4.2 shadows
@@ -3989,7 +3989,7 @@ asset clover model "models/clover.glb"
   bytes 66288
 
 asset comes sequence "cutscenes/comes.bsseq"
-  sha256 0c05781d98dd0d3d10f2d59546417301f174220651403ae9c98481c64f08ee5c
+  sha256 ab091d2a61e221a9ba969c659ea85fd24e093f8282cb558f4825aa17cf6a5e66
   bytes 9630
 
 asset crickets sound "sounds/crickets_1.ogg"
@@ -4029,8 +4029,8 @@ asset engine sound "sounds/engine_1.ogg"
   bytes 25786
 
 asset evening script "scripts/evening.luau"
-  sha256 8a7453dbb46f748a7a54d30b8e2fbe6982bc4f5d7b5cb571dd50f3335a10ef18
-  bytes 5323
+  sha256 63f7658c9205adb8ace5007ef29f399daafccdaba4e1b667d239b656d5721e48
+  bytes 5301
 
 asset fence model "models/fence.glb"
   sha256 6ce9d675c3f787c00a8ef8807f6e7b00ad699eab61be558e44abad26dae2c07b

@@ -414,8 +414,10 @@ declare world: {
 			strength: number?,
 			-- The light that the sky itself gives, as `ambient` in the level.
 			sky: number?,
-			-- These two only show in a sky with air.
+			-- These three only show in a sky with air: how much of it is behind clouds, how much has thin
+			-- clouds of ice far above them, and how bright the stars are.
 			clouds: number?,
+			ice: number?,
 			stars: number?,
 			-- How dense the mist is, in a level that has some.
 			mist: number?,
