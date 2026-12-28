@@ -321,6 +321,9 @@ impl Curve {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub curve: Curve,
+    /// Stops by which the picture is brighter than its light. All there is without `adapt`, and on top of that
+    /// with it.
+    pub exposure: f32,
     /// How far exposure goes on the way to an even brightness when the picture gets darker or brighter,
     /// from 0 to 1.
     pub adapt: f32,
@@ -334,6 +337,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             curve: Curve::Neutral,
+            exposure: 0.0,
             adapt: 0.0,
             stops: [-3.0, 2.0],
             even: [0.0; 2],

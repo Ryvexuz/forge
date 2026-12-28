@@ -287,7 +287,10 @@ impl LevelDocument {
             return Err(range("mirrors is a share from 0 to 1"));
         }
         if let Some(air) = &world.sky.air {
-            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above, air.stars])?;
+            at_least_zero(
+                "air",
+                &[air.dust, air.density, air.clouds, air.above, air.stars],
+            )?;
             if air.dust > 100.0 || air.density > 100.0 {
                 return Err(range(
                     "dust and air are at most 100 times those of a clear day",
@@ -329,6 +332,9 @@ impl LevelDocument {
         let shares = [look.adapt, look.even[0], look.even[1]];
         if !shares.iter().all(|share| (0.0..=1.0).contains(share)) {
             return Err(range("a look adapts and evens by shares from 0 to 1"));
+        }
+        if !(-16.0..=16.0).contains(&look.exposure) {
+            return Err(range("the exposure of a look goes from -16 to 16 stops"));
         }
         let [down, up] = look.stops;
         if !(-16.0..=0.0).contains(&down) || !(0.0..=16.0).contains(&up) {
