@@ -258,11 +258,12 @@ builds nothing and pays nothing.
   10 steps, so a door that has opened is a way through. Dynamic things, characters and kinematic
   things that move are walked around, as discs.
 - A whole level is built when it is entered, a level in parts where something is loaded: one square
-  of terrain and up to 8 tiles of each size at a time. A played game cuts and builds beside the step
+  of terrain and, in a played game, up to 32 tiles of each size at a time on all
+  threads (8 where the game waits for them). A played game cuts and builds beside the step
   and takes what is done; otherwise the game waits, so that the same input gives the same game. The
   editor's Play is a played game. A
   walker that is sent beyond what is loaded goes to the nearest loaded place on the way, and on from
-  there.
+  there. On large ground it knows the way further than that, see below.
 - A surface is built once. Its tiles are kept with the compressed pictures of the project, in
   `.broadsword/pictures`, each named after all that it is made from, so that the next start reads them
   and a changed wall, walker or setting builds the tiles it touches anew. What only happens in play,
@@ -270,6 +271,19 @@ builds nothing and pays nothing.
 - [Large ground](STREAMING.md) has surfaces where physics has it: around players and around
   everything that stands on it, walkers included, also where nobody looks. A tile is cut into 16
   pieces beside the step, and two of them go into the surfaces per step.
+- **Long ways over large ground** are planned on a rough map of all of it, so that a walker goes
+  around a lake, a trench or a wall that reaches past what is loaded. The map is made of squares of at
+  most 128 m, each surveyed when a search first comes to it, from the ground, its holes, what grows on
+  it, the water, static colliders and kinematic ones at rest, by the rules of the surfaces but with
+  voxels twice as long. The walker goes along the map as far as its surfaces are loaded, and looks
+  again in every square it comes to, so nothing of a route is in a save or sent to others. Surveys are
+  kept in memory until something in their square changes. In a played game searches run beside the
+  step, and the walker heads straight on until the first answer is there.
+  - A gap that is just wide enough for a walker may be shut on the map, which keeps one voxel more
+    from walls than the surfaces do. A walker then takes another way if there is one.
+  - Nav links are not on the map. In a level with links no walker is told that there is no way.
+  - A search looks at 1,024 squares at most. The walker goes to the best place it found and looks on
+    from there, and is told that there is no way when that leads no closer.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
   ways over the next steps, the longest waiting first, and stand until then. The ways that scripts
   wait for with `nav.path_async` have as much again.
