@@ -16,7 +16,7 @@ use game_audio::{
     ZoneBounds,
 };
 use game_script::{EntityId, GameHost as _, MusicRequest, MusicSync, Ray, StingerRequest};
-use live_link::level_document::ReverbShape;
+use live_link::level_document::ZoneShape;
 
 use super::bank::{LevelSoundBanks, MusicSegmentDef, MusicStart};
 use super::crew::Task;
@@ -882,11 +882,11 @@ impl Player {
             let scale = at.scale.abs();
             let center = at.translation.to_array();
             let bounds = match rev.shape {
-                ReverbShape::Sphere { radius } => ZoneBounds::Sphere {
+                ZoneShape::Sphere { radius } => ZoneBounds::Sphere {
                     center,
                     radius: radius * scale.x.max(scale.y).max(scale.z),
                 },
-                ReverbShape::Box(size) => {
+                ZoneShape::Box(size) => {
                     let half = [
                         size[0] * 0.5 * scale.x,
                         size[1] * 0.5 * scale.y,

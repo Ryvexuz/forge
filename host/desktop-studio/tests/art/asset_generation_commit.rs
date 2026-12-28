@@ -1,6 +1,6 @@
 //! The displayed, committed and packaged assets must come from the bytes
 //! approved at import. Local fixtures exercise Studio's real producer boundary.
-use crate::scratch;
+use crate::{scratch, workspace_bin};
 use foundation::path::Canonical as _;
 
 use std::collections::BTreeMap;
@@ -486,6 +486,7 @@ fn a_generated_glb_drives_the_display_database_and_packaged_mesh_from_the_same_b
     assert!(app.apply_generated_mesh(uri).is_err());
     assert_eq!(record(&app, uri), Some(published));
     let package = site.0.join("package");
+    workspace_bin::build("game-runtime", "broadsword-game");
     app.export_portable_game_package(&package, None).unwrap();
     verify_portable_game_package(&package).unwrap();
     assert_eq!(

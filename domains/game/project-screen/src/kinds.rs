@@ -21,12 +21,13 @@ pub enum FileKind {
     Menu,
     Texts,
     Font,
+    Colors,
     Part,
     Other,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Picture,
         Self::Model,
         Self::Material,
@@ -43,6 +44,7 @@ impl FileKind {
         Self::Menu,
         Self::Texts,
         Self::Font,
+        Self::Colors,
         Self::Part,
         Self::Other,
     ];
@@ -77,6 +79,7 @@ impl FileKind {
             Self::Menu => "Menu",
             Self::Texts => "Texts",
             Self::Font => "Font",
+            Self::Colors => "Colour table",
             Self::Part => "CAD part",
             Self::Other => "Other",
         }
@@ -84,7 +87,7 @@ impl FileKind {
 
     pub const fn icon(self) -> Icon {
         match self {
-            Self::Picture => Icon::Image,
+            Self::Picture | Self::Colors => Icon::Image,
             Self::Model => Icon::Mesh,
             Self::Material => Icon::Material,
             Self::Sound | Self::SoundBank => Icon::Sound,
@@ -126,6 +129,7 @@ impl FileKind {
             Self::Menu => &["bsui"],
             Self::Texts => &["bswords"],
             Self::Font => &["ttf", "otf", "ttc", "woff2"],
+            Self::Colors => &["cube"],
             Self::Part => &["step", "stp", "iges", "igs", "brep"],
             Self::Other => &[],
         }

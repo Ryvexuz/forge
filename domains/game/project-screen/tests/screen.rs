@@ -835,6 +835,94 @@ fn models_of_other_programs_become_ones_for_levels() {
     assert!(!folder.has("models/sign 2.glb"));
 }
 
+/// Somebody whose left arm is at `x`, and the file with the corners.
+fn somebody(x: f32) -> (String, Vec<u8>) {
+    let mut bin: Vec<u8> = Vec::new();
+    for v in [0.0, 0.0, 0.0, x, 1.0, 0.0, -x, 1.0, 0.2_f32] {
+        bin.extend(v.to_le_bytes());
+    }
+    bin.extend([0; 12]);
+    for v in [1.0, 0.0, 0.0, 0.0_f32].repeat(3) {
+        bin.extend(v.to_le_bytes());
+    }
+    let text = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0,3]}}],
+        "buffers":[{{"uri":"body.bin","byteLength":96}}],
+        "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}},
+            {{"buffer":0,"byteOffset":48,"byteLength":48}}],
+        "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-1,0,0],"max":[1,1,1]}},
+            {{"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"}},
+            {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"}}],
+        "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}}}]}}],
+        "skins":[{{"joints":[0,1,2]}}],
+        "nodes":[{{"name":"Hips","children":[1,2]}},{{"name":"LeftArm","translation":[{x:?},1,0]}},
+            {{"name":"RightArm","translation":[{:?},1,0]}},{{"mesh":0,"skin":0}}]}}"#,
+        -x
+    );
+    (text, bin)
+}
+
+#[test]
+fn figures_that_look_the_other_way_are_turned() {
+    let folder = Folder::game("turned");
+    let other = Folder::empty("figures");
+    let (theirs, bin) = somebody(0.5);
+    let (ours, _) = somebody(-0.5);
+    other.write("theirs.gltf", &theirs);
+    other.write("body.bin", &bin);
+    other.write("pack/more/theirs.gltf", &theirs);
+    other.write("pack/more/ours.gltf", &ours);
+    other.write("pack/more/body.bin", &bin);
+    let mut h = open(&folder);
+    go(&mut h, "models");
+    let at = h.find(Role::ListBox, "Project files").rect.center();
+    let paths = ["theirs.gltf", "pack"].map(|it| other.0.join(it));
+    drop_files(&mut h, &paths, at);
+    for path in ["theirs.glb", "pack/more/theirs.glb", "pack/more/ours.gltf"] {
+        assert!(
+            folder.has(&format!("models/{path}")),
+            "{path}: {:?}",
+            said(&h)
+        );
+    }
+    assert!(!folder.has("models/theirs.gltf") && !folder.has("models/body.bin"));
+    assert!(!folder.has("models/pack/more/theirs.gltf"));
+    let tree = h.tree_text();
+    assert!(tree.contains("turned to look towards -Z"), "{tree}");
+    let now = || {
+        let path = folder.0.join("models/theirs.glb");
+        assert_eq!(
+            model_import::turned(&path),
+            Ok(None),
+            "it looks the right way"
+        );
+        std::fs::read(path).unwrap()
+    };
+    let first = now();
+    h.key(Key::Escape);
+    ready(&mut h);
+
+    // It changes there, and then it looks the right way already. It stays one file.
+    for x in [0.75, -0.75] {
+        other.write("theirs.gltf", somebody(x).0);
+        h.click_at(picture(&h, "theirs.glb"));
+        ready(&mut h);
+        h.click(Role::Button, "Bring In Again");
+        ready(&mut h);
+        let new = now();
+        assert!(new.starts_with(b"glTF") && new != first, "{:?}", said(&h));
+        assert!(!folder.has("models/theirs.gltf"));
+        let empty = h.find(Role::ListBox, "Project files").rect;
+        h.click_at(empty.right_bottom() - vec2(20.0, 20.0));
+        ready(&mut h);
+        assert!(
+            !h.tree_text().contains("Changed outside"),
+            "{}",
+            h.tree_text()
+        );
+    }
+}
+
 #[test]
 fn collections_hold_files_from_everywhere() {
     let folder = Folder::game("collections");
@@ -1086,7 +1174,10 @@ fn a_model_that_changed_elsewhere_comes_in_again() {
     h.click_at(empty.right_bottom() - vec2(20.0, 20.0));
     ready(&mut h);
     let tree = h.tree_text();
-    assert!(tree.contains("Changed outside of the project (2)"), "{tree}");
+    assert!(
+        tree.contains("Changed outside of the project (2)"),
+        "{tree}"
+    );
 
     // What cannot be read stays as it is, and says why.
     other.write("sign.obj", "");

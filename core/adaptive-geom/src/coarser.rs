@@ -58,6 +58,20 @@ pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
 /// two.
 const TURN: f32 = 0.1;
 
+/// Twice the area of a triangle.
+fn double_area([a, b, c]: [[f32; 3]; 3]) -> f64 {
+    let (e, f): ([f32; 3], [f32; 3]) = (
+        std::array::from_fn(|k| b[k] - a[k]),
+        std::array::from_fn(|k| c[k] - a[k]),
+    );
+    let across = [
+        e[1] * f[2] - e[2] * f[1],
+        e[2] * f[0] - e[0] * f[2],
+        e[0] * f[1] - e[1] * f[0],
+    ];
+    f64::from(across.iter().map(|v| v * v).sum::<f32>().sqrt())
+}
+
 impl Surface<'_> {
     /// Triangles that are nowhere further than about `error` from these, in the units of the
     /// positions. What is painted on them moves no further than that either, and light falls on
@@ -115,6 +129,26 @@ impl Surface<'_> {
         assert!(self.indices.iter().all(|i| (*i as usize) < count));
     }
 
+    /// What part of the surface is left with these triangles, by area. Leaves and needles vanish one by one
+    /// although nothing strays far, and a tree that has lost all of them is another thing.
+    ///
+    /// # Panics
+    /// If an index has no vertex.
+    #[must_use]
+    pub fn left(&self, coarser: &[u32]) -> f32 {
+        let area = |indices: &[u32]| {
+            let triangles = indices.as_chunks::<3>().0.iter();
+            let areas = triangles.map(|t| double_area(t.map(|i| self.positions[i as usize])));
+            areas.sum::<f64>()
+        };
+        let whole = area(self.indices);
+        if whole > 0.0 {
+            (area(coarser) / whole) as f32
+        } else {
+            1.0
+        }
+    }
+
     /// How many numbers more each vertex has.
     fn more(&self) -> usize {
         self.more.len() / self.positions.len().max(1)
@@ -162,17 +196,7 @@ impl Surface<'_> {
     fn areas(&self) -> (f64, f64) {
         let (mut area, mut painted) = (0.0_f64, 0.0_f64);
         for corners in self.indices.as_chunks::<3>().0 {
-            let [a, b, c] = corners.map(|i| self.positions[i as usize]);
-            let (e, f): ([f32; 3], [f32; 3]) = (
-                std::array::from_fn(|k| b[k] - a[k]),
-                std::array::from_fn(|k| c[k] - a[k]),
-            );
-            let across = [
-                e[1] * f[2] - e[2] * f[1],
-                e[2] * f[0] - e[0] * f[2],
-                e[0] * f[1] - e[1] * f[0],
-            ];
-            area += f64::from(across.iter().map(|v| v * v).sum::<f32>().sqrt());
+            area += double_area(corners.map(|i| self.positions[i as usize]));
             let [a, b, c] = corners.map(|i| self.uvs[i as usize]);
             let turned = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
             painted += f64::from(turned.abs());

@@ -6,7 +6,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use animation_core::animator::{Animator, Said};
+use animation_core::animator::{Animator, Moment, Said};
 use animation_core::clip::{SampledClip, blend_poses};
 use animation_core::feet::{Feet, Footing};
 use animation_core::figure::Figure;
@@ -323,6 +323,14 @@ pub struct Mark {
     pub place: Vec3,
     /// Which way the figure is to look then, in radians about the upright axis.
     pub facing: Option<f32>,
+}
+
+/// Where an animation graph is, for one that goes on from there later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptGraph {
+    pub moment: Moment,
+    /// Where stretches of clips are to end.
+    pub marks: BTreeMap<String, Mark>,
 }
 
 /// What an animation graph said after a step.
@@ -790,6 +798,64 @@ impl Animation {
         let done = graph.animator.update(seconds).map_err(|e| e.to_string());
         graph.collect();
         done
+    }
+
+    /// The clip that plays, and how many seconds into it.
+    pub fn clip_time(&self) -> Option<(String, f64)> {
+        let Motion::Clip(now) = &self.now else {
+            return None;
+        };
+        Some((self.rig.0.clips[now.clip].name.clone(), now.time))
+    }
+
+    /// Goes on from there if it still plays that clip.
+    pub fn set_clip_time(&mut self, clip: &str, time: f64) {
+        if self.clip() == Some(clip)
+            && let Motion::Clip(now) = &mut self.now
+        {
+            now.time = time;
+            now.played = time.abs() / now.speed.abs().max(1e-6);
+        }
+    }
+
+    /// Where its graph is.
+    pub fn kept_graph(&self) -> Option<KeptGraph> {
+        let graph = self.graph.as_ref()?;
+        Some(KeptGraph {
+            moment: graph.animator.moment(),
+            marks: graph.marks.clone(),
+        })
+    }
+
+    /// Lets its graph go on from there, with the values that it has been given.
+    pub fn go_on_from(&mut self, kept: &KeptGraph) -> Result<(), String> {
+        let Some(graph) = &mut self.graph else {
+            return Ok(());
+        };
+        let went = graph.animator.go_on_from(&kept.moment);
+        went.map_err(|e| e.to_string())?;
+        graph.before.clone_from(graph.animator.pose());
+        for (name, mark) in &kept.marks {
+            if graph.animator.graph().warps().any(|known| known == name) {
+                graph.marks.insert(name.clone(), *mark);
+            }
+        }
+        Ok(())
+    }
+
+    /// The blows that it has not got over yet, as numbers.
+    pub fn kept_blows(&self) -> Option<Vec<f64>> {
+        self.hit.as_ref().map(|(_, flinch)| flinch.numbers())
+    }
+
+    /// Nothing happens if they are of another figure.
+    pub fn put_back_blows(&mut self, doll: &Arc<Doll>, blows: &[f64]) {
+        self.hit = doll.flinching(blows).map(|flinch| (doll.clone(), flinch));
+    }
+
+    /// Where its feet are a step ago and now, if they keep its balance.
+    pub fn footed(&self) -> Option<[Footwork; 2]> {
+        self.footed.as_ref().map(|(_, footed)| *footed)
     }
 
     /// Whether it has an animation graph with a value of this name.

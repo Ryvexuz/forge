@@ -9,7 +9,10 @@ use std::hash::Hash;
 /// Plants sway, so what the middle map has of them is drawn again in turns, one of so many parts in each
 /// frame. At its distance the wind moves them by less than a texel in that time.
 const TURNS: u32 = 8;
-/// After a longer pause all of them are.
+/// What stands still in the nearest map is drawn again in turns as well while the eye moves on, as it is
+/// drawn with more detail from close by.
+const NEAR_TURNS: u32 = 16;
+/// After a longer pause all plants are.
 const PAUSE_S: f32 = 0.25;
 /// How often the depth of what is kept may be scaled. Each time rounds it.
 const SCALED: u32 = 8;
@@ -126,6 +129,16 @@ pub(super) struct Fresh {
     pub places: Vec<Rect>,
 }
 
+/// What a map draws again although nothing in it has changed place.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Again {
+    Nothing,
+    /// Plants in the wind.
+    Plants,
+    /// Everything, for some time after the eye was elsewhere.
+    Near(Vec3),
+}
+
 #[derive(Default)]
 pub(super) struct Kept {
     map: Option<(Cascade, u32)>,
@@ -136,6 +149,9 @@ pub(super) struct Kept {
     time: f32,
     turn: u32,
     scaled: u32,
+    eye: Vec3,
+    /// How many turns are left until all of it has been drawn from where the eye is now.
+    due: u32,
 }
 
 impl Kept {
@@ -145,15 +161,15 @@ impl Kept {
     }
 
     /// Finds what is missing for this map, `size` texels wide, with the still things as they are now.
-    /// `models` and `plants` say where they are and are asked only after a change. `sways` is
-    /// for a map that shows plants in the wind.
+    /// `models` and `plants` say where they are and are asked only after a change. `turns`
+    /// is what it draws again in any case.
     pub(super) fn plan(
         &mut self,
         (map, size): (Cascade, u32),
         still: &Still,
         models: impl FnOnce() -> Vec<Ball>,
         plants: Vec<Ball>,
-        (time, sways): (f32, bool),
+        (time, turns): (f32, Again),
     ) -> Fresh {
         let mut all = self.still.grounds != still.grounds;
         let mut places = Vec::new();
@@ -182,7 +198,7 @@ impl Kept {
         }
         self.plants = plants;
         let pause = (time - self.time).abs() > PAUSE_S;
-        all |= sways && pause && !self.plants.is_empty();
+        all |= matches!(turns, Again::Plants) && pause && !self.plants.is_empty();
         self.time = time;
         self.still = still.clone();
 
@@ -192,7 +208,10 @@ impl Kept {
             _ => None,
         };
         let Some(shift) = shift else {
-            self.scaled = 0;
+            (self.scaled, self.due) = (0, 0);
+            if let Again::Near(eye) = turns {
+                self.eye = eye;
+            }
             return Fresh {
                 shift: None,
                 places: vec![whole],
@@ -201,7 +220,10 @@ impl Kept {
         let moves = shift.scale != 1.0 || shift.offset != 0.0;
         self.scaled += u32::from(moves);
         if self.scaled > SCALED {
-            self.scaled = 0;
+            (self.scaled, self.due) = (0, 0);
+            if let Again::Near(eye) = turns {
+                self.eye = eye;
+            }
             return Fresh {
                 shift: None,
                 places: vec![whole],
@@ -218,14 +240,29 @@ impl Kept {
         };
         rects.extend(strip(x).map(|(from, to)| Rect([from, 0, to, size])));
         rects.extend(strip(y).map(|(from, to)| Rect([0, from, size, to])));
-        if sways {
-            self.turn = (self.turn + 1) % TURNS;
-            let row = |turn: u32| size * turn / TURNS;
-            let part = Rect([0, row(self.turn), size, row(self.turn + 1)]);
-            let grown = self.plants.iter();
-            let grown = grown.filter_map(|(center, radius)| map.texels(*center, *radius, size));
-            let grown = grown.reduce(Rect::with);
-            rects.extend(grown.and_then(|grown| grown.within(part)));
+        let mut row = |turns: u32| {
+            self.turn = (self.turn + 1) % turns;
+            let edge = |turn: u32| size * turn / turns;
+            Rect([0, edge(self.turn), size, edge(self.turn + 1)])
+        };
+        match turns {
+            Again::Nothing => {}
+            Again::Plants => {
+                let part = row(TURNS);
+                let grown = self.plants.iter();
+                let grown = grown.filter_map(|(center, radius)| map.texels(*center, *radius, size));
+                let grown = grown.reduce(Rect::with);
+                rects.extend(grown.and_then(|grown| grown.within(part)));
+            }
+            Again::Near(eye) => {
+                if eye != self.eye {
+                    (self.eye, self.due) = (eye, NEAR_TURNS);
+                }
+                if self.due > 0 {
+                    self.due -= 1;
+                    rects.push(row(NEAR_TURNS));
+                }
+            }
         }
         Fresh {
             shift: (shift != Shift::NONE).then_some(shift),
@@ -341,7 +378,7 @@ mod tests {
                 &Still::default(),
                 Vec::new,
                 vec![],
-                (0.0, false),
+                (0.0, Again::Nothing),
             )
         };
         let mut before = map_at(0.0, 0.0, [-3.0, 20.0]);
@@ -390,7 +427,8 @@ mod tests {
         let balls = |all: &[f32]| all.iter().map(|x| ([*x, 0.0, -16.0], 1.0)).collect();
         let mut plan = |all: &[f32]| {
             let still = still(all);
-            kept.plan((map, SIZE), &still, || balls(all), vec![], (0.0, false))
+            let when = (0.0, Again::Nothing);
+            kept.plan((map, SIZE), &still, || balls(all), vec![], when)
         };
         plan(&[-5.0, 5.0]);
         assert_eq!(plan(&[-5.0, 5.0]), Fresh::default());
@@ -417,7 +455,7 @@ mod tests {
             let plants = vec![([0.0, 0.0, -20.0], 60.0)];
             let time = i as f32 / 60.0;
             let places = kept
-                .plan((map, SIZE), &still, models, plants, (time, true))
+                .plan((map, SIZE), &still, models, plants, (time, Again::Plants))
                 .places;
             let rows = (0..64).filter(|y| covered(&places, 1024, y * 32 + 16));
             let rows: Vec<u32> = rows.collect();
@@ -427,5 +465,28 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|seen| *seen));
+    }
+
+    #[test]
+    fn the_nearest_map_is_drawn_again_after_the_eye_has_moved() {
+        let mut kept = Kept::default();
+        let map = map_at(0.0, 0.0, [-3.0, 20.0]);
+        let mut plan = |x: f32| {
+            let when = (0.0, Again::Near([x, 2.0, 0.0]));
+            let still = Still::default();
+            kept.plan((map, SIZE), &still, Vec::new, vec![], when)
+                .places
+        };
+        assert_eq!(plan(0.0), [Rect::all(SIZE)]);
+        assert_eq!(plan(0.0), []);
+        let mut seen = [false; 64];
+        for _ in 0..NEAR_TURNS {
+            let places = plan(0.1);
+            let drawn: u64 = places.iter().map(|r| r.area()).sum();
+            assert_eq!(drawn, Rect::all(SIZE).area() / u64::from(NEAR_TURNS));
+            (0..64).for_each(|y| seen[y as usize] |= covered(&places, 1024, y * 32 + 16));
+        }
+        assert!(seen.iter().all(|seen| *seen));
+        assert_eq!(plan(0.1), []);
     }
 }

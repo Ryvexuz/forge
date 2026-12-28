@@ -470,6 +470,8 @@ impl Stage for LevelStage<'_> {
             "effect.color" => Some(editor.effect(id)?.tint[..3].to_vec()),
             "effect.opacity" => Some(vec![editor.effect(id)?.tint[3]]),
             "camera.fov" => Some(vec![editor.camera(id)?.fov]),
+            "camera.focus" => Some(vec![editor.camera(id)?.focus.unwrap_or(0.0)]),
+            "camera.stop" => Some(vec![editor.camera(id)?.stop]),
             _ => {
                 let key = of.strip_prefix("property.")?;
                 match editor.components(id)?.properties.get(key)? {
@@ -499,14 +501,12 @@ impl Stage for LevelStage<'_> {
                 }),
                 Some("tint" | "glow") => editor.model(id).is_some(),
                 Some("effect") => editor.effect(id).is_some(),
+                Some("camera") => editor.camera(id).is_some(),
                 _ => true,
             };
             if has {
                 add(look.to_owned(), parts);
             }
-        }
-        if editor.camera(id).is_some() {
-            add("camera.fov".to_owned(), 1);
         }
         if let Some((_, rig)) = self.session.figure_of(id) {
             let mut known = Vec::new();

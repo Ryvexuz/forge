@@ -10,6 +10,8 @@ use game_runtime::world::{
     is_package, smoke,
 };
 use gpu::scene::{Quality, SceneCapture};
+use live_link::level_document::{Asset, AssetKind};
+use mediaio::png::export_rgba_png_bytes;
 
 use crate::support::{Folder, copy_folder, key_and_door};
 
@@ -163,6 +165,64 @@ fn a_package_brings_its_pictures_as_graphics_cards_keep_them() {
     assert!(!target.join(".broadsword").exists());
     fs::remove_dir_all(target.join("packed")).unwrap();
     assert!(compresses(&inside, u32::MAX), "nothing would be missed");
+}
+
+/// What the next start would make of the sky and of decal pictures comes with the game.
+#[test]
+fn a_package_brings_what_is_made_of_its_sky_and_decal_pictures() {
+    let folder = Folder::new("sky-and-decals");
+    let source = folder.0.join("source");
+    let yard = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/skid_yard");
+    copy_folder(&yard, &source);
+    let texels = (0..256 * 128).flat_map(|i| [(i % 256) as u8, (i / 256) as u8, 200, 255]);
+    let sky = export_rgba_png_bytes(256, 128, &texels.collect::<Vec<u8>>()).unwrap();
+    fs::write(source.join("sky.png"), sky).unwrap();
+    let sky = Asset::from_file(&source, AssetKind::Texture, "sky.png").unwrap();
+    let level = source.join("levels/yard.bslevel");
+    let text = fs::read_to_string(&level).unwrap();
+    let asset = format!(
+        "asset sky texture \"sky.png\"\n  sha256 {}\n  bytes {}\n\nasset arrow decal",
+        sky.sha256, sky.bytes
+    );
+    let text = text.replacen("asset arrow decal", &asset, 1);
+    let text = text.replacen("world\n", "world\n  sky-texture sky\n", 1);
+    fs::write(&level, text).unwrap();
+
+    let project = Project::open(&level).unwrap();
+    let player = Player {
+        pictures: true,
+        ..player()
+    };
+    let target = folder.0.join("game");
+    let package = export(&project, &target, "skid_yard", &player).unwrap();
+    if let Some(why) = &package.lacks_pictures {
+        eprintln!("without pictures: {why}");
+        return;
+    }
+    let brought = || {
+        let made = package.paths().filter(|path| path.ends_with(".made"));
+        let lengths = made.map(|path| fs::metadata(target.join(path)).unwrap().len());
+        lengths.collect::<Vec<u64>>()
+    };
+    // The blurred cubes of a sky 256 pixels wide, with the size of its picture and a sum, and
+    // the relief and roughness of a decal at 512 texels down to 4, with a sum.
+    let sky = 8
+        + (1..7)
+            .map(|level| (128_u64 >> level).pow(2) * 48)
+            .sum::<u64>()
+        + 32 * 32 * 48
+        + 8;
+    let details = (0..8)
+        .map(|level| (512_u64 >> level).pow(2) * 4)
+        .sum::<u64>()
+        + 8;
+    let brought = brought();
+    assert!(brought.contains(&sky), "{sky} {brought:?}");
+    assert!(brought.contains(&details), "{details} {brought:?}");
+    package.verify().unwrap();
+    let inside = package.project().unwrap();
+    compresses(&inside, u32::MAX);
+    assert!(!target.join(".broadsword").exists());
 }
 
 #[test]

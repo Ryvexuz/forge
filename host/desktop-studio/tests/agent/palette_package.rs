@@ -1,6 +1,6 @@
 //! Only a command accepted by the palette can opt in to background packaging.
 //! Exercise the window entry points, headless scripts and real MCP transport.
-use crate::client;
+use crate::{client, workspace_bin};
 
 use std::{
     collections::BTreeMap,
@@ -93,6 +93,8 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        // Another test must not replace it while it is packaged.
+        workspace_bin::build("game-runtime", "broadsword-game");
         let mut app = App::new_cpu_preview();
         app.select_studio(StudioId::Dcc);
         Self {
@@ -466,6 +468,7 @@ fn cli_workflow_imports_saves_and_packages_the_mesh_without_rendering() {
 #[test]
 fn stdio_import_is_saved_before_cold_reopen_and_immediate_agent_packaging() {
     let dir = Scratch::new("palette-stdio");
+    workspace_bin::build("game-runtime", "broadsword-game");
     fs::create_dir(&dir.out).unwrap();
     let name = "author mesh.obj";
     fs::write(dir.out.join(name), OBJ).unwrap();

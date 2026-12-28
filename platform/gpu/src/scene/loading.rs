@@ -238,7 +238,7 @@ pub struct ModelLoader {
     /// Pictures are compressed if there is one.
     store: Option<Arc<Store>>,
     /// The same, also for a graphics card that does not read compressed pictures.
-    cuts: Option<Arc<Store>>,
+    kept: Option<Arc<Store>>,
     /// The longest side of a picture. Larger ones lose their largest sizes.
     most: Arc<AtomicU32>,
     ready: Ready,
@@ -425,7 +425,7 @@ impl ModelLoader {
             samplers: Samplers::default(),
             pictures: Pictures::default(),
             store: None,
-            cuts: None,
+            kept: None,
             most: Arc::new(AtomicU32::new(u32::MAX)),
             ready: Ready::default(),
             fitting: Arc::default(),
@@ -454,8 +454,18 @@ impl ModelLoader {
     /// Compresses pictures from now on, unless the card cannot read such ones, and keeps them in
     /// this store.
     pub(super) fn keep_in(&mut self, store: Option<Arc<Store>>) {
-        self.cuts.clone_from(&store);
+        self.kept.clone_from(&store);
         self.store = store.filter(|_| self.reads_blocks());
+    }
+
+    /// Where compressed pictures are kept, if the card can read them.
+    pub(super) const fn block_store(&self) -> Option<&Arc<Store>> {
+        self.store.as_ref()
+    }
+
+    /// Where everything else is kept, which any card can take as it is.
+    pub(super) const fn kept_store(&self) -> Option<&Arc<Store>> {
+        self.kept.as_ref()
     }
 
     /// Has larger pictures lose their largest sizes from now on, see [`super::Quality::pictures`].
@@ -481,10 +491,11 @@ impl ModelLoader {
         Ok(Changing(shared))
     }
 
-    /// The same for light, one color for each pixel. `None` if it is not to be compressed, or if
-    /// that is done in the background, for the next start.
+    /// The same for light, one color for each pixel, kept by this name. `None` if it is not to be
+    /// compressed, or if that is done in the background, for the next start.
     pub(super) fn light_now(
         &self,
+        sum: Sum,
         (width, height): (u32, u32),
         pixels: &[[f32; 3]],
     ) -> Option<wgpu::TextureView> {
@@ -492,16 +503,20 @@ impl ModelLoader {
         if !picture_blocks::fits(width, height) {
             return None;
         }
-        let sum = Sum::of(width, height, Kind::Light, cast_slice(pixels));
         let Some(packed) = store.get(sum) else {
             let pixels = pixels.to_vec();
             let work = move || Some(picture_blocks::pack_light(width, height, &pixels));
             store.later(sum, bytes_of(width, height, 12), work, drop);
             return None;
         };
-        let made = self.upload_packed(&packed);
+        Some(self.picture_now(&packed))
+    }
+
+    /// A texture with a compressed picture, whose bytes are all on their way when this returns.
+    pub(super) fn picture_now(&self, packed: &Packed) -> wgpu::TextureView {
+        let made = self.upload_packed(packed);
         self.send(&made);
-        Some(lock(&made.view).clone())
+        lock(&made.view).clone()
     }
 
     /// A compressed picture for somebody who cannot do with it as it is until that is done.
@@ -863,7 +878,7 @@ impl ModelLoader {
         );
         let looks = buffer("model looks", cast_slice(&model.looks), Usage::VERTEX);
         let mut triangles = model.indices.clone();
-        let (mut levels, mut cut) = cuts::make(self.cuts.as_ref(), model, &mut triangles);
+        let (mut levels, mut cut) = cuts::make(self.kept.as_ref(), model, &mut triangles);
         let limits = &self.ctx.limits;
         let size = size_of_val(&triangles[..]) as u64;
         if size > limits.max_buffer_size {
@@ -875,6 +890,7 @@ impl ModelLoader {
             cut = None;
         }
         let traced = super::bounce::Body::of_model(model, &triangles, &levels).map(Arc::new);
+        let rods = super::figures::rods(model);
         let read = if cut.is_some() {
             Usage::STORAGE
         } else {
@@ -916,6 +932,7 @@ impl ModelLoader {
                 parts: model.parts.clone(),
                 levels,
                 traced,
+                rods,
                 materials,
                 pictures: pictures.into_values().collect(),
                 rest: model.rest.clone(),
@@ -1553,6 +1570,11 @@ fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
             };
             let way = model.samplers[map.index];
             let exact = way.nearest_mag || way.nearest_min;
+            // There they have how it answers light, in four numbers. See impostor.rs.
+            let kind = match kind {
+                Kind::Single if model.flat => Kind::Numbers,
+                _ => kind,
+            };
             let known = out
                 .entry((image, kind == Kind::Color))
                 .or_insert((kind, exact));

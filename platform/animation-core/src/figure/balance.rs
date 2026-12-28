@@ -35,6 +35,9 @@ const STANDS: f64 = 0.04;
 /// Feet this far from where they belong stay there, in lengths of a leg.
 const ASKEW: f64 = 0.05;
 
+/// As many numbers say all about a [`Balance`].
+pub const BALANCE: usize = 3 + 11 * 3 + 7;
+
 /// The measures of somebody, in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Build {
@@ -125,6 +128,71 @@ impl Balance {
             since: 0.0,
             led: false,
         }
+    }
+
+    /// All of it as numbers, for [`Self::from_numbers`].
+    pub fn numbers(&self) -> [f64; BALANCE] {
+        let Build { height, leg, foot } = self.build;
+        let step = self.step.unwrap_or(Step {
+            foot: 0,
+            from: Vec3::ZERO,
+            now: Vec3::ZERO,
+            to: Vec3::ZERO,
+            time: 0.0,
+            takes: 0.0,
+        });
+        let [before, now] = self.shown;
+        let places = [self.at, self.speed, self.feet[0], self.feet[1]];
+        let places = places.into_iter().chain(before).chain(now);
+        let places = places.chain([step.from, step.now, step.to]);
+        let rest = [
+            f64::from(u8::from(self.step.is_some())),
+            step.foot as f64,
+            step.time,
+            step.takes,
+            self.steps.into(),
+            self.since,
+            f64::from(u8::from(self.led)),
+        ];
+        let mut all = [height, leg, foot]
+            .into_iter()
+            .chain(places.flat_map(|v| [v.x, v.y, v.z]))
+            .chain(rest);
+        std::array::from_fn(|_| all.next().unwrap_or(0.0))
+    }
+
+    /// `None` if nobody could have said them.
+    pub fn from_numbers(numbers: &[f64; BALANCE]) -> Option<Self> {
+        let ([height, leg, foot], rest) = numbers.split_first_chunk()?;
+        let place = |i: usize| Vec3::new(rest[3 * i], rest[3 * i + 1], rest[3 * i + 2]);
+        let (_, [steps_on, on, time, takes, steps, since, led]) = rest.split_last_chunk()?;
+        let sound = numbers.iter().all(|v| v.is_finite())
+            && [height, leg, foot, takes].iter().all(|v| **v >= 0.0)
+            && *height > 0.0
+            && (*steps_on == 0.0 || *takes > 0.0)
+            && [0.0, 1.0].contains(on);
+        sound.then(|| Self {
+            build: Build {
+                height: *height,
+                leg: *leg,
+                foot: *foot,
+            },
+            at: place(0),
+            speed: place(1),
+            feet: [place(2), place(3)],
+            shown: [[place(4), place(5)], [place(6), place(7)]],
+            step: (*steps_on != 0.0).then(|| Step {
+                foot: *on as usize,
+                from: place(8),
+                now: place(9),
+                to: place(10),
+                time: *time,
+                takes: *takes,
+            }),
+            steps: *steps as u32,
+            since: *since,
+            led: *led != 0.0,
+        })
     }
 
     /// Another push while they are at it.

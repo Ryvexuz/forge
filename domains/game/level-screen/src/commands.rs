@@ -170,6 +170,7 @@ pub fn all() -> CommandSet {
         new("part_light", "Add Part", "Light").icon(Icon::Light),
         new("part_reverb", "Add Part", "Reverb Zone").icon(Icon::Sound),
         new("part_camera", "Add Part", "Camera").icon(Icon::Camera),
+        new("part_finish", "Add Part", "Finish of Pictures").icon(Icon::Image),
         new("part_start", "Add Part", "Start Place").icon(Icon::Flag),
         new("part_walker", "Add Part", "Walker").icon(Icon::StepForward),
         new("part_senses", "Add Part", "Senses").icon(Icon::Visible),

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
 use game_editor::session::Session;
-use live_link::level_document::{Air, AssetKind, Curve, Fog, Mist, Sun, WorldSettings};
+use live_link::level_document::{Air, AssetKind, Curve, Finish, Fog, Mist, Sun, WorldSettings};
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
@@ -118,6 +118,7 @@ pub fn show(ui: &mut Ui, session: &mut Session, steps: &mut Steps, filter: &str,
         rows.section("Fog", |rows| fog(rows, &mut world));
         rows.section("Mist", |rows| mist(rows, &mut world));
         rows.section("Look", |rows| look(rows, &mut world));
+        rows.section("Finish", |rows| finish(rows, &mut world, files));
         super::navigation::settings(rows, world.session, world.steps);
         rows.section("Files for Scripts", |rows| others(rows, &mut world, files));
     });
@@ -385,6 +386,70 @@ fn look(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
     });
     world.number(rows, "Even Out Bright", share, look.even[1], |world, to| {
         world.look.even[1] = to;
+    });
+}
+
+pub(super) fn finish_label(name: &str) -> &'static str {
+    match name {
+        "table" => "Colors of the Table",
+        "fringe" => "Color Fringes",
+        "shutter" => "Motion Blur",
+        "dark" => "Dark Parts",
+        "middle" => "Middle Parts",
+        "bright" => "Bright Parts",
+        "exposure" => "Exposure",
+        "saturation" => "Saturation",
+        "contrast" => "Contrast",
+        "bloom" => "Bloom",
+        "vignette" => "Dark Corners",
+        "warmth" => "Warmth",
+        "tint" => "Tint",
+        _ => "Grain",
+    }
+}
+
+/// What is done to the picture at the end.
+fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
+    let mut now = world.now().finish;
+    let has_table = world.now().color_table.is_some();
+    let numbers = now
+        .numbers()
+        .map(|(name, value, range)| (name, *value, range));
+    for (at, (name, value, [least, most])) in numbers.into_iter().enumerate() {
+        if name == "table" && !has_table {
+            continue;
+        }
+        let spec = NumberSpec::default()
+            .range(least.into(), most.into())
+            .speed(0.01);
+        world.number(rows, finish_label(name), spec, value, |world, to| {
+            *world.finish.numbers()[at].1 = to;
+        });
+    }
+    let colors = now.colors().map(|(name, color)| (name, *color));
+    for (at, (name, color)) in colors.into_iter().enumerate() {
+        world.color(rows, finish_label(name), color, |world, to| {
+            *world.finish.colors()[at].1 = to.map(|part| part.min(Finish::MOST_COLOR));
+        });
+    }
+    let level = world.session.editor.level();
+    let mut table = [(level.world.color_table.as_ref()).map(|name| asset_path(level, name))];
+    let edit = file_row(
+        rows,
+        "Color Table",
+        AssetKind::ColorTable,
+        files,
+        &mut table,
+    );
+    world.steps.apply(world.session, edit, |session, token| {
+        let name = match &table[0] {
+            Some(path) => Some(session.use_file(path, "Color Table", token)?),
+            None => None,
+        };
+        session.editor.edit_live("Color Table", token, |tx| {
+            tx.world().color_table = name;
+            Ok(())
+        })
     });
 }
 

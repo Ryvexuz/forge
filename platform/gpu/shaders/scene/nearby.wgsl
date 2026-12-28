@@ -5,6 +5,9 @@
 @group(1) @binding(1) var light_out: texture_storage_2d<rgba16float, write>;
 // How much more or less a surface gets for facing each axis, as a share. In w how far away it is, see `away`.
 @group(1) @binding(2) var lean_out: texture_storage_2d<rgba16float, write>;
+// What occlusion.wgsl has found, or a single texel.
+@group(1) @binding(3) var openness: texture_2d<f32>;
+@group(1) @binding(4) var<uniform> figures: Figures;
 
 const FURTHEST: f32 = 60000.0;
 
@@ -123,6 +126,21 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         light = vec4<f32>(light.rgb + more, light.w);
         // Only where all of the light comes from one side is there room for how wide that is.
         narrow = (1.0 - glows.wide / max(length(glows.way), 1e-9)) * smoothstep(0.85, 1.0, length(lean));
+    }
+    let around = figures_at(p.xyz);
+    if (around != 0u) {
+        // Light from one direction makes probes lean by two, and one times its way is a quarter of what it gives.
+        let share = 1.0 / max(light.w, 1e-3);
+        let even = brightness(found.light.rgb) / max(1.0 + dot(found.lean / max(length(found.lean), 1.0), face), 0.1);
+        let single = 0.25 * share * glows.way;
+        let all = max(even + length(single), 1e-9);
+        let mean = (0.5 * even * found.lean + single) / all;
+        var open = past_figures(around, p.xyz, face, mean, all / max(brightness(light.rgb), 1e-9));
+        // Of what the picture shows of them, the gaps between things know already.
+        if (g.finish.y > 0.0 && textureDimensions(openness).x > 1u) {
+            open = min(open / clamp(mix(1.0, textureLoad(openness, pixel, 0).r, g.finish.y), 0.05, 1.0), 1.0);
+        }
+        light = vec4<f32>(light.rgb * open, light.w);
     }
     textureStore(light_out, pixel, vec4<f32>(light.rgb / max(1.0 + dot(lean, face), 0.1), light.w));
     textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away));

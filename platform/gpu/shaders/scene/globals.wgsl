@@ -54,4 +54,9 @@ struct Globals {
     // corners of the two pictures of their shade are; how far a ray of the sun goes sideways for each metre up,
     // how much of the sun gets through on average, 1 / the width of those; and the heights that they are for.
     clouds: array<vec4<f32>, 5>,
+    // What the finished picture goes through, for present.wgsl: three rows that balance white, with how much grain,
+    // colour fringes and colours from the table there are; then what dark, middle and bright parts are multiplied
+    // by, the first with 1 when any of this is to be done.
+    grade: array<vec4<f32>, 6>,
+    outlooks: array<vec4<f32>, 2>,  // the lowest cell of each grid of outlooks, and the metres along a cell, or nothing
 };

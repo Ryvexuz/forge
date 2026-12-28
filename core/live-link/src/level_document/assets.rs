@@ -41,6 +41,8 @@ pub enum AssetKind {
     Sequence,
     /// A menu or display that scripts open.
     Screen,
+    /// Which colour takes the place of which in the finished picture, as colour programs write it.
+    ColorTable,
     /// A TrueType or OpenType font for texts in the game.
     Font,
     /// Large ground: tiles of heights and what covers them. See [`crate::land`].
@@ -50,7 +52,7 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
@@ -63,6 +65,7 @@ impl AssetKind {
         Self::Mind,
         Self::Sequence,
         Self::Screen,
+        Self::ColorTable,
         Self::Font,
         Self::Ground,
         Self::Data,
@@ -82,6 +85,7 @@ impl AssetKind {
             Self::Mind => "mind",
             Self::Sequence => "sequence",
             Self::Screen => "screen",
+            Self::ColorTable => "color-table",
             Self::Font => "font",
             Self::Ground => "ground",
             Self::Data => "data",
@@ -103,6 +107,7 @@ impl AssetKind {
             Self::Mind => &["bsmind"],
             Self::Sequence => &["bsseq"],
             Self::Screen => &["bsui"],
+            Self::ColorTable => &["cube"],
             Self::Font => &["ttf", "otf"],
             Self::Ground => &["land"],
             Self::Data => &["bin"],
@@ -115,7 +120,7 @@ impl AssetKind {
             Self::Texture | Self::Sound => 256 * MIB,
             Self::Script | Self::Effect | Self::Decal | Self::Mind | Self::Screen => MIB,
             Self::Material => 4 * MIB,
-            Self::SoundBank | Self::Animation | Self::Sequence => 16 * MIB,
+            Self::SoundBank | Self::Animation | Self::Sequence | Self::ColorTable => 16 * MIB,
             // Fonts for Chinese and Japanese are the largest.
             Self::Font => 64 * MIB,
             // 32 by 32 km with a point for every metre has about half of it.

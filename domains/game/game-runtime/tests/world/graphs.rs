@@ -177,7 +177,7 @@ end
 }
 
 /// The model of the player with a walk that goes 1.08 metres ahead in its 0.72 seconds.
-fn walking_ahead() -> Vec<u8> {
+pub fn walking_ahead() -> Vec<u8> {
     let mut glb = player();
     let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let json = parse_json(std::str::from_utf8(&glb[20..20 + length]).unwrap()).unwrap();
@@ -247,7 +247,7 @@ end
 }
 
 /// The way of the walk can be bent, once.
-fn climbing() -> String {
+pub fn climbing() -> String {
     GRAPH.replace("{ \"name\": \"walk\",", "{ \"name\": \"walk\", \"looping\": false,").replace(
         "\"layers\"",
         "\"root_motion\": { \"joint\": \"hips\", \"vertical\": true, \"rotation\": false },

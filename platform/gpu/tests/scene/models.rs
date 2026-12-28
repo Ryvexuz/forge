@@ -559,6 +559,55 @@ fn a_panorama_lights_from_where_its_light_is_and_turns() {
 }
 
 #[test]
+fn backs_of_leaves_keep_a_normal_that_faces_the_eye() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let paint =
+        r#"{"doubleSided":true,"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1}}"#;
+    // A square, seen from its front or from behind, with this normal.
+    let mut look = |normal: Vec3, front_seen: bool, light: Vec3| {
+        let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        let corners = corners.map(|[x, y]| Vertex::new([x, y, 0.0], unit(normal)));
+        let square = Mesh {
+            vertices: corners.to_vec(),
+            indices: match front_seen {
+                true => vec![0, 1, 2, 0, 2, 3],
+                false => vec![0, 2, 1, 0, 3, 2],
+            },
+        };
+        let picture = one_sided(light);
+        scene.renderer_mut().set_panorama(Some(&picture)).unwrap();
+        let id = scene
+            .renderer_mut()
+            .add_model(&File::new(&square, paint).read())
+            .unwrap();
+        let image = shot(
+            &mut scene,
+            front(4.0),
+            &surrounded(0.0),
+            &[Placed::new(id, HERE)],
+        );
+        scene.renderer_mut().remove_model(id);
+        centre(&image)[1]
+    };
+    let (up, eye) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    // Leaves of a hedge that all have normals which lead up.
+    let hedge = [0.0, 0.9, 0.3];
+    let [ahead, behind] = [true, false].map(|seen| look(hedge, seen, up));
+    assert!(
+        ahead > 100.0 && (ahead - behind).abs() < 1.0,
+        "{ahead} {behind}"
+    );
+    // The back of a sheet has the light on its own side.
+    let ahead = look(eye, true, eye);
+    let behind = look([0.0, 0.0, -1.0], false, eye);
+    assert!(
+        ahead > 100.0 && (ahead - behind).abs() < 1.0,
+        "{ahead} {behind}"
+    );
+}
+
+#[test]
 fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
     let _gpu = serial();
     let mut scene = capture(&World::default());
@@ -814,6 +863,51 @@ fn solid_pieces_of_a_model_hide_and_shade_together() {
         assert!((few + 2..=few + 4).contains(many), "{few} {many}");
     }
     assert!(furthest(&together[0].0, &together[1].0) > 40);
+}
+
+#[test]
+fn a_map_that_is_missing_is_like_a_white_one() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let mut environment = uniform(0.5);
+    environment.sun = sunny(unit([0.4, 0.5, 1.0]), 2.0).sun;
+    // A slightly metallic ball that glows a little, with one of its maps.
+    let mut look = |map: &str, texel: [u8; 4]| {
+        let with = |name: &str| match name == map {
+            true => format!(r#","{name}Texture":{{"index":0}}"#),
+            false => String::new(),
+        };
+        let paint = format!(
+            r#"{{"pbrMetallicRoughness":{{"baseColorFactor":[0.7,0.5,0.3,1],"metallicFactor":0.2,
+            "roughnessFactor":0.3{}}}{}{},"emissiveFactor":[0.1,0.05,0.2],"extensions":{{
+            "KHR_materials_specular":{{"specularFactor":0.8,"specularColorFactor":[1,0.6,0.9]{}{}}}}}}}"#,
+            with("metallicRoughness"),
+            with("occlusion"),
+            with("emissive"),
+            with("specular"),
+            with("specularColor"),
+        );
+        let mut file = File::new(&ball(24), &paint);
+        file.picture([texel; 4]);
+        let id = scene.renderer_mut().add_model(&file.read()).unwrap();
+        let placed = [Placed::new(id, HERE)];
+        let image = shot(&mut scene, front(6.0), &environment, &placed);
+        scene.renderer_mut().remove_model(id);
+        image
+    };
+    let bare = look("", [255; 4]);
+    for map in [
+        "metallicRoughness",
+        "occlusion",
+        "emissive",
+        "specular",
+        "specularColor",
+    ] {
+        let away = furthest(&bare, &look(map, [255; 4]));
+        assert!(away <= 1, "white {map}: {away}");
+        let away = furthest(&bare, &look(map, [0; 4]));
+        assert!(away > 4, "black {map}: {away}");
+    }
 }
 
 #[test]

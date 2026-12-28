@@ -339,6 +339,7 @@ impl Look {
                 contrast,
                 vignette: 0.34,
                 occlusion: 1.0,
+                ..Environment::default().post
             },
             wind: [0.75, 0.45],
             bounce: 0.0,

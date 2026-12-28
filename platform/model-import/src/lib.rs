@@ -4,14 +4,19 @@
 //! face shapes, movements and materials with their pictures come along, in metres and with Y up. Figures look towards
 //! -Z, as games here expect. [`Converted::notes`] says in plain words what was not there or had to change.
 //!
+//! [`turned`] does the last of that for glTF files, which games read as they are otherwise.
+//!
 //! [ufbx](https://github.com/ufbx/ufbx) reads the files. It is built in, and has no parts under a licence with conditions.
 
 mod facing;
 mod glb;
+mod gltf;
 mod material;
 mod movement;
 mod picture;
 mod shape;
+
+pub use gltf::{is_gltf, one_file, turned};
 
 use std::path::Path;
 

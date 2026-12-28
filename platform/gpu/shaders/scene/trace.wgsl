@@ -1,9 +1,13 @@
 // Rays from the probes through triangles that stand for the scene, and the light where they end.
-struct Node {
-    low: vec3<f32>,
-    first: u32,
-    high: vec3<f32>,
-    count: u32,
+
+// Up to four boxes, the sides of which are counted in steps from one corner, see bounce/tree.rs.
+struct Quad {
+    corner: vec3<f32>,
+    kinds: u32,         // six bits for the step along each axis, three for each box
+    low: vec3<u32>,     // a byte for each box
+    boxes: u32,         // the first of the boxes in them
+    high: vec3<u32>,
+    held: u32,          // the first of what last ones hold
 };
 
 struct Triangle {
@@ -12,15 +16,19 @@ struct Triangle {
     b: vec3<f32>,
     glow: u32,      // shared exponent
     c: vec3<f32>,
-    both: u32,
+    both: u32,      // BOTH and LAMP
 };
 
+const BOTH: u32 = 1u;   // it has two outsides
+const LAMP: u32 = 2u;   // a lamp gives its light, so to probes it is dark
+
+// All of a thing, or a branch of its tree.
 struct Thing {
     rows: array<vec4<f32>, 3>,  // start the world to the thing
     tint: vec3<f32>,
-    nodes: u32,
+    root: u32,                  // what is in it, see `waiting`
     glow: vec3<f32>,
-    triangles: u32,
+    lamps: u32,                 // what glows but has lamps for that, as in `Triangle`
 };
 
 struct Hunt {
@@ -30,9 +38,9 @@ struct Hunt {
 };
 
 @group(1) @binding(0) var<uniform> hunt: Hunt;
-@group(1) @binding(1) var<storage, read> nodes: array<Node>;
+@group(1) @binding(1) var<storage, read> quads: array<Quad>;
 @group(1) @binding(2) var<storage, read> triangles: array<Triangle>;
-@group(1) @binding(3) var<storage, read> top: array<Node>;
+@group(1) @binding(3) var<storage, read> top: array<Quad>;
 @group(1) @binding(4) var<storage, read> things: array<Thing>;
 @group(1) @binding(5) var<storage, read> lamps: array<Light>;
 @group(1) @binding(6) var<storage, read> turns: array<Turn>;
@@ -58,35 +66,103 @@ fn turned_over(dir: vec3<f32>) -> vec3<f32> {
     return 1.0 / select(dir, vec3<f32>(1e-12), abs(dir) < vec3<f32>(1e-12));
 }
 
-// How far a box is along a ray.
-fn box_at(node: Node, start: vec3<f32>, over: vec3<f32>, limit: f32) -> f32 {
-    let a = (node.low - start) * over;
-    let b = (node.high - start) * over;
-    let near = min(a, b);
-    let far = max(a, b);
-    let first = max(max(near.x, near.y), max(near.z, 0.0));
-    let last = min(min(far.x, far.y), min(far.z, limit));
-    return select(NEVER, first, first <= last);
+fn bytes_of(four: u32) -> vec4<f32> {
+    return vec4<f32>((vec4<u32>(four) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u));
 }
 
-// Goes on in the triangles of one thing. `any` stops at the first of them.
-fn into_thing(which: u32, start: vec3<f32>, dir: vec3<f32>, any: bool, best: ptr<function, Hit>) {
-    let base = things[which].nodes;
-    let own = things[which].triangles;
-    let origin = vec4<f32>(start, 1.0);
-    let o = vec3<f32>(dot(things[which].rows[0], origin), dot(things[which].rows[1], origin),
-        dot(things[which].rows[2], origin));
-    let d = vec3<f32>(dot(things[which].rows[0].xyz, dir), dot(things[which].rows[1].xyz, dir),
-        dot(things[which].rows[2].xyz, dir));
-    let over = turned_over(d);
-    var stack: array<u32, 31>;
-    var height = 0u;
+// How far each of four boxes is along a ray.
+fn boxes_at(quad: Quad, start: vec3<f32>, over: vec3<f32>, limit: f32) -> vec4<f32> {
+    let corner = (quad.corner - start) * over;
+    let size = ((vec3<u32>(quad.kinds) >> vec3<u32>(0u, 6u, 12u)) & vec3<u32>(63u)) + 95u;
+    let step = bitcast<vec3<f32>>(size << vec3<u32>(23u)) * over;
+    let turned = over < vec3<f32>(0.0);
+    let near = select(quad.low, quad.high, turned);
+    let far = select(quad.high, quad.low, turned);
+    let first = max(
+        max(corner.x + bytes_of(near.x) * step.x, corner.y + bytes_of(near.y) * step.y),
+        max(corner.z + bytes_of(near.z) * step.z, vec4<f32>(0.0)),
+    );
+    let last = min(
+        min(corner.x + bytes_of(far.x) * step.x, corner.y + bytes_of(far.y) * step.y),
+        min(corner.z + bytes_of(far.z) * step.z, vec4<f32>(limit)),
+    );
+    // Rounding must not let a ray through between two boxes.
+    return select(vec4<f32>(NEVER), first, first <= last * 1.000001);
+}
+
+// What rays still have to look into: a quad, or what a last box holds, and in the upper eight bits how much that is.
+// In registers these would take the room of half of the groups. They are not empty at first, see bounce/mod.rs.
+var<workgroup> waiting: array<u32, 3904>;  // 61 for each ray of the group
+const BACK: u32 = 0xffffffffu;             // from the boxes of a thing to those around things
+const MORE: u32 = 5u;                      // the kind of a box with boxes in it
+var<private> lane: u32;
+
+// What is in each of four boxes, in the same way.
+fn insides_of(quad: Quad, kinds: vec4<u32>) -> vec4<u32> {
+    let more = kinds == vec4<u32>(MORE);
+    let boxes = select(vec4<u32>(0u), vec4<u32>(1u), more);
+    let held = select(kinds, vec4<u32>(0u), more);
+    let boxes_before = vec4<u32>(0u, boxes.x, boxes.x + boxes.y, boxes.x + boxes.y + boxes.z);
+    let held_before = vec4<u32>(0u, held.x, held.x + held.y, held.x + held.y + held.z);
+    return select((quad.held + held_before) | (kinds << vec4<u32>(24u)), quad.boxes + boxes_before, more);
+}
+
+// The first triangle along a ray, or with `any` one of them. Boxes around things and those around their
+// triangles are looked at in the same loop, so that rays of a group seldom wait for each other.
+fn nearest(start: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool) -> Hit {
+    var best = Hit(limit, 0u, 0xffffffffu);
+    if (hunt.things == 0u) {
+        return best;
+    }
+    let over_all = turned_over(dir);
+    var o = start;
+    var d = dir;
+    var over = over_all;
+    // The thing that the ray is in.
+    var which = BACK;
     var at = 0u;
+    var height = 0u;
     loop {
-        let node = nodes[base + at];
-        if (node.count > 0u) {
-            for (var i = node.first; i < node.first + node.count; i = i + 1u) {
-                let t = triangles[own + i];
+        let first = at & 0xffffffu;
+        let count = at >> 24u;
+        var next = BACK;
+        if (count == 0u) {
+            var quad: Quad;
+            if (which == BACK) {
+                quad = top[first];
+            } else {
+                quad = quads[first];
+            }
+            let kinds = (vec4<u32>(quad.kinds) >> vec4<u32>(18u, 21u, 24u, 27u)) & vec4<u32>(7u);
+            let away = select(vec4<f32>(NEVER), boxes_at(quad, o, over, best.away), kinds > vec4<u32>(0u));
+            // Which box it is takes the place of the last two bits. The nearest comes first.
+            var order = (bitcast<vec4<u32>>(away) & vec4<u32>(0xfffffffcu)) | vec4<u32>(0u, 1u, 2u, 3u);
+            order = vec4<u32>(min(order.xy, order.zw), max(order.xy, order.zw));
+            order = vec4<u32>(min(order.x, order.y), max(order.x, order.y), min(order.z, order.w), max(order.z, order.w));
+            order = vec4<u32>(order.x, min(order.y, order.z), max(order.y, order.z), order.w);
+            let hits = dot(select(vec4<u32>(0u), vec4<u32>(1u), away < vec4<f32>(NEVER)), vec4<u32>(1u));
+            if (hits > 0u) {
+                let insides = insides_of(quad, kinds);
+                for (var i = hits - 1u; i > 0u; i = i - 1u) {
+                    waiting[height * 64u + lane] = insides[order[i] & 3u];
+                    height = height + 1u;
+                }
+                next = insides[order.x & 3u];
+            }
+        } else if (which == BACK) {
+            // A last box around things holds a single one.
+            waiting[height * 64u + lane] = BACK;
+            height = height + 1u;
+            which = first;
+            let rows = things[which].rows;
+            let origin = vec4<f32>(start, 1.0);
+            o = vec3<f32>(dot(rows[0], origin), dot(rows[1], origin), dot(rows[2], origin));
+            d = vec3<f32>(dot(rows[0].xyz, dir), dot(rows[1].xyz, dir), dot(rows[2].xyz, dir));
+            over = turned_over(d);
+            next = things[which].root;
+        } else {
+            for (var i = first; i < first + count; i = i + 1u) {
+                let t = triangles[i];
                 let ab = t.b - t.a;
                 let ac = t.c - t.a;
                 let p = cross(d, ac);
@@ -97,76 +173,36 @@ fn into_thing(which: u32, start: vec3<f32>, dir: vec3<f32>, any: bool, best: ptr
                 let q = cross(s, ab);
                 let v = dot(d, q) * over_size;
                 let away = dot(ac, q) * over_size;
-                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && away > 0.0 && away < (*best).away) {
+                if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && away > 0.0 && away < best.away) {
                     let there = t.color >> 24u;
                     if (there == 255u || chance() * 255.0 < f32(there)) {
-                        *best = Hit(away, which, own + i);
-                        if (any) {
-                            return;
-                        }
+                        best = Hit(away, which, i);
                     }
                 }
             }
-        } else {
-            let a = box_at(nodes[base + node.first], o, over, (*best).away);
-            let b = box_at(nodes[base + node.first + 1u], o, over, (*best).away);
-            if (min(a, b) < NEVER) {
-                let second = b < a;
-                at = node.first + select(0u, 1u, second);
-                if (max(a, b) < NEVER && height < 31u) {
-                    stack[height] = node.first + select(1u, 0u, second);
-                    height = height + 1u;
-                }
-                continue;
+            if (any && best.triangle != 0xffffffffu) {
+                return best;
             }
         }
-        if (height == 0u) {
-            return;
-        }
-        height = height - 1u;
-        at = stack[height];
-    }
-}
-
-fn nearest(start: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool) -> Hit {
-    var best = Hit(limit, 0u, 0xffffffffu);
-    if (hunt.things == 0u) {
-        return best;
-    }
-    let over = turned_over(dir);
-    var stack: array<u32, 31>;
-    var height = 0u;
-    var at = 0u;
-    if (box_at(top[0], start, over, limit) >= NEVER) {
-        return best;
-    }
-    loop {
-        let node = top[at];
-        if (node.count > 0u) {
-            for (var i = node.first; i < node.first + node.count; i = i + 1u) {
-                into_thing(i, start, dir, any, &best);
-                if (any && best.triangle != 0xffffffffu) {
+        if (next == BACK) {
+            if (height == 0u) {
+                return best;
+            }
+            height = height - 1u;
+            next = waiting[height * 64u + lane];
+            if (next == BACK) {
+                if (height == 0u) {
                     return best;
                 }
-            }
-        } else {
-            let a = box_at(top[node.first], start, over, best.away);
-            let b = box_at(top[node.first + 1u], start, over, best.away);
-            if (min(a, b) < NEVER) {
-                let second = b < a;
-                at = node.first + select(0u, 1u, second);
-                if (max(a, b) < NEVER && height < 31u) {
-                    stack[height] = node.first + select(1u, 0u, second);
-                    height = height + 1u;
-                }
-                continue;
+                which = BACK;
+                o = start;
+                d = dir;
+                over = over_all;
+                height = height - 1u;
+                next = waiting[height * 64u + lane];
             }
         }
-        if (height == 0u) {
-            return best;
-        }
-        height = height - 1u;
-        at = stack[height];
+        at = next;
     }
     return best;
 }
@@ -181,19 +217,20 @@ fn unpack_glow(bits: u32) -> vec3<f32> {
 }
 
 // Light that leaves the place where a ray ends, and how far that is. Less than nothing for the
-// inside of a thing.
-fn light_along(start: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
+// inside of a thing. With `clear` it is what a smooth surface shows: the sky is sharp, and what has
+// lamps glows as well.
+fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     let hit = nearest(start, dir, FAR, false);
     if (hit.triangle == 0xffffffffu) {
         // The sun itself is not in these, as it is looked for at every hit.
-        return vec4<f32>(reflected(dir, 0.35, 1.0), FAR);
+        return vec4<f32>(reflected(dir, select(0.35, 0.0, clear), 1.0), FAR);
     }
     let t = triangles[hit.triangle];
     let rows = things[hit.thing].rows;
     let across = cross(t.b - t.a, t.c - t.a);
     let into = vec3<f32>(dot(rows[0].xyz, dir), dot(rows[1].xyz, dir), dot(rows[2].xyz, dir));
     let behind = dot(across, into) > 0.0;
-    if (behind && t.both == 0u) {
+    if (behind && (t.both & BOTH) == 0u) {
         return vec4<f32>(0.0, 0.0, 0.0, -hit.away);
     }
     var normal = normalize(rows[0].xyz * across.x + rows[1].xyz * across.y + rows[2].xyz * across.z);
@@ -239,7 +276,14 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 * (ray.power * max(dot(normal, ray.matte), 0.0) / PI * total / share);
         }
     }
-    return vec4<f32>(light * base * g.bounced.x + unpack_glow(t.glow) + things[hit.thing].glow, hit.away);
+    var glow = things[hit.thing].glow;
+    if (clear || (t.both & LAMP) == 0u) {
+        glow = glow + unpack_glow(t.glow);
+    }
+    if (clear) {
+        glow = glow + unpack_glow(things[hit.thing].lamps);
+    }
+    return vec4<f32>(light * base * g.bounced.x + glow, hit.away);
 }
 
 @compute @workgroup_size(64)
@@ -248,16 +292,19 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     if (turn.weight <= 0.0) {
         return;
     }
+    lane = i;
     dice = turn.seed ^ (i * 2654435769u);
     let start = (vec3<f32>(turn.cell) + 0.5) * g.probes[turn.grid].w;
-    var light = light_along(start, ray_way(i, turn.seed));
+    var light = light_along(start, ray_way(i, turn.seed), false);
     light = vec4<f32>(min(light.rgb, vec3<f32>(5000.0)), light.w);
     if (turn.weight < 1.0) {
         // Something small and bright that hardly any ray meets would light up one probe and not the
-        // next. A single ray may at most double what the probe has.
+        // next. A single ray may at most double what the probe has, in its strongest colour as blue counts
+        // for little in how bright something is.
         let known = textureLoad(probe_lean, vec2<i32>(probe_square(turn.cell)), turn.grid, 0).w;
         let most = f32(RAYS) * known + 1e-3;
-        light = vec4<f32>(light.rgb * min(most / max(brightness(light.rgb), 1e-9), 1.0), light.w);
+        let strongest = max(light.r, max(light.g, light.b));
+        light = vec4<f32>(light.rgb * min(most / max(strongest, 1e-9), 1.0), light.w);
     }
     found[group.x * RAYS + i] = light;
 }

@@ -315,3 +315,60 @@ fn the_gpu_draws_tints_and_glows() {
         "{usual:?} {back:?}"
     );
 }
+
+/// A camera that scripts and a cutscene focus, also for those who join and after a while away.
+#[test]
+fn scripts_change_what_a_camera_sees() {
+    let folder = Folder::new("looks-camera");
+    let script = r#"
+        function on_event(name)
+            if name == "near" then entity:set_camera({ focus = 2, stop = 0.1 }) entity:set_camera({ fov = 30 }) end
+            if name == "sharp" then entity:set_camera({ focus = 0 }) end
+            if name == "usual" then entity:set_camera() end
+            local now = entity:camera()
+            print(now.fov, now.focus, math.floor(now.stop * 10 + 0.5))
+            if name == "wrong" then
+                local _, why = pcall(function() world.find("Box"):set_camera({ fov = 3 }) end)
+                print(string.match(tostring(why), "`Box`[^\n]*"))
+            end
+        end
+    "#;
+    let assets = write_scripts(&folder, &[("eye", script)]);
+    let body = "world\n  remember\nentity 1 \"Eye\"\n  camera fov 50 focus 6 stop 4 blades 5\n  script eye\n\
+                entity 2 \"Box\"\n  position 0 0 -3\n";
+    let level = folder.level("camera", &pairs(&assets), body);
+    let mut game = start(&level);
+    wait(&mut game, 2);
+    let mut say = |name: &str| {
+        let event = Event {
+            name: name.to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        };
+        game.send_event(None, event);
+        wait(&mut game, 2);
+        let view = game.picture().view;
+        let focus = view
+            .focus
+            .map(|focus| (focus.distance, focus.stop, focus.blades));
+        (view.fov_y.to_degrees().round(), focus)
+    };
+    assert_eq!(say("look"), (50.0, Some((6.0, 4.0, 5))));
+    // No lens is as wide open as that.
+    assert_eq!(say("near"), (30.0, Some((2.0, 0.7, 5))));
+    assert_eq!(say("sharp"), (30.0, None));
+    assert_eq!(say("usual"), (50.0, Some((6.0, 4.0, 5))));
+    say("wrong");
+    assert_eq!(
+        crate::net::printed(&mut game),
+        [
+            "50 6 40",
+            "30 2 7",
+            "30 0 7",
+            "50 6 40",
+            "50 6 40",
+            "`Box` has no camera"
+        ]
+    );
+}
