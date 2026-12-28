@@ -19,7 +19,7 @@ use super::{
     MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PLANTS, Mist,
     Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab, PrefabInstance,
     PrefabNode, Ragdoll, ReverbShape, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
-    Sun, Terrain, Value, Vehicle, Walker, Wheel, WorldSettings,
+    Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -272,6 +272,9 @@ impl Writer {
         }
         if let Some(rides) = &c.rides {
             self.line(&rides.write());
+        }
+        if let Some(water) = &c.water {
+            self.line(&water.write());
         }
         if let Some(sequence) = &c.sequence {
             self.line(&sequence.write());
@@ -1153,6 +1156,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
         "grip" => grip(line, &mut c.grips)?,
         "path" => c.path = Some(Path::read(line)?),
         "rides" => c.rides = Some(Rides::read(line)?),
+        "water" => c.water = Some(Water::read(line)?),
         "sequence" => c.sequence = Some(Sequence::read(line)?),
         "spawn" => c.spawn = Some(line.name("a spawn group")?),
         "mind" => c.mind = Some(line.name("a mind asset")?),

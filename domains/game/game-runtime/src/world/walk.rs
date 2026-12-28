@@ -9,6 +9,7 @@
 
 mod ground;
 mod preview;
+mod water;
 mod wide;
 
 pub use preview::NavPreview;
@@ -275,6 +276,7 @@ pub(super) struct Walk {
     things: BTreeMap<EntityId, Thing>,
     /// Kinematic things that moved and have not rested long enough.
     settling: BTreeSet<EntityId>,
+    flooded: water::Flooded,
     /// What came apart, with its parts that are in the surfaces.
     broken: BTreeMap<EntityId, Vec<(u64, usize)>>,
     /// Side of a part of the level, for one that is loaded in parts.
@@ -553,6 +555,7 @@ impl Walk {
 impl World {
     /// The surfaces of the level, once everything that is there from the start is in the world.
     pub(super) fn walk_begin(&mut self) -> Result<(), String> {
+        self.walk_flood(true);
         let Surfaces::Collecting(mut changes) = std::mem::take(&mut self.walk.surfaces) else {
             return Ok(());
         };
@@ -721,6 +724,7 @@ impl World {
         if self.walk.off() {
             return;
         }
+        self.walk_flood(false);
         let moved: Vec<(EntityId, Transform)> = self
             .entities
             .moved()

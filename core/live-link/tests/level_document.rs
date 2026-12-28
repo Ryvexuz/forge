@@ -1284,6 +1284,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             ..Path::default()
         }),
         rides: Some(Rides::new(1, 3.0)),
+        water: Some(Water::new(WaterKind::River { bed: None })),
         spawn: Some("player".into()),
         mind: Some("guard.bsmind".into()),
         senses: Some(Senses::default()),

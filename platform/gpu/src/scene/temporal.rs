@@ -110,7 +110,7 @@ impl Turns {
         use wgpu::TextureUsages as Usage;
         self.solid.get_or_insert_with(|| {
             let made = device.create_texture(&wgpu::TextureDescriptor {
-                usage: Usage::COPY_DST | Usage::TEXTURE_BINDING,
+                usage: Usage::COPY_DST | Usage::TEXTURE_BINDING | Usage::RENDER_ATTACHMENT,
                 ..texture("solid scene", extent(width, height, 1), light, 1)
             });
             let view = made.create_view(&Default::default());

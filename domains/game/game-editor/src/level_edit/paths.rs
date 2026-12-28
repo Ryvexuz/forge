@@ -4,14 +4,14 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError};
 
-use foundation::transform::{DTransform, Transform};
+use foundation::transform::DTransform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{PathInLevel, ShownPaths};
 use live_link::curve::Way;
-use live_link::groundwork::Groundwork;
+use live_link::groundwork::{GroundPath, Groundwork};
 use live_link::level_document::{
     Bend, ComponentKind, Components, Entity, Lies, Path, PathPoint, Rides, Road, RoadSurface,
-    Terrain,
+    Terrain, Water, WaterKind,
 };
 
 use super::{EditError, LevelEditor, refused};
@@ -21,6 +21,8 @@ const LONGEST: f64 = 2.0;
 const OFF: f64 = 0.02;
 /// Metres at the sides of a new road in which the ground goes back to its own height.
 const FADE: f32 = 4.0;
+/// Metres from side to side of a new river.
+const RIVER: f32 = 6.0;
 /// How dark a new road is.
 const ASPHALT: [f32; 3] = [0.09, 0.09, 0.1];
 
@@ -31,6 +33,8 @@ pub enum NewPath {
     Plain,
     /// One with a road on it.
     Road,
+    /// One that water flows along.
+    River,
 }
 
 /// The ground as the paths of the level leave it, until something changes.
@@ -162,9 +166,20 @@ impl LevelEditor {
         let name = match kind {
             NewPath::Plain => "Path",
             NewPath::Road => "Road",
+            NewPath::River => "River",
         };
+        let water = (kind == NewPath::River).then(|| {
+            // Without ground there is nothing to dig in.
+            let bed = self.level().terrain.is_some().then_some(FADE);
+            path.width = RIVER;
+            Water {
+                flow: [1.0, 0.0],
+                ..Water::new(WaterKind::River { bed })
+            }
+        });
         let parts = Components {
             path: Some(path),
+            water,
             ..Components::default()
         };
         let mut entity = Entity::new(name, parts);
@@ -358,11 +373,16 @@ impl LevelEditor {
     // --- What shows --------------------------------------------------------
 
     /// The roads of the level where they are.
-    fn roads(&self) -> Vec<(&Path, Transform)> {
+    fn roads(&self) -> Vec<GroundPath<'_>> {
         let paths = self.objects().filter_map(|id| Some((id, self.path(id)?)));
         paths
-            .filter(|(_, path)| path.road.is_some())
-            .map(|(id, path)| (path, self.stands(id)))
+            .map(|(id, path)| (id, path, self.water(id).filter(|water| water.is_river())))
+            .filter(|(_, path, water)| path.road.is_some() || water.is_some())
+            .map(|(id, path, water)| GroundPath {
+                path,
+                water,
+                place: self.stands(id),
+            })
             .collect()
     }
 
@@ -447,7 +467,8 @@ impl LevelEditor {
             return Vec::new();
         };
         let spots = way.spots(0.0, way.length(), LONGEST, OFF);
-        let sided = self.path(id).is_some_and(|path| path.road.is_some());
+        let road = self.path(id).is_some_and(|path| path.road.is_some());
+        let sided = road || self.water(id).is_some_and(Water::is_river);
         let sides: &[f64] = if sided { &[-0.5, 0.0, 0.5] } else { &[0.0] };
         let mut lines = Vec::new();
         for side in sides {

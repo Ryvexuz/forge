@@ -1203,6 +1203,8 @@ pub struct Frame<'a> {
     /// layer unless it says otherwise.
     pub ground_takes: u8,
     pub tracks: &'a [super::Track<'a>],
+    /// What is transparent is drawn over it, also where it is below the surface.
+    pub waters: &'a [super::Water],
     /// Premultiplied BGRA8 pixels in display space at the target's size, drawn over the scene.
     pub overlay: Option<&'a [u8]>,
     /// Marks for editors, drawn over all of the above at the full size of the target.
@@ -1236,6 +1238,7 @@ impl Frame<'_> {
             decals: &[],
             ground_takes: 1,
             tracks: &[],
+            waters: &[],
             overlay: None,
             grid: None,
             lines: &[],
