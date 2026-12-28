@@ -56,6 +56,7 @@ mod path;
 mod query;
 mod regions;
 mod save;
+mod survey;
 mod tile;
 mod types;
 
@@ -64,5 +65,6 @@ pub use kept::TileStore;
 pub use mesh::{BuildReport, BuiltTile, NavMesh, Sorted, Sorter, TileJob};
 pub use path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 pub use query::PathQuery;
+pub use survey::{Survey, Surveyor, Way};
 pub use tile::PolyRef;
 pub use types::*;

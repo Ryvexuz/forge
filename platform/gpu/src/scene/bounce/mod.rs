@@ -50,11 +50,13 @@ const STEADY: u16 = 250;
 /// How much of what they knew probes keep when the light on them changes, when something near them
 /// moves, and when either changes only a little.
 const FEW: u16 = 1;
-const SOME: u16 = 12;
-const MOST: u16 = 40;
+const SOME: u16 = 6;
+const MOST: u16 = 22;
 /// From so many rounds on a probe hardly changes. All of those together get at most a quarter of the turns,
 /// and with those next to things that move, which have [`SOME`] rounds again and again, half of them.
-const CALM: u16 = 32;
+const CALM: u16 = 18;
+/// How many times as often a probe has a turn when the eye sees what is around it.
+const SEEN: u64 = 4;
 const NOWHERE: [i32; 3] = [i32::MIN; 3];
 
 /// As in rays.wgsl.
@@ -96,6 +98,8 @@ pub(super) struct Placed<'a> {
 /// All that decides how light goes around.
 pub(super) struct Setting<'a> {
     pub eye: Vec3,
+    /// Whether any of a ball is in the picture.
+    pub seen: &'a dyn Fn(Vec3, f32) -> bool,
     pub environment: &'a Environment,
     pub lights: &'a [PointLight],
     /// Those that stand for what glows.
@@ -127,6 +131,8 @@ struct Known {
     rounds: u16,
     /// Whether things that move keep it from being calm.
     restless: bool,
+    /// Whether what it knew is wrong by now.
+    haste: bool,
     /// The frame of that.
     last: u64,
 }
@@ -135,6 +141,7 @@ const UNKNOWN: Known = Known {
     cell: NOWHERE,
     rounds: 0,
     restless: false,
+    haste: false,
     last: 0,
 };
 
@@ -143,6 +150,7 @@ type Marks = [[u16; (CELLS[1] * CELLS[2]) as usize]; GRIDS];
 
 /// The probes, and which of them are worth a turn.
 struct Grids {
+    eye: Vec3,
     lowest: [[i32; 3]; GRIDS],
     known: Vec<Known>,
     marks: Marks,
@@ -157,17 +165,24 @@ fn slot(grid: usize, cell: [i32; 3]) -> usize {
 }
 
 /// How much what a probe finds counts against what it knows after so many rounds. At first it
-/// forgets soon, as what it learned came from others that knew little themselves.
-fn weight(rounds: u16) -> f32 {
-    if rounds == 0 {
-        return 1.0;
+/// forgets soon, as what it learned came from others that knew little themselves, but not much sooner than it must:
+/// what is left of a few rounds shows as blotches. In `haste` it does, as light that has gone out leaves a trace.
+fn weight(rounds: u16, haste: bool) -> f32 {
+    let rounds = match rounds {
+        0 => return 1.0,
+        _ => f32::from(rounds),
+    };
+    if haste {
+        (5.0 / (rounds + 1.0)).min(0.5)
+    } else {
+        (3.0 / (rounds + 2.0)).min(0.5)
     }
-    (5.0 / (f32::from(rounds) + 1.0)).min(0.5)
 }
 
 impl Grids {
     fn new() -> Self {
         Self {
+            eye: [0.0; 3],
             lowest: [[0; 3]; GRIDS],
             known: vec![UNKNOWN; PROBES * GRIDS],
             marks: [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS],
@@ -179,6 +194,7 @@ impl Grids {
     /// Puts the grids around the eye and forgets what is near what.
     fn follow(&mut self, eye: Vec3) {
         self.frame += 1;
+        self.eye = eye;
         self.outlooks.follow(eye);
         for (lowest, spacing) in self.lowest.iter_mut().zip(SPACING) {
             *lowest = std::array::from_fn(|k| {
@@ -245,6 +261,7 @@ impl Grids {
                     let cell = [lowest[0] + x, lowest[1] + y, lowest[2] + z];
                     let known = &mut self.known[slot(grid, cell)];
                     known.restless |= rounds == SOME && known.rounds >= SOME;
+                    known.haste |= rounds <= FEW;
                     known.rounds = known.rounds.min(rounds);
                 }
             }
@@ -254,14 +271,15 @@ impl Grids {
     fn unsettle_all(&mut self, rounds: u16) {
         self.outlooks.unsettle_all(rounds);
         for known in &mut self.known {
+            known.haste |= rounds <= FEW;
             known.rounds = known.rounds.min(rounds);
         }
     }
 
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
-    /// as enough probes have much to learn.
-    fn turns(&mut self, most: usize) -> (Vec<Turn>, usize) {
+    /// as enough probes have much to learn. `seen` says whether the eye sees any of a ball.
+    fn turns(&mut self, most: usize, seen: &dyn Fn(Vec3, f32) -> bool) -> (Vec<Turn>, usize) {
         // Those that learn, those that something keeps from being calm, and those that are.
         let mut wanted: [Vec<(u64, u32, [i32; 3])>; 3] = Default::default();
         let mut stale: Vec<(usize, [i32; 3])> = Vec::new();
@@ -282,6 +300,8 @@ impl Grids {
                                 u64::MAX - grid as u64
                             } else if known.rounds < STEADY {
                                 let hurry = if known.rounds < 8 { 4 } else { 1 };
+                                let at = cell.map(|v| (v as f32 + 0.5) * SPACING[grid]);
+                                let hurry = hurry * if seen(at, SPACING[grid]) { SEEN } else { 1 };
                                 (self.frame - known.last) * [4, 2, 1][grid] * hurry
                             } else {
                                 0
@@ -325,19 +345,20 @@ impl Grids {
             let at = slot(grid as usize, cell);
             let known = &mut self.known[at];
             if known.cell != cell {
-                known.rounds = 0;
+                (known.rounds, known.haste) = (0, false);
             }
             let seed = (self.frame as u32).wrapping_mul(0x9e37_79b1) ^ (at as u32) << 8;
             turns.push(Turn {
                 cell,
                 grid: grid as i32,
-                weight: weight(known.rounds),
+                weight: weight(known.rounds, known.haste),
                 seed,
                 pad: [0; 2],
             });
             *known = Known {
                 cell,
                 restless: known.restless && (SOME..CALM).contains(&known.rounds),
+                haste: known.haste && known.rounds < 2 * CALM,
                 rounds: known.rounds.saturating_add(1),
                 last: self.frame,
             };
@@ -438,6 +459,13 @@ fn sized([low, high]: Span) -> Vec3 {
 fn neighbourhood(span: Span) -> Span {
     let grow = sized(span).into_iter().fold(3.0, f32::max).min(30.0);
     [span[0].map(|v| v - grow), span[1].map(|v| v + grow)]
+}
+
+/// Whether it is so small and so far away that one cannot tell from the light around it.
+fn is_faint(span: Span, eye: Vec3) -> bool {
+    let size = sized(span).into_iter().fold(0.0, f32::max);
+    let gaps = (0..3).map(|k| (span[0][k] - eye[k]).max(eye[k] - span[1][k]).max(0.0));
+    size < 2.5 && gaps.map(|gap| gap * gap).sum::<f32>() > 8.0 * 8.0
 }
 
 fn reach_of(light: &PointLight) -> Span {
@@ -568,7 +596,13 @@ impl Before {
             let gone = self.things.iter().filter(|(name, _)| !new.contains(name));
             let came = things.iter().filter(|(name, _)| !old.contains(name));
             for (_, span) in gone.chain(came) {
-                grids.unsettle(neighbourhood(*span), SOME);
+                // Plants come and go at the end of where they count, and that is little to those next to them.
+                let rounds = if is_faint(*span, grids.eye) {
+                    MOST
+                } else {
+                    SOME
+                };
+                grids.unsettle(neighbourhood(*span), rounds);
             }
             self.things = things;
         }
@@ -1090,6 +1124,7 @@ impl Works {
         }
         let Setting {
             eye,
+            seen,
             environment,
             lights,
             glows,
@@ -1194,7 +1229,7 @@ impl Works {
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
-        let (turns, sending) = grids.turns(most);
+        let (turns, sending) = grids.turns(most, seen);
         self.now = [sending as u32, turns.len() as u32];
 
         let device = &ctx.device;
@@ -1398,7 +1433,7 @@ mod tests {
             .map(|_| {
                 grids.follow(eye);
                 grids.mark(ROOM);
-                grids.turns(100)
+                grids.turns(100, &|_, _| true)
             })
             .collect()
     }
@@ -1426,7 +1461,7 @@ mod tests {
         assert_eq!(turns, count * usize::from(STEADY));
         // They learn at full speed, and once all know most of it few have a turn.
         let learns =
-            |(turns, _): &(Vec<Turn>, usize)| turns.iter().any(|t| t.weight > weight(CALM));
+            |(turns, _): &(Vec<Turn>, usize)| turns.iter().any(|t| t.weight > weight(CALM, false));
         let busy = frames.iter().rposition(learns).unwrap() + 1;
         assert!(busy * 100 < count * usize::from(CALM) * 3 / 2, "{busy}");
         assert!(
@@ -1439,7 +1474,7 @@ mod tests {
         // A lamp at one end makes those around it learn again.
         grids.unsettle([[1.0, 0.0, 1.0], [3.0, 3.0, 3.0]], FEW);
         let again = &settled(&mut grids, [0.0, 1.5, 0.0], 1)[0];
-        assert!(!again.0.is_empty() && again.0.iter().all(|t| t.weight == weight(FEW)));
+        assert!(!again.0.is_empty() && again.0.iter().all(|t| t.weight == weight(FEW, true)));
         assert!(again.0.iter().all(|t| t.cell[0] >= 0));
 
         // Something that moves all the time does not keep all turns busy, and all near it still have theirs.
@@ -1647,6 +1682,25 @@ mod tests {
     }
 
     #[test]
+    fn what_is_in_the_picture_is_known_first() {
+        let mut grids = Grids::new();
+        for _ in 0..60 {
+            grids.follow([0.0, 1.5, 0.0]);
+            grids.mark([[-9.0, 0.0, -9.0], [9.0, 3.0, 9.0]]);
+            grids.turns(100, &|at, _| at[0] > 0.0);
+        }
+        let rounds = |ahead: bool| {
+            let known = grids.known[..PROBES].iter();
+            let known = known.filter(|k| k.cell != NOWHERE && (k.cell[0] >= 0) == ahead);
+            let known: Vec<u16> = known.map(|k| k.rounds).collect();
+            f32::from(known.iter().sum::<u16>()) / known.len() as f32
+        };
+        let (ahead, behind) = (rounds(true), rounds(false));
+        // The others still have their share.
+        assert!(ahead > 2.0 * behind && behind > 1.0, "{ahead} and {behind}");
+    }
+
+    #[test]
     fn a_step_keeps_most_probes_and_a_jump_forgets_them() {
         let mut grids = Grids::new();
         settled(&mut grids, [0.0, 1.5, 0.0], 100);
@@ -1723,9 +1777,12 @@ mod tests {
 
     #[test]
     fn a_probe_that_knows_more_changes_less() {
-        let all: Vec<f32> = (0..STEADY).map(weight).collect();
-        assert_eq!(all[0], 1.0);
-        assert!(all.windows(2).all(|w| w[1] <= w[0]));
-        assert!(all[9] == 0.5 && all[STEADY as usize - 1] < 0.025);
+        for (haste, half) in [(false, 4), (true, 9)] {
+            let all: Vec<f32> = (0..STEADY).map(|n| weight(n, haste)).collect();
+            assert_eq!(all[0], 1.0);
+            assert!(all.windows(2).all(|w| w[1] <= w[0]));
+            assert!(all[half] == 0.5 && all[half + 1] < 0.5);
+            assert!(all[STEADY as usize - 1] < 0.025);
+        }
     }
 }

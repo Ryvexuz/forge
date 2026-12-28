@@ -1777,6 +1777,7 @@ impl SceneRenderer {
             let some = |all: u32| (f64::from(all) * part).ceil() as u32;
             let setting = bounce::Setting {
                 eye: view.eye,
+                seen: &|center, radius| view.sees(center, radius),
                 environment: &frame.environment,
                 lights: frame.lights,
                 glows: &all,

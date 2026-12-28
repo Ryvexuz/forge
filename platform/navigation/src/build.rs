@@ -5,8 +5,8 @@
 use foundation::vec::Vec3;
 use glam::{Vec2 as GVec2, Vec3 as GVec3, Vec3A};
 use rerecast::{
-    Aabb3d, AreaType, BuildContoursFlags, ConvexVolume, DetailNavmesh, Heightfield,
-    HeightfieldBuilder, PolygonNavmesh,
+    Aabb3d, AreaType, BuildContoursFlags, CompactHeightfield, ConvexVolume, DetailNavmesh,
+    Heightfield, HeightfieldBuilder, PolygonNavmesh,
 };
 
 use crate::erode::erode;
@@ -34,12 +34,15 @@ pub(crate) struct Grid {
     pub agent_radius: f32,
     pub height: u16,
     pub climb: u16,
+    /// How far apart in height the neighbours of a voxel can be before it is a ledge.
+    pub ledge: u16,
     pub min_slope_normal: f32,
 }
 
 impl Grid {
     pub(crate) fn new(shape: &AgentShape, settings: &BuildSettings) -> Self {
         let radius = (shape.radius / settings.cell_size - 1.0e-3).ceil().max(0.0) as u16;
+        let climb = (shape.max_climb / settings.cell_height + 1.0e-3).floor() as u16;
         Self {
             cell: settings.cell_size,
             cell_height: settings.cell_height,
@@ -47,7 +50,8 @@ impl Grid {
             border: radius + 3,
             agent_radius: shape.radius,
             height: ((shape.height / settings.cell_height - 1.0e-3).ceil() as u16).max(3),
-            climb: (shape.max_climb / settings.cell_height + 1.0e-3).floor() as u16,
+            climb,
+            ledge: climb,
             min_slope_normal: libm::cosf(shape.max_slope),
         }
     }
@@ -62,13 +66,16 @@ impl Grid {
     }
 }
 
-pub(crate) fn build_tile(
-    coord: (i32, i32),
+/// The open voxels over a square of `width` columns a side whose low corner is at `corner`,
+/// with everything marked in which an agent cannot stand. `None` where there is nothing to
+/// stand on.
+pub(crate) fn voxels(
+    corner: (f32, f32),
+    width: u16,
     grid: &Grid,
-    settings: &BuildSettings,
     triangles: &[Triangle],
     volumes: &[&Volume],
-) -> Result<TileData, String> {
+) -> Result<Option<CompactHeightfield>, String> {
     let (cell, cell_height) = (grid.cell, grid.cell_height);
     let mut low = f32::MAX;
     let mut high = f32::MIN;
@@ -79,7 +86,7 @@ pub(crate) fn build_tile(
         }
     }
     if low > high {
-        return Ok(TileData::default());
+        return Ok(None);
     }
     // Voxel floors sit half a voxel off the multiples of their height, so that
     // ground at a round height always lands in the same voxel.
@@ -89,10 +96,7 @@ pub(crate) fn build_tile(
         return Err("the geometry over one tile is too tall for the voxel height".into());
     }
 
-    let origin_x = coord.0 as f32 * grid.tile_size();
-    let origin_z = coord.1 as f32 * grid.tile_size();
-    let width = grid.tile_cells + 2 * grid.border;
-    let min = GVec3::new(origin_x - grid.margin(), bottom, origin_z - grid.margin());
+    let min = GVec3::new(corner.0, bottom, corner.1);
     let max = GVec3::new(
         min.x + f32::from(width) * cell,
         top,
@@ -124,15 +128,15 @@ pub(crate) fn build_tile(
             .map_err(|error| error.to_string())?;
     }
 
-    fill_solids(&mut heights, grid, min, triangles)?;
+    fill_solids(&mut heights, grid, width, min, triangles)?;
     heights.filter_low_hanging_walkable_obstacles(grid.climb);
-    heights.filter_ledge_spans(grid.height, grid.climb);
+    heights.filter_ledge_spans(grid.height, grid.ledge);
     heights.filter_walkable_low_height_spans(grid.height);
     let mut open = heights
         .into_compact(grid.height, grid.climb)
         .map_err(|error| error.to_string())?;
     if open.spans.is_empty() {
-        return Ok(TileData::default());
+        return Ok(None);
     }
 
     let convex = |volume: &Volume, area: AreaType| ConvexVolume {
@@ -160,6 +164,24 @@ pub(crate) fn build_tile(
             open.mark_convex_poly_area(&convex(volume, AreaType(area + 1)));
         }
     }
+    Ok(Some(open))
+}
+
+pub(crate) fn build_tile(
+    coord: (i32, i32),
+    grid: &Grid,
+    settings: &BuildSettings,
+    triangles: &[Triangle],
+    volumes: &[&Volume],
+) -> Result<TileData, String> {
+    let cell = grid.cell;
+    let origin_x = coord.0 as f32 * grid.tile_size();
+    let origin_z = coord.1 as f32 * grid.tile_size();
+    let corner = (origin_x - grid.margin(), origin_z - grid.margin());
+    let width = grid.tile_cells + 2 * grid.border;
+    let Some(mut open) = voxels(corner, width, grid, triangles, volumes)? else {
+        return Ok(TileData::default());
+    };
 
     open.build_distance_field();
     open.build_regions(
@@ -202,11 +224,12 @@ pub(crate) fn build_tile(
 fn fill_solids(
     heights: &mut Heightfield,
     grid: &Grid,
+    width: u16,
     min: GVec3,
     triangles: &[Triangle],
 ) -> Result<(), String> {
     let cell = grid.cell;
-    let last = usize::from(grid.tile_cells + 2 * grid.border) - 1;
+    let last = usize::from(width) - 1;
     let column = |at: f32, from: f32| (((at - from) / cell).floor().max(0.0) as usize).min(last);
     let middle = |column: usize, from: f32| from + (column as f32 + 0.5) * cell;
     let mut covered = Vec::new();
