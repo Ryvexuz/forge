@@ -28,6 +28,9 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 - Copies of plants and stones (`Stand`) take them too, each by its own distance and size. Plants also have [versions with
   fewer leaves](../../domains/game/game-runtime/docs/STREAMING.md#what-grows-on-it) (`Model::lighter`): needles and leaves
   are small pieces beside each other, which cannot be joined into larger ones without changing the plant.
+- What leaves cost is the pixels their cards cover, painted or not. Below the firs of `examples/wood` the depth of
+  all takes 17 ms at 1920 × 1080 on a Radeon 740M: 3.5 for the vertices, 13 for pixels of which the pines leave 72 %
+  empty. A simpler shader saves one, and sorting the cards of a tree nothing.
 
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
