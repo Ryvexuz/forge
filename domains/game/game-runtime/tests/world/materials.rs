@@ -227,7 +227,9 @@ fn saved_games_have_what_things_wear() {
     }
     game.save().unwrap();
     drop(game);
-    let game = play();
+    let mut game = play();
+    // The amount takes a second to get there.
+    wait(&mut game, 60);
     let values: &[(&str, &[f32])] = &[("amount", &[0.0]), ("paint", &[1.0, 0.0, 0.0, 1.0])];
     let both = [with(None, "green", values), with(Some(1), "deep", values)];
     assert_eq!(worn(&game), both);

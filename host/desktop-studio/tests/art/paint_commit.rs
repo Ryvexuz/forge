@@ -1,3 +1,5 @@
+use crate::workspace_bin;
+
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -557,6 +559,7 @@ fn package_export_flushes_pending_paint() {
     assert!(app.workspace.interactive.paint.has_pending_commit());
     let expected = app.workspace.interactive.paint.pixels.clone();
 
+    workspace_bin::build("game-runtime", "broadsword-game");
     let summary = app.export_portable_game_package(&pkg_dir, None).unwrap();
     assert!(!summary.is_empty());
     assert!(!app.workspace.interactive.paint.has_pending_commit());

@@ -17,14 +17,14 @@ const SIGN: &str = r#"{ "format": "decal", "version": 1, "size": [2, 1], "grid":
 const RUBBER: &str = r#"{
   "format": "decal", "version": 1, "size": [0.2, 1], "seconds": 1, "fade": 1, "repeat": 0.5
 }"#;
-const FILES: [(&str, &str); 4] = [
+pub const FILES: [(&str, &str); 4] = [
     ("hole", "decals/hole.bsdecal"),
     ("sign", "decals/sign.bsdecal"),
     ("rubber", "decals/rubber.bsdecal"),
     ("hole_picture", "textures/hole.png"),
 ];
 
-fn files(folder: &Folder) {
+pub fn files(folder: &Folder) {
     folder.write(FILES[0].1, HOLE.as_bytes());
     folder.write(FILES[1].1, SIGN.as_bytes());
     folder.write(FILES[2].1, RUBBER.as_bytes());

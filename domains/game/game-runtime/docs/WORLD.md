@@ -188,8 +188,8 @@ end
   [a pushed character](../../../../platform/game-script/README.md#keeping-the-balance) is a pendulum on its feet, which tells where
   a foot has to go for it to stop (the capture point), and legs are bent to get there. Physics still moves the character.
   With several players the server decides who falls, and each computer works out the steps by itself from where the
-  character is. Somebody who stumbles when a game is saved stands when it is loaded. `entity:flinch()` alone needs no bodies. Every limb
-  has a spring about its joint, on top of the clips and graphs. A blow is over in about a second, and no saved game has it.
+  character is. Somebody who stumbles when a game is saved goes on with that. `entity:flinch()` alone needs no bodies. Every limb
+  has a spring about its joint, on top of the clips and graphs. A blow is over in about a second.
 - [Heads look at things and hands hold on to them](../../../../platform/game-script/README.md#looking-aiming-and-holding-on)
   on top of all that. In each step a figure looks where its targets are after everything has moved, first for what aims,
   then for hands. A hand is put in place after feet and hips are, so it stays on a rail while its owner climbs a stair.
@@ -396,6 +396,13 @@ game runs. Levels do not list them, so players of one game can have different la
 old one in one go. A damaged file, or one from another version, is refused with its path and left as
 it is.
 
+A level with `remember` goes on where it was: what moves, colours on their way to other ones, marks and
+how far they have faded, animation graphs with the states that they are in and the marks that their clips
+end at, how far a clip has come, blows that somebody has not got over and those who are about to lose
+their balance. States that were fading into each other are over that at once. A saved game does not have
+sounds, particles, tracks, the way grass was trodden, or hair and cloth, which begin at rest.
+Waves begin anew with the time of the level.
+
 ## Drawing and sound
 
 `Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
@@ -412,8 +419,8 @@ heard. A tag that a script gives or takes away goes the same way.
 
 Tint and glow are of the whole model or of one material by its name in the glTF file. The material has
 both: the tints are multiplied and the glows added. A colour with `seconds` is sent once, with where it
-comes from and the step in which it began, and each computer works out the rest. A saved game has the
-colour that it goes to.
+comes from and the step in which it began, and each computer works out the rest. A saved game goes on
+with that.
 
 A glow is light in the unit of the sky and the lamps. The exposure does not follow the hour, so a glow
 that is loud at night is hardly seen by day, but too much of it turns pale at any hour. These
@@ -499,7 +506,7 @@ when a crate falls over. Of every kind there are as many as its file allows, the
 As with effects, a mark that server code makes shows for everybody, also for those who come later and
 for things that come back into sight. Whoever steers sees a mark from `control` at once. Tracks belong
 to one computer: scripts draw them in `frame_update` from what `entity:wheels()` or the feet of a figure
-say. Marks and tracks are not in saved games.
+say. Marks are in saved games of a level with `remember`, tracks are not.
 
 ## Menus and displays
 

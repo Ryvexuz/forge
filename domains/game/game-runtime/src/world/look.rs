@@ -171,15 +171,6 @@ const CHANNELS: [&str; 8] = [
 const SECONDS: usize = 6;
 const SINCE: usize = 7;
 
-/// Whether a name with [`LOOK`] says how a colour gets to where it goes. Nothing keeps that.
-pub(super) fn is_on_the_way(name: &str) -> bool {
-    let Some(look) = name.strip_prefix(LOOK) else {
-        return false;
-    };
-    let color = channel_of(look).is_some_and(|(_, channel, _)| channel >= 3);
-    color || value_of(look).is_some_and(|(channel, ..)| channel >= DYE_FROM)
-}
-
 /// Tint or glow, the place in [`CHANNELS`], and the material or nothing.
 fn channel_of(name: &str) -> Option<(usize, usize, &str)> {
     let (name, material) = name.split_once(':').unwrap_or((name, ""));
@@ -217,20 +208,29 @@ impl Coat {
         std::array::from_fn(|i| self.0[i].map(|value| value as f32))
     }
 
-    /// `clock` is in steps.
+    /// The part of the way that it has come, unless it is there. `clock` is in steps.
+    fn way(&self, clock: f64) -> Option<f32> {
+        part_of(self.0[SINCE], self.seconds(), clock)
+    }
+
     fn now(&self, usual: [f32; 3], clock: f64) -> [f32; 3] {
         let goal = self.goal();
         let goal: [f32; 3] = std::array::from_fn(|i| goal[i].unwrap_or(usual[i]));
-        let passed = (clock - self.0[SINCE].unwrap_or(f64::MIN)) * STEP;
-        if self.seconds() <= 0.0 || passed >= self.seconds() {
+        let Some(part) = self.way(clock) else {
             return goal;
-        }
-        let part = (passed / self.seconds()).max(0.0) as f32;
+        };
         std::array::from_fn(|i| {
             let from = self.0[3 + i].map_or(usual[i], |value| value as f32);
             from + (goal[i] - from) * part
         })
     }
+}
+
+/// How far something has come that began at a step and takes some seconds, from 0 to 1. `None` once
+/// it is over.
+fn part_of(since: Option<f64>, seconds: f64, clock: f64) -> Option<f32> {
+    let passed = (clock - since.unwrap_or(f64::MIN)) * STEP;
+    (seconds > 0.0 && passed < seconds).then(|| (passed / seconds).max(0.0) as f32)
 }
 
 /// Names of values are `value `, the place in [`Dye`], a space, the parameter, a colon and the
@@ -253,20 +253,21 @@ impl Dye {
         self.0[DYE_SECONDS].unwrap_or(0.0)
     }
 
-    /// `clock` is in steps. Nothing if it is as usual.
+    /// See [`Coat::way`].
+    fn way(&self, clock: f64) -> Option<f32> {
+        part_of(self.0[DYE_SINCE], self.seconds(), clock)
+    }
+
+    /// Nothing if it is as usual.
     fn now(&self, usual: [f32; 4], clock: f64) -> Option<[f32; 4]> {
         let of = |first: usize| -> [f32; 4] {
             std::array::from_fn(|i| self.0[first + i].map_or(usual[i], |value| value as f32))
         };
         let goal = of(0);
-        let passed = (clock - self.0[DYE_SINCE].unwrap_or(f64::MIN)) * STEP;
-        if self.seconds() <= 0.0 || passed >= self.seconds() {
-            return self.0[..DYE_FROM]
-                .iter()
-                .any(Option::is_some)
-                .then_some(goal);
-        }
-        let part = (passed / self.seconds()).max(0.0) as f32;
+        let Some(part) = self.way(clock) else {
+            let given = self.0[..DYE_FROM].iter().any(Option::is_some);
+            return given.then_some(goal);
+        };
         let from = of(DYE_FROM);
         Some(std::array::from_fn(|i| {
             from[i] + (goal[i] - from[i]) * part
@@ -425,6 +426,12 @@ impl Looks {
         coat.copied().unwrap_or_default()
     }
 
+    fn dye(&self, entity: EntityId, part: &str, parameter: &str) -> Dye {
+        let dyes = self.dyes.get(&entity);
+        let dye = dyes.and_then(|dyes| dyes.get(&(part.to_owned(), parameter.to_owned())));
+        dye.copied().unwrap_or_default()
+    }
+
     pub fn is_hidden(&self, entity: EntityId) -> bool {
         self.get(entity).is_some_and(|worn| !worn.is_on(VISIBLE))
     }
@@ -442,6 +449,48 @@ impl World {
     pub(super) fn camera_now(&self, entity: EntityId, camera: &Camera) -> Camera {
         let worn = self.looks.get(entity);
         worn.map_or(*camera, |worn| worn.camera(camera))
+    }
+
+    /// A value of an entity for later, with a name that may begin with [`LOOK`]. How a colour gets
+    /// to where it goes only counts until it is there, and the step in which it began is said as
+    /// how many have passed since.
+    pub(super) fn kept_look(
+        &self,
+        entity: EntityId,
+        name: &str,
+        value: GraphValue,
+    ) -> Option<GraphValue> {
+        let Some((goes_on, began)) = self.on_the_way(entity, name) else {
+            return Some(value);
+        };
+        goes_on.then_some(match value {
+            GraphValue::Number(at) if began => GraphValue::Number(self.look_clock() - at),
+            value => value,
+        })
+    }
+
+    /// What [`Self::kept_look`] said, for an entity that is back.
+    pub(super) fn look_again(&self, entity: EntityId, name: &str, value: GraphValue) -> GraphValue {
+        match (self.on_the_way(entity, name), value) {
+            (Some((_, true)), GraphValue::Number(passed)) => {
+                GraphValue::Number(self.look_clock() - passed)
+            }
+            (_, value) => value,
+        }
+    }
+
+    /// For a name that says how a colour gets to where it goes: whether it is not there yet, and
+    /// whether this is the step in which it began.
+    fn on_the_way(&self, entity: EntityId, name: &str) -> Option<(bool, bool)> {
+        let look = name.strip_prefix(LOOK)?;
+        let clock = self.look_clock();
+        if let Some((what, channel, material)) = channel_of(look) {
+            let coat = self.looks.coat(entity, what, material);
+            return (channel >= 3).then(|| (coat.way(clock).is_some(), channel == SINCE));
+        }
+        let (channel, parameter, part) = value_of(look)?;
+        let dye = self.looks.dye(entity, part, parameter);
+        (channel >= DYE_FROM).then(|| (dye.way(clock).is_some(), channel == DYE_SINCE))
     }
 
     /// Factors for the colours of a model, and what it glows with.
@@ -1117,10 +1166,7 @@ impl World {
             }
             None => {}
         }
-        let dyes = self.looks.dyes.get(&entity);
-        let key = (part.to_owned(), parameter.to_owned());
-        let old = dyes.and_then(|dyes| dyes.get(&key)).copied();
-        let old = old.unwrap_or_default();
+        let old = self.looks.dye(entity, part, parameter);
         let name = |channel: usize| format!("{VALUE}{channel} {parameter}:{part}");
         if seconds > 0.0 {
             // Whoever says it in every step does not begin anew each time.

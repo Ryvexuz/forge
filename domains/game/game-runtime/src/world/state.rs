@@ -254,8 +254,7 @@ impl World {
         };
         world.speak(world.spoken.first())?;
         world.screen.enter(&world.level)?;
-        world.recall();
-        let scripts = world.fill()?;
+        let scripts = world.recall_and_fill()?;
         world.walk_begin()?;
         Ok((world, scripts))
     }
@@ -314,9 +313,21 @@ impl World {
         self.change = None;
         self.next_id = FIRST_RUNTIME_ENTITY_ID;
         self.next_local = FIRST_LOCAL_ID;
+        let scripts = self.recall_and_fill()?;
+        self.walk_begin()?;
+        Ok(scripts)
+    }
+
+    /// Makes the level, as the saved game knows it.
+    fn recall_and_fill(&mut self) -> Result<Scripts, String> {
         self.recall();
         let scripts = self.fill()?;
-        self.walk_begin()?;
+        if self.remembers()
+            && let Some(memory) = self.saves.level(&self.level.name)
+        {
+            let marks = memory.marks.clone();
+            self.put_back_marks(&marks);
+        }
         Ok(scripts)
     }
 
@@ -342,8 +353,10 @@ impl World {
                 groups.insert(root, Arc::new(kept));
             }
         }
+        let marks = self.kept_marks();
         let memory = Memory {
             next: self.next_id,
+            marks,
             layers: self.stream.layers.clone(),
             gone: self.stream.gone.clone(),
             felled: self.planted.felled.clone(),

@@ -72,7 +72,7 @@ impl World {
     }
 
     /// The figure that belongs to an entity: its own model, or one that hangs on it.
-    fn doll_of(&self, id: EntityId) -> Result<(EntityId, Arc<Doll>), String> {
+    pub(super) fn doll_of(&self, id: EntityId) -> Result<(EntityId, Arc<Doll>), String> {
         let mut why = "it has no model".to_owned();
         let below = self.entities.subtree(id);
         for id in std::iter::once(id).chain(below.into_iter().filter(|part| *part != id)) {
