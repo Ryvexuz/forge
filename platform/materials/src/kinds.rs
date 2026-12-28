@@ -1247,6 +1247,67 @@ pub fn kind_of(word: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|kind| kind.word == word)
 }
 
+/// Every kind of node in words, for whoever writes a material without the menu.
+pub(crate) fn describe() -> String {
+    use std::fmt::Write as _;
+
+    let count = |width| match width {
+        Width::Any => "any",
+        Width::One => "1",
+        Width::Two => "2",
+        Width::Three => "3",
+        Width::Four => "4",
+    };
+    let mut text = "-- Kinds of nodes. An input has a wire in `in` or a value in `set`, and options are in \
+                    `set` as\n-- well. In brackets: how many numbers it is, and what it is without a \
+                    wire.\n"
+        .to_owned();
+    for kind in KINDS {
+        let _ = write!(
+            text,
+            "--\n-- {}: {}.",
+            kind.word,
+            kind.about.trim_end_matches('.')
+        );
+        for input in kind.inputs {
+            let usual = match input.usual {
+                Usual::Numbers(numbers) => {
+                    let numbers = numbers.iter().map(f32::to_string);
+                    numbers.collect::<Vec<_>>().join(" ")
+                }
+                Usual::Surface(_, name) => name.to_lowercase(),
+                Usual::Nothing => "nothing".to_owned(),
+            };
+            let _ = write!(
+                text,
+                "\n--   in {} ({}; {usual})",
+                input.name,
+                count(input.width)
+            );
+        }
+        for option in kind.options {
+            let choice = match option.choice {
+                Choice::Words(all) => {
+                    let all = all.iter().map(|(word, _)| *word);
+                    all.collect::<Vec<_>>().join(" | ")
+                }
+                Choice::Parameter => "the name of a parameter".to_owned(),
+                Choice::Picture => "the name of a parameter, or a file".to_owned(),
+                Choice::Code => "lines of WGSL".to_owned(),
+                Choice::Names => "names, each with how many numbers it has".to_owned(),
+            };
+            let _ = write!(text, "\n--   option {}: {choice}", option.name);
+        }
+        let outputs = kind.outputs.iter().map(|port| port.name);
+        let outputs = outputs.collect::<Vec<_>>().join(", ");
+        if !outputs.is_empty() {
+            let _ = write!(text, "\n--   gives {outputs}");
+        }
+        text.push('\n');
+    }
+    text
+}
+
 /// The inputs of a node, with those of its own that somebody named.
 pub fn inputs_of(node: &Node) -> Vec<(String, Input)> {
     let Some(kind) = kind_of(&node.kind) else {

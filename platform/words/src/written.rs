@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use foundation::json::JsonValue;
-use foundation::json_form::Form;
+use foundation::json_form::{Form, Types};
 
 use crate::live::{Value, is_live, live, taken_apart};
 use crate::table::check_key;
@@ -41,6 +41,12 @@ impl Form for Words {
             Some(_) => {}
         }
         JsonValue::Object(out)
+    }
+    fn describe(types: &mut Types) -> String {
+        types.alias::<Self>(
+            "What it says, or the key of a text in the files of the languages.",
+            |_| "string | { key: string, values: { [string]: any }? }".to_owned(),
+        )
     }
 }
 

@@ -116,6 +116,22 @@ reflect! {
 
 reflect! {
     #[reflect(version = 1)]
+    pub struct SetHandle {
+        #[reflect(unit = "object", help = THIS)]
+        id: Option<u64>,
+        #[reflect(min = 1.0, help = "The point, which has handles. The first is 1.")]
+        point: u64,
+        #[reflect(default = true, help = "The handle behind the point, and not the one before it.")]
+        after: bool,
+        #[reflect(unit = "m", help = "A place in the level.")]
+        to: [f64; 3],
+        #[reflect(default = true, help = "The other handle turns along, so that there is no corner.")]
+        both: bool
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
     pub struct Close {
         #[reflect(unit = "object", help = THIS)]
         id: Option<u64>,
@@ -266,6 +282,29 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     };
     let help = "Says how a path goes through points.";
     all.add(command(("path.bend", "Bend Path", help), Changes, bend));
+    let set_handle = |desk: &mut D, what: SetHandle| {
+        on_path(desk, what.id, |editor, id| {
+            points(editor, id, Some(vec![what.point]))?;
+            let point = what.point as usize - 1;
+            let bend = editor.path(id).map(|path| path.points[point].bend);
+            if !matches!(bend, Some(Bend::Handles { .. })) {
+                return Err(format!(
+                    "point {} has no handles; `path.bend` gives it some",
+                    what.point
+                ));
+            }
+            let to = DVec3::from_array(what.to);
+            let start = editor.path(id).cloned().unwrap_or_default();
+            let done = editor.set_path_handle(id, (point, what.after), &start, to, what.both, 0);
+            done.map_err(shown)
+        })
+    };
+    let help = "Puts a handle of a point somewhere, which bends the path there.";
+    all.add(command(
+        ("path.set_handle", "Set Path Handle", help),
+        Changes,
+        set_handle,
+    ));
     let close = |desk: &mut D, what: Close| {
         on_path(desk, what.id, |editor, id| {
             editor.close_path(id, what.closed).map_err(shown)

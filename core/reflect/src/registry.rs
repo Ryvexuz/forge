@@ -122,5 +122,6 @@ pub fn zero_value(kind: &Kind) -> Value {
             Some(name) => name.clone(),
             None => String::new(),
         }),
+        Kind::Any => Value::Text("null".to_owned()),
     }
 }

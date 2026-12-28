@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use decal_screen::DecalScreen;
 use effect_screen::EffectScreen;
+use foundation::json::JsonValue;
+use game_editor::commands::contents::content_calls;
 use game_editor::level_edit::Viewport;
 use game_editor::session::Session;
 use game_runtime::world::Game;
@@ -17,10 +19,12 @@ use material_screen::MaterialScreen;
 use menu_screen::{Available, MenuScreen};
 use mind_screen::MindScreen;
 use preview_stage::{Scene, Sheet};
+use reflect::command::Call;
 use script_screen::{ScriptScreen, Scripts, Wish};
 use sequence_screen::{Around, SequenceScreen};
 use sound_screen::{SoundScreen, Sounds};
-use studio_ui::{Icon, TextureId, Ui};
+use studio_ui::document::Contents;
+use studio_ui::{CommandSet, Icon, TextureId, Ui};
 use words::Book;
 use words_screen::{FOLDER, WordsScreen};
 
@@ -152,6 +156,15 @@ impl Editor {
         each!(self, screen => screen.command(id));
     }
 
+    pub fn commands(&self) -> &CommandSet {
+        each!(self, screen => screen.commands())
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        each!(self, screen => screen.contents())
+    }
+
     /// What its small 3D view shows, if it has one.
     fn scene(&self) -> Option<Scene<'_>> {
         match self {
@@ -233,6 +246,46 @@ pub struct Beside {
     pub showing: BTreeSet<String>,
     /// What the minds can name.
     thinking: Thinking,
+    /// Commands that are under way, one inside of the other.
+    under_way: usize,
+    /// The files that those have changed, as they were.
+    changed: BTreeMap<String, Changed>,
+    /// What files said before somebody changed them, while that is written down.
+    noted: Option<Noted>,
+}
+
+struct Changed {
+    /// See [`Contents::back_to`].
+    mark: u64,
+    /// All that one command does to a file is one step.
+    step: u64,
+}
+
+#[derive(Default)]
+struct Noted {
+    before: BTreeMap<String, JsonValue>,
+    /// New files, with their kinds as `file.create` has them.
+    made: Vec<(String, String)>,
+    /// For files that are closed again.
+    calls: Vec<Call>,
+}
+
+impl Noted {
+    /// What the file says while it is not changed yet.
+    fn see(&mut self, path: &str, editor: &mut Editor) {
+        if !self.before.contains_key(path)
+            && let Ok(values) = editor.contents().values()
+        {
+            self.before.insert(path.to_owned(), values);
+        }
+    }
+
+    fn calls(&self, path: &str, editor: &mut Editor) -> Vec<Call> {
+        match (self.before.get(path), editor.contents().values()) {
+            (Some(before), Ok(now)) => content_calls(path, before, &now),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl Beside {
@@ -253,10 +306,104 @@ impl Beside {
 
     pub fn open(&mut self, session: &Session, path: &str) -> Result<(), String> {
         if !self.open.contains_key(path) {
-            let editor = Editor::open(session, path)?;
+            let mut editor = Editor::open(session, path)?;
+            if let Some(noted) = &mut self.noted {
+                noted.see(path, &mut editor);
+            }
             self.open.insert(path.to_owned(), editor);
         }
         Ok(())
+    }
+
+    // --- Commands ----------------------------------------------------------
+
+    /// The contents of a file, which is opened for that.
+    pub fn contents(&mut self, session: &Session, path: &str) -> Result<&mut dyn Contents, String> {
+        self.open(session, path)?;
+        let editor = self.open.get_mut(path).ok_or("the file is closed")?;
+        let contents = editor.contents();
+        contents.follow()?;
+        Ok(contents)
+    }
+
+    /// The same to change them. What has changed is given up if the command fails.
+    pub fn change(&mut self, session: &Session, path: &str) -> Result<(u64, &mut Editor), String> {
+        let contents = self.contents(session, path)?;
+        let mark = contents.mark();
+        let step = match self.changed.get(path) {
+            Some(changed) => changed.step,
+            None => {
+                let step = self.contents(session, path)?.new_step();
+                (self.changed).insert(path.to_owned(), Changed { mark, step });
+                step
+            }
+        };
+        let editor = self.open.get_mut(path).ok_or("the file is closed")?;
+        Ok((step, editor))
+    }
+
+    pub fn begins(&mut self) {
+        self.under_way += 1;
+        if self.under_way == 1 {
+            self.changed.clear();
+        }
+    }
+
+    pub fn ends(&mut self, failed: bool) {
+        self.under_way = self.under_way.saturating_sub(1);
+        if self.under_way > 0 {
+            return;
+        }
+        for (path, changed) in std::mem::take(&mut self.changed) {
+            if failed && let Some(editor) = self.open.get_mut(&path) {
+                editor.contents().back_to(changed.mark);
+            }
+        }
+    }
+
+    /// Whether nothing would notice if files without a panel were closed.
+    pub fn is_idle(&self) -> bool {
+        self.under_way == 0
+    }
+
+    /// Whether no other command has begun before the one that asks.
+    pub fn is_alone(&self) -> bool {
+        self.under_way <= 1
+    }
+
+    pub fn note(&mut self, on: bool) {
+        self.noted = on.then(Noted::default);
+        if let Some(noted) = &mut self.noted {
+            for (path, editor) in &mut self.open {
+                noted.see(path, editor);
+            }
+        }
+    }
+
+    /// A new file, which is of the kind that `file.create` calls so.
+    pub fn made(&mut self, kind: &str, path: &str) {
+        if let Some(noted) = &mut self.noted {
+            noted.made.push((kind.to_owned(), path.to_owned()));
+        }
+    }
+
+    /// The calls for all that has changed in files since [`Self::note`].
+    pub fn noted(&mut self) -> Vec<Call> {
+        let Some(noted) = &self.noted else {
+            return Vec::new();
+        };
+        let made = noted.made.iter().map(|(kind, path)| {
+            let inputs = [
+                ("kind", kind.as_str().into()),
+                ("path", path.as_str().into()),
+            ];
+            Call::new("file.create", inputs)
+        });
+        let mut calls: Vec<Call> = made.chain(noted.calls.iter().cloned()).collect();
+        for (path, editor) in &mut self.open {
+            calls.extend(noted.calls(path, editor));
+        }
+        calls
     }
 
     /// The texts of the game, if they are open.
@@ -295,7 +442,14 @@ impl Beside {
     }
 
     pub fn close(&mut self, path: &str) {
-        self.open.remove(path);
+        let closed = self.open.remove(path);
+        if let (Some(mut editor), Some(noted)) = (closed, &mut self.noted)
+            && !editor.is_dirty()
+        {
+            let calls = noted.calls(path, &mut editor);
+            noted.calls.extend(calls);
+            noted.before.remove(path);
+        }
     }
 
     /// Files with changes that are not saved.

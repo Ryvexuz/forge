@@ -128,7 +128,9 @@ impl Format for Rising {
 
     fn read(text: &str) -> Result<Vec<i32>, String> {
         let numbers = text.split_whitespace().map(str::parse);
-        numbers.collect::<Result<_, std::num::ParseIntError>>().map_err(|e| e.to_string())
+        numbers
+            .collect::<Result<_, std::num::ParseIntError>>()
+            .map_err(|e| e.to_string())
     }
     fn write(content: &Vec<i32>) -> Result<String, String> {
         let words: Vec<String> = content.iter().map(i32::to_string).collect();
@@ -142,6 +144,9 @@ impl Format for Rising {
     }
     fn words(error: &String) -> String {
         error.clone()
+    }
+    fn describe() -> String {
+        "Numbers that never go down.".to_owned()
     }
 }
 

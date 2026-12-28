@@ -1,7 +1,8 @@
 // Bounced light: probes on three grids around the eye, each three times as wide as the one before.
 // Needs the globals as `g` and the sampler `clamped`. bounce/mod.rs has the same sizes.
-@group(0) @binding(18) var probe_light: texture_2d_array<f32>;  // as a white surface reflects it, over `sloped`; w: 1
-                                                                // for a probe that knows its surroundings
+@group(0) @binding(18) var probe_light: texture_2d_array<f32>;  // as a white surface reflects it, over `sloped`; w: 0
+                                                                // for a probe that knows nothing, else 1 and how much of
+                                                                // the light is that of the open sky
 @group(0) @binding(19) var probe_reach: texture_2d_array<f32>;  // how far things are, and its square, in cells
 
 @group(0) @binding(20) var probe_lean: texture_2d_array<f32>;   // a texel for each: how its brightness grows along
@@ -39,6 +40,7 @@ struct Probed {
     light: vec4<f32>,   // from around a direction, and in w how much of it probes know
     lean: vec3<f32>,    // how much brighter it is for each axis, as a share
     inside: f32,        // whether the place is among the probes at all
+    sky: f32,           // how much it is the light of the open sky
 };
 
 // Light from around `dir` that reaches a place on grid `i`, and how well the grid knows it.
@@ -54,6 +56,7 @@ fn probe_grid(i: i32, at: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, lift: vec3
     var lean = vec4<f32>(0.0);
     var total = 0.0;
     var known = 0.0;
+    var sky = 0.0;
     for (var k = 0; k < 8; k = k + 1) {
         let step = vec3<i32>(k & 1, (k >> 1u) & 1, k >> 2u);
         let near = select(1.0 - part, part, step == vec3<i32>(1));
@@ -62,7 +65,8 @@ fn probe_grid(i: i32, at: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, lift: vec3
         let square = probe_square(lowest + vec3<i32>(probe));
         let light = textureSampleLevel(probe_light, clamped, (square * 8.0 + way) / (squares * 8.0),
             i, 0.0);
-        if (light.a <= 0.0) {
+        // All texels of a probe know something or none does.
+        if (light.a < 1.0) {
             continue;
         }
         // Probes behind the surface count less.
@@ -81,20 +85,23 @@ fn probe_grid(i: i32, at: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, lift: vec3
             open = open * open * open;
         }
         weight = weight * max(open, 0.03);
-        known = known + share * light.a * open;
+        known = known + share * open;
         if (weight < 0.2) {
             weight = weight * weight * weight * 25.0;
         }
-        weight = weight * (share + 1e-4) * light.a;
+        weight = weight * (share + 1e-4);
         let grows = textureLoad(probe_lean, vec2<i32>(square), i, 0);
         // Roots blend as evenly as the eye sees.
         sum = sum + sqrt(light.rgb * sloped(grows, dir)) * weight;
         lean = lean + weight * grows;
+        // Those that do not see the place, as from outside of a hall, say nothing about its sky.
+        sky = sky + weight * open * (light.a - 1.0);
         total = total + weight;
     }
     let root = sum / max(total, 1e-9);
     // A few that see it are enough, as others may stand in a wall or behind it.
-    return Probed(vec4<f32>(root * root, min(known * known * 64.0, 1.0)), lean.xyz / max(lean.w, 1e-9), 1.0);
+    return Probed(vec4<f32>(root * root, min(known * known * 64.0, 1.0)), lean.xyz / max(lean.w, 1e-9), 1.0,
+        sky / max(total, 1e-9));
 }
 
 struct Sighted {
@@ -168,7 +175,7 @@ fn sighted(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>) -> 
 // last one into the sky, which also lights what no probe knows.
 fn probed(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>) -> Probed {
     let lift = face * 0.2 + view * 0.15;
-    var out = Probed(vec4<f32>(0.0), vec3<f32>(0.0), 0.0);
+    var out = Probed(vec4<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     for (var i = 0; i < PROBE_GRIDS; i = i + 1) {
         let at = pos / g.probes[i].w - g.probes[i].xyz;
         let border = min(at, vec3<f32>(PROBE_CELLS - 1) - at);
@@ -181,11 +188,12 @@ fn probed(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>) -> P
         let weight = (1.0 - out.light.w) * inside * found.light.w;
         out.light = out.light + vec4<f32>(found.light.rgb, 1.0) * weight;
         out.lean = out.lean + found.lean * weight;
+        out.sky = out.sky + found.sky * weight;
         if (out.light.w > 0.99) {
             break;
         }
     }
     let share = 1.0 / max(out.light.w, 1e-6);
     return Probed(vec4<f32>(out.light.rgb * share, out.inside * smoothstep(0.0, 0.02, out.light.w)),
-        out.lean * share, out.inside);
+        out.lean * share, out.inside, out.sky * share);
 }

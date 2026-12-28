@@ -411,7 +411,7 @@ impl Parser<'_> {
             return Err(at!(TooDeep, line, path, max = self.limits.max_nesting_depth));
         }
         match kind {
-            Kind::Text => self.string(path).map(Value::Text),
+            Kind::Text | Kind::Any => self.string(path).map(Value::Text),
             Kind::List(k) | Kind::Array(k, _) => {
                 if !self.take("[") {
                     return Err(self.bad(path));

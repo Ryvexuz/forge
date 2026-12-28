@@ -26,4 +26,8 @@ impl Format for MindFormat {
     fn words(error: &String) -> String {
         error.clone()
     }
+
+    fn describe() -> String {
+        MindDef::describe()
+    }
 }

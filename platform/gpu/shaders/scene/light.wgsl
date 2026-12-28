@@ -482,7 +482,7 @@ fn surrounding_near(near: Nearby, dir: vec3<f32>, known: Indirect) -> vec3<f32> 
     }
     let light = near.light.rgb * max(1.0 + dot(near.lean, dir), 0.05);
     // How the sky changes with the way that a surface faces is known, and not only where most of it comes from.
-    return mix(far, mix(light, far * near.part, near.sky), near.light.w);
+    return mix(far, light * (1.0 - near.sky) + far * near.part, near.light.w);
 }
 
 // Where most of what a rough surface reflects comes from. The rougher, the closer to the normal,
@@ -516,16 +516,21 @@ fn by_sight(roughness: f32, once: f32) -> f32 {
     return (1.0 - smoothstep(0.15, 0.65, roughness)) * smoothstep(0.1, 0.2, once);
 }
 
+// How far below the edge of a surface the middle of light so wide can be until none of it is seen, as a sine.
+fn low_part(wide: f32) -> f32 {
+    return 0.4 * wide + 1e-3;
+}
+
 // Share of the light nearby that `nearby_shine` reflects as if it came from one place, which is so as far
 // as most of it comes from one side: from something that glows, or a sunlit wall. Mirrors show those on
-// smooth surfaces. The lower that is over the surface, which faces `normal`, the less of something wide can be
-// seen, and then the light is no longer from one place.
+// smooth surfaces. Where its middle is level with the surface, which faces `normal`, half of it can be seen.
 fn one_sided(near: Nearby, alpha: f32, normal: vec3<f32>) -> f32 {
     if (!is_bounced()) {
         return 0.0;
     }
     let long = length(near.lean);
-    let above = smoothstep(0.0, 0.4 * near.wide + 1e-3, dot(near.lean, normal) / max(long, 1e-6));
+    let half = low_part(near.wide);
+    let above = smoothstep(-half, half, dot(near.lean, normal) / max(long, 1e-6));
     let share = smoothstep(0.35, 0.85, long) * near.light.w * (1.0 - near.sky) * above;
     if (!lacks(MIRRORS) && g.mirrors.x > 0.0) {
         return share * mix(1.0, smoothstep(0.08, 0.16, alpha), g.mirrors.x);
@@ -659,20 +664,8 @@ struct Nearby {
     lean: vec3<f32>,
     wide: f32,          // how much of the view what it leans to takes up, 1 for a quarter of all there is
     sky: f32,           // whether it is that of the open sky, of which more is known than where it leans to
-    part: vec3<f32>,    // and how much of what the sky would give without anything in front of it
+    part: vec3<f32>,    // times how much it is of what the sky would give without anything in front of it
 };
-
-// How much the light nearby on a surface that faces `face` is of what the open sky gives, and in w whether it is
-// the light of the sky at all. That has to be about as bright and of the same colour, straight on the surface and from
-// the side where most comes from. What is behind the surface does not matter.
-fn from_sky(light: vec3<f32>, lean: vec3<f32>, face: vec3<f32>) -> vec4<f32> {
-    let side = normalize(face + lean / max(length(lean), 1e-6) + face * 1e-3);
-    let there = light * max(1.0 + dot(lean, face), 0.05) / max(hemisphere(face, 1.0), vec3<f32>(1e-6));
-    let aside = light * max(1.0 + dot(lean, side), 0.05) / max(hemisphere(side, 1.0), vec3<f32>(1e-6));
-    let most = max(there, aside);
-    let least = min(min(there, aside), 1.0 / max(most, vec3<f32>(1e-6)));
-    return vec4<f32>(there, smoothstep(0.5, 0.8, min(least.r, min(least.g, least.b))));
-}
 
 // Blends the four texels around where all of them are on the surface that is here. At edges it blends the two next to
 // each other that are closest to it, so that hardly anything bleeds across them and one look at each picture is still
@@ -899,11 +892,14 @@ fn nearby_shine(near: Nearby, s: Lit, once: vec3<f32>, boost: vec3<f32>) -> vec3
         let rough = sqrt(s.alpha);
         share = share * (1.0 - by_sight(rough, most) * near.wide) * (1.0 - by_outlook(rough, most));
     }
-    let way = near.lean / max(length(near.lean), 1e-6);
-    let n_dot_l = dot(s.normal, way);
-    if (share <= 0.0 || n_dot_l <= 0.0) {
+    if (share <= 0.0) {
         return vec3<f32>(0.0);
     }
+    // The middle of the part that is above the surface.
+    var way = near.lean / max(length(near.lean), 1e-6);
+    let half = low_part(near.wide);
+    way = normalize(way + s.normal * (0.5 * max(half - dot(s.normal, way), 0.0)));
+    let n_dot_l = max(dot(s.normal, way), 1e-3);
     // The wider it is, the wider the highlight: their variances add up.
     let alpha = min(sqrt(s.alpha * s.alpha + 0.8 * near.wide), 1.0);
     let h = normalize(way + s.view);

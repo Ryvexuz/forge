@@ -8,6 +8,7 @@ publish = false
 description = "The editor for the texts of a game in all its languages as a panel of Studio: a table, what is missing, and files for translators"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 game-runtime = { path = "../game-runtime" }
 studio-ui = { path = "../../../platform/ui" }
 words = { path = "../../../platform/words" }

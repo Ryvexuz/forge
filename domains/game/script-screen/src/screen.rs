@@ -8,6 +8,7 @@ use studio_ui::controls::button::Button;
 use studio_ui::controls::menu::{MenuEntry, context_menu};
 use studio_ui::controls::parts;
 use studio_ui::controls::text::{TextField, select_all};
+use studio_ui::document::Contents;
 use studio_ui::egui::output::IMEOutput;
 use studio_ui::egui::text_edit::TextEditState;
 use studio_ui::egui::{Area, Event, EventFilter, IMEPurpose, ImeEvent, Order, WidgetInfo};
@@ -332,6 +333,16 @@ impl ScriptScreen {
     /// Where the person wants to be, if it is not in this script.
     pub fn take_wish(&mut self) -> Option<Wish> {
         self.wish.take()
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {

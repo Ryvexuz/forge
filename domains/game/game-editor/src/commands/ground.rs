@@ -1,5 +1,6 @@
 //! Commands for the ground: its shape, what it is made of and what grows on it.
 
+use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 
 use foundation::vec::DVec3;
@@ -8,13 +9,13 @@ use live_link::level_document::{
     GroundLayer, LEAST_SOLID_SPACING, LEAST_SPACING, MAX_HEIGHTFIELD_SIDE, MAX_PLANT_ROWS, Plant,
     Terrain,
 };
-use reflect::command::{Commands, Effect, Nothing};
+use reflect::command::{Call, Commands, Effect, Loose, Nothing};
 use reflect::reflect;
 use reflect::value::Value;
 
 use super::fields::{read, write};
 use super::{Desk, LayerParts, Paths, PlantParts, With, command, in_project, shown, table, world};
-use crate::level_edit::{Brush, Falloff, LevelEditor, ShapeRule, Tool as Stroke};
+use crate::level_edit::{Brush, BrushStroke, Falloff, LevelEditor, ShapeRule, Tool as Stroke};
 
 const WIDEST: f64 = (MAX_LAND_TILES * TILE) as f64;
 /// Side of new ground in metres, unless the level is larger.
@@ -64,12 +65,15 @@ reflect! {
         hardness: f64,
         #[reflect(default = Edge::Smooth)]
         edge: Edge,
-        #[reflect(default = 4.0, min = 0.0, help = "In a second: metres for `raise`, `lower` and \
+        #[reflect(default = 4.0, help = "In a second: metres for `raise`, `lower` and \
                                                     `roughen`, otherwise how fast it works.")]
         strength: f64,
         #[reflect(unit = "s", default = 1.0, min = 0.001, max = 3600.0, help = "How long the \
                                                     brush takes for all of it.")]
         seconds: f64,
+        #[reflect(unit = "s", help = "One for each place: how long the brush takes from the one \
+                                      before. Without them it is as fast everywhere.")]
+        times: Option<Vec<f64>>,
         #[reflect(unit = "m", help = "For `flatten`. Without it, the height where it begins.")]
         height: Option<f64>,
         #[reflect(unit = "m", default = 6.0, min = 0.01, help = "Width of the bumps for `roughen`.")]
@@ -84,8 +88,78 @@ reflect! {
         amount: f64,
         #[reflect(help = "The name of the only plants that are meant, for `clear_plants` and \
                           `grow_plants`.")]
-        plant: Option<String>
+        plant: Option<String>,
+        #[reflect(help = "Where the noise and the rain begin. The same seed gives the same ones. \
+                          Without it, others each time.")]
+        seed: Option<u64>
     }
+}
+
+/// `ground.shape` for a stroke that somebody made in the view.
+pub(super) fn stroke_call(ground: &Terrain, stroke: &BrushStroke) -> Call {
+    let brush = stroke.brush;
+    let mut inputs = BTreeMap::from([
+        ("radius", brush.radius.into()),
+        ("hardness", brush.hardness.into()),
+        ("seed", (stroke.seed as f64).into()),
+    ]);
+    let edge = match brush.falloff {
+        Falloff::Smooth => "smooth",
+        Falloff::Linear => "straight",
+        Falloff::Dome => "dome",
+        Falloff::Peak => "peak",
+    };
+    inputs.insert("edge", edge.into());
+    let (tool, rate) = match stroke.tool {
+        Stroke::Raise { rate } if rate < 0.0 => ("lower", -rate),
+        Stroke::Raise { rate } => ("raise", rate),
+        Stroke::Smooth { rate } => ("smooth", rate),
+        Stroke::Flatten { rate, height } => {
+            inputs.extend(height.map(|height| ("height", height.into())));
+            ("flatten", rate)
+        }
+        Stroke::Noise { rate, size } => {
+            inputs.insert("bump", size.into());
+            ("roughen", rate)
+        }
+        Stroke::Rain { rate } => ("rain", rate),
+        Stroke::Slide { rate, angle } => {
+            inputs.insert("steepest", angle.to_degrees().into());
+            ("slide", rate)
+        }
+        Stroke::Paint {
+            layer,
+            rate,
+            amount,
+        } => {
+            let layer = ground.layers.get(layer);
+            inputs.extend(layer.map(|layer| ("layer", layer.name.as_str().into())));
+            inputs.insert("amount", amount.into());
+            ("paint", rate)
+        }
+        Stroke::Blend { rate } => ("blend", rate),
+        Stroke::Hole { open: true } => ("hole", 1.0),
+        Stroke::Hole { open: false } => ("fill_hole", 1.0),
+        Stroke::Clear { plant, grow } => {
+            let plant = plant.and_then(|plant| ground.plants.get(plant));
+            inputs.extend(plant.map(|plant| ("plant", plant.name.as_str().into())));
+            (if grow { "grow_plants" } else { "clear_plants" }, 1.0)
+        }
+    };
+    inputs.insert("tool", tool.into());
+    inputs.insert("strength", rate.into());
+    let (places, times) = stroke
+        .through
+        .iter()
+        .copied()
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    let places = places.into_iter().map(Loose::from).collect();
+    inputs.insert("through", Loose::List(places));
+    let times = times.into_iter().map(Loose::from).collect();
+    inputs.insert("times", Loose::List(times));
+    let inputs = inputs.into_iter();
+    let inputs = inputs.map(|(name, value)| (name.to_owned(), value));
+    Call::new("ground.shape", Loose::Map(inputs.collect()))
 }
 
 reflect! {
@@ -190,6 +264,40 @@ reflect! {
 
 reflect! {
     #[reflect(version = 1)]
+    pub struct SetHeights {
+        #[reflect(default = [1, 1], help = "The point that they begin at, counted along x and \
+                                            along z. The first is 1, 1.")]
+        first: [u64; 2],
+        #[reflect(help = "How many of them there are along x. Without it, the whole side.")]
+        columns: Option<u64>,
+        #[reflect(unit = "m", help = "Row by row. `ground.read` says how many points there are.")]
+        heights: Vec<f64>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct SetShares {
+        #[reflect(default = [1, 1], help = "The point that they begin at, counted along x and \
+                                            along z. The first is 1, 1.")]
+        first: [u64; 2],
+        #[reflect(help = "How many points there are along x. Without it, the whole side.")]
+        columns: Option<u64>,
+        #[reflect(min = 0.0, help = "Row by row, and for each point one number for every layer. \
+                                     How large they are next to each other counts.")]
+        shares: Vec<f64>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct SetSurface {
+        surface: String
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
     pub struct FromPicture {
         #[reflect(help = "A picture in the project, with shades of gray for heights.")]
         path: String,
@@ -207,6 +315,12 @@ reflect! {
         size: f64,
         #[reflect(help = "It has a file of its own next to the level.")]
         large: bool,
+        #[reflect(help = "The look of ground without layers, which the game chooses by this name.")]
+        surface: String,
+        #[reflect(help = "Points for the heights along each side.")]
+        points: u64,
+        #[reflect(help = "Points for the layers along each side. 0 if nothing is painted yet.")]
+        paint_points: u64,
         layers: Vec<With<Named, LayerParts>>,
         plants: Vec<With<Named, PlantParts>>
     }
@@ -347,11 +461,26 @@ fn shape<D: Desk>(desk: &mut D, what: Shape) -> Result<Nothing, String> {
     }
     ways[0] = what.radius;
     let all: f64 = ways.iter().sum();
-    editor.begin_stroke(brush, tool).map_err(shown)?;
-    for (at, way) in what.through.iter().zip(ways) {
+    let times = match what.times {
+        Some(times) if times.len() != ways.len() => {
+            let [places, times] = [ways.len(), times.len()];
+            return Err(format!("there are {places} places, but {times} `times`"));
+        }
+        Some(times) if times.iter().any(|time| !(0.0..=3600.0).contains(time)) => {
+            return Err("each of the `times` is from 0 to 3600 seconds".to_owned());
+        }
+        Some(times) => times,
+        None => ways.iter().map(|way| what.seconds * way / all).collect(),
+    };
+    match what.seed {
+        Some(seed) => editor.begin_stroke_with(brush, tool, seed),
+        None => editor.begin_stroke(brush, tool),
+    }
+    .map_err(shown)?;
+    for (at, time) in what.through.iter().zip(times) {
         // Twice at the same place needs no time.
-        if way > 0.0 {
-            editor.stroke_to(*at, what.seconds * way / all);
+        if time > 0.0 {
+            editor.stroke_to(*at, time);
         }
     }
     editor.finish_stroke().map_err(shown)?;
@@ -504,6 +633,7 @@ fn from_picture<D: Desk>(desk: &mut D, what: FromPicture) -> Result<Size, String
 }
 
 fn look<D: Desk>(desk: &mut D, _: Nothing) -> Result<Ground, String> {
+    let side = |points: Option<usize>| points.unwrap_or(0) as u64;
     let level = desk.session().editor.level();
     let ground = ground(&desk.session().editor)?;
     let files = Paths(level);
@@ -518,6 +648,9 @@ fn look<D: Desk>(desk: &mut D, _: Nothing) -> Result<Ground, String> {
     Ok(Ground {
         size: ground.size.into(),
         large: ground.file.is_some(),
+        surface: ground.surface.clone(),
+        points: side(ground.heightfield.as_ref().map(|field| field.ncols)),
+        paint_points: side(ground.mix.as_ref().map(|mix| mix.ncols)),
         layers: layers.collect(),
         plants: plants.collect(),
     })
@@ -603,6 +736,40 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
         }
         Ok(Nothing {})
     };
+    let help = "Sets the heights of small ground point by point, for shapes that are computed.";
+    with(command(
+        ("ground.set_heights", "Set Heights", help),
+        Changes,
+        |desk: &mut D, what: SetHeights| {
+            let editor = &mut desk.session_mut().editor;
+            let done = editor.set_heights(what.first, what.columns, &what.heights);
+            done.map(|()| Nothing {}).map_err(shown)
+        },
+    ));
+    let help = "Sets how much of each layer there is on small ground, point by point.";
+    with(command(
+        ("ground.set_shares", "Set Layer Shares", help),
+        Changes,
+        |desk: &mut D, what: SetShares| {
+            let editor = &mut desk.session_mut().editor;
+            let done = editor.set_shares(what.first, what.columns, &what.shares);
+            done.map(|()| Nothing {}).map_err(shown)
+        },
+    ));
+    let help = "Names the look of ground that has no layers.";
+    with(command(
+        ("ground.set_surface", "Set Surface", help),
+        Changes,
+        |desk: &mut D, what: SetSurface| {
+            let done = desk.session_mut().editor.edit("Set Surface", |tx| {
+                if let Some(ground) = tx.terrain() {
+                    ground.surface = what.surface;
+                }
+                Ok(())
+            });
+            done.map(|()| Nothing {}).map_err(shown)
+        },
+    ));
     let help = "Changes how finely the shape and the layers of small ground are kept.";
     with(command(
         ("ground.resample", "Resample Ground", help),

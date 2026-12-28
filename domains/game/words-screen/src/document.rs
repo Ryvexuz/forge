@@ -6,6 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use foundation::json::{JsonValue, parse_json, to_json_compact};
 use studio_ui::document::Format;
 use words::{Book, ENDING, Table};
 
@@ -56,6 +57,32 @@ impl Format for WordsFormat {
 
     fn words(error: &String) -> String {
         error.clone()
+    }
+
+    fn describe() -> String {
+        format!(
+            "-- All languages by their names, such as {{ en = File, de = File }}.\n{}",
+            Table::describe()
+        )
+    }
+
+    /// Each language by its name.
+    fn values(text: &str) -> Result<JsonValue, String> {
+        let files = files_of(text).into_iter().map(|(name, content)| {
+            let language = name.strip_suffix(&format!(".{ENDING}")).unwrap_or(name);
+            let table = parse_json(content).map_err(|e| format!("{name}: {e}"))?;
+            Ok((language.to_owned(), table))
+        });
+        files.collect::<Result<_, String>>().map(JsonValue::Object)
+    }
+
+    fn text_of(values: &JsonValue) -> Result<String, String> {
+        let mut out = String::new();
+        for (language, table) in values.as_object().ok_or("needs { }")? {
+            let content = to_json_compact(table).map_err(|e| e.to_string())?;
+            put(&mut out, &format!("{language}.{ENDING}"), &content);
+        }
+        Ok(out)
     }
 
     /// A folder that is not there has no languages yet.

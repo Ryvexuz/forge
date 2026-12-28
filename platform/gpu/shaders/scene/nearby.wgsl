@@ -8,7 +8,8 @@
 // What occlusion.wgsl has found, or a single texel.
 @group(1) @binding(3) var openness: texture_2d<f32>;
 @group(1) @binding(4) var<uniform> figures: Figures;
-// See `from_sky`. It needs to know how the triangle itself faces, which costs the scene pass more than one more look.
+// How much of the light of the sky arrives, times whether it is that of the sky at all, and in w only the latter. That
+// needs to know how the triangle itself faces, which costs the scene pass more than one more look.
 @group(1) @binding(5) var part_out: texture_storage_2d<rgba16float, write>;
 
 // For each channel how much of the light of the lamp that leads it arrives and is left to each pixel, and one more
@@ -308,8 +309,11 @@ fn find(pixel: vec2<i32>, limit: vec2<i32>) {
         light = vec4<f32>(light.rgb * open, light.w);
     }
     let even = light.rgb / max(1.0 + dot(lean, face), 0.1);
-    let part = from_sky(even, lean, face);
+    // How much of what the open sky gives without anything in front of it.
+    let part = even * max(1.0 + dot(lean, face), 0.05) / max(hemisphere(face, 1.0), vec3<f32>(1e-6));
+    let sky = light.w * smoothstep(0.6, 0.9, found.sky);
     textureStore(light_out, pixel, vec4<f32>(even, light.w));
-    textureStore(part_out, pixel, vec4<f32>(min(part.rgb, vec3<f32>(100.0)), light.w * part.w));
+    // Already times whether it is the sky, as the share says nothing where it is not, and texels are blended.
+    textureStore(part_out, pixel, vec4<f32>(part, 1.0) * sky);
     textureStore(lean_out, pixel, vec4<f32>(lean * (1.0 + max(narrow, 0.0)), away));
 }

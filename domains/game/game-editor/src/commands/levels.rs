@@ -1,16 +1,23 @@
 //! Commands for the level as a whole: its world, its files and prefabs, its steps, and saving it.
 
+use std::collections::BTreeMap;
+
 use foundation::transform::Transform;
+use foundation::vec::Vec3;
 use game_runtime::world::{GameOptions, STEP};
 use game_script::LogLevel;
-use live_link::level_document::{Content, WorldSettings};
+use live_link::level_document::{
+    Components, Content, Entity, MAX_PREFAB_NODE_ID, Prefab as Parts, PrefabInstance, PrefabNode,
+    WorldSettings,
+};
 use reflect::command::{Commands, Effect, Nothing};
 use reflect::reflect;
 
 use super::fields::{read, write};
+use super::objects::{ALWAYS, FREE, TURN, needs_navigation, only_there};
 use super::{
-    Desk, Paths, With, WorldParts, command, in_project, meant, meant_one, shown, table, turned,
-    vector, world,
+    Desk, ObjectParts, Paths, With, WorldParts, command, degrees, in_project, meant, meant_one,
+    numbers, parts, shown, table, turned, vector, world,
 };
 use crate::session::Session;
 
@@ -93,9 +100,11 @@ reflect! {
 
 reflect! {
     #[reflect(version = 1)]
-    pub struct Path {
+    pub struct AddFile {
         #[reflect(help = "In the project.")]
-        path: String
+        path: String,
+        #[reflect(help = "What scripts call it. Without it, a name that is made from the path.")]
+        name: Option<String>
     }
 }
 
@@ -145,7 +154,44 @@ reflect! {
         at: Option<[f64; 3]>,
         #[reflect(unit = "degrees", help = "Degrees around x, then y, then z.")]
         turn: Option<[f64; 3]>,
+        scale: Option<[f64; 3]>,
+        #[reflect(help = "What the copy is called. Without it, as the prefab.")]
+        object_name: Option<String>,
+        #[reflect(unit = "object", help = "The object that it goes with. `at`, `turn` and `scale` \
+                                           are in its space then.")]
+        parent: Option<u64>,
+        #[reflect(help = "The layer of the world that it belongs to.")]
+        layer: Option<String>,
+        #[reflect(default = false, help = ALWAYS)]
+        always: bool,
+        #[reflect(help = FREE)]
+        id: Option<u64>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Node {
+        #[reflect(min = 1.0, max = NODES, help = "Its number in the prefab. Parts that point at \
+                                                  objects mean these numbers here.")]
+        node: u64,
+        name: String,
+        #[reflect(help = "The number of the one above it. The first one of all has none.")]
+        parent: Option<u64>,
+        #[reflect(unit = "m", help = "In the space of the one above it.")]
+        at: Option<[f64; 3]>,
+        #[reflect(unit = "degrees", help = TURN)]
+        turn: Option<[f64; 3]>,
+        #[reflect(usual = [1.0, 1.0, 1.0])]
         scale: Option<[f64; 3]>
+    }
+}
+
+reflect! {
+    #[reflect(version = 1)]
+    pub struct Nodes {
+        name: String,
+        objects: Vec<With<Node, ObjectParts>>
     }
 }
 
@@ -212,6 +258,8 @@ reflect! {
         errors: Vec<String>
     }
 }
+
+const NODES: f64 = MAX_PREFAB_NODE_ID as f64;
 
 /// Lines of a game that are kept.
 const MOST_LINES: usize = 1_000;
@@ -370,6 +418,65 @@ fn prefabs<D: Desk>(desk: &mut D, _: Nothing) -> Result<Prefabs, String> {
     Ok(Prefabs { prefabs })
 }
 
+fn read_prefab<D: Desk>(desk: &mut D, what: Named) -> Result<Nodes, String> {
+    let level = desk.session().editor.level();
+    let prefab = level.prefabs.get(&what.name);
+    let prefab = prefab.ok_or_else(|| format!("there is no prefab `{}`", what.name))?;
+    let files = Paths(level);
+    let objects = prefab.nodes.iter().map(|(&node, part)| {
+        let at = part.transform;
+        let head = Node {
+            node: node.into(),
+            name: part.name.clone(),
+            parent: part.parent.map(u64::from),
+            at: (at.translation != Vec3::ZERO).then(|| numbers(at.translation)),
+            turn: (at.rotation != Transform::IDENTITY.rotation).then(|| degrees(at.rotation)),
+            scale: (at.scale != Vec3::ONE).then(|| numbers(at.scale)),
+        };
+        With::new(
+            head,
+            only_there(read(&part.components, &files, parts::parts)),
+        )
+    });
+    let objects = objects.collect();
+    Ok(Nodes {
+        name: what.name,
+        objects,
+    })
+}
+
+fn write_prefab<D: Desk>(desk: &mut D, what: Nodes) -> Result<Named, String> {
+    let mut nodes = BTreeMap::new();
+    for new in what.objects {
+        let head = new.head;
+        let mut components = Components::default();
+        write(&mut components, new.change, &mut table(desk), parts::parts)
+            .map_err(|why| format!("object {} of the prefab: {why}", head.node))?;
+        needs_navigation(&mut desk.session_mut().editor, &components)?;
+        let mut transform = Transform::IDENTITY;
+        transform.translation = head.at.map_or(transform.translation, vector);
+        transform.rotation = head.turn.map_or(transform.rotation, turned);
+        transform.scale = head.scale.map_or(transform.scale, vector);
+        let node = PrefabNode {
+            name: head.name,
+            parent: (head.parent).map(|parent| u32::try_from(parent).unwrap_or(u32::MAX)),
+            transform,
+            components,
+        };
+        if nodes.insert(head.node as u32, node).is_some() {
+            return Err(format!("two objects have the number {}", head.node));
+        }
+    }
+    let name = what.name;
+    let editor = &mut desk.session_mut().editor;
+    let done = editor.edit("Write Prefab", |tx| {
+        tx.put_prefab(&name, Some(Parts { nodes }));
+        Ok(())
+    });
+    done.map_err(shown)?;
+    Ok(Named { name })
+}
+
 /// For each of the objects, with what is chosen afterwards as it was before.
 fn each<D: Desk>(
     desk: &mut D,
@@ -488,9 +595,13 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
 
     let help = "Lists the files that the level has.";
     all.add(command(("file.list", "List Files", help), Looks, assets));
-    let take = |desk: &mut D, what: Path| {
+    let take = |desk: &mut D, what: AddFile| {
         let session = desk.session_mut();
-        let name = session.use_file(&what.path, "Add File", 0).map_err(shown)?;
+        let done = match what.name {
+            None => session.use_file(&what.path, "Add File", 0),
+            Some(name) => (session.use_file_as(&what.path, &name, 0)).map(|()| name),
+        };
+        let name = done.map_err(shown)?;
         Ok(Named { name })
     };
     let help = "Adds a file of the project to the level, for scripts.";
@@ -538,13 +649,27 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     let help = "Makes a prefab of an object and all below it, and leaves a copy in its place.";
     all.add(command(("prefab.make", "Make Prefab", help), Changes, make));
     let place = |desk: &mut D, what: PlacePrefab| {
-        let here = desk.here().map(f64::from);
+        let here = match what.parent {
+            Some(_) => [0.0; 3],
+            None => desk.here().map(f64::from),
+        };
         let mut at = Transform::IDENTITY;
         at.translation = vector(what.at.unwrap_or(here));
         at.rotation = what.turn.map_or(at.rotation, turned);
         at.scale = what.scale.map_or(at.scale, vector);
+        let entity = Entity {
+            name: what.object_name.unwrap_or_else(|| what.name.clone()),
+            parent: what.parent,
+            transform: at,
+            always: what.always,
+            layer: what.layer,
+            content: Content::Instance(PrefabInstance {
+                prefab: what.name.clone(),
+                ..PrefabInstance::default()
+            }),
+        };
         let editor = &mut desk.session_mut().editor;
-        let id = editor.place_prefab(&what.name, at).map_err(shown)?;
+        let id = editor.add_as(what.id, entity).map_err(shown)?;
         let name = what.name;
         Ok(Copy { id, name })
     };
@@ -553,6 +678,38 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
         ("prefab.place", "Place Prefab", help),
         Changes,
         place,
+    ));
+    let help = "Says what is in a prefab, in the words that `prefab.write` takes.";
+    all.add(command(
+        ("prefab.read", "Read Prefab", help),
+        Looks,
+        read_prefab,
+    ));
+    let help = "Makes a prefab of these objects, or puts them into one that is there. All copies \
+                follow, and keep what is different in them.";
+    all.add(command(
+        ("prefab.write", "Write Prefab", help),
+        Changes,
+        write_prefab,
+    ));
+    let remove = |desk: &mut D, what: Named| {
+        let level = desk.session().editor.level();
+        if !level.prefabs.contains_key(&what.name) {
+            return Err(format!("there is no prefab `{}`", what.name));
+        }
+        let editor = &mut desk.session_mut().editor;
+        let done = editor.edit("Remove Prefab", |tx| {
+            tx.put_prefab(&what.name, None);
+            Ok(())
+        });
+        done.map_err(shown)?;
+        Ok(what)
+    };
+    let help = "Removes a prefab that has no copies.";
+    all.add(command(
+        ("prefab.remove", "Remove Prefab", help),
+        Changes,
+        remove,
     ));
     let unpack = |desk: &mut D, what: These| {
         each(desk, what.ids, |session, id| {

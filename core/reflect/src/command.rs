@@ -12,7 +12,7 @@ use crate::desc::{FieldDesc, Kind, Reflect, TypeDesc};
 use crate::ident_case::{Case, convert};
 use crate::macros::Field;
 use crate::value::Value;
-use foundation::json::{JsonValue, to_json_compact};
+use foundation::json::{JsonValue, parse_json, to_json_compact};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -114,6 +114,17 @@ impl Loose {
     }
 }
 
+/// Whether a script can write a name as it is.
+fn is_word(name: &str) -> bool {
+    const TAKEN: &str = "and break do else elseif end false for function if in local nil not or \
+                         repeat return then true until while";
+    let letters = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let first = |c: char| c.is_ascii_alphabetic() || c == '_';
+    name.starts_with(first)
+        && name.chars().all(letters)
+        && !TAKEN.split(' ').any(|word| word == name)
+}
+
 /// As Luau writes it.
 impl fmt::Display for Loose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -132,10 +143,40 @@ impl fmt::Display for Loose {
             Self::Map(map) => {
                 f.write_str("{")?;
                 for (i, (name, item)) in map.iter().enumerate() {
-                    write!(f, "{}{name} = {item}", if i > 0 { ", " } else { " " })?;
+                    f.write_str(if i > 0 { ", " } else { " " })?;
+                    match is_word(name) {
+                        true => write!(f, "{name} = {item}")?,
+                        false => write!(f, "[{name:?}] = {item}")?,
+                    }
                 }
                 f.write_str(if map.is_empty() { "}" } else { " }" })
             }
+        }
+    }
+}
+
+/// One command with its inputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub name: String,
+    pub inputs: Loose,
+}
+
+impl Call {
+    pub fn new(name: &str, inputs: impl Into<Loose>) -> Self {
+        Self {
+            name: name.to_owned(),
+            inputs: inputs.into(),
+        }
+    }
+}
+
+/// As a script writes it.
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inputs {
+            Loose::None => write!(f, "{}()", self.name),
+            inputs => write!(f, "{}({inputs})", self.name),
         }
     }
 }
@@ -168,6 +209,29 @@ impl<const N: usize> From<[f64; N]> for Loose {
 impl<const N: usize> From<[(&str, Loose); N]> for Loose {
     fn from(values: [(&str, Loose); N]) -> Self {
         Self::Map(values.map(|(name, value)| (name.to_owned(), value)).into())
+    }
+}
+
+/// An input or an answer that can be anything, such as a piece of a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Anything(pub Loose);
+
+impl Field for Anything {
+    fn kind() -> Kind {
+        Kind::Any
+    }
+
+    fn to_value(&self) -> Value {
+        Value::Text(self.0.to_json())
+    }
+
+    fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::Text(text) => parse_json(&text)
+                .ok()
+                .map(|json| Self(Loose::from_json(&json))),
+            _ => None,
+        }
     }
 }
 
@@ -383,12 +447,14 @@ fn read_kind(kind: &Kind, given: &Loose, field: &FieldDesc, at: &str) -> Result<
             Ok(Value::List(values.collect::<Result<_, _>>()?))
         }
         Kind::Struct(desc) => read_struct(desc, given, at),
+        Kind::Any => Ok(Anything(given.clone()).to_value()),
     }
 }
 
 /// The opposite of [`read`]. What is not there is left out.
 pub fn write(kind: &Kind, value: &Value) -> Loose {
     match (kind, value) {
+        (Kind::Any, value) => Anything::from_value(value.clone()).unwrap_or_default().0,
         (_, Value::Bool(value)) => Loose::Bool(*value),
         (_, Value::I64(value)) => Loose::Number(*value as f64),
         (_, Value::U64(value)) => Loose::Number(*value as f64),
@@ -636,10 +702,15 @@ impl<C> Default for Commands<C> {
 impl<C> Commands<C> {
     /// # Panics
     ///
-    /// If there is a command of this name and version already.
+    /// If there is a command of this name and version already, or if a script could not write the
+    /// name, as with `do` in it.
     pub fn add(&mut self, command: Command<C>) {
         let key = (command.desc.name.clone(), command.desc.version);
         let full = command.desc.full_name();
+        assert!(
+            command.desc.name.split('.').all(is_word),
+            "a script cannot write the name `{full}`"
+        );
         assert!(
             self.by_name.insert(key, command).is_none(),
             "two commands are called `{full}`"

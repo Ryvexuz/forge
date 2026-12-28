@@ -14,7 +14,7 @@ use preview_stage::Sheet;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::sides::{Side, Sides};
-use studio_ui::document::Format as _;
+use studio_ui::document::{Contents, Format as _};
 use studio_ui::{
     CentralPanel, Command, CommandSet, Context, Frame, Icon, Id, Key, Margin, Palette, Panel,
     RichText, ScrollArea, Shortcut, TextureId, Ui, theme,
@@ -238,6 +238,16 @@ impl MenuScreen {
     pub fn refresh(&mut self) {
         self.files.refresh();
         self.document.look_again();
+    }
+
+    /// What it says as plain values, for commands.
+    pub fn contents(&mut self) -> &mut dyn Contents {
+        &mut self.document
+    }
+
+    /// Everything that it can be asked to do.
+    pub fn commands(&self) -> &CommandSet {
+        &self.commands
     }
 
     pub fn takes(&self, command: &str) -> bool {
