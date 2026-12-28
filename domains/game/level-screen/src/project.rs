@@ -268,7 +268,8 @@ reflect! {
 reflect! {
     #[reflect(version = 1)]
     pub struct Export {
-        #[reflect(help = "What the game and its folder are called. Without it, as the project.")]
+        #[reflect(help = "What the game and its folder are called: letters, digits, `_` and `-`. Without it, \
+                          as the project.")]
         name: Option<String>
     }
 }

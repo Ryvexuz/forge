@@ -151,7 +151,9 @@ const DOING: &str = "One instruction on a line, in steps of 1/60 s. `wait 60`; `
     waits for a check, `expect CHECK` ends the game if it is not true; `hold w`, `let go w`, `tap \
     space`, `tap mouse:left`, `look 40 -5` for the mouse, `aim Guard 1.5` turns the camera to an \
     object; `go Player 3 -4 by camera` walks to x and z; `press \"Start\"` clicks on that part of a \
-    menu; `picture name.png` shows what the player sees, at most 12 times; `size 1280 720`; `show \
+    menu; `picture name.png` shows what the player sees, at most 12 times, and after a jump in time \
+    `picture name.png after 240` plays so many steps first with each of them drawn, or light of \
+    before is still there; `size 1280 720`; `show \
     Player` prints where it is and its properties. A CHECK is `won`, `lost`, `there NAME`, `gone \
     NAME`, `reads \"words\"`, `open MENU`, `closed MENU`, `heard SOUND` or `NAME property > 3`, and \
     several with `or` between them. Names with spaces are in quotes. A script that goes wrong ends \

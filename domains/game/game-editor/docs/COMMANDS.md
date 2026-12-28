@@ -162,7 +162,9 @@ models or materials can say *The picture is not finished yet; look again*, while
 Without a graphics card the picture shows lines, and says so.
 
 `play` takes one instruction on a line, such as `hold w`, `until 600 won` or `picture end.png`. `docs/WORLD.md` of the game
-runtime has all of them. With `keep` they stay in the project as a rehearsal, which `broadsword-game --rehearse` plays again.
+runtime has all of them. Reflections and bounced light follow the sun within some seconds of pictures. A walk skips from one
+picture to the next, so in an evening `picture end.png after 240` shows what a player sees and `picture end.png` still has
+some of the light of before. With `keep` they stay in the project as a rehearsal, which `broadsword-game --rehearse` plays again.
 
 Steps in the panel of a file have their own undo there: an agent takes back only its own steps, as in the level.
 
