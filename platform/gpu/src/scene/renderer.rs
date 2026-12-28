@@ -2747,6 +2747,10 @@ impl SceneRenderer {
         }
         if let Some(nearby) = gathers {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
+        } else if let Some(nearby) = targets.nearby.as_ref().filter(|_| shades) {
+            // The scene pass reads it there even as long as shaders for bounced light are not ready.
+            let [from, to] = [&targets.occlusion[1], &nearby.open].map(wgpu::TextureView::texture);
+            enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
         }
         if let Some(cells) = targets.mist.as_ref().filter(|_| globals.mist[0] > 0.0) {
             self.mist.fill(enc, &targets.before, cells, stamps);
@@ -3280,8 +3284,16 @@ impl SceneRenderer {
         let depth = view(make("scene depth", full, DEPTH, samples, read, 1));
         let adds = sampling == Sampling::One;
         let distance = view(make("scene distance", half, DISTANCE, 1, read, 1));
-        let occlusion = ["occlusion", "occlusion blurred"]
-            .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
+        let occlusion = ["occlusion", "occlusion blurred"].map(|label| {
+            view(make(
+                label,
+                half,
+                OCCLUSION,
+                1,
+                read | wgpu::TextureUsages::COPY_SRC,
+                1,
+            ))
+        });
 
         // Where pictures add up it is made from one of the full size, and still no larger.
         let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
@@ -3504,6 +3516,7 @@ impl SceneRenderer {
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
+        let occlusion = nearby.map_or(occlusion, |near| &near.open);
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
         let [colors, details] = &self.decals.views();

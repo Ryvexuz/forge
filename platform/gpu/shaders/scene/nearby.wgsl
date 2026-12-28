@@ -16,6 +16,8 @@
 // than the place of that lamp among those that can lead, over 255.
 @group(1) @binding(6) var open_out: texture_storage_2d<rgba8unorm, write>;
 @group(1) @binding(7) var lamps_out: texture_storage_2d<rgba8unorm, write>;
+// The same as `openness`, but without what the light of the probes knows as well.
+@group(1) @binding(8) var shade_out: texture_storage_2d<rgba16float, write>;
 
 const FURTHEST: f32 = 60000.0;
 
@@ -170,6 +172,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(lean_out, pixel, vec4<f32>(0.0, 0.0, 0.0, p.w));
         textureStore(open_out, pixel, vec4<f32>(0.0));
         textureStore(lamps_out, pixel, vec4<f32>(0.0));
+        textureStore(shade_out, pixel, vec4<f32>(1.0));
         return;
     }
     let dx = way_along(pixel, p, vec2<i32>(1, 0), limit);
@@ -181,6 +184,14 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     let found = probed(p.xyz, face, face, view);
     var lean = found.lean / max(length(found.lean), 1.0);
     var light = found.light;
+    var shade = vec4<f32>(1.0);
+    if (g.finish.y > 0.0) {
+        // Probes stand next to walls and below tables too, and what those keep away is not in their light. Only what
+        // is left of that is for corners and gaps to take.
+        shade = textureLoad(openness, pixel, 0);
+        shade.r = mix(shade.r, min(shade.r / max(found.free, 0.05), 1.0), light.w);
+    }
+    textureStore(shade_out, pixel, shade);
     var narrow = 0.0;
     let glows = from_glows(pixel, p.xyz, face, brightness(light.rgb));
     var away = p.w;
@@ -213,9 +224,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
         let mean = (0.5 * even * found.lean + single) / all;
         var open = past_figures(around, p.xyz, face, mean, all / max(brightness(light.rgb), 1e-9));
         // Of what the picture shows of them, the gaps between things know already.
-        if (g.finish.y > 0.0 && textureDimensions(openness).x > 1u) {
-            open = min(open / clamp(mix(1.0, textureLoad(openness, pixel, 0).r, g.finish.y), 0.05, 1.0), 1.0);
-        }
+        open = min(open / clamp(mix(1.0, shade.r, g.finish.y), 0.05, 1.0), 1.0);
         light = vec4<f32>(light.rgb * open, light.w);
     }
     let even = light.rgb / max(1.0 + dot(lean, face), 0.1);

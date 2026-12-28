@@ -18,7 +18,7 @@ use outlook::Outlooks;
 pub(super) use shape::{Body, Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
-use super::pipelines::{HDR, Hunter, Sampling, layout, module, ray_module};
+use super::pipelines::{HDR, Hunter, OCCLUSION, Sampling, layout, module, ray_module};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
@@ -954,6 +954,8 @@ pub(super) struct Nearby {
     pub views: [wgpu::TextureView; 3],
     /// For each channel what arrives of the light of the lamp that leads it, and which one that is.
     pub lamps: [wgpu::TextureView; 2],
+    /// How open places are to the light around, without what is known from the bounced light.
+    pub open: wgpu::TextureView,
     from: wgpu::BindGroup,
     groups: [u32; 2],
 }
@@ -1105,17 +1107,27 @@ impl Bounce {
             });
             picture.create_view(&Default::default())
         });
+        let picture = device.create_texture(&wgpu::TextureDescriptor {
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            ..texture("corners and gaps nearby", size, OCCLUSION, 1)
+        });
+        let left = picture.create_view(&Default::default());
         let ([light, lean, part], [arrives, names]) = (&views, &lamps);
-        let [distance, light, lean, part, open, arrives, names] =
-            [distance, light, lean, part, open, arrives, names]
+        let [distance, light, lean, part, open, arrives, names, shade] =
+            [distance, light, lean, part, open, arrives, names, &left]
                 .map(wgpu::BindingResource::TextureView);
         let figures = figures.as_entire_binding();
-        let from = [distance, light, lean, open, figures, part, arrives, names];
+        let from = [
+            distance, light, lean, open, figures, part, arrives, names, shade,
+        ];
         Some(Nearby {
             from: bind(device, "light nearby", &works.near_layout, &from),
             groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
             views,
             lamps,
+            open: left,
         })
     }
 
@@ -1219,7 +1231,9 @@ impl Works {
             format: OPEN,
             view_dimension: wgpu::TextureViewDimension::D2,
         };
-        let near = [plain, flat, flat, plain, uniform, flat, shadows, shadows];
+        let near = [
+            plain, flat, flat, plain, uniform, flat, shadows, shadows, flat,
+        ];
         let near_layout = layout(device, "light nearby", compute, &near);
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
@@ -1274,7 +1288,7 @@ impl Works {
             spacings: uniform_of(ctx, &spacings.map(f32::to_bits)),
             known: [
                 known("light that probes know", LIGHT.1, 8),
-                known("reach that probes know", REACH.1, 4),
+                known("reach that probes know", REACH.1, 8),
                 known("sight that probes know", REACH.1, 8),
             ],
             now: [0; 2],
