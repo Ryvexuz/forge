@@ -72,6 +72,8 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let again = scattered_again(s.f0, table);
     // What the surface layer sends back does not reach the matte body below it.
     let plain = 0.04 * table.x + table.y + scattered_again(vec3<f32>(0.04), table).x;
-    return color + mirror * once + around * (again * open + s.albedo * (1.0 - plain) * kept_in(open, s.albedo))
+    color = color + mirror * once + around * (again * open + s.albedo * (1.0 - plain) * kept_in(open, s.albedo))
         + nearby_shine(near, s, once, gain(s)) * open;
+    // Last, where little else is held.
+    return glow_lamps(color, s, pos, gaps);
 }

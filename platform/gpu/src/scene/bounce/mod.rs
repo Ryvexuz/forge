@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use tree::{DEEPEST, NAMES, Quad, Span, grow, inside_after, surface};
+/// The shadows of the lamps that light each pixel for itself, a channel each.
+const OPEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Probes along each side of a grid, powers of two, as in probes.wgsl.
 const CELLS: [i32; 3] = [16, 8, 16];
@@ -783,6 +785,8 @@ struct Works {
 /// What the scene pass reads of the light on what it shows.
 pub(super) struct Nearby {
     pub views: [wgpu::TextureView; 3],
+    /// For each channel what arrives of the light of the lamp that leads it, and which one that is.
+    pub lamps: [wgpu::TextureView; 2],
     from: wgpu::BindGroup,
     groups: [u32; 2],
 }
@@ -915,15 +919,24 @@ impl Bounce {
             });
             picture.create_view(&Default::default())
         });
-        let [light, lean, part] = &views;
-        let [distance, light, lean, part, open] =
-            [distance, light, lean, part, open].map(wgpu::BindingResource::TextureView);
+        let lamps = ["lamps nearby", "names of lamps nearby"].map(|label| {
+            let picture = device.create_texture(&wgpu::TextureDescriptor {
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                ..texture(label, size, OPEN, 1)
+            });
+            picture.create_view(&Default::default())
+        });
+        let ([light, lean, part], [arrives, names]) = (&views, &lamps);
+        let [distance, light, lean, part, open, arrives, names] =
+            [distance, light, lean, part, open, arrives, names]
+                .map(wgpu::BindingResource::TextureView);
         let figures = figures.as_entire_binding();
-        let from = [distance, light, lean, open, figures, part];
+        let from = [distance, light, lean, open, figures, part, arrives, names];
         Some(Nearby {
             from: bind(device, "light nearby", &works.near_layout, &from),
             groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
             views,
+            lamps,
         })
     }
 
@@ -984,12 +997,13 @@ impl Works {
             format: HDR,
             view_dimension: wgpu::TextureViewDimension::D2,
         };
-        let near_layout = layout(
-            device,
-            "light nearby",
-            compute,
-            &[plain, flat, flat, plain, uniform, flat],
-        );
+        let shadows = wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: OPEN,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        };
+        let near = [plain, flat, flat, plain, uniform, flat, shadows, shadows];
+        let near_layout = layout(device, "light nearby", compute, &near);
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
@@ -1150,13 +1164,20 @@ impl Works {
         };
         let mut lamps: Vec<PointLight> = Vec::new();
         let mut no_room = Vec::new();
+        let mut placed = 0;
         for some in [lights, glows] {
             let first = lamps.len();
+            placed = first;
             let shining =
                 |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
             lamps.extend(some.iter().filter(shining));
             lamps[first..].sort_by(|a, b| gives(b).total_cmp(&gives(a)));
             no_room.extend(lamps.drain(LAMPS.min(lamps.len())..));
+        }
+        // Rays do not look whether something is in the way of what glows on all sides. There are many such
+        // lamps at night, and to look took 4 ms more on a small card.
+        for glowing in &mut lamps[placed..] {
+            glowing.shadow &= glowing.panel.is_some();
         }
         let packed: Vec<PackedLight> = lamps
             .iter()

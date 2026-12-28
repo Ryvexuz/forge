@@ -22,6 +22,8 @@ mod eyes;
 mod figures;
 #[path = "scene/focus.rs"]
 mod focus;
+#[path = "scene/glare.rs"]
+mod glare;
 #[path = "scene/glows.rs"]
 mod glows;
 #[path = "scene/grade.rs"]

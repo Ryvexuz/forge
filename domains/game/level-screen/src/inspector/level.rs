@@ -362,6 +362,14 @@ fn look(rows: &mut Rows<'_, '_>, world: &mut World<'_>) {
         max: 1.0,
         ..strength()
     };
+    let stops = NumberSpec::default().range(-16.0, 16.0);
+    world.number(rows, "Exposure", stops, look.exposure, |world, to| {
+        world.look.exposure = to;
+    });
+    let kelvin = NumberSpec::default().range(1700.0, 20_000.0);
+    world.number(rows, "White (K)", kelvin, look.white, |world, to| {
+        world.look.white = to;
+    });
     world.number(rows, "Eyes Adapt", share, look.adapt, |world, to| {
         world.look.adapt = to;
     });

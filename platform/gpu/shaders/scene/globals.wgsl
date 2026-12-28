@@ -46,7 +46,7 @@ struct Globals {
                             // last picture is of use to add to
     mirrors: vec4<f32>,     // how much of what stands around surfaces mirror, the roughness at which that
                             // ends, and how many steps a ray takes at most
-    mist: vec4<f32>,        // 1 when light hangs in the air
+    mist: vec4<f32>,        // 1 when light hangs in the air; w: the first lamp that stands for something that glows
     eyes: vec4<f32>,        // 1 when exposure follows the picture, and how much of the way to middle grey dark
                             // and bright parts go
     // Clouds with depth, as `cloud_map.wgsl` reads them: 1 when there are any, which two pictures are shown and

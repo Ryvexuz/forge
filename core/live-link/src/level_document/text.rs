@@ -405,6 +405,12 @@ impl Writer {
         let usual = Look::default();
         let curve = Curve::ALL.iter().find(|(curve, _)| *curve == look.curve);
         let mut line = format!("look {}", curve.map_or("neutral", |(_, name)| name));
+        if look.exposure != usual.exposure {
+            line += &format!(" exposure {}", number(look.exposure));
+        }
+        if look.white != usual.white {
+            line += &format!(" white {}", number(look.white));
+        }
         if look.adapt != usual.adapt {
             line += &format!(" adapt {}", number(look.adapt));
         }
@@ -1640,6 +1646,12 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
                 return Err(line.error(format!("a curve is one of {names}")));
             };
             look.curve = *curve;
+            if line.take("exposure") {
+                look.exposure = line.parse("a number of stops")?;
+            }
+            if line.take("white") {
+                look.white = line.parse("a temperature in kelvin")?;
+            }
             if line.take("adapt") {
                 look.adapt = line.parse("a share")?;
             }

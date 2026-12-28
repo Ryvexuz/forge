@@ -168,6 +168,54 @@ fn a_mirror_below_a_table_does_not_show_what_lies_on_it() {
 }
 
 #[test]
+fn lanterns_leave_no_streaks_with_ends_in_a_mirror() {
+    let _gpu = serial();
+    // Rays from the floor pass behind small things that hang above it. The picture shows only their fronts, so
+    // whether a ray went into one is a guess the further back it passed.
+    let hang = |side: f32| {
+        (0..7).map(move |i| {
+            let at = i as f32 - 3.0;
+            Instance::at(0, 5, [0.55 * at, side * 1.1, -4.0 - 0.9 * i as f32]).scaled([0.05; 3])
+        })
+    };
+    let scene = |below: Below| {
+        let mut world = world(below);
+        world.instances = match below {
+            Below::Floor(_) => vec![Instance::at(1, 0, [0.0; 3])],
+            Below::Copy => hang(-1.0).collect(),
+            Below::Nothing => Vec::new(),
+        };
+        world.instances.extend(hang(1.0));
+        world.materials.push(glowing([0.8, 0.8, 0.8]));
+        capture(&world)
+    };
+    let camera = Camera::look_at([0.0, 1.7, 3.0], [0.0, 0.3, -4.0], 0.8);
+    let frame = Frame::new(camera, mirroring(1.0));
+    let truth = shot(&mut scene(Below::Copy), &frame);
+    let mut mirror = scene(Below::Floor(0.0));
+    shot(&mut mirror, &frame);
+    let image = shot(&mut mirror, &frame);
+    // Only what the floor shows. A ray that goes into something from behind meets it further up in the picture
+    // than it should, so a streak ends there.
+    let light = |image: &CapturedImage| {
+        let dark = i32::from(image.pixel(2, SIZE.1 - 3)[1]);
+        let at = |x, y| i32::from(image.pixel(x, y)[1]) - dark;
+        let floor = (0..SIZE.0).flat_map(|x| (SIZE.1 / 2..SIZE.1 - 1).map(move |y| (x, y)));
+        let (mut all, mut step) = (0, 0);
+        for (x, y) in floor {
+            all += at(x, y).max(0);
+            step = step.max(at(x, y + 1) - at(x, y));
+        }
+        (all as f32, step)
+    };
+    let ((right, _), (shown, step)) = (light(&truth), light(&image));
+    println!("{shown} for {right}, and by {step} at once where a streak ends");
+    assert!(right > 20_000.0, "{right}");
+    assert!((shown / right - 1.0).abs() < 0.1, "{shown} for {right}");
+    assert!(step < 100, "{step}");
+}
+
+#[test]
 fn mirrors_follow_a_moving_eye() {
     let _gpu = serial();
     let mut scene = capture(&world(Below::Floor(0.0)));
