@@ -42,8 +42,14 @@ struct Look {
     first: u32,
     seed: u32,
     weight: f32,
-    ends: u32,
+    /// [`ENDS`] and [`QUICK`].
+    kind: u32,
 }
+
+/// These are the last of its rays.
+const ENDS: u32 = 1;
+/// There is one ray for four texels.
+const QUICK: u32 = 2;
 
 /// Places that are tried in a frame, for one cell.
 const TRIES: u32 = 6;
@@ -61,6 +67,8 @@ struct Known {
     /// Where it is, or where it has been looked for.
     cell: [i32; 3],
     place: Option<Vec3>,
+    /// Whether it has been looked at with a ray for each texel. The first time is quicker.
+    is_sharp: bool,
     /// Times that rays have looked all around since something changed.
     rounds: u16,
     /// How much it counts. Nothing before the first round is over.
@@ -74,6 +82,7 @@ struct Known {
 const UNKNOWN: Known = Known {
     cell: super::NOWHERE,
     place: None,
+    is_sharp: false,
     rounds: 0,
     share: 0.0,
     hidden: 0,
@@ -257,7 +266,7 @@ impl Outlooks {
                 let of = |grid, cell: [i32; 3], away| {
                     let known = &self.known[slot(grid, cell)];
                     let since = if known.cell == cell { known.tried } else { 0 };
-                    nearest(16.0, since, away)
+                    nearest(16.0, since, away - 1.5 * grid as f32)
                 };
                 of(*g, *a, *near).total_cmp(&of(*h, *b, *far))
             });
@@ -306,6 +315,7 @@ impl Outlooks {
             let known = &mut self.known[at];
             // What it knows of the old place is of use until it knows the new one.
             (known.place, known.rounds, known.hidden) = (Some(place), 0, 0);
+            known.is_sharp = false;
             known.checked = frame;
             self.job = self.job.filter(|job| job.slot != at);
         }
@@ -317,9 +327,10 @@ impl Outlooks {
             let at = slot(grid, cell);
             let known = &self.known[at];
             let place = known.place.filter(|_| known.cell == cell)?;
-            // One that shows something is less urgent than any near one that shows nothing.
+            // One that shows something is less urgent than any near one that shows nothing, and a few far apart are
+            // of use sooner than many next to each other.
             let waits = if known.share > 0.0 { 3.0 } else { 0.0 };
-            let cost = away + waits + 2.0 * f32::from(known.rounds) + grid as f32;
+            let cost = away + waits + 2.0 * f32::from(known.rounds) - 1.5 * grid as f32;
             (known.rounds < STEADY).then_some((cost, at, place))
         });
         let (_, slot, place) = known.min_by(|(a, ..), (b, ..)| a.total_cmp(b))?;
@@ -354,20 +365,31 @@ impl Outlooks {
         };
         let known = &mut self.known[job.slot];
         let most = if known.rounds >= CALM { most / 4 } else { most };
-        let groups = most.max(1).min(GROUPS - job.sent);
+        let (all, quick) = if known.is_sharp {
+            (GROUPS, 0)
+        } else {
+            (GROUPS / 4, QUICK)
+        };
+        let groups = most.max(1).min(all - job.sent);
         let mut look = Look {
             place: job.place,
             slot: job.slot as u32,
             first: job.sent,
             seed: job.seed,
             weight: 1.0 / (f32::from(known.rounds) + 1.0),
-            ends: 0,
+            kind: quick,
         };
         job.sent += groups;
-        let ends = job.sent == GROUPS;
-        look.ends = u32::from(ends);
+        let ends = job.sent == all;
+        look.kind |= u32::from(ends) * ENDS;
         if ends {
-            known.rounds = if job.stale { 0 } else { known.rounds + 1 };
+            // What a quick look has found makes way for the next.
+            known.rounds = if job.stale || !known.is_sharp {
+                0
+            } else {
+                known.rounds + 1
+            };
+            known.is_sharp = true;
             known.share = known.share.max(1.0 / APPEARS);
         }
         self.job = (!ends).then_some(job);
@@ -722,11 +744,12 @@ mod tests {
             assert!((0..3).all(|k| p[k] > HOUSE[0][k] && p[k] < HOUSE[1][k]));
         }
         let ends = orders.iter().filter(|o| o.ends).count();
-        assert_eq!(ends, places.len() * usize::from(STEADY));
+        assert_eq!(ends, places.len() * (1 + usize::from(STEADY)));
         assert!(orders.iter().all(|o| o.groups <= 100));
         assert!(frames(&mut outlooks, eye, 100).is_empty());
-        // The first is the nearest.
-        assert_eq!(orders[0].look.place.map(|v| (v / 4.0).floor()), [0.0; 3]);
+        // Each begins with a quick look.
+        let quick = orders.iter().filter(|o| o.ends && o.look.kind & QUICK != 0);
+        assert_eq!(quick.count(), places.len());
 
         // Whoever leaves the house finds others outside.
         let outside = [5.0, 1.5, 0.5];
@@ -772,7 +795,7 @@ mod tests {
         open(&mut outlooks, [0.5, 1.5, 0.5], 3000);
         assert!(outlooks.known.iter().all(|k| k.share == 1.0));
         let orders = open(&mut outlooks, [16.5, 1.5, 0.5], 40);
-        let new = orders.iter().find(|o| o.look.place[0] > 8.0);
+        let new = (orders.iter()).find(|o| (o.look.slot as usize) < EACH && o.look.place[0] > 8.0);
         let new = new.expect("something new to see").look;
         assert_eq!((new.first, new.weight), (0, 1.0));
         // In the end all of them are around the eye again.

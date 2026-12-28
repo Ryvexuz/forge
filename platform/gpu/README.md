@@ -564,9 +564,11 @@ A smooth surface follows its ray through the distances in the two cubes that sui
 those say that something is. So the picture in it moves as it should when the eye does. Rougher surfaces take a softer
 level, and from a roughness of 0.5 on they do without.
 
-- The nearest come first. Each looks around twelve times, which takes the noise out, and then rests until something
-  changes near it. Until its turn comes it is as much darker or brighter as the probes say that the place has become,
-  so a lamp that goes out is gone from windows as soon as from walls.
+- The nearest come first, those of the wide grid before those of the fine one, and each starts with a quick look, a
+  ray for four texels. So a second after the start there is something to see everywhere. Then each looks around twelve
+  times, which takes the noise out, and then rests until something changes near it. Until its turn comes it is as much
+  darker or brighter as the probes say that the place has become, so a lamp that goes out is gone from windows as soon
+  as from walls.
 - Each triangle has one colour there, as for all rays, so a mirrored wall has no bricks. Figures with joints and grass
   are missing, and a texel is a degree wide: right for windows, paint and wet stone, and too little for a large clean
   mirror, which wants a picture of its own.
@@ -574,7 +576,7 @@ level, and from a roughness of 0.5 on they do without.
   also take what probes leave.
 
 `tests/scene/outlooks.rs` has a room with bright boards on its walls, none of them in the picture. What a floor of
-polished metal shows is 11 % off, and 49 % with probes alone. A black polished floor is 21 % off. Light from the next
+polished metal shows is 9 % off, and 49 % with probes alone. A black polished floor is 14 % off. Light from the next
 room is less than a hundredth of what the same lamp gives here.
 
 In a street of 2.8 million triangles at 1920 × 1080 on a Radeon 740M they take 0.8 to 1.6 ms while there is something
@@ -794,6 +796,8 @@ along shores, on the crests of high waves and where a river is steep.
   ground of a lake where it cannot find the picture of its surface.
 - How far it is to the ground comes from a picture of half the size, so the edge of a bank below the surface
   has small steps where deep water begins behind it.
+- Where light bounces, water takes from [outlooks](#outlooks) what is not in the picture, such as a wall above its
+  upper edge.
 - What a mirror cannot find is the sky, never the ground below the horizon, as beyond open water is more water.
 - From close above the surface, what lies on the ground jumps to the side where a post stands before it, as what
   is in front of the water is not looked through, and edges of what the water mirrors have small steps.

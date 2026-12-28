@@ -87,7 +87,8 @@ fn outlooked(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32) ->
         let spacing = g.outlooks[grid].w;
         let lowest = vec3<i32>(g.outlooks[grid].xyz);
         let at = pos / spacing - g.outlooks[grid].xyz - 0.5;
-        let border = min(at + 0.5, vec3<f32>(OUTLOOK_CELLS) - 0.5 - at);
+        // Half a cell further than the outermost, as a floor is often right there.
+        let border = min(at + 1.0, vec3<f32>(OUTLOOK_CELLS) - at);
         let inside = clamp(2.0 * min(border.x, min(border.y, border.z)), 0.0, 1.0);
         if (inside <= 0.0) {
             continue;

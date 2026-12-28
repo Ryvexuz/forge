@@ -6,7 +6,7 @@ struct Look {
     first: u32,
     seed: u32,
     weight: f32,
-    ends: u32,
+    kind: u32,
 };
 
 @group(0) @binding(0) var<storage, read> look: Look;
@@ -16,6 +16,7 @@ struct Look {
 @group(0) @binding(3) var faces: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(4) var places: texture_storage_2d<rgba32float, write>;
 
+const ENDS: u32 = 1u;
 const LOOK_SIDE: u32 = 96u;
 const TEXELS: u32 = 55296u;
 const ALL: u32 = 64u;
@@ -34,7 +35,7 @@ fn brighter(slot: u32) -> vec3<f32> {
 // Outlooks show what they know as bright as it is by now.
 @compute @workgroup_size(64)
 fn cs_tell(@builtin(local_invocation_index) i: u32) {
-    if (look.ends == 1u && i == look.slot) {
+    if ((look.kind & ENDS) != 0u && i == look.slot) {
         found[TEXELS + ALL + i] = found[TEXELS + i];
         textureStore(places, vec2<u32>(i, 0u), vec4<f32>(look.place, 1.0));
     }
