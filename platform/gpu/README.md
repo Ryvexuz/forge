@@ -379,6 +379,16 @@ in a picture with four channels. Lamps next to each other have different ones, a
 gives the most there leads its channel. So every place has its own four, however many there are in the picture.
 What the others give, and that of a lamp that is about to be overtaken, comes the other way.
 
+In motion the pass for one pixel in four finds the light of every second one, like the fields of a chessboard, and
+the rest takes what the last frame found there, moved to where it is now. That goes for what is still in view, at
+the same distance and not next to a figure that moves; all else is found at once. A lamp that suddenly gives more
+or less than a twentieth of the brightest one starts everything anew, as do a cut and a change of quality. What is kept
+came from the pass itself and never from what was kept before, so nothing trails or fades in. A moving picture is on
+average 0.1 of 255 off one that finds all of it, and stills find all of it (`light_that_is_kept_for_a_frame…` in
+`tests/scene/glows.rs`).
+In Bistro at night that saves 1.4 of 6.9 ms (740M, 1920 × 1080). Where nothing glows all of it is found, as looking up
+what was found takes longer than that saves.
+
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
   beside it.
@@ -389,8 +399,8 @@ What the others give, and that of a lamp that is about to be overtaken, comes th
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
 - `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`, and
   `Quality::sharp_glows` how many of them may light each pixel for itself: 8, 16 and 48. Before one goes it fades.
-- What gives less than a hundredth of the light that a place has already is left out there, for its shadow would
-  cost as much as that of the strongest.
+- What gives less than a fiftieth of the light that a place has already is left out there, for its shadow would
+  cost as much as that of the strongest. Up to three times that it fades.
 - Rays of the probes do not look whether something is in the way of a ball. In a street with 35 lanterns that
   takes 4 ms more.
 - What bends on its joints does not light anything yet. A part that hangs on one joint does.
@@ -408,6 +418,13 @@ many registers the busiest place of the shader needs, as that says how many pixe
 
 - What needs the most, looking into the picture and the probes for smooth surfaces, comes before all that only
   the end needs. New work belongs where little else is held.
+- What is known of a surface and is needed after that is held as half floats, and directions as two numbers of 16 bits
+  (`held.wgsl`). That takes 16 registers instead of 40, and no pixel of Bistro at night gets more than 21 of 255 apart
+  by it, 65 of 2 million more than 4.
+- A function in a loop has a single way out. With several, compilers hold all that it returns from one round to the
+  next. For a lamp that was eight registers.
+- Compilers put the same steps together wherever they are, and hold what they find in between. `once_more` keeps them
+  from that where three registers cost more than three steps.
 - What a picture does without, such as lamps, shadow maps for them, decals or mirrors, is not in the pipelines that
   draw it (`without` in `light.wgsl`). They are made in the background, and general ones draw the same until then.
 - Pixels that find no light of their own in the pass for light nearby ask the probes once, for all directions.
@@ -415,7 +432,7 @@ many registers the busiest place of the shader needs, as that says how many pixe
   0.3 ms of 14 in a street where most have none.
 
 `RADV_DEBUG=shaderstats` with `MESA_SHADER_CACHE_DISABLE=true` prints the registers of each shader ("Pre-Sched
-VGPRs"). Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
+VGPRs"). With `ps,ir,shaderstats,nocache` and `ACO_DEBUG=liveinfo` it prints how many are held at each instruction. Solid surfaces before and after this, in milliseconds at 1920 × 1080, two rounds of both in turns while
 other programs were compiling:
 
 | | Samples, all pixels | Temporal, all pixels | Samples, half | Temporal, half |
@@ -546,6 +563,13 @@ around where that was and where it is now are, with all that throws a shadow the
 new one. In Foundry, where workers walk under 26 of those maps, their shadows took 1.2 to 1.7 ms before at
 1920 × 1080 and 0.5 to 0.7 ms since then, and at half of the size 1.2 to 1.6 and 0.7 to 1.0.
 
+To keep a surface from shading itself, its place is usually moved off it along the normal before the map is read.
+Under a low sun that moves the edge of a shadow by five times as much, 25 centimetres on the ground of a square, and what
+stands on the ground has a gap in front of its shadow. So the edge of a soft shadow is looked for from the place
+itself, and what is too close to it along the light to be told from the surface is left out there. That can be a metre
+under a low sun, or a real pillar. It is looked for once more from the moved place, where its shadow has had no room to
+move, and the darker of the two counts.
+
 ## Corners, and small things in the sun
 
 Where things stand close to each other less light gets in from the surroundings. With `Post::occlusion`
@@ -618,6 +642,9 @@ this one. The rougher the surface and the longer the way, the softer the part of
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
 - Glass and blended things mirror what is around them, and are in the mirror themselves where the depth of what
   is behind them leads. Grass has no mirrors and is not found by the rays, only seen behind other things.
+- The picture shows only the fronts of things. Where a ray passes behind one it may meet it or not, the less
+  surely the further behind. What is more than 16 times as bright as what is around it counts for less
+  there, so that lamps have no streaks.
 - The first picture, and the first after the eye has jumped, have none. Parallel views never do.
 - `Quality::mirrors` says how many steps a ray takes at most: 64 at `high`, 128 at `best`. `low` and `medium`
   have no mirrors.

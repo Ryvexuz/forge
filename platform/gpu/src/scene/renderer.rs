@@ -418,7 +418,9 @@ struct Targets {
     mask: Option<Mask>,
     /// For particles at full and at half size, once there are any.
     layers: [Option<Layer>; 2],
-    frame: wgpu::BindGroup,
+    /// For each of the two sets of pictures with light nearby, and which of them this frame reads.
+    frame: [wgpu::BindGroup; 2],
+    now: usize,
     /// The same for passes that make what `frame` reads.
     before: wgpu::BindGroup,
     /// Bounced light, while there is any.
@@ -604,6 +606,8 @@ pub struct SceneStats {
     pub lamp_maps: u32,
     /// Shadow maps of the sun that something was drawn to.
     pub sun_maps: u32,
+    /// Whether one half of the pixels kept the light that the last frame had found for them.
+    pub light_kept: bool,
     /// Things nearby that light goes through and does not bounce off, because the card has no room for them.
     pub left_out: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
@@ -941,6 +945,9 @@ impl SceneRenderer {
 
     /// Which costly parts to draw. All of them at first.
     pub fn set_quality(&mut self, quality: Quality) {
+        if quality != self.quality {
+            self.find_anew();
+        }
         self.quality = quality;
         // Models that are loaded from now on get ready for that.
         let sampling = sampling_of(quality, self.stills);
@@ -1017,8 +1024,16 @@ impl SceneRenderer {
         self.loaded = guarded(&self.ctx, upload)?;
         self.kept.iter_mut().for_each(Kept::forget);
         self.lamp_shadows.forget();
+        self.find_anew();
         self.stats.loads += 1;
         Ok(())
+    }
+
+    /// The next frame keeps nothing of the light on what the last one showed.
+    fn find_anew(&mut self) {
+        if let Some(nearby) = self.targets.as_mut().and_then(|t| t.nearby.as_mut()) {
+            nearby.forget();
+        }
     }
 
     /// Uploads a model. Place it with [`Frame::models`].
@@ -2307,6 +2322,21 @@ impl SceneRenderer {
             }
             self.eyes.forget();
         }
+        let mut light_kept = false;
+        if let Some(nearby) = &mut targets.nearby {
+            if globals.bounced[0] > 0.0 {
+                if self.stills || frame.cut {
+                    // Pictures that stand alone have nothing from others.
+                    nearby.forget();
+                }
+                let lamps = &packed[placed_lamps..];
+                let leading = first_glowing - placed_lamps;
+                targets.now = nearby.turn(&ctx, &view, lamps, leading);
+                light_kept = nearby.keeps();
+            } else {
+                nearby.forget();
+            }
+        }
         let seen_before = targets.mirrors.as_mut().and_then(|m| m.turn(&view));
         if seen_before.is_some() {
             let share = frame.environment.mirrors.min(1.0);
@@ -2749,7 +2779,8 @@ impl SceneRenderer {
             self.bounce.gather(enc, &targets.before, nearby, stamps);
         } else if let Some(nearby) = targets.nearby.as_ref().filter(|_| shades) {
             // The scene pass reads it there even as long as shaders for bounced light are not ready.
-            let [from, to] = [&targets.occlusion[1], &nearby.open].map(wgpu::TextureView::texture);
+            let [.., open] = &nearby.views[targets.now];
+            let [from, to] = [&targets.occlusion[1], open].map(wgpu::TextureView::texture);
             enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
         }
         if let Some(cells) = targets.mist.as_ref().filter(|_| globals.mist[0] > 0.0) {
@@ -2774,7 +2805,7 @@ impl SceneRenderer {
             &ctx,
             enc,
             &self.layouts,
-            [&targets.frame, &loaded.bindings],
+            [&targets.frame[targets.now], &loaded.bindings],
             &grass,
             |away| globals.right[3] * if view.parallel { 1.0 } else { away },
             self.quality.plants,
@@ -2825,7 +2856,7 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &targets.frame, &[]);
+            pass.set_bind_group(0, &targets.frame[targets.now], &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
             let sky = |pass: &mut wgpu::RenderPass| {
                 if frame.backdrop == Backdrop::Sky {
@@ -2860,7 +2891,7 @@ impl SceneRenderer {
             color: &targets.color,
             depth: &targets.depth,
             distance: &targets.distance,
-            frame: &targets.frame,
+            frame: &targets.frame[targets.now],
             world: &loaded.bindings,
         };
         if let (true, Some((_, first))) = (wet, &targets.behind) {
@@ -2909,7 +2940,7 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &targets.frame, &[]);
+            pass.set_bind_group(0, &targets.frame[targets.now], &[]);
             pass.set_bind_group(1, &loaded.bindings, &[]);
             draw_models(&mut pass, Stage::Scene, &clear_models);
             if !apart {
@@ -2937,7 +2968,7 @@ impl SceneRenderer {
                 let waits = ends && next.is_none() && sprites.is_empty() && !adds && !dims;
                 if let Some(layer) = layer {
                     draws.set(draws.get() + clouds.len() as u32);
-                    let world = [&targets.frame, &loaded.bindings];
+                    let world = [&targets.frame[targets.now], &loaded.bindings];
                     let times = stamps.pass(Part::Clear);
                     self.particles.fill(enc, layer, world, &clouds, times);
                     if waits {
@@ -2961,7 +2992,7 @@ impl SceneRenderer {
                     self.particles.lay(&mut pass, layer, &clouds);
                     pass.set_scissor_rect(0, 0, inner.0, inner.1);
                 }
-                pass.set_bind_group(0, &targets.frame, &[]);
+                pass.set_bind_group(0, &targets.frame[targets.now], &[]);
                 pass.set_bind_group(1, &loaded.bindings, &[]);
                 veils(&mut pass, next.map_or(&[], |g| *g));
                 if ends {
@@ -3240,6 +3271,7 @@ impl SceneRenderer {
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
             left_out: rule.left_out,
+            light_kept,
             sun_maps: drawn_to as u32,
             loads: self.stats.loads,
             compiling,
@@ -3374,9 +3406,10 @@ impl SceneRenderer {
             behind: None,
             mask: None,
             layers: [None, None],
-            frame: self.frame_group(&occlusion[1], nothing, near, surrounded),
-            before: self.frame_group(nothing, nothing, (None, None, None, None), surrounded),
-            glancing: self.frame_group(nothing, nothing, sees, surrounded),
+            frame: self.frame_groups(&occlusion[1], nothing, near, surrounded),
+            before: self.frame_group(nothing, nothing, (None, None, None, None), 0, surrounded),
+            now: 0,
+            glancing: self.frame_group(nothing, nothing, sees, 0, surrounded),
             glances,
             nearby,
             mirrors,
@@ -3507,22 +3540,33 @@ impl SceneRenderer {
         self.marks.set_sampling(sampling);
     }
 
-    /// What every shader of the scene pass reads.
+    fn frame_groups(
+        &self,
+        occlusion: &wgpu::TextureView,
+        behind: &wgpu::TextureView,
+        near: Near<'_>,
+        surrounded: bool,
+    ) -> [wgpu::BindGroup; 2] {
+        [0, 1].map(|now| self.frame_group(occlusion, behind, near, now, surrounded))
+    }
+
+    /// What every shader of the scene pass reads, with one of the two sets of light nearby.
     fn frame_group(
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
         (nearby, mirrors, mist, glances): Near<'_>,
+        now: usize,
         surrounded: bool,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
-        let occlusion = nearby.map_or(occlusion, |near| &near.open);
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
         let around = panorama.unwrap_or(&self.painted);
         let [colors, details] = &self.decals.views();
         let nothing = &self.nothing;
-        let [light, lean, part] = nearby.map_or([nothing; 3], |near| near.views.each_ref());
-        let [open, names] = nearby.map_or([nothing; 2], |near| near.lamps.each_ref());
+        let [light, lean, part, open, names, shade] =
+            nearby.map_or([nothing; 6], |near| near.views[now].each_ref());
+        let occlusion = nearby.map_or(occlusion, |_| shade);
         let [nearest, seen] = mirrors.map_or([nothing; 2], |m| [&m.nearest, &m.seen]);
         bind(
             &self.ctx.device,
@@ -3574,7 +3618,10 @@ impl SceneRenderer {
     fn create_behind(
         &self,
         targets: &Targets,
-    ) -> (Option<(wgpu::Texture, wgpu::TextureView)>, wgpu::BindGroup) {
+    ) -> (
+        Option<(wgpu::Texture, wgpu::TextureView)>,
+        [wgpu::BindGroup; 2],
+    ) {
         use wgpu::TextureUsages as Usage;
         let (width, height) = targets.shown.inner;
         let copy = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -3597,13 +3644,13 @@ impl SceneRenderer {
             targets.mist.as_ref(),
             targets.glances.as_ref(),
         );
-        let group = self.frame_group(
+        let groups = self.frame_groups(
             &targets.occlusion[1],
             &whole,
             near,
             targets.shown.surrounded,
         );
-        (Some((copy, first)), group)
+        (Some((copy, first)), groups)
     }
 }
 
