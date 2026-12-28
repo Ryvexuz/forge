@@ -3617,8 +3617,8 @@ asset end screen "menus/end.bsui"
   bytes 2164
 
 asset ending script "scripts/ending.luau"
-  sha256 32b812a16f8cbdd83ea9cf74ffa22bc7be6d180c6c2bac8df91b661489407c61
-  bytes 1057
+  sha256 cdec4be32625da4ed06a5614aa48f37f5b9c7bb86c400fdfb2b9fb4ef08b8c02
+  bytes 1155
 
 asset engine sound "sounds/engine_1.ogg"
   sha256 e8d2e6331091d8f51322e48232eaca0da801a07ffe0b56f307894253960dabdd
