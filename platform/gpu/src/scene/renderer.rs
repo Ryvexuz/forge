@@ -1631,9 +1631,11 @@ impl SceneRenderer {
         nearest.truncate(MAX_LIGHTS);
         let pixel = 2.0 * view.tan[1] / inner.1 as f32;
         let largest = self.quality.lamp_shadows.min(1024);
-        let casting = nearest.iter().filter(|l| l.shadow && largest > 0);
-        let mut casting: Vec<(&PointLight, f32)> = casting
-            .map(|l| (*l, lamps::wanted_size(l, &view, pixel)))
+        // Light of things that glow is gathered at half the size, and the air is coarser than that.
+        let pixels = (0..).map(|at| if at < first_glowing { pixel } else { 2.0 * pixel });
+        let mut casting: Vec<(&PointLight, f32)> = (nearest.iter().zip(pixels))
+            .filter(|(l, _)| l.shadow && largest > 0)
+            .map(|(l, pixel)| (*l, lamps::wanted_size(l, &view, pixel)))
             .collect();
         casting.sort_by(|(_, a), (_, b)| b.total_cmp(a));
         let shadowed = self.lamp_shadows.assign(&casting, largest);
