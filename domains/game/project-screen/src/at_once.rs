@@ -54,7 +54,7 @@ impl Found {
 /// words it is all of them, by their paths.
 pub fn find(root: &Path, words: &str) -> Result<Vec<Found>, String> {
     let shown = |e: asset_db::AssetDbError| e.to_string();
-    let query: Query = words.parse().map_err(|e| format!("{e}"))?;
+    let query: Query = words.parse()?;
     let mut catalog = Catalog::open(root, formats(root)).map_err(shown)?;
     catalog.refresh().map_err(shown)?;
     let sort = match words.trim() {

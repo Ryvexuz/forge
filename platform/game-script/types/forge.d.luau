@@ -410,6 +410,7 @@ declare world: {
 			-- how high it stands, and it is night when it is well below the horizon.
 			from: vector?,
 			color: vector?,
+			-- Leave it alone in a sky with air, where a weaker sun makes the evening black.
 			strength: number?,
 			-- The light that the sky itself gives, as `ambient` in the level.
 			sky: number?,

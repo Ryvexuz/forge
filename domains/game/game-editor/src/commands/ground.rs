@@ -203,7 +203,8 @@ reflect! {
 reflect! {
     #[reflect(version = 1)]
     pub struct NewName {
-        #[reflect(help = "Without it, one that is free.")]
+        #[reflect(help = "Letters, digits, `_`, `-` and `.`, without spaces. Without it, one that is \
+                          free.")]
         name: Option<String>
     }
 }

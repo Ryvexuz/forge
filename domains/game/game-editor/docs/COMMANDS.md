@@ -30,10 +30,56 @@ end
 print(object.list({}).count, "objects")
 ```
 
-All of a script is one step to undo. If it ends with an error, nothing has changed. It is in the same sandbox as
-the scripts of a game, with the same limits on work and memory. It has no files, no network and no programs, only
-the commands, and those stay in the project folder. A new game has `tools/camp.luau` as an example: it makes a
-small level out of nothing.
+All of a script is one step to undo. If it ends with an error, nothing has changed: files that it made, brought in or
+replaced are as they were, too. What it had deleted, or written with `level.save` and `file.save`, stays so. It is in the
+same sandbox as the scripts of a game. It has no network and no programs, only the commands, and those stay in the
+project folder. A new game has `tools/camp.luau` as an example: it makes a small level out of nothing.
+
+- `pcall` around a command gives an error object. `tostring(why)` is its text.
+- Words given to a script are in the table `arguments`, not in `...`.
+
+A script may do more than one of a game, since somebody can stop it: 20,000,000 units of work, 96 MiB of memory, and
+1,100,000 values in what it hands to one command. That is enough for all heights of the finest small ground, 1025 x 1025
+points, in one go. Scripts of a game keep 200,000 units, 16 MiB and 65,536 values, and cannot change that.
+
+**Memory of one hand-over.** Handing over those 1025 x 1025 heights took 88 MB more at its peak than the program needs
+without it. The worst that was found is a million values as 540,000 tables of one number each: 570 MB more. Both limits
+together bound it, as a value must have been in the 96 MiB of the script first and only 1,100,000 come out. The memory is
+free again when the command is done.
+
+## Files of the project
+
+| Command | What it does |
+|---|---|
+| `file.find` | Finds files by words, as the search of the Files panel does, and says what is in them |
+| `file.bring_in` | Copies models, pictures and sounds from elsewhere into the project, with what they need |
+| `file.delete` | Deletes files that nothing in the project needs |
+| `model.make` | Makes a model of boxes, cylinders and outlines, with doors, windows and bevelled edges |
+| `file.create` | Makes a file with an editor of its own. `ready` takes a ready-made material or menu, `of` a material to go by |
+| `game.export` | Writes the game into a new folder, so that others can play it |
+
+```lua
+file.create({ kind = "material", path = "materials/wall", ready = "plaster" })
+model.make({ path = "models/hut", parts = {
+    { size = { 4, 3, 0.3 }, at = { 0, 1.5, 0 }, look = "wall", openings = { { at = { 0, 0 }, size = { 1, 2.1 } } } },
+} })
+object.create({ name = "Hut", collider = { shape = "mesh" }, model = { file = "models/hut.glb",
+    materials = { { on = "wall", file = "materials/wall.bsmat" } } } })
+```
+
+A person opens a window to choose files from anywhere. Scripts and agents get only what was named when the program was
+started: `--from FOLDER` for `file.bring_in`, which can be there more than once, and `--to FOLDER` for `game.export`.
+Without them both say so and do nothing.
+
+## The level as a whole
+
+- `level.check` reads all files and asks the game itself, without playing. What it lists would keep the game from
+  starting, such as a figure whose animation needs a joint it does not have. It also names directional lights that would
+  not shine.
+- `object.change` takes `name`, `at`, `turn` and `scale` as `object.create` does, and any of the parts.
+- `ground.remove` takes the ground away. `plant.clear` keeps plants off places, such as where a house stands, and
+  `ground.read` lists those places as `clearings`.
+- Layers and plants of the ground have names without spaces: letters, digits, `_`, `-` and `.`.
 
 ## Files with an editor of their own
 
@@ -78,7 +124,7 @@ and settings, and compare them with the originals.
 ## Without a window
 
 ```text
-forge-studio --script tools/camp.luau levels/camp.bslevel 12
+forge-studio --script [--apart] [--from FOLDER]… [--to FOLDER] tools/camp.luau levels/camp.bslevel 12
 ```
 
 The level is made if it is not there. The script has to write it with `level.save()`. What it prints and returns
@@ -87,7 +133,7 @@ goes to standard output. If something is wrong, that goes to standard error and 
 ## Agents
 
 ```text
-forge-studio --agent [--look-only] LEVEL
+forge-studio --agent [--look-only] [--apart] [--from FOLDER]… [--to FOLDER] LEVEL
 ```
 
 is a server for the Model Context Protocol on standard input and output. It opens no port. For example:
@@ -102,11 +148,23 @@ is a server for the Model Context Protocol on standard input and output. It open
 | `run` | Runs one command |
 | `script` | Runs a script, from its text or from `tools/`. It is the best way to make a lot |
 | `look` | A picture of the level, from anywhere |
+| `play` | Plays the level by instructions, as somebody at the keyboard would, and shows what the player sees |
 
 `run` and `script` give a picture as well if they are asked for one. With `--look-only`, no command that changes
 anything is there. Nothing is written until `level.save` and `file.save`.
 
+The level and its project folder need not be there yet.
+
+A picture has no icons of lamps and sounds and no handles in it; `view.show` with `marks` brings them back. It shows files as
+they are at that moment. If something cannot be shown, that is said beside the picture. The first picture after many new
+models or materials can say *The picture is not finished yet; look again*, while shaders are made.
+
 Without a graphics card the picture shows lines, and says so.
+
+`play` takes one instruction on a line, such as `hold w`, `until 600 won` or `picture end.png`. `docs/WORLD.md` of the game
+runtime has all of them. With `keep` they stay in the project as a rehearsal, which `broadsword-game --rehearse` plays again.
+
+Steps in the panel of a file have their own undo there: an agent takes back only its own steps, as in the level.
 
 ## In a window that is open
 
