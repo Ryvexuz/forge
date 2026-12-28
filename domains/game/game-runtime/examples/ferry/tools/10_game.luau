@@ -12,6 +12,7 @@ for name, path in {
 	water = "sounds/water_1.ogg", wind = "sounds/wind_1.ogg", crickets = "sounds/crickets_1.ogg", engine = "sounds/engine_1.ogg",
 	match = "sounds/match_1.wav", horn = "sounds/horn_1.ogg", bell = "sounds/bell_1.ogg", won = "sounds/won_1.ogg", lost = "sounds/lost_1.ogg",
 	ui_press = "sounds/ui_press_1.wav", title = "menus/title.bsui", pause = "menus/pause.bsui", ["end"] = "menus/end.bsui",
+	comes = "cutscenes/comes.bsseq", passes = "cutscenes/passes.bsseq",
 } do
 	file.add({ path = path, name = name })
 end
@@ -30,35 +31,43 @@ local function figure(name: string, model: string, graph: string, at: { number }
 	end
 	object.create(what)
 end
-figure("Walker", "people/Construction_Female_01.glb", "people/woman.bsanim", { 4.4, 43 }, 8, {
+figure("Walker", "people/Female_Adult_04.glb", "people/woman.bsanim", { 4.4, 43 }, 8, {
 	tags = { "player" }, script = { file = "scripts/walker.luau" },
 })
-figure("Keeper", "people/Male_Adult_20.glb", "people/keeper.bsanim", { -2.2, 17.4 }, 160, {
+figure("Keeper", "people/Male_Adult_20.glb", "people/keeper.bsanim", { -2.0, 18.6 }, 160, {
 	walker = { speed = 1 }, mind = "minds/keeper.bsmind", script = { file = "scripts/keeper.luau" },
 	senses = { sight = 9, angle = 200, near = 3, notice = 0.3, remember = 3, of = { "player" } },
 })
 object.create({ name = "Camera", at = { 4.8, 3.4, 46.5 }, camera = { fov = 58, near = 0.08, far = 900, active = true }, script = { file = "scripts/camera.luau" } })
 object.create({ name = "Evening", at = { 0, 6, 30 }, script = { file = "scripts/evening.luau" } })
 object.create({ name = "Display", at = { 0, 7, 30 }, script = { file = "scripts/display.luau" } })
-for name, at in { by_board = { -2.0, 17.6 }, at_shore = { -3.4, 10.4 }, at_door = { -9.6, 26.6 }, at_jetty = { 0.2, 12.2 } } do
+for name, at in { by_board = { -2.2, 19.2 }, at_shore = { 2.6, 9.6 }, at_door = { 10.4, 28.0 }, at_jetty = { 0.2, 12.2 } } do
 	object.create({ name = name, at = { at[1], high(at[1], at[2]), at[2] }, tags = { "place" } })
 end
 
--- The ferry waits far out, and there are two ways for it.
-object.create({ name = "Way In", at = { 0, 0, 0 }, path = { width = 4, points = {
-	{ at = { 118, 0, -176 } }, { at = { 60, 0, -128 } }, { at = { 14, 0, -84 } }, { at = { 0.6, 0, -50 } }, { at = { 0, 0, -26.2 } },
-} } })
-object.create({ name = "Way By", at = { 0, 0, 0 }, path = { width = 4, points = {
-	{ at = { 118, 0, -176 } }, { at = { 60, 0, -104 } }, { at = { -10, 0, -82 } }, { at = { -90, 0, -110 } }, { at = { -160, 0, -150 } },
-} } })
+-- The ferry waits far out. A cutscene brings it in, or past.
+object.create({ name = "Ending", at = { 0, 0, 0 }, script = { file = "scripts/ending.luau" }, sequence = { file = "cutscenes/comes.bsseq" } })
+for _, name in { "Shore Camera", "Jetty Camera" } do
+	object.create({ name = name, at = { 0, 12, -80 }, camera = { fov = 46, near = 0.1, far = 900 } })
+end
 for _, thing in object.list({ name = "Ferry" }).objects do
 	if thing.name == "Ferry" then
-		object.place({ ids = { thing.id }, at = { 118, 0, -176 }, turn = { 0, 130, 0 } })
+		object.place({ ids = { thing.id }, at = { 52, 0, -104 }, turn = { 0, 135, 0 } })
 		object.change({ ids = { thing.id }, collider = { shape = "mesh", body = "kinematic" }, script = { file = "scripts/ferry.luau" } })
-		object.create({ name = "Lamp on the Mast", at = { 0, 4.7, 3.9 }, parent = thing.id, light = { color = { 1, 0.78, 0.5 }, intensity = 40, range = 26, size = 0.2, shadows = false } })
+		local function lamp(name: string, at: { number }, bright: number, range: number, shadows: boolean)
+			object.create({ name = name, at = at, parent = thing.id, light = { color = { 1, 0.74, 0.44 }, intensity = bright, range = range, size = 0.2, shadows = shadows } })
+		end
+		lamp("Lamp in the Saloon", { 0, 2.75, 2.7 }, 9, 7, true)
+		lamp("Lamp in the Wheelhouse", { 0, 4.6, 2.4 }, 3, 3.5, false)
+		lamp("Lamp over the Deck", { 0, 5.2, 0.6 }, 26, 16, true)
+		object.create({ name = "Passenger", at = { -0.7, 1.0, -3.6 }, parent = thing.id, model = { file = "people/Male_Adult_03.glb", graph = "people/keeper.bsanim" } })
 	elseif thing.name == "Ferry House" then
 		object.change({ ids = { thing.id }, tags = { "home" } })
-		object.create({ name = "Light at the Door", at = { 1.2, 2.45, 5.0 }, parent = thing.id, tags = { "porch_light" }, light = { color = { 1, 0.66, 0.34 }, intensity = 9, range = 8, size = 0.12, shadows = true } })
+		object.create({ name = "Light at the Door", at = { 1.2, 2.45, 4.1 }, parent = thing.id, tags = { "porch_light" }, light = { color = { 1, 0.66, 0.34 }, intensity = 9, range = 8, size = 0.12, shadows = true } })
+		object.create({ name = "Light in the Room", at = { -2.0, 2.3, 0.4 }, parent = thing.id, tags = { "house_light" }, light = { color = { 1, 0.68, 0.36 }, intensity = 6, range = 7, size = 0.2, shadows = true } })
+		object.create({ name = "Light in the Kitchen", at = { 2.4, 2.4, 0.2 }, parent = thing.id, tags = { "house_light" }, light = { color = { 1, 0.68, 0.36 }, intensity = 6, range = 7, size = 0.2, shadows = true } })
 	end
 end
-object.create({ name = "Water at the Shore", at = { 0, 0.4, 3 }, sound = { file = "sounds/water_1.ogg", volume = 0.7, range = 42 } })
+for name, at in { ["Water at the Shore"] = { 0, 0.4, 3 }, ["Water at the Spit"] = { -36, 0.4, -10 }, ["Water at the Headland"] = { 40, 0.4, -2 } } do
+	object.create({ name = name, at = at, sound = { file = "sounds/water_1.ogg", volume = 0.7, range = 42 } })
+end

@@ -1,14 +1,16 @@
 --!strict
 -- Woods on the slopes, bushes and nettles at their edge, grass and flowers around the landing.
-plant.add({ name = "Pine", model = "models/pine.glb", every = 6.2, size = { 0.75, 1.35 }, slope = { 0, 52 }, heights = { 3.4, 200 }, groups = 70, gaps = 0.2, sink = 0.15, color = { 0.62, 0.6, 0.56 }, varied = 0.2, sway = 0.8, reach = 900, shadows = true, solid = { radius = 0.24, height = 6 } })
-plant.add({ name = "Birch", model = "models/birch.glb", on = "Turf", every = 9, size = { 0.7, 1.2 }, slope = { 0, 38 }, heights = { 1.7, 26 }, groups = 40, gaps = 0.55, sink = 0.1, color = { 0.74, 0.76, 0.58 }, varied = 0.15, sway = 1.2, reach = 700, shadows = true, solid = { radius = 0.2, height = 5 } })
+-- Pines grow in groups of different heights, thinly where it is high, and not at all on the tops.
+plant.add({ name = "Pine", model = "models/pine.glb", every = 6, size = { 0.7, 1.45 }, slope = { 0, 40 }, heights = { 3.4, 40 }, groups = 55, gaps = 0.32, sink = 0.15, color = { 0.62, 0.6, 0.56 }, varied = 0.24, sway = 0.8, reach = 900, shadows = true, solid = { radius = 0.24, height = 6 } })
+plant.add({ name = "SmallPine", model = "models/pine.glb", every = 9, size = { 0.28, 0.75 }, slope = { 0, 46 }, heights = { 3, 62 }, groups = 24, gaps = 0.5, sink = 0.1, color = { 0.58, 0.62, 0.52 }, varied = 0.3, sway = 0.8, reach = 700, shadows = true, solid = { radius = 0.16, height = 3 } })
+plant.add({ name = "Birch", model = "models/birch.glb", on = "Turf", every = 8, size = { 0.6, 1.25 }, slope = { 0, 38 }, heights = { 1.7, 30 }, groups = 34, gaps = 0.5, sink = 0.1, color = { 0.74, 0.76, 0.58 }, varied = 0.18, sway = 1.2, reach = 700, shadows = true, solid = { radius = 0.2, height = 5 } })
 plant.add({ name = "YoungFir", model = "models/fir_young.glb", on = "Turf", every = 8, size = { 0.6, 2 }, slope = { 0, 40 }, heights = { 2.2, 60 }, groups = 14, gaps = 0.65, varied = 0.2, sway = 0.4, reach = 120, shadows = true })
 plant.add({ name = "Bush", model = "models/bush.glb", on = "Turf", every = 5, size = { 0.6, 1.4 }, slope = { 0, 40 }, heights = { 1.5, 60 }, groups = 13, gaps = 0.6, sink = 0.05, color = { 0.72, 0.76, 0.6 }, varied = 0.25, sway = 0.8, reach = 200, shadows = true })
 plant.add({ name = "Nettles", model = "models/nettles.glb", on = "Turf", every = 3, size = { 0.7, 1.3 }, heights = { 1.3, 60 }, groups = 8, gaps = 0.72, leans = 0.3, varied = 0.2, sway = 0.7, reach = 70 })
 plant.add({ name = "Flower", model = "models/flower.glb", on = "Turf", every = 0.6, size = { 0.8, 1.3 }, slope = { 0, 30 }, heights = { 1, 40 }, groups = 5, gaps = 0.62, leans = 0.3, varied = 0.1, sway = 0.6, reach = 45 })
 plant.add({ name = "Grass", on = "Turf", every = 0.13, size = { 0.12, 0.34 }, color = { 0.32, 0.4, 0.12 }, varied = 0.35, reach = 60, slope = { 0, 45 } })
 plant.add({ name = "Reeds", on = "Shore", every = 0.17, size = { 0.7, 1.35 }, color = { 0.26, 0.29, 0.1 }, heights = { -0.55, 0.3 }, groups = 9, gaps = 0.55, sway = 1.3, reach = 110 })
-plant.add({ name = "Boulder", model = "models/stone_high.glb", every = 19, size = { 0.25, 1 }, slope = { 0, 60 }, groups = 40, gaps = 0.4, leans = 0.6, sink = 0.15, varied = 0.2, reach = 300, solid = { radius = 0.7, height = 0.9 } })
+plant.add({ name = "Boulder", model = "models/stone_high.glb", every = 17, size = { 0.25, 1 }, slope = { 0, 60 }, groups = 40, gaps = 0.4, leans = 0.6, sink = 0.15, varied = 0.2, reach = 300, solid = { radius = 0.7, height = 0.9 } })
 plant.add({ name = "Stone", model = "models/stone_small.glb", on = "Shore", every = 1.1, size = { 0.08, 0.42 }, heights = { -0.8, 1.1 }, groups = 6, gaps = 0.4, leans = 0.8, sink = 0.02, varied = 0.3, reach = 60 })
 plant.add({ name = "Twigs", model = "models/twigs.glb", on = "Turf", every = 3.2, size = { 0.7, 1.2 }, heights = { 3.6, 200 }, leans = 0.9, varied = 0.2, reach = 45 })
 
@@ -18,12 +20,27 @@ local function clear(names: { string }, through: { { number } }, radius: number)
 		ground.shape({ tool = "clear_plants", plant = name, through = through, radius = radius, hardness = 0.9, strength = 20, seconds = 1 })
 	end
 end
-local TALL = { "Pine", "Birch", "YoungFir", "Bush", "Nettles", "Boulder" }
-clear(TALL, { { -13, 22 }, { 0, 20 }, { 14, 14 } }, 11)
+local TREES = { "Pine", "SmallPine", "Birch", "YoungFir" }
+local TALL = { "Pine", "SmallPine", "Birch", "YoungFir", "Bush", "Nettles", "Boulder" }
+clear(TALL, { { 15, 24 }, { 0, 20 }, { -14, 14 } }, 11)
 clear(TALL, { { 0, 22 }, { 3.5, 46 }, { 5, 72 }, { 14, 110 }, { 20, 150 } }, 5.5)
-clear({ "Grass", "Flower", "Twigs", "Stone" }, { { 0, 13 }, { 1.5, 30 }, { 3.5, 48 }, { 5, 72 } }, 2.1)
+-- The way up to the headland, the view from there, and the lamp as it is seen from the lake.
+clear(TREES, { { 14, 34 }, { 27, 31 }, { 34, 22 } }, 9)
+clear(TREES, { { 26, 8 }, { 38, 8 }, { 48, 10 } }, 13)
+clear({ "Bush" }, { { 28, 8 }, { 38, 5 }, { 46, 8 } }, 9)
+clear({ "Boulder", "Bush", "Nettles" }, { { 11, 33.4 }, { 19, 34.5 }, { 27, 31 }, { 32, 25 }, { 36, 17 } }, 2.6)
+clear(TALL, { { 37, 15 } }, 5)
+clear(TALL, { { -5, 7 }, { -14, 4 }, { -24, 4 }, { -33, 1 }, { -38, -14 } }, 3)
+clear(TREES, { { -24, 8 }, { -33, 6 } }, 9)
+-- The low sun comes in from the west, over the water.
+clear(TREES, { { -60, 10 }, { -150, 8 }, { -250, 0 } }, 16)
+clear(TREES, { { -24, 40 }, { -70, 34 }, { -130, 26 }, { -250, 16 } }, 17)
+clear({ "Grass", "Flower", "Twigs", "Stone" }, { { 0, 10 }, { 0, 16 }, { 1.5, 30 }, { 3.5, 48 }, { 5, 72 } }, 2.1)
+clear({ "Grass", "Flower", "Twigs", "Stone", "Reeds" }, { { 0, 13.5 }, { -5, 7.4 }, { -14, 4.4 }, { -24, 4.4 }, { -32, 3 }, { -36, -6 }, { -38, -13.5 } }, 0.8)
+clear({ "Grass", "Flower", "Twigs", "Stone" }, { { 1.6, 30.5 }, { 6, 30.6 }, { 10.6, 27.9 } }, 0.9)
+clear({ "Grass", "Flower", "Twigs", "Stone" }, { { 6, 30.6 }, { 11, 33.4 }, { 19, 34.5 }, { 27, 31 }, { 32, 25 }, { 36, 17 } }, 0.7)
 clear({ "Reeds" }, { { 0, 10 }, { 0, -30 } }, 5)
-clear({ "Reeds" }, { { 7.4, 8 }, { 9, -4 }, { 13, -2 }, { 13, 10 } }, 3.4)
-for _, spot in { { -13, 22, 5.6 }, { 14, 14, 5.2 } } do
+clear({ "Reeds" }, { { 6.8, 6 }, { 7, -4 }, { -11, 4 }, { -9, -6 } }, 3.4)
+for _, spot in { { 15, 24, 5.4 }, { -14, 14, 5.2 } } do
 	clear({ "Grass", "Flower", "Stone" }, { { spot[1], spot[2] } }, spot[3])
 end

@@ -11,7 +11,7 @@ local function show()
 	entity:set_light({ on = state.lit, intensity = settings.intensity * bright })
 	local lamp = entity.parent
 	if lamp then
-		lamp:set_glow(WARM * (9 * bright), { material = "lamp" })
+		lamp:set_glow(WARM * (15 * bright), { material = "lamp" })
 	end
 end
 

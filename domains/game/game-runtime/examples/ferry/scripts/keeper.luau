@@ -5,7 +5,8 @@ local state = persist({ stood = 0, says = "", until_when = 0 })
 local WORDS = {
 	"Five lamps, before it is dark.",
 	"There is one out on the jetty.",
-	"And one far up the road.",
+	"One is on the headland, behind my house.",
+	"And one at the end of the spit.",
 	"Without lamps the ferry goes by.",
 }
 
@@ -32,7 +33,7 @@ function advise()
 	elseif lit == all - 1 then
 		say("Just one more.")
 	else
-		say(WORDS[2 + (lit % 3)])
+		say(WORDS[1 + lit])
 	end
 end
 

@@ -2,11 +2,12 @@
   "format": "material",
   "of": "plaster.bsmat",
   "values": {
-    "dirt": 0.5,
+    "dirt": 0.3,
+    "foot": 0.7,
     "tint": [
       1,
       0.86,
-      0.66,
+      0.64,
       1
     ]
   },
