@@ -535,6 +535,7 @@ fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
             "occlusion" => quality.occlusion = false,
             "bloom" => quality.bloom = false,
             "lamp-shadows" => quality.lamp_shadows = 0,
+            "sharp-lamps" => quality.sharp_glows = 0,
             "simpler-models" => quality.models = 0,
             "bounce" => quality.bounce = 0,
             "mirrors" => quality.mirrors = 0,
@@ -547,7 +548,7 @@ fn quality(level: &str, without: &[&str]) -> Result<Quality, String> {
             "shutter" => quality.shutter = false,
             _ => {
                 return Err(format!(
-                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows, \
+                    "`{part}` is not one of soft-shadows, occlusion, bloom, lamp-shadows, sharp-lamps, \
                      simpler-models, bounce, mirrors, outlooks, mist, depth, hiding, large-pictures, focus, shutter"
                 ));
             }
