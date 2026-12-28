@@ -4447,12 +4447,15 @@ dependencies = [
 name = "studio"
 version = "0.1.0"
 dependencies = [
+ "agent-api",
  "foundation",
  "game-editor",
  "game-runtime",
  "game-script",
  "level-screen",
+ "live-link",
  "profiler",
+ "reflect",
  "rfd",
  "studio-ui",
  "threads",

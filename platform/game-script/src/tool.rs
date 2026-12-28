@@ -25,7 +25,7 @@ use crate::vm::{ScriptVm, Sources, interpreter};
 
 mod types;
 
-pub use types::tool_definitions;
+pub use types::{command_definitions, tool_definitions};
 
 /// The folder of a project that these scripts are in.
 pub const TOOL_FOLDER: &str = "tools/";

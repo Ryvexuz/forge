@@ -33,8 +33,13 @@ struct Writer {
     named: BTreeMap<String, String>,
 }
 
-/// Type definitions of all commands, in the format of [`crate::TYPE_DEFINITIONS`].
+/// Everything that a tool script can use, in the format of [`crate::TYPE_DEFINITIONS`].
 pub fn tool_definitions(commands: &[&CommandDesc]) -> String {
+    HEAD.to_owned() + &command_definitions(commands)
+}
+
+/// The commands alone, without what else there is.
+pub fn command_definitions(commands: &[&CommandDesc]) -> String {
     let mut writer = Writer::default();
     let mut areas: BTreeMap<&str, String> = BTreeMap::new();
     for desc in commands {
@@ -56,8 +61,7 @@ pub fn tool_definitions(commands: &[&CommandDesc]) -> String {
         comment(area, 1, &desc.help);
         let _ = writeln!(area, "\t{name}: ({given}) -> {answer},");
     }
-    let mut text = HEAD.to_owned();
-    text += &writer.types;
+    let mut text = writer.types;
     for (area, functions) in areas {
         let _ = write!(text, "\ndeclare {area}: {{\n{functions}}}\n");
     }

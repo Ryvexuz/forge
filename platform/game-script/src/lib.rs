@@ -68,7 +68,9 @@ pub use runtime::{
 pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
 pub use sight::{ControlName, Device, Finish, SightHost};
-pub use tool::{TOOL_FOLDER, Tool, ToolHost, is_tool, run_tool, tool_definitions};
+pub use tool::{
+    TOOL_FOLDER, Tool, ToolHost, command_definitions, is_tool, run_tool, tool_definitions,
+};
 pub use value::ScriptValue;
 pub use vm::{HOOKS, REMOVED, required_path, requires};
 pub use water::{InWater, WaterHost, WaterSpot};
