@@ -86,9 +86,9 @@ plant flower model @models/flower.glb on Turf every 0.7 size 0.8 1.4 slope 0 30 
 plant boulder model @models/boulder.glb every 24 size 0.35 2 slope 0 50 leans 0.8 sink 0.2 varied 0.2 reach 300 solid 0.7 0.9
 plant pebble model @models/boulder.glb on Litter every 1.7 size 0.03 0.16 slope 0 50 groups 7 0.5 leans 0.8 sink 0.2 color 0.8 0.78 0.72 varied 0.3 reach 40
 plant sapling model @models/pine.glb on Litter every 5 size 0.05 0.16 slope 0 38 groups 12 0.6 sink 0.12 color 0.72 0.7 0.6 varied 0.2 sway 0.5 reach 90
-plant litter model @models/litter.glb on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 varied 0.35 reach 24 no-shadows
+plant litter model @models/litter.glb on Litter every 0.8 size 0.7 1.2 slope 0 45 groups 5 0.25 leans 1 color 0.8 0.86 0.95 varied 0.35 reach 24 no-shadows
 plant branch model @models/branch.glb on Litter every 7 size 0.4 1.2 slope 0 35 leans 1 varied 0.3 reach 70
-plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 60
+plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
 """
 
 
@@ -104,7 +104,7 @@ def level():
     for i, z in enumerate(points):
         ground.append(f"row {i} " + " ".join(levelfile.num(round(h, 2)) for h in height(points, np.full(HEIGHTS, z))))
     # The turf is as green as the grass on it, so that a meadow stays one where its blades end.
-    for name, file, tile, color in (("Litter", "litter", 1.6, "0.85 0.8 0.75"), ("Turf", "turf", 2.4, "0.6 0.72 0.4"),
+    for name, file, tile, color in (("Litter", "litter", 1.6, "0.68 0.8 1"), ("Turf", "turf", 2.4, "0.6 0.72 0.4"),
                                     ("Path", "earth", 2.0, "0.9 0.9 0.9")):
         ground.append(f"layer {name} tile {tile} color {color} roughness 0.95 texture @textures/{file}.jpg "
                       f"normal @textures/{file}_normal.jpg")
