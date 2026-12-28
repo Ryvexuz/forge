@@ -158,6 +158,21 @@ impl PackedLight {
         self.0[3][1] >= 0.0 || self.0[4][3] > 0.5
     }
 
+    /// How much light it gives.
+    pub(super) fn bright(&self) -> f32 {
+        let [r, g, b, _] = self.0[1];
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    /// The same thing glows there, with its shadow in the same channel.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        let what = |PackedLight([position, _, _, size, across, along]): &Self| {
+            let [x, y, z, _] = *position;
+            ([x, y, z, size[0]], *across, along[0])
+        };
+        what(self) == what(other)
+    }
+
     /// Its shadow is in this channel of what nearby.wgsl finds. Only for what is round.
     pub(super) fn through(mut self, channel: usize) -> Self {
         self.0[5][0] = channel as f32 + 1.0;
