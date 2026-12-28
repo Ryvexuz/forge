@@ -352,7 +352,8 @@ fn graph_bump(place: vec3<f32>, normal: vec3<f32>, height: f32) -> vec3<f32> {
 ];
 
 /// What a surface from three pictures calls, with `COLOR`, `RELIEF` and `DATA` for their numbers.
-pub(crate) const LAID: &str = "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
+const LAY: &str =
+    "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>,
     right: vec3<f32>, up: vec3<f32>, share: f32, cells: vec2<f32>, lay: i32, side: f32) {
     let spots = graph_spots(uv, max(length(dx), length(dy)), cells, lay, side);
     var color = picture_wide_COLOR(spots.first, dx, dy).rgb * spots.shares.x;
@@ -377,9 +378,11 @@ pub(crate) const LAID: &str = "fn graph_lay_NAME(sum: ptr<function, GraphLaid>, 
     (*sum).roughness = (*sum).roughness + min(data.y + max(0.97 - long, 0.0), 1.0) * share;
     (*sum).height = (*sum).height + data.z * share;
     (*sum).piece = (*sum).piece + spots.piece * share;
-}
-fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: vec2<f32>, lay: i32, turn: f32,
-    strength: f32, moves: f32, inside: vec3<f32>, other: f32, along: f32, road: vec2<f32>) -> GraphLaid {
+}";
+
+/// The rest of that, which tells the places from each other. [`laid`] makes the text of it.
+const PLACES: &str = "fn graph_laidDEEP_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: vec2<f32>, lay: i32, turn: f32,
+    strength: f32, moves: f32, inside: vec3<f32>, other: f32, along: f32, road: vec2<f32>MORE) -> GraphLaid {
     // What moves takes its surface along, so that is laid in the space of the model. It is flat there.
     // A road is unrolled, and lies on a floor of its own.
     let own = max(moves, along) > 0.5;
@@ -389,7 +392,7 @@ fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: 
     let face = select(normal, graph_unit(cross(dx, dy)), own);
     let sides = graph_sides(face);
     let out = GraphAlong(dx, dy, dpdx(place), dpdy(place), own);
-    let whole = 1.0 / max(size, vec2<f32>(1e-3));
+BEFORE    let whole = 1.0 / max(size, vec2<f32>(1e-3));
     let least = max(floor(cells + 0.5), vec2<f32>(1.0));
     // Whole pictures further there are other pieces, and joints stay where they are.
     let further = floor(graph_three(graph_chance(u32(max(other, 0.0) * 4095.0 + 0.5))).xy * 64.0);
@@ -412,14 +415,85 @@ fn graph_laid_NAME(place: vec3<f32>, normal: vec3<f32>, size: vec2<f32>, cells: 
             right = up;
             up = -before;
         }
-        let uv = vec2<f32>(dot(at, right), -dot(at, up)) * whole + further;
-        graph_lay_NAME(&sum, uv, vec2<f32>(dot(dx, right), -dot(dx, up)) * whole,
-            vec2<f32>(dot(dy, right), -dot(dy, up)) * whole, graph_along(out, right), graph_along(out, up), sides[i], least, lay, f32(i));
+        var uv = vec2<f32>(dot(at, right), -dot(at, up)) * whole + further;
+        let across = vec2<f32>(dot(dx, right), -dot(dx, up)) * whole;
+        let down = vec2<f32>(dot(dy, right), -dot(dy, up)) * whole;
+WALK        graph_lay_NAME(&sum, uv, across, down, graph_along(out, right), graph_along(out, up), sides[i], least, lay, f32(i));
     }
     sum.normal = graph_unit(normal + sum.normal * strength);
     sum.broad = graph_broad(at);
-    return sum;
+AFTER    return sum;
 }";
+
+/// What is different where the surface has a real depth. `depths`, `sunward` and `sunlit` come from the renderer.
+const DEEP: [(&str, &str); 5] = [
+    ("DEEP", "_deep"),
+    ("MORE", ", view: vec3<f32>, depth: f32"),
+    (
+        "BEFORE",
+        "    let deep = graph_deep(out.world_a, out.world_b, normal, view, sunward, depth * depths);
+    let far = dx * deep.view_pixels.x + dy * deep.view_pixels.y;
+    let light = dx * deep.sun_pixels.x + dy * deep.sun_pixels.y;
+    var shade = 0.0;
+",
+    ),
+    (
+        "WALK",
+        "        if (deep.share > 0.0) {
+            var loose = uv;
+            if (lay == 0) {
+                loose = graph_whole(graph_spots(uv, max(length(across), length(down)), least, lay, f32(i)));
+            }
+            let walk = graph_walk_NAME(loose, uv, vec2<f32>(dot(far, right), -dot(far, up)) * whole,
+                vec2<f32>(dot(light, right), -dot(light, up)) * whole, deep.steps, deep.shaded, picture_texels_DATA(),
+                vec2<f32>(max(length(across), length(down)), abs(across.x * down.y - across.y * down.x)),
+                least, lay, f32(i));
+            uv = uv + walk.xy;
+            shade = shade + (1.0 - walk.w) * sides[i];
+        }
+",
+    ),
+    ("AFTER", "    sunlit = min(sunlit, 1.0 - shade * deep.share);\n"),
+];
+
+/// The functions that lay three pictures, with their numbers: from above and flat, and with a real depth.
+pub(crate) fn laid(pictures: [usize; 3], flat: bool, deep: bool) -> String {
+    let [color, relief, data] = pictures.map(|number| number.to_string());
+    let name = format!("{color}_{relief}_{data}");
+    let mut text = LAY.to_owned();
+    if flat {
+        let places = DEEP
+            .iter()
+            .fold(PLACES.to_owned(), |t, (slot, _)| t.replace(slot, ""));
+        text = text + "\n" + &places;
+    }
+    if deep {
+        let places = DEEP
+            .iter()
+            .fold(PLACES.to_owned(), |t, (slot, with)| t.replace(slot, with));
+        let high = format!(
+            "fn graph_high_{name}(uv: vec2<f32>, level: f32) -> f32 {{\n    \
+             return picture_level_{data}(uv, level).b;\n}}"
+        );
+        let walk = walk(&name, "", "", &format!("graph_high_{name}"));
+        text = [&text, &high, &walk, &places]
+            .map(String::as_str)
+            .join("\n");
+    }
+    (text.replace("NAME", &name).replace("COLOR", &color))
+        .replace("RELIEF", &relief)
+        .replace("DATA", &data)
+}
+
+/// The way of the view and of sunlight through a surface with a real depth, for pictures whose height the function
+/// `high` reads. All functions here take `takes` first, which is empty or ends with a comma, and give it on as
+/// `gives`.
+pub fn walk(name: &str, takes: &str, gives: &str, high: &str) -> String {
+    (include_str!("../shaders/walk.wgsl").replace("HIGH(", &format!("{high}({gives}")))
+        .replace("TAKES", takes)
+        .replace("GIVES", gives)
+        .replace("NAME", name)
+}
 
 /// What reads a picture without repeating it, with `PICTURE` for its number.
 pub(crate) const UNTILED: &str = "fn graph_untiled_PICTURE(uv: vec2<f32>) -> vec4<f32> {

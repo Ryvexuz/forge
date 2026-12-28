@@ -618,6 +618,7 @@ fn laid_pictures_do_not_repeat() {
         turned: false,
         dirt: 0.0,
         dirt_color: [0.0; 3],
+        depth: 0.0,
     };
     let (_, plain) = repeats(None);
     assert!(plain > 0.9, "{plain}");
@@ -646,6 +647,7 @@ fn the_higher_layer_stands_out_and_has_its_own_roughness() {
         turned: false,
         dirt: 0.0,
         dirt_color: [0.0; 3],
+        depth: 0.0,
     });
     let layer = |color, data| GroundLayer {
         color: Some(color),
@@ -697,6 +699,7 @@ fn dirt_lies_in_the_hollows_of_a_layer() {
                 turned: false,
                 dirt,
                 dirt_color: [0.05, 0.03, 0.02],
+                depth: 0.0,
             }),
             ..GroundLayer::default()
         }];

@@ -173,6 +173,7 @@ impl Looks {
                         kind: laid.kind,
                         turned: laid.turned,
                         dirt: laid.dirt.map_or(0.0, |(amount, _)| amount),
+                        depth: laid.depth,
                         dirt_color: laid.dirt.map_or([0.0; 3], |(_, color)| color),
                     }),
                     ..plain

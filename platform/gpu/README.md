@@ -734,7 +734,8 @@ smaller copies. Two levels, 1920 × 1080, `high`, before and after they were bui
 A plain picture for colour, one for relief and one for roughness, each from three sides, take 4.4 to 4.8 ms more, and 8.5 to 9.0
 ms with `repeats` at `no`, because each of them finds its own patches on each side. A node `surface` does all of that at
 once for 3.0 to 4.0 ms (two runs, in the same table), so take that for large surfaces if the picture has a relief.
-`repeats` is for a single picture. That things of one material differ takes about 0.1 ms of 13 in the Foundry.
+`repeats` is for a single picture. That things of one material differ takes about 0.1 ms of 13 in the Foundry, and with
+worn edges, dirty feet and corners it is 0.2 to 0.3 ms there and in the yard of Night Watch.
 
 A difference of half a millisecond is the clock of the card, not the material. `hologram` is see-through and draws no
 depth, so it cannot be compared. Noise is what costs, and a picture of it is cheaper where one will do. Turning the
@@ -753,6 +754,25 @@ A hundred balls. Those of one material in the last column are from a single run:
 
 Pictures go on meanwhile, and each thing changes as soon as its own shaders are there. Things that wear the same with the
 same numbers are drawn together, and others one by one.
+
+### Real depth
+
+With [`depth`](../materials/docs/MATERIALS.md#real-depth) the view walks into a surface until it meets something. Solid
+surfaces on the same card in 1920 × 1080, with and without it in turn (medians of six rounds of 150 pictures, while
+other programs were compiling):
+
+| Level | Flat | With depth |
+|---|---|---|
+| The Foundry by day: setts, bricks, gravel | 13.4 ms | 14.0 to 14.3 ms |
+| The yard of Night Watch: gravel and slabs on the ground, bricks and stones | 10.7 ms | 11.7 ms |
+
+A surface without depth has none of that in its shader and takes as long as before. What costs is how often the height
+is looked up: 2 to 16 steps, by how many pixels the way is long, one more look at where the view ends, and four on the way to
+the sun, or two on what is laid loosely. A third fewer steps save as much as leaving out the last look would, 0.3 ms in the Foundry, but
+without that look the sides of stones show lines. Cones that say how far a step may go (Dummer 2006, Policarpo and Oliveira
+2007) need another channel and are wrong at the edges of pieces that come from elsewhere in the picture, and the way is only a few
+steps long here, so they were not tried. The pictures of heights are kept on the card with the others and take no more
+memory.
 
 ## Compressed pictures
 

@@ -241,6 +241,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has(GRAPH)) {
         sharper = g.shift.w;
         thing = in.takes >> 8u;
+        depths = g.sun_dir.w;
+        sunward = g.sun_dir.xyz;
         let seen = seen_from(graph_eye(), in.world);
         made = graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
             normalize(in.normal) * select(-1.0, 1.0, front), in.tangent, seen.xyz, seen.w, g.eye.w,
@@ -461,7 +463,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 continue;
             }
             light = light * sunlight(in.world, side * select(1.0, -1.0, facing < 0.0),
-                turn) * gaps.sun;
+                turn) * (gaps.sun * sunlit);
         } else {
             ray = local_light(lights[i], in.world, mirror_dir, sqrt(s.alpha * along));
             if (ray.power <= 0.0 || !(faces(s.normal, ray) || has(COAT) || has(LEAF))) {

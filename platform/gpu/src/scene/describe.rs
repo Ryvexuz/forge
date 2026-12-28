@@ -1090,6 +1090,9 @@ pub struct Quality {
     /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
     /// of it is worked out in each frame. With zero they are painted on the sky.
     pub clouds: u32,
+    /// Surfaces from pictures have the depth that their material or the ground says, see [`GroundLaying::depth`].
+    /// Otherwise they are flat.
+    pub depth: bool,
 }
 
 impl Quality {
@@ -1110,6 +1113,7 @@ impl Quality {
         pictures: 1024,
         picture_room: 256 << 20,
         clouds: 0,
+        depth: false,
     };
     pub const MEDIUM: Self = Self {
         smoothing: Smoothing::Samples,
@@ -1128,6 +1132,7 @@ impl Quality {
         pictures: 2048,
         picture_room: 512 << 20,
         clouds: 512,
+        depth: true,
     };
     pub const HIGH: Self = Self {
         soft_shadows: true,

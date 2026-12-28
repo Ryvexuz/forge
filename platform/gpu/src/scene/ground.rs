@@ -89,6 +89,9 @@ pub struct GroundLaying {
     /// From 0 to 1 how much dirt lies in its hollows and in patches, for a layer that has heights.
     pub dirt: f32,
     pub dirt_color: [f32; 3],
+    /// Metres between the lowest and the highest that `data` knows, for a layer that has heights. Nothing for one
+    /// that is flat, but for its relief.
+    pub depth: f32,
 }
 
 impl Default for GroundLayer<'_> {
@@ -1375,7 +1378,7 @@ impl Grounds {
                         1.0 / l.laying.map_or(l.tile, |laying| laying.up),
                         f32::from(u8::from(l.laying.is_some())),
                         f32::from(u8::from(l.data.is_some())),
-                        0.0,
+                        l.data.and(l.laying).map_or(0.0, |laying| laying.depth),
                     ],
                     dirt: l.laying.map_or([0.0; 4], |laying| {
                         let [r, g, b] = laying.dirt_color;

@@ -67,8 +67,8 @@ all players see, and saved games keep it.
 ## On the ground
 
 A `layer` of the ground can wear a material with a node `surface`: `layer Path material gravel`. The ground has a shader of
-its own for up to eight layers, so it takes only the first of these nodes with its pictures, `size`, `cells`, `scale`, `turn`
-and `strength`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, `dirt` and
+its own for up to eight layers, so it takes only the first of these nodes with its pictures, `size`, `cells`, `scale`, `turn`,
+`strength` and `depth`, as they are in the node or as a parameter gives them directly. A parameter `tint` colours it, `dirt` and
 `dirt_color` put dirt into its hollows and in patches, and `touch` counts. The nodes behind it do not.
 
 ## Surfaces from pictures
@@ -99,6 +99,17 @@ because where patches meet it takes two or three looks at the picture instead of
 `along` at 1 lays the surface by the second coordinates of the model, which then are metres: across, and back from the
 beginning. Stones turn with a road like that. The roads of a level have such coordinates, and set a parameter `along` to 1
 in the material that they wear. A road without beginning and end has one place where its rows do not meet evenly.
+
+### Real depth
+
+`depth` is how many metres lie between the lowest and the highest that the third picture knows. The view then goes on into
+the surface until it meets something, so stones hide the joints behind them, and they shade them from the sun. All outputs
+are those of the place where the view ends. At 0, as without the word, the surface is flat and costs what it always did. A
+joint is about two thirds of the depth in most pictures: 0.016 is right for bricks, 0.035 for rough stones.
+
+It is for what is seen from close by. Where the depth is less than three pixels it fades, and with the quality `low` it is off.
+The model itself stays as it is: its outline is straight, things stand on the plane of the highest stones, and lamps do not
+throw the shade of a stone. Where a layer of the ground goes over into another it gets flat.
 
 ## Edges, corners and the foot
 

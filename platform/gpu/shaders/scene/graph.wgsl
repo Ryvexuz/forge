@@ -6,6 +6,11 @@
 var<private> sharper: f32 = 0.0;
 // What tells the thing from others like it, from 1 to 2048. Zero for one that is like the average.
 var<private> thing: u32 = 0u;
+// How much of its depth a surface may have, the way to the sun, and how much of its light gets to where the view
+// ends in a surface with depth. Only the picture itself says so, everything else sees surfaces flat.
+var<private> depths: f32 = 0.0;
+var<private> sunward: vec3<f32> = vec3<f32>(0.0);
+var<private> sunlit: f32 = 1.0;
 
 // Out of what a placement has for the wind, see models.rs. Plants have a number of their own.
 fn thing_of(plant: vec4<f32>) -> u32 {

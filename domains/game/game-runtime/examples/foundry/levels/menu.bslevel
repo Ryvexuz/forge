@@ -62,8 +62,8 @@ asset brick_rough_texture texture "textures/brick_rough.jpg"
   bytes 138195
 
 asset bricks material "materials/bricks.bsmat"
-  sha256 5d7810e47680984daca242ab0244137d70daabe396aedf7de4c4b9dd25c4580f
-  bytes 8909
+  sha256 c19f768399bf23d219af72ceb94d0e9da5beea3a250e90db1caba7fae921733b
+  bytes 9152
 
 asset bricks_color_texture texture "materials/pictures/bricks_color.jpg"
   sha256 1db1d29104ea5937bb0ac026070b7218b77c690d34811d0b14403c67a71638e1
@@ -230,8 +230,8 @@ asset gateway model "models/gateway.glb"
   bytes 50056
 
 asset gravel material "materials/gravel.bsmat"
-  sha256 9b2f95e720250fcab5c2b10150032e717c4e113e82b7012bf7a66253e5f75a21
-  bytes 4022
+  sha256 9eb1ce237a530169b0b9130d2345707a38fb353827a321b482fce1c2c8af3783
+  bytes 4265
 
 asset gravel_color_texture texture "materials/pictures/gravel_color.jpg"
   sha256 aae5d95aa2fac0273ca334f216f47845ed107d19deda180685f3a3a5fb63c84d
@@ -678,8 +678,8 @@ asset stomp_3 sound "sounds/stomp_3.wav"
   bytes 28844
 
 asset stones material "materials/stones.bsmat"
-  sha256 fcefe9676a80e7c0373888ed6e745e9fd25938b76cdae0299b05d34ff898d0eb
-  bytes 6817
+  sha256 54c940866f0d3c0a8381500244442b14dc8a2acba719f1c15e1ed8ed6e97b8bb
+  bytes 7069
 
 asset stones_color_texture texture "materials/pictures/stones_color.jpg"
   sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9

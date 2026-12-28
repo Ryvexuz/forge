@@ -87,8 +87,8 @@ asset key_model model "models/key.glb"
   bytes 25976
 
 asset paving material "materials/paving.bsmat"
-  sha256 5cb15963dba69cc1e385d788cf166b824b18fea6316530c8be713d964809c52e
-  bytes 5983
+  sha256 ef3adeea8e20388d435548bb5ff55d2c259251943f655ceb8eaee71fb5cfc642
+  bytes 6235
 
 asset paving_color texture "materials/pictures/paving_color.jpg"
   sha256 91804d3e6d98e1b6e49675087e0d283580fee0c93761fe5f5d41c3f839b6fa85
@@ -187,8 +187,8 @@ asset step_wood sound "materials/sounds/step_wood.wav"
   bytes 15404
 
 asset stones material "materials/stones.bsmat"
-  sha256 fcefe9676a80e7c0373888ed6e745e9fd25938b76cdae0299b05d34ff898d0eb
-  bytes 6817
+  sha256 54c940866f0d3c0a8381500244442b14dc8a2acba719f1c15e1ed8ed6e97b8bb
+  bytes 7069
 
 asset stones_color texture "materials/pictures/stones_color.jpg"
   sha256 8910fdb75520729b794ca985a047e7d2a66b7ede5a71ae59b4aa0368b9818db9

@@ -35,6 +35,9 @@ DIFFER = {"planks": (0.012, 0.10, 0.06), "bricks": (0.008, 0.08, 0.05), "concret
 # Metres that are worn along the edges of flat sides. What often goes on in the next thing, such as a wall
 # of bricks, has none.
 EDGE = {"planks": 0.03, "metal": 0.03, "concrete": 0.04}
+# Metres between the lowest and the highest that the pictures of heights know, for those that show it from close by.
+# Joints of bricks and slabs are about a centimetre deep in that, and stones stand out by two.
+DEPTH = {"stones": 0.035, "paving": 0.016, "bricks": 0.016, "gravel": 0.018}
 # Those that stand on something. The others lie.
 STANDS = ("stones", "concrete", "plaster", "bricks", "planks", "bark", "metal")
 
@@ -82,6 +85,8 @@ def material(name):
     wires = {"scale": scale, "strength": relief, "moves": moves, "along": along}
     if cells != [1, 1] and lay != "roof":
         wires["turn"] = g.parameter("turn", 0, "1 for a quarter turn, such as boards that stand", 1)
+    if name in DEPTH:
+        wires["depth"] = g.parameter("depth", DEPTH[name], "Metres from its highest places to its lowest. 0 is flat", 0.1)
     if name in DIFFER:
         hue, bright, dull = DIFFER[name]
         hue = g.parameter("each_hue", hue, "How far the hue of one thing is from another, 1 for all the way around", 0.5)

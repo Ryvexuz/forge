@@ -113,6 +113,8 @@ pub struct Laying {
     pub tint: [f32; 3],
     /// The parameters `dirt` and `dirt_color`, if it has both.
     pub dirt: Option<(f32, [f32; 3])>,
+    /// Metres between the lowest and the highest that the third picture knows.
+    pub depth: f32,
 }
 
 /// Something that others may change without touching a node.
@@ -286,6 +288,7 @@ impl MaterialDef {
             relief: numbers("strength")[0],
             tint: color("tint").unwrap_or([1.0; 3]),
             dirt,
+            depth: numbers("depth")[0],
         })
     }
 

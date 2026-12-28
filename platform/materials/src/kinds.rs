@@ -651,6 +651,10 @@ pub const KINDS: &[Kind] = &[
             share("moves", "Goes along with the Thing", &[0.0]),
             number("other", "Other Pieces for Each Number", &[0.0]),
             share("along", "Turns with a Road", &[0.0]),
+            Input {
+                range: Some([0.0, 0.2]),
+                ..number("depth", "Metres Deep", &[0.0])
+            },
         ],
         options: &[
             Opt {
@@ -691,7 +695,7 @@ pub const KINDS: &[Kind] = &[
             port("broad", "Broad Patches", Width::One, ".broad"),
         ],
         width: Width::Three,
-        code: "graph_laid_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local, {other}, {along}, second_uv(at))",
+        code: "graph_laid_deep_{color}_{relief}_{data}({position}, {normal}, {size} * max({scale}, 0.001), {cells}, {lay}, {turn}, {strength}, {moves}, at.local, {other}, {along}, second_uv(at), at.view, {depth})",
         needs: &["laid"],
         points: false,
     },
