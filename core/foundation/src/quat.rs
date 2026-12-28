@@ -76,8 +76,7 @@ macro_rules! impl_quat {
                 .normalize()
             }
 
-            /// The angles that [`Self::from_euler_xyz`] makes this turn from. A quarter turn around Y brings the
-            /// axis of X onto that of Z, and only their sum or difference is left: all of it is around X then.
+            /// The angles that [`Self::from_euler_xyz`] makes this turn of.
             pub fn to_euler_xyz(self) -> ($scalar, $scalar, $scalar) {
                 let q = self.normalize();
                 let sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
@@ -85,24 +84,41 @@ macro_rules! impl_quat {
                 let rx = sinr_cosp.atan2(cosr_cosp);
 
                 let sinp = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0);
-                if 1.0 - sinp.abs() <= 4.0 * <$scalar>::EPSILON {
-                    let half = q.x.atan2(q.w);
-                    let around = if half > $pi_half {
-                        half - 2.0 * $pi_half
-                    } else if half <= -$pi_half {
-                        half + 2.0 * $pi_half
-                    } else {
-                        half
-                    };
-                    return (2.0 * around, sinp.signum() * $pi_half, 0.0);
-                }
-                let ry = sinp.asin();
+                let ry = if sinp.abs() >= 1.0 {
+                    sinp.signum() * $pi_half
+                } else {
+                    sinp.asin()
+                };
 
                 let siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
                 let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
                 let rz = siny_cosp.atan2(cosy_cosp);
 
-                (rx, ry, rz)
+                if sinp.abs() < 1.0 - 1e-5 {
+                    return (rx, ry, rz);
+                }
+                // With y at a right angle, x and z turn around the same line, and the terms above are all close to
+                // nothing. These are not. Each pair is the sine and cosine of half of x - z and of half of x + z,
+                // times how far y is from -90 and from 90 degrees.
+                let (less, more) = ((q.x - q.z, q.w + q.y), (q.x + q.z, q.w - q.y));
+                let (below, above) = (less.0.hypot(less.1), more.0.hypot(more.1));
+                let ry = 2.0 * below.atan2(above) - $pi_half;
+                let [less, more] = [less, more].map(|(sin, cos)| 2.0 * sin.atan2(cos));
+                // At the angle itself only one of them says something, and x may do all of it.
+                let (rx, rz) = if below.min(above) < 1e-6 {
+                    (if above < below { less } else { more }, 0.0)
+                } else {
+                    (0.5 * (more + less), 0.5 * (more - less))
+                };
+                // Within half a turn either way, as the angles above.
+                let within = |angle: $scalar| {
+                    if angle.abs() > 2.0 * $pi_half {
+                        angle - (4.0 * $pi_half).copysign(angle)
+                    } else {
+                        angle
+                    }
+                };
+                (within(rx), ry, within(rz))
             }
 
             /// Of the two ways to say a turn in angles around X, Y and Z the one with less turning. What stands upright

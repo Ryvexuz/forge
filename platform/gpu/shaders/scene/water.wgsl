@@ -186,10 +186,11 @@ fn fs_stands(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) v
     let ray = above(reflect(-view, skin.normal), skin.face);
     // Ripples break up what is seen, so that nobody sees larger steps along the ray.
     let rough = sqrt(skin.alpha);
-    let found = mirrored_in(in.world, skin.face, ray, rough, wanted, 1);
-    let share = found.share * wanted;
+    let found = mirrored_in(in.world, skin.face, ray, rough, wanted, 1, 1.0);
+    let there = found.share * found.firm;
+    let share = there * wanted;
     var sum = vec4<f32>(found.light * share, share);
-    let clear = by_outlook(rough, skin.mirrors) * wanted * (1.0 - found.share);
+    let clear = by_outlook(rough, skin.mirrors) * wanted * (1.0 - there);
     if (is_bounced() && clear > 0.01) {
         let seen = outlooked(in.world, skin.face, ray, rough);
         sum = sum + vec4<f32>(seen.rgb, 1.0) * (seen.w * clear);

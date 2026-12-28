@@ -310,6 +310,7 @@ fn fs_ground(in: GroundOut, @builtin(front_facing) front: bool) -> @location(0) 
     b.metalness = m.metalness;
     b.roughness = m.roughness;
     b.normal = m.normal;
-    let color = shaded(b, pos, in.clip) + m.glow;
-    return vec4<f32>(stored(hazed(color, pos), in.clip.xy), 1.0);
+    b.glow = m.glow;
+    let color = shaded(b, pos, in.clip);
+    return vec4<f32>(stored(hazed(color, once_more(pos)), in.clip.xy), 1.0);
 }

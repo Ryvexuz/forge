@@ -10,19 +10,22 @@
 
 struct Mirrored {
     light: vec3<f32>,
-    share: f32,         // how much of what the surface mirrors this says
+    share: f32,         // how much of what the surface mirrors this says, if it is there
+    firm: f32,          // how surely it is
 };
 
 // `roughness` is that of the lobe around `dir`. The surface faces `face`, and shows
 // `weight` of what it mirrors.
 fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32) -> Mirrored {
     // What rough surfaces mirror is soft, so larger cells will do.
-    return mirrored_in(pos, face, dir, roughness, weight, select(0, 1, roughness > 0.2));
+    return mirrored_in(pos, face, dir, roughness, weight, select(0, 1, roughness > 0.2), 1.0);
 }
 
-// The walk stops at cells of level `finest`.
-fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32, finest: i32) -> Mirrored {
-    var out = Mirrored(vec3<f32>(0.0), 0.0);
+// The walk stops at cells of level `finest`. With a `thick_by` below one, things count as that much thinner than they may
+// be, where something else can tell better.
+fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32, finest: i32,
+    thick_by: f32) -> Mirrored {
+    var out = Mirrored(vec3<f32>(0.0), 0.0, 1.0);
     let sharp = 1.0 - smoothstep(g.mirrors.y * 0.7, g.mirrors.y, roughness);
     if (lacks(MIRRORS) || g.mirrors.x * sharp * weight <= 0.01) {
         return out;
@@ -59,8 +62,6 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
     var t = 1.0;
     var i = 0;
     var met = false;
-    // How surely what it met is there.
-    var firm = 1.0;
     for (; i < limit && t < end; i = i + 1) {
         let cell_size = f32(1u << u32(level));
         let at = start + pace * t;
@@ -92,9 +93,9 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
         // may well pass there, the more so the further behind its front it is. As one or the other, small
         // lamps get long streaks with ragged ends in panes.
         let entry = near / at.z - near / blocks;
-        let thick = 0.1 + 0.04 * near / blocks;
+        let thick = thick_by * (0.1 + 0.04 * near / blocks);
         if (entry < thick && rises(vec2<i32>(cell), level, pace, blocks)) {
-            firm = 1.0 - smoothstep(0.25, 1.0, entry / thick);
+            out.firm = 1.0 - smoothstep(0.25, 1.0, entry / thick);
             met = true;
             break;
         }
@@ -135,15 +136,29 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
             smoothstep(0.96, 0.99, dot(dir, g.sun_dir.xyz)));
     }
     let sure = 1.0 - smoothstep(0.75, 1.0, f32(i) / f32(limit));
-    out.share = inside * sure * firm * sharp * g.mirrors.x;
+    out.share = inside * sure * sharp * g.mirrors.x;
     return out;
+}
+
+// How many times brighter than what is around it something in a mirror is before it counts less where it may not be
+// there. Up to that a picture shows both, and a mean of them is what looks right.
+const FAR_BRIGHTER: f32 = 4.0;
+
+// `rest` with what a ray has met. A lamp can be a thousand times as bright as what is around it, and would be seen
+// even where it is there with a chance of one in a hundred. So what is much brighter counts for less, and
+// where it is there for sure it has all of its light.
+fn with_scene(rest: vec3<f32>, scene: Mirrored) -> vec3<f32> {
+    let brighter = max(brightness(scene.light) / max(FAR_BRIGHTER * brightness(rest), 1e-6), 1.0);
+    let firm = scene.firm / max(scene.firm + (1.0 - scene.firm) * brighter, 1e-6);
+    return mix(rest, scene.light, scene.share * firm);
 }
 
 // Whether a ray gets to what is in a cell from the side that the picture shows. Below a table it meets
 // the back of what is drawn there, which looks different. The ray has to go away from the eye faster than
 // the surface does.
 fn rises(cell: vec2<i32>, level: i32, pace: vec3<f32>, here: f32) -> bool {
-    let along = round(normalize(pace.xy) * 1.5);
+    // To one of the eight cells around it. By 1.5, a ray straight up would look two cells far.
+    let along = round(normalize(pace.xy) * 1.49);
     let by = vec2<i32>(along);
     let next = textureLoad(nearest_stored, cell + by, level).r - here;
     let before = here - textureLoad(nearest_stored, cell - by, level).r;

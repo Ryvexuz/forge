@@ -31,6 +31,13 @@ pub(super) struct Mirrors {
     then: Option<View>,
 }
 
+/// Where the picture from `last` shows what is around the eye of `view`, if it still shows much of the same.
+pub(super) fn seen_from(last: &View, view: &View) -> Option<[f32; 16]> {
+    let way = sub(view.eye, last.eye);
+    let near = dot(way, way) < JUMP_M * JUMP_M && dot(view.forward, last.forward) > JUMP_TURN;
+    (near && !view.parallel && !last.parallel).then(|| around(last, view.eye))
+}
+
 impl Mirrors {
     /// `inner` is the size of the scene, and `finished` reads its picture as
     /// [`Layouts::bloom`] has it.
@@ -97,10 +104,7 @@ impl Mirrors {
     /// Remembers where this picture is taken from. Returns where the last one, if it is of use, shows
     /// what is around the eye.
     pub(super) fn turn(&mut self, view: &View) -> Option<[f32; 16]> {
-        let last = self.then.replace(*view)?;
-        let way = sub(view.eye, last.eye);
-        let near = dot(way, way) < JUMP_M * JUMP_M && dot(view.forward, last.forward) > JUMP_TURN;
-        near.then(|| around(&last, view.eye))
+        seen_from(&self.then.replace(*view)?, view)
     }
 
     /// Finds how near everything is. The distances must be there.

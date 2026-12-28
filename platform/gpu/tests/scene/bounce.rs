@@ -1,6 +1,7 @@
 //! Light that surfaces pass on to each other.
 use super::models::File;
 use super::*;
+use gpu::scene::Panorama;
 
 /// A room between -2 and 2 and from 0 to 3, whose walls are half a metre thick. The materials are
 /// those of the floor, the ceiling, and the walls at -x, +x, -z and +z.
@@ -246,12 +247,10 @@ fn traced(blocks: &[Block], ray: (Vec3, Vec3), sun: (Vec3, f32), sky: f32, dice:
     light
 }
 
-#[test]
-fn a_room_with_windows_looks_as_paths_of_light_say() {
-    let _gpu = serial();
+/// Ten metres by three by eight, with two windows in the wall at +x.
+fn windowed_room() -> (Vec<Block>, World) {
     let (white, red) = ([0.75; 3], [0.6, 0.08, 0.06]);
     let (wood, blue) = ([0.42, 0.27, 0.15], [0.25, 0.3, 0.6]);
-    // Ten metres by three by eight, with two windows in the wall at +x.
     let blocks: Vec<Block> = vec![
         ([[-5.3, -0.3, -4.3], [5.3, 0.0, 4.3]], wood),
         ([[-5.3, 3.0, -4.3], [5.3, 3.3, 4.3]], white),
@@ -267,8 +266,13 @@ fn a_room_with_windows_looks_as_paths_of_light_say() {
         ([[-4.6, 0.0, 1.0], [-3.8, 2.0, 2.6]], wood),
         ([[-30.0, -0.6, -30.0], [30.0, -0.4, 30.0]], [0.3; 3]),
     ];
+    let world = world_of(&blocks);
+    (blocks, world)
+}
+
+fn world_of(blocks: &[Block]) -> World {
     let half = |k: usize, [low, high]: [Vec3; 2]| (high[k] - low[k]) * 0.5;
-    let world = World {
+    World {
         meshes: vec![Mesh::cuboid([1.0; 3])],
         materials: (blocks.iter())
             .map(|(_, color)| {
@@ -281,23 +285,27 @@ fn a_room_with_windows_looks_as_paths_of_light_say() {
             })
             .collect(),
         instances: (0..)
-            .zip(&blocks)
+            .zip(blocks)
             .map(|(i, (ends, _))| {
                 let middle = std::array::from_fn(|k| (ends[0][k] + ends[1][k]) * 0.5);
                 Instance::at(0, i, middle).scaled([0, 1, 2].map(|k| half(k, *ends)))
             })
             .collect(),
         ..World::default()
-    };
-    let (sun, sky) = ((unit([0.8, 0.6, 0.15]), 6.0), 0.8);
-    let environment = Environment {
-        sun: sunny(sun.0, sun.1).sun,
-        ..uniform(sky)
-    };
-    let (eye, target) = ([4.2, 1.6, 3.4], [-2.0, 1.2, -2.0]);
-    let camera = Camera::look_at(eye, target, 1.2);
+    }
+}
 
-    const SIDE: usize = 64;
+/// Where the eye is in there, and what it looks at.
+const ROOM_VIEW: (Vec3, Vec3) = ([4.2, 1.6, 3.4], [-2.0, 1.2, -2.0]);
+const SIDE: usize = 64;
+
+/// What comes to the eye in there for each pixel, found by paths of light.
+fn truth_of(
+    blocks: &[Block],
+    (eye, target): (Vec3, Vec3),
+    sun: (Vec3, f32),
+    sky: f32,
+) -> Vec<Vec3> {
     let ahead = unit(std::array::from_fn(|k| target[k] - eye[k]));
     let right = unit([-ahead[2], 0.0, ahead[0]]);
     let up = [
@@ -308,7 +316,6 @@ fn a_room_with_windows_looks_as_paths_of_light_say() {
     let mut truth = vec![[0.0; 3]; SIDE * SIDE];
     std::thread::scope(|scope| {
         for (y, row) in truth.chunks_mut(SIDE).enumerate() {
-            let blocks = &blocks;
             scope.spawn(move || {
                 for (x, pixel) in row.iter_mut().enumerate() {
                     let mut dice = (y * SIDE + x) as u32 * 7919 + 1;
@@ -326,42 +333,146 @@ fn a_room_with_windows_looks_as_paths_of_light_say() {
             });
         }
     });
+    truth
+}
 
+/// How far off squares of eight by eight pixels are on the whole.
+fn squares_off(image: &CapturedImage, truth: &[Vec3]) -> f32 {
+    let mut all = 0.0;
+    let mut grid = String::new();
+    for square in 0..64 {
+        let (left, top) = (square % 8 * 8, square / 8 * 8);
+        let is = mean(image, left..left + 8, top..top + 8);
+        let mut should = [0.0; 3];
+        for (x, y) in (top..top + 8).flat_map(|y| (left..left + 8).map(move |x| (x, y))) {
+            let pixel = shown(truth[y as usize * SIDE + x as usize]);
+            for k in 0..3 {
+                should[k] += pixel[k] / 64.0;
+            }
+        }
+        let gap: Vec3 = std::array::from_fn(|k| is[k] - should[k]);
+        all += gap.iter().map(|g| g.abs()).sum::<f32>() / 192.0;
+        grid += &format!("{:4.0}{:4.0}{:4.0} ", gap[0], gap[1], gap[2]);
+        if square % 8 == 7 {
+            grid += "\n";
+        }
+    }
+    println!("{all} off\n{grid}");
+    all
+}
+
+#[test]
+fn a_room_with_windows_looks_as_paths_of_light_say() {
+    let _gpu = serial();
+    let (blocks, world) = windowed_room();
+    let (sun, sky) = ((unit([0.8, 0.6, 0.15]), 6.0), 0.8);
+    let environment = Environment {
+        sun: sunny(sun.0, sun.1).sun,
+        ..uniform(sky)
+    };
+    let truth = truth_of(&blocks, ROOM_VIEW, sun, sky);
+    let camera = Camera::look_at(ROOM_VIEW.0, ROOM_VIEW.1, 1.2);
     let mut scene = capture(&world);
     let without = after(&mut scene, &Frame::new(camera, environment), 1);
     let with = after(&mut scene, &Frame::new(camera, bouncing(environment)), 120);
-    // How far off squares of eight by eight pixels are on the whole.
-    let off = |image: &CapturedImage| {
-        let mut all = 0.0;
-        let mut grid = String::new();
-        for square in 0..64 {
-            let (left, top) = (square % 8 * 8, square / 8 * 8);
-            let is = mean(image, left..left + 8, top..top + 8);
-            let mut should = [0.0; 3];
-            for (x, y) in (top..top + 8).flat_map(|y| (left..left + 8).map(move |x| (x, y))) {
-                let pixel = shown(truth[y as usize * SIDE + x as usize]);
-                for k in 0..3 {
-                    should[k] += pixel[k] / 64.0;
-                }
-            }
-            let gap: Vec3 = std::array::from_fn(|k| is[k] - should[k]);
-            all += gap.iter().map(|g| g.abs()).sum::<f32>() / 192.0;
-            grid += &format!("{:4.0}{:4.0}{:4.0} ", gap[0], gap[1], gap[2]);
-            if square % 8 == 7 {
-                grid += "\n";
-            }
-        }
-        println!("{all} off\n{grid}");
-        all
-    };
-    let (without, with) = (off(&without), off(&with));
+    let (without, with) = (squares_off(&without, &truth), squares_off(&with, &truth));
     assert!(
         with < 8.0 && with < 0.35 * without,
         "{with} against {without}"
     );
 }
 
+/// How far the picture of the studio is turned against the world.
+const TURN: f32 = 0.6;
+
+/// A studio with one lamp seven degrees wide that gives so much light, and little from everywhere else.
+fn studio(toward: Vec3, power: f32, sky: f32) -> Panorama {
+    let (sin, cos) = TURN.sin_cos();
+    // Where the lamp is in the picture.
+    let there = [
+        cos * toward[0] - sin * toward[2],
+        toward[1],
+        sin * toward[0] + cos * toward[2],
+    ];
+    let edge = 3.5_f32.to_radians().cos();
+    let around = 2.0 * std::f32::consts::PI * (1.0 - edge);
+    let (width, height) = (512, 256);
+    let pixels = (0..width * height).map(|i| {
+        let turn = ((i % width) as f32 + 0.5) / width as f32 * 2.0 - 1.0;
+        let tilt = 0.5 - ((i / width) as f32 + 0.5) / height as f32;
+        let (sin, cos) = (turn * std::f32::consts::PI).sin_cos();
+        let (up, flat) = (tilt * std::f32::consts::PI).sin_cos();
+        let is_lamp = dot([flat * cos, up, flat * sin], there) > edge;
+        [if is_lamp { power / around } else { sky }; 3]
+    });
+    Panorama {
+        width,
+        height,
+        pixels: pixels.collect(),
+    }
+}
+
+#[test]
+fn a_small_lamp_in_a_photographed_sky_lights_a_room() {
+    let _gpu = serial();
+    let (blocks, world) = windowed_room();
+    // A dark studio with one lamp seven degrees wide, which is a sun to the paths. It lights everything only
+    // by way of the probes, so its spots on the floor are soft. Rays that do not look for it seldom meet it, and
+    // then this is 11 off.
+    let (toward, power, sky) = (unit([0.8, 0.6, 0.15]), 6.0, 0.05);
+    let picture = studio(toward, power, sky);
+    let truth = truth_of(&blocks, ROOM_VIEW, (toward, power), sky);
+    let camera = Camera::look_at(ROOM_VIEW.0, ROOM_VIEW.1, 1.2);
+    let mut scene = capture(&world);
+    scene.renderer_mut().set_panorama(Some(&picture)).unwrap();
+    let frame = Frame::new(camera, bouncing(super::models::surrounded(TURN)));
+    let with = after(&mut scene, &frame, 240);
+    let off = squares_off(&with, &truth);
+    let light =
+        |at: &dyn Fn(usize) -> f32| (0..SIDE * SIDE).map(at).sum::<f32>() / (SIDE * SIDE) as f32;
+    let is = light(&|i| light_of(f32::from(with.rgba[i * 4 + 1])));
+    let should = light(&|i| truth[i][1].min(0.8));
+    println!("{off} off, {is} where it should be {should}");
+    assert!(off < 9.0, "{off}");
+    assert!((is / should - 1.0).abs() < 0.08, "{is} for {should}");
+}
+
 /// Under a roof of one leaf that sends nothing back, all light is what comes through it.
+#[test]
+fn a_ball_with_nothing_around_it_is_as_the_sky_lights_it() {
+    let _gpu = serial();
+    // Few faces, so that each of them would show if the light changed from one to the next.
+    let mut scene = capture(&World {
+        meshes: vec![Mesh::sphere(1.0, 8)],
+        materials: vec![grey(0.5, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    let lamp = unit([0.4, 0.7, 0.5]);
+    scene
+        .renderer_mut()
+        .set_panorama(Some(&studio(lamp, 1.0, 0.15)))
+        .expect("panorama");
+    let mut env = super::models::surrounded(TURN);
+    env.post.occlusion = 0.0;
+    for eye in [[2.0, 1.5, 2.5], [-2.0, 2.0, 2.0], [1.5, -2.0, 2.0]] {
+        let camera = Camera::look_at(eye, [0.0; 3], 0.6);
+        let size = (64, 64);
+        let want = scene
+            .capture(&Frame::new(camera, env), size.0, size.1)
+            .expect("capture");
+        let got = after(&mut scene, &Frame::new(camera, bouncing(env)), 40);
+        let (mut sum, mut most, mut count) = (0.0, 0.0_f32, 0.0);
+        for (a, b) in got.rgba.iter().zip(&want.rgba) {
+            let off = f32::from(*a) - f32::from(*b);
+            (sum, most, count) = (sum + off.abs(), most.max(off.abs()), count + 1.0);
+        }
+        println!("{} on average, {most} at most", sum / count);
+        // The few texels of a probe alone would make it 1.3 to 2.6 off, and up to 13.
+        assert!(sum / count < 0.2 && most < 5.0, "{} {most}", sum / count);
+    }
+}
+
 #[test]
 fn leaves_in_the_sun_light_what_is_below_them() {
     let _gpu = serial();
@@ -451,7 +562,12 @@ fn leaves_that_are_there_by_a_part_let_the_rest_of_the_sky_through() {
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
     ];
-    for there in [0.25, 0.6] {
+    // Once with what the card has for rays, if it has that, and once with shaders alone.
+    for (there, ray_units) in [(0.25, true), (0.6, true), (0.25, false), (0.6, false)] {
+        scene.renderer_mut().set_quality(Quality {
+            ray_units,
+            ..Quality::HIGH
+        });
         // Black leaves, so that all light is that of the sky.
         let of = r#"{"alphaMode":"MASK","alphaCutoff":0.1,"doubleSided":true,
             "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0},
@@ -548,4 +664,181 @@ fn metal_shows_the_walls_that_are_not_in_the_picture() {
         );
         assert!(off / all < most, "{} at {roughness}", off / all);
     }
+}
+
+#[test]
+fn a_court_passes_on_the_light_of_a_sun_and_of_a_lamp_in_the_sky() {
+    let _gpu = serial();
+    let stone = [0.5; 3];
+    // Thirty metres long, eight wide and twelve high, without a roof.
+    let blocks: Vec<Block> = vec![
+        ([[-15.0, -0.5, -4.0], [15.0, 0.0, 4.0]], stone),
+        ([[-15.5, 0.0, -4.0], [-15.0, 12.0, 4.0]], stone),
+        ([[15.0, 0.0, -4.0], [15.5, 12.0, 4.0]], stone),
+        ([[-15.5, 0.0, -4.5], [15.5, 12.0, -4.0]], stone),
+        ([[-15.5, 0.0, 4.0], [15.5, 12.0, 4.5]], stone),
+    ];
+    let view = ([0.0, 1.0, 0.0], [-10.0, 5.0, 0.0]);
+    let camera = Camera::look_at(view.0, view.1, 1.2);
+    let sun = (unit([0.9, 0.42, 0.1]), 6.0);
+    let truth = truth_of(&blocks, view, sun, 0.0);
+    let mut scene = capture(&world_of(&blocks));
+    let picture = studio(sun.0, sun.1, 0.0);
+    scene.renderer_mut().set_panorama(Some(&picture)).unwrap();
+    let sunny = Environment {
+        sun: sunny(sun.0, sun.1).sun,
+        ..uniform(0.0)
+    };
+    let mut off = |environment| {
+        let frame = Frame::new(camera, bouncing(environment));
+        squares_off(&after(&mut scene, &frame, 300), &truth)
+    };
+    let (sun, lamp) = (off(sunny), off(super::models::surrounded(TURN)));
+    println!("{sun} off with a sun, {lamp} with a lamp in the sky");
+    assert!(sun < 6.0 && lamp < 16.0, "{sun} {lamp}");
+}
+
+#[test]
+fn a_sun_that_jumps_leaves_no_light_behind() {
+    let _gpu = serial();
+    let (_, world) = windowed_room();
+    let mut scene = capture(&world);
+    let camera = Camera::look_at(ROOM_VIEW.0, ROOM_VIEW.1, 1.2);
+    let sky = |sun: Vec3, light| Environment {
+        sun: sunny(sun, light).sun,
+        ..uniform(0.05 * light)
+    };
+    let at = |sun, light, lights| Frame {
+        lights,
+        ..Frame::new(camera, bouncing(sky(sun, light)))
+    };
+    let lamps = [lamp([-1.0, 2.4, 1.0])];
+    let day = at([0.8, 0.6, 0.15], 6.0, &[]);
+    let night = at([0.8, 0.6, -0.4], 0.3, &[]);
+    let (lit_day, lit_night) = (
+        Frame {
+            lights: &lamps,
+            ..day
+        },
+        Frame {
+            lights: &lamps,
+            ..night
+        },
+    );
+    // It was 18 off after two frames when night came and 8 after twenty, with light left from the day.
+    for (name, from, to, most) in [
+        ("night", day, night, 0.5),
+        ("day", night, day, 4.0),
+        ("night with a lamp", lit_day, lit_night, 3.0),
+    ] {
+        let truth = after(&mut scene, &to, 400);
+        after(&mut scene, &from, 200);
+        let mut last = 0;
+        let off = [2, 10, 20, 40, 80].map(|frame| {
+            let is = after(&mut scene, &to, frame - last);
+            last = frame;
+            let gaps = is.rgba.iter().zip(&truth.rgba);
+            gaps.map(|(a, b)| f32::from(a.abs_diff(*b))).sum::<f32>() / is.rgba.len() as f32
+        });
+        println!("{name}: {off:.2?} off after so many frames");
+        assert!(off[2] < most, "{name}: {off:?}");
+    }
+}
+
+/// How far off the picture of blocks under an even sky is on average, how much of that is too dark, and the most any
+/// place is too dark. Paths know of no highlights, so what they find counts `gain` times.
+fn shade_off(blocks: &[Block], view: (Vec3, Vec3), gain: f32) -> [f32; 3] {
+    let camera = Camera::look_at(view.0, view.1, 1.2);
+    let truth = truth_of(blocks, view, ([0.0, 1.0, 0.0], 0.0), 0.8);
+    let mut scene = capture(&world_of(blocks));
+    let mut environment = bouncing(uniform(0.8));
+    environment.post.occlusion = 1.0;
+    let frame = Frame::new(camera, environment);
+    after(&mut scene, &frame, 200);
+    let is = scene.capture(&frame, 512, 512).expect("capture");
+    let (mut all, mut dark, mut worst) = (0.0, 0.0, 0.0_f32);
+    let share = 1.0 / truth.len() as f32;
+    for (i, truth) in truth.iter().enumerate() {
+        let (x, y) = ((i % SIDE) as u32 * 8, (i / SIDE) as u32 * 8);
+        let truth = shown(truth.map(|light| light * gain))[1];
+        let gap = mean(&is, x..x + 8, y..y + 8)[1] - truth;
+        all += gap.abs() * share;
+        dark += (-gap).max(0.0) * share;
+        worst = worst.max(-gap);
+    }
+    [all, dark, worst]
+}
+
+#[test]
+fn shade_around_things_is_as_paths_say() {
+    let _gpu = serial();
+    let ground: Block = ([[-40.0, -0.5, -40.0], [40.0, 0.0, 40.0]], [0.4; 3]);
+    let block = |low: Vec3, high: Vec3| ([low, high], [0.4; 3]);
+    let scenes: [(&str, Vec<Block>, (Vec3, Vec3)); 6] = [
+        (
+            "a box above the ground",
+            vec![ground, block([-0.85, 0.35, -0.3], [0.85, 0.9, 0.3])],
+            ([0.0, 1.6, 4.0], [0.0, 0.2, 0.0]),
+        ),
+        (
+            "the same from above",
+            vec![ground, block([-0.85, 0.35, -0.3], [0.85, 0.9, 0.3])],
+            ([1.6, 1.6, 1.6], [0.0; 3]),
+        ),
+        (
+            "a crate",
+            vec![ground, block([-0.5, 0.0, -0.5], [0.5, 1.0, 0.5])],
+            ([1.8, 1.6, 2.4], [0.0, 0.3, 0.0]),
+        ),
+        (
+            "a corner",
+            vec![
+                ground,
+                block([-4.0, 0.0, -2.3], [4.0, 3.0, -2.0]),
+                block([-2.3, 0.0, -2.0], [-2.0, 3.0, 4.0]),
+            ],
+            ([1.0, 1.6, 1.5], [-1.5, 0.6, -1.5]),
+        ),
+        (
+            "posts",
+            (0..5)
+                .map(|i| {
+                    let x = i as f32 * 0.4 - 0.8;
+                    block([x, 0.0, -0.05], [x + 0.08, 1.2, 0.03])
+                })
+                .chain([ground])
+                .collect(),
+            ([0.6, 1.5, 2.6], [0.0, 0.4, 0.0]),
+        ),
+        (
+            "a table before a wall",
+            vec![
+                ground,
+                block([-4.0, 0.0, -1.3], [4.0, 3.0, -1.0]),
+                block([-0.8, 0.7, -0.8], [0.8, 0.75, 0.1]),
+                block([-0.75, 0.0, -0.75], [-0.69, 0.7, -0.69]),
+                block([0.69, 0.0, -0.75], [0.75, 0.7, -0.69]),
+                block([-0.75, 0.0, 0.0], [-0.69, 0.7, 0.06]),
+                block([0.69, 0.0, 0.0], [0.75, 0.7, 0.06]),
+            ],
+            ([0.4, 1.5, 2.6], [0.0, 0.4, -0.4]),
+        ),
+    ];
+    // What a highlight adds to open ground, which sends back that much of the light of the sky.
+    let bare = Frame::new(
+        Camera::look_at([0.0, 2.0, 0.5], [0.0; 3], 0.5),
+        bouncing(uniform(0.8)),
+    );
+    let open = after(&mut capture(&world_of(&[ground])), &bare, 200);
+    let gain = light_of(mean(&open, 28..36, 28..36)[1]) / (0.4 * 0.8);
+    println!("highlights add {:.3} to open ground", gain - 1.0);
+    let mut sum = 0.0;
+    for (name, blocks, view) in scenes {
+        let [off, dark, worst] = shade_off(&blocks, view, gain);
+        println!("{name}: {off:.2} off, {dark:.2} of it too dark, by {worst:.0} at most");
+        sum += off / 6.0;
+    }
+    println!("{sum:.2} off");
+    // 4.2 without any corners, and 3.7 where they take a second time what bounced light knows.
+    assert!(sum < 3.4, "{sum}");
 }
