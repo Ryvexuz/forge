@@ -1,9 +1,20 @@
 --!strict
 -- What the bay looks like: its layers, the lake, the air and the light.
-ground.add_layer({ name = "Turf", texture = "textures/turf.jpg", normal = "textures/turf_normal.jpg", tile = 2.4, color = { 0.8, 0.86, 0.5 }, roughness = 0.95 })
-ground.add_layer({ name = "Earth", texture = "textures/earth.jpg", normal = "textures/earth_normal.jpg", tile = 2, color = { 0.95, 0.88, 0.74 }, roughness = 0.95 })
+ground.add_layer({ name = "Turf", material = "materials/turf_ground.bsmat", color = { 0.6, 0.72, 0.4 } })
+-- Meadow is where grass stands high and nobody walks. What grows on it is not on the turf.
+ground.add_layer({ name = "Meadow", material = "materials/turf_ground.bsmat", color = { 0.55, 0.56, 0.32 } })
+ground.add_layer({ name = "Earth", material = "materials/path_ground.bsmat", color = { 0.9, 0.86, 0.8 } })
 ground.add_layer({ name = "Shore", material = "materials/shore.bsmat", tile = 2.2 })
 ground.add_layer({ name = "Rock", texture = "textures/rock.jpg", normal = "textures/rock_normal.jpg", tile = 13, color = { 0.92, 0.9, 0.86 }, roughness = 0.95 })
+-- High grass in large patches.
+for i = 0, 210 do
+	local around, far = i * 2.39996, 11 * math.sqrt(i + 1.5)
+	local x, z = 4 + math.cos(around) * far, 74 + math.sin(around) * far
+	if z > 14 and math.noise(x / 26, z / 26, 41) > -0.08 then
+		local wide = 5.5 + 4 * math.noise(x / 9, z / 9, 43)
+		ground.shape({ tool = "paint", layer = "Meadow", amount = 1, through = { { x, z }, { x + 5 * math.noise(i * 1.7, 3), z + 5 * math.noise(i * 2.3, 5) } }, radius = wide, hardness = 0.35, strength = 9, seconds = 1 })
+	end
+end
 -- Bare earth where it is steep, and rock where it is steeper and high up.
 ground.paint_by_shape({ layer = "Earth", slope = { 34, 90 }, slope_fade = 8, height = { 2.4, 200 }, wobble = 0.6 })
 ground.paint_by_shape({ layer = "Rock", slope = { 36, 90 }, slope_fade = 7, height = { 0.9, 200 }, wobble = 0.5 })

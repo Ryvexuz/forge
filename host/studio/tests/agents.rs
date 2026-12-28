@@ -285,6 +285,15 @@ fn an_agent_sees_what_it_made() {
     // Another view is another picture, and the same view the same.
     assert_ne!(*camp, sky[0]);
     assert_eq!(sky, same);
+    // The same place through a longer lens, and then as usual again.
+    let at_camp = |more: &str| format!(r#"{{"from": [9, 6, 9], "at": [0, 1, 0]{more}}}"#);
+    let (_, _, usual) = talk.call("look", &at_camp(""));
+    let (failed, words, long) = talk.call("look", &at_camp(r#", "fov": 15"#));
+    assert!(!failed, "{words}");
+    let (_, _, again) = talk.call("look", &at_camp(""));
+    assert_ne!(usual, long);
+    assert_eq!(usual, again);
+    talk.fails("look", &at_camp(r#", "fov": 400"#), "fov");
     let (failed, _, small) = talk.call("look", r#"{"whole": true, "width": 320, "height": 200}"#);
     assert!(!failed && small[0].len() < camp.len());
 

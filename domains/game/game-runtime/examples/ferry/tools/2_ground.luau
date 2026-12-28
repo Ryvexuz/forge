@@ -40,7 +40,7 @@ for row = 0, points - 1 do
 			-- A beach, a level place behind it, and a slope with woods.
 			high = 1.5 * soft(0, 11, inland) + rough * soft(8, 45, inland)
 			local side = if x > 0 then soft(50, 125, x) else 0.25 * soft(70, 160, -x)
-			high += soft(if x > -30 then 48 else 62, 230, inland) * (30 + 16 * math.noise(x / 90, z / 90, 1)) + side * soft(4, 60, inland) * 9
+			high += soft(if x > -30 then 48 else 62, 230, inland) * (28 + 26 * math.noise(x / 78, z / 120, 1) + 7 * math.noise(x / 27, z / 40, 6)) + side * soft(4, 60, inland) * 9
 		else
 			high = -7.5 * (1 - math.exp(inland / 16))
 		end

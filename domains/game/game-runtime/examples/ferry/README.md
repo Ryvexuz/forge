@@ -6,10 +6,11 @@ the road, on the headland, at the landing, at the end of the spit and on the jet
     broadsword-game --level levels/landing.bslevel
 
 W, A, S and D or the left stick walk, Shift runs, the mouse or the right stick turns the view, E lights a lamp, and
-Escape pauses. Whoever comes near the old keeper gets a word of advice.
+Escape pauses. Whoever comes near the old keeper gets a word of advice, and the board by the house has a map.
 
-The level shows [an evening that a script makes](scripts/evening.luau) with `world.daylight`, a moon that is the same light
-high up and weak, a keeper who [goes round by himself](minds/keeper.bsmind), [two endings](cutscenes) that are cutscenes,
+The level shows [an evening that a script makes](scripts/evening.luau) with `world.daylight` and
+`world.picture`, from gold over red and violet to blue, [an arm that reaches for a lamp](scripts/walker.luau) with a burning
+stick, a moon that is the light of the sun high up and weak, a keeper who [goes round by himself](minds/keeper.bsmind), [two endings](cutscenes) that are cutscenes,
 and menus made of parts.
 
 ## Made by an agent
@@ -22,7 +23,8 @@ In an empty folder these make the level again, in the order of their numbers:
 
 The first names the folders. The scripts, menus, cutscenes and graphs of the game went in with `content.put`, before
 `7_places.luau`.
-[sources/make_sounds.py](sources/make_sounds.py) makes the sounds that no other example had, outside of Studio.
+Outside of Studio, [sources/make_sounds.py](sources/make_sounds.py) makes the sounds that no other example had, and
+[sources/make_pictures.py](sources/make_pictures.py) draws the map, the signs, the ruts and the ferry of the menus.
 
 ## Rehearsals
 

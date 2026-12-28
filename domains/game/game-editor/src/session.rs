@@ -690,7 +690,7 @@ impl Session {
     }
 
     /// As [`Self::use_file`], under a name of one's own. A file that came with another one, which
-    /// knows it by its path, can still have it.
+    /// knows it by its path, can still have it, and gives one away that a new file wants.
     pub fn use_file_as(&mut self, path: &str, name: &str, token: u64) -> Result<(), EditError> {
         let now = self.use_file(path, "Add File", token)?;
         if now == name {
@@ -700,12 +700,23 @@ impl Session {
         if level.used_assets().contains(now.as_str()) {
             return refuse(format!("the level uses `{path}` as `{now}` already"));
         }
-        if level.assets.contains_key(name) {
-            return refuse(format!("there is a file `{name}` in the level already"));
-        }
         let asset = level.assets[&now].clone();
+        // A menu that was added first may have brought a picture that got this name.
+        let yields = match level.assets.get(name).cloned() {
+            None => None,
+            Some(_) if level.used_assets().contains(name) || self.is_other(name) => {
+                return refuse(format!("there is a file `{name}` in the level already"));
+            }
+            Some(part) => {
+                let table = &self.editor.level().assets;
+                Some((free_name(&part.path, |name| table.contains_key(name)), part))
+            }
+        };
         self.editor.edit_live("Add File", token, |tx| {
             tx.put_asset(&now, None);
+            if let Some((other, part)) = yields {
+                tx.put_asset(&other, Some(part));
+            }
             tx.put_asset(name, Some(asset));
             Ok(())
         })
@@ -720,6 +731,10 @@ impl Session {
             self.others.revision = Some(revision);
         }
         &self.others.files
+    }
+
+    fn is_other(&mut self, name: &str) -> bool {
+        self.other_files().iter().any(|file| file.name == name)
     }
 
     fn find_others(&mut self) -> Vec<OtherFile> {

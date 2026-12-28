@@ -25,6 +25,8 @@ local CLOTH = { name = "cloth", color = { 0.52, 0.2, 0.13 }, roughness = 0.95 }
 local WALL = { name = "wall", color = { 0.5, 0.42, 0.29 }, roughness = 0.95 }
 local WOOD = { name = "wood", color = { 0.2, 0.105, 0.05 }, roughness = 0.6 }
 local SHADE = { name = "shade", color = { 0.75, 0.6, 0.36 }, roughness = 0.9 }
+local LAMP = { name = "lamp", color = { 0.5, 0.46, 0.38 }, roughness = 0.2 }
+local WHITE = { name = "white", color = { 0.62, 0.6, 0.54 }, roughness = 0.7 }
 local function make(path: string, looks: { any })
 	local made = model.make({ path = path, parts = parts, looks = looks, replace = true })
 	print(path, made.triangles, made.low, made.high)
@@ -150,7 +152,31 @@ do
 	box("stones", { -2.6, 6.4, -0.7 }, { 0.8, 2.6, 0.7 }, { bevel = 0.03 })
 	box("stones", { -2.6, 7.66, -0.7 }, { 0.96, 0.16, 0.86 }, { bevel = 0.03 })
 	rod("roof", { -2.6, 7.9, -0.7 }, { 0.3, 0.4, 0.3 }, { sides = 14 })
-	-- The porch over the door.
+	-- What shows that somebody lives here: boxes for flowers, wood for the winter, a lamp and a horseshoe at the door.
+	for _, at in { { -2.2, 1.5 }, { 3.1, 1.15 } } do
+		box("wood", { at[1], 1.1, z + 0.19 }, { at[2], 0.2, 0.22 }, { bevel = 0.012 })
+		box("earth", { at[1], 1.19, z + 0.19 }, { at[2] - 0.05, 0.03, 0.17 }, { bevel = 0 })
+		for _, side in { -1, 1 } do
+			box("iron", { at[1] + side * at[2] * 0.36, 1.0, z + 0.13 }, { 0.025, 0.14, 0.12 }, { bevel = 0.004 })
+		end
+	end
+	for row = 0, 4 do
+		for i = 0, 9 - row % 2 do
+			local wide = 0.15 + 0.035 * math.noise(i * 3.1, row * 2.7, 4)
+			rod("log", { -4.02 + 0.075 * (row % 2) + i * 0.158, 0.16 + row * 0.142, z + 0.36 }, { wide, 0.42 + 0.06 * math.noise(i * 1.3, row * 5.1), wide },
+				{ turn = { 90, 0, 0 }, sides = 9, bevel = 0.008 })
+		end
+	end
+	box("iron", { 0.42, 2.5, z + 0.03 }, { 0.12, 0.2, 0.03 }, { bevel = 0.006 })
+	box("iron", { 0.42, 2.56, z + 0.13 }, { 0.025, 0.025, 0.22 }, { bevel = 0 })
+	rod("iron", { 0.42, 2.5, z + 0.23 }, { 0.2, 0.07, 0.2 }, { sides = 12, narrow = 0.3 })
+	rod("lamp", { 0.42, 2.385, z + 0.23 }, { 0.12, 0.17, 0.12 }, { sides = 12, narrow = 1.15 })
+	rod("iron", { 0.42, 2.285, z + 0.23 }, { 0.14, 0.03, 0.14 }, { sides = 12 })
+	for i = -3, 3 do
+		local around = math.rad(90 + i * 38)
+		box("iron", { 1.2 + math.cos(around) * 0.09, 2.64 - math.sin(around) * 0.1, z + 0.03 }, { 0.055, 0.03, 0.02 }, { turn = { 0, 0, 90 - math.deg(around) }, bevel = 0.004 })
+	end
+	-- The porch over the door: tiles on closed boards, with a board along each edge.
 	for _, side in { -1, 1 } do
 		box("posts", { 1.2 + side * 1.1, 1.3, z + 1.35 }, { 0.13, 2.5, 0.13 })
 		box("beams", { 1.2 + side * 1.1, 2.62, z + 0.7 }, { 0.12, 0.14, 1.5 })
@@ -158,11 +184,19 @@ do
 		box("stones", { 1.2 + side * 1.1, 0.05, z + 1.35 }, { 0.3, 0.3, 0.3 }, { bevel = 0.03 })
 	end
 	box("beams", { 1.2, 2.6, z + 1.35 }, { 2.5, 0.16, 0.14 })
-	box("roof", { 1.2, 2.99, z + 0.82 }, { 2.8, 0.08, 1.9 }, { turn = { 17, 0, 0 } })
+	box("roof", { 1.2, 3.03, z + 0.82 }, { 2.86, 0.09, 1.96 }, { turn = { 17, 0, 0 } })
+	box("beams", { 1.2, 2.965, z + 0.82 }, { 2.76, 0.045, 1.9 }, { turn = { 17, 0, 0 }, bevel = 0 })
 	for i = -3, 3 do
-		box("beams", { 1.2 + i * 0.42, 2.9, z + 0.82 }, { 0.07, 0.1, 1.84 }, { turn = { 17, 0, 0 } })
+		box("beams", { 1.2 + i * 0.42, 2.9, z + 0.82 }, { 0.08, 0.1, 1.84 }, { turn = { 17, 0, 0 } })
 	end
-	make("models/ferry_house.glb", { PANE, FRAME, DOOR, IRON, CLOTH, WALL, WOOD, SHADE })
+	for _, side in { -1, 1 } do
+		box("frame", { 1.2 + side * 1.42, 2.96, z + 0.82 }, { 0.04, 0.2, 1.98 }, { turn = { 17, 0, 0 }, bevel = 0.008 })
+	end
+	box("frame", { 1.2, 2.69, z + 1.755 }, { 2.88, 0.17, 0.04 }, { bevel = 0.008 })
+	make("models/ferry_house.glb", {
+		PANE, FRAME, DOOR, IRON, CLOTH, WALL, WOOD, SHADE, LAMP, { name = "earth", color = { 0.06, 0.042, 0.028 }, roughness = 1 },
+		{ name = "log", color = { 0.4, 0.28, 0.16 }, roughness = 0.9 },
+	})
 end
 
 -- The boat shed: standing boards on a frame, open to the water.
@@ -170,7 +204,27 @@ do
 	local wide, deep, wall = 6.4, 8.2, 3.1
 	local x, z = wide / 2, deep / 2
 	for _, side in { -1, 1 } do
-		box("planks", { side * x, wall / 2 + 0.1, 0 }, { 0.08, wall, deep }, { bevel = 0.01 })
+		add({ form = "outline", look = "planks", at = { side * x, 0.1, 0 }, turn = { 0, side * 90, 0 }, size = { 1, 1, 0.08 }, bevel = 0.01,
+			outline = { { -z, 0 }, { z, 0 }, { z, wall }, { -z, wall } },
+			openings = { { at = { -2.2, 1.15 }, size = { 1.1, 0.85 } }, { at = { 2.4, 1.15 }, size = { 1.1, 0.85 } } } })
+		for _, along in { -2.2, 2.4 } do
+			window(side * (x + 0.04), 0.1 + 1.15 + 0.425, -side * along, 1.1, 0.85, side * 90)
+		end
+		-- Narrow boards over the gaps between the wide ones, and one along the foot.
+		for i = 0, 26 do
+			local along = -z + 0.15 + i * (deep - 0.3) / 26
+			local over = false
+			for _, at in { -2.2, 2.4 } do
+				over = over or math.abs(-side * along - at) < 0.7
+			end
+			if over then
+				box("planks", { side * (x + 0.055), 0.1 + 0.52, along }, { 0.035, 1.04, 0.05 }, { bevel = 0.006 })
+				box("planks", { side * (x + 0.055), 0.1 + 2.62, along }, { 0.035, 0.96, 0.05 }, { bevel = 0.006 })
+			else
+				box("planks", { side * (x + 0.055), wall / 2 + 0.1, along }, { 0.035, wall, 0.05 }, { bevel = 0.006 })
+			end
+		end
+		box("beams", { side * (x + 0.06), 0.2, 0 }, { 0.06, 0.22, deep }, { bevel = 0.008 })
 		for i = -2, 2 do
 			box("posts", { side * (x - 0.12), wall / 2 + 0.1, i * (z - 0.1) / 2 }, { 0.16, wall, 0.16 })
 		end
@@ -217,13 +271,33 @@ do
 		end
 	end
 	box("sheet", { 0, wall + 2.14, 0 }, { 0.3, 0.05, deep + 0.92 })
-	box("stones", { 0, -0.1, 0 }, { wide + 0.3, 0.5, deep + 0.3 }, { bevel = 0.04 })
+	box("stones", { 0, -0.1, 0 }, { wide + 0.3, 0.56, deep + 0.3 }, { bevel = 0.04 })
+	-- On the wall towards the road: a big door on a rail, oars, a net on pegs and a life ring.
+	rod("iron", { x + 0.13, 2.56, -0.2 }, { 0.05, 3.0, 0.05 }, { turn = { 90, 0, 0 }, sides = 8 })
+	box("planks", { x + 0.13, 1.36, 0.45 }, { 0.05, 2.3, 1.5 }, { bevel = 0.01 })
+	for _, y in { 0.45, 2.25 } do
+		box("white", { x + 0.17, y, 0.45 }, { 0.03, 0.13, 1.5 }, { bevel = 0.006 })
+	end
+	box("white", { x + 0.17, 1.35, 0.45 }, { 0.03, 0.13, 2.28 }, { turn = { 50, 0, 0 }, bevel = 0.006 })
+	for _, along in { -0.1, 1.0 } do
+		box("iron", { x + 0.16, 2.5, along }, { 0.03, 0.22, 0.05 }, { bevel = 0.004 })
+	end
+	box("iron", { x + 0.18, 1.3, -0.16 }, { 0.03, 0.22, 0.03 }, { bevel = 0.006 })
+	for i = 0, 11 do
+		local around = math.rad(i * 30)
+		box(if i % 3 == 0 then "cloth" else "white", { x + 0.13, 1.72 + math.sin(around) * 0.27, 3.5 + math.cos(around) * 0.27 }, { 0.09, 0.15, 0.1 },
+			{ turn = { -i * 30, 0, 0 }, bevel = 0.02 })
+	end
+	for i = 0, 1 do
+		rod("wood", { x + 0.16 + i * 0.05, 1.62, -1.0 - i * 0.22 }, { 0.05, 2.7, 0.05 }, { turn = { 3 - i * 5, 0, 0 }, sides = 8 })
+		box("wood", { x + 0.16 + i * 0.05, 0.62, -0.95 - i * 0.12 }, { 0.03, 0.75, 0.16 }, { turn = { 3 - i * 5, 0, 0 } })
+	end
 	-- Oars and a net on the wall inside.
 	for i = 0, 1 do
 		rod("wood", { x - 0.3, 1.5, 1.4 + i * 0.35 }, { 0.05, 2.5, 0.05 }, { turn = { 0, 0, 5 } })
 		box("wood", { x - 0.2, 2.85, 1.4 + i * 0.35 }, { 0.03, 0.6, 0.17 }, { turn = { 0, 0, 5 } })
 	end
-	make("models/boat_shed.glb", { PANE, FRAME, WOOD })
+	make("models/boat_shed.glb", { PANE, FRAME, WOOD, IRON, WHITE, CLOTH })
 end
 
 -- A piece of the jetty, four metres long, and its head.
@@ -294,6 +368,11 @@ local function lamp(foot: string)
 	box("posts", { 0, 1.36, 0 }, { 0.15, 2.6, 0.15 }, { narrow = 0.9, bevel = 0.025 })
 	box("beams", { 0.3, 2.5, 0 }, { 0.92, 0.1, 0.1 })
 	box("beams", { 0.24, 2.22, 0 }, { 0.62, 0.07, 0.07 }, { turn = { 0, 0, 45 } })
+	-- White paint with a red ring, so that one finds a dark lamp from far away.
+	for _, ring in { { "white", 1.72, 0.44 }, { "red", 1.72, 0.12 } } do
+		local wide = if ring[1] == "red" then 0.158 else 0.153
+		box(ring[1] :: string, { 0, ring[2] :: number, 0 }, { wide, ring[3] :: number, wide }, { bevel = 0.022 })
+	end
 	-- The hook, a hood, the glass in its cage, and a plate below.
 	box("iron", { 0.6, 2.4, 0 }, { 0.02, 0.14, 0.02 }, { bevel = 0 })
 	rod("iron", { 0.6, 2.31, 0 }, { 0.09, 0.06, 0.09 }, { sides = 12 })
@@ -304,7 +383,7 @@ local function lamp(foot: string)
 		local around = math.rad(i * 60)
 		box("iron", { 0.6 + math.cos(around) * 0.118, 2.05, math.sin(around) * 0.118 }, { 0.014, 0.3, 0.014 }, { bevel = 0 })
 	end
-	make(if foot == "stone" then "models/lamp_post.glb" else "models/lamp_jetty.glb", { IRON, { name = "lamp", color = { 0.5, 0.46, 0.38 }, roughness = 0.2 } })
+	make(if foot == "stone" then "models/lamp_post.glb" else "models/lamp_jetty.glb", { IRON, LAMP, WHITE, { name = "red", color = { 0.42, 0.05, 0.03 }, roughness = 0.7 } })
 end
 lamp("stone")
 lamp("iron")
@@ -331,45 +410,48 @@ do
 	end
 	make("models/fence.glb", {})
 
+	-- A wide board. What is on it is a picture, `decals/board.bsdecal`.
 	for _, side in { -1, 1 } do
-		box("posts", { side * 0.72, 1.1, 0 }, { 0.12, 2.5, 0.12 })
-		box("planks", { 0, 2.4, side * 0.17 }, { 1.85, 0.035, 0.42 }, { turn = { side * 28, 0, 0 } })
+		box("posts", { side * 0.86, 1.1, 0 }, { 0.12, 2.5, 0.12 })
+		box("planks", { 0, 2.44, side * 0.18 }, { 2.15, 0.035, 0.44 }, { turn = { side * 28, 0, 0 } })
 	end
-	box("planks", { 0, 1.5, 0 }, { 1.34, 1.1, 0.05 })
-	for _, y in { 0.95, 2.06 } do
-		box("beams", { 0, y, 0.02 }, { 1.44, 0.07, 0.09 })
+	box("planks", { 0, 1.5, 0 }, { 1.62, 1.28, 0.05 })
+	for _, y in { 0.86, 2.14 } do
+		box("beams", { 0, y, 0.02 }, { 1.72, 0.07, 0.09 })
 	end
-	-- The times: a head and rows, each with an hour and a place.
-	box("paper", { -0.33, 1.52, 0.032 }, { 0.5, 0.78, 0.008 }, { bevel = 0 })
-	box("red", { -0.33, 1.83, 0.037 }, { 0.44, 0.09, 0.004 }, { bevel = 0 })
-	for row = 0, 7 do
-		box("ink", { -0.5, 1.73 - row * 0.07, 0.037 }, { 0.09, 0.022, 0.003 }, { bevel = 0 })
-		local long = 0.2 + 0.05 * math.noise(row * 2.7, 1.3)
-		box("ink", { -0.4 + long / 2, 1.73 - row * 0.07, 0.037 }, { long, 0.018, 0.003 }, { bevel = 0 })
+	make("models/board.glb", {})
+
+	-- A signpost with three arrows. The words on them are pictures too.
+	box("posts", { 0, 1.2, 0 }, { 0.12, 2.7, 0.12 }, { bevel = 0.02 })
+	rod("posts", { 0, 2.6, 0 }, { 0.17, 0.12, 0.17 }, { sides = 8, narrow = 0.2 })
+	for i, turn in { -14, 116, 165 } do
+		local around = math.rad(turn)
+		add({ form = "outline", look = "white", at = { math.cos(around) * 0.08, 2.42 - i * 0.3, -math.sin(around) * 0.08 }, turn = { 0, turn, 0 }, size = { 1, 1, 0.035 }, bevel = 0.006,
+			outline = { { -0.12, 0 }, { 0.86, 0 }, { 1.0, 0.12 }, { 0.86, 0.24 }, { -0.12, 0.24 } } })
 	end
-	box("red", { -0.33, 1.24, 0.039 }, { 0.46, 0.05, 0.003 }, { bevel = 0 })
-	-- The map: the lake, the way over it, and the two places.
-	box("paper", { 0.31, 1.6, 0.032 }, { 0.58, 0.56, 0.008 }, { bevel = 0, turn = { 0, 0, -2 } })
-	local lake = {}
-	for i = 0, 17 do
-		local around = -i / 18 * 2 * math.pi
-		local far = 0.17 + 0.05 * math.noise(math.cos(around) * 1.6, math.sin(around) * 1.6, 3)
-		table.insert(lake, { math.cos(around) * far * 1.35, math.sin(around) * far })
+	make("models/signpost.glb", { WHITE })
+
+	-- Clover: leaves in threes close to the ground, and white heads.
+	for i = 0, 15 do
+		local around, far = i * 2.4, 0.03 + 0.031 * i ^ 0.62
+		local x, z, y = math.cos(around) * far, math.sin(around) * far, 0.045 + 0.03 * math.noise(i * 1.7, 2.2)
+		for leaf = 0, 2 do
+			local turn = around + leaf * 2.094
+			rod("leaf", { x + math.cos(turn) * 0.013, y, z + math.sin(turn) * 0.013 }, { 0.026, 0.002, 0.024 }, { turn = { 14 * math.sin(turn), 0, -14 * math.cos(turn) }, sides = 6, bevel = 0 })
+		end
 	end
-	add({ form = "outline", look = "blue", at = { 0.31, 1.6, 0.038 }, size = { 1, 1, 0.004 }, outline = lake })
-	for i = 0, 6 do
-		box("red", { 0.24 + i * 0.022, 1.48 + i * 0.038, 0.042 }, { 0.012, 0.024, 0.003 }, { bevel = 0, turn = { 0, 0, -30 } })
+	do
+		local around = 0.7
+		rod("stem", { math.cos(around) * 0.07, 0.05, math.sin(around) * 0.07 }, { 0.004, 0.1, 0.004 }, { sides = 3, bevel = 0 })
+		rod("head", { math.cos(around) * 0.07, 0.108, math.sin(around) * 0.07 }, { 0.024, 0.022, 0.024 }, { sides = 6, narrow = 0.6, bevel = 0 })
 	end
-	for _, at in { { 0.235, 1.455 }, { 0.385, 1.735 } } do
-		rod("ink", { at[1], at[2], 0.042 }, { 0.035, 0.004, 0.035 }, { turn = { 90, 0, 0 }, bevel = 0 })
-	end
-	-- A note that somebody pinned below.
-	box("paper", { 0.42, 1.15, 0.032 }, { 0.2, 0.24, 0.006 }, { bevel = 0, turn = { 0, 0, 5 } })
-	for row = 0, 3 do
-		box("ink", { 0.42, 1.21 - row * 0.04, 0.037 }, { 0.13, 0.01, 0.003 }, { bevel = 0, turn = { 0, 0, 5 } })
-	end
-	make("models/board.glb", {
-		{ name = "paper", color = { 0.66, 0.6, 0.46 }, roughness = 0.9 }, { name = "ink", color = { 0.05, 0.05, 0.055 }, roughness = 0.9 },
-		{ name = "red", color = { 0.42, 0.06, 0.035 }, roughness = 0.9 }, { name = "blue", color = { 0.12, 0.3, 0.4 }, roughness = 0.9 },
+	make("models/clover.glb", {
+		{ name = "leaf", color = { 0.1, 0.2, 0.05 }, roughness = 0.8 }, { name = "stem", color = { 0.1, 0.17, 0.05 }, roughness = 0.9 },
+		{ name = "head", color = { 0.62, 0.58, 0.54 }, roughness = 0.9 },
 	})
 end
+
+-- What lights the lamps: a stick with a wick at its end.
+rod("stick", { 0, 0, -0.1 }, { 0.02, 0.36, 0.02 }, { turn = { 90, 0, 0 }, sides = 7, bevel = 0 })
+rod("wick", { 0, 0, -0.29 }, { 0.026, 0.035, 0.026 }, { turn = { 90, 0, 0 }, sides = 7, bevel = 0 })
+make("models/lighter.glb", { { name = "stick", color = { 0.4, 0.27, 0.13 }, roughness = 0.8 }, { name = "wick", color = { 0.03, 0.025, 0.02 }, roughness = 1 } })

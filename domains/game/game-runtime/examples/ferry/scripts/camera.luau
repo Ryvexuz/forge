@@ -1,9 +1,17 @@
 --!strict
--- Stands behind the walker, and nearer where something is in the way.
+-- Stands behind the walker, and nearer where something is in the way. While the title is open it looks over the place.
 local settings = parameters({ far = 3.4, height = 1.62, side = 0.42 })
 local at = vector.zero
 
+local TITLE = { from = vector.create(-3.2, 3.1, 49), at = vector.create(8.2, 2.9, 29) }
+
 function frame_update(dt: number)
+	if ui.is_open("title") then
+		local sway = math.sin(world.time() * 0.12) * 0.25
+		entity.position = TITLE.from + vector.create(sway, 0, 0)
+		entity:look_at(TITLE.at + vector.create(sway * 0.4, 0, 0))
+		return
+	end
 	local who = world.find("Walker")
 	if not who then
 		return

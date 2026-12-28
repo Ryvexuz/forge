@@ -92,6 +92,8 @@ Without them both say so and do nothing.
 - `level.check` reads all files and asks the game itself, without playing. What it lists would keep the game from
   starting, such as a figure whose animation needs a joint it does not have. It also names directional lights that would
   not shine.
+- `script.check` checks all scripts of the project, those of the game and those in `tools/`, without running them. It says
+  where a name does not exist or a type does not fit. A field too many in a table is only refused when the script runs.
 - `object.change` takes `name`, `at`, `turn` and `scale` as `object.create` does, and any of the parts.
 - `ground.remove` takes the ground away. `plant.clear` keeps plants off places, such as where a house stands, and
   `ground.read` lists those places as `clearings`.

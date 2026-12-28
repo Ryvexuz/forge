@@ -1,0 +1,21 @@
+{
+  "angle_fade": [
+    15,
+    30
+  ],
+  "color": "puddle.png",
+  "depth": 0.4,
+  "format": "decal",
+  "normal": "puddle_normal.png",
+  "on": [
+    "world"
+  ],
+  "order": -1,
+  "roughness": 1,
+  "size": [
+    2,
+    2
+  ],
+  "surface": "puddle_surface.png",
+  "version": 1
+}

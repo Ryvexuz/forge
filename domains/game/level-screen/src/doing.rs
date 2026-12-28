@@ -196,7 +196,9 @@ reflect! {
         #[reflect(unit = "m", help = "What the camera looks at.")]
         at: Option<[f64; 3]>,
         #[reflect(unit = "m", help = "Where the camera stands.")]
-        from: Option<[f64; 3]>
+        from: Option<[f64; 3]>,
+        #[reflect(unit = "degrees", min = 1.0, max = 150.0, help = "How much it sees from top to bottom, such as 20 for something far away. Without this, as much as usual.")]
+        fov: Option<f64>
     }
 }
 
@@ -592,6 +594,9 @@ fn views(all: &mut Commands<LevelScreen>) {
         let orthographic = camera.orthographic;
         *camera = Camera::standing(camera.up, from, (at - from) / far, far);
         camera.orthographic = orthographic;
+        if let Some(fov) = what.fov {
+            camera.fov_y = fov.to_radians();
+        }
         // It is where somebody wants it now.
         screen.framed = true;
         Ok(NOTHING)

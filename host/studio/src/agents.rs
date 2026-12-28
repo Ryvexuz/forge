@@ -119,7 +119,7 @@ impl Agent {
             )),
         };
         let size = [side("width", SIZE[0])?, side("height", SIZE[1])?];
-        let place = ["at", "from"].into_iter().filter_map(|name| {
+        let place = ["at", "from", "fov"].into_iter().filter_map(|name| {
             let value = given.get(name)?.clone();
             Some((name.to_owned(), value))
         });
@@ -295,6 +295,14 @@ impl Tools for Agent {
                 vec![
                     ("from", place("Where the camera stands: x, y and z.")),
                     ("at", place("What it looks at: x, y and z.")),
+                    (
+                        "fov",
+                        is(
+                            "number",
+                            "How many degrees it sees from top to bottom, such as 20 for something \
+                             far away.",
+                        ),
+                    ),
                     (
                         "whole",
                         is("boolean", "Instead, all of the level from above."),

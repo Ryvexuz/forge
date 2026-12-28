@@ -1,7 +1,7 @@
 --!strict
 -- Plays how it ends, and passes the marks of the cutscene on to the other scripts.
 local ROLES = {
-	comes = { "Ferry", "Ramp", "Passenger", "Walker", "Keeper", "Shore Camera", "Jetty Camera" },
+	comes = { "Ferry", "Ramp", "Passenger", "Walker", "Keeper", "Shore Camera", "Jetty Camera", "Greeting Camera", "Rim Light" },
 	passes = { "Ferry", "Shore Camera" },
 }
 
@@ -34,7 +34,7 @@ function control()
 	-- Whoever has seen it goes on to the last seconds.
 	local now = entity.sequence_time
 	local evening = world.find("Evening")
-	local last = if evening and evening:get("phase") == "comes" then 19.4 else 7
+	local last = if evening and evening:get("phase") == "comes" then 22.6 else 7
 	if now and now > 1.8 and now < last and input.pressed("use") then
 		entity.sequence_time = last
 	end

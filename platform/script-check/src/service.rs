@@ -9,7 +9,7 @@ use game_script::is_tool;
 use crate::{Checker, Completions, Hover, Place, Problem, Range, SignatureHelp, Target, Token};
 
 /// Room for the deepest scripts that the checker accepts. Only what is used takes memory.
-const STACK: usize = 128 * 1024 * 1024;
+pub(crate) const STACK: usize = 128 * 1024 * 1024;
 
 /// A question about a place in a script.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -4,7 +4,7 @@ press "Begin"
 until 60 closed title
 go Walker 5.2 38.6 by camera
 tap e
-until 60 Evening lit = 1
+until 200 Evening lit = 1
 until 7600 Evening phase = passes
 expect heard crickets
 expect heard horn

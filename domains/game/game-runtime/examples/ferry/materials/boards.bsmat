@@ -2,15 +2,17 @@
   "format": "material",
   "of": "planks.bsmat",
   "values": {
-    "dirt": 0.5,
+    "dirt": 0.75,
+    "foot": 1.3,
     "scale": 1.3,
     "tint": [
-      1.5,
-      0.46,
-      0.34,
+      0.92,
+      0.3,
+      0.23,
       1
     ],
-    "turn": 1
+    "turn": 1,
+    "wear": 0.6
   },
   "version": 1
 }

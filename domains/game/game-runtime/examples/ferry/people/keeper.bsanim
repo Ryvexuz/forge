@@ -59,6 +59,14 @@
       "looping": false,
       "name": "look",
       "sync_markers": []
+    },
+    {
+      "clip": "m_wave_01",
+      "events": [],
+      "file": "m_wave_01.glb",
+      "looping": false,
+      "name": "wave",
+      "sync_markers": []
     }
   ],
   "feet": [
@@ -95,9 +103,46 @@
           "clip": "look",
           "name": "look",
           "speed": 1.0
+        },
+        {
+          "clip": "wave",
+          "name": "wave",
+          "speed": 1.0
         }
       ],
       "transitions": [
+        {
+          "blend": "crossfade",
+          "duration": 0.35,
+          "ease": "sine_in_out",
+          "from": "look",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "wave",
+          "when": [
+            {
+              "op": "triggered",
+              "param": "wave"
+            }
+          ]
+        },
+        {
+          "blend": "crossfade",
+          "duration": 0.35,
+          "ease": "sine_in_out",
+          "from": "moves",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "wave",
+          "when": [
+            {
+              "op": "triggered",
+              "param": "wave"
+            }
+          ]
+        },
         {
           "blend": "crossfade",
           "duration": 0.4,
@@ -147,6 +192,35 @@
           "sync": false,
           "to": "moves",
           "when": []
+        },
+        {
+          "blend": "crossfade",
+          "duration": 0.35,
+          "ease": "sine_in_out",
+          "from": "wave",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "moves",
+          "when": [
+            {
+              "op": ">",
+              "param": "speed",
+              "value": 0.2
+            }
+          ]
+        },
+        {
+          "blend": "crossfade",
+          "duration": 0.35,
+          "ease": "sine_in_out",
+          "exit_time": 0.9,
+          "from": "wave",
+          "interruptible": true,
+          "priority": 0,
+          "sync": false,
+          "to": "moves",
+          "when": []
         }
       ]
     }
@@ -160,6 +234,10 @@
     },
     {
       "name": "look",
+      "type": "trigger"
+    },
+    {
+      "name": "wave",
       "type": "trigger"
     }
   ],
