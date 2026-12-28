@@ -45,10 +45,10 @@ impl Sum {
     /// For something else that is made from all of these.
     #[must_use]
     pub fn of_all(parts: &[&[u8]]) -> Self {
-        let sums = parts.iter().flat_map(|part| mixed(part, [0; 2]));
+        let sums = parts.iter().flat_map(|part| sum128(part, [0; 2]));
         let sums: Vec<u8> = sums.flat_map(u64::to_le_bytes).collect();
         // No picture is that large.
-        Self(mixed(&sums, [u64::MAX; 2]))
+        Self(sum128(&sums, [u64::MAX; 2]))
     }
 }
 
