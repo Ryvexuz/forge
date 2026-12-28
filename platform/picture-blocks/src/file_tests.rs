@@ -187,11 +187,38 @@ fn blocks_that_are_ready_stay_as_they_are() {
 }
 
 #[test]
+fn a_file_on_the_disk_says_the_same_as_one_in_memory() {
+    let levels = [16, 8, 4, 2, 1].map(|side: usize| {
+        let bytes: Vec<u8> = (0..side.div_ceil(4).pow(2) * 16)
+            .map(|at| (at * 5 + side) as u8)
+            .collect();
+        (bytes.clone(), bytes.len())
+    });
+    let blocks = file(145, [16, 16], 0, &levels);
+    let path = std::env::temp_dir().join(format!("picture-file-{}", std::process::id()));
+    for bytes in [ETC1S, UASTC, WIDE, &blocks] {
+        std::fs::write(&path, bytes).unwrap();
+        let (there, _) = FileBytes::open(&path, u64::MAX).unwrap();
+        let (there, here) = (File::open(there).unwrap(), open(bytes).unwrap());
+        assert_eq!(there.size(), here.size());
+        for most in [u32::MAX, 16, 8, 1] {
+            assert_eq!(there.ready(most), here.ready(most));
+            let pixels = [&there, &here].map(|file| file.pixels(most, Kind::Color).unwrap());
+            assert_eq!(pixels[0], pixels[1]);
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn zstd_is_undone_to_the_length_that_the_picture_needs() {
     // What the sample holds without zstd shows the same.
     let first = open(UASTC).unwrap();
     let levels: Vec<_> = (0..first.count())
-        .map(|level| first.plain(UASTC, level).unwrap().into_owned())
+        .map(|level| {
+            let held = &UASTC[first.levels[level as usize].clone()];
+            first.plain(held, level).unwrap().into_owned()
+        })
         .map(|bytes| (bytes.clone(), bytes.len()))
         .collect();
     let mut plain = file(0, [32, 32], 0, &levels);
