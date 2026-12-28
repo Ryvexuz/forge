@@ -223,8 +223,9 @@ reflect! {
         #[reflect(help = "A new file in the project, with the ending of its kind or without one.")]
         path: String,
         #[reflect(help = "Of a material: one of the ready-made ones, such as `planks`, `plaster`, \
-                          `stones` or `roof`. Its pictures and sounds come along. Any other name \
-                          lists them all.")]
+                          `stones` or `roof`. Its pictures and sounds come along. Of a menu: \
+                          `Main Menu`, `Pause Menu`, `Settings`, `Display` or `Conversation`. Any \
+                          other name lists them all.")]
         ready: Option<String>,
         #[reflect(help = "Of a material: another one of the project. The new one is like it, but \
                           with values of its own.")]
@@ -758,7 +759,13 @@ fn files(all: &mut Commands<LevelScreen>) {
             (Kind::Material, ..) => {
                 return Err("`ready` and `of` do not go together".to_owned());
             }
-            _ => return Err("only a material has `ready` or `of`".to_owned()),
+            (Kind::Menu, Some(ready), None) => menu_screen::create_ready(root, &path, &ready)?,
+            _ => {
+                return Err(
+                    "only a material has `of`, and only a material or a menu has `ready`"
+                        .to_owned(),
+                );
+            }
         }
         (screen.beside).made(&screen.session, Kind::of(&new), &path);
         screen.files_changed();

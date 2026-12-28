@@ -358,7 +358,7 @@ fn check<D: Desk>(desk: &mut D, _: Nothing) -> Result<Problems, String> {
     if !desk.session_mut().read_all() {
         return Err("the files are still being read".to_owned());
     }
-    let session = desk.session();
+    let session = desk.session_mut();
     let level = session.editor.level();
     let path = |name: &str| {
         level
@@ -369,9 +369,12 @@ fn check<D: Desk>(desk: &mut D, _: Nothing) -> Result<Problems, String> {
     };
     let files = session.problems().into_iter();
     let files = files.map(|(name, problem)| format!("{}: {problem}", path(name)));
-    let problems = files
-        .chain(session.path_problems().iter().cloned())
-        .collect();
+    let problems = files.chain(session.path_problems().iter().cloned());
+    let mut problems: Vec<String> = problems.collect();
+    // Files can be all right by themselves and not go together, which the game knows best.
+    if problems.is_empty() {
+        problems = session.refused_by_game();
+    }
     Ok(Problems { problems })
 }
 
@@ -522,7 +525,8 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     use Effect::{Changes, Files, Looks};
     let help = "Says what the level is called, where it is and what can be undone.";
     all.add(command(("level.read", "Read Level", help), Looks, describe));
-    let help = "Looks for files that are missing and for other problems.";
+    let help = "Says what keeps the game from starting: files that are missing or damaged, and what \
+                does not go together.";
     all.add(command(("level.check", "Check Level", help), Looks, check));
     let help = "Plays the level as it is now, without a window, and says what its scripts said.";
     all.add(command(("level.play", "Play Level", help), Looks, play));

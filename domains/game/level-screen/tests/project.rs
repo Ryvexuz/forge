@@ -330,3 +330,57 @@ fn a_script_that_fails_leaves_no_new_files() {
     }
     assert!(fs::read(folder.0.join("models/crate.glb")).unwrap() != before);
 }
+
+#[test]
+fn the_check_says_what_the_game_would_say() {
+    let folder = Folder::new("project-check");
+    let mut screen = open(&folder);
+    let problems = |screen: &mut LevelScreen| -> Vec<String> {
+        let answer = done(screen, "level.check", "{}");
+        let list = answer.get("problems").and_then(Loose::list).unwrap();
+        let text = |problem: &Loose| problem.text().unwrap().to_owned();
+        list.iter().map(text).collect()
+    };
+    assert_eq!(problems(&mut screen), [""; 0]);
+    let stones = r#"{ "kind": "material", "path": "looks/stones", "ready": "stones" }"#;
+    done(&mut screen, "file.create", stones);
+    // Every file is all right by itself.
+    let made = done(
+        &mut screen,
+        "object.create",
+        r#"{ "model": { "file": "models/player.glb", "materials": [
+            { "on": "hat", "file": "looks/stones.bsmat" } ] } }"#,
+    );
+    let said = problems(&mut screen);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("has no material `hat`"), "{said:?}");
+    let id = made.get("id").and_then(Loose::number).unwrap();
+    let change = format!(
+        r#"{{ "ids": [{id}], "name": "Hatless", "at": [1, 2, 3], "turn": [0, 90, 0],
+            "model": {{ "materials": [{{ "on": "hat" }}] }} }}"#
+    );
+    done(&mut screen, "object.change", &change);
+    assert_eq!(problems(&mut screen), [""; 0]);
+    let now = done(&mut screen, "object.read", &format!(r#"{{ "id": {id} }}"#));
+    assert_eq!(now.get("name").and_then(Loose::text), Some("Hatless"));
+    assert_eq!(numbers(&now, "at"), [1.0, 2.0, 3.0]);
+    assert!((numbers(&now, "turn")[1] - 90.0).abs() < 1e-3, "{now}");
+}
+
+#[test]
+fn ready_made_menus_can_be_opened_at_once() {
+    let folder = Folder::new("project-menus");
+    let mut screen = open(&folder);
+    let pause = r#"{ "kind": "menu", "path": "menus/pause", "ready": "Pause Menu" }"#;
+    done(&mut screen, "file.create", pause);
+    let read = done(
+        &mut screen,
+        "content.read",
+        r#"{ "path": "menus/pause.bsui" }"#,
+    );
+    assert!(read.to_string().contains("button"), "{read}");
+    let other = r#"{ "kind": "menu", "path": "menus/other", "ready": "Shop" }"#;
+    fails(&mut screen, "file.create", other, "`Conversation`");
+    let effect = r#"{ "kind": "effect", "path": "fx/smoke", "ready": "smoke" }"#;
+    fails(&mut screen, "file.create", effect, "only a material");
+}

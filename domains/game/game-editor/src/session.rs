@@ -1160,6 +1160,19 @@ impl Session {
         Game::new(self.to_play()?, options)
     }
 
+    /// All reasons why the game would not load the level as it is now. It reads every file for that.
+    pub fn refused_by_game(&mut self) -> Vec<String> {
+        let name = self.path.file_stem().and_then(|name| name.to_str());
+        let name = name.unwrap_or_default().to_owned();
+        let checked = self.to_play().and_then(|project| project.check(&name));
+        let said = checked.err().unwrap_or_default();
+        let level = format!("level `{name}`: ");
+        let lines = said.lines().filter(|line| !line.trim().is_empty());
+        lines
+            .map(|line| line.strip_prefix(&level).unwrap_or(line).to_owned())
+            .collect()
+    }
+
     /// What [`Self::play`] plays, for somebody who starts the game themselves.
     pub fn to_play(&mut self) -> Result<Project, String> {
         let (level, problems) = self.current();
