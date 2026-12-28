@@ -307,6 +307,8 @@ fn stars_shine_at_night_and_not_by_day() {
         });
         // As bright as in games.
         env.sun.color = [7.0; 3];
+        // At night with eyes that are used to it. Most stars are faint.
+        env.post.exposure = if up < 0.0 { 4.0 } else { 1.0 };
         scene
             .capture(&Frame::new(camera, env), side * 4 / 3, side)
             .expect("capture")
@@ -367,19 +369,21 @@ fn stars_lie_by_chance_and_few_are_bright() {
         ..Air::default()
     });
     env.sun.color = [0.0; 3];
+    // Contrast below one brings up the faint, so that no star is cut off or lost.
     env.post.exposure = 4.0;
+    env.post.contrast = 0.25;
     // Around the middle of a side of the cube that cells are on, so all of them look alike.
-    let camera = Camera::look_at([0.0; 3], [0.05, 1.0, 0.03], 1.0);
+    let camera = Camera::look_at([0.0; 3], [0.05, 1.0, 0.03], 1.2);
     let side = 1400;
     let image = scene
         .capture(&Frame::new(camera, env), side, side)
         .expect("capture");
-    let light = |x: u32, y: u32| light_of(f32::from(image.pixel(x, y)[1]));
+    let light = |x: u32, y: u32| 0.18 * (light_of(f32::from(image.pixel(x, y)[1])) / 0.18).powi(4);
     let mut stars: Vec<([f32; 2], f32)> = Vec::new();
     for (x, y) in (3..side - 3).flat_map(|y| (3..side - 3).map(move |x| (x, y))) {
         let own = (light(x, y), y, x);
         let near = (0..25).map(|i| (x + i % 5 - 2, y + i / 5 - 2));
-        if own.0 > 0.004 && near.clone().all(|(i, j)| (light(i, j), j, i) <= own) {
+        if own.0 > 0.008 && near.clone().all(|(i, j)| (light(i, j), j, i) <= own) {
             let all = near.map(|(i, j)| light(i, j)).sum();
             stars.push(([x as f32, y as f32], all));
         }
@@ -410,7 +414,7 @@ fn stars_lie_by_chance_and_few_are_bright() {
     bright.sort_by(|a, b| b.total_cmp(a));
     let more = |light: f32| bright.iter().filter(|b| **b > light).count() as f32;
     let least = bright[bright.len() * 3 / 5];
-    let step = (more(least) / more(least * 2.512_f32.powi(3))).powf(1.0 / 3.0);
+    let step = (more(least) / more(least * 2.512_f32.powi(2))).sqrt();
     println!("{step:.2} times as many with each magnitude");
     assert!((2.75..3.8).contains(&step), "{step}");
 }

@@ -6,6 +6,11 @@
 // How much more or less a surface gets for facing each axis, as a share. In w how far away it is, see `away`.
 @group(1) @binding(2) var lean_out: texture_storage_2d<rgba16float, write>;
 
+// For each channel how much of the light of the lamp that leads it arrives and is left to each pixel, and one more
+// than the place of that lamp among those that can lead, over 255.
+@group(1) @binding(3) var open_out: texture_storage_2d<rgba8unorm, write>;
+@group(1) @binding(4) var lamps_out: texture_storage_2d<rgba8unorm, write>;
+
 const FURTHEST: f32 = 60000.0;
 
 fn place(pixel: vec2<i32>, limit: vec2<i32>) -> vec4<f32> {
@@ -49,31 +54,96 @@ fn shown(light: Light) -> f32 {
     return PI * light.size.x * light.size.x;
 }
 
-// Light of small things that glow, from the lamps that stand for them. It is as soft as bounced light,
-// and mirrors show the things themselves.
-fn from_glows(pos: vec3<f32>, face: vec3<f32>) -> Glowing {
-    var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
-    let first = u32(g.cells.w);
-    var walk = lamps_at(pos);
-    if (first / 32u >= u32(g.cells.z)) {
-        return out;
+// What of the light of a round lamp arrives. On a surface that faces away from it that makes no difference, but what
+// is next to it in the picture may face the lamp and be too narrow to have a pixel here. So it is that of a place in the
+// air right in front of it.
+fn arrives(light: Light, pos: vec3<f32>, face: vec3<f32>) -> f32 {
+    let way = light.position.xyz - pos;
+    let far = length(way);
+    if (far >= light.position.w) {
+        return 1.0;
     }
-    walk.word = walk.word + first / 32u;
-    walk.bits = cells[walk.word] & (0xffffffffu << (first % 32u));
-    for (var i = next_light(&walk); i >= 0; i = next_light(&walk)) {
-        let ray = local_light(lights[i], pos, face, 1.0);
-        let slant = dot(face, ray.matte);
-        // What it would give to a surface that faces it.
-        let light = lights[i].color.rgb * (ray.power / PI);
-        out.most = out.most + brightness(light);
-        if (max(light.r, max(light.g, light.b)) * slant < 1e-4) {
+    if (dot(face, way) > 0.05 * far) {
+        return lamplight(light, pos, face, 0.0, 1.0);
+    }
+    return lamplight(light, pos + face * 0.04, way / far, 0.0, 1.0);
+}
+
+// A lamp that gives less than the first share of what else arrives is not worth its shadow, and from the second on it
+// counts in full. In between it fades, so that no line shows where that is.
+const FAINT = vec2<f32>(0.02, 0.06);
+
+// Adds light that arrives from `ray` to what is there. `light` is what a surface that faces it sends back.
+fn arrive(out: ptr<function, Glowing>, light: vec3<f32>, ray: Ray, slant: f32, size: f32) {
+    let bright = brightness(light);
+    (*out).light = (*out).light + light * slant;
+    (*out).way = (*out).way + ray.matte * bright;
+    (*out).wide = (*out).wide + bright * min(ray.power * size / PI, 1.0);
+}
+
+// Light of small things that glow, from the lamps that stand for them. It is as soft as bounced light,
+// and mirrors show the things themselves. `known` is how bright what else arrives is, to which the lamps add up one
+// after the other, the strongest first.
+//
+// Those that lead a channel come before the others, in a loop of their own, and what is known of them is packed: with
+// more than 96 registers fewer pixels can be on their way at once, see README.md.
+fn from_glows(pixel: vec2<i32>, pos: vec3<f32>, face: vec3<f32>, known: f32) -> Glowing {
+    var out = Glowing(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    let first = i32(g.mist.w);
+    var total = max(known, 1e-9);
+    let at = leading_at(pos);
+    // One more than their places among those that can lead, and what they leave to each pixel.
+    let names = pack4x8unorm(vec4<f32>(at.lamp - first + 1) / 255.0);
+    let shares = pack4x8unorm(led(at));
+    var opens = 0u;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let name = extractBits(names, 8u * k, 8u);
+        if (name == 0u) {
             continue;
         }
-        let open = lamplight(lights[i], pos, face, -1.0, 1.0);
-        out.light = out.light + light * (slant * open);
-        let bright = brightness(light) * open;
-        out.way = out.way + ray.matte * bright;
-        out.wide = out.wide + bright * min(ray.power * shown(lights[i]) / PI, 1.0);
+        let i = first + i32(name) - 1;
+        let ray = local_light(lights[i], pos, face, 1.0);
+        let light = lights[i].color.rgb * (ray.power / PI);
+        let bright = brightness(light);
+        out.most = out.most + bright;
+        // Pixels may face another way than what is here, so this does not ask for how light falls on it.
+        let counts = smoothstep(FAINT.x, FAINT.y, bright / total);
+        if (counts <= 0.0) {
+            continue;
+        }
+        let arrived = counts * arrives(lights[i], pos, face);
+        let slant = max(dot(face, ray.matte), 0.0);
+        let share = f32(extractBits(shares, 8u * k, 8u)) / 255.0;
+        total = total + bright * arrived * slant;
+        opens = insertBits(opens, u32(arrived * share * 255.0 + 0.5), 8u * k, 8u);
+        arrive(&out, light * (arrived * (1.0 - share)), ray, slant, shown(lights[i]));
+    }
+    textureStore(open_out, pixel, unpack4x8unorm(opens));
+    textureStore(lamps_out, pixel, unpack4x8unorm(names));
+
+    var walk = lamps_at(pos);
+    if (u32(first) / 32u >= u32(g.cells.z)) {
+        return out;
+    }
+    walk.word = walk.word + u32(first) / 32u;
+    walk.bits = cells[walk.word] & (0xffffffffu << (u32(first) % 32u));
+    for (var i = next_light(&walk); i >= 0; i = next_light(&walk)) {
+        let k = channel_of(lights[i]);
+        if (k >= 0 && extractBits(names, 8u * u32(max(k, 0)), 8u) == u32(i - first + 1)) {
+            continue;
+        }
+        let ray = local_light(lights[i], pos, face, 1.0);
+        let light = lights[i].color.rgb * (ray.power / PI);
+        out.most = out.most + brightness(light);
+        let slant = dot(face, ray.matte);
+        let gives = brightness(light) * slant;
+        let counts = smoothstep(FAINT.x, FAINT.y, gives / total);
+        if (counts <= 0.0) {
+            continue;
+        }
+        let arrived = counts * lamplight(lights[i], pos, face, -1.0, 1.0);
+        total = total + gives * arrived;
+        arrive(&out, light * arrived, ray, slant, shown(lights[i]));
     }
     return out;
 }
@@ -91,6 +161,8 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     if (dot(gap, gap) > last * last) {
         textureStore(light_out, pixel, vec4<f32>(0.0));
         textureStore(lean_out, pixel, vec4<f32>(0.0, 0.0, 0.0, p.w));
+        textureStore(open_out, pixel, vec4<f32>(0.0));
+        textureStore(lamps_out, pixel, vec4<f32>(0.0));
         return;
     }
     let dx = way_along(pixel, p, vec2<i32>(1, 0), limit);
@@ -103,7 +175,7 @@ fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
     var lean = found.lean / max(length(found.lean), 1.0);
     var light = found.light;
     var narrow = 0.0;
-    let glows = from_glows(p.xyz, face);
+    let glows = from_glows(pixel, p.xyz, face, brightness(light.rgb));
     var away = p.w;
     // The edge of a low step can be thinner than a pixel here and face any way, and the light of small things
     // often comes in low. What it says is of little use to the pixels next to it, and a distance below zero says so.

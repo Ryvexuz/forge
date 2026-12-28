@@ -21,7 +21,7 @@ fn light_of(pixel: [u8; 3]) -> Vec3 {
 }
 
 /// A small lamp in the dark, in a square picture with `side` pixels, brighter by `exposure`.
-fn lamp(color: Vec3, bloom: f32, exposure: f32, side: u32) -> CapturedImage {
+fn lamp(color: Vec3, bloom: f32, exposure: f32, contrast: f32, side: u32) -> CapturedImage {
     let mut material = grey(0.0, 1.0);
     material.surface.emissive = color;
     let mut scene = capture(&World {
@@ -43,6 +43,7 @@ fn lamp(color: Vec3, bloom: f32, exposure: f32, side: u32) -> CapturedImage {
     }
     env.post.bloom = bloom;
     env.post.exposure = exposure;
+    env.post.contrast = contrast;
     let frame = Frame::new(overhead(0.0, 0.0, 5.0), env);
     scene.capture(&frame, side, side).expect("render")
 }
@@ -68,39 +69,31 @@ fn glare_is_a_share_of_the_light_and_adds_none() {
 #[test]
 fn glare_has_the_colour_of_its_lamp_and_no_rim() {
     let _gpu = serial();
-    let (side, color) = (720, [40.0, 20.0, 5.0]);
-    // On a ring around the lamp: its light, by the exposure that shows it best, and how uneven it is.
-    let shots = [0, 2, 4, 6, 8, 10, 12, 14].map(|stops: i32| {
-        let exposure = 2.0_f32.powi(stops);
-        (exposure, lamp(color, 0.1, exposure, side))
-    });
+    let side = 720;
+    // Contrast below one brings up the dark, so that one picture shows light of 0.0001 and of 1.
+    const CONTRAST: f32 = 0.2;
+    let image = lamp([10.0, 5.0, 1.25], 0.1, 1.0, CONTRAST, side);
+    // On a ring around the lamp: its light, and how uneven it is.
     let ring = |radius: f32| {
-        let mut found = None;
-        for (exposure, image) in &shots {
-            let lights: Vec<Vec3> = (0..24)
-                .map(|i| {
-                    let (s, c) = (PI * i as f32 / 12.0).sin_cos();
-                    let at = |v: f32| (0.5 * side as f32 + v * radius) as u32;
-                    light_of(image.pixel(at(c), at(s)))
-                })
-                .collect();
-            let most = lights.iter().map(|l| l[0]).fold(0.0, f32::max);
-            let least = lights.iter().map(|l| l[0]).fold(9.0, f32::min);
-            if most > 0.7 {
-                break;
-            }
-            let mean: Vec3 =
-                std::array::from_fn(|k| lights.iter().map(|l| l[k]).sum::<f32>() / 24.0);
-            found = Some((mean.map(|v| v / exposure), most / least.max(1e-6)));
-        }
-        found.expect("an exposure that shows it")
+        let lights: Vec<Vec3> = (0..48)
+            .map(|i| {
+                let (s, c) = (PI * i as f32 / 24.0).sin_cos();
+                let at = |v: f32| (0.5 * side as f32 + v * radius) as u32;
+                let shown = light_of(image.pixel(at(c), at(s)));
+                shown.map(|v| 0.18 * (v / 0.18).powf(1.0 / CONTRAST))
+            })
+            .collect();
+        let most = lights.iter().map(|l| l[0]).fold(0.0, f32::max);
+        let least = lights.iter().map(|l| l[0]).fold(9.0, f32::min);
+        let mean: Vec3 = std::array::from_fn(|k| lights.iter().map(|l| l[k]).sum::<f32>() / 48.0);
+        (mean, most / least.max(1e-9))
     };
     let mut before: Option<f32> = None;
     // The lamp reaches 14 pixels from the middle.
     for radius in [28.0, 40.0, 56.0, 80.0, 112.0, 160.0, 224.0, 320.0] {
         let ([r, g, b], uneven) = ring(radius);
         println!(
-            "{radius} pixels away: {r:.6}, green {:.3} and blue {:.3} of it, {uneven:.2} uneven",
+            "{radius} pixels away: {r:.7}, green {:.3} and blue {:.3} of it, {uneven:.2} uneven",
             g / r,
             b / r
         );
@@ -123,7 +116,8 @@ fn glare_is_the_same_by_night_and_by_day() {
     let _gpu = serial();
     // A lamp far too bright for the screen, and the same with 32 times the light at a 32nd of the exposure.
     let color = [60.0, 20.0, 4.0];
-    let [night, day] = [1.0, 32.0].map(|by: f32| lamp(color.map(|c| c * by), 0.05, 4.0 / by, 256));
+    let [night, day] =
+        [1.0, 32.0].map(|by: f32| lamp(color.map(|c| c * by), 0.05, 4.0 / by, 1.0, 256));
     let gap = night
         .rgba
         .iter()

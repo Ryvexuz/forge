@@ -236,6 +236,13 @@ pub(super) struct Tile {
     axes: [Vec3; 3],
     tan: f32,
     range: f32,
+    near: f32,
+}
+
+/// What is nearer to a light than this is not in its shadow maps.
+pub(super) fn near_of(light: &super::PointLight) -> f32 {
+    let far = light.range.max(0.01);
+    light.clear.clamp(far * 0.01, far * 0.5)
 }
 
 impl Tile {
@@ -243,8 +250,7 @@ impl Tile {
         let right = unit(cross(forward, up), [1.0, 0.0, 0.0]);
         let up = cross(right, forward);
         let far = light.range.max(0.01);
-        // light.wgsl knows this one too.
-        let near = far * 0.01;
+        let near = near_of(light);
         let (a, b) = (far / (far - near), far * near / (far - near));
         let mut m = [0.0; 16];
         for k in 0..3 {
@@ -266,7 +272,13 @@ impl Tile {
             axes: [right, up, forward],
             tan,
             range: far,
+            near,
         }
+    }
+
+    /// Whether what is nearer than this map begins casts no shadow.
+    pub(super) fn clears(&self) -> bool {
+        self.near > self.range * 0.0101
     }
 
     /// How many maps a light needs: one for each side it shines to.
@@ -328,7 +340,7 @@ impl Tile {
         let rel = super::sub(center, self.eye);
         let [x, y, z] = self.axes.map(|axis| dot(rel, axis));
         // What is nearer than this is not in the map, see `new`.
-        let (from, to) = ((z - radius).max(self.range * 0.01), z + radius);
+        let (from, to) = ((z - radius).max(self.near), z + radius);
         if to <= from {
             return None;
         }

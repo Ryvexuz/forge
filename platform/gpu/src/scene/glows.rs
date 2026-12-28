@@ -46,6 +46,8 @@ pub(super) struct Patch {
     along: Vec3,
     /// Radiance on the whole.
     light: Vec3,
+    /// How far what glows reaches from the middle of a ball, against its radius.
+    full: f32,
 }
 
 /// A triangle that glows.
@@ -333,6 +335,7 @@ pub(super) fn patches(spots: &[Spot], own_size: bool) -> Panels {
             across: right.map(|v| 0.5 * w * v),
             along: up.map(|v| 0.5 * h * v),
             light,
+            full: 1.0,
         };
         out.all.push(patch);
         if both {
@@ -380,9 +383,11 @@ fn with_balls(mut patches: Vec<Patch>) -> Vec<Patch> {
             out.extend(group);
             continue;
         }
+        let radius = (area / (4.0 * std::f32::consts::PI)).sqrt();
         out.push(Patch {
             center: middle,
-            across: [(area / (4.0 * std::f32::consts::PI)).sqrt(), 0.0, 0.0],
+            across: [radius, 0.0, 0.0],
+            full: (wide / radius).max(1.0),
             along: [0.0; 3],
             light: light.map(|v| v / area),
         });
@@ -411,11 +416,15 @@ impl Patch {
             let radius = length(across);
             // It shows a disc.
             let color = shone(std::f32::consts::PI * radius * radius);
+            let range = range_of(color);
             return PointLight {
                 position: center,
                 color,
-                range: range_of(color),
+                range,
                 radius,
+                shadow: range >= SHADOWS,
+                // It must not stand in its own light.
+                clear: 1.1 * radius * self.full,
                 ..PointLight::default()
             };
         }
@@ -484,8 +493,22 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
     out
 }
 
-/// The `most` of them that matter most in the picture. Before one goes it fades.
-pub(super) fn chosen(all: &[PointLight], view: &View, most: usize) -> Vec<PointLight> {
+/// Pictures of a channel each for the shadows of round lamps.
+pub(super) const CHANNELS: usize = 4;
+
+/// Lamps for a picture.
+#[derive(Default)]
+pub(super) struct Chosen {
+    /// Round ones that can light each pixel for itself, with the channel that has their shadow. At each place that
+    /// one of each channel does which gives the most there.
+    pub sharp: Vec<(PointLight, usize)>,
+    /// All others, whose light is found for one pixel in four.
+    pub rest: Vec<PointLight>,
+}
+
+/// The `most` of them that matter most in the picture, up to `sharp` of which light each pixel for itself. Before one
+/// goes it fades, and one that stops being sharp is among both for a while.
+pub(super) fn chosen(all: &[PointLight], view: &View, [most, sharp]: [usize; 2]) -> Chosen {
     let mut seen: Vec<(f32, &PointLight)> = (all.iter())
         .filter(|l| {
             let (center, radius) = lamps::reach(l);
@@ -499,15 +522,44 @@ pub(super) fn chosen(all: &[PointLight], view: &View, most: usize) -> Vec<PointL
     seen.sort_by(|(a, _), (b, _)| b.total_cmp(a));
     let last = seen.get(most).map_or(0.0, |(worth, _)| *worth);
     seen.truncate(most);
-    (seen.into_iter())
-        .map(|(worth, lamp)| {
-            let share = ((worth / last.max(1e-12) - 1.0) * 2.0).clamp(0.0, 1.0);
-            PointLight {
-                color: lamp.color.map(|c| c * share),
-                ..*lamp
+    let share = |worth: f32, last: f32| ((worth / last.max(1e-12) - 1.0) * 2.0).clamp(0.0, 1.0);
+    let with = |lamp: &PointLight, share: f32| PointLight {
+        color: lamp.color.map(|c| c * share),
+        ..*lamp
+    };
+    let round: Vec<_> = (seen.iter().copied())
+        .filter(|(_, l)| l.panel.is_none() && l.shadow)
+        .collect();
+    let end = round.get(sharp).map_or(0.0, |(worth, _)| *worth);
+    let mut out = Chosen::default();
+    let mut next = 0;
+    for (worth, lamp) in seen {
+        let whole = share(worth, last);
+        let mut own = 0.0;
+        if round.get(next).is_some_and(|(_, l)| std::ptr::eq(*l, lamp)) {
+            if next < sharp {
+                own = share(worth, end);
             }
-        })
-        .collect()
+            next += 1;
+        }
+        if own > 0.0 {
+            // Where the next lamp with the same is as far away as can be.
+            let gap = |channel: usize| {
+                let same = out.sharp.iter().filter(|(_, theirs)| *theirs == channel);
+                let gaps = same.map(|(l, _)| length(sub(l.position, lamp.position)));
+                gaps.fold(f32::MAX, f32::min)
+            };
+            let channel = (0..CHANNELS)
+                .rev()
+                .max_by(|a, b| gap(*a).total_cmp(&gap(*b)))
+                .unwrap_or(0);
+            out.sharp.push((with(lamp, whole * own), channel));
+        }
+        if own < 1.0 {
+            out.rest.push(with(lamp, whole * (1.0 - own)));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -621,6 +673,59 @@ mod tests {
         }
         // As a whole it may have any size, and gets no more than before.
         assert!(patches(&spots, false).all.len() <= MOST);
+    }
+
+    #[test]
+    fn lamps_next_to_each_other_have_channels_of_their_own_and_change_places_softly() {
+        let view = View::new(
+            &super::super::Camera::look_at([0.0, 2.0, 0.0], [0.0, 2.0, 1.0], 1.0),
+            1.5,
+        );
+        let street = |step: f32| -> Vec<PointLight> {
+            (0..12)
+                .map(|i| PointLight {
+                    position: [(i % 2) as f32 * 6.0 - 3.0, 3.0, 4.0 + 5.0 * i as f32 - step],
+                    color: [9.0, 3.0, 1.0],
+                    range: 9.0,
+                    shadow: true,
+                    ..PointLight::default()
+                })
+                .collect()
+        };
+        let mut before: Option<Vec<f32>> = None;
+        let mut most = 0;
+        for i in 0..200 {
+            let all = street(i as f32 * 0.02);
+            let Chosen { sharp, rest } = chosen(&all, &view, [32, 16]);
+            most = most.max(sharp.len());
+            for (i, (a, channel)) in sharp.iter().enumerate() {
+                for (b, other) in &sharp[..i] {
+                    let gap = sub(a.position, b.position);
+                    assert!(channel != other || length(gap) > 7.0, "{gap:?}");
+                }
+            }
+            // How much of each is sharp, and that nothing is lost.
+            let part = |lamp: &PointLight, all: &mut dyn Iterator<Item = &PointLight>| -> f32 {
+                all.filter(|l| l.position == lamp.position)
+                    .map(|l| l.color[0] / 9.0)
+                    .sum()
+            };
+            let shares: Vec<f32> = (all.iter())
+                .map(|lamp| {
+                    let own = part(lamp, &mut sharp.iter().map(|(l, _)| l));
+                    let whole = own + part(lamp, &mut rest.iter());
+                    assert!(whole < 1e-6 || (whole - 1.0).abs() < 1e-4, "{whole}");
+                    own
+                })
+                .collect();
+            if let Some(before) = &before {
+                for (a, b) in before.iter().zip(&shares) {
+                    assert!((a - b).abs() < 0.1, "{a} {b} at {i}");
+                }
+            }
+            before = Some(shares);
+        }
+        assert!(most > 2 * CHANNELS, "{most}");
     }
 
     #[test]

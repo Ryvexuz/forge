@@ -1,5 +1,8 @@
 struct Caster {
     light: mat4x4<f32>,
+    air: vec4<f32>,
+    eye: vec4<f32>,
+    cut: vec4<f32>,         // the least depth that something has: 0, or less where what is too near is not there
 };
 
 @group(0) @binding(0) var<uniform> caster: Caster;
@@ -21,6 +24,7 @@ fn vs_shadow(
     let world = vec3<f32>(dot(row_x, p), dot(row_y, p), dot(row_z, p));
     let at = caster.light * vec4<f32>(world, 1.0);
     // The matrix yields texture coordinates, which this pass renders to. Casters that stand
-    // before the map's near end are flattened onto it rather than cut open.
-    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
+    // before the map's near end are flattened onto it rather than cut open. Around a lamp that is inside of
+    // something they are left out.
+    return vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, caster.cut.x), at.w);
 }

@@ -289,9 +289,16 @@ it, and a bar on the ground lights them from below, which the ground gets nothin
 small things that glow become lamps by themselves. When a model is loaded its glowing triangles are put together
 to flat rectangles, by the way they face and where they are, at most twelve in each place of 2.5 metres, each with the light that its picture
 has there; what glows on all sides and is smaller than a head becomes a ball. A rectangle lights as a panel lamp
-does, exactly for its shape, and casts shadows from a range of three metres on. Their light is worked out
+does, exactly for its shape. From a range of three metres on both cast shadows, and what is inside of a ball or
+touches it, such as the bulb of a lantern, does not stand in its light. The light of most of them is worked out
 together with the bounced light, for one pixel in four, and so is where it comes from and how wide it is. From
 that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the thing itself.
+
+Bars and frames are often thinner than two pixels, and face another way than what is next to them. So the
+strongest balls light each pixel for itself. Only their shadows still come from the pass for one pixel in four,
+in a picture with four channels. Lamps next to each other have different ones, and at each place the lamp that
+gives the most there leads its channel. So every place has its own four, however many there are in the picture.
+What the others give, and that of a lamp that is about to be overtaken, comes the other way.
 
 - A bar 1.2 metres long on a floor lights it within 10 % of what adding up its surface gives. Before, the floor
   stayed dark. Its highlight on a half rough floor is within 7 % of that of a placed panel lamp, and 17 % right
@@ -299,8 +306,12 @@ that rough surfaces get a highlight. On smooth ones [mirrors](#mirrors) show the
 - What is larger than 2.5 metres both ways, and solid things thicker than 0.9 metres that glow as a whole, stay
   with the probes.
 - Where there is a lamp right next to it, that is there for the same light, and the thing gets none of its own.
-- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`. Before one
-  goes it fades.
+- `Quality::glows` says how many there are in a picture: 12 at `medium`, 32 at `high`, 96 at `best`, and
+  `Quality::sharp_glows` how many of them may light each pixel for itself: 8, 16 and 48. Before one goes it fades.
+- What gives less than a hundredth of the light that a place has already is left out there, for its shadow would
+  cost as much as that of the strongest.
+- Rays of the probes do not look whether something is in the way of a ball. In a street with 35 lanterns that
+  takes 4 ms more.
 - What bends on its joints does not light anything yet. A part that hangs on one joint does.
 
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at

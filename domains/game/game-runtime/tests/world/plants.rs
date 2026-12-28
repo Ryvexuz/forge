@@ -7,7 +7,7 @@ use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, Show};
 use game_script::{
     GameHost as _, NavHost as _, PlantFound, PlantHost as _, Ray, ScriptValue, Walking,
 };
-use gpu::scene::{CapturedImage, Press, SceneCapture, SceneStats};
+use gpu::scene::{CapturedImage, Press, Quality, SceneCapture, SceneStats};
 use live_link::land::Land;
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::{LevelDocument, Terrain};
@@ -347,7 +347,13 @@ fn a_brush_moves_only_the_plants_under_it() {
     let plants = "  plant Block model cube every 4 size 0.5 0.5 reach 60\n  \
                   plant Grass every 0.5 size 0.3 0.6 reach 40\n";
     let level = garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]);
-    let game = start(&level);
+    let mut game = start(&level);
+    // Glare spreads a little of the light of a hill over the whole picture, and this is about plants.
+    let quality = Quality {
+        bloom: false,
+        ..game.quality()
+    };
+    game.set_quality(quality);
     let mut seen = Seen::again(&game);
     let (before, first) = seen.draw(&game);
     let mut terrain = LevelDocument::load_from_path(&level)

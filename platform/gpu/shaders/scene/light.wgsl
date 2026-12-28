@@ -15,6 +15,8 @@
 
 @group(0) @binding(21) var near_light: texture_2d<f32>;     // both from nearby.wgsl
 @group(0) @binding(22) var near_lean: texture_2d<f32>;
+@group(0) @binding(30) var near_open: texture_2d<f32>;      // and these two
+@group(0) @binding(31) var near_lamps: texture_2d<f32>;
 @group(0) @binding(25) var mist_sum: texture_3d<f32>;       // from mist.wgsl
 @group(0) @binding(27) var cloud_maps: texture_2d_array<f32>;   // both from clouds.wgsl
 @group(0) @binding(28) var cloud_shade: texture_2d_array<f32>;
@@ -37,6 +39,8 @@ const BOUNCE: u32 = 8u;
 const LAMPS: u32 = 64u;         // any that shine on surfaces by themselves
 const MIRRORS: u32 = 32u;       // what stands around in smooth surfaces
 const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or not alone at their pixel
+
+const GLOWS: u32 = 128u;        // small things that glow and light each pixel for itself
 
 fn lacks(what: u32) -> bool {
     return (without & what) != 0u;
@@ -354,7 +358,7 @@ fn lamplight(light: Light, pos: vec3<f32>, normal: vec3<f32>, turn: f32, small: 
     }
     // Depth is a - b / distance.
     let far = light.position.w;
-    let near = far * 0.01;
+    let near = abs(light.along.w);
     let b = far * near / (far - near);
     let a = far / (far - near);
     let right = normalize(vec3<f32>(m[0].x, m[1].x, m[2].x)
@@ -612,7 +616,10 @@ fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
     let expected = select(1.0 / max(flat, vec4<f32>(1e-6)), flat, is_parallel());
     let far = looks_away(view_z);
     let off = (there - expected) / (0.005 * far + 0.01);
-    if (any(abs(off) > vec4<f32>(1.0)) || any(found < vec4<f32>(0.0))) {
+    // From the one to the other step by step, as what is a little off may be so by rounding alone.
+    let worst = max(max(abs(off.x), abs(off.y)), max(abs(off.z), abs(off.w)));
+    let torn = select(clamp(worst - 1.0, 0.0, 1.0), 1.0, any(found < vec4<f32>(0.0)));
+    if (torn > 0.0) {
         let other = 1.0 - part;
         let near = vec4<f32>(other.x, part.x, part.x, other.x) * vec4<f32>(part.y, part.y, other.y, other.y);
         let use_of = select(vec4<f32>(0.02), vec4<f32>(1.0), found > vec4<f32>(0.0));
@@ -631,7 +638,7 @@ fn gaps_near(clip: vec4<f32>, pos: vec3<f32>) -> Gaps {
         } else {
             to = vec2<f32>(share.z / best, 0.0);
         }
-        out.at = (first + 0.5 + to) / size;
+        out.at = (first + 0.5 + mix(part, to, torn)) / size;
     }
     let gaps = abs(there - view_z) / (0.04 * far + 0.02);
     let least = min(min(gaps.x, gaps.y), min(gaps.z, gaps.w));
@@ -762,7 +769,9 @@ fn next_lamp_on(walk: ptr<function, Walk>) -> i32 {
     if (lacks(LAMPS)) {
         return -1;
     }
-    return next_lamp(walk);
+    // Those that stand for something that glows come after them, see `glow_lamps`.
+    let i = next_light(walk);
+    return select(i, -1, i >= i32(g.mist.w));
 }
 
 // What highlights are multiplied with.
@@ -821,6 +830,15 @@ fn edge_of(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
     return cross(a, b) * share;
 }
 
+// The share of the highlight of a lamp that no mirror shows: smooth surfaces show what glows there itself, see
+// `one_sided`. `mark` is `along.w` of the lamp.
+fn unseen(mark: f32, alpha: f32) -> f32 {
+    if (mark >= 0.0 || lacks(MIRRORS)) {
+        return 1.0;
+    }
+    return mix(1.0, smoothstep(0.08, 0.16, alpha), g.mirrors.x);
+}
+
 // Light from a lamp or a panel. `mirror` is where the view ends up after the surface, whose
 // roughness squared is `alpha`.
 fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> Ray {
@@ -868,7 +886,7 @@ fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> R
     out.power = out.power * window * window;
     out.shine = normalize(aim);
     let wide = alpha / min(alpha + radius / (2.0 * dist), 1.0);
-    out.focus = wide * wide;
+    out.focus = wide * wide * unseen(light.along.w, alpha);
     return out;
 }
 
@@ -898,9 +916,106 @@ fn plain_lamp(i: i32, s: Lit, pos: vec3<f32>, mirror: vec3<f32>) -> vec3<f32> {
     if (n_dot_l > 0.0) {
         let wide = s.alpha / min(s.alpha + radius * 0.5 * near, 1.0);
         out = out + f * gain(s) * (ggx_d(s.normal, h, s.alpha) * smith_v(n_dot_l, s.n_dot_v, s.alpha)
-            * n_dot_l * wide * wide);
+            * n_dot_l * wide * wide * unseen(lights[i].along.w, s.alpha));
     }
     return lights[i].color.rgb * power * out;
+}
+
+// The next of the strongest things that glow, or -1.
+fn next_glow(walk: ptr<function, Walk>) -> i32 {
+    var i = next_light(walk);
+    while (i >= 0 && i < i32(g.mist.w)) {
+        i = next_light(walk);
+    }
+    return select(i, -1, i >= i32(g.cells.w));
+}
+
+// Which of them leads each channel at a place: the one that gives the most there when nothing is in the way.
+struct Leading {
+    lamp: vec4<i32>,    // or -1
+    worth: vec4<f32>,
+    next: vec4<f32>,    // what the second gives
+};
+
+fn leading_at(pos: vec3<f32>) -> Leading {
+    var out = Leading(vec4<i32>(-1), vec4<f32>(0.0), vec4<f32>(0.0));
+    var walk = lamps_at(pos);
+    for (var i = next_glow(&walk); i >= 0; i = next_glow(&walk)) {
+        let place = lights[i].position;
+        let d = place.xyz - pos;
+        let dist2 = dot(d, d);
+        let x = dist2 / (place.w * place.w);
+        let window = max(1.0 - x * x, 0.0);
+        let radius = lights[i].size.x;
+        let worth = brightness(lights[i].color.rgb) * window * window / max(dist2, radius * radius);
+        let k = channel_of(lights[i]);
+        if (worth > out.worth[k]) {
+            out.next[k] = out.worth[k];
+            out.worth[k] = worth;
+            out.lamp[k] = i;
+        } else {
+            out.next[k] = max(out.next[k], worth);
+        }
+    }
+    return out;
+}
+
+// How much of its light the one that leads gives each pixel for itself. The rest, and that of the others, is part of
+// what nearby.wgsl finds. Where two give the same nothing is left, so nobody sees where one takes over.
+fn led(at: Leading) -> vec4<f32> {
+    let share = 1.0 - smoothstep(vec4<f32>(0.4), vec4<f32>(0.8), at.next / max(at.worth, vec4<f32>(1e-12)));
+    return select(vec4<f32>(0.0), share, at.worth > vec4<f32>(0.0));
+}
+
+// The lamps that a place finds the light of for itself, and how much of it, packed as they are held for long. Who
+// leads was found with the shadows, for one pixel in four: where another takes over its share is nothing, so that is
+// fine enough.
+fn leading_here(pos: vec3<f32>, gaps: Gaps) -> vec2<u32> {
+    if (!lacks(UNSEEN) && !gaps.own) {
+        let at = leading_at(pos);
+        return vec2<u32>(pack4x8unorm(vec4<f32>(at.lamp - i32(g.mist.w) + 1) / 255.0), pack4x8unorm(led(at)));
+    }
+    let texel = vec2<i32>(gaps.at * vec2<f32>(textureDimensions(near_lamps)));
+    return vec2<u32>(pack4x8unorm(textureLoad(near_lamps, texel, 0)),
+        pack4x8unorm(textureSampleLevel(near_open, clamped, gaps.at, 0.0)));
+}
+
+// Adds what a surface sends to the eye of the strongest things that glow. Their shadows come from a pass for one pixel
+// in four, as they take the most time and are soft. How the light falls on edges and relief does not.
+fn glow_lamps(color: vec3<f32>, s: Lit, pos: vec3<f32>, gaps: Gaps) -> vec3<f32> {
+    var sum = color;
+    if (lacks(GLOWS)) {
+        return sum;
+    }
+    let at = leading_here(pos, gaps);
+    let mirror = reflect(-s.view, s.normal);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let name = extractBits(at.x, 8u * k, 8u);
+        let share = extractBits(at.y, 8u * k, 8u);
+        if (name > 0u && share > 0u) {
+            sum = sum + f32(share) / 255.0 * plain_lamp(i32(g.mist.w) + i32(name) - 1, s, pos, mirror);
+        }
+    }
+    return sum;
+}
+
+// The light of the same on a matte white surface that faces `face`.
+fn glow_matte(pos: vec3<f32>, face: vec3<f32>, gaps: Gaps) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    if (lacks(GLOWS)) {
+        return sum;
+    }
+    let at = leading_here(pos, gaps);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let name = extractBits(at.x, 8u * k, 8u);
+        let share = extractBits(at.y, 8u * k, 8u);
+        if (name > 0u && share > 0u) {
+            let i = i32(g.mist.w) + i32(name) - 1;
+            let ray = local_light(lights[i], pos, face, 1.0);
+            sum = sum + lights[i].color.rgb * (f32(share) / 255.0 * ray.power * max(dot(face, ray.matte), 0.0) / PI);
+        }
+    }
+    return sum;
 }
 
 // Whether light along a ray gets to the front of a surface at all. Most of the time goes into

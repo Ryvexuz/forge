@@ -253,6 +253,8 @@ impl Layouts {
                     image(D2Array),
                     image(D2Array),
                     image(D2),
+                    image(D2),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),
@@ -1509,6 +1511,8 @@ pub(super) mod without {
     /// Surfaces that are not in the depth pass, or not alone at their pixel. All others find their
     /// bounced light where a pass has left it, and need not ask the probes.
     pub const UNSEEN: u32 = 16;
+    /// Small things that glow and light each pixel for itself.
+    pub const GLOWS: u32 = 128;
 }
 
 impl ModelPipelines {

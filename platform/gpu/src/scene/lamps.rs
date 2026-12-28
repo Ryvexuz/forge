@@ -1,6 +1,6 @@
 //! Local lights: which of them reach each part of the view, and the shadow maps that they keep.
 use super::keep::Rect;
-use super::light::{MAP_SIZE, Tile, View};
+use super::light::{MAP_SIZE, Tile, View, near_of};
 use super::{Cone, Panel, PointLight, Vec3, dot, sub, unit};
 use bytemuck::{Pod, Zeroable};
 use std::cmp::Reverse;
@@ -44,7 +44,7 @@ pub(super) struct Cells {
 }
 
 impl Cells {
-    /// `lights` are spheres. From `glowing` on they stand for things that glow.
+    /// `lights` are spheres. Of those from `glowing` on the light is found for one pixel in four.
     pub(super) fn new(view: &View, lights: &[(Vec3, f32)], glowing: usize) -> Self {
         let words = lights.len().div_ceil(32);
         let mut bits = vec![0; CELL_COUNT * words];
@@ -157,6 +157,18 @@ impl PackedLight {
     pub(super) fn special(&self) -> bool {
         self.0[3][1] >= 0.0 || self.0[4][3] > 0.5
     }
+
+    /// Its shadow is in this channel of what nearby.wgsl finds. Only for what is round.
+    pub(super) fn through(mut self, channel: usize) -> Self {
+        self.0[5][0] = channel as f32 + 1.0;
+        self
+    }
+
+    /// Something that can be seen glows there, which mirrors show.
+    pub(super) fn seen(mut self) -> Self {
+        self.0[5][3] = -self.0[5][3];
+        self
+    }
 }
 
 /// As in light.wgsl.
@@ -186,7 +198,7 @@ pub(super) fn pack(l: &PointLight, shadow: Option<(usize, f32)>) -> PackedLight 
         with(axis, slope),
         size(l.radius),
         [0.0; 4],
-        [0.0; 4],
+        [0.0, 0.0, 0.0, near_of(l)],
     ];
     if let Some(Panel { across, along }) = l.panel {
         let face = super::cross(across, along);
@@ -195,7 +207,7 @@ pub(super) fn pack(l: &PointLight, shadow: Option<(usize, f32)>) -> PackedLight 
         // The disc of the same area.
         out[3] = size((area / std::f32::consts::PI).sqrt());
         out[4] = with(across, 1.0);
-        out[5] = with(along, 0.0);
+        out[5] = with(along, near_of(l));
     }
     PackedLight(out)
 }
@@ -248,6 +260,7 @@ struct Source {
     range: f32,
     cone: Option<Cone>,
     panel: Option<Panel>,
+    clear: f32,
 }
 
 impl Source {
@@ -257,6 +270,7 @@ impl Source {
             range: light.range,
             cone: light.cone,
             panel: light.panel,
+            clear: light.clear,
         }
     }
 }
@@ -310,12 +324,29 @@ impl LampShadows {
     }
 
     /// Finds room for the maps of these lights, the most important first, each with the size it
-    /// would like. The answer for each says which ones it has got.
+    /// would like. The answer for each says which ones it has got. Those that throw the same shadows
+    /// share their maps, and take room once.
     pub(super) fn assign(
         &mut self,
         lights: &[(&PointLight, f32)],
         largest: u32,
     ) -> Vec<Option<usize>> {
+        let mut own: Vec<(&PointLight, f32)> = Vec::new();
+        let same: Vec<usize> = (lights.iter())
+            .map(|&(light, wanted)| {
+                let source = Source::of(light);
+                let known = own.iter().position(|(l, _)| Source::of(l) == source);
+                known.unwrap_or_else(|| {
+                    own.push((light, wanted));
+                    own.len() - 1
+                })
+            })
+            .collect();
+        let got = self.assign_each(&own, largest);
+        same.into_iter().map(|i| got[i]).collect()
+    }
+
+    fn assign_each(&mut self, lights: &[(&PointLight, f32)], largest: u32) -> Vec<Option<usize>> {
         self.frame += 1;
         let mut sizes: Vec<u32> = lights
             .iter()
@@ -382,10 +413,6 @@ impl LampShadows {
     /// no use for.
     fn add(&mut self, light: &PointLight, size: u32) -> bool {
         if let Some(old) = self.find(light) {
-            // Two lights that are the same share their maps.
-            if self.kept[old].used == self.frame && self.kept[old].size == size {
-                return true;
-            }
             self.free(old);
         }
         let mut maps = Vec::new();
@@ -706,6 +733,31 @@ mod tests {
             let used: u32 = all.map(|m| m.place.mask().count_ones()).sum();
             assert_eq!(used, shadows.masks.iter().map(|m| m.count_ones()).sum());
         }
+    }
+
+    #[test]
+    fn lights_with_the_same_shadows_keep_the_same_maps() {
+        // So many that some get smaller maps than they would like, and each is there twice, as something that
+        // glows is while it changes from one list to the other.
+        let lights: Vec<_> = (0..20).map(|i| lamp(i as f32)).collect();
+        let paler: Vec<_> = (lights.iter())
+            .map(|l| PointLight {
+                color: l.color.map(|c| 0.5 * c),
+                ..*l
+            })
+            .collect();
+        let wanted: Vec<_> = (lights.iter().chain(&paler)).map(|l| (l, 500.0)).collect();
+        let mut shadows = LampShadows::default();
+        let first = shadows.assign(&wanted, 1024);
+        assert!(first.iter().all(Option::is_some));
+        assert_eq!(first[..20], first[20..]);
+        let places = |shadows: &LampShadows| -> Vec<Place> {
+            let maps = (0..20).flat_map(|k| shadows.maps(k));
+            maps.map(|m| m.place).collect()
+        };
+        let before = places(&shadows);
+        assert_eq!(shadows.assign(&wanted, 1024), first);
+        assert_eq!(places(&shadows), before);
     }
 
     #[test]

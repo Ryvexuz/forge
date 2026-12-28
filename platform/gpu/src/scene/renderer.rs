@@ -218,6 +218,9 @@ struct Caster {
     air: Vec4,
     /// Of the picture, or the direction to it and how far away it looks for a parallel view.
     eye: Vec4,
+    /// The least depth of what casts a shadow: zero flattens what is nearer than the map begins, and less leaves
+    /// it out.
+    cut: Vec4,
 }
 
 /// What to do with a shadow map that keeps what stands still.
@@ -1601,7 +1604,7 @@ impl SceneRenderer {
         }
         self.models.plan(&ctx, &sight, &placed, &views);
 
-        let mut glowing = Vec::new();
+        let mut glowing = glows::Chosen::default();
         let rule = if bounces {
             self.grounds.trace(frame.grounds);
             let ground = self.grounds.traced(frame.grounds);
@@ -1643,7 +1646,10 @@ impl SceneRenderer {
             let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
             let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
             let all = glows::gather(&mut things, frame.lights);
-            glowing = glows::chosen(&all, &view, self.quality.glows as usize);
+            // A picture holds the names of those that can lead, and has room for 255.
+            let sharp = self.quality.sharp_glows.min(255);
+            let most = [self.quality.glows, sharp].map(|n| n as usize);
+            glowing = glows::chosen(&all, &view, most);
             let setting = bounce::Setting {
                 eye: view.eye,
                 environment: &frame.environment,
@@ -1677,9 +1683,12 @@ impl SceneRenderer {
             gap(a).total_cmp(&gap(b))
         });
         nearest.truncate(MAX_LIGHTS);
-        let first_glowing = nearest.len();
-        nearest.extend(&glowing);
+        let placed_lamps = nearest.len();
+        nearest.extend(glowing.sharp.iter().map(|(lamp, _)| lamp));
+        nearest.extend(&glowing.rest);
         nearest.truncate(MAX_LIGHTS);
+        // The first of those whose light is found for one pixel in four.
+        let first_glowing = (placed_lamps + glowing.sharp.len()).min(nearest.len());
         let pixel = 2.0 * view.tan[1] / inner.1 as f32;
         let largest = self.quality.lamp_shadows.min(1024);
         let casting = nearest.iter().filter(|l| l.shadow && largest > 0);
@@ -1691,7 +1700,7 @@ impl SceneRenderer {
         // For each light where its shadow maps start in the list of the shader, if it has any.
         let mut tiles: Vec<PackedTile> = Vec::new();
         let mut packed: Vec<PackedLight> = Vec::new();
-        for light in &nearest {
+        for (i, light) in nearest.iter().enumerate() {
             let own = casting
                 .iter()
                 .position(|(other, _)| std::ptr::eq(*other, *light));
@@ -1701,14 +1710,24 @@ impl SceneRenderer {
                 tiles.extend(maps.iter().map(lamps::Map::packed));
                 (first, maps[0].view.texel)
             });
-            packed.push(lamps::pack(light, shadow));
+            let light = lamps::pack(light, shadow);
+            packed.push(match i.checked_sub(placed_lamps) {
+                None => light,
+                Some(i) => match glowing.sharp.get(i) {
+                    Some((_, channel)) => light.seen().through(*channel),
+                    None => light.seen(),
+                },
+            });
         }
         let mut lacks = 0;
-        if !packed[..first_glowing].iter().any(PackedLight::special) {
+        if !packed[..placed_lamps].iter().any(PackedLight::special) {
             lacks |= without::SPECIAL_LAMPS;
         }
-        if first_glowing == 0 {
+        if placed_lamps == 0 {
             lacks |= without::LAMPS;
+        }
+        if first_glowing == placed_lamps {
+            lacks |= without::GLOWS;
         }
         if !self.quality.soft_shadows {
             lacks |= without::SOFT_EDGES;
@@ -2112,6 +2131,7 @@ impl SceneRenderer {
             let share = frame.environment.mirrors.min(1.0);
             globals.mirrors = [share, ROUGHEST, self.quality.mirrors as f32, 0.0];
         }
+        globals.mist[3] = placed_lamps as f32;
         if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
             && self.mist.ready()
         {
@@ -2179,14 +2199,15 @@ impl SceneRenderer {
                 .paint(&self.ctx, &self.clouds.views, &self.painted);
             self.painted_as = Some((sky, sun, lit_by));
         }
-        let matrices = maps.iter().map(|m| &m.matrix);
+        let matrices = maps.iter().map(|m| (&m.matrix, false));
         let renewed_maps = || {
             let maps = renewed
                 .iter()
                 .map(|&(own, m, part)| (&self.lamp_shadows.maps(own)[m], part));
             maps.zip(&tile_draws).enumerate()
         };
-        let matrices = matrices.chain(renewed_maps().map(|(_, ((map, _), _))| &map.view.matrix));
+        let lamps = renewed_maps().map(|(_, ((map, _), _))| (&map.view.matrix, map.view.clears()));
+        let matrices = matrices.chain(lamps);
         while self.casters.len() < CASCADES + renewed.len() {
             let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cascade"),
@@ -2206,7 +2227,7 @@ impl SceneRenderer {
             let [x, y, z] = view.eye;
             [x, y, z, 0.0]
         };
-        for (i, ((buffer, _), matrix)) in self.casters.iter().zip(matrices).enumerate() {
+        for (i, ((buffer, _), (matrix, clears))) in self.casters.iter().zip(matrices).enumerate() {
             // The other maps outlive the frame, so nothing moves in them.
             let [x, z] = frame.environment.wind;
             let air = if i < CASCADES - 1 {
@@ -2218,6 +2239,7 @@ impl SceneRenderer {
                 matrix: *matrix,
                 air,
                 eye,
+                cut: [if clears { -1e9 } else { 0.0 }, 0.0, 0.0, 0.0],
             };
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&caster));
         }
@@ -3149,6 +3171,7 @@ impl SceneRenderer {
         let [colors, details] = &self.decals.views();
         let nothing = [&self.nothing; 2];
         let [light, lean] = nearby.map_or(nothing, |near| near.views.each_ref());
+        let [open, names] = nearby.map_or(nothing, |near| near.lamps.each_ref());
         let [nearest, seen] = mirrors.map_or(nothing, |m| [&m.nearest, &m.seen]);
         bind(
             &self.ctx.device,
@@ -3185,6 +3208,8 @@ impl SceneRenderer {
                 TextureView(&self.clouds.views[0]),
                 TextureView(&self.clouds.views[1]),
                 TextureView(&self.cover.view),
+                TextureView(open),
+                TextureView(names),
             ],
         )
     }

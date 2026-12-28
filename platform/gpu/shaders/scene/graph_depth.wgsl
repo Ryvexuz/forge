@@ -13,6 +13,7 @@ struct Caster {
     light: mat4x4<f32>,
     air: vec4<f32>,         // seconds and wind, as `swayed` wants them; w: seconds in every map
     eye: vec4<f32>,         // of the picture that the shadow is for, as `seen_from` wants it
+    cut: vec4<f32>,         // see shadow.wgsl
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -115,7 +116,7 @@ fn placed_in_shadow(in: GraphIn) -> GraphOut {
     var out = placed(in, caster.eye, caster.air.xyz, caster.air.w);
     let at = caster.light * vec4<f32>(out.world, 1.0);
     // As in shadow.wgsl.
-    out.clip = vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, 0.0), at.w);
+    out.clip = vec4<f32>(at.x * 2.0 - at.w, at.w - at.y * 2.0, max(at.z, caster.cut.x), at.w);
     return out;
 }
 

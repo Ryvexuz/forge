@@ -744,6 +744,8 @@ pub struct PointLight {
     /// are drawn again. There is room for 256 small ones, or fewer for lights that are large in
     /// the picture. When there are more, the least important lights go without.
     pub shadow: bool,
+    /// What is nearer to it than this casts no shadow, such as the glass of the lantern that it is in.
+    pub clear: f32,
 }
 
 impl Default for PointLight {
@@ -756,6 +758,7 @@ impl Default for PointLight {
             cone: None,
             panel: None,
             shadow: false,
+            clear: 0.0,
         }
     }
 }
@@ -1076,6 +1079,9 @@ pub struct Quality {
     /// How many small things that glow light what is around them as lamps do, where light bounces. The
     /// others give no light, those that matter least in the picture first.
     pub glows: u32,
+    /// How many of those that are round and cast shadows light each pixel for itself, relief and highlights
+    /// included. The light of the others is found for one pixel in four.
+    pub sharp_glows: u32,
     /// Cells across the picture in which light in the air is worked out, see [`Environment::mist`]. With
     /// zero none is seen.
     pub mist: u32,
@@ -1105,6 +1111,7 @@ impl Quality {
         bounce: 0,
         mirrors: 0,
         glows: 0,
+        sharp_glows: 0,
         mist: 64,
         pictures: 1024,
         picture_room: 256 << 20,
@@ -1123,6 +1130,7 @@ impl Quality {
         bounce: 96,
         mirrors: 0,
         glows: 12,
+        sharp_glows: 8,
         mist: 96,
         pictures: 2048,
         picture_room: 512 << 20,
@@ -1138,6 +1146,7 @@ impl Quality {
         bounce: 192,
         mirrors: 64,
         glows: 32,
+        sharp_glows: 16,
         mist: 128,
         pictures: u32::MAX,
         picture_room: 1 << 30,
@@ -1151,6 +1160,7 @@ impl Quality {
         bounce: 512,
         mirrors: 128,
         glows: 96,
+        sharp_glows: 48,
         mist: 160,
         ..Self::HIGH
     };

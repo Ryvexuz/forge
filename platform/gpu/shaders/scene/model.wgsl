@@ -541,6 +541,14 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         color = color + leaf * (left * open)
             * surrounding_near(near, -s.normal, indirect);
     }
+    // After all that needs more than a few registers.
+    color = glow_lamps(color, s, in.world, gaps);
+    if (has(LEAF)) {
+        color = color + leaf * glow_matte(in.world, -s.normal, gaps);
+    }
+    if (has(COAT)) {
+        coat_light = glow_lamps(coat_light, c, in.world, gaps);
+    }
     if (has(THROUGH)) {
         let thickness = finish.body.x * in.scale * textureSampleBias(thickness_map, thickness_way,
             map_at(finish.maps[13], in.uv), g.shift.w).g;
