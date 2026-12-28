@@ -13,7 +13,7 @@ use super::{
     MAX_DOCUMENT_PREFABS, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_NAV_AREAS, MAX_NAV_SIZES,
     MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, MAX_REACH_CELLS, MAX_WORLD_LAYERS,
     MIN_CELL, MIN_NAV_CELL, NAV_GROUND, NavSize, Override, Parts, Prefab, PrefabInstance, Shape,
-    Terrain, Value, WorldSettings, ZoneShape, moving, prefab_child_id,
+    Terrain, Value, WHITES, WorldSettings, ZoneShape, moving, prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -356,7 +356,7 @@ impl LevelDocument {
         if !(-16.0..=16.0).contains(&look.exposure) {
             return Err(range("the exposure of a look goes from -16 to 16 stops"));
         }
-        if !(1700.0..=20_000.0).contains(&look.white) {
+        if !(WHITES[0]..=WHITES[1]).contains(&look.white) {
             return Err(range("the white of a look goes from 1700 to 20000 kelvin"));
         }
         let [down, up] = look.stops;

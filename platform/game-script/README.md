@@ -271,6 +271,7 @@ local use = input.controls("use")[1]                        -- of the device tha
 if use then show(`{use.label}: open the door`) end          -- "E: ...", or "X: ..." with a gamepad
 
 world.picture({ exposure = 0 }, 0.5)                        -- fades to black; world.picture(nil, 0.5) back
+world.picture({ white = 3000 }, 3)                          -- eyes get used to the light of lamps
 world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -- cold, pale and grainy, blurred in motion
 ```
 

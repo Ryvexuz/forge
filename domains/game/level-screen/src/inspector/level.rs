@@ -407,6 +407,7 @@ pub(super) fn finish_label(name: &str) -> &'static str {
         "middle" => "Middle Parts",
         "bright" => "Bright Parts",
         "exposure" => "Exposure",
+        "white" => "White (K)",
         "saturation" => "Saturation",
         "contrast" => "Contrast",
         "bloom" => "Bloom",
@@ -417,6 +418,13 @@ pub(super) fn finish_label(name: &str) -> &'static str {
     }
 }
 
+pub(super) fn finish_number(name: &str, [least, most]: [f32; 2]) -> NumberSpec {
+    let kelvin = name == "white";
+    NumberSpec::default()
+        .range(least.into(), most.into())
+        .speed(if kelvin { 20.0 } else { 0.01 })
+}
+
 /// What is done to the picture at the end.
 fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
     let mut now = world.now().finish;
@@ -424,13 +432,11 @@ fn finish(rows: &mut Rows<'_, '_>, world: &mut World<'_>, files: &Files) {
     let numbers = now
         .numbers()
         .map(|(name, value, range)| (name, *value, range));
-    for (at, (name, value, [least, most])) in numbers.into_iter().enumerate() {
+    for (at, (name, value, range)) in numbers.into_iter().enumerate() {
         if name == "table" && !has_table {
             continue;
         }
-        let spec = NumberSpec::default()
-            .range(least.into(), most.into())
-            .speed(0.01);
+        let spec = finish_number(name, range);
         world.number(rows, finish_label(name), spec, value, |world, to| {
             *world.finish.numbers()[at].1 = to;
         });

@@ -322,6 +322,12 @@ impl Curve {
     ];
 }
 
+/// The temperature in kelvin of light that is white without a change.
+const DAYLIGHT: f32 = 6500.0;
+
+/// The least and most that light can have to look white.
+pub(crate) const WHITES: [f32; 2] = [1700.0, 20_000.0];
+
 /// How the picture gets from light to the screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -345,7 +351,7 @@ impl Default for Look {
         Self {
             curve: Curve::Neutral,
             exposure: 0.0,
-            white: 6500.0,
+            white: DAYLIGHT,
             adapt: 0.0,
             stops: [-3.0, 2.0],
             even: [0.0; 2],
@@ -357,6 +363,9 @@ impl Default for Look {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Finish {
     pub exposure: f32,
+    /// The temperature in kelvin of light that looks white, on top of [`Look::white`]: with 6500 that alone
+    /// counts. See [`Self::white_after`].
+    pub white: f32,
     pub saturation: f32,
     pub contrast: f32,
     /// How far bright light spills over what is beside it.
@@ -386,6 +395,7 @@ impl Default for Finish {
     fn default() -> Self {
         Self {
             exposure: 1.0,
+            white: DAYLIGHT,
             saturation: 1.0,
             contrast: 1.0,
             bloom: 0.05,
@@ -405,9 +415,10 @@ impl Default for Finish {
 
 impl Finish {
     /// All single numbers with their names and the least and most that they can be.
-    pub fn numbers(&mut self) -> [(&'static str, &mut f32, [f32; 2]); 11] {
+    pub fn numbers(&mut self) -> [(&'static str, &mut f32, [f32; 2]); 12] {
         [
             ("exposure", &mut self.exposure, [0.0, 16.0]),
+            ("white", &mut self.white, WHITES),
             ("saturation", &mut self.saturation, [0.0, 4.0]),
             ("contrast", &mut self.contrast, [0.0, 4.0]),
             ("bloom", &mut self.bloom, [0.0, 1.0]),
@@ -431,6 +442,18 @@ impl Finish {
     }
 
     pub const MOST_COLOR: f32 = 8.0;
+
+    /// The white of a look and that of this together, in kelvin. Equal steps of one over the temperature look
+    /// equal, so those add up.
+    #[must_use]
+    pub fn white_after(&self, look: &Look) -> f32 {
+        if self.white == DAYLIGHT {
+            return look.white;
+        }
+        let [least, most] = WHITES.map(f32::recip);
+        let both = look.white.recip() + (self.white.recip() - DAYLIGHT.recip());
+        both.clamp(most, least).recip()
+    }
 
     /// This part of the way to another one.
     #[must_use]

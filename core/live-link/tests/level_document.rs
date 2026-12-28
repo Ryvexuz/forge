@@ -34,7 +34,7 @@ world
   fog 0.5 0.5 0.6 density 0.02 start 10
   mist 0.02 height 4 floor -1.5 forward 0.25 color 0.9 0.8 0.7
   look natural exposure 1.5 white 3200 adapt 0.5 stops -2 3 even 0.25 0.125
-  finish colors evening exposure 1.5 warmth -0.25 table 0.75 shutter 0.5 dark 0.5 0.75 1.25
+  finish colors evening exposure 1.5 white 3000 warmth -0.25 table 0.75 shutter 0.5 dark 0.5 0.75 1.25
   parts 64 reach 200 far 900 memory 512
   layer day
   layer night off
@@ -742,6 +742,10 @@ fn a_finish_and_a_lens_keep_to_what_there_is() {
     assert!(camera("focus 3 stop 0.7 blades 12").is_ok());
     for (error, reason) in [
         (
+            world("finish white 1000"),
+            "the white of a finish is from 1700 to 20000",
+        ),
+        (
             world("finish shutter 1.5"),
             "the shutter of a finish is from 0 to 1",
         ),
@@ -1430,4 +1434,27 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
         level.entities.insert(1, copy);
         assert_eq!(level.resolve().unwrap()[0].components, wanted);
     }
+}
+
+/// Both at once is what a street at night has in a level that is white by daylight, and a room in that street.
+#[test]
+fn the_white_of_a_finish_comes_on_top_of_that_of_the_look() {
+    let of = |look: f32, finish: f32| {
+        let look = Look {
+            white: look,
+            ..Look::default()
+        };
+        let finish = Finish {
+            white: finish,
+            ..Finish::default()
+        };
+        finish.white_after(&look)
+    };
+    assert_eq!(of(3400.0, 6500.0), 3400.0);
+    assert!((of(6500.0, 3000.0) - 3000.0).abs() < 0.1);
+    let [one, other] = [of(4000.0, 5000.0), of(5000.0, 4000.0)];
+    assert!((one - other).abs() < 0.1 && one < 4000.0, "{one} {other}");
+    // Never beyond what one of them can say.
+    assert!((of(1700.0, 1700.0) - 1700.0).abs() < 0.1);
+    assert!((of(20_000.0, 20_000.0) - 20_000.0).abs() < 1.0);
 }

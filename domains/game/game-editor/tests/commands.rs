@@ -346,9 +346,12 @@ fn lenses_and_the_finish_of_pictures_are_set() {
     fs::write(folder.0.join("warm.cube"), table).unwrap();
     let mut bench = Bench::new(folder.session());
     let finish = map([("grain", 0.3.into()), ("dark", list([1.2, 1.0, 0.9]))]);
-    let world = [("finish", finish), ("color_table", "warm.cube".into())];
+    let look = map([("exposure", 1.5.into()), ("white", 3400.0.into())]);
+    let table = "warm.cube".into();
+    let world = [("look", look), ("finish", finish), ("color_table", table)];
     bench.run("world.change", world);
     let world = &bench.session.editor.level().world;
+    assert_eq!((world.look.exposure, world.look.white), (1.5, 3400.0));
     assert_eq!(
         (world.finish.grain, world.finish.dark),
         (0.3, [1.2, 1.0, 0.9])

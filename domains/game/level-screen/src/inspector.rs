@@ -1384,13 +1384,11 @@ fn finish_zone(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     let numbers = usual
         .numbers()
         .map(|(name, value, range)| (name, *value, range));
-    for (at, (name, usual, [least, most])) in numbers.into_iter().enumerate() {
+    for (at, (name, usual, range)) in numbers.into_iter().enumerate() {
         if name == "table" && !has_table {
             continue;
         }
-        let spec = NumberSpec::default()
-            .range(least.into(), most.into())
-            .speed(0.01);
+        let spec = level::finish_number(name, range);
         let label = level::finish_label(name);
         work.number(rows, label, spec, Some(usual.into()), |c| {
             let numbers = c.finish.as_mut()?.finish.numbers();

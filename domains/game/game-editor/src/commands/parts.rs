@@ -624,6 +624,9 @@ fn finish_zone(f: &mut Fields<'_>, c: &mut Components) {
 pub fn finish(f: &mut Fields<'_>, it: &mut Finish) {
     let help = |name| match name {
         "exposure" => "What all light is multiplied by.",
+        "white" => {
+            "The temperature in kelvin of light that looks white, on top of that of the look. 6500 changes nothing."
+        }
         "saturation" => "0 is grey.",
         "contrast" => "How far dark and bright are apart.",
         "bloom" => "How far bright light spills over what is beside it.",

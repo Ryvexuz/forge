@@ -423,10 +423,13 @@ declare world: {
 		seconds: number?
 	) -> (),
 	-- How the picture is finished, within some seconds. What is left out is as usual, and without
-	-- anything all is. The usual values are 1, 1, 1, 0.05 and 0. A new level starts with them.
+	-- anything all is. What is usual is up to the level.
 	picture: (
 		finish: {
 			exposure: number?,
+			-- The temperature in kelvin of light that looks white: about 3000 where lamps are all the light there is.
+			-- 6500, as usual, leaves the white of the level.
+			white: number?,
 			saturation: number?,
 			contrast: number?,
 			bloom: number?,

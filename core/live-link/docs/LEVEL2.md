@@ -151,8 +151,8 @@ sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METR
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
-look CURVE [adapt SHARE] [stops DOWN UP] [even DARK BRIGHT]
-finish [colors ASSET] [exposure E] [saturation S] [contrast C] [bloom B] [vignette V] [warmth W] [tint T] [table SHARE] [grain G] [fringe F] [shutter S] [dark R G B] [middle R G B] [bright R G B]
+look CURVE [exposure STOPS] [white KELVIN] [adapt SHARE] [stops DOWN UP] [even DARK BRIGHT]
+finish [colors ASSET] [exposure E] [white KELVIN] [saturation S] [contrast C] [bloom B] [vignette V] [warmth W] [tint T] [table SHARE] [grain G] [fringe F] [shutter S] [dark R G B] [middle R G B] [bright R G B]
 parts CELL [reach METRES] [far METRES] [memory MIB]
 layer NAME [off]
 navigation [NAME] radius R height H climb C slope DEGREES [cell S]
@@ -579,6 +579,7 @@ for a while or for good. That comes on top of the exposure and the white of `loo
 | Word | Says |
 |---|---|
 | `exposure` 1, `saturation` 1, `contrast` 1 | What light, the strength of colours and the way from dark to bright are multiplied by |
+| `white` 6500 | The temperature in kelvin of light that looks white, for one place or one hour: 3000 in a room with light bulbs. It comes on top of that of `look`, which 6500 leaves as it is |
 | `bloom` 0.05 | How much of bright light spills over what is beside it, up to 1 |
 | `vignette` 0 | How much darker corners are, up to 1 |
 | `warmth` 0, `tint` 0 | From -1 for cold and green light to 1 for warm and pink |

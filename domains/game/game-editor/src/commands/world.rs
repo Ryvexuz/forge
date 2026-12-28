@@ -225,6 +225,14 @@ fn look(f: &mut Fields<'_>, look: &mut Look) {
     if let Some((new, _)) = Curve::ALL.iter().find(|(_, word)| *word == curve) {
         look.curve = *new;
     }
+    let help = "How many stops brighter it is. With `adapt` that comes on top.";
+    f.number(of("exposure", help).range(-16.0, 16.0), &mut look.exposure);
+    let help =
+        "The temperature of light that looks white: 6500 for daylight, about 3000 under lamps.";
+    f.number(
+        of("white", help).unit("kelvin").range(1700.0, 20_000.0),
+        &mut look.white,
+    );
     let help = "How far eyes get used to the dark and to the light.";
     f.number(of("adapt", help).range(0.0, 1.0), &mut look.adapt);
     let help = "How many stops they go down, which is below zero, and up.";

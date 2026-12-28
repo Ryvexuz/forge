@@ -836,7 +836,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
     let finish = picture.finish;
     out.post = Post {
         exposure: finish.exposure * picture.look.exposure.exp2(),
-        white: picture.look.white,
+        white: finish.white_after(&picture.look),
         saturation: finish.saturation,
         contrast: finish.contrast,
         bloom: finish.bloom,
@@ -892,6 +892,7 @@ mod tests {
         let usual = live_link::level_document::Finish::default();
         let same = [
             usual.exposure,
+            usual.white,
             usual.saturation,
             usual.contrast,
             usual.bloom,
@@ -899,6 +900,7 @@ mod tests {
         ];
         let of = [
             post.exposure,
+            post.white,
             post.saturation,
             post.contrast,
             post.bloom,

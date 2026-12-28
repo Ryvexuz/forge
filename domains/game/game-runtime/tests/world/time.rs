@@ -271,7 +271,7 @@ fn the_pointer_reaches_into_the_level_and_the_device_is_known() {
 #[test]
 fn a_level_says_how_its_picture_is_finished() {
     let folder = Folder::new("time-finish");
-    folder.write("fade.luau", b"function start() world.picture({ exposure = 0 }, 0) end\nfunction on_event() world.picture() end");
+    folder.write("fade.luau", b"function start() world.picture({ exposure = 0, white = 3000 }, 0) end\nfunction on_event() world.picture() end");
     folder.write(
         "dusk.cube",
         b"LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
@@ -294,6 +294,7 @@ fn a_level_says_how_its_picture_is_finished() {
     wait(&mut game, 2);
     let dark = Finish {
         exposure: 0.0,
+        white: 3000.0,
         ..own
     };
     assert_eq!(game.picture().finish, dark);
