@@ -6,9 +6,12 @@ local ROLES = {
 }
 
 local function play(what: string)
-	local roles = {}
+	local roles: { [string]: Entity } = {}
 	for _, name in ROLES[what] do
-		roles[name] = world.find(name)
+		local one = world.find(name)
+		if one then
+			roles[name] = one
+		end
 	end
 	entity:play_sequence({ sequence = what, roles = roles })
 end
@@ -30,7 +33,8 @@ end
 function control()
 	-- Whoever has seen it goes on to the last seconds.
 	local now = entity.sequence_time
-	local last = if world.find("Evening"):get("phase") == "comes" then 19.4 else 7
+	local evening = world.find("Evening")
+	local last = if evening and evening:get("phase") == "comes" then 19.4 else 7
 	if now and now > 1.8 and now < last and input.pressed("use") then
 		entity.sequence_time = last
 	end
