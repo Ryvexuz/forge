@@ -3,9 +3,12 @@
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;
 
+use foundation::vec::Vec3;
 use game_editor::commands::{Step, changes};
 use game_editor::session::Session;
-use live_link::level_document::{Air, AssetKind, Curve, Finish, Fog, Mist, Sun, WorldSettings};
+use live_link::level_document::{
+    Air, AssetKind, Curve, Finish, Fog, Mist, Moon, Sun, WorldSettings,
+};
 use studio_ui::controls::color::ColorSpec;
 use studio_ui::controls::number::NumberSpec;
 use studio_ui::controls::property::{AssetSpec, PropertyGrid, Rows};
@@ -261,6 +264,68 @@ fn air(rows: &mut Rows<'_, '_>, world: &mut World<'_>, air: Air) {
         if let Some(air) = &mut world.sky.air {
             air.land = to;
         }
+    });
+    moon(rows, world, air.moon);
+}
+
+/// It is always there in a sky that follows the sun, though a full one only shows at night.
+fn moon(rows: &mut Rows<'_, '_>, world: &mut World<'_>, moon: Moon) {
+    fn set(world: &mut WorldSettings, change: impl FnOnce(&mut Moon)) {
+        if let Some(air) = &mut world.sky.air {
+            change(&mut air.moon);
+        }
+    }
+    let light = NumberSpec {
+        max: Moon::MOST_LIGHT.into(),
+        ..strength()
+    };
+    world.number(rows, "Moonlight", light, moon.light, |world, to| {
+        set(world, |moon| moon.light = to);
+    });
+    if moon.light <= 0.0 {
+        return;
+    }
+    let day = NumberSpec::default()
+        .range(0.0, Moon::MONTH.into())
+        .speed(0.05);
+    world.number(rows, "Day of the Moon", day, moon.day, |world, to| {
+        set(world, |moon| moon.day = to);
+    });
+    let mut full = [moon.full];
+    let edit = rows.toggle("Always Full", &mut full, None);
+    world.apply("Always Full", edit, |world| {
+        set(world, |moon| moon.full = full[0]);
+    });
+    let mut own = [moon.from.is_some()];
+    let edit = rows.toggle("Own Place of the Moon", &mut own, None);
+    world.apply("Place of the Moon", edit, |world| {
+        // It starts where it stood.
+        let sun = world
+            .sun
+            .as_ref()
+            .map_or(Vec3::Y * -1.0, |sun| Vec3::from_array(sun.direction) * -1.0);
+        set(world, |moon| {
+            moon.from = own[0].then(|| Moon::toward(moon.day, sun).to_array());
+        });
+    });
+    if let Some(from) = moon.from {
+        let (height, side) = sky_angles(from.map(|v| -v));
+        let mut angles = [[height], [side]];
+        let limits = NumberSpec::angle().range(-FRAC_PI_2, FRAC_PI_2);
+        let up = rows.number("Height of the Moon", &mut angles[0], limits, None);
+        let around = rows.number("Moon From", &mut angles[1], NumberSpec::angle(), None);
+        world.apply("Place of the Moon", up | around, |world| {
+            let from = shining_from(angles[0][0], angles[1][0]).map(|v| -v);
+            set(world, |moon| moon.from = Some(from));
+        });
+    }
+    let [least, most] = Moon::SIZES.map(f64::from);
+    let size = NumberSpec::default().range(least, most).speed(0.01);
+    world.number(rows, "Size of the Moon", size, moon.size, |world, to| {
+        set(world, |moon| moon.size = to);
+    });
+    world.color(rows, "Color of the Moon", moon.color, |world, to| {
+        set(world, |moon| moon.color = to);
     });
 }
 

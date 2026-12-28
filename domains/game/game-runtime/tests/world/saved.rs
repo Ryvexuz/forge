@@ -51,7 +51,8 @@ fn a_colour_goes_on_to_where_it_was_going() {
 fn the_evening_goes_on() {
     let folder = Folder::new("saved-evening");
     let day = "function on_event(name)
-        if name == 'evening' then world.daylight({ from = vector.create(-1, 0.1, 0), sky = 0.2, stars = 1 }, 2)
+        if name == 'evening' then world.daylight({ from = vector.create(-1, 0.1, 0), sky = 0.2, stars = 1,
+            moon = 3, moonlight = 2, moon_from = vector.create(0, 1, 1) }, 2)
         else world.daylight() end
     end";
     folder.write("day.luau", day.as_bytes());

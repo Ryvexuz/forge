@@ -23,6 +23,7 @@ mod catalog;
 mod convert;
 mod expand;
 mod grips;
+mod moon;
 mod moving;
 mod paths;
 mod plants;
@@ -38,6 +39,7 @@ pub use assets::{Asset, AssetKind};
 pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, entity_in_file, prefab_child_id};
 pub use grips::{Grip, Grips};
+pub use moon::Moon;
 pub use moving::{BallLimits, Drive, Falling, Guide, Joint, JointKind, Ragdoll, Vehicle, Wheel};
 pub use paths::{
     AtEnd, Bend, InRow, LEAST_STEP, Lies, MAX_ALONG_PATH, MAX_PATH_POINTS, MAX_PATH_ROWS, Path,
@@ -265,6 +267,7 @@ pub struct Air {
     pub stars: f32,
     /// How much of each colour the land around sends back.
     pub land: [f32; 3],
+    pub moon: Moon,
 }
 
 impl Default for Air {
@@ -278,6 +281,7 @@ impl Default for Air {
             above: 100.0,
             stars: 1.0,
             land: [0.2, 0.19, 0.17],
+            moon: Moon::default(),
         }
     }
 }

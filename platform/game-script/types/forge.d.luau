@@ -419,6 +419,13 @@ declare world: {
 			stars: number?,
 			-- How dense the mist is, in a level that has some.
 			mist: number?,
+			-- The moon of a sky with air: its day of the month, from 0 for a new one over 14.8 for a full
+			-- one to 29.5, and how strong it shines, 0 for none. By itself it is full and comes up when
+			-- the sun sets.
+			moon: number?,
+			moonlight: number?,
+			-- The way to it, instead of the place that follows from its day and the sun.
+			moon_from: vector?,
 		}?,
 		seconds: number?
 	) -> (),

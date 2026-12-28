@@ -59,17 +59,20 @@ impl Sight {
     }
 }
 
-/// The numbers of a daylight.
-const LIGHT: usize = 11;
+/// The numbers of a daylight. The last three are the way to the moon, zeros where that follows from its day.
+const LIGHT: usize = 16;
+/// Those of a saved game from before there was a moon.
+const MOONLESS: usize = 11;
 
 fn of_light(mut light: Daylight) -> Vec<f32> {
     let mut all = [light.from.to_array(), light.color.to_array()].concat();
     all.extend(light.numbers().map(|(_, number, _)| *number));
+    all.extend(light.moon_from.unwrap_or(Vec3::ZERO).to_array());
     all
 }
 
 fn to_light(all: &[f32]) -> Option<Daylight> {
-    if all.len() != LIGHT || all.iter().any(|v| !v.is_finite()) {
+    if ![LIGHT, MOONLESS].contains(&all.len()) || all.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut light = Daylight {
@@ -79,6 +82,10 @@ fn to_light(all: &[f32]) -> Option<Daylight> {
     };
     for ((_, number, _), value) in light.numbers().into_iter().zip(&all[6..]) {
         *number = *value;
+    }
+    if let Some(&[x, y, z]) = all.get(LIGHT - 3..) {
+        let from = Vec3::new(x, y, z);
+        light.moon_from = (from.length() > 0.0).then_some(from);
     }
     (light.from.length() > 0.0).then_some(light)
 }
@@ -154,6 +161,9 @@ pub(super) fn daylight_of(world: &WorldSettings) -> Daylight {
         clouds: air.map_or(0.0, |air| air.clouds),
         stars: air.map_or(0.0, |air| air.stars),
         mist: world.mist.as_ref().map_or(0.0, |mist| mist.density),
+        moonlight: air.map_or(usual.moonlight, |air| air.moon.light),
+        moon: air.map_or(usual.moon, |air| air.moon.day),
+        moon_from: air.and_then(|air| air.moon.from.map(Vec3::from_array)),
     }
 }
 

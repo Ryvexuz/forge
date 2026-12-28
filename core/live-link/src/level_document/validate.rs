@@ -332,6 +332,7 @@ impl LevelDocument {
             if !air.land.iter().all(|part| (0.0..=1.0).contains(part)) {
                 return Err(range("land sends back a share from 0 to 1 of each colour"));
             }
+            air.moon.check()?;
         }
         if let Some(texture) = &world.sky.texture {
             self.check_asset("the sky", texture, AssetKind::Texture)?;

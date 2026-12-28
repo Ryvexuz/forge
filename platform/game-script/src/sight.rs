@@ -1,7 +1,7 @@
 //! What a player has in front of them: the mouse, the devices, the picture.
 
 use foundation::vec::Vec3;
-use live_link::level_document::Finish;
+use live_link::level_document::{Finish, Moon};
 use mlua::{Error, Table, Vector};
 
 use crate::api::{Library, Options, fail, finite, vec3, vector};
@@ -48,6 +48,11 @@ pub struct Daylight {
     pub stars: f32,
     /// Share of light lost per metre at the floor of the mist.
     pub mist: f32,
+    /// How strong the moon shines, and its day of the month, both as in [`Moon`].
+    pub moonlight: f32,
+    pub moon: f32,
+    /// The way to the moon, if it is not the one that follows from its day. Need not have length one.
+    pub moon_from: Option<Vec3>,
 }
 
 impl Default for Daylight {
@@ -60,46 +65,72 @@ impl Default for Daylight {
             clouds: 0.0,
             stars: 0.0,
             mist: 0.0,
+            moonlight: Moon::default().light,
+            moon: Moon::default().day,
+            moon_from: None,
         }
     }
 }
 
 impl Daylight {
     /// By their names for scripts, with the most that each can be.
-    pub fn numbers(&mut self) -> [(&'static str, &mut f32, f32); 5] {
+    pub fn numbers(&mut self) -> [(&'static str, &mut f32, f32); 7] {
         [
             ("strength", &mut self.strength, 100.0),
             ("sky", &mut self.sky, 100.0),
             ("clouds", &mut self.clouds, 1.0),
             ("stars", &mut self.stars, 100.0),
             ("mist", &mut self.mist, 1.0),
+            ("moonlight", &mut self.moonlight, Moon::MOST_LIGHT),
+            ("moon", &mut self.moon, Moon::MONTH),
         ]
     }
 
-    /// This part of the way to another one. The sun goes along the shortest arc.
+    /// The way to the moon, of length one.
+    #[must_use]
+    pub fn to_moon(&self) -> Vec3 {
+        match self.moon_from {
+            Some(from) => from.normalize(),
+            None => Moon::toward(self.moon, self.from),
+        }
+    }
+
+    /// This part of the way to another one. The sun goes along the shortest arc, and so does a moon that
+    /// has a place of its own. Its days go by forwards or backwards, whichever is shorter.
     #[must_use]
     pub fn mixed(mut self, mut to: Self, part: f32) -> Self {
-        let (a, b) = (self.from.normalize(), to.from.normalize());
-        let angle = a.dot(b).clamp(-1.0, 1.0).acos();
-        self.from = if angle < 1e-3 {
-            b
-        } else {
-            // Where the sun goes to the opposite side it goes past the top.
-            let side = b - a * a.dot(b);
-            let side = if side.length() > 1e-3 {
-                side
-            } else {
-                Vec3::Y - a * a.dot(Vec3::Y)
-            };
-            let side = if side.length() > 1e-3 { side } else { Vec3::X };
-            a * (angle * part).cos() + side.normalize() * (angle * part).sin()
-        };
+        if self.moon_from.is_some() || to.moon_from.is_some() {
+            self.moon_from = Some(along(self.to_moon(), to.to_moon(), part));
+        }
+        self.from = along(self.from, to.from, part);
+        if (to.moon - self.moon).abs() > Moon::FULL {
+            to.moon += Moon::MONTH.copysign(self.moon - to.moon);
+        }
         self.color = self.color + (to.color - self.color) * part;
         for ((_, a, _), (_, b, _)) in self.numbers().into_iter().zip(to.numbers()) {
             *a += (*b - *a) * part;
         }
+        self.moon = self.moon.rem_euclid(Moon::MONTH);
         self
     }
+}
+
+/// This part of the shortest arc between two directions in the sky.
+fn along(a: Vec3, b: Vec3, part: f32) -> Vec3 {
+    let (a, b) = (a.normalize(), b.normalize());
+    let angle = a.dot(b).clamp(-1.0, 1.0).acos();
+    if angle < 1e-3 {
+        return b;
+    }
+    // To the opposite side it goes past the top.
+    let side = b - a * a.dot(b);
+    let side = if side.length() > 1e-3 {
+        side
+    } else {
+        Vec3::Y - a * a.dot(Vec3::Y)
+    };
+    let side = if side.length() > 1e-3 { side } else { Vec3::X };
+    a * (angle * part).cos() + side.normalize() * (angle * part).sin()
 }
 
 /// The screen and the devices of the player here. See [`crate::GameHost::sight`].
@@ -219,7 +250,9 @@ pub(crate) fn world(lib: &Library<'_>) -> mlua::Result<()> {
             let mut to = sight(s, what, |sight| sight.usual_daylight())?.unwrap_or_default();
             if let Some(table) = light {
                 let numbers = to.numbers().map(|(name, ..)| name);
-                let known: Vec<_> = numbers.into_iter().chain(["from", "color"]).collect();
+                let known: Vec<_> = (numbers.into_iter())
+                    .chain(["from", "color", "moon_from"])
+                    .collect();
                 let options = Options::new(Some(table), &known)?;
                 for (key, slot, most) in to.numbers() {
                     match options.get::<f64>(key)? {
@@ -230,11 +263,26 @@ pub(crate) fn world(lib: &Library<'_>) -> mlua::Result<()> {
                         }
                     }
                 }
-                if let Some(from) = options.get::<Vector>("from")? {
-                    to.from = vec3("from", from)?;
-                    if to.from.length() < 1e-6 {
-                        return fail("option `from` is the way to the sun, which needs a length");
+                let way = |key: &str, what: &str| -> mlua::Result<Option<Vec3>> {
+                    let Some(from) = options.get::<Vector>(key)? else {
+                        return Ok(None);
+                    };
+                    let from = vec3(key, from)?;
+                    if from.length() < 1e-6 {
+                        return fail(format_args!(
+                            "option `{key}` is the way to the {what}, which needs a length"
+                        ));
                     }
+                    Ok(Some(from))
+                };
+                if let Some(from) = way("from", "sun")? {
+                    to.from = from;
+                }
+                if let Some(from) = way("moon_from", "moon")? {
+                    to.moon_from = Some(from);
+                } else if options.get::<f64>("moon")?.is_some() {
+                    // The day says where it stands, also in a level that has a place for it.
+                    to.moon_from = None;
                 }
                 if let Some(color) = options.get::<Vector>("color")? {
                     to.color = vec3("color", color)?.max(Vec3::ZERO);
@@ -284,4 +332,35 @@ pub(crate) fn world(lib: &Library<'_>) -> mlua::Result<()> {
             Ok(())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moon_changes_the_short_way() {
+        let light = |moon, moon_from| Daylight {
+            from: Vec3::new(-1.0, 0.0, 0.0),
+            moon,
+            moon_from,
+            ..Daylight::default()
+        };
+        let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-3;
+        // Over the new moon, not back over the full one.
+        for (from, to) in [(28.0, 3.0), (3.0, 28.0)] {
+            let half = light(from, None).mixed(light(to, None), 0.5);
+            assert!((half.moon - 0.735).abs() < 0.01, "{}", half.moon);
+            assert_eq!(half.moon_from, None);
+        }
+        let half = light(5.0, None).mixed(light(15.0, None), 0.5);
+        assert_eq!(half.moon, 10.0);
+        // From where the full one stands to a place of its own.
+        let above = light(Moon::FULL, Some(Vec3::Y * 3.0));
+        let full = light(Moon::FULL, None);
+        let middle = Vec3::new(1.0, 1.0, 0.0).normalize();
+        assert!(near(full.mixed(above, 0.5).to_moon(), middle));
+        assert!(near(above.mixed(full, 0.5).to_moon(), middle));
+        assert!(near(above.mixed(full, 1.0).to_moon(), Vec3::X));
+    }
 }

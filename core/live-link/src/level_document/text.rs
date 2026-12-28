@@ -17,9 +17,9 @@ use super::{
     ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Finish, FinishZone,
     Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
     LightKind, Look, MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE,
-    MAX_PLANTS, Mist, Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab,
-    PrefabInstance, PrefabNode, Ragdoll, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
-    Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings, ZoneShape,
+    MAX_PLANTS, Mist, Model, Moon, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant,
+    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbZone, Rides, Script, Senses, Sequence,
+    Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings, ZoneShape,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -398,6 +398,7 @@ impl Writer {
         if air.land != usual.land {
             line += &format!(" land {}", numbers(&air.land));
         }
+        line += &air.moon.words();
         self.line(&line);
     }
 
@@ -1605,6 +1606,7 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             if line.take("land") {
                 air.land = line.floats("a colour")?;
             }
+            air.moon = Moon::read(line)?;
             world.sky.air = Some(air);
         }
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),

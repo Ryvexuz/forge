@@ -7,7 +7,7 @@ use game_editor::commands::fields::{self, Files};
 use game_editor::commands::{Paths, Step, call, level_commands, parts, world};
 use game_editor::session::Session;
 use live_link::level_document::{
-    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape, ZoneShape,
+    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Moon, Plant, Shape, ZoneShape,
 };
 use reflect::command::{Commands, Effect, Loose, Refusal, read, write};
 use reflect::desc::Kind;
@@ -384,6 +384,40 @@ fn lenses_and_the_finish_of_pictures_are_set() {
     assert_eq!(bench.parts(id).camera.unwrap().focus, None);
     let dark = map([("grain", 2.0.into())]);
     bench.fails("world.change", [("finish", dark)], "grain");
+}
+
+#[test]
+fn a_level_gets_another_moon_by_a_command() {
+    let folder = Folder::new("moon");
+    let mut bench = Bench::new(folder.session());
+    fn sky<const N: usize>(moon: [(&str, Loose); N]) -> [(&'static str, Loose); 1] {
+        [("sky", map([("air", map([("moon", map(moon))]))]))]
+    }
+    let moon = |bench: &Bench| bench.session.editor.level().world.sky.air.unwrap().moon;
+    bench.run("world.change", sky([("day", 7.5.into())]));
+    assert_eq!(
+        moon(&bench),
+        Moon {
+            day: 7.5,
+            ..Moon::default()
+        }
+    );
+    let own = [
+        ("from", list([0.0, 1.0, 1.0])),
+        ("light", 3.0.into()),
+        ("full", true.into()),
+    ];
+    bench.run("world.change", sky(own));
+    let now = moon(&bench);
+    assert_eq!(
+        (now.day, now.light, now.from, now.full),
+        (7.5, 3.0, Some([0.0, 1.0, 1.0]), true)
+    );
+    bench.run("world.change", sky([("from", false.into())]));
+    assert_eq!(moon(&bench).from, None);
+    bench.fails("world.change", sky([("day", 31.0.into())]), "day");
+    let nowhere = sky([("from", list([0.0; 3]))]);
+    bench.fails("world.change", nowhere, "moon direction");
 }
 
 #[test]

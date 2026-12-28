@@ -136,6 +136,8 @@ fn what_concerns_one_computer_is_refused_where_nobody_sits_at_it() {
             print(pcall(world.picture, { light = 1 }))
             print(pcall(world.daylight, { clouds = 2 }))
             print(pcall(world.daylight, { from = vector.zero }))
+            print(pcall(world.daylight, { moon = 30 }))
+            print(pcall(world.daylight, { moon_from = vector.zero }))
             print(pcall(input.controls, "jump", "wheel"))
         end
         "#,
@@ -148,6 +150,8 @@ fn what_concerns_one_computer_is_refused_where_nobody_sits_at_it() {
         "`light`",
         "option `clouds` must be from 0 to 1",
         "option `from` is the way to the sun",
+        "option `moon` must be from 0 to 29.5",
+        "option `moon_from` is the way to the moon",
         "a device is \"keyboard\" or \"gamepad\", not \"wheel\"",
     ] {
         assert!(said.contains(part), "{part}\n---\n{said}");
