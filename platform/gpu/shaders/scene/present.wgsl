@@ -92,27 +92,33 @@ fn decode(c: vec3<f32>) -> vec3<f32> {
     return select(high, c / 12.92, c <= vec3<f32>(0.04045));
 }
 
-// How much of what `crisp` could do it does.
+// How much of what `crisp` could do it does where many pictures have added up, and where few have. What moves is
+// softer, for it is read between pixels every time.
 const CRISPER: f32 = 0.2;
+const CRISPEST: f32 = 0.32;
 
-fn told(p: vec2<i32>) -> vec3<f32> {
+fn told(p: vec2<i32>) -> vec4<f32> {
     let limit = vec2<i32>(textureDimensions(scene)) - 1;
-    return compressed(textureLoad(scene, clamp(p, vec2<i32>(0), limit), 0).rgb * exposure());
+    let c = textureLoad(scene, clamp(p, vec2<i32>(0), limit), 0);
+    return vec4<f32>(compressed(c.rgb * exposure()), c.a);
 }
 
 // Pictures that have added up are a little soft, as each is read between the pixels of the last one. This
 // takes away some of the four around, but never so much that a pixel would leave what a screen can show, as
 // the documentation of AMD's RCAS describes it. It comes last, so nothing of it adds up.
 fn crisp(p: vec2<i32>) -> vec3<f32> {
-    let c = told(p);
-    let a = told(p + vec2<i32>(-1, 0));
-    let b = told(p + vec2<i32>(1, 0));
-    let d = told(p + vec2<i32>(0, -1));
-    let e = told(p + vec2<i32>(0, 1));
+    let own = told(p);
+    let c = own.rgb;
+    let a = told(p + vec2<i32>(-1, 0)).rgb;
+    let b = told(p + vec2<i32>(1, 0)).rgb;
+    let d = told(p + vec2<i32>(0, -1)).rgb;
+    let e = told(p + vec2<i32>(0, 1)).rgb;
     let low = min(min(min(a, b), min(d, e)), c);
     let high = max(max(max(a, b), max(d, e)), c);
     let room = max(-low / (4.0 * high + 1e-4), (1.0 - high) / (4.0 * low - 4.0001));
-    let share = CRISPER * clamp(max(room.r, max(room.g, room.b)), -0.1875, 0.0);
+    // From upscale.wgsl: how much there is of what adds up at most.
+    let most = mix(CRISPEST, CRISPER, smoothstep(0.25, 0.7, own.a));
+    let share = most * clamp(max(room.r, max(room.g, room.b)), -0.1875, 0.0);
     return expanded((c + (a + b + d + e) * share) / (1.0 + 4.0 * share)) / exposure();
 }
 
