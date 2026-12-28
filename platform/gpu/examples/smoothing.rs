@@ -181,7 +181,7 @@ fn plants(scene: &mut SceneCapture, folder: &Path) -> Result<Vec<Plants>, Box<dy
     let kinds = [
         ("ash_c", 5, [-5.0, -7.0], [4.1, 0.6], 1.2),
         ("fir_small_a", 6, [-14.0, -26.0], [6.0, 1.0], 0.8),
-        ("fern_wide", 9, [-3.6, -2.6], [0.9, 0.25], 0.6),
+        ("fern_low", 9, [-3.6, -2.6], [0.9, 0.25], 0.6),
         ("shrub_a", 3, [3.4, -6.0], [2.2, 0.5], 0.8),
     ];
     let mut out = Vec::new();

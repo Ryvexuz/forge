@@ -521,6 +521,21 @@ fn above(dir: vec3<f32>, face: vec3<f32>) -> vec3<f32> {
     return normalize(dir - face * min(dot(dir, face), 0.0));
 }
 
+// The share of the light around a normal that comes past the surface that carries it. What relief turns to the side has
+// a part of that surface before it, which sends back some of the light that it gets itself.
+fn beside(normal: vec3<f32>, face: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    return mix(albedo, vec3<f32>(1.0), 0.5 + 0.5 * clamp(dot(normal, face), 0.0, 1.0));
+}
+
+// What relief mirrors, where the direction for that is below the surface that carries it: that surface, which mirrors
+// `mirrors` of the same light, `light`, and scatters `matte` of the light around it.
+fn over(light: vec3<f32>, mirrors: vec3<f32>, matte: vec3<f32>, s: Lit, face: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let high = dot(reflect(-s.view, s.normal), face);
+    // What is flat never mirrors itself, from however low it is seen.
+    let wide = 0.04 + roughness * roughness;
+    return mix(light * mirrors + matte, light, smoothstep(-wide, 0.0, high));
+}
+
 // The surroundings as a mirror of the given roughness would show them.
 fn reflected(dir: vec3<f32>, roughness: f32, open: f32) -> vec3<f32> {
     let light = mirrored(dir, roughness);

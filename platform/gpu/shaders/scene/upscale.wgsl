@@ -17,13 +17,15 @@
 var<private> shown: f32;   // from `exposure`
 
 // How many samples right at the pixel the history counts for at most.
-const MOST: f32 = 7.0;
+const MOST: f32 = 8.0;
 // The same where it moves by an eighth of a pixel or more.
-const MOVING: f32 = 1.3;
+const MOVING: f32 = 1.0;
 // How much of its sharpness the history keeps each time it is read between pixels.
 const CRISP: f32 = 0.7;
+// How fast a sample counts for less with its distance, once there are others to fill the gaps.
+const NARROW: f32 = 6.0;
 // So many times the spread of the samples around it may the history be from their mean.
-const WIDE: f32 = 1.6;
+const WIDE: f32 = 0.9;
 
 fn sample_at(p: vec2<i32>) -> vec3<f32> {
     return split(compressed(textureLoad(color, p, 0).rgb * shown));
@@ -41,7 +43,10 @@ var<private> was: vec2<f32>;
 fn remembered(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     let at = uv * size;
     let center = floor(at - 0.5) + 0.5;
-    let f = at - center;
+    // With more than a half in CRISP these weights would read a little beside the place, up to a 25th of a
+    // pixel, and that adds up from picture to picture. This is what they have to be asked for instead.
+    let to = at - center;
+    let f = to - (2.0 * CRISP - 1.0) * to * (1.0 - to) * (1.0 - 2.0 * to);
     let w0 = CRISP * f * (-1.0 + f * (2.0 - f));
     let w2 = f * (CRISP + f * (3.0 - 2.0 * CRISP + (CRISP - 2.0) * f));
     let w3 = CRISP * f * f * (f - 1.0);
@@ -95,11 +100,16 @@ fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
     let c2 = sample_at(vec2<i32>(min(pixel.x + 1, limit.x), pixel.y));
     let c3 = sample_at(vec2<i32>(pixel.x, max(pixel.y - 1, 0)));
     let c4 = sample_at(vec2<i32>(pixel.x, min(pixel.y + 1, limit.y)));
-    let mean = (c0 + c1 + c2 + c3 + c4) * 0.2;
-    let square = (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4) * 0.2;
+    // Those at the corners say more about what may be here. An edge at rest would lose its smooth steps without them.
+    let c5 = sample_at(clamp(pixel + vec2<i32>(-1, -1), vec2<i32>(0), limit));
+    let c6 = sample_at(clamp(pixel + vec2<i32>(1, -1), vec2<i32>(0), limit));
+    let c7 = sample_at(clamp(pixel + vec2<i32>(-1, 1), vec2<i32>(0), limit));
+    let c8 = sample_at(clamp(pixel + vec2<i32>(1, 1), vec2<i32>(0), limit));
+    let mean = (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8) / 9.0;
+    let square = (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4 + c5 * c5 + c6 * c6 + c7 * c7 + c8 * c8) / 9.0;
     let spread = sqrt(max(square - mean * mean, vec3<f32>(0.0))) * WIDE;
-    let low = max(min(min(min(c0, c1), min(c2, c3)), c4), mean - spread);
-    let high = min(max(max(max(c0, c1), max(c2, c3)), c4), mean + spread);
+    let low = max(min(min(min(min(c0, c1), min(c2, c3)), c4), min(min(c5, c6), min(c7, c8))), mean - spread);
+    let high = min(max(max(max(max(c0, c1), max(c2, c3)), c4), max(max(c5, c6), max(c7, c8))), mean + spread);
     let within = clamp(before.rgb, low, high);
     // A sample that has met it shows it in its present light.
     // Nor does it when all that is around was brighter or darker than anything is now: then the light has
@@ -114,7 +124,7 @@ fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
 
     // The less there is to add to, the more samples have to fill the pixels between them, or a grid stays
     // of what has gone.
-    let sharp = 3.0 * mix(1.0, grow * grow, min(count * 0.5, 1.0));
+    let sharp = mix(3.0, max(NARROW, 3.0 * grow * grow), min(count * 0.5, 1.0));
     let far = dot(off, off);
     let share = exp2(-sharp * far);
     let beside = exp2(-sharp * (far + 1.0 + 2.0 * vec4<f32>(off.x, -off.x, off.y, -off.y)));

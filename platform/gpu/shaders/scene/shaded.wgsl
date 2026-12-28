@@ -83,9 +83,11 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let own = unpack_color(glow_held);
     let open = r.open * own.w;
     let mirrors = r.s.f0 * r.table.x + r.table.y;
-    let mirror = reflected_near(release_shown(shown), near, r.s.normal, lobe, r.roughness, indirect,
+    var mirror = reflected_near(release_shown(shown), near, r.s.normal, lobe, r.roughness, indirect,
         narrowed(r.s.n_dot_v, open, r.roughness));
-    let around = surrounding_near(near, r.s.normal, indirect);
+    var around = surrounding_near(near, r.s.normal, indirect);
+    mirror = over(mirror, mirrors, around * r.s.albedo * r.left, r.s, face, r.roughness);
+    around = around * beside(r.s.normal, face, r.s.albedo);
     let again = scattered_again(r.s.f0, r.table);
     color = unpack_color(color_held).rgb + own.rgb + mirror * mirrors
         + around * (again * open + r.s.albedo * r.left * own.w * kept_in(r.open, r.s.albedo))
