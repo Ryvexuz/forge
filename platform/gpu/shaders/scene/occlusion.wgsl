@@ -9,8 +9,9 @@ const RADIUS: f32 = 1.5;
 // What is nearer than this part of that counts in full.
 const FULL: f32 = 0.6;
 // How thick things are, and how much thicker for each metre between them and the surface.
-const THICK: f32 = 0.2;
-const THICKER: f32 = 0.5;
+const THICK: f32 = 0.25;
+const THICKER: f32 = 0.6;
+const TOPS: f32 = 0.3;
 const SLICES: i32 = 2;
 const STEPS: i32 = 6;       // to each side
 const WAY_STEPS: i32 = 14;
@@ -91,13 +92,14 @@ fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: 
         let low = between(lean - 0.5 * PI, lean);
         let all = low + between(lean + 0.5 * PI, lean);
         let normal = vec2<f32>(cos(lean), sin(lean));
-        // In 32nds, with a part of one that differs from pixel to pixel.
+        // In 32nds.
         let whole = 32.0 / all;
-        let start = low * whole + turn.x;
         var shut = 0u;
         for (var side = -1.0; side < 2.0; side = side + 2.0) {
             // As far down as the surface itself lets light come from.
             let lowest = -side * normal.y;
+            // Rounded to the next 32nd. Steps seldom meet the very top of a thing, so its front goes a little further.
+            let start = low * whole + 0.5 - vec2<f32>(side * TOPS, 0.0);
             for (var k = 0; k < STEPS; k = k + 1) {
                 let r = (f32(k) + turn.y) / f32(STEPS);
                 let off = vec2<f32>(across.x, -across.y) * (side * (r * r * reach + 1.0));
