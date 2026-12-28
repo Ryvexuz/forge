@@ -830,7 +830,12 @@ impl SceneRenderer {
         let anisotropy = if compact { 2 } else { 4 };
         let models = ModelPipelines::new(device, &layouts, light);
         let text = |name| source(Sampling::Four, name);
-        let blurrer = Blurrer::new(device, &text("surroundings"), globals.clone());
+        let blurrer = Blurrer::new(
+            device,
+            &text("surroundings"),
+            &text("sky parts"),
+            globals.clone(),
+        );
         let quality = Quality::HIGH;
         models.set_sampling(sampling_of(quality, false));
         let loader = ModelLoader::new(&ctx, &layouts, models, anisotropy);
@@ -1793,6 +1798,9 @@ impl SceneRenderer {
                 eye: view.eye,
                 seen: &|center, radius| view.sees(center, radius),
                 environment: &frame.environment,
+                sky: (self.panorama.as_ref())
+                    .filter(|_| frame.environment.sky.panorama.is_some())
+                    .map(|panorama| &panorama.parts),
                 lights: frame.lights,
                 glows: &all,
                 things,

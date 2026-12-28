@@ -34,6 +34,7 @@ struct Hunt {
 @group(1) @binding(5) var<storage, read> lamps: array<Light>;
 @group(1) @binding(6) var<storage, read> turns: array<Turn>;
 @group(1) @binding(7) var<storage, read_write> found: array<vec4<f32>>;
+@group(1) @binding(8) var sky_parts: texture_2d<f32>;   // see sky_cells.wgsl; a single texel without a photographed sky
 
 const NEVER: f32 = 1e30;
 // As few rays as these would miss what is small and bright in a sharp sky, or find too much of it.
@@ -144,6 +145,25 @@ fn light_along(start: vec3<f32>, dir: vec3<f32>, clear: bool) -> vec4<f32> {
     return vec4<f32>(light * g.bounced.x + glow, hit.away);
 }
 
+// How many rays of a probe look for what is bright in the sky.
+fn seekers() -> u32 {
+    if (textureDimensions(sky_parts).x < 2u) {
+        return 0u;
+    }
+    return u32(textureLoad(sky_parts, sky_way(SKY_WAYS), 0).r);
+}
+
+// The direction of one of those rays.
+fn bright_way(i: u32, count: u32) -> vec3<f32> {
+    let at = min(u32((f32(i) + chance()) / f32(count) * f32(SKY_WAYS)), SKY_WAYS - 1u);
+    let cell = i32(textureLoad(sky_parts, sky_way(at), 0).r);
+    let across = cell % SKY_WIDTH;
+    let place = vec2<f32>(vec2<i32>(across % SKY_SIDE, cell / SKY_WIDTH)) + vec2<f32>(chance(), chance());
+    let way = cube_way(across / SKY_SIDE, place / f32(SKY_SIDE));
+    // Back from the space of the panorama, see `turned`.
+    return vec3<f32>(g.surround.x * way.x + g.surround.y * way.z, way.y, g.surround.x * way.z - g.surround.y * way.x);
+}
+
 @compute @workgroup_size(64)
 fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) i: u32) {
     let turn = turns[group.x];
@@ -153,7 +173,23 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     lane = i;
     dice = turn.seed ^ (i * 2654435769u);
     let start = (vec3<f32>(turn.cell) + 0.5) * g.probes[turn.grid].w;
-    let way = ray_way(i, turn.seed);
+    // What is small and bright in the sky, as the lamps of a studio or the sun behind thin clouds, hardly any ray would
+    // meet by chance. Some look for it, and all count less the more likely they were to go where they did (Veach and
+    // Guibas 1995).
+    let seeking = seekers();
+    var way: vec3<f32>;
+    if (i < seeking) {
+        way = bright_way(i, seeking);
+    } else {
+        way = ray_way(i - seeking, RAYS - seeking, turn.seed);
+    }
+    var worth = 1.0;
+    var sky = min(reflected(way, SOFT, 1.0), vec3<f32>(5000.0));
+    if (seeking > 0u) {
+        let cell = textureLoad(sky_parts, sky_cell(turned(way)), 0);
+        worth = f32(RAYS) / (f32(RAYS - seeking) + f32(seeking) * cell.a);
+        sky = cell.rgb * g.surround.z * g.ground.w;
+    }
     var light = light_along(start, way, false);
     light = vec4<f32>(min(light.rgb, vec3<f32>(5000.0)), light.w);
     if (turn.weight < 1.0 && light.w < FAR) {
@@ -161,13 +197,14 @@ fn cs_trace(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
         // next. A single ray may at most double what the probe has, in its strongest colour as blue counts
         // for little in how bright something is.
         let known = textureLoad(probe_lean, vec2<i32>(probe_square(turn.cell)), turn.grid, 0).w;
-        let most = f32(RAYS) * known + 1e-3;
+        let most = (f32(RAYS) * known + 1e-3) / worth;
         let strongest = max(light.r, max(light.g, light.b));
         light = vec4<f32>(light.rgb * min(most / max(strongest, 1e-9), 1.0), light.w);
     }
     let first = group.x * FOUND;
     found[first + i] = light;
-    found[first + RAYS + i] = vec4<f32>(min(reflected(way, SOFT, 1.0), vec3<f32>(5000.0)), 0.0);
+    found[first + RAYS + i] = vec4<f32>(sky, 0.0);
+    found[first + WAYS + i] = vec4<f32>(way, worth);
     if (i < u32(LIGHT_SIDE * LIGHT_SIDE)) {
         let texel = vec2<f32>(vec2<u32>(i % u32(LIGHT_SIDE), i / u32(LIGHT_SIDE)));
         found[first + 2u * RAYS + i] = vec4<f32>(hemisphere(folded((texel + 0.5) / f32(LIGHT_SIDE)), 1.0), 0.0);

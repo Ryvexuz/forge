@@ -41,7 +41,7 @@ const GRIDS: usize = 3;
 /// floors and walls are at round numbers.
 const SPACING: [f32; GRIDS] = [1.25, 3.75, 11.25];
 /// As in rays.wgsl.
-const FOUND: u64 = 164;
+const FOUND: u64 = 228;
 /// Texels of a probe with their border, and without: its light, and how far things are.
 const LIGHT: (u32, u32) = (8, 6);
 const REACH: (u32, u32) = (16, 14);
@@ -107,6 +107,8 @@ pub(super) struct Setting<'a> {
     /// Whether any of a ball is in the picture.
     pub seen: &'a dyn Fn(Vec3, f32) -> bool,
     pub environment: &'a Environment,
+    /// Which parts of a photographed sky are bright.
+    pub sky: Option<&'a wgpu::TextureView>,
     pub lights: &'a [PointLight],
     /// Those that stand for what glows.
     pub glows: &'a [PointLight],
@@ -875,6 +877,9 @@ struct Works {
     lamps: wgpu::Buffer,
     turns: wgpu::Buffer,
     found: wgpu::Buffer,
+    /// What is bright in the sky, and what stands for it where that makes no difference.
+    sky: Option<wgpu::TextureView>,
+    no_sky: wgpu::TextureView,
     trace_from: Option<wgpu::BindGroup>,
     keep_from: Option<wgpu::BindGroup>,
     spacings: wgpu::Buffer,
@@ -1139,17 +1144,17 @@ impl Works {
                 vertex_return: false,
             },
         };
-        let trace = [uniform, boxes, read, read, read, read, read, write];
-        let trace_layout = layout(device, "rays", compute, &trace);
-        let keep = [
-            uniform, read, read, write, write, shown, shown, shown, write, shown,
-        ];
-        let keep_layout = layout(device, "probes", compute, &keep);
         let plain = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         };
+        let trace = [uniform, boxes, read, read, read, read, read, write, plain];
+        let trace_layout = layout(device, "rays", compute, &trace);
+        let keep = [
+            uniform, read, read, write, write, shown, shown, shown, write, shown,
+        ];
+        let keep_layout = layout(device, "probes", compute, &keep);
         let flat = wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
             format: HDR,
@@ -1206,6 +1211,10 @@ impl Works {
             ),
             turns: storage(device, "turns", (PROBES * GRIDS * size_of::<Turn>()) as u64),
             found: storage(device, "ends of rays", 0),
+            sky: None,
+            no_sky: device
+                .create_texture(&texture("no sky", extent(1, 1, 1), HDR, 1))
+                .create_view(&Default::default()),
             trace_from: None,
             keep_from: None,
             spacings: uniform_of(ctx, &spacings.map(f32::to_bits)),
@@ -1254,6 +1263,7 @@ impl Works {
             eye,
             seen,
             environment,
+            sky,
             lights,
             glows,
             things,
@@ -1415,6 +1425,10 @@ impl Works {
             self.found = storage(device, "ends of rays", ends.next_power_of_two());
             renewed = true;
         }
+        if self.sky.as_ref() != sky {
+            self.sky = sky.cloned();
+            renewed = true;
+        }
         if renewed || self.trace_from.is_none() {
             let rays = |turns: &wgpu::Buffer, found: &wgpu::Buffer| {
                 let units = self.pool.units.as_ref().map(Units::binding);
@@ -1429,6 +1443,8 @@ impl Works {
                 let boxes = units.unwrap_or_else(|| self.pool.quads.as_entire_binding());
                 let mut all = vec![self.hunt.as_entire_binding(), boxes];
                 all.extend(buffers.map(wgpu::Buffer::as_entire_binding));
+                let sky = self.sky.as_ref().unwrap_or(&self.no_sky);
+                all.push(wgpu::BindingResource::TextureView(sky));
                 bind(device, "rays", &self.trace_layout, &all)
             };
             self.trace_from = Some(rays(&self.turns, &self.found));

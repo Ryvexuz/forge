@@ -17,6 +17,7 @@ const REACH_SIDE: i32 = 14;
 const REACH_MOST: f32 = 2.6;
 
 var<workgroup> ways: array<vec4<f32>, 64>;     // w: its end as `found` has it
+var<workgroup> worth: array<f32, 64>;          // how much each counts, 1 on average
 var<workgroup> lights: array<vec4<f32>, 36>;
 var<workgroup> reaches: array<vec2<f32>, 196>;
 var<workgroup> colors: array<vec3<f32>, 64>;   // of what the rays have met
@@ -70,7 +71,9 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     let probe = u32((turn.grid * CELLS.z + square.y) * CELLS.x * CELLS.y + square.x);
     if (index < RAYS) {
         let end = found[group.x * FOUND + index];
-        ways[index] = vec4<f32>(ray_way(index, turn.seed), end.w);
+        let way = found[group.x * FOUND + WAYS + index];
+        ways[index] = vec4<f32>(way.xyz, end.w);
+        worth[index] = way.w;
         colors[index] = end.rgb;
     }
     workgroupBarrier();
@@ -88,20 +91,22 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         var all = vec3<f32>(0.0);
         var total = 0.0;
         var inside = 0.0;
+        var count = 0.0;
         for (var i = 0u; i < RAYS; i = i + 1u) {
+            count = count + worth[i];
             if (ways[i].w < 0.0) {
-                inside = inside + 1.0;
+                inside = inside + worth[i];
                 continue;
             }
-            let weight = dot(dir, ways[i].xyz);
+            let weight = dot(dir, ways[i].xyz) * worth[i];
             if (weight > 0.0) {
-                let light = found[group.x * FOUND + i].rgb * weight;
+                let light = found[group.x * FOUND + RAYS + i].rgb * weight;
                 if (ways[i].w < FAR) {
-                    sum = sum + light;
+                    sum = sum + colors[i] * weight;
                 } else {
                     open = open + light;
                 }
-                all = all + found[group.x * FOUND + RAYS + i].rgb * weight;
+                all = all + light;
                 total = total + weight;
             }
         }
@@ -115,7 +120,7 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
         var light = vec4<f32>(unpack2x16float(known.x), unpack2x16float(known.y));
         if (forgets) {
             light = vec4<f32>(0.0);
-        } else if (inside > 0.25 * f32(RAYS) || total <= 0.0) {
+        } else if (inside > 0.25 * count || total <= 0.0) {
             // It stands in something, and what it sees there is of no use.
             light = vec4<f32>(select(light.rgb, vec3<f32>(0.0), first), 0.0);
         } else if (first || light.a <= 0.0) {
@@ -138,11 +143,11 @@ fn cs_keep(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
             if (cosine > 0.7) {
                 let end = ways[i].w * select(1.0, -0.2, ways[i].w < 0.0);
                 let away = min(end / spacings[turn.grid], REACH_MOST);
-                let weight = pow(cosine, 50.0);
+                let weight = pow(cosine, 50.0) * worth[i];
                 sum = sum + vec2<f32>(away, away * away) * weight;
                 total = total + weight;
                 if (ways[i].w >= 0.0) {
-                    seen = seen + vec4<f32>(colors[i], 1.0) * pow(cosine, 120.0);
+                    seen = seen + vec4<f32>(colors[i], 1.0) * (pow(cosine, 120.0) * worth[i]);
                 }
             }
         }
