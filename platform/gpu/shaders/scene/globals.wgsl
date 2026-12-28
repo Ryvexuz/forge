@@ -29,7 +29,7 @@ struct Globals {
     volume_size: vec4<f32>, // w: 1 when there is a volume
     post: vec4<f32>,        // exposure, bloom, saturation, contrast
     finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB, 1 when enlarged and
-                            // -1 when pictures add up, whose alpha is how much has
+                            // -1 when pictures add up
     lens: vec4<f32>,        // 1 for a parallel view, how far away it looks, half its depth,
                             // 1 without light
     surround: vec4<f32>,    // cosine and sine of the panorama's turn, strength, 1 when it is shown

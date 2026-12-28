@@ -1578,7 +1578,7 @@ impl SceneRenderer {
                 self.temporal = None;
             } else if self.temporal.as_ref().is_none_or(|t| t.size != size) {
                 self.temporal = None;
-                self.temporal = Some(Temporal::new(&self.ctx.device, size));
+                self.temporal = Some(Temporal::new(&self.ctx.device, size, self.light));
             }
             self.targets = Some(self.create_targets(wanted));
         }
@@ -3106,18 +3106,11 @@ impl SceneRenderer {
                     TextureView(&temporal.pictures[1 - turn]),
                     Sampler(&self.clamped),
                     self.eyes.state.as_entire_binding(),
+                    TextureView(&temporal.counts[1 - turn]),
                 ],
             );
             let to = &temporal.pictures[turn];
-            full(
-                enc,
-                "upscale",
-                &adding.upscale,
-                &from,
-                to,
-                Part::Resolve,
-                clear,
-            );
+            temporal.add(enc, &adding.upscale, &from, stamps);
             let open = frame.environment.post.shutter;
             if open > 0.0 && self.quality.shutter && frame.display == Display::Lit {
                 let moving = Moving {
@@ -3172,7 +3165,9 @@ impl SceneRenderer {
                 overlay: &targets.overlay.texture,
                 lookup: &self.lookup.0,
             };
-            (ending.bright(&picture), ending.of(&picture))
+            let counts = self.temporal.as_ref().map(|t| &t.counts[turn]);
+            let present = ending.of(&picture, counts.unwrap_or(&self.nothing));
+            (ending.bright(&picture), present)
         });
         let (bright, present) = match &blurred {
             Some((bright, present)) => (bright, present),
@@ -3457,7 +3452,11 @@ impl SceneRenderer {
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
-                .map(|finished| ending.of(finished))
+                .enumerate()
+                .map(|(i, finished)| {
+                    let counts = self.temporal.as_ref().filter(|_| adds);
+                    ending.of(finished, counts.map_or(&self.nothing, |t| &t.counts[i]))
+                })
                 .collect(),
             // New textures read as zero, so an empty overlay is already on the GPU.
             overlay: Overlay {
@@ -3492,7 +3491,8 @@ struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    fn of(&self, finished: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// For a finished picture and how much of it has added up.
+    fn of(&self, finished: &wgpu::TextureView, counts: &wgpu::TextureView) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         let what = [
             self.globals.as_entire_binding(),
@@ -3503,6 +3503,7 @@ impl Ending<'_> {
             self.eyes.state.as_entire_binding(),
             TextureView(&self.eyes.around),
             TextureView(self.lookup),
+            TextureView(counts),
         ];
         let layout = &self.layouts.present;
         bind(&self.ctx.device, "present", layout, &what)

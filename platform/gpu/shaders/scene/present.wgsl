@@ -6,6 +6,7 @@
 @group(0) @binding(5) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
 @group(0) @binding(6) var around: texture_3d<f32>;          // from eyes_soften.wgsl
 @group(0) @binding(7) var table: texture_3d<f32>;           // a colour for each colour, or a single texel
+@group(0) @binding(8) var counts: texture_2d<f32>;          // from upscale.wgsl
 
 // Khronos PBR Neutral, as in domains/render/render/shaders/pbr.wgsl. Base colours survive it.
 fn neutral(light: vec3<f32>) -> vec3<f32> {
@@ -97,27 +98,24 @@ fn decode(c: vec3<f32>) -> vec3<f32> {
 const CRISPER: f32 = 0.2;
 const CRISPEST: f32 = 0.32;
 
-fn told(p: vec2<i32>) -> vec4<f32> {
+fn told(p: vec2<i32>) -> vec3<f32> {
     let limit = vec2<i32>(textureDimensions(scene)) - 1;
-    let c = textureLoad(scene, clamp(p, vec2<i32>(0), limit), 0);
-    return vec4<f32>(compressed(c.rgb * exposure()), c.a);
+    return compressed(textureLoad(scene, clamp(p, vec2<i32>(0), limit), 0).rgb * exposure());
 }
 
 // Pictures that have added up are a little soft, as each is read between the pixels of the last one. This
 // takes away some of the four around, but never so much that a pixel would leave what a screen can show, as
 // the documentation of AMD's RCAS describes it. It comes last, so nothing of it adds up.
 fn crisp(p: vec2<i32>) -> vec3<f32> {
-    let own = told(p);
-    let c = own.rgb;
-    let a = told(p + vec2<i32>(-1, 0)).rgb;
-    let b = told(p + vec2<i32>(1, 0)).rgb;
-    let d = told(p + vec2<i32>(0, -1)).rgb;
-    let e = told(p + vec2<i32>(0, 1)).rgb;
+    let c = told(p);
+    let a = told(p + vec2<i32>(-1, 0));
+    let b = told(p + vec2<i32>(1, 0));
+    let d = told(p + vec2<i32>(0, -1));
+    let e = told(p + vec2<i32>(0, 1));
     let low = min(min(min(a, b), min(d, e)), c);
     let high = max(max(max(a, b), max(d, e)), c);
     let room = max(-low / (4.0 * high + 1e-4), (1.0 - high) / (4.0 * low - 4.0001));
-    // From upscale.wgsl: how much there is of what adds up at most.
-    let most = mix(CRISPEST, CRISPER, smoothstep(0.25, 0.7, own.a));
+    let most = mix(CRISPEST, CRISPER, smoothstep(0.25, 0.7, textureLoad(counts, p, 0).r));
     let share = most * clamp(max(room.r, max(room.g, room.b)), -0.1875, 0.0);
     return expanded((c + (a + b + d + e) * share) / (1.0 + 4.0 * share)) / exposure();
 }
