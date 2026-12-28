@@ -7,9 +7,9 @@ pub(super) const MAP_SIZE: u32 = 2048;
 pub(super) const CASCADES: usize = 3;
 /// Where each cascade ends, as a share of the shadow distance.
 const ENDS: [f32; CASCADES] = [0.10, 0.32, 1.0];
-/// What stands still is kept in all but the first. They are this much larger than they have to be, and
-/// move in steps of the same size, so most frames find all of it there.
-const SLACK: [f32; CASCADES] = [0.0, 0.0625, 0.125];
+/// What stands still is kept in them. They are this much larger than they have to be, and move in steps
+/// of the same size, so most frames find all of it there.
+const SLACK: [f32; CASCADES] = [0.03, 0.0625, 0.125];
 
 /// Camera values the renderer works with.
 #[derive(Clone, Copy, Debug)]

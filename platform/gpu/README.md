@@ -419,13 +419,16 @@ Three maps of 2,048 texels hold the shadows of the sun: up to a tenth, a third a
 (`src/scene/keep.rs`), as in the cached shadow maps of Unreal and of Unity's HDRP. The world, ground, plants and
 models with `Placed::still` count as still.
 
-- The middle map without what moves is kept in a texture of its own. Each frame puts it together again only
+- The middle map without what moves is kept in a texture of its own, as is the nearest. Each frame puts it together again only
   where something moved in this frame or the last one, and draws what moves on top.
 - When the eye moves on, what a map holds moves along by whole texels, and only the strips that come in are
   drawn. When something comes, goes or moves that stood still, only the places around it are.
 - Plants sway, so an eighth of the middle map is drawn again in each frame. At its distance the wind moves them
   by less than a texel in eight frames. The far map shows them at rest.
-- The nearest map is drawn anew in every frame.
+- The nearest map is kept in the same way where still models of 50,000 triangles or more are in it. With fewer it
+  takes less time to draw all of it. Plants near the eye are drawn in each frame, as one sees them sway. Still
+  models are drawn with more detail from close by, so while the eye moves on, a sixteenth of the map is drawn again
+  in each frame.
 - Without light of the sun, as when it is off or below the horizon, there are no maps at all. Those that are kept
   stay for when it comes back. In [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at night they
   took 5.1 of 39.2 ms.
@@ -439,6 +442,12 @@ differed by up to 7 %:
 |---|---|---|
 | Foundry at night | 0.95 to 1.0 ms | 0.17 ms |
 | Wood | 1.8 to 1.9 ms | 0.29 ms |
+
+| Nearest map | Drawn anew | Kept |
+|---|---|---|
+| Bistro by day, standing | 4.1 ms | below 0.05 ms |
+| Bistro by day, walking and looking around | 2.8 ms | 0.5 ms |
+| Foundry by day, standing | 1.1 ms | 0.7 ms |
 
 `tests/scene/kept.rs` walks through a yard where models come, go and move, and compares pictures with those of a
 renderer that has just started: at most 0.05 % of their pixels may differ.

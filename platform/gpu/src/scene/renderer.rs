@@ -17,7 +17,7 @@ use super::graphs::{GraphId, GraphPicture, GraphState};
 use super::grass::{self, Grass, Meadow};
 use super::ground::{Ground, GroundBatch, GroundId, Grounds, Region};
 use super::hiding::{self, Far, Hiding};
-use super::keep::{Fresh, Kept, PackedShift, Rect, Shift, Still, around, gathered, named};
+use super::keep::{Again, Fresh, Kept, PackedShift, Rect, Shift, Still, around, gathered, named};
 use super::lamps::{
     self, Cells, LAMP_LAYERS, LampShadows, MAX_TILES, PackedLight, PackedTile, Shading,
 };
@@ -221,11 +221,27 @@ struct Caster {
     eye: Vec4,
 }
 
-/// What to do with a shadow map that keeps what stands still.
+/// How many triangles of still models there are at least where the nearest shadow map keeps them. To put
+/// it together again takes as long as to draw about so many.
+const KEPT_NEAR: u64 = 50_000;
+
+/// What to do with a shadow map of the sun, one that keeps what stands still or one that keeps nothing.
 struct Moved {
+    keeps: bool,
     shift: Option<Shift>,
     /// Where still things are drawn again, and which.
     fresh: Vec<(Rect, Casters)>,
+    /// Where it is put together again from what stands still and what does not.
+    mixed: Vec<Rect>,
+    /// What does not stand still, or all of it where nothing is kept.
+    movers: Casters,
+}
+
+impl Moved {
+    /// Whether anything is drawn into it.
+    fn changes(&self) -> bool {
+        !self.keeps || self.shift.is_some() || !self.fresh.is_empty() || !self.mixed.is_empty()
+    }
 }
 
 /// What casts a shadow in one shadow map.
@@ -647,13 +663,14 @@ pub struct SceneRenderer {
     hiding: Hiding,
     soups: Stream,
     sprites: Stream,
-    /// What the middle and the far shadow map of the sun hold of still things.
-    kept: [Kept; 2],
-    /// The middle one without what moves, and room to move one of them on. They change places.
-    still_layers: [wgpu::TextureView; 2],
-    /// Where things moved over the middle one in the last frame.
-    crossed: Vec<Rect>,
-    shifts: [wgpu::Buffer; 3],
+    /// What the shadow maps of the sun hold of still things.
+    kept: [Kept; CASCADES],
+    /// The first two without what moves, and room to move one of the maps on. They change places.
+    still_layers: [wgpu::TextureView; CASCADES],
+    /// Where things moved over the first two in the last frame.
+    crossed: [Vec<Rect>; CASCADES - 1],
+    /// None, and that of each map.
+    shifts: [wgpu::Buffer; CASCADES + 1],
     timer: Option<Timer>,
     governor: Governor,
     rest: Rest,
@@ -724,13 +741,13 @@ impl SceneRenderer {
                 })
             })
             .collect();
-        let still_layers = ["still shadows", "still shadows, moved"].map(|label| {
+        let still_layers = std::array::from_fn(|_| {
             let size = extent(MAP_SIZE, MAP_SIZE, 1);
             let usage =
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
             let still = device.create_texture(&wgpu::TextureDescriptor {
                 usage,
-                ..texture(label, size, SHADOW, 1)
+                ..texture("still shadows", size, SHADOW, 1)
             });
             still.create_view(&Default::default())
         });
@@ -854,7 +871,7 @@ impl SceneRenderer {
             sprites: Stream::new("sprites"),
             kept: Default::default(),
             still_layers,
-            crossed: Vec::new(),
+            crossed: Default::default(),
             shifts,
             timer: Timer::new(&ctx),
             governor: Governor::default(),
@@ -1600,9 +1617,15 @@ impl SceneRenderer {
         };
 
         let still_grounds = self.grounds.revisions(frame.grounds);
-        let mut fresh = [Fresh::default(), Fresh::default()];
+        let mut fresh: [Fresh; CASCADES] = Default::default();
         // The first maps can show what moves, and the last one has nothing else.
-        let [middle, far] = [1, CASCADES - 1];
+        let far = CASCADES - 1;
+        // What is kept of the nearest map has to be put together with the rest in each frame that
+        // shows plants, or in which the eye moves. That has to be worth it.
+        let near = solids.iter().filter(|d| d.still);
+        let near = near.filter(|d| maps[0].holds(d.center, d.radius));
+        let near = near.map(Drawn::triangles).sum::<u64>();
+        let keeps = [!view.parallel && near >= KEPT_NEAR, true, true];
         if sunlit {
             let mut still = Still {
                 models: named(frame.models, &solids),
@@ -1613,15 +1636,29 @@ impl SceneRenderer {
                 // What is kept is rounded each time that it moves along with the eye.
                 self.kept.iter_mut().for_each(Kept::forget);
             }
-            for (i, map) in [middle, far].into_iter().enumerate() {
-                let (names, places) = plants::names(frame.stands, &maps[map], map == far);
+            for map in 0..CASCADES {
+                if !keeps[map] {
+                    self.kept[map].forget();
+                    continue;
+                }
+                let (names, places) = if map == 0 {
+                    // They sway before one's eyes.
+                    Default::default()
+                } else {
+                    plants::names(frame.stands, &maps[map], map == far)
+                };
                 still.plants = names;
-                fresh[i] = self.kept[i].plan(
+                let turns = match map {
+                    0 => Again::Near(frame.camera.eye),
+                    _ if map == far => Again::Nothing,
+                    _ => Again::Plants,
+                };
+                fresh[map] = self.kept[map].plan(
                     (maps[map], map_size),
                     &still,
                     || around(frame.models, &solids),
                     places,
-                    (frame.time, map != far),
+                    (frame.time, turns),
                 );
             }
         }
@@ -1629,16 +1666,18 @@ impl SceneRenderer {
             planes: view.planes(),
             still: None,
         }];
-        // The nearest map, what moves in the middle one, and the parts of that with still things.
+        // What moves in the first maps, and the parts of those with still things.
         if sunlit {
-            views.extend([(0, None), (middle, Some(false))].map(|(i, still)| Sought {
-                planes: maps[i].planes(),
-                still,
+            views.extend((0..far).map(|map| Sought {
+                planes: maps[map].planes(),
+                still: keeps[map].then_some(false),
             }));
-            views.extend(fresh[0].places.iter().map(|place| Sought {
-                planes: maps[middle].part(*place, map_size).planes(),
-                still: Some(true),
-            }));
+            for (map, fresh) in maps[..far].iter().zip(&fresh) {
+                views.extend(fresh.places.iter().map(|place| Sought {
+                    planes: map.part(*place, map_size).planes(),
+                    still: Some(true),
+                }));
+            }
         }
         let seen = solids.iter().filter(|d| view.sees(d.center, d.radius));
         let hides = self.quality.hiding
@@ -1908,54 +1947,64 @@ impl SceneRenderer {
                 ground: Grounds::batch(&spreads, ground, &mut pieces),
             }
         };
-        let mut near_draws = Casters::default();
-        let mut movers = Casters::default();
         let mut moved = Vec::new();
-        // Where the middle map is put together again from what stands still and what does not.
-        let mut mixed = Vec::new();
         if sunlit {
             let models = &mut self.models;
-            let plants = planted.near;
-            near_draws = casters(models, &maps[0], None, Some(1), plants, &mut rows);
-            let map = &maps[middle];
-            movers = casters(models, map, Some(false), Some(2), Vec::new(), &mut rows);
-            for ((i, map), fresh) in [middle, far].into_iter().enumerate().zip(fresh) {
+            let mut swaying = Some(planted.near);
+            let mut parts = CASCADES..;
+            for (map, fresh) in fresh.into_iter().enumerate() {
                 let whole = &maps[map];
                 let mut places = Vec::new();
-                for (at, place) in fresh.places.into_iter().enumerate() {
+                for place in fresh.places {
                     let part = whole.part(place, map_size);
+                    let within = (sun, &part);
                     let (plants, list) = if map == far {
                         let within = (sun, &part, whole.reaches());
                         // What is far away is never in a list.
                         (shapes.far(frame.stands, &sight, within, &mut rows), None)
+                    } else if map == 0 {
+                        (Vec::new(), parts.next())
                     } else {
-                        let within = (sun, &part);
                         let plants =
                             shapes.middle(frame.stands, (&view, &sight), within, &mut rows);
-                        (plants, Some(3 + at))
+                        (plants, parts.next())
                     };
                     let all = casters(models, &part, Some(true), list, plants, &mut rows);
                     places.push((place, all));
                 }
-                if i == 0 {
+                let mut mixed = Vec::new();
+                let mut movers = Casters::default();
+                if map != far {
+                    let plants = swaying.take().unwrap_or_default();
+                    let everywhere = fresh.shift.is_some() || !plants.is_empty();
+                    let still = keeps[map].then_some(false);
+                    movers = casters(models, whole, still, Some(1 + map), plants, &mut rows);
                     let balls = moving.iter().filter(casts).map(sphere);
                     let balls = balls.chain(solids.iter().filter(|d| !d.still).map(ball));
                     let now = balls.filter_map(|(c, r)| whole.texels(c, r, map_size));
                     let now = gathered(&now.collect::<Vec<_>>(), map_size);
                     mixed.extend(places.iter().map(|(place, _)| *place));
                     mixed.extend(&now);
-                    mixed.append(&mut self.crossed);
-                    mixed = if fresh.shift.is_some() {
+                    mixed.append(&mut self.crossed[map]);
+                    mixed = if everywhere {
                         vec![Rect::all(map_size)]
                     } else {
                         // The map may have been larger in the last frame.
                         gathered(&mixed, map_size)
                     };
-                    self.crossed = now;
+                    self.crossed[map] = if everywhere && map == 0 {
+                        // Plants may be gone in the next one.
+                        vec![Rect::all(map_size)]
+                    } else {
+                        now
+                    };
                 }
                 moved.push(Moved {
+                    keeps: keeps[map],
                     shift: fresh.shift,
                     fresh: places,
+                    mixed,
+                    movers,
                 });
             }
         }
@@ -2033,10 +2082,10 @@ impl SceneRenderer {
             near,
             &mut rows,
         );
-        let all_kept = moved
-            .iter()
-            .flat_map(|m| m.fresh.iter().map(|(_, all)| all));
-        let sunny = all_kept.chain([&near_draws, &movers]);
+        let sunny = moved.iter().flat_map(|m| {
+            let kept = m.fresh.iter().map(|(_, all)| all);
+            kept.chain([&m.movers])
+        });
         for casters in sunny.chain(&tile_draws) {
             let (list, shadows) = (&shapes.list, &casters.plants);
             self.models.need(gpu, Stage::Shadow, list, shadows);
@@ -2439,22 +2488,23 @@ impl SceneRenderer {
             draw_plants(pass, Stage::Shadow, &casters.plants);
             draw_ground(pass, Stage::Shadow, &casters.ground);
         };
-        let shadow_pass = |encoder: &mut wgpu::CommandEncoder, to, clear, part| {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("shadow"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(depth_target(to, clear, true)),
-                    timestamp_writes: stamps.pass(part),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime();
-            let side = map_size as f32;
-            pass.set_viewport(0.0, 0.0, side, side, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, map_size, map_size);
-            pass
-        };
+        let shadow_pass =
+            |encoder: &mut wgpu::CommandEncoder, to: &wgpu::TextureView, clear, part| {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("shadow"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(depth_target(to, clear, true)),
+                        timestamp_writes: stamps.pass(part),
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    })
+                    .forget_lifetime();
+                let side = map_size as f32;
+                pass.set_viewport(0.0, 0.0, side, side, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, map_size, map_size);
+                pass
+            };
         let only = |pass: &mut wgpu::RenderPass, Rect([left, top, right, bottom]): Rect| {
             pass.set_scissor_rect(left, top, right - left, bottom - top);
         };
@@ -2463,13 +2513,19 @@ impl SceneRenderer {
             let entries = [shift, wgpu::BindingResource::TextureView(before)];
             bind(&ctx.device, "kept shadows", &self.layouts.kept, &entries)
         };
-        // The far map first: it borrows the room in which the middle one moves on.
-        for (i, moved) in moved.iter().enumerate().rev() {
-            let map = [middle, far][i];
+        // The far map first: it borrows the room in which the others move on.
+        let mut still_layers = self.still_layers.clone();
+        for (map, moved) in moved.iter().enumerate().rev() {
             let part = parts[map];
             let live = &self.shadow_layers[map];
-            let [still, room] = &self.still_layers;
-            let held = if map == far { live } else { still };
+            if !moved.keeps {
+                let mut pass = shadow_pass(&mut encoder, live, Some(1.0), part);
+                pass.set_bind_group(0, &self.casters[map].1, &[]);
+                draw_casters(&mut pass, &moved.movers);
+                continue;
+            }
+            let room = &still_layers[far];
+            let held = if map == far { live } else { &still_layers[map] };
             let to = if moved.shift.is_some() { room } else { held };
             if moved.shift.is_some() || !moved.fresh.is_empty() {
                 let whole = |(place, _): &(Rect, Casters)| *place == Rect::all(map_size);
@@ -2478,7 +2534,7 @@ impl SceneRenderer {
                 let mut pass = shadow_pass(&mut encoder, to, clear, part);
                 if moved.shift.is_some() && !whole {
                     pass.set_pipeline(&p.keep);
-                    pass.set_bind_group(0, &from(1 + i, held), &[]);
+                    pass.set_bind_group(0, &from(1 + map, held), &[]);
                     pass.draw(0..3, 0..1);
                 }
                 pass.set_bind_group(0, &self.casters[map].1, &[]);
@@ -2498,24 +2554,23 @@ impl SceneRenderer {
                     pass.set_bind_group(0, &from(0, room), &[]);
                     pass.draw(0..3, 0..1);
                 }
-            } else if !mixed.is_empty() {
+                continue;
+            }
+            if !moved.mixed.is_empty() {
                 let mut pass = shadow_pass(&mut encoder, live, None, part);
                 pass.set_pipeline(&p.keep);
                 pass.set_bind_group(0, &from(0, to), &[]);
-                for place in &mixed {
+                for place in &moved.mixed {
                     only(&mut pass, *place);
                     pass.draw(0..3, 0..1);
                 }
                 only(&mut pass, Rect::all(map_size));
                 pass.set_bind_group(0, &self.casters[map].1, &[]);
-                draw_casters(&mut pass, &movers);
+                draw_casters(&mut pass, &moved.movers);
             }
-        }
-        if sunlit {
-            let to = &self.shadow_layers[0];
-            let mut pass = shadow_pass(&mut encoder, to, Some(1.0), parts[0]);
-            pass.set_bind_group(0, &self.casters[0].1, &[]);
-            draw_casters(&mut pass, &near_draws);
+            if moved.shift.is_some() {
+                still_layers.swap(map, far);
+            }
         }
 
         let shades = lit && globals.finish[1] > 0.0;
@@ -2989,9 +3044,7 @@ impl SceneRenderer {
         if let Some(timer) = &mut self.timer {
             timer.submitted();
         }
-        if moved.first().is_some_and(|middle| middle.shift.is_some()) {
-            self.still_layers.swap(0, 1);
-        }
+        self.still_layers = still_layers;
         self.models.submitted();
         self.hiding.submitted();
         if let (Some(temporal), Some(turns)) = (&mut self.temporal, &targets.turns) {
@@ -3008,10 +3061,7 @@ impl SceneRenderer {
         let model_triangles = model_triangles.sum::<u64>();
         let left_out = if hides { self.hiding.left_out } else { 0 };
         let model_triangles = model_triangles.saturating_sub(left_out) + self.models.chosen();
-        let drawn_to = moved.iter().zip([!mixed.is_empty(), false]);
-        let drawn_to =
-            drawn_to.filter(|(m, mixed)| *mixed || m.shift.is_some() || !m.fresh.is_empty());
-        let drawn_to = drawn_to.count();
+        let drawn_to = moved.iter().filter(|m| m.changes()).count();
         let plants = planted.lit.iter();
         let plant_triangles = plants.map(|b| Models::triangles(&shapes.list, b));
         self.stats = SceneStats {
@@ -3024,7 +3074,7 @@ impl SceneRenderer {
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
             left_out: rule.left_out,
-            sun_maps: u32::from(sunlit) + drawn_to as u32,
+            sun_maps: drawn_to as u32,
             loads: self.stats.loads,
             compiling,
             decals: listed[2] as u32,
