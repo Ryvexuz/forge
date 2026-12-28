@@ -76,6 +76,8 @@ macro_rules! impl_quat {
                 .normalize()
             }
 
+            /// The angles that [`Self::from_euler_xyz`] makes this turn from. A quarter turn around Y brings the
+            /// axis of X onto that of Z, and only their sum or difference is left: all of it is around X then.
             pub fn to_euler_xyz(self) -> ($scalar, $scalar, $scalar) {
                 let q = self.normalize();
                 let sinr_cosp = 2.0 * (q.w * q.x + q.y * q.z);
@@ -83,17 +85,35 @@ macro_rules! impl_quat {
                 let rx = sinr_cosp.atan2(cosr_cosp);
 
                 let sinp = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0);
-                let ry = if sinp.abs() >= 1.0 {
-                    sinp.signum() * $pi_half
-                } else {
-                    sinp.asin()
-                };
+                if 1.0 - sinp.abs() <= 4.0 * <$scalar>::EPSILON {
+                    let half = q.x.atan2(q.w);
+                    let around = if half > $pi_half {
+                        half - 2.0 * $pi_half
+                    } else if half <= -$pi_half {
+                        half + 2.0 * $pi_half
+                    } else {
+                        half
+                    };
+                    return (2.0 * around, sinp.signum() * $pi_half, 0.0);
+                }
+                let ry = sinp.asin();
 
                 let siny_cosp = 2.0 * (q.w * q.z + q.x * q.y);
                 let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
                 let rz = siny_cosp.atan2(cosy_cosp);
 
                 (rx, ry, rz)
+            }
+
+            /// Of the two ways to say a turn in angles around X, Y and Z the one with less turning. What stands upright
+            /// and faces backwards is turned around Y alone, where [`Self::to_euler_xyz`] turns it over twice.
+            pub fn to_least_euler_xyz(self) -> ($scalar, $scalar, $scalar) {
+                let half = 2.0 * $pi_half;
+                let one = self.to_euler_xyz();
+                let around = |angle: $scalar| if angle > 0.0 { angle - half } else { angle + half };
+                let other = (around(one.0), half.copysign(one.1) - one.1, around(one.2));
+                let much = |(x, y, z): ($scalar, $scalar, $scalar)| x.abs() + y.abs() + z.abs();
+                if much(other) < much(one) - 1e-6 { other } else { one }
             }
 
             pub fn from_mat3(m: $mat3) -> Self {

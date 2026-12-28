@@ -15,6 +15,7 @@ use reflect::command::{Call, Loose, write};
 use reflect::desc::{FieldDesc, Kind, TypeDesc};
 
 use super::fields::{Fields, compare};
+use super::ground::become_of;
 use super::{Paths, degrees, numbers, parts, world};
 use crate::level_edit::{EditError, LevelEditor};
 
@@ -298,8 +299,16 @@ impl Work<'_> {
         for plant in &new.plants {
             let before = old.plants.iter().find(|other| other.name == plant.name);
             let usual = Plant::blades(plant.name.clone());
-            let pair = (before.unwrap_or(&usual), plant);
-            let mut change = different(pair, level, &kind, world::plant);
+            let from = before.unwrap_or(&usual);
+            let mut change = different((from, plant), level, &kind, world::plant);
+            // With its model it gets the values that suit models, and what differs from those has to be told.
+            if from.model.is_none()
+                && let Some(model) = change.remove("model")
+            {
+                let from = become_of(from, plant.model.clone());
+                change = different((&from, plant), level, &kind, world::plant);
+                change.insert("model".into(), model);
+            }
             let name = plant.name.as_str().into();
             if before.is_none() {
                 change.insert("name".into(), name);

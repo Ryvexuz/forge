@@ -8,8 +8,8 @@ use foundation::quat::Quat;
 use game_editor::commands::making::calls_between;
 use game_editor::commands::{Step, call, level_commands};
 use game_editor::session::Session;
-use live_link::level_document::{Content, LevelDocument};
-use reflect::command::Loose;
+use live_link::level_document::{Content, LevelDocument, Plant};
+use reflect::command::{Call, Loose};
 
 fn forge() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -118,6 +118,40 @@ fn a_script_builds_night_watch_again_with_its_ground() {
 fn a_script_builds_the_skid_yard_and_the_key_and_the_door_again() {
     built_again("domains/game/game-runtime/examples/skid_yard");
     built_again("platform/game-script/examples/key_and_door");
+}
+
+/// Models have other usual values than blades of grass, and may still have those of grass.
+#[test]
+fn plants_with_a_model_keep_what_is_usual_for_grass() {
+    let file = forge().join("domains/game/game-runtime/examples/night_watch/levels/yard.bslevel");
+    let with = |plants: Vec<Plant>| {
+        let mut level = LevelDocument::load_from_path(&file).unwrap();
+        level.terrain.as_mut().unwrap().plants = plants;
+        level
+    };
+    let grass = Plant::blades("Things");
+    let things = Plant {
+        model: Some("pebbles".into()),
+        ..grass.clone()
+    };
+    let wanted = with(vec![things]);
+    for before in [with(Vec::new()), with(vec![grass])] {
+        let making = calls_between(&before, &wanted).unwrap();
+        assert_eq!(making.calls.len(), 1, "{:?}", making.calls);
+        let to = file.with_file_name("again.bslevel");
+        let mut session = Session::create(&to, before).unwrap();
+        let Call { name, inputs } = &making.calls[0];
+        call(
+            &level_commands(),
+            &mut session,
+            name,
+            inputs,
+            Step::default(),
+        )
+        .unwrap();
+        let ground = |level: &LevelDocument| level.terrain.clone().unwrap().plants;
+        assert_eq!(ground(session.editor.level()), ground(&wanted));
+    }
 }
 
 /// Everything that can be different about objects, as a step that no command made.
