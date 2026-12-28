@@ -6,6 +6,7 @@
 use crate::character::Character;
 use crate::cover::{Covers, Touches};
 use crate::joint::Joint;
+use crate::narrow::Snug;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
 use crate::vehicle::Vehicle;
@@ -176,6 +177,7 @@ impl World {
         let mut rapier = PhysicsWorld {
             bodies: RigidBodySet::with_capacity(config.room),
             colliders: ColliderSet::with_capacity(config.room),
+            narrow_phase: NarrowPhase::with_query_dispatcher(Snug),
             ..PhysicsWorld::new()
         };
         rapier.gravity = vector(config.gravity);
@@ -1069,6 +1071,10 @@ impl World {
     /// can come out. A compound that is not swept also has the middle of every
     /// part kept from crossing anything fixed.
     fn hold_back(&mut self) {
+        // Nothing awake has crossed anything.
+        if self.rapier.islands.active_bodies().next().is_none() {
+            return;
+        }
         let surfaces: Vec<&Collider> = self
             .rapier
             .colliders
