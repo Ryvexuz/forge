@@ -7,6 +7,9 @@
 
 const OUTLOOK_CELLS = vec3<i32>(4, 2, 4);
 const OUTLOOK_SIDE: f32 = 96.0;
+// Metres from which on more and more of what they show is the sky, which is where rays end. Hills may be right before
+// it.
+const OUTLOOK_SKY: vec2<f32> = vec2<f32>(365.0, 395.0);
 
 // How much of what a surface mirrors comes from outlooks where they know it.
 fn by_outlook(roughness: f32, once: f32) -> f32 {
@@ -29,8 +32,13 @@ fn outlook_at(slot: i32, way: vec3<f32>, level: f32) -> vec4<f32> {
     return textureSampleLevel(outlook_cubes, clamped, way, slot, level);
 }
 
+struct Along {
+    seen: vec4<f32>,
+    away: f32,          // metres along the ray to what is there
+};
+
 // What one of them shows along a ray that starts elsewhere, `gap` from it, and in w how sure that is.
-fn outlook_along(slot: i32, gap: vec3<f32>, dir: vec3<f32>, roughness: f32) -> vec4<f32> {
+fn outlook_along(slot: i32, gap: vec3<f32>, dir: vec3<f32>, roughness: f32) -> Along {
     let along = dot(gap, dir);
     let rest = along * along - dot(gap, gap);
     var away = outlook_at(slot, dir, OUTLOOK_WAY).w;
@@ -67,11 +75,12 @@ fn outlook_along(slot: i32, gap: vec3<f32>, dir: vec3<f32>, roughness: f32) -> v
     let found = outlook_at(slot, end, log2(max(wide * OUTLOOK_SIDE / 1.5708, 1.0)));
     let off = abs(away - far) / (0.1 * far + 0.1);
     var sure = 1.0 / (1.0 + off * off);
-    var sky = smoothstep(250.0, 380.0, found.w);
+    var sky = smoothstep(OUTLOOK_SKY.x, OUTLOOK_SKY.y, found.w);
     if (sure < 0.5) {
         // The ray goes behind something. Where the sky is all that can be seen beyond that, it is most likely what the
         // ray meets.
-        let beyond = smoothstep(250.0, 380.0, outlook_at(slot, dir, OUTLOOK_WAY).w) * (1.0 - 2.0 * sure);
+        let open = smoothstep(OUTLOOK_SKY.x, OUTLOOK_SKY.y, outlook_at(slot, dir, OUTLOOK_WAY).w);
+        let beyond = open * (1.0 - 2.0 * sure);
         sky = mix(sky, 1.0, beyond);
         sure = mix(sure, 0.5, beyond);
     }
@@ -79,7 +88,7 @@ fn outlook_along(slot: i32, gap: vec3<f32>, dir: vec3<f32>, roughness: f32) -> v
     if (sky > 0.0) {
         light = mix(light, reflected(dir, roughness, 1.0), sky);
     }
-    return vec4<f32>(light, sure);
+    return Along(vec4<f32>(light, sure), t);
 }
 
 struct Outlook {
@@ -90,11 +99,20 @@ struct Outlook {
 
 // What outlooks know of the way along `dir`, and in w how much of it they do.
 fn outlooked(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32) -> vec4<f32> {
+    return outlooked_far(pos, face, dir, roughness, false).seen;
+}
+
+// With `beyond`, places outside of the grids ask the outermost, which know what is far away from there as well.
+fn outlooked_far(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, beyond: bool) -> Along {
     var sum = vec4<f32>(0.0);
+    var way = 0.0;
     for (var grid = 0; grid < 2; grid = grid + 1) {
         let spacing = g.outlooks[grid].w;
         let lowest = vec3<i32>(g.outlooks[grid].xyz);
-        let at = pos / spacing - g.outlooks[grid].xyz - 0.5;
+        var at = pos / spacing - g.outlooks[grid].xyz - 0.5;
+        if (beyond && grid == 1) {
+            at = clamp(at, vec3<f32>(0.0), vec3<f32>(OUTLOOK_CELLS - 1));
+        }
         // Half a cell further than the outermost, as a floor is often right there.
         let border = min(at + 1.0, vec3<f32>(OUTLOOK_CELLS) - at);
         let inside = clamp(2.0 * min(border.x, min(border.y, border.z)), 0.0, 1.0);
@@ -141,19 +159,20 @@ fn outlooked(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32) ->
         let one = first.weight - third + 1e-5;
         let other = second.weight - third;
         var found = outlook_along(first.slot, first.gap, dir, roughness);
-        var total = one * (found.w + 0.02);
-        var light = found.rgb * total;
+        var total = one * (found.seen.w + 0.02);
+        var light = vec4<f32>(found.seen.rgb, found.away) * total;
         if (other > 0.02 * one) {
             found = outlook_along(second.slot, second.gap, dir, roughness);
-            let share = other * (found.w + 0.02);
-            light = light + found.rgb * share;
+            let share = other * (found.seen.w + 0.02);
+            light = light + vec4<f32>(found.seen.rgb, found.away) * share;
             total = total + share;
         }
         let share = (1.0 - sum.w) * inside * smoothstep(0.0, 0.02, first.weight);
-        sum = sum + vec4<f32>(light / total, 1.0) * share;
+        sum = sum + vec4<f32>(light.rgb / total, 1.0) * share;
+        way = way + light.w / total * share;
         if (sum.w > 0.98) {
             break;
         }
     }
-    return sum;
+    return Along(sum, way / max(sum.w, 1e-4));
 }
