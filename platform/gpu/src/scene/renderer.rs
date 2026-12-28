@@ -1900,8 +1900,8 @@ impl SceneRenderer {
         if !self.quality.soft_shadows {
             lacks |= without::SOFT_EDGES;
         }
-        let listed = if wire {
-            [0.0; 4]
+        let (listed, smooth_decals) = if wire {
+            ([0.0; 4], false)
         } else {
             let into = [&self.lights[1], &self.decal_rows];
             let lists = (frame.decals, frame.tracks);
@@ -2800,12 +2800,18 @@ impl SceneRenderer {
         if let Some(all) = targets.glances.as_ref().filter(|_| glances) {
             {
                 let mut pass = all.draw(enc, stamps);
+                if smooth_decals {
+                    self.bounce.draw_smooth_decals(&mut pass, &targets.glancing);
+                }
                 pass.set_bind_group(0, &targets.glancing, &[]);
                 pass.set_bind_group(1, &loaded.bindings, &[]);
                 draw_models(&mut pass, Stage::Glance, &smooth_models);
             }
-            self.bounce
-                .glance(&ctx, enc, &targets.glancing, all, stamps);
+            // Nothing else looks at what the last picture has left there.
+            if smooth_decals || !smooth_models.is_empty() {
+                self.bounce
+                    .glance(&ctx, enc, &targets.glancing, all, stamps);
+            }
         }
 
         let blades = grass.iter().map(|patch| patch.count).sum();

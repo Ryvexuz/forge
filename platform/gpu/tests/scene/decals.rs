@@ -18,7 +18,7 @@ fn picture(width: u32, height: u32, texel: impl Fn(u32, u32) -> [u8; 4]) -> Pict
 }
 
 /// A picture of one colour that covers everything.
-fn white(scene: &mut SceneCapture) -> DecalPictureId {
+pub(super) fn white(scene: &mut SceneCapture) -> DecalPictureId {
     let white = picture(4, 4, |_, _| [255; 4]);
     add(
         scene,

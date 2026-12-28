@@ -67,6 +67,8 @@ mod plants;
 mod shutter;
 #[path = "scene/sky.rs"]
 mod sky;
+#[path = "scene/soft_mirrors.rs"]
+mod soft_mirrors;
 #[path = "scene/started.rs"]
 mod started;
 #[path = "scene/temporal.rs"]

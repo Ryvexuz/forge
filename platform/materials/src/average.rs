@@ -71,6 +71,7 @@ pub(crate) struct Steps {
     color: Option<Source>,
     alpha: Option<Source>,
     glow: Option<Source>,
+    roughness: Option<Source>,
     cut: f32,
 }
 
@@ -341,10 +342,13 @@ pub(crate) fn steps(
         Blend::Cut => result("alpha", 1),
         Blend::Solid | Blend::Blended | Blend::Own => None,
     };
+    // Last, so that the others get the same chances with it and without.
+    let roughness = result("roughness", 1);
     Steps {
         color,
         glow,
         alpha,
+        roughness,
         cut: def.cut,
         all: order.all,
     }
@@ -455,6 +459,52 @@ impl Compiled {
     /// material of the model looks like.
     pub fn average(&self, rows: &[Four], pictures: &[Four], own: &Average) -> Average {
         let steps = &self.steps;
+        let (mut color, mut glow, mut there) = ([0.0; 3], [0.0; 3], 0.0);
+        self.at_places(rows, pictures, (own, 0.5), |read| {
+            let alpha = (steps.alpha.as_ref()).map(|from| read(from, 1)[0]);
+            if alpha.is_some_and(|alpha| alpha < steps.cut) {
+                return;
+            }
+            there += 1.0;
+            let usual = [0.8, 0.8, 0.8, 1.0];
+            let own = (steps.color.as_ref()).map_or(usual, |from| read(from, 3));
+            let shine = (steps.glow.as_ref()).map_or([0.0; 4], |from| read(from, 3));
+            for k in 0..3 {
+                // `max` takes away what is not a number.
+                color[k] += own[k].max(0.0).clamp(0.0, 1.0);
+                glow[k] += shine[k].max(0.0).clamp(0.0, 65408.0);
+            }
+        });
+        let share = over(there);
+        Average {
+            color: color.map(|v| v * share),
+            glow: glow.map(|v| v * share),
+            there: there / PLACES as f32,
+        }
+    }
+
+    /// How rough it is where it is smoothest, but pictures count as their averages. `own` is how rough the material of
+    /// the model is.
+    pub fn smoothest(&self, rows: &[Four], pictures: &[Four], own: f32) -> f32 {
+        let Some(from) = &self.steps.roughness else {
+            return 0.5;
+        };
+        let mut least = f32::MAX;
+        self.at_places(rows, pictures, (&Average::default(), own), |read| {
+            least = least.min(read(from, 1)[0]);
+        });
+        least.clamp(0.0, 1.0)
+    }
+
+    /// Works out all nodes at some places, and lets `see` read what they say at each.
+    fn at_places(
+        &self,
+        rows: &[Four],
+        pictures: &[Four],
+        (own, own_rough): (&Average, f32),
+        mut see: impl FnMut(&dyn Fn(&Source, usize) -> Four),
+    ) {
+        let steps = &self.steps;
         let all: Vec<(Does, &Step)> = (steps.all.iter())
             .map(|step| (does(step.word).unwrap_or(|i, _, _, _| i[0]), step))
             .collect();
@@ -477,7 +527,7 @@ impl Compiled {
                     "glow" => [own.glow[0], own.glow[1], own.glow[2], 1.0],
                     "normal" => at.normal,
                     "metallic" => [0.0; 4],
-                    "roughness" => [0.5; 4],
+                    "roughness" => [own_rough; 4],
                     _ => [1.0; 4],
                 },
                 Source::Uv => at.uv,
@@ -486,7 +536,6 @@ impl Compiled {
                 Source::Frame => [at.seconds * 12.0; 4],
             }
         };
-        let (mut color, mut glow, mut there) = ([0.0; 3], [0.0; 3], 0.0);
         for number in 0..PLACES {
             let at = At::new(number);
             let mut seed = at.chance;
@@ -501,25 +550,7 @@ impl Compiled {
                     does(&inputs, &at, step, &mut seed)
                 };
             }
-            let alpha = (steps.alpha.as_ref()).map(|from| read(from, 1, &at, &done)[0]);
-            if alpha.is_some_and(|alpha| alpha < steps.cut) {
-                continue;
-            }
-            there += 1.0;
-            let usual = [0.8, 0.8, 0.8, 1.0];
-            let own = (steps.color.as_ref()).map_or(usual, |from| read(from, 3, &at, &done));
-            let shine = (steps.glow.as_ref()).map_or([0.0; 4], |from| read(from, 3, &at, &done));
-            for k in 0..3 {
-                // `max` takes away what is not a number.
-                color[k] += own[k].max(0.0).clamp(0.0, 1.0);
-                glow[k] += shine[k].max(0.0).clamp(0.0, 65408.0);
-            }
-        }
-        let share = over(there);
-        Average {
-            color: color.map(|v| v * share),
-            glow: glow.map(|v| v * share),
-            there: there / PLACES as f32,
+            see(&|from, want| read(from, want, &at, &done));
         }
     }
 }
@@ -595,6 +626,25 @@ mod tests {
             let apart = light(turned(turn)) - light(turned(0.0));
             assert!(apart.abs() < 1e-3, "{turn}: {apart}");
         }
+    }
+
+    #[test]
+    fn the_smoothest_part_is_known() {
+        let made = of(r#"
+            "parameters": [{"name": "dry", "type": "number", "value": 0.9}],
+            "nodes": [
+                {"id": 1, "kind": "checker"},
+                {"id": 2, "kind": "parameter", "set": {"name": "dry"}},
+                {"id": 3, "kind": "mix", "in": {"share": "1", "a": "2"}, "set": {"b": 0.1}}
+            ],
+            "output": {"in": {"roughness": "3"}}"#);
+        assert!((made.smoothest(&made.rows, &[], 0.5) - 0.1).abs() < 1e-3);
+        let own = of(r#"
+            "nodes": [{"id": 1, "kind": "own"}],
+            "output": {"in": {"roughness": "1.roughness"}}"#);
+        assert!((own.smoothest(&own.rows, &[], 0.2) - 0.2).abs() < 1e-3);
+        let plain = of(r#""nodes": [], "output": {"in": {}}"#);
+        assert!((plain.smoothest(&plain.rows, &[], 0.2) - 0.5).abs() < 1e-3);
     }
 
     #[test]

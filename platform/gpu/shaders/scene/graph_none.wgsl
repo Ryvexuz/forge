@@ -8,3 +8,7 @@ fn graph_surface(at: At) -> Graph {
 fn graph_offset(at: At) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
+
+fn graph_cut(own: f32) -> f32 {
+    return own;
+}

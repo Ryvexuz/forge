@@ -251,7 +251,7 @@ impl Shelved {
             glows: look.glows,
             blended: worn.map_or(look.blended && !through, |worn| worn.blended),
             through: through && worn.is_none(),
-            smooth: look.features & feature::SMOOTH != 0 && worn.is_none(),
+            smooth: worn.map_or(look.features, |worn| worn.key.features) & feature::SMOOTH != 0,
             fine: false,
             key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
             dress: worn.map(|worn| worn.place),

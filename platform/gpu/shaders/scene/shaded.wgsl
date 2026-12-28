@@ -73,7 +73,7 @@ fn shaded(b: Bare, pos: vec3<f32>, clip: vec4<f32>) -> vec3<f32> {
     let held = hold(s, b.face, roughness, table, 1.0 - plain, free);
     let color_held = pack_color(color, 0.0);
     let here = once_more(pos);
-    let shown = hold_shown(shown_in(here, b.face, lobe, s.view, roughness, once));
+    let shown = hold_shown(shown_on(clip, here, b.face, s.normal, lobe, s.view, roughness, once, false));
 
     let face = unpack_direction(held.ways.y);
     gaps.at = unpack2x16unorm(place_held);

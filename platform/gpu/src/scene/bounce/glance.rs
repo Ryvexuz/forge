@@ -1,10 +1,12 @@
 //! What smooth surfaces mirror of things that the picture does not show: a ray for each of their pixels, at half the
 //! size of the picture.
 //!
-//! A pass draws how those surfaces lie, see `fs_glance` in model.wgsl. For each of its pixels glance_ask.wgsl follows
+//! A pass draws how those surfaces lie, see `fs_glance` in model.wgsl. Where decals make other things smooth, such as
+//! puddles on the ground, glance_decals.wgsl finds them by the depth of the picture. For each of its pixels glance_ask.wgsl follows
 //! the depth of the picture, which costs little, and lists those where that finds nothing. They get a ray through the
-//! triangles that bounced light knows too, but with pictures on them. The scene pass then only looks up what was found.
-use super::super::pipelines::{HDR, Hunter, Sampling, layout, module, ray_module};
+//! triangles that bounced light knows too, but with pictures on them. On what is a little rough each ray goes another
+//! way, and glance_soften.wgsl puts those of neighbours together. The scene pass then only looks up what was found.
+use super::super::pipelines::{HDR, Hunter, Sampling, glance_decals, layout, module, ray_module};
 use super::super::renderer::{bind, depth_target, extent, texture};
 use super::super::timing::{Part, Stamps};
 use super::storage;
@@ -21,8 +23,10 @@ const ASKED: u64 = 16;
 const NOBODY: [u32; 4] = [0, 1, 1, 0];
 
 struct Pipelines {
+    decals: wgpu::RenderPipeline,
     ask: wgpu::ComputePipeline,
     glance: wgpu::ComputePipeline,
+    soften: wgpu::ComputePipeline,
 }
 
 /// What all pictures share.
@@ -31,6 +35,7 @@ pub(super) struct Works {
     making: Option<JoinHandle<Pipelines>>,
     ask_layout: wgpu::BindGroupLayout,
     glance_layout: wgpu::BindGroupLayout,
+    soften_layout: wgpu::BindGroupLayout,
     order: wgpu::Buffer,
     counted: wgpu::Buffer,
 }
@@ -40,8 +45,11 @@ pub(in crate::scene) struct Glances {
     pub wishes: wgpu::TextureView,
     pub light: wgpu::TextureView,
     depth: wgpu::TextureView,
+    /// What each ray has met.
+    found: wgpu::TextureView,
     asked: wgpu::Buffer,
     ask: wgpu::BindGroup,
+    soften: wgpu::BindGroup,
     groups: [u32; 2],
 }
 
@@ -79,6 +87,8 @@ impl Works {
             compute,
             &[wishes, out, write, write],
         );
+        let plain = image(wgpu::TextureSampleType::Float { filterable: false }, flat);
+        let soften_layout = layout(device, "glances softened", compute, &[wishes, out, plain]);
         let types = [
             wishes,
             out,
@@ -91,14 +101,18 @@ impl Works {
         let making = {
             let (ctx, frame, rays) = (ctx.clone(), frame.clone(), rays.clone());
             let (asks, glances) = (ask_layout.clone(), glance_layout.clone());
+            let softened = soften_layout.clone();
             let work = move || {
                 let device = &ctx.device;
                 let ask = module(device, Sampling::Four, "glance ask");
                 let glance = ray_module(device, hunter, "glance");
+                let soften = module(device, Sampling::Four, "glance soften");
                 let groups = [&frame, &rays, &glances];
                 Pipelines {
+                    decals: glance_decals(device, &frame),
                     ask: super::pipeline(device, &ask, "cs_ask", &[&frame, &asks]),
                     glance: super::pipeline(device, &glance, "cs_glance", &groups),
+                    soften: super::pipeline(device, &soften, "cs_soften", &[&frame, &softened]),
                 }
             };
             threads::spawn_beside("glances", work).expect("a thread for shaders")
@@ -117,6 +131,7 @@ impl Works {
             making: Some(making),
             ask_layout,
             glance_layout,
+            soften_layout,
             order: numbers(
                 "order of glances",
                 Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC,
@@ -134,6 +149,15 @@ impl Works {
             self.pipelines = making.join().ok();
         }
         self.pipelines.is_some()
+    }
+
+    /// Finds decals that are smooth, in the pass that [`Glances::draw`] began.
+    pub(super) fn draw_decals(&self, pass: &mut wgpu::RenderPass, frame: &wgpu::BindGroup) {
+        if let Some(pipelines) = &self.pipelines {
+            pass.set_pipeline(&pipelines.decals);
+            pass.set_bind_group(0, frame, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     /// Room for pictures of half the size, for `size` pixels in all of them.
@@ -156,6 +180,11 @@ impl Works {
             HDR,
             Usage::STORAGE_BINDING | Usage::TEXTURE_BINDING,
         );
+        let found = make(
+            "what rays of mirrors met",
+            HDR,
+            Usage::STORAGE_BINDING | Usage::TEXTURE_BINDING,
+        );
         let depth = make(
             "depth of smooth surfaces",
             super::super::pipelines::DEPTH,
@@ -166,16 +195,19 @@ impl Works {
         let asked = storage(device, "pixels that glance", pixels * ASKED);
         let what = [
             Shown(&wishes),
-            Shown(&light),
+            Shown(&found),
             asked.as_entire_binding(),
             self.order.as_entire_binding(),
         ];
+        let softened = [Shown(&wishes), Shown(&light), Shown(&found)];
         Glances {
+            soften: bind(device, "glances softened", &self.soften_layout, &softened),
             ask: bind(device, "glances asked for", &self.ask_layout, &what),
             groups: [size.width.div_ceil(8), size.height.div_ceil(8)],
             wishes,
             light,
             depth,
+            found,
             asked,
         }
     }
@@ -211,7 +243,7 @@ impl Works {
         encoder.copy_buffer_to_buffer(&self.order, 0, &self.counted, 0, self.counted.size());
         let what = [
             Shown(&glances.wishes),
-            Shown(&glances.light),
+            Shown(&glances.found),
             glances.asked.as_entire_binding(),
             skins.as_entire_binding(),
             Shown(swatches),
@@ -224,6 +256,12 @@ impl Works {
         pass.set_bind_group(1, rays, &[]);
         pass.set_bind_group(2, &with, &[]);
         pass.dispatch_workgroups_indirect(&self.order, 0);
+        drop(pass);
+        let mut pass = begin(encoder, "glances softened");
+        pass.set_pipeline(&pipelines.soften);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, &glances.soften, &[]);
+        pass.dispatch_workgroups(glances.groups[0], glances.groups[1], 1);
     }
 }
 

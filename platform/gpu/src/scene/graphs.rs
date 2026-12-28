@@ -202,6 +202,8 @@ struct Version {
     serial: u32,
     /// Where its usual values are, in which frame.
     usual: Option<(u64, u32)>,
+    /// Whether it is smooth, by the name of its values and by whether the material of the model is.
+    smooth: HashMap<(u64, bool), bool>,
 }
 
 #[derive(Default)]
@@ -288,10 +290,12 @@ fn made_of(compiled: &Compiled) -> [Source; 3] {
 
 /// The stages that have to be there before a part is drawn in a dress.
 const fn stages(key: &ModelKey) -> &'static [Stage] {
-    if key.features & feature::BLENDED != 0 {
-        &[Stage::Scene]
-    } else {
-        &[Stage::Scene, Stage::Depth, Stage::Shadow]
+    let blended = key.features & feature::BLENDED != 0;
+    match (blended, key.features & feature::SMOOTH != 0) {
+        (true, false) => &[Stage::Scene],
+        (true, true) => &[Stage::Scene, Stage::Glance],
+        (false, false) => &[Stage::Scene, Stage::Depth, Stage::Shadow],
+        (false, true) => &[Stage::Scene, Stage::Depth, Stage::Shadow, Stage::Glance],
     }
 }
 
@@ -368,6 +372,28 @@ fn wrong(error: &crate::GpuError) -> Checked {
 }
 
 impl Version {
+    /// Whether parts of it are so smooth that they have rays of their own for what they mirror. `own` says so of the
+    /// material of the model.
+    fn is_smooth(&mut self, values: &[GraphValue], own: bool) -> bool {
+        let of = &self.compiled;
+        if of.unlit {
+            return false;
+        }
+        let find = || {
+            let own = if own { 0.0 } else { 0.5 };
+            of.smoothest(&filled(of, values), &self.means, own) < super::loading::SMOOTH
+        };
+        let mut name = DefaultHasher::new();
+        for value in values {
+            (&value.name, value.numbers.map(f32::to_bits), value.count).hash(&mut name);
+        }
+        // Values that change all the time have a new name in each picture.
+        if self.smooth.len() > 4096 {
+            self.smooth.clear();
+        }
+        *self.smooth.entry((name.finish(), own)).or_insert_with(find)
+    }
+
     /// What sets the pipelines for a part apart.
     fn key(&self, look: &Look, part: &Part, mirrored: bool) -> ModelKey {
         let of = &self.compiled;
@@ -625,6 +651,7 @@ impl Graphs {
             module,
             serial: self.serial,
             usual: None,
+            smooth: HashMap::new(),
         }
     }
 
@@ -820,6 +847,16 @@ impl Graphs {
             (graph.now.as_mut(), key)
         };
         let worn = version.zip(key).map(|(version, key)| {
+            let own_is_smooth = look.features & feature::SMOOTH != 0;
+            let mut key = key;
+            if version.is_smooth(dress.values, own_is_smooth) {
+                // It looks almost the same without until that is there.
+                let features = key.features | feature::SMOOTH;
+                let with = ModelKey { features, ..key };
+                if self.is_ready(ctx, loader, with) {
+                    key = with;
+                }
+            }
             let own = version.compiled.own;
             let own = own.then_some((model, part.material as u32));
             let group = self.group(ctx, loader, version, own, look);

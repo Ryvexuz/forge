@@ -1592,7 +1592,7 @@ fn uses(model: &Model, materials: &BTreeSet<usize>) -> Uses {
 }
 
 /// Below this roughness a surface has rays of its own for what it mirrors, as in glance_told.wgsl.
-const SMOOTH: f32 = 0.3;
+pub(super) const SMOOTH: f32 = 0.4;
 
 /// Whether enough of a material is that smooth.
 fn is_smooth(model: &Model, material: &GlbMaterial, features: u32) -> bool {

@@ -260,14 +260,26 @@ fn relief_of(in: ModelOut, smooth_normal: vec3<f32>, side: f32, uv: vec2<f32>, t
     return bent(smooth_normal, grid_from(in.world, uv, smooth_normal), texel, scale);
 }
 
+// What nodes make of a place on a surface.
+fn made_of_nodes(in: ModelOut, side: f32, front: bool) -> Graph {
+    sharper = g.shift.w;
+    thing = in.takes >> 8u;
+    depths = g.sun_dir.w;
+    sunward = g.sun_dir.xyz;
+    let seen = seen_from(graph_eye(), in.world);
+    return graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
+        normalize(in.normal) * side, in.tangent, seen.xyz, seen.w, g.eye.w, select(0.0, 1.0, front)));
+}
+
 // Tells what a smooth surface wants to mirror, for one pixel in four.
 @fragment
 fn fs_glance(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<u32> {
-    let base = finish.base * in.color
+    var base = finish.base * in.color
         * textureSampleBias(base_map, base_way, map_at(finish.maps[0], in.uv), g.shift.w);
     let side = on_this_side(in.normal, toward_eye(in.world), front);
     let smooth_normal = normalize(in.normal) * side;
     var normal = smooth_normal;
+    var least = finish.emissive.w;      // of what is there and not a hole
     var roughness = 0.0;
     var once = 0.0;
     let view = toward_eye(in.world);
@@ -291,8 +303,17 @@ fn fs_glance(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) v
             let texel = textureSampleBias(normal_map, normal_way, uv, g.shift.w).rgb;
             normal = relief_of(in, smooth_normal, side, uv, texel, finish.core.z);
         }
-        let metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
-        roughness = sqrt(steady(clamp(finish.core.y * metal_rough.g, 0.0, 1.0), normal));
+        var metal = clamp(finish.core.x * metal_rough.b, 0.0, 1.0);
+        var rough = clamp(finish.core.y * metal_rough.g, 0.0, 1.0);
+        if (has(GRAPH)) {
+            let made = made_of_nodes(in, side, front);
+            base = vec4<f32>(max(made.color, vec3<f32>(0.0)) * in.tint, made.alpha);
+            normal = made.normal * inverseSqrt(max(dot(made.normal, made.normal), 1e-20));
+            metal = clamp(made.metallic, 0.0, 1.0);
+            rough = clamp(made.roughness, 0.0, 1.0);
+            least = graph_cut(least);
+        }
+        roughness = sqrt(steady(rough, normal));
         let table = split_at(roughness, clamp(dot(normal, view), 1e-3, 1.0)).xy;
         let plain = max(finish.specular.r, max(finish.specular.g, finish.specular.b)) * finish.specular.w;
         let f0 = mix(plain, max(base.r, max(base.g, base.b)), metal);
@@ -302,30 +323,11 @@ fn fs_glance(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) v
     // the scene. What it looks for there has to match.
     let hidden = in.clip.z + fwidth(in.clip.z) + 0.01 * in.clip.z
         < textureLoad(nearest_stored, vec2<i32>(in.clip.xy), 0).r;
-    if (hidden || base.a < finish.emissive.w || roughness > GLANCE_ROUGH || once < 0.015) {
+    if (hidden || base.a < least || roughness > GLANCE_ROUGH || once < 0.015) {
         discard;
     }
     return vec4<u32>(pack_direction(smooth_normal), pack_direction(normal), bitcast<u32>(1.0 / in.clip.w),
         pack2x16float(vec2<f32>(roughness, once)));
-}
-
-// As `shown_in`, where a pass may have looked for it already.
-fn shown_on(clip: vec4<f32>, pos: vec3<f32>, face: vec3<f32>, normal: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
-    roughness: f32, once: vec3<f32>) -> Shown {
-    if (!has(SMOOTH) || lacks(GLANCES)) {
-        return shown_in(pos, face, dir, view, roughness, once);
-    }
-    let most = max(once.r, max(once.g, once.b));
-    let found = glanced(clip, normal, roughness);
-    let sharp = (1.0 - smoothstep(0.8 * GLANCE_ROUGH, GLANCE_ROUGH, roughness)) * smoothstep(0.015, 0.035, most);
-    var out = Shown(Mirrored(found.rgb, found.w * sharp * g.mirrors.x, 1.0), Sighted(vec4<f32>(0.0), 0.0), 0.0);
-    if (is_bounced() && out.scene.share < 1.0) {
-        out.share = by_sight(roughness, most);
-        if (out.share > 0.01) {
-            out.sight = sighted(pos, face, dir, view);
-        }
-    }
-    return out;
 }
 
 @fragment
@@ -336,14 +338,7 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         * textureSampleBias(base_map, base_way, map_at(finish.maps[0], in.uv), g.shift.w);
     var made: Graph;
     if (has(GRAPH)) {
-        sharper = g.shift.w;
-        thing = in.takes >> 8u;
-        depths = g.sun_dir.w;
-        sunward = g.sun_dir.xyz;
-        let seen = seen_from(graph_eye(), in.world);
-        made = graph_surface(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
-            normalize(in.normal) * side, in.tangent, seen.xyz, seen.w, g.eye.w,
-            select(0.0, 1.0, front)));
+        made = made_of_nodes(in, side, front);
         base = vec4<f32>(max(made.color, vec3<f32>(0.0)) * in.tint, made.alpha);
         glow = glow + max(made.glow, vec3<f32>(0.0));
     }
@@ -676,7 +671,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // The pass before has looked for what the coat mirrors.
         shown = hold_shown(shown_in(here, smooth_normal, lobe, s.view, roughness, once));
     } else {
-        shown = hold_shown(shown_on(in.clip, here, smooth_normal, s.normal, lobe, s.view, roughness, once));
+        shown = hold_shown(shown_on(in.clip, here, smooth_normal, s.normal, lobe, s.view, roughness, once,
+            has(SMOOTH)));
     }
 
     let face = unpack_direction(held.ways.y);
@@ -748,7 +744,8 @@ fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let coat_mirror = reflect(-c.view, c.normal);
         let coat_lobe = above(leaning(coat_mirror, c, coat_rough, shine.xy), face);
         let once = c.f0 * shine.x + shine.y;
-        let glow = reflected_near(shown_on(in.clip, here, face, c.normal, coat_lobe, c.view, coat_rough, once), near,
+        let glow = reflected_near(shown_on(in.clip, here, face, c.normal, coat_lobe, c.view, coat_rough, once,
+            has(SMOOTH)), near,
             c.normal, coat_lobe, coat_rough, indirect, narrowed(c.n_dot_v, open, coat_rough));
         color = color * (1.0 - coat * schlick(c.f0, c.n_dot_v))
             + coat * (coat_light + glow * once + nearby_shine(near, c, once, vec3<f32>(1.0)) * open);

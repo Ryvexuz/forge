@@ -2,7 +2,7 @@
 struct Asked {
     light: vec2<u32>,   // what the picture says, and how much of all it is, as half floats
     pixel: u32,
-    pad: u32,
+    away: f32,          // metres to that
 };
 
 // What the card needs to know to go through the list.
@@ -31,11 +31,11 @@ fn cs_ask(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let wish = wish_of(bits);
     let pos = wished_at(id.xy, size, wish.away);
-    let dir = above(reflect(-toward_eye(pos), wish.normal), wish.face);
-    let found = mirrored_in(pos, wish.face, dir, wish.roughness, wish.once, 0, 0.25);
+    let dir = lobe_ray(wish, toward_eye(pos), id.xy);
+    let found = mirrored_in(pos, wish.face, dir, ray_rough(wish.roughness), wish.once, 0, 0.25);
     let sure = found.share * found.firm;
     if (sure > 0.99) {
-        textureStore(light_out, id.xy, vec4<f32>(found.light, 1.0));
+        textureStore(light_out, id.xy, vec4<f32>(found.light, max(found.away, 0.001)));
         return;
     }
     let i = atomicAdd(&order.count, 1u);
@@ -47,5 +47,5 @@ fn cs_ask(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicAdd(&order.groups, 1u);
     }
     let light = vec2<u32>(pack2x16float(found.light.rg), pack2x16float(vec2<f32>(found.light.b, sure)));
-    asked[i] = Asked(light, id.x | (id.y << 16u), 0u);
+    asked[i] = Asked(light, id.x | (id.y << 16u), max(found.away, 0.001));
 }

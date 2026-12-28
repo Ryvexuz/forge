@@ -1244,6 +1244,14 @@ impl Bounce {
         })
     }
 
+    /// Finds decals that are smooth, in the pass that [`Glances::draw`] began.
+    pub(super) fn draw_smooth_decals(&self, pass: &mut wgpu::RenderPass, frame: &wgpu::BindGroup) {
+        let works = self.works.as_ref();
+        if let Some(glances) = works.and_then(|works| works.glances.as_ref()) {
+            glances.draw_decals(pass, frame);
+        }
+    }
+
     /// Finds what the surfaces mirror that are in `glances`. The depth of the picture must be there.
     pub(super) fn glance(
         &self,

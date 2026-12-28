@@ -527,7 +527,7 @@ fn fresh(text: &'static str) -> Cow<'static, str> {
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
-pub(super) const SHADERS: [(&str, &str); 49] = [
+pub(super) const SHADERS: [(&str, &str); 51] = [
     (
         "shutter",
         wgsl!(
@@ -588,6 +588,8 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "decals.wgsl",
             "packed.wgsl",
             "held.wgsl",
+            "glance_told.wgsl",
+            "glance_shown.wgsl",
             "shaded.wgsl",
             "blade.wgsl",
             "bright.wgsl",
@@ -657,6 +659,8 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "decals.wgsl",
             "packed.wgsl",
             "held.wgsl",
+            "glance_told.wgsl",
+            "glance_shown.wgsl",
             "shaded.wgsl",
             "land.wgsl",
             "ground_grid.wgsl",
@@ -681,6 +685,8 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "decals.wgsl",
             "packed.wgsl",
             "held.wgsl",
+            "glance_told.wgsl",
+            "glance_shown.wgsl",
             "shaded.wgsl",
             "wide.wgsl",
             "ground_wide.wgsl",
@@ -859,6 +865,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "sway.wgsl",
             "relief.wgsl",
             "glance_told.wgsl",
+            "glance_shown.wgsl",
             "graph.wgsl",
             "graph_none.wgsl",
             "model.wgsl"
@@ -927,6 +934,26 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
     ),
     ("outlook keep", wgsl!("outlook_keep.wgsl")),
     (
+        "glance decals",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "outlooks.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "decals.wgsl",
+            "packed.wgsl",
+            "glance_told.wgsl",
+            "glance_place.wgsl",
+            "fullscreen.wgsl",
+            "glance_decals.wgsl"
+        ),
+    ),
+    (
         "glance ask",
         wgsl!(
             "globals.wgsl",
@@ -941,6 +968,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "packed.wgsl",
             "glance_told.wgsl",
             "glance_place.wgsl",
+            "glance_lobe.wgsl",
             "glance_ask.wgsl"
         ),
     ),
@@ -962,8 +990,28 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "packed.wgsl",
             "glance_told.wgsl",
             "glance_place.wgsl",
+            "glance_lobe.wgsl",
             "glance_hit.wgsl",
             "glance.wgsl"
+        ),
+    ),
+    (
+        "glance soften",
+        wgsl!(
+            "globals.wgsl",
+            "air.wgsl",
+            "lens.wgsl",
+            "probes.wgsl",
+            "outlooks.wgsl",
+            "cloud_map.wgsl",
+            "lamps.wgsl",
+            "light.wgsl",
+            "mirrors.wgsl",
+            "packed.wgsl",
+            "glance_told.wgsl",
+            "glance_place.wgsl",
+            "glance_lobe.wgsl",
+            "glance_soften.wgsl"
         ),
     ),
     ("sky", wgsl!("sky.wgsl")),
@@ -1029,6 +1077,7 @@ pub(super) const fn graph_parts() -> [[&'static str; 2]; 3] {
                 "sway.wgsl",
                 "relief.wgsl",
                 "glance_told.wgsl",
+                "glance_shown.wgsl",
                 "graph.wgsl"
             ),
             wgsl!("model.wgsl"),
@@ -1118,6 +1167,31 @@ pub(super) fn source(sampling: Sampling, name: &str) -> String {
         _ => String::new(),
     };
     [&fresh(first), &fresh(text), walk.as_str()].concat()
+}
+
+/// Finds decals that make things smooth, in the pass of [`Stage::Glance`] and before what that draws.
+pub(super) fn glance_decals(
+    device: &wgpu::Device,
+    frame: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    Recipe {
+        label: "smooth decals",
+        layouts: &[frame],
+        module: &module(device, Sampling::Four, "glance decals"),
+        vertex: "vs_full",
+        fragment: Some("fs_decals"),
+        buffers: &[],
+        strip: false,
+        format: super::bounce::WISHES,
+        blend: None,
+        depth: depth_state(false, wgpu::CompareFunction::Always),
+        samples: 1,
+        cull: None,
+        front: wgpu::FrontFace::Ccw,
+        switches: &[],
+        wire: false,
+    }
+    .build(device)
 }
 
 // Depth is reversed: one at the near plane, zero at infinity.
@@ -1835,7 +1909,7 @@ impl ModelPipelines {
             // Edges show what moves points.
             Stage::Wire => key.features & GRAPH,
             Stage::Moved => 0,
-            Stage::Glance => key.features & (RELIEF | TANGENTS | COAT | METAL_ROUGH),
+            Stage::Glance => key.features & (RELIEF | TANGENTS | COAT | METAL_ROUGH | GRAPH),
             // Holes may come from the way a relief bends.
             _ if key.graph.shapes && key.cut => key.features & (RELIEF | TANGENTS),
             _ => 0,

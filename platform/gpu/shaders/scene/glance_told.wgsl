@@ -5,7 +5,7 @@
 @group(0) @binding(36) var glance_light: texture_2d<f32>;       // what each of them mirrors, and 1 where that is known
 
 // Rougher surfaces have none.
-const GLANCE_ROUGH: f32 = 0.3;
+const GLANCE_ROUGH: f32 = 0.4;
 
 struct Wish {
     face: vec3<f32>,

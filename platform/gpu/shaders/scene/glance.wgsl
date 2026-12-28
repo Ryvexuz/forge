@@ -3,7 +3,7 @@
 struct Asked {
     light: vec2<u32>,
     pixel: u32,
-    pad: u32,
+    away: f32,
 };
 
 struct Count {
@@ -86,8 +86,8 @@ fn pictured(pos: vec3<f32>, face: vec3<f32>, wide: f32) -> vec4<f32> {
     return vec4<f32>(seen_at(uv, log2(max(wide / texel, 1.0))), sure);
 }
 
-// What a smooth surface shows along a ray. A pixel covers `wide` at its start and `spread` more for each metre.
-fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughness: f32) -> vec3<f32> {
+// What a smooth surface shows along a ray, and in w how far away that is. A pixel covers `wide` at its start and `spread` more for each metre.
+fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughness: f32) -> vec4<f32> {
     var begin = start;
     var gone = 0.0;
     var hit: Hit;
@@ -97,7 +97,7 @@ fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughnes
     for (var i = 0; i < 4; i = i + 1) {
         hit = nearest(begin, dir, FAR, false);
         if (hit.triangle == 0xffffffffu) {
-            return reflected(dir, roughness, 1.0);
+            return vec4<f32>(reflected(dir, roughness, 1.0), FARTHEST);
         }
         gone = gone + hit.away;
         begin = start + dir * gone;
@@ -113,7 +113,7 @@ fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughnes
         begin = begin + dir * 0.002;
     }
     if (behind && (t.both & BOTH) == 0u) {
-        return vec3<f32>(0.0);
+        return vec4<f32>(vec3<f32>(0.0), gone);
     }
     let thing = things[hit.thing];
     let place = vec4<f32>(begin, 1.0);
@@ -131,7 +131,7 @@ fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughnes
     normal = normal * turn;
     let there = pictured(begin, flat, wide + spread * gone);
     if (there.w > 0.95) {
-        return there.rgb;
+        return vec4<f32>(there.rgb, gone);
     }
     let pos = begin + flat * 0.01;
     let beyond = begin - flat * 0.01;
@@ -153,7 +153,7 @@ fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughnes
     }
     light = light + lamps_on(pos, normal, beyond, base, leaf);
     light = light * g.bounced.x + thing.glow + unpack_glow(t.glow) + unpack_glow(thing.lamps);
-    return mix(light, there.rgb, there.w);
+    return vec4<f32>(mix(light, there.rgb, there.w), gone);
 }
 
 @compute @workgroup_size(64)
@@ -167,14 +167,15 @@ fn cs_glance(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_
     let pixel = vec2<u32>(want.pixel & 0xffffu, want.pixel >> 16u);
     let wish = wish_of(textureLoad(wishes, pixel, 0));
     let pos = wished_at(pixel, textureDimensions(wishes), wish.away);
-    let dir = above(reflect(-toward_eye(pos), wish.normal), wish.face);
+    let dir = lobe_ray(wish, toward_eye(pos), pixel);
+    let roughness = ray_rough(wish.roughness);
     let start = pos + wish.face * (0.002 + 0.0005 * wish.away);
     // Two pixels of the picture, and what the lobe adds on the way.
     let pixel_wide = 2.0 * g.right.w;
-    let spread = pixel_wide + 1.5 * wish.roughness * wish.roughness;
-    let found = seen_along(start, dir, pixel_wide * widened(wish.away), spread, wish.roughness);
+    let spread = pixel_wide + 1.5 * roughness * roughness;
+    let found = seen_along(start, dir, pixel_wide * widened(wish.away), spread, roughness);
     let known = unpack2x16float(want.light.y);
     let scene = vec3<f32>(unpack2x16float(want.light.x), known.x);
-    let light = mix(min(found, vec3<f32>(2000.0)), scene, known.y);
-    textureStore(light_out, pixel, vec4<f32>(light, 1.0));
+    let light = mix(min(found.rgb, vec3<f32>(2000.0)), scene, known.y);
+    textureStore(light_out, pixel, vec4<f32>(light, max(select(found.w, want.away, known.y > 0.5), 0.001)));
 }

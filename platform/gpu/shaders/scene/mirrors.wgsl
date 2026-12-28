@@ -8,10 +8,14 @@
 @group(0) @binding(23) var nearest_stored: texture_2d<f32>;
 @group(0) @binding(24) var last_picture: texture_2d<f32>;       // the last picture at half size, softer in each level
 
+// Metres to what has no place, as the sky.
+const FARTHEST: f32 = 60000.0;
+
 struct Mirrored {
     light: vec3<f32>,
     share: f32,         // how much of what the surface mirrors this says, if it is there
     firm: f32,          // how surely it is
+    away: f32,          // metres to it
 };
 
 // `roughness` is that of the lobe around `dir`. The surface faces `face`, and shows
@@ -25,7 +29,7 @@ fn mirrored_scene(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f3
 // be, where something else can tell better.
 fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, weight: f32, finest: i32,
     thick_by: f32) -> Mirrored {
-    var out = Mirrored(vec3<f32>(0.0), 0.0, 1.0);
+    var out = Mirrored(vec3<f32>(0.0), 0.0, 1.0, FARTHEST);
     let sharp = 1.0 - smoothstep(g.mirrors.y * 0.7, g.mirrors.y, roughness);
     if (lacks(MIRRORS) || g.mirrors.x * sharp * weight <= 0.01) {
         return out;
@@ -119,7 +123,8 @@ fn mirrored_in(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, roughness: f32, 
         let ndc = (place - 0.5) * vec2<f32>(2.0, -2.0) - g.shift.xy;
         let hit = (g.forward.xyz + g.right.xyz * ndc.x + g.up.xyz * ndc.y) * far;
         there = vec4<f32>(hit, 1.0);
-        wide = wide * distance(hit, pos - g.eye.xyz);
+        out.away = distance(hit, pos - g.eye.xyz);
+        wide = wide * out.away;
     }
     let then = g.before * there;
     if (then.w <= 0.0) {

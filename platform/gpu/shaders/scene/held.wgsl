@@ -68,7 +68,7 @@ fn hold_shown(s: Shown) -> HeldShown {
 fn release_shown(held: HeldShown) -> Shown {
     let scene = unpack_color(held.scene);
     let rest = unpack2x16float(held.rest.x);
-    return Shown(Mirrored(scene.rgb, scene.w, rest.x), Sighted(unpack_color(held.sight), rest.y),
+    return Shown(Mirrored(scene.rgb, scene.w, rest.x, FARTHEST), Sighted(unpack_color(held.sight), rest.y),
         unpack2x16float(held.rest.y).x);
 }
 

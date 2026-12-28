@@ -245,6 +245,15 @@ struct Layers {
     normal: bool,
     /// It says how rough and metallic it is.
     surface: bool,
+    /// The roughness of the smoothest parts of its picture, before that of the decal, from 0 to 255.
+    smoothest: u8,
+}
+
+impl Layers {
+    /// Whether a decal with this picture mirrors things, see [`super::loading::SMOOTH`].
+    fn is_smooth(self, roughness: f32) -> bool {
+        self.surface && roughness * f32::from(self.smoothest) / 255.0 < super::loading::SMOOTH
+    }
 }
 
 struct Slot {
@@ -493,6 +502,7 @@ impl Decals {
         } else {
             None
         };
+        let smoothest = (detail_levels.as_ref()).map_or(u8::MAX, |levels| smoothest(&levels[0]));
         let mut put = |levels: Vec<Vec<u8>>| self.colors.put(ctx, &levels[..LEVELS as usize]);
         let layers = Layers {
             color: color_levels.map(&mut put),
@@ -500,6 +510,7 @@ impl Decals {
             detail: detail_levels.map(|levels| self.details.put(ctx, &levels)),
             normal: picture.normal.is_some(),
             surface: picture.metal_rough.is_some() || picture.color.is_some(),
+            smoothest,
         };
         let free = self.slots.iter().position(|slot| slot.layers.is_none());
         let slot = free.unwrap_or_else(|| {
@@ -535,17 +546,21 @@ impl Decals {
     }
 
     /// Finds what is in view and hands it to the graphics card. Returns the factor and offset for
-    /// the cells, then how many entries there are.
+    /// the cells, then how many entries there are, and whether any of them is smooth enough to mirror things.
     pub(super) fn list(
         &mut self,
         queue: &wgpu::Queue,
         [cells, rows]: [&wgpu::Buffer; 2],
         view: &View,
         (all, tracks): (&[Decal], &[Track]),
-    ) -> Row {
+    ) -> (Row, bool) {
         let mut seen: Vec<Seen> = Vec::new();
         self.follow(queue, rows, view, tracks, &mut seen);
         let pieces = seen.len();
+        let mut smooth = tracks.iter().any(|track| {
+            let layers = self.layers(track.picture);
+            pieces > 0 && layers.is_some_and(|layers| layers.is_smooth(track.roughness))
+        });
         for (i, decal) in all.iter().enumerate() {
             let ball = ball(&decal.transform);
             if decal.opacity > 0.0
@@ -571,7 +586,7 @@ impl Decals {
             seen.truncate(pieces + MAX_DECALS);
         }
         if seen.is_empty() {
-            return [0.0; 4];
+            return ([0.0; 4], false);
         }
         seen.sort_by_key(|s| s.order);
 
@@ -582,6 +597,7 @@ impl Decals {
                 Entry::Piece(at) => at | OF_TRACK,
                 Entry::Decal(i) => {
                     let layers = self.layers(all[i].picture).unwrap_or_default();
+                    smooth |= layers.is_smooth(all[i].roughness);
                     packed.push(pack(&all[i], layers));
                     (MAX_TRACKS + packed.len() - 1) as u32
                 }
@@ -612,7 +628,7 @@ impl Decals {
         queue.write_buffer(rows, (MAX_TRACKS * ROWS * 16) as u64, cast_slice(&packed));
         queue.write_buffer(cells, STARTS_AT * 4, cast_slice(&starts));
         queue.write_buffer(cells, LIST_AT * 4, cast_slice(&list));
-        [steep, offset, seen.len() as f32, 0.0]
+        ([steep, offset, seen.len() as f32, 0.0], smooth)
     }
 
     /// Brings the points of tracks up to date and finds the pieces in view.
@@ -1055,6 +1071,21 @@ fn color_levels(picture: &Picture) -> Vec<Vec<u8>> {
         let [r, g, b] = [r, g, b].map(|v| byte(srgb_from_linear(v)));
         [r, g, b, byte(a)]
     })
+}
+
+/// The roughness that one texel in two hundred is below.
+fn smoothest(details: &[u8]) -> u8 {
+    let mut counts = [0_usize; 256];
+    for texel in details.as_chunks::<4>().0 {
+        counts[usize::from(texel[2])] += 1;
+    }
+    let mut left = details.len() / 4 / 200;
+    let found = counts.iter().position(|count| {
+        let over = *count > left;
+        left = left.saturating_sub(*count);
+        over
+    });
+    found.map_or(u8::MAX, |rough| rough as u8)
 }
 
 fn detail_levels(normal: Option<&Picture>, metal_rough: Option<&Picture>) -> Vec<Vec<u8>> {
