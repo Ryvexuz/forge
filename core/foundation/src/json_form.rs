@@ -252,12 +252,7 @@ fn below(key: &str, error: &str) -> String {
 }
 
 pub fn read_record<T: Record>(value: &JsonValue, mut new: T) -> Result<T, String> {
-    let nothing = BTreeMap::new();
-    let from = match value {
-        // A script cannot say which of the two its empty table is.
-        JsonValue::Array(items) if items.is_empty() => &nothing,
-        value => value.as_object().ok_or("needs { }")?,
-    };
+    let from = value.as_table().ok_or("needs { }")?;
     let mut fields = Fields::Reading {
         from,
         known: BTreeSet::new(),
@@ -379,7 +374,7 @@ impl<T: Form> Form for Option<T> {
 }
 
 pub fn list(value: &JsonValue) -> Result<&[JsonValue], String> {
-    value.as_array().ok_or_else(|| "needs [ ]".into())
+    value.as_list().ok_or_else(|| "needs [ ]".into())
 }
 
 impl<T: Form> Form for Vec<T> {

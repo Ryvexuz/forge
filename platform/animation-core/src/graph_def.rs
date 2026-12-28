@@ -388,7 +388,7 @@ struct Object<'a> {
 impl<'a> Object<'a> {
     fn new(value: &'a JsonValue, path: String, keys: &[&str]) -> Result<Self, AnimError> {
         let map = value
-            .as_object()
+            .as_table()
             .ok_or_else(|| bad(&path, "expected an object"))?;
         if let Some(key) = map.keys().find(|k| !keys.contains(&k.as_str())) {
             return Err(bad(&path, format!("unknown key \"{key}\"")));
@@ -436,7 +436,7 @@ impl<'a> Object<'a> {
             return Ok(Vec::new());
         };
         let items = value
-            .as_array()
+            .as_list()
             .ok_or_else(|| bad(&self.at(key), "expected an array"))?;
         Ok(items
             .iter()
@@ -583,7 +583,7 @@ fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
     let mut at = None;
     if let Some(place) = o.map.get("at") {
         let path = o.at("at");
-        let [x, y] = place.as_array().unwrap_or_default() else {
+        let [x, y] = place.as_list().unwrap_or_default() else {
             return Err(bad(&path, "expected [x, y]"));
         };
         at = Some([number(x, &path)?, number(y, &path)?]);
@@ -606,7 +606,7 @@ fn parse_ease(value: &JsonValue, path: &str) -> Result<EaseDef, AnimError> {
             .ok_or_else(|| bad(path, format!("unknown easing \"{name}\"")));
     }
     let points = value
-        .as_array()
+        .as_list()
         .filter(|a| a.len() == 4)
         .ok_or_else(|| bad(path, "expected an easing name or [x1, y1, x2, y2]"))?;
     let mut out = [0.0; 4];
@@ -1041,7 +1041,7 @@ impl GraphDef {
         let root = parse_json_with_options(source, JsonOptions::strict(16 << 20, 16))
             .map_err(|e| AnimError::MalformedFormat(e.0))?;
         let map = root
-            .as_object()
+            .as_table()
             .ok_or_else(|| bad("graph", "expected an object"))?;
         // Check the header first so a newer file is named as such.
         if map.get("format").and_then(JsonValue::as_str) != Some(GRAPH_FORMAT) {
@@ -1090,7 +1090,7 @@ impl GraphDef {
             Some(value) => {
                 let path = o.at(key);
                 let names = value
-                    .as_object()
+                    .as_table()
                     .ok_or_else(|| bad(&path, "expected an object"))?;
                 let names = names
                     .iter()

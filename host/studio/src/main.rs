@@ -111,6 +111,11 @@ fn script(arguments: Vec<OsString>) -> Result<(), String> {
     if level.unsaved() {
         eprintln!("The level was changed and not saved. A script saves it with level.save().");
     }
+    let files = level.unsaved_files();
+    if !files.is_empty() {
+        let files = files.join(", ");
+        eprintln!("Changed and not saved: {files}. A script saves files with file.save().");
+    }
     Ok(())
 }
 

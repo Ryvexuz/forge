@@ -34,6 +34,8 @@ pub struct Headless {
     /// Made for the first picture. Without one no graphics card is touched.
     pictures: Option<Pictures>,
     time: f64,
+    /// The level is a new one, in which nothing has been done yet after this step.
+    empty: Option<u64>,
 }
 
 impl Headless {
@@ -42,7 +44,8 @@ impl Headless {
     pub fn open(path: &Path) -> Result<Self, String> {
         let path = level_in(path)?;
         let is_level = path.extension().is_some_and(|ending| ending == "bslevel");
-        let session = if !path.exists() && is_level {
+        let new = !path.exists() && is_level;
+        let session = if new {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             Session::create(&path, LevelDocument::new(name))
         } else {
@@ -55,7 +58,9 @@ impl Headless {
         screen.show_view_only(true);
         let ctx = Context::default();
         studio_ui::install(&ctx, Theme::Dark);
+        let step = screen.session().editor.last_step();
         Ok(Self {
+            empty: new.then_some(step),
             screen,
             ctx,
             pictures: None,
@@ -74,9 +79,15 @@ impl Headless {
         self.screen.run_command(name, inputs, Step::default())
     }
 
-    /// Whether there are changes that no file has.
+    /// Whether the level has changes that its file does not have.
     pub fn unsaved(&self) -> bool {
-        self.screen.session().editor.is_dirty()
+        let editor = &self.screen.session().editor;
+        editor.is_dirty() && self.empty != Some(editor.last_step())
+    }
+
+    /// Other files with such changes.
+    pub fn unsaved_files(&self) -> Vec<String> {
+        self.screen.unsaved()
     }
 
     /// The view of the level as a picture, and why it is less than it should be.
