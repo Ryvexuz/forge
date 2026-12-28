@@ -114,8 +114,8 @@ pub(super) fn outdated<'a>(origins: &Origins, there: impl Iterator<Item = &'a st
     changed.map(|(path, _)| path.clone()).collect()
 }
 
-/// The project folder without links in it, to measure ways from.
-fn start(root: &Path) -> PathBuf {
+/// The project folder as the disk names it, without links in it. Ways are measured from there.
+pub(super) fn start(root: &Path) -> PathBuf {
     plain_path(&root.canonicalize().unwrap_or_else(|_| root.to_owned()))
 }
 

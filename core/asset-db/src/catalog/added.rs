@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use super::moves::{Content, change_files, lock, refused, visible_path};
-use super::origins::{ORIGINS, Origin, Origins, origins_text, plain_path};
+use super::origins::{ORIGINS, Origin, Origins, origins_text, plain_path, start};
 use super::{
     Catalog, Format, LABELS, Labels, NewContent, NewFile, extension_of, file_name, folder_of,
     labels_text,
@@ -237,7 +237,7 @@ impl Catalog {
                 into => format!("{into}/{name}"),
             };
             if disk.join(&from).is_dir() {
-                if self.root.starts_with(disk.join(&from)) {
+                if start(&self.root).starts_with(disk.join(&from)) {
                     let reason = "the project is in this folder".to_owned();
                     plan.skipped.push((shown(), reason));
                     continue;
