@@ -165,9 +165,6 @@ fn start(level: Option<PathBuf>) -> Result<(), String> {
     let mut options = Options::default();
     options.window.size = studio.settings().window.map_or((1440, 900), Into::into);
     options.window.min_size = (640, 400);
-    if let Some(folder) = studio::door::folder() {
-        studio.share(folder);
-    }
     if let Some(level) = level {
         studio.open(&level);
     }
@@ -191,6 +188,10 @@ fn run<S: Screens + 'static>(
     mut studio: Studio,
     output: Option<Output>,
 ) -> Result<(), String> {
+    let waker = runner.with_window(ViewportId::ROOT, |window| window.waker());
+    if let (Some(waker), Some(folder)) = (waker, studio::door::folder()) {
+        studio.share(folder, move || waker.wake());
+    }
     while runner.step(&mut |ui: &mut Ui| studio.show(ui, output.as_ref()))? {
         profiler::frame();
         studio.serve();

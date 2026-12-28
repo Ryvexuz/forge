@@ -153,8 +153,8 @@ fn an_effect_is_changed_piece_by_piece_and_saved() {
 
     // Each was a step of its own in the panel.
     let undo = format!(r#"{{ "path": "{path}", "command": "undo" }}"#);
-    done(&mut screen, "panel.do", &undo);
-    done(&mut screen, "panel.do", &undo);
+    done(&mut screen, "panel.run", &undo);
+    done(&mut screen, "panel.run", &undo);
     assert_eq!(
         read(&mut screen, &path, "emitters.1.name"),
         name.as_str().into()
@@ -176,7 +176,7 @@ fn a_script_that_fails_leaves_files_as_they_were() {
         &format!(r#"{{ "path": "{path}", "to": {{ "warm_up": 1 }} }}"#),
     );
     let undo = format!(r#"{{ "path": "{path}", "command": "undo" }}"#);
-    done(&mut screen, "panel.do", &undo);
+    done(&mut screen, "panel.run", &undo);
     let level = screen.session().editor.level().clone();
     let object = "object.create({ name = \"New\" })";
     let why = script(&mut screen, &format!("{object}\n{change}\nerror(\"no\")")).unwrap_err();
@@ -187,13 +187,13 @@ fn a_script_that_fails_leaves_files_as_they_were() {
     assert_eq!(*screen.session().editor.level(), level);
     // Even what could be done again still can.
     let redo = format!(r#"{{ "path": "{path}", "command": "redo" }}"#);
-    done(&mut screen, "panel.do", &redo);
+    done(&mut screen, "panel.run", &redo);
     assert_eq!(read(&mut screen, &path, "warm_up"), Loose::Number(1.0));
 
     // What works is one step.
     script(&mut screen, &change).unwrap();
     assert_eq!(read(&mut screen, &path, "warm_up"), Loose::Number(2.0));
-    done(&mut screen, "panel.do", &undo);
+    done(&mut screen, "panel.run", &undo);
     assert_eq!(read(&mut screen, &path, "warm_up"), Loose::Number(1.0));
     // One that is caught inside of a script takes nothing else with it.
     let caught = format!(
@@ -285,11 +285,11 @@ fn every_command_of_a_panel_can_be_called_by_its_name() {
         for known in &listed {
             let id = known.get("command").and_then(Loose::text).unwrap();
             let inputs = format!(r#"{{ "path": "{path}", "command": "{id}" }}"#);
-            done(&mut screen, "panel.do", &inputs);
+            done(&mut screen, "panel.run", &inputs);
             count += 1;
         }
         let wrong = format!(r#"{{ "path": "{path}", "command": "no_such_thing" }}"#);
-        assert!(call(&mut screen, "panel.do", &wrong).is_err());
+        assert!(call(&mut screen, "panel.run", &wrong).is_err());
     }
     assert!(count > 100, "{count}");
 }

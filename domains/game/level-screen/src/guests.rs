@@ -63,7 +63,7 @@ impl LevelScreen {
         let own = match command.effect {
             Effect::Asks => true,
             Effect::Shows => !LENT.contains(&name) && !name.starts_with("object.choose"),
-            _ if name == "panel.do" => matches!(steps(), Some("undo" | "redo")),
+            _ if name == "panel.run" => matches!(steps(), Some("undo" | "redo")),
             _ => OWN.contains(&name),
         };
         match own {

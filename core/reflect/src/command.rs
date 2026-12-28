@@ -702,10 +702,15 @@ impl<C> Default for Commands<C> {
 impl<C> Commands<C> {
     /// # Panics
     ///
-    /// If there is a command of this name and version already.
+    /// If there is a command of this name and version already, or if a script could not write the
+    /// name, as with `do` in it.
     pub fn add(&mut self, command: Command<C>) {
         let key = (command.desc.name.clone(), command.desc.version);
         let full = command.desc.full_name();
+        assert!(
+            command.desc.name.split('.').all(is_word),
+            "a script cannot write the name `{full}`"
+        );
         assert!(
             self.by_name.insert(key, command).is_none(),
             "two commands are called `{full}`"

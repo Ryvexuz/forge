@@ -50,7 +50,7 @@ for each language.
 | `content.put` | Puts something else at a place |
 | `content.add`, `content.remove` | Adds an entry, or takes one away |
 | `file.create`, `file.save` | Makes a file, and writes files that were changed |
-| `panel.commands`, `panel.do` | Lists what the buttons, menus and keys of the panel do, and does it |
+| `panel.commands`, `panel.run` | Lists what the buttons, menus and keys of the panel do, and does it |
 
 ```lua
 file.create({ kind = "effect", path = "effects/fire.bsfx" })
@@ -60,7 +60,7 @@ file.save()
 ```
 
 The editor of the file checks each change, and refuses what it would refuse from a person. A change is a step in the
-panel of that file: `level.undo` takes back only what was done to the level, and `panel.do` with `undo` is for files.
+panel of that file: `level.undo` takes back only what was done to the level, and `panel.run` with `undo` is for files.
 What can be in effects, minds, materials, cutscenes, decals and texts is described from the code that reads them.
 For menus, sound banks and animation graphs `content.describe` gives their documents, `docs/SCREENS.md`,
 `docs/SOUND_BANKS.md` and `docs/GRAPHS.md`.

@@ -708,7 +708,13 @@ fn files(all: &mut Commands<LevelScreen>) {
         }
         Ok(NOTHING)
     };
-    all.add(Command::new("panel.do", "Do in Panel", help, Changes, act));
+    all.add(Command::new(
+        "panel.run",
+        "Run in Panel",
+        help,
+        Changes,
+        act,
+    ));
     let help = "Opens a file of the chosen object in a panel.";
     let edit = |screen: &mut LevelScreen, what: Edit| {
         let path = beside_of(&screen.session, &what.kind);

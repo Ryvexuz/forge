@@ -58,7 +58,7 @@ type Window = Harness<Studio>;
 fn window(folder: &Folder) -> Window {
     let store = Store::at(folder.0.join("settings.json"));
     let mut studio = Studio::new(store, Box::new(|_, _| channel().1));
-    studio.share(folder.doors());
+    studio.share(folder.doors(), || {});
     studio.open(&folder.level());
     let mut window = Harness::new([1440.0, 860.0], studio, |ui, studio| {
         studio.serve();
@@ -279,7 +279,7 @@ fn files_are_shared_as_well() {
     // The person does not want it.
     let undo = [("path", path.as_str().into()), ("command", "undo".into())];
     screen
-        .run_command("panel.do", &undo.into(), Step::default())
+        .run_command("panel.run", &undo.into(), Step::default())
         .unwrap();
     assert_ne!(read(screen), Some(4.0));
     meanwhile(&mut window, || {

@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_editor::session::Session;
@@ -52,6 +53,8 @@ pub struct Studio {
     title: String,
     /// Where the doors for agents and scripts are. Without it there is none.
     doors: Option<PathBuf>,
+    /// Wakes the thread of the window.
+    wake: Arc<dyn Fn() + Send + Sync>,
     door: Option<Door>,
     /// The level whose door could not be opened.
     stuck: Option<PathBuf>,
@@ -77,6 +80,7 @@ impl Studio {
             quitting: false,
             title: String::new(),
             doors: None,
+            wake: Arc::new(|| {}),
             door: None,
             stuck: None,
             ctx: None,
@@ -84,9 +88,12 @@ impl Studio {
     }
 
     /// Lets agents and scripts of this user work on the open level, over sockets in this folder.
-    /// Usually it is [`door::folder`]. Call [`Self::serve`] between frames then.
-    pub fn share(&mut self, folder: PathBuf) {
+    /// Usually it is [`door::folder`]. Call [`Self::serve`] between frames then, and at once after
+    /// `wake`, which other threads call. A window that is covered shows no frames, so asking for
+    /// one would not wake it.
+    pub fn share(&mut self, folder: PathBuf, wake: impl Fn() + Send + Sync + 'static) {
         self.doors = Some(folder);
+        self.wake = Arc::new(wake);
     }
 
     /// Does what agents and scripts want, also while the window is hidden.
@@ -112,8 +119,8 @@ impl Studio {
             && let Some(folder) = &self.doors
             && self.stuck.as_deref() != Some(level)
         {
-            let wake = ctx.clone();
-            match Door::open(folder, level, move || wake.request_repaint()) {
+            let wake = Arc::clone(&self.wake);
+            match Door::open(folder, level, move || wake()) {
                 Ok(Some(door)) => self.door = Some(door),
                 // Another window has it, or it does not work. Either stays so.
                 Ok(None) => self.stuck = Some(level.to_owned()),

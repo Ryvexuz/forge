@@ -353,8 +353,9 @@ mod tests {
                 file(",\"texts\":{\"a\":{\"txt\":\"x\"}}"),
                 "`text` is missing",
             ),
-            (file(",\"texts\":{\"a\":[]}"), "needs { }"),
-            (file(",\"texts\":[]"), "needs { }"),
+            (file(",\"texts\":{\"a\":[1]}"), "needs { }"),
+            (file(",\"texts\":{\"a\":[]}"), "`text` is missing"),
+            (file(",\"texts\":[1]"), "needs { }"),
             (
                 file(",\"texts\":{\"a\":{\"text\":\"x\"},\"a\":{\"text\":\"y\"}}"),
                 "uplicate",
