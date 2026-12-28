@@ -5,25 +5,31 @@
 //! a lamp, the glow of the surface and what the probes there know already light it, so light goes on
 //! from surface to surface. Each probe keeps what comes from every direction and how far away things
 //! are, so that it does not light what is behind a wall.
+mod glance;
 mod outlook;
 mod shape;
 mod sight;
+mod swatch;
 mod tree;
+mod units;
 
+pub(super) use glance::{Glances, WISHES};
 use outlook::Outlooks;
 pub(super) use shape::{Body, Shape, mean, whole};
 
 use super::lamps::{PackedLight, pack};
-use super::pipelines::{HDR, Sampling, layout, source};
+use super::pipelines::{HDR, Hunter, Sampling, layout, module, ray_module};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use swatch::{Skin, Swatches};
 use tree::{DEEPEST, NAMES, Quad, Span, grow, inside_after, surface};
+use units::Units;
 /// The shadows of the lamps that light each pixel for itself, a channel each.
 const OPEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -648,16 +654,23 @@ fn branches(things: &[(&Shape, &Rows, Span)], more: usize) -> Vec<(usize, u32, S
 struct Kept {
     shape: Arc<Shape>,
     from: [u32; 2],
+    /// What the card has made of it for its own units.
+    built: Option<units::Built>,
 }
 
 /// The shapes that rays run through, each once however often it is placed.
 struct Pool {
     quads: wgpu::Buffer,
     triangles: wgpu::Buffer,
-    /// Taken and all there is of each.
+    /// What each triangle looks like from near, and the pictures for that.
+    skins: wgpu::Buffer,
+    swatches: Swatches,
+    /// Taken of each of the first two. The third goes with the second.
     used: [u64; 2],
     kept: BTreeMap<usize, Kept>,
     limit: u64,
+    /// With these the boxes are not for the card.
+    units: Option<Units>,
 }
 
 fn name_of(shape: &Arc<Shape>) -> usize {
@@ -673,12 +686,30 @@ fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     })
 }
 
+fn corners(device: &wgpu::Device, size: u64, has_units: bool) -> wgpu::Buffer {
+    use wgpu::BufferUsages as Usage;
+    let more = if has_units {
+        Usage::BLAS_INPUT
+    } else {
+        Usage::empty()
+    };
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("triangles of shapes"),
+        size: size.max(256),
+        usage: Usage::STORAGE | Usage::COPY_DST | more,
+        mapped_at_creation: false,
+    })
+}
+
 impl Pool {
-    fn new(ctx: &GpuContext) -> Self {
+    fn new(ctx: &GpuContext, units: Option<Units>) -> Self {
         let device = &ctx.device;
         Self {
             quads: storage(device, "boxes of shapes", 0),
-            triangles: storage(device, "triangles of shapes", 0),
+            triangles: corners(device, 0, units.is_some()),
+            units,
+            skins: storage(device, "skins of triangles", 0),
+            swatches: Swatches::new(device),
             used: [0; 2],
             kept: BTreeMap::new(),
             limit: ctx
@@ -689,25 +720,47 @@ impl Pool {
         }
     }
 
-    fn bytes(shape: &Shape) -> [u64; 2] {
+    fn bytes(&self, shape: &Shape) -> [u64; 2] {
+        let boxes = size_of_val(&shape.quads[..]) as u64;
         [
-            size_of_val(&shape.quads[..]) as u64,
+            if self.units.is_some() { 0 } else { boxes },
             size_of_val(&shape.triangles[..]) as u64,
         ]
     }
 
-    fn put(&mut self, queue: &wgpu::Queue, shape: &Arc<Shape>) {
-        let size = Self::bytes(shape);
+    /// `built` is what the card has made of it before.
+    fn put(&mut self, ctx: &GpuContext, shape: &Arc<Shape>, built: Option<units::Built>) {
+        let queue = &ctx.queue;
+        let size = self.bytes(shape);
         let from = [
             (self.used[0] / size_of::<Quad>() as u64) as u32,
             (self.used[1] / size_of::<shape::Triangle>() as u64) as u32,
         ];
-        // Among all others they begin elsewhere.
-        let quads: Vec<Quad> = shape.quads.iter().map(|quad| quad.after(from)).collect();
-        queue.write_buffer(&self.quads, self.used[0], cast_slice(&quads));
-        queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
+        let places: Vec<_> = (shape.swatches.iter())
+            .map(|swatch| self.swatches.place(queue, swatch))
+            .collect();
+        let known = shape.skins.iter().map(|skin| skin.among(&places));
+        let mut skins: Vec<Skin> = known.collect();
+        skins.resize(shape.triangles.len(), Skin::default());
+        let first = u64::from(from[1]) * size_of::<Skin>() as u64;
+        let built = if let Some(units) = &mut self.units {
+            let order = units::order(shape);
+            let triangles: Vec<_> = order.iter().map(|i| shape.triangles[*i as usize]).collect();
+            skins = order.iter().map(|i| skins[*i as usize]).collect();
+            queue.write_buffer(&self.triangles, self.used[1], cast_slice(&triangles));
+            let plan = || units.plan(&ctx.device, shape, &self.triangles, from[1]);
+            Some(built.unwrap_or_else(plan))
+        } else {
+            // Among all others they begin elsewhere.
+            let quads: Vec<Quad> = shape.quads.iter().map(|quad| quad.after(from)).collect();
+            queue.write_buffer(&self.quads, self.used[0], cast_slice(&quads));
+            queue.write_buffer(&self.triangles, self.used[1], cast_slice(&shape.triangles));
+            None
+        };
+        queue.write_buffer(&self.skins, first, cast_slice(&skins));
         let shape = shape.clone();
-        self.kept.insert(name_of(&shape), Kept { shape, from });
+        self.kept
+            .insert(name_of(&shape), Kept { shape, from, built });
         self.used = std::array::from_fn(|k| self.used[k] + size[k]);
     }
 
@@ -724,26 +777,29 @@ impl Pool {
         if missing.is_empty() {
             return false;
         }
+        let news = missing.values().flat_map(|shape| shape.swatches.iter());
+        let news: BTreeSet<_> = news.map(Arc::as_ptr).collect();
+        let grown = self.swatches.reserve(ctx, news.len());
         let mut need = self.used;
         for shape in missing.values() {
-            let size = Self::bytes(shape);
+            let size = self.bytes(shape);
             need = std::array::from_fn(|k| need[k] + size[k]);
         }
         let room = [self.quads.size(), self.triangles.size()];
         if (0..2).all(|k| need[k] <= room[k]) {
             for shape in missing.into_values() {
-                self.put(&ctx.queue, shape);
+                self.put(ctx, shape, None);
             }
-            return false;
+            return grown;
         }
         // Start over with what is in use. The nearest come first, in case not all of it fits.
-        self.kept.clear();
+        let mut before = std::mem::take(&mut self.kept);
         self.used = [0; 2];
         let mut size = [0; 2];
         let mut list: Vec<&Arc<Shape>> = Vec::new();
         let mut listed = HashSet::new();
         for thing in wanted {
-            let more = Self::bytes(thing.shape);
+            let more = self.bytes(thing.shape);
             let sum = std::array::from_fn(|k| size[k] + more[k]);
             if sum.iter().all(|s| *s <= self.limit) && listed.insert(name_of(thing.shape)) {
                 size = sum;
@@ -752,9 +808,13 @@ impl Pool {
         }
         let with_more = |size: u64| (size + size / 2).max(1 << 16).min(self.limit) / 256 * 256;
         self.quads = storage(&ctx.device, "boxes of shapes", with_more(size[0]));
-        self.triangles = storage(&ctx.device, "triangles of shapes", with_more(size[1]));
+        self.triangles = corners(&ctx.device, with_more(size[1]), self.units.is_some());
+        let count = self.triangles.size() / size_of::<shape::Triangle>() as u64;
+        let skins = count * size_of::<Skin>() as u64;
+        self.skins = storage(&ctx.device, "skins of triangles", skins);
         for shape in list {
-            self.put(&ctx.queue, shape);
+            let built = before.remove(&name_of(shape)).and_then(|kept| kept.built);
+            self.put(ctx, shape, built);
         }
         true
     }
@@ -763,6 +823,16 @@ impl Pool {
     fn tidy(&mut self) {
         self.kept
             .retain(|_, kept| Arc::strong_count(&kept.shape) > 1);
+        self.swatches.tidy();
+    }
+
+    /// Gives back what the trees of the card do not need. Whether any has changed.
+    fn shrink(&mut self, queue: &wgpu::Queue) -> bool {
+        let trees = self
+            .kept
+            .values_mut()
+            .filter_map(|kept| kept.built.as_mut());
+        (self.units.as_ref()).is_some_and(|units| units.shrink(queue, trees))
     }
 }
 
@@ -789,6 +859,8 @@ struct Pipelines {
 
 /// What the frames share. Made when light bounces for the first time.
 struct Works {
+    /// Whether it may use what the card has for rays.
+    units: bool,
     grids: Grids,
     before: Before,
     pool: Pool,
@@ -810,6 +882,8 @@ struct Works {
     /// Turns that send rays in this frame, and all.
     now: [u32; 2],
     outlooks: Option<outlook::Works>,
+    /// Rays for each pixel of what is smooth. There are none without outlooks, as rougher things have those.
+    glances: Option<glance::Works>,
     /// The tree of things as the card has it, and of what is in it the number of the thing and a branch of its
     /// own tree.
     boxes: Vec<Quad>,
@@ -879,21 +953,33 @@ impl Bounce {
         ctx: &Arc<GpuContext>,
         frame: &wgpu::BindGroupLayout,
         mirrored: bool,
+        units: bool,
     ) -> bool {
+        if self
+            .works
+            .as_ref()
+            .is_some_and(|works| works.units != units)
+        {
+            self.end(&ctx.device);
+        }
         let is_new = self.works.is_none();
         if is_new {
             self.pictures = pictures(&ctx.device, true);
             self.views = viewed(&self.pictures);
         }
-        let works = self.works.get_or_insert_with(|| Works::new(ctx, frame));
+        let works = self
+            .works
+            .get_or_insert_with(|| Works::new(ctx, frame, units));
         let mirrored = mirrored && outlook::Pictures::fit(ctx);
         if mirrored == self.outlooks.is_whole {
             return is_new;
         }
         self.outlooks = outlook::Pictures::new(&ctx.device, mirrored);
         works.grids.outlooks = Outlooks::new();
-        works.outlooks = mirrored
-            .then(|| outlook::Works::new(ctx, [frame, &works.trace_layout], &self.outlooks));
+        let (hunter, rays) = (works.hunter(), &works.trace_layout);
+        works.outlooks =
+            mirrored.then(|| outlook::Works::new(ctx, [frame, rays], hunter, &self.outlooks));
+        works.glances = mirrored.then(|| glance::Works::new(ctx, [frame, rays], hunter));
         // With what it is to bind.
         works.trace_from = None;
         true
@@ -927,12 +1013,12 @@ impl Bounce {
     }
 
     pub(super) fn run(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::BindGroup,
         stamps: Stamps,
     ) {
-        if let Some(works) = &self.works {
+        if let Some(works) = &mut self.works {
             works.run(encoder, frame, stamps, &self.outlooks);
         }
     }
@@ -974,6 +1060,36 @@ impl Bounce {
         })
     }
 
+    /// Room for what smooth surfaces mirror, for one pixel in four.
+    pub(super) fn glances(&self, device: &wgpu::Device, size: wgpu::Extent3d) -> Option<Glances> {
+        let works = self.works.as_ref()?.glances.as_ref()?;
+        Some(works.room(device, size))
+    }
+
+    /// Whether everything is there that finds it. `waits` for shaders that are not ready.
+    pub(super) fn can_glance(&mut self, waits: bool) -> bool {
+        self.works.as_mut().is_some_and(|works| {
+            let ready = works.trace_from.is_some();
+            ready && (works.glances.as_mut()).is_some_and(|glances| glances.is_ready(waits))
+        })
+    }
+
+    /// Finds what the surfaces mirror that are in `glances`. The depth of the picture must be there.
+    pub(super) fn glance(
+        &self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::BindGroup,
+        glances: &Glances,
+        stamps: Stamps,
+    ) {
+        let Some(works) = &self.works else { return };
+        if let (Some(all), Some(rays)) = (&works.glances, &works.trace_from) {
+            let looks = (&works.pool.skins, &works.pool.swatches.view);
+            all.run(ctx, encoder, (frame, rays), glances, looks, stamps);
+        }
+    }
+
     /// Fills that. The distances must be there, and how open places are to the light around if anybody asks.
     pub(super) fn gather(
         &self,
@@ -999,8 +1115,10 @@ impl Bounce {
 }
 
 impl Works {
-    fn new(ctx: &Arc<GpuContext>, frame: &wgpu::BindGroupLayout) -> Self {
+    fn new(ctx: &Arc<GpuContext>, frame: &wgpu::BindGroupLayout, units: bool) -> Self {
         let device = &ctx.device;
+        let own = units.then(|| Units::new(ctx)).flatten();
+        let hunter = Hunter::of(own.is_some());
         let buffer = |ty| wgpu::BindingType::Buffer {
             ty,
             has_dynamic_offset: false,
@@ -1015,7 +1133,13 @@ impl Works {
             view_dimension: wgpu::TextureViewDimension::D2Array,
         };
         let compute = wgpu::ShaderStages::COMPUTE;
-        let trace = [uniform, read, read, read, read, read, read, write];
+        let boxes = match hunter {
+            Hunter::Boxes => read,
+            Hunter::Units => wgpu::BindingType::AccelerationStructure {
+                vertex_return: false,
+            },
+        };
+        let trace = [uniform, boxes, read, read, read, read, read, write];
         let trace_layout = layout(device, "rays", compute, &trace);
         let keep = [
             uniform, read, read, write, write, shown, shown, shown, write, shown,
@@ -1043,16 +1167,14 @@ impl Works {
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
             let near_layout = near_layout.clone();
             let work = move || {
+                let device = &ctx.device;
                 let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
-                    let device = &ctx.device;
-                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(name),
-                        source: wgpu::ShaderSource::Wgsl(source(Sampling::Four, name).into()),
-                    });
+                    let module = module(device, Sampling::Four, name);
                     self::pipeline(device, &module, entry, groups)
                 };
+                let trace = ray_module(device, hunter, "trace");
                 Pipelines {
-                    trace: pipeline("trace", "cs_trace", &[&frame, &trace_layout]),
+                    trace: self::pipeline(device, &trace, "cs_trace", &[&frame, &trace_layout]),
                     keep: pipeline("keep", "cs_keep", &[&keep_layout]),
                     nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
                 }
@@ -1065,9 +1187,10 @@ impl Works {
         };
         let spacings = [SPACING[0], SPACING[1], SPACING[2], 0.0];
         Self {
+            units,
             grids: Grids::new(),
             before: Before::default(),
-            pool: Pool::new(ctx),
+            pool: Pool::new(ctx, own),
             trace_layout,
             keep_layout,
             near_layout,
@@ -1093,9 +1216,14 @@ impl Works {
             ],
             now: [0; 2],
             outlooks: None,
+            glances: None,
             boxes: Vec::new(),
             held: Vec::new(),
         }
+    }
+
+    const fn hunter(&self) -> Hunter {
+        Hunter::of(self.pool.units.is_some())
     }
 
     fn is_ready(&mut self, waits: bool) -> bool {
@@ -1154,10 +1282,13 @@ impl Works {
         near.truncate(THINGS);
         let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
         self.pool.tidy();
-        let mut renewed = self.pool.fill(ctx, &placed);
+        // Before there are new ones, which the card builds later in this frame.
+        let mut renewed = self.pool.shrink(&ctx.queue);
+        renewed |= self.pool.fill(ctx, &placed);
         let mut from = Vec::with_capacity(near.len());
         let mut solid = Vec::with_capacity(near.len());
         let mut rows = Vec::with_capacity(near.len());
+        let mut trees = Vec::with_capacity(near.len());
         for (_, span, thing) in &near {
             let kept = self.pool.kept.get(&name_of(thing.shape));
             unmet += usize::from(kept.is_none());
@@ -1165,6 +1296,9 @@ impl Works {
                 continue;
             };
             from.push(kept.from);
+            if let Some(built) = &kept.built {
+                trees.push((built.clone(), kept.from[1], thing.transform));
+            }
             solid.push((&**thing.shape, &thing.transform, *span));
             rows.push(Thing {
                 rows: back,
@@ -1254,8 +1388,22 @@ impl Works {
                     ..rows[thing]
                 }
             });
-            let sorted: Vec<Thing> = sorted.collect();
-            renewed |= write(&mut self.top, "tree of things", cast_slice(&quads));
+            let mut sorted: Vec<Thing> = sorted.collect();
+            if let Some(units) = &mut self.pool.units {
+                // They know each thing as one, and its triangles only.
+                sorted = (rows.iter().zip(&from))
+                    .map(|(thing, from)| Thing {
+                        root: from[1],
+                        ..*thing
+                    })
+                    .collect();
+                let trees = trees
+                    .iter()
+                    .map(|(built, first, rows)| (built, *first, rows));
+                renewed |= units.place(device, trees);
+            } else {
+                renewed |= write(&mut self.top, "tree of things", cast_slice(&quads));
+            }
             renewed |= write(&mut self.things, "things", cast_slice(&sorted));
             self.boxes = quads;
         }
@@ -1269,9 +1417,8 @@ impl Works {
         }
         if renewed || self.trace_from.is_none() {
             let rays = |turns: &wgpu::Buffer, found: &wgpu::Buffer| {
+                let units = self.pool.units.as_ref().map(Units::binding);
                 let buffers = [
-                    &self.hunt,
-                    &self.pool.quads,
                     &self.pool.triangles,
                     &self.top,
                     &self.things,
@@ -1279,7 +1426,9 @@ impl Works {
                     turns,
                     found,
                 ];
-                let all = buffers.map(wgpu::Buffer::as_entire_binding);
+                let boxes = units.unwrap_or_else(|| self.pool.quads.as_entire_binding());
+                let mut all = vec![self.hunt.as_entire_binding(), boxes];
+                all.extend(buffers.map(wgpu::Buffer::as_entire_binding));
                 bind(device, "rays", &self.trace_layout, &all)
             };
             self.trace_from = Some(rays(&self.turns, &self.found));
@@ -1334,12 +1483,15 @@ impl Works {
     }
 
     fn run(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::BindGroup,
         stamps: Stamps,
         outlooks: &outlook::Pictures,
     ) {
+        if let Some(units) = &mut self.pool.units {
+            units.build(encoder);
+        }
         let [sending, all] = self.now;
         let (Some(pipelines), Some(trace), Some(keep)) =
             (&self.pipelines, &self.trace_from, &self.keep_from)

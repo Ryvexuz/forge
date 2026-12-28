@@ -1155,6 +1155,12 @@ pub struct Quality {
     /// This is how many times 64 rays that takes in each frame at least, while there is something to find. With zero
     /// they show it softly.
     pub outlooks: u32,
+    /// Those that are really smooth, such as windows, send a ray for one pixel in four instead where that is so. It
+    /// finds what is there with its pictures. This needs [`Self::outlooks`].
+    pub glances: bool,
+    /// Rays go through trees that the graphics card builds itself, with the units that it has for that. The result is
+    /// the same and takes a part of the time. Without such units, or without this, shaders do it.
+    pub ray_units: bool,
     /// How many small things that glow light what is around them as lamps do, where light bounces. The
     /// others give no light, those that matter least in the picture first.
     pub glows: u32,
@@ -1199,6 +1205,8 @@ impl Quality {
         bounce: 0,
         mirrors: 0,
         outlooks: 0,
+        glances: false,
+        ray_units: true,
         glows: 0,
         sharp_glows: 0,
         mist: 64,
@@ -1223,6 +1231,8 @@ impl Quality {
         bounce: 96,
         mirrors: 0,
         outlooks: 0,
+        glances: false,
+        ray_units: true,
         glows: 12,
         sharp_glows: 8,
         mist: 96,
@@ -1244,6 +1254,7 @@ impl Quality {
         bounce: 192,
         mirrors: 64,
         outlooks: 48,
+        glances: true,
         glows: 32,
         sharp_glows: 16,
         mist: 128,

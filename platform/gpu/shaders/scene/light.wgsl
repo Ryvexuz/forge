@@ -42,6 +42,7 @@ const MIRRORS: u32 = 32u;       // what stands around in smooth surfaces
 const UNSEEN: u32 = 16u;        // surfaces that are not in the depth pass, or not alone at their pixel
 
 const GLOWS: u32 = 128u;        // small things that glow and light each pixel for itself
+const GLANCES: u32 = 256u;      // rays of their own for what smooth surfaces mirror
 
 fn lacks(what: u32) -> bool {
     return (without & what) != 0u;

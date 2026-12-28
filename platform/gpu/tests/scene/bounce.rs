@@ -451,7 +451,12 @@ fn leaves_that_are_there_by_a_part_let_the_rest_of_the_sky_through() {
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
     ];
-    for there in [0.25, 0.6] {
+    // Once with what the card has for rays, if it has that, and once with shaders alone.
+    for (there, ray_units) in [(0.25, true), (0.6, true), (0.25, false), (0.6, false)] {
+        scene.renderer_mut().set_quality(Quality {
+            ray_units,
+            ..Quality::HIGH
+        });
         // Black leaves, so that all light is that of the sky.
         let of = r#"{"alphaMode":"MASK","alphaCutoff":0.1,"doubleSided":true,
             "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0},

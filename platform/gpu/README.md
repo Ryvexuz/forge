@@ -164,6 +164,18 @@ Rays walk two trees, one of things and one of the triangles in each, in a single
 of 48 bytes in all, and the nearest is next (`src/scene/bounce/tree.rs`). Things that are long or large, such as a
 street that is one model, are in the upper tree with several of their branches, so that rays do not enter all of it.
 
+Where the graphics card has units for rays (`VK_KHR_ray_query`) it builds both trees itself, and those units walk them
+(`src/scene/bounce/units.rs`, `units.wgsl`). They find the same. `Quality::ray_units` turns them off. By day in the
+Bistro, 1920 × 1080 on a Radeon 740M:
+
+| | Bounced light | What smooth surfaces mirror |
+|---|---|---|
+| Shaders, as they were | 6.5 ms | 5.8 ms |
+| Shaders that keep little for each ray, and trust their own loops to end | 4.2 ms | 3.8 ms |
+| Units of the card | 2.7 ms | 2.3 ms |
+
+wgpu calls this part of it experimental, so nothing depends on it.
+
 - A lamp that goes out leaves a quarter of its bounced light after 10 frames, and less than a hundredth after
   90. What a lamp or the sun gives directly changes at once.
 - Walls should be thicker than a tenth of a metre. Next to things much smaller than 1.25 metres, such as the
@@ -223,7 +235,7 @@ Foundry from 3.2 to 2.5 and in a wood from 3.3 to 2.2.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | Probes that trace triangles | Things with joints, grass, reflections traced for each pixel |
+| Here | Probes that trace triangles, and [a ray for each pixel in four of what is smooth](#rays-for-what-is-smooth) | Things with joints, grass |
 | [Godot's SDFGI](https://docs.godotengine.org/en/stable/tutorials/3d/global_illumination/using_sdfgi.html) | Probes that trace a field of distances | Things that move do not block light, and what glows must not change |
 | [Unity's probe volumes](https://docs.unity3d.com/Manual/urp/probevolumes.html) | Probes that are baked in the editor | Whatever is not baked, except for the colour of the sky |
 | [Unreal's Lumen](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) | Rays from the picture and its surroundings, against fields of distances or triangles | Things with joints without ray tracing hardware |
@@ -581,8 +593,8 @@ parts in large steps and stops at the exact pixel where it meets something, as i
 [AMD's FidelityFX SSSR](https://gpuopen.com/fidelityfx-sssr/), and takes the colour from the picture before
 this one. The rougher the surface and the longer the way, the softer the part of the picture that it takes.
 
-- What is outside of the picture, or hidden behind something in it, comes from [outlooks](#outlooks) where light
-  bounces. Without them the surface shows what [probes](#light-that-bounces) see from there, softly, or the sky.
+- What is outside of the picture, or hidden behind something in it, comes from [rays](#rays-for-what-is-smooth) or
+  [outlooks](#outlooks) where light bounces. Without them the surface shows what [probes](#light-that-bounces) see from there, softly, or the sky.
   Towards the edges of the picture one blends into the other.
 - Surfaces with a roughness above 0.4 have no mirrors, and from 0.28 on they fade. Edges of what a rougher
   surface mirrors are sharper than they should be, as one ray per pixel does not see what is next to them.
@@ -641,6 +653,31 @@ In a street of 2.8 million triangles at 1920 × 1080 on a Radeon 740M they take 
 to look for, and 44 MB. What surfaces take longer is too little to measure. Unreal has traced reflections in Lumen,
 which start at each pixel, so they are sharper; Unity and Godot have reflection probes, which somebody has to place, and
 which do not follow a lamp unless they are drawn again.
+
+### Rays for what is smooth
+
+An outlook has one colour for each triangle, and a window shows more than that. So models with a roughness below 0.3
+get rays of their own, for one pixel in four (`src/scene/bounce/glance.rs`):
+
+1. A pass draws how those surfaces lie, with their relief.
+2. Each of its pixels follows the depth of the picture. Where that finds nothing, it goes into a list.
+3. The pixels in the list send a ray through the triangles of the [bounced light](#light-that-bounces). These have
+   what they look like from near as well: pictures of 128 texels a side, smooth edges, and holes where the picture has
+   some. If the last picture shows the place, its light comes from there. Otherwise the sun, all lamps and the probes
+   light it, with shadows of the sun and the two lamps that give the most.
+4. The scene pass takes what the four nearest pixels have found that lie as it does.
+
+`tests/scene/glances.rs` has a polished pane with a painted wall and a ball behind the eye. What it shows is 7 % off
+from a picture of the same things on the other side of the pane, and 31 % with outlooks alone. It also draws that with
+[units for rays](#light-that-bounces) and with shaders, which differ by less than 0.1 %.
+
+By day in the Bistro 2.5 % of the picture gets such rays, windows for the most part, which takes 2.3 ms on a Radeon 740M
+at 1920 × 1080.
+
+- Edges of what a surface with a roughness of 0.1 to 0.3 mirrors are sharper than they should be, as there is one ray.
+- Figures with joints and grass are missing where the picture does not show them. The ground, meshes of the world and
+  materials of nodes still show outlooks.
+- `Quality::glances` turns it off. `high` and `best` have it.
 
 ## Computed sky
 
