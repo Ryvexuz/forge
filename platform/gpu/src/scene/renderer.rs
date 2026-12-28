@@ -41,6 +41,7 @@ use super::surroundings::{Blurrer, Panorama, Surroundings};
 use super::temporal::{Temporal, Turns};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
+use super::water::{Basin, Waters};
 use super::wide::{LoadedTile, TileLoader, WideGround, WideTile};
 use super::{
     Backdrop, Display, MAX_COVERS, MAX_LIGHTS, PointLight, Quality, Sky, Smoothing, Vec3, dot, sub,
@@ -602,6 +603,7 @@ pub struct SceneRenderer {
     mist: mist::Air,
     eyes: Eyes,
     marks: Marks,
+    waters: Waters,
     particles: Particles,
     quality: Quality,
     waits: bool,
@@ -806,6 +808,7 @@ impl SceneRenderer {
             mist: mist::Air::new(device),
             eyes: Eyes::new(device),
             marks: Marks::new(format),
+            waters: Waters::default(),
             particles: Particles::new(light),
             painted: blurrer.blank(&ctx, atmosphere.picture()),
             atmosphere,
@@ -1325,6 +1328,7 @@ impl SceneRenderer {
         for look in looks.chain(frame.ribbons.iter().map(|b| &b.look)) {
             self.particles.check(look).map_err(GpuError::InvalidInput)?;
         }
+        Waters::check(frame.waters)?;
         for id in frame.grounds {
             self.grounds.check(*id).map_err(GpuError::InvalidInput)?;
         }
@@ -1451,7 +1455,8 @@ impl SceneRenderer {
         self.models.look_at(frame.models, frame.stands, &gaze);
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
         let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
-        if placed.iter().any(|d| d.through)
+        let wet = frame.display != Display::Wire && self.waters.prepare(&ctx, frame.waters, &view);
+        if (wet || placed.iter().any(|d| d.through))
             && let Some(targets) = &self.targets
             && targets.behind.is_none()
         {
@@ -1713,8 +1718,11 @@ impl SceneRenderer {
         let meshes = !(loaded.items.is_empty() && moving.is_empty());
         let meshes = meshes.then(|| p.mesh.job(lacks)).flatten();
         let others = self.grounds.jobs(lacks).chain(meshes).collect();
-        let compiling =
-            self.models.fit(gpu, lacks, all, others, self.waits) || self.models.graphs.busy();
+        let compiling = self.models.fit(gpu, lacks, all, others, self.waits)
+            | self
+                .waters
+                .fit(gpu, self.light, (sampling, lacks), self.waits)
+            || self.models.graphs.busy();
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches, first_glowing);
         let [all, bits, maps_of] = &self.lights;
@@ -2197,7 +2205,8 @@ impl SceneRenderer {
         }
 
         if let Some(turns) = &mut targets.turns {
-            if !displaced.is_empty() || !swayers.is_empty() || !grass.is_empty() {
+            let moves = !displaced.is_empty() || !swayers.is_empty() || !grass.is_empty();
+            if moves || self.waters.moves() {
                 turns.need_movers(&ctx.device, inner);
             }
             if !clear_models.is_empty() || !glass.is_empty() || !sprites.is_empty() {
@@ -2454,7 +2463,7 @@ impl SceneRenderer {
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
-        if shades || gathers.is_some() || mirrored || globals.mist[0] > 0.0 {
+        if shades || gathers.is_some() || mirrored || wet || globals.mist[0] > 0.0 {
             let (from, to) = (&targets.distance_from, &targets.distance);
             full(enc, "distance", &p.distance, from, to, part, clear);
         }
@@ -2521,7 +2530,7 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(depth_target(
                     &targets.depth,
                     None,
-                    twice || apart || marked,
+                    twice || apart || marked || wet,
                 )),
                 timestamp_writes: stamps.pass(Part::Solid),
                 occlusion_query_set: None,
@@ -2553,10 +2562,34 @@ impl SceneRenderer {
             } else {
                 sky(&mut pass);
             }
-            if !twice && !apart && !split {
+            if !twice && !apart && !split && !wet {
                 veils(&mut pass, &glass);
                 last(&mut pass);
             }
+        }
+        let basin = Basin {
+            color: &targets.color,
+            depth: &targets.depth,
+            distance: &targets.distance,
+            frame: &targets.frame,
+            world: &loaded.bindings,
+        };
+        if let (true, Some((_, first))) = (wet, &targets.behind) {
+            let times = || stamps.pass(Part::Water);
+            if let Some([x, y, width, height]) = self.waters.seen(inner) {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("behind water"),
+                    color_attachments: &[Some(color_target(first, clear))],
+                    timestamp_writes: times(),
+                    ..Default::default()
+                });
+                pass.set_scissor_rect(x, y, width, height);
+                pass.set_pipeline(&p.resolve);
+                pass.set_bind_group(0, &targets.resolve_from, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let count = self.waters.lay(gpu, enc, &basin, (sampling, lacks), times);
+            draws.set(draws.get() + count);
         }
         let solid_scene = (targets.turns.as_ref()).and_then(|turns| turns.solid.as_ref());
         let solid_scene = solid_scene.filter(|_| twice || apart || split);
@@ -2567,28 +2600,22 @@ impl SceneRenderer {
                 copy.size(),
             );
         }
-        if split {
+        let dims = wet && self.waters.is_around_eye();
+        // Glass and the like have their own pass where something has to know what is behind them.
+        if twice || split || (wet && !apart) {
+            if let (true, Some((copy, first))) = (twice, &targets.behind) {
+                let from = &targets.resolve_from;
+                full(enc, "resolve", &p.resolve, from, first, Part::Clear, clear);
+                models.pipelines().halve(&ctx, &self.layouts, enc, copy);
+            }
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("see-through"),
                 color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, true)),
-                timestamp_writes: stamps.pass(Part::Clear),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &targets.frame, &[]);
-            pass.set_bind_group(1, &loaded.bindings, &[]);
-            veils(&mut pass, &glass);
-            last(&mut pass);
-        }
-        if let (true, Some((copy, first))) = (twice, &targets.behind) {
-            let from = &targets.resolve_from;
-            full(enc, "resolve", &p.resolve, from, first, Part::Clear, clear);
-            models.pipelines().halve(&ctx, &self.layouts, enc, copy);
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("see-through"),
-                color_attachments: &[Some(color_target(&targets.color, wgpu::LoadOp::Load))],
-                depth_stencil_attachment: Some(depth_target(&targets.depth, None, apart || marked)),
+                depth_stencil_attachment: Some(depth_target(
+                    &targets.depth,
+                    None,
+                    apart || marked || dims,
+                )),
                 timestamp_writes: stamps.pass(Part::Clear),
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -2618,7 +2645,7 @@ impl SceneRenderer {
                 at += usize::from(next.is_some());
                 let ends = at == groups.len();
                 // With nothing in front, the layer can wait until the samples become one.
-                let waits = ends && next.is_none() && sprites.is_empty() && !adds;
+                let waits = ends && next.is_none() && sprites.is_empty() && !adds && !dims;
                 if let Some(layer) = layer {
                     draws.set(draws.get() + clouds.len() as u32);
                     let world = [&targets.frame, &loaded.bindings];
@@ -2653,6 +2680,20 @@ impl SceneRenderer {
                 }
             }
         }
+        if dims {
+            let times = stamps.pass(Part::Water);
+            let mut count = self.waters.dim(gpu, enc, &basin, (sampling, lacks), times);
+            if let Some((_, solid)) = solid_scene {
+                // Water around the eye is no reason to forget what is behind it.
+                let basin = Basin {
+                    color: solid,
+                    ..basin
+                };
+                let times = stamps.pass(Part::Water);
+                count += self.waters.dim(gpu, enc, &basin, (sampling, lacks), times);
+            }
+            draws.set(draws.get() + count);
+        }
 
         let turn = self.temporal.as_ref().map_or(0, Temporal::turn);
         if let (Some(temporal), Some(turns), Some(adding)) =
@@ -2661,6 +2702,7 @@ impl SceneRenderer {
             // Depth, and what else has to be there, is final by now.
             let moves = grass.iter().any(|patch| patch.away < sways);
             let moves = moves || !displaced.is_empty() || !swayers.is_empty();
+            let moves = moves || self.waters.moves();
             let ways = turns.movers.as_ref().filter(|_| moves && !wire);
             if let Some(ways) = ways {
                 let empty = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
@@ -2685,6 +2727,9 @@ impl SceneRenderer {
                 if grass.iter().any(|patch| patch.away < sways) {
                     self.grass.draw(&mut pass, &adding.blades);
                 }
+                let kind = (sampling, lacks);
+                let count = self.waters.draw_moved(gpu, &mut pass, &basin, kind);
+                draws.set(draws.get() + count);
             }
             use wgpu::BindingResource::{Sampler, TextureView};
             let (none, part) = (&self.nothing, Part::Past);
@@ -3786,7 +3831,7 @@ pub(super) fn color_target(
     }
 }
 
-fn depth_target(
+pub(super) fn depth_target(
     view: &wgpu::TextureView,
     clear: Option<f32>,
     keep: bool,

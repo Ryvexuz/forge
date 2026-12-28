@@ -37,6 +37,7 @@ mod shapes;
 mod structure;
 mod terrain;
 mod viewport;
+mod water;
 
 pub use acting::{Act, Acted, ByHand, Look, Posed};
 pub use hanging::Joints;
@@ -408,6 +409,7 @@ pub struct LevelEditor {
     /// Counts everything that happens to the level, drags and strokes included.
     moment: u64,
     ground_shown: Mutex<paths::ShownGround>,
+    basins_shown: Mutex<water::ShownBasins>,
     laid: Arc<ShownPaths>,
     figures: BTreeMap<String, Arc<Joints>>,
     act: Act,
@@ -432,6 +434,7 @@ impl LevelEditor {
             revision: 0,
             moment: 0,
             ground_shown: Mutex::default(),
+            basins_shown: Mutex::default(),
             laid: Arc::default(),
             figures: BTreeMap::new(),
             act: Act::default(),

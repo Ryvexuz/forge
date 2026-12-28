@@ -12,6 +12,7 @@ use live_link::land::{Land, LandTile};
 use live_link::level_document::{
     Body, Collider, LevelDocument, NavLink, NavSize, NavVolume, ResolvedEntity, Shape, Terrain,
 };
+use live_link::water::Basin;
 use navigation::NavMesh;
 use threads::Pool;
 
@@ -21,6 +22,7 @@ use super::super::map::Cell;
 use super::super::plants::{self, Grove};
 use super::super::solid::lots;
 use super::super::state::TERRAIN_ENTITY;
+use super::water::Flooded;
 use super::wide::{Piece, Raster};
 use super::{Change, NavDrawing, POSTS, apply, areas_of, ground, meshes, planted, square_source};
 
@@ -50,6 +52,7 @@ pub struct NavPreview {
     areas: BTreeMap<String, u8>,
     meshes: Vec<NavMesh>,
     parts: BTreeMap<u64, Part>,
+    flooded: Flooded,
     terrain: Option<Terrain>,
     /// Large ground, and the tile that each piece of it in the surfaces was cut from.
     raster: Option<Raster>,
@@ -91,6 +94,7 @@ impl NavPreview {
             self.areas = areas;
             self.meshes = meshes(&self.sizes, &self.pool)?;
             self.parts.clear();
+            self.flooded = Flooded::default();
             self.terrain = None;
             self.raster = None;
             self.pieces.clear();
@@ -193,6 +197,18 @@ impl NavPreview {
             ] {
                 apply(&mut self.meshes, &change)?;
             }
+        }
+        let waters: Vec<_> = (entities.iter())
+            .filter_map(|entity| {
+                let parts = &entity.components;
+                let at = places.get(&entity.id).copied().unwrap_or(entity.transform);
+                let basin = Basin::new(parts.water.as_ref()?, parts.path.as_ref(), at);
+                Some((entity.id, basin, at))
+            })
+            .collect();
+        let waters = waters.iter().map(|(id, basin, at)| (*id, basin, *at));
+        for change in self.flooded.follow(waters, true) {
+            apply(&mut self.meshes, &change)?;
         }
         for mesh in &mut self.meshes {
             if let Some((_, why)) = mesh.rebuild().failed.first() {

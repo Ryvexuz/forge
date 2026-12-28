@@ -29,6 +29,7 @@ use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
 use super::package::PACKED_PICTURES;
 use super::picture::{Lens, Picture};
+use super::pools::Pools;
 use super::project::{LoadedLevel, Project};
 use super::puffs::Puffs;
 
@@ -113,6 +114,7 @@ pub struct Show {
     wardrobe: Wardrobe,
     /// Materials that somebody edits while the game goes on, by asset name.
     tried: BTreeMap<String, Tried>,
+    pools: Pools,
     /// The project whose compressed pictures the renderer uses.
     root: Option<PathBuf>,
     notes: Vec<String>,
@@ -589,12 +591,14 @@ impl Show {
         };
         self.puffs.collect(&picture.effects, view);
         self.marks.collect(&picture.decals, &picture.tracks);
+        self.pools.collect(&picture.waters, view.eye);
         draw(&Frame {
             time: seconds,
             particles: &self.puffs.clouds(),
             ribbons: &self.puffs.trails(),
             decals: &self.marks.decals,
             tracks: &self.marks.tracks(),
+            waters: &self.pools.waters,
             models: &models,
             grounds: self.floor.ids(),
             stands: &self.greenery.stands(),

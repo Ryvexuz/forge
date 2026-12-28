@@ -585,6 +585,45 @@ Light has no upper end, and a screen has. Three steps bring one to the other:
 `tests/scene/eyes.rs` checks that exposure goes as far as it is told, within 5 %, how long that takes, and that
 steps between surfaces stay when dark parts come up by two stops.
 
+## Water
+
+`Frame::waters` has the sea, lakes and rivers. A `Water` has a shape, waves, a colour of its own when it is
+deep, and how far one can look into it. It is drawn after everything solid, over a copy of the picture so far.
+What is below the surface shows through it, bent by the waves, and takes on the colour of the water with every
+metre. Smooth water mirrors the sky and, with [mirrors](#mirrors), what stands around it. White water lies
+along shores, on the crests of high waves and where a river is steep.
+
+- The waves are those of `live_link::water::Swell`, on which things float. `shaders/scene/waves.wgsl` adds them
+  up again, and a test compares the two. The same time gives the same picture.
+- A sea or lake is one grid that is finest below the eye. Waves too short for it, or for a pixel, only make
+  the surface rougher. Ripples bend the light but do not move the surface.
+- With the eye below the surface, everything takes on the colour of the water. `Water::at_eye` says how high
+  still water is there. An eye at the surface sees both.
+- Glass, particles and all else that is transparent is drawn after the water. Below the surface it is hidden
+  from above, such as bubbles in a lake.
+- Nothing of the water is in the depth that mirrors, bounced light and occlusion use, so a mirror shows the
+  ground of a lake where it cannot find the picture of its surface.
+- How far it is to the ground comes from a picture of half the size, so the edge of a bank below the surface
+  has small steps where deep water begins behind it.
+- What a mirror cannot find is the sky, never the ground below the horizon, as beyond open water is more water.
+- From close above the surface, what lies on the ground jumps to the side where a post stands before it, as what
+  is in front of the water is not looked through, and edges of what the water mirrors have small steps.
+- Light does not gather on the ground below waves, and nothing that moves leaves a wake.
+
+On a Radeon 740M with 1920 × 1080 pixels at `Quality::HIGH` (`cargo run --release --example water_view FOLDER
+--measure`, in a level with a sea, a lake and a river):
+
+| In view | Samples | Without mirrors | Temporal | Without mirrors |
+|---|---|---|---|---|
+| A lake over half of the picture | 2.5 ms | 1.7 ms | 2.0 ms | 1.2 ms |
+| The same from close to its surface | 2.8 ms | 2.0 ms | 2.2 ms | 1.4 ms |
+| The sea behind a beach | 1.6 ms | 1.3 ms | 1.1 ms | 0.7 ms |
+| The sea over half of the picture, from 40 m above it | 3.2 ms | 2.6 ms | 2.4 ms | 1.8 ms |
+| From below the surface | 2.8 ms | 2.6 ms | 1.5 ms | 1.4 ms |
+
+Of the first one with samples about 0.3 ms are the copy of what is behind the surface, 0.9 ms drawing anything over that many
+pixels with four samples each, 0.5 ms light and waves, and 0.8 ms mirrors.
+
 ## Decals and tracks
 
 `gpu::scene::Decal` is a box that lays a picture onto the surfaces in it, and `Track` draws one out along a

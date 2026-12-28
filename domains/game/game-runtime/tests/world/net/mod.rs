@@ -28,6 +28,7 @@ mod shots;
 mod snapshots;
 mod tags;
 mod time;
+mod water;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

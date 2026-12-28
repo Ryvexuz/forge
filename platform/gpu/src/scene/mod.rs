@@ -82,6 +82,7 @@ mod temporal;
 mod texture;
 mod timing;
 mod trodden;
+mod water;
 mod wide;
 mod window;
 
@@ -112,6 +113,7 @@ pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use surroundings::Panorama;
 pub use texture::{Texture, noise};
 pub use timing::GpuTimes;
+pub use water::{River, RiverBank, WAVES, Water, WaterShape};
 pub use wide::{
     LoadedTile, MAX_WIDE_TILES, TileLoader, WIDE_TILE, WIDE_TILE_POINTS, WideGround, WideTile,
     WideTileData,

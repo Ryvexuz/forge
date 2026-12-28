@@ -1952,6 +1952,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "bytemuck",
+ "live-link",
  "log",
  "materials",
  "mediaio",

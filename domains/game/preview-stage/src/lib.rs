@@ -239,6 +239,7 @@ impl PreviewStage {
                 effects: scene.effects.clone(),
                 decals: scene.decals.clone(),
                 tracks: scene.tracks.clone(),
+                waters: Vec::new(),
                 finishing: world::Finishing::default(),
                 presses: Vec::new(),
             };

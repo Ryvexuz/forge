@@ -54,6 +54,9 @@ pub fn all() -> CommandSet {
         new("add_nav_volume", "Create", "Nav Volume").icon(Icon::Zone),
         new("add_path", "Create", "Path").icon(Icon::Curve),
         new("add_road", "Create", "Road").icon(Icon::Curve),
+        new("add_river", "Create", "River").icon(Icon::Curve),
+        new("add_lake", "Create", "Lake").icon(Icon::Grid),
+        new("add_sea", "Create", "Sea").icon(Icon::Grid),
         new("new_graph", "Create", "Animation Graph for Object…").icon(Icon::Curve),
         new("edit_graph", "Edit", "Edit Animation Graph").icon(Icon::Curve),
         new("new_bank", "Create", "Sound Bank…").icon(Icon::Sound),
@@ -174,11 +177,12 @@ pub fn all() -> CommandSet {
         new("part_nav_volume", "Add Part", "Nav Volume").icon(Icon::Zone),
         new("part_path", "Add Part", "Path").icon(Icon::Curve),
         new("part_ride", "Add Part", "Ride Along a Path").icon(Icon::StepForward),
+        new("part_water", "Add Part", "Water").icon(Icon::Grid),
     ])
 }
 
 /// What can be made from nothing but the menu.
-pub const CREATE: [&str; 22] = [
+pub const CREATE: [&str; 25] = [
     "add_empty",
     "add_start",
     "add_wall",
@@ -192,6 +196,9 @@ pub const CREATE: [&str; 22] = [
     "add_nav_volume",
     "add_path",
     "add_road",
+    "add_river",
+    "add_lake",
+    "add_sea",
     "new_script",
     "new_graph",
     "new_bank",
