@@ -15,7 +15,7 @@ use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
     Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, LoadedModel, ModelId,
-    Panorama, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
+    Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Sky, Terrain};
 use picture_blocks::Store;
@@ -463,12 +463,9 @@ impl Show {
     ) -> Result<(), String> {
         self.level = None;
         self.surrounded = false;
-        let bytes = file.map(FileBytes::read).transpose();
-        let bytes = bytes.map_err(|e| e.to_string())?;
-        let panorama = bytes.map(|bytes| Panorama::from_file(&bytes)).transpose()?;
-        let set = renderer.set_panorama(panorama.as_ref());
+        let set = renderer.set_panorama_file(file);
         set.map_err(|e| e.to_string())?;
-        self.surrounded = panorama.is_some();
+        self.surrounded = file.is_some();
         Ok(())
     }
 
@@ -667,6 +664,9 @@ pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
         let mut before = usize::MAX;
         loop {
             ask()?;
+            // What the card has made is written down once it is done with it.
+            let done = ctx.device.poll(gpu::wgpu::PollType::wait_indefinitely());
+            done.map_err(|e| format!("the graphics card: {e}"))?;
             store.finish();
             let (_, missing) = store.wanted();
             if missing == 0 || missing >= before {

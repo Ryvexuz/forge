@@ -48,6 +48,8 @@ mod pieces;
 mod plants;
 #[path = "scene/sky.rs"]
 mod sky;
+#[path = "scene/started.rs"]
+mod started;
 #[path = "scene/temporal.rs"]
 mod temporal;
 #[path = "scene/views.rs"]

@@ -4,13 +4,22 @@ use super::model::decode_picture;
 use super::pipelines::HDR;
 use super::renderer::{bind, extent, texture};
 use crate::GpuContext;
+use bytemuck::cast_slice;
+use foundation::file_bytes::FileBytes;
 use mediaio::hdr::decode_hdr;
 use mediaio::limits::DecodeLimits;
+use picture_blocks::{Kind, Packed, Store, Sum};
+use std::sync::Arc;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
 /// Levels of the cube that surfaces reflect. The last is what a fully rough one shows.
 const LEVELS: u32 = 6;
 const MATTE_SIDE: u32 = 32;
+/// Raised whenever the same picture would light the scene another way for a reason that the shader
+/// does not show, so that what was kept of it is made anew.
+const MADE: u32 = 1;
+/// Bytes of a pixel of the cubes.
+const PIXEL: u32 = 8;
 
 /// Linear light from every direction, as latitude and longitude. The middle of the picture lies
 /// towards +X, and +Z is a quarter of its width to the right of that.
@@ -115,6 +124,8 @@ pub(super) struct Blurrer {
     sampler: wgpu::Sampler,
     clamped: wgpu::Sampler,
     globals: wgpu::Buffer,
+    /// Of the shader, for what is kept of its work.
+    shader: Sum,
 }
 
 fn whole(t: &wgpu::Texture, level: Option<u32>) -> wgpu::TextureView {
@@ -129,8 +140,10 @@ fn whole(t: &wgpu::Texture, level: Option<u32>) -> wgpu::TextureView {
 impl Surroundings {
     fn new(device: &wgpu::Device, side: u32, picture: wgpu::TextureView) -> Self {
         let cube = |label, side: u32, levels| {
+            use wgpu::TextureUsages as Use;
             device.create_texture(&wgpu::TextureDescriptor {
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                // The blurred ones are copied from and to the disk.
+                usage: Use::TEXTURE_BINDING | Use::STORAGE_BINDING | Use::COPY_SRC | Use::COPY_DST,
                 ..texture(label, extent(side, side, 6), HDR, levels)
             })
         };
@@ -230,6 +243,7 @@ impl Blurrer {
             }),
             layout,
             globals,
+            shader: Sum::of_all(&[source.as_bytes()]),
         }
     }
 
@@ -240,18 +254,57 @@ impl Blurrer {
     }
 
     pub(super) fn unroll(&self, loader: &ModelLoader, panorama: &Panorama) -> Surroundings {
-        let ctx = loader.context();
         let (width, height) = (panorama.width, panorama.height);
-        let packed = loader.light_now((width, height), &panorama.pixels);
-        let picture = packed.unwrap_or_else(|| {
-            let texels = panorama.pixels.iter().map(|c| shared_exponent(*c));
-            upload_picture(ctx, width, height, &texels.collect::<Vec<_>>())
-        });
-        // About as fine as the picture.
-        let side = (panorama.width / 4).next_power_of_two().clamp(64, 512);
-        let out = Surroundings::new(&ctx.device, side, picture);
-        self.fill(ctx, &self.unroll, 256, None, &out);
+        let sum = Sum::of(width, height, Kind::Light, cast_slice(&panorama.pixels));
+        let picture = picture_of(loader, sum, panorama);
+        let out = Surroundings::new(&loader.context().device, side_for(width), picture);
+        self.fill(loader.context(), &self.unroll, 256, None, &out);
         out
+    }
+
+    /// The same for a picture that is still a file, for a card that takes pictures with no side
+    /// longer than `limit`. What an earlier start has made of it is taken from the disk, and if all
+    /// of that is there, the file is not even unpacked. Otherwise it is kept for the next start.
+    pub(super) fn surround(
+        &self,
+        loader: &ModelLoader,
+        file: &FileBytes,
+        limit: u32,
+    ) -> Result<Surroundings, String> {
+        let ctx = loader.context();
+        let of = file.sum().map_err(|e| format!("cannot be read: {e}"))?;
+        let named = |what: &[u8]| Sum::of_all(&[what, &MADE.to_le_bytes(), &of]);
+        let picture_name = named(b"sky picture");
+        let shader = self.shader.bytes();
+        let light_name = Sum::of_all(&[b"sky light", &MADE.to_le_bytes(), &shader, &of]);
+        let light = loader.kept_store().and_then(|store| store.find(light_name));
+        let light = light.and_then(Light::read);
+        let fitting = |size: (u32, u32)| size.0.max(size.1) <= limit;
+        let light = light.filter(|light| fitting(light.size));
+        if let Some(light) = &light
+            && let Some(picture) = kept_picture(loader, picture_name, light.size)
+        {
+            let picture = loader.picture_now(&picture);
+            let out = Surroundings::new(&ctx.device, side_for(light.size.0), picture);
+            light.put(ctx, &out);
+            return Ok(out);
+        }
+        let bytes = file.read().map_err(|e| format!("cannot be read: {e}"))?;
+        let panorama = Panorama::from_file(&bytes)?;
+        panorama.check(limit)?;
+        let size = (panorama.width, panorama.height);
+        let picture = picture_of(loader, picture_name, &panorama);
+        let out = Surroundings::new(&ctx.device, side_for(size.0), picture);
+        match light.filter(|light| light.size == size) {
+            Some(light) => light.put(ctx, &out),
+            None => {
+                self.fill(ctx, &self.unroll, 256, None, &out);
+                if let Some(store) = loader.kept_store() {
+                    keep(ctx, &out, size, store.clone(), light_name);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Takes the light of the sky that the globals describe. `clouds` are those of [`super::clouds::Clouds`].
@@ -350,6 +403,149 @@ impl Blurrer {
         let job = [0.0, 2.0 * samples as f32, side, 0.0];
         run(&self.soften, job, &from, matte, 0);
     }
+}
+
+/// The side of the cubes that a picture of this width becomes: about as fine as the picture.
+fn side_for(width: u32) -> u32 {
+    (width / 4).next_power_of_two().clamp(64, 512)
+}
+
+/// The picture itself, as what is behind everything shows it.
+fn picture_of(loader: &ModelLoader, name: Sum, panorama: &Panorama) -> wgpu::TextureView {
+    let size = (panorama.width, panorama.height);
+    let packed = loader.light_now(name, size, &panorama.pixels);
+    packed.unwrap_or_else(|| {
+        let texels = panorama.pixels.iter().map(|c| shared_exponent(*c));
+        upload_picture(
+            loader.context(),
+            size.0,
+            size.1,
+            &texels.collect::<Vec<_>>(),
+        )
+    })
+}
+
+/// The compressed picture of this size that an earlier start has kept.
+fn kept_picture(loader: &ModelLoader, name: Sum, size: (u32, u32)) -> Option<Packed> {
+    let packed = loader.block_store()?.get(name)?;
+    (packed.kind == Kind::Light && (packed.width, packed.height) == size).then_some(packed)
+}
+
+/// Each level of the blurred cubes: which of them, the level, and its side.
+fn blurred(side: u32) -> impl Iterator<Item = (bool, u32, u32)> {
+    let mirror = (0..LEVELS).map(move |level| (false, level, side >> level));
+    mirror.chain([(true, 0, MATTE_SIDE)])
+}
+
+/// What [`keep`] has written of the blurred cubes, after the width and height of the picture.
+struct Light {
+    size: (u32, u32),
+    file: Vec<u8>,
+}
+
+impl Light {
+    /// The bytes before those of the cubes.
+    const HEAD: usize = 8;
+
+    /// `None` unless it holds all that a picture of the size it names needs.
+    fn read(file: Vec<u8>) -> Option<Self> {
+        let [width, height] = [0, 4].map(|at| {
+            let number = file.get(at..at + 4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(number))
+        });
+        let size = (width?, height?);
+        let levels = blurred(side_for(size.0)).map(|(.., side)| bytes_of_level(side));
+        let whole = file.len() == Self::HEAD + levels.sum::<usize>();
+        (whole && size.0 > 0 && size.1 > 0).then_some(Self { size, file })
+    }
+
+    fn put(&self, ctx: &GpuContext, out: &Surroundings) {
+        let mut rest = &self.file[Self::HEAD..];
+        for (matte, level, side) in blurred(side_for(self.size.0)) {
+            let (bytes, after) = rest.split_at(bytes_of_level(side));
+            rest = after;
+            let layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side * PIXEL),
+                rows_per_image: Some(side),
+            };
+            let to = if matte { &out.matte } else { &out.mirror };
+            ctx.queue
+                .write_texture(at(to, level), bytes, layout, extent(side, side, 6));
+        }
+        // So that they are on their way now, not with the first picture.
+        crate::submit(&ctx.queue, None);
+    }
+}
+
+/// The bytes of the six faces of a cube of this side.
+const fn bytes_of_level(side: u32) -> usize {
+    (side * side * PIXEL * 6) as usize
+}
+
+fn at(texture: &wgpu::Texture, mip_level: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+    wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level,
+        origin: wgpu::Origin3d::ZERO,
+        aspect: wgpu::TextureAspect::All,
+    }
+}
+
+/// Rows in a buffer start at multiples of this.
+const fn padded(row: u32) -> u32 {
+    row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+/// Writes the blurred cubes down once the card has made them. Nothing waits for that: it happens
+/// when the card is next asked whether it is done.
+fn keep(ctx: &GpuContext, out: &Surroundings, size: (u32, u32), store: Arc<Store>, name: Sum) {
+    let side = side_for(size.0);
+    let buffer_size = blurred(side)
+        .map(|(.., side)| u64::from(padded(side * PIXEL)) * u64::from(side) * 6)
+        .sum();
+    let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("surroundings to keep"),
+        size: buffer_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = ctx.device.create_command_encoder(&Default::default());
+    let mut offset = 0;
+    for (matte, level, side) in blurred(side) {
+        let row = padded(side * PIXEL);
+        let from = if matte { &out.matte } else { &out.mirror };
+        let to = wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(side),
+            },
+        };
+        encoder.copy_texture_to_buffer(at(from, level), to, extent(side, side, 6));
+        offset += u64::from(row) * u64::from(side) * 6;
+    }
+    crate::submit(&ctx.queue, Some(encoder.finish()));
+    let mapped = buffer.clone();
+    buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+        let (Ok(()), Ok(bytes)) = (result, mapped.get_mapped_range(..)) else {
+            return;
+        };
+        let mut file = Vec::new();
+        file.extend(size.0.to_le_bytes());
+        file.extend(size.1.to_le_bytes());
+        let mut rest = &bytes[..];
+        for (.., side) in blurred(side) {
+            let row = (side * PIXEL) as usize;
+            let (level, after) = rest.split_at(padded(side * PIXEL) as usize * side as usize * 6);
+            rest = after;
+            for line in level.chunks(padded(side * PIXEL) as usize) {
+                file.extend_from_slice(&line[..row]);
+            }
+        }
+        store.write_down(name, file);
+    });
 }
 
 #[cfg(test)]

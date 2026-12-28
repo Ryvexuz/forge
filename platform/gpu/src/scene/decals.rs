@@ -5,6 +5,7 @@
 //! on it. That needs neither a pass of its own nor buffers of the size of the picture, which is
 //! what the deferred decals of Unreal need and what costs most on a graphics card that shares its
 //! memory. Where there are none the shaders are built without the code.
+use super::decoded::{PictureFile, sum_of};
 use super::lamps::{CELL_BYTES, spread};
 use super::light::View;
 use super::loading::ModelLoader;
@@ -13,8 +14,9 @@ use super::texture::{linear_from_srgb, srgb_from_linear};
 use super::{Picture, Rows, Vec3, cross, dot, sub, unit};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
-use picture_blocks::Kind;
+use picture_blocks::{Kind, Store, Sum};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 /// Decals in view beyond this many are left out, those that look smallest first.
 pub const MAX_DECALS: usize = 2048;
@@ -27,6 +29,8 @@ pub const MAX_TRACK_POINTS: usize = PAGES * SEGMENTS;
 const SIDE: u32 = 512;
 /// Down to four texels.
 const LEVELS: u32 = 8;
+/// Raised whenever the same pictures would become other levels, so that kept ones are made anew.
+const MADE: u32 = 1;
 /// Points come in pages, so that tracks can grow at one end and go away at the other.
 const PAGE: usize = 66;
 /// The last point of a page is also the first of the next.
@@ -62,17 +66,60 @@ pub struct DecalPictureId {
     turn: u32,
 }
 
+/// What a picture of a decal comes from: a [`Picture`], or a [`PictureFile`], which is not even
+/// unpacked if what a decal needs of it was kept, see
+/// [`SceneRenderer::compress_pictures`](super::SceneRenderer::compress_pictures).
+pub trait DecalSource: std::fmt::Debug {
+    /// Its pixels, which can take long the first time.
+    fn pixels(&self) -> Result<&Picture, String>;
+
+    /// What tells it apart from others. This does not unpack a file.
+    fn sum(&self) -> Result<Sum, String>;
+
+    /// Says what is wrong with it for a graphics card with this limit, as far as that shows
+    /// without its pixels.
+    fn check(&self, limit: u32) -> Result<(), String>;
+}
+
+impl DecalSource for Picture {
+    fn pixels(&self) -> Result<&Picture, String> {
+        Ok(self)
+    }
+
+    fn sum(&self) -> Result<Sum, String> {
+        Ok(sum_of(self, Kind::Color))
+    }
+
+    fn check(&self, limit: u32) -> Result<(), String> {
+        Self::check(self, limit)
+    }
+}
+
+impl DecalSource for PictureFile {
+    fn pixels(&self) -> Result<&Picture, String> {
+        Self::pixels(self)
+    }
+
+    fn sum(&self) -> Result<Sum, String> {
+        Self::sum(self, Kind::Color, u32::MAX)
+    }
+
+    fn check(&self, limit: u32) -> Result<(), String> {
+        Self::check(self, limit)
+    }
+}
+
 /// What a decal shows. The renderer keeps every picture at 512 by 512 texels, whatever its shape.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecalPicture<'a> {
     /// sRGB, and in alpha how much of the surface it covers. Without it the colour below stays.
-    pub color: Option<&'a Picture>,
+    pub color: Option<&'a dyn DecalSource>,
     /// As in glTF, with green pointing up in the picture. It takes the place of the relief below.
-    pub normal: Option<&'a Picture>,
+    pub normal: Option<&'a dyn DecalSource>,
     /// As in glTF: roughness in green and metalness in blue.
-    pub metal_rough: Option<&'a Picture>,
+    pub metal_rough: Option<&'a dyn DecalSource>,
     /// sRGB light.
-    pub glow: Option<&'a Picture>,
+    pub glow: Option<&'a dyn DecalSource>,
 }
 
 /// A box that lays a picture onto the surfaces in it, before light falls on them.
@@ -423,27 +470,34 @@ impl Decals {
             return Err("too many pictures for decals".into());
         }
         let compressed = colors > 0 && self.colors.compress(ctx, loader.compresses());
-        let mut color = |picture: Option<&Picture>| {
-            picture.map(|picture| {
-                let mut levels = color_levels(picture);
-                if compressed {
-                    let largest = Picture {
-                        width: SIDE,
-                        height: SIDE,
-                        rgba: levels.swap_remove(0),
-                    };
-                    levels = loader.packed(&largest, Kind::Color).levels;
-                }
-                self.colors.put(ctx, &levels[..LEVELS as usize])
-            })
+        let color = |part: &dyn DecalSource| match compressed {
+            true => packed_colors(loader, part),
+            false => {
+                let name = name_of(b"decal colours", &[Some(part.sum()?)]);
+                let make = || Ok(color_levels(part.pixels()?));
+                kept_levels(loader.kept_store(), name, make)
+            }
         };
+        // All levels first, for a picture that cannot be unpacked must not leave a layer behind.
+        let color_levels = picture.color.map(color).transpose()?;
+        let glow_levels = picture.glow.map(color).transpose()?;
+        let detail_levels = if detailed {
+            let parts = [picture.normal, picture.metal_rough];
+            let [normal, surface] = parts.map(|part| part.map(DecalSource::sum).transpose());
+            let name = name_of(b"decal details", &[normal?, surface?]);
+            let make = || {
+                let [normal, surface] = parts.map(|part| part.map(DecalSource::pixels).transpose());
+                Ok(detail_levels(normal?, surface?))
+            };
+            Some(kept_levels(loader.kept_store(), name, make)?)
+        } else {
+            None
+        };
+        let mut put = |levels: Vec<Vec<u8>>| self.colors.put(ctx, &levels[..LEVELS as usize]);
         let layers = Layers {
-            color: color(picture.color),
-            glow: color(picture.glow),
-            detail: detailed.then(|| {
-                let levels = detail_levels(picture.normal, picture.metal_rough);
-                self.details.put(ctx, &levels)
-            }),
+            color: color_levels.map(&mut put),
+            glow: glow_levels.map(&mut put),
+            detail: detail_levels.map(|levels| self.details.put(ctx, &levels)),
             normal: picture.normal.is_some(),
             surface: picture.metal_rough.is_some() || picture.color.is_some(),
         };
@@ -922,6 +976,65 @@ fn levels(mut texels: Vec<Row>, write: impl Fn(Row) -> [u8; 4]) -> Vec<Vec<u8>> 
         out.push(texels.iter().flat_map(|t| write(*t)).collect());
     }
     out
+}
+
+/// The name of a layer that is made of these pictures.
+fn name_of(what: &[u8], parts: &[Option<Sum>]) -> Sum {
+    let mut from = MADE.to_le_bytes().to_vec();
+    for part in parts {
+        from.push(u8::from(part.is_some()));
+        from.extend(part.iter().flat_map(|sum| sum.bytes()));
+    }
+    Sum::of_all(&[what, &from])
+}
+
+/// The levels of a layer as they are, from the disk if an earlier start has made them.
+fn kept_levels(
+    store: Option<&Arc<Store>>,
+    name: Sum,
+    make: impl FnOnce() -> Result<Vec<Vec<u8>>, String>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let sizes = || (0..LEVELS).map(|level| 4 * ((SIDE >> level) * (SIDE >> level)) as usize);
+    let kept = store.and_then(|store| store.find(name));
+    if let Some(kept) = kept.filter(|kept| kept.len() == sizes().sum()) {
+        let mut rest = kept.as_slice();
+        let level = |size| {
+            let (level, after) = rest.split_at(size);
+            rest = after;
+            level.to_vec()
+        };
+        return Ok(sizes().map(level).collect());
+    }
+    let levels = make()?;
+    if let Some(store) = store {
+        store.write_down(name, levels.concat());
+    }
+    Ok(levels)
+}
+
+/// The compressed colours of a picture. What an earlier start has compressed with care is taken as
+/// it is, without unpacking the picture.
+fn packed_colors(loader: &ModelLoader, part: &dyn DecalSource) -> Result<Vec<Vec<u8>>, String> {
+    let largest = || -> Result<Picture, String> {
+        Ok(Picture {
+            width: SIDE,
+            height: SIDE,
+            rgba: color_levels(part.pixels()?).swap_remove(0),
+        })
+    };
+    let Some(store) = loader.block_store() else {
+        return Ok(loader.packed(&largest()?, Kind::Color).levels);
+    };
+    let name = name_of(b"decal blocks", &[Some(part.sum()?)]);
+    let whole = |packed: &picture_blocks::Packed| {
+        let size = (packed.width, packed.height);
+        packed.kind == Kind::Color && size == (SIDE, SIDE) && packed.levels.len() >= LEVELS as usize
+    };
+    if let Some(packed) = store.get(name).filter(|it| it.good && whole(it)) {
+        return Ok(packed.levels);
+    }
+    let largest = largest()?;
+    Ok((store.picture(name, (SIDE, SIDE), &largest.rgba, Kind::Color)).levels)
 }
 
 fn byte(v: f32) -> u8 {

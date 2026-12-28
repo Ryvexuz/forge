@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
-use gpu::scene::{self as scene, DecalPicture, DecalPictureId, SceneRenderer};
+use gpu::scene::{self as scene, DecalPicture, DecalPictureId, DecalSource, SceneRenderer};
 
 use super::decals::{LoadedDecal, ShownDecal, ShownTrack};
 use super::picture::rows;
@@ -189,14 +189,15 @@ fn add(
         rgba: vec![255; 4],
     };
     let none = [color, normal, surface, glow].iter().all(Option::is_none);
-    fn pixels(file: Option<&Arc<scene::PictureFile>>) -> Result<Option<&scene::Picture>, String> {
-        file.map(|file| file.pixels()).transpose()
+    // As files, so that one of which the renderer has kept what it needs is not unpacked.
+    fn source(file: Option<&Arc<scene::PictureFile>>) -> Option<&dyn DecalSource> {
+        file.map(|file| file.as_ref() as &dyn DecalSource)
     }
     let picture = DecalPicture {
-        color: pixels(color)?.or(none.then_some(&plain)),
-        normal: pixels(normal)?,
-        metal_rough: pixels(surface)?,
-        glow: pixels(glow)?,
+        color: source(color).or(none.then_some(&plain as &dyn DecalSource)),
+        normal: source(normal),
+        metal_rough: source(surface),
+        glow: source(glow),
     };
     (renderer.add_decal_picture(&picture)).map_err(|error| error.to_string())
 }

@@ -90,7 +90,7 @@ mod window;
 
 pub use capture::{CapturedImage, SceneCapture};
 pub use decals::{
-    Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
+    DecalSource,     Decal, DecalPicture, DecalPictureId, MAX_DECALS, MAX_TRACK_POINTS, MAX_TRACKS, Track,
     TrackPoint,
 };
 pub use decoded::PictureFile;
