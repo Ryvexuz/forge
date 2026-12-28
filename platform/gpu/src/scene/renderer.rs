@@ -4335,7 +4335,7 @@ fn weather(frame: &Frame, suns: &Suns) -> Option<Weather> {
     let sky = &frame.environment.sky;
     let (air, clouds) = (sky.air?, sky.clouds?);
     let layer = clouds.layer?;
-    if sky.panorama.is_some() || clouds.cover <= 0.0 {
+    if sky.panorama.is_some() || clouds.cover.max(layer.ice) <= 0.0 {
         return None;
     }
     let middle = air.height + layer.from + 0.5 * layer.high;

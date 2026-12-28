@@ -140,7 +140,7 @@ impl Weather {
                 ],
                 eye: [place(0), place(1), 0.0, SHADE_METRES],
                 tile: [tile[0], tile[1], 0, 0],
-                sun: with(self.light, 0.0),
+                sun: with(self.light, self.layer.ice),
                 air: with(self.air, 0.0),
                 dust: with(self.dust, 1.0 - self.cover),
                 toward: with(self.sun, 0.0),
@@ -178,6 +178,9 @@ struct Taken {
 /// How much of the noise has to become cloud for them to hide that share of a high sun. Measured with the test
 /// `clouds_cover_the_share_that_was_asked_for`.
 fn amount(cover: f32) -> f32 {
+    if cover <= 0.0 {
+        return 0.0;
+    }
     let off = cover - 0.5;
     let full = ((cover - 0.9) / 0.1).clamp(0.0, 1.0);
     0.465 + 0.36 * off + 0.63 * off * off * off + 0.25 * full * full

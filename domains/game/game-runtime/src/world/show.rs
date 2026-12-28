@@ -804,6 +804,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
             high: air.clouds_high,
             // It blows harder up there.
             drift: [x, z].map(|v| v * ALOFT),
+            ..CloudLayer::default()
         }),
         ..clouds
     });

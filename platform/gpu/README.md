@@ -834,10 +834,12 @@ the sky and the land that gets through them to the eye.
   second picture, 12 km wide with 31 metres a texel, made in the same way. Mirrors and the light of the sky have
   them too, as they were when the light last changed.
 - `Clouds::cover` is the share of the land that has no sun when it stands high. 0 is clear and 1 is overcast.
+- `CloudLayer::ice` adds thin clouds of ice, 6.5 km above the others: single threads at 0.2, a veil over all of the sky
+  at 1. They have no depth and shade nothing.
 - They pass over with `CloudLayer::drift`, and do not change their form on the way.
 - At `low`, and without a computed sky, they are painted on the sky and shade nothing.
 - The eye is below them. One that is among them sees them as if from right below, and there are none to look down
-  on. There is one kind, no rain and no map of where they are.
+  on. There is one kind besides those of ice, no rain and no map of where they are.
 
 `tests/scene/clouds.rs` checks that a cloud hides the sun from where the land is in the shade, that the shaded share
 is the one that was asked for within 3 % from clear to overcast, that a sky made in parts is the same as one made

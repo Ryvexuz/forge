@@ -6,7 +6,7 @@ struct Job {
     eye: vec4<f32>,     // where the eye is among them: x, z; then how far up the surface is that they shade,
                         // and how wide the picture of their shade is
     tile: vec4<u32>,    // first texel of this part of the picture
-    sun: vec4<f32>,     // light of the sun up there
+    sun: vec4<f32>,     // light of the sun up there; then how much of the sky has thin clouds of ice above all others
     air: vec4<f32>,     // light that a metre of air takes at the eye
     dust: vec4<f32>,    // the same for dust; then the share of the sun that comes down between clouds
     toward: vec4<f32>,  // the sun
@@ -122,7 +122,7 @@ const WEATHER: f32 = 41000.0;
 // How dense they are at a place, from 0 to 1. `up` is metres above the eye.
 fn dense(at: vec2<f32>, up: f32, fine: bool) -> f32 {
     let h = (up - job.layer.x) / job.layer.y;
-    if (h <= 0.0 || h >= 1.0) {
+    if (h <= 0.0 || h >= 1.0 || job.layer.z <= 0.0) {
         return 0.0;
     }
     let weather = textureSampleLevel(shapes, tiled, vec3<f32>(at / WEATHER, 0.37), 0.0).a;
@@ -193,6 +193,51 @@ fn around() -> array<vec3<f32>, 2> {
     }
     let land = (g.sun_color.rgb * (max(job.toward.y, 0.0) * job.dust.w / PI) + sky) * g.below.rgb;
     return array<vec3<f32>, 2>(sky, land);
+}
+
+// Light that a cloud gives off at a distance, as it looks behind the air before it. That takes some of its light and
+// adds its own, a share of what all of it would.
+fn behind_air(light: vec3<f32>, clear: f32, dir: vec3<f32>, far: f32) -> vec4<f32> {
+    let high = height_along(dir.y, far);
+    let slope = far / max(high, 1.0);
+    let whole = job.air.rgb * 8000.0 + job.dust.rgb * 1200.0;
+    let before = job.air.rgb * (8000.0 * (1.0 - exp(-high / 8000.0)))
+        + job.dust.rgb * (1200.0 * (1.0 - exp(-high / 1200.0)));
+    let seen = exp(-before * slope);
+    let share = (1.0 - seen) / max(1.0 - exp(-whole * slope), vec3<f32>(1e-4));
+    return vec4<f32>(light * seen + computed(dir) * share * (1.0 - clear), clear);
+}
+
+// Metres from where the others begin to clouds of ice, which are too thin to have depth.
+const ICE: f32 = 6500.0;
+
+// What clouds of ice shine, and how much comes through. Wind draws the crystals that fall out of them into threads.
+fn icy(dir: vec3<f32>) -> vec4<f32> {
+    let far = rises(dir.y, job.layer.x + ICE);
+    let near = 1.0 - smoothstep(60000.0, 160000.0, far);
+    if (job.sun.w <= 0.0 || near <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let at = job.eye.xy + dir.xz * far;
+    // Fields of them, whose threads bend.
+    let field = textureSampleLevel(shapes, tiled, vec3<f32>(at / 64000.0, 0.71), 0.0).a;
+    let bend = vec2<f32>(textureSampleLevel(shapes, tiled, vec3<f32>(at / 71000.0, 0.13), 0.0).a,
+        textureSampleLevel(shapes, tiled, vec3<f32>(at / 43000.0, 0.47), 0.0).a) - 0.5;
+    let p = at + bend * 14000.0;
+    let along = vec2<f32>(p.x * 0.88 + p.y * 0.47, p.y * 0.88 - p.x * 0.47);
+    let broad = textureSampleLevel(shapes, tiled, vec3<f32>(along / vec2<f32>(39000.0, 15000.0), 0.29), 0.0).r;
+    let threads = textureSampleLevel(shapes, tiled, vec3<f32>(along / vec2<f32>(52000.0, 5200.0), 0.57), 0.0).g;
+    let fine = textureSampleLevel(shapes, tiled, vec3<f32>(along / vec2<f32>(31000.0, 1900.0), 0.83), 0.0).b;
+    // Where there is little only threads are left, and where there is much they join to a veil.
+    let least = mix(0.95, 0.15, job.sun.w);
+    let mass = clamp((field * 0.7 + broad * 0.6 - least) * 1.8, 0.0, 1.0);
+    let drawn = clamp((threads * 0.6 + fine * 0.4 - 0.25) * 1.6, 0.0, 1.0);
+    let thick = 0.4 * mass * mix(drawn * drawn, 1.0, 0.45 * mass);
+    let through = exp(-thick / max(dir.y, 0.25));
+    let cosine = dot(dir, job.toward.xyz);
+    let sun = thrown(cosine, 1.0) + 0.7 * thrown(cosine, 0.4);
+    let light = (job.sun.rgb * sun + around()[0] * 0.6) * (1.0 - through);
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), behind_air(light, through, dir, far), near);
 }
 
 // What the clouds in a direction shine, and how much comes through them. `shift` is from 0 to 1, where rays begin.
@@ -274,18 +319,11 @@ fn marched(dir: vec3<f32>, shift: f32) -> vec4<f32> {
     }
     var out = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (clear < 1.0) {
-        // The air before them takes some of their light and adds its own, a share of what all of it would.
-        let mean = far / (1.0 - clear);
-        let slope = mean / max(height_along(dir.y, mean), 1.0);
-        let high = height_along(dir.y, mean);
-        let whole = job.air.rgb * 8000.0 + job.dust.rgb * 1200.0;
-        let before = job.air.rgb * (8000.0 * (1.0 - exp(-high / 8000.0)))
-            + job.dust.rgb * (1200.0 * (1.0 - exp(-high / 1200.0)));
-        let seen = exp(-before * slope);
-        let share = (1.0 - seen) / max(1.0 - exp(-whole * slope), vec3<f32>(1e-4));
-        out = vec4<f32>(light * seen + computed(dir) * share * (1.0 - clear), clear);
+        out = behind_air(light, clear, dir, far / (1.0 - clear));
     }
-    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), out, near);
+    out = mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), out, near);
+    let above = icy(dir);
+    return vec4<f32>(out.rgb + above.rgb * out.a, out.a * above.a);
 }
 
 // Neighbours begin at different depths (Jimenez 2014).

@@ -447,6 +447,8 @@ pub struct CloudLayer {
     pub high: f32,
     /// Metres that they go in a second along X and Z.
     pub drift: [f32; 2],
+    /// How much of the sky has thin clouds of ice, far above the others, from 0 to 1. They shade nothing.
+    pub ice: f32,
 }
 
 impl Default for CloudLayer {
@@ -456,6 +458,7 @@ impl Default for CloudLayer {
             from: 1200.0,
             high: 1400.0,
             drift: [6.0, 4.0],
+            ice: 0.0,
         }
     }
 }

@@ -130,6 +130,47 @@ fn clouds_stay_sharp_behind_a_post_while_the_view_turns() {
     assert!(own < 0.85 * coarse, "{own} {coarse}");
 }
 
+#[test]
+fn ice_veils_the_sky_and_shades_nothing() {
+    let _gpu = serial();
+    let mut scene = capture(&field());
+    let sun = unit(HIGH_SUN);
+    // Beside the sun, away from it, and the ground.
+    let mut light = |ice: f32, cover: f32| {
+        let mut env = cloudy(cover, HIGH_SUN, STILL);
+        env.sun.color = [1.5; 3];
+        env.sky.clouds = env.sky.clouds.map(|clouds| Clouds {
+            layer: clouds.layer.map(|layer| CloudLayer { ice, ..layer }),
+            ..clouds
+        });
+        let eye = [0.0, 5.0, 0.0];
+        [
+            [sun[0] + 0.25, sun[1], sun[2]],
+            [-0.8, 0.7, -0.4],
+            [0.0, -1.0, 0.01],
+        ]
+        .map(|way| {
+            let camera = Camera::look_at(eye, std::array::from_fn(|k| eye[k] + way[k]), 0.4);
+            let image = scene
+                .capture(&at_time(camera, env, 0.0), 64, 64)
+                .expect("capture");
+            mean(&image, 8..56, 8..56).map(light_of)
+        })
+    };
+    let [none, some, full] = [0.0, 0.5, 1.0].map(|ice| light(ice, 0.0));
+    println!("{none:.3?}\n{some:.3?}\n{full:.3?}");
+    for at in [0, 1] {
+        // It is white, so it adds most to red, of which the sky has least.
+        assert!(some[at][0] > 1.03 * none[at][0] && full[at][0] > 1.03 * some[at][0]);
+        let blue = |light: [f32; 3]| light[2] / light[0];
+        assert!(blue(full[at]) < 0.8 * blue(none[at]));
+    }
+    // Ice throws most light on.
+    assert!(full[0][1] - none[0][1] > 2.0 * (full[1][1] - none[1][1]));
+    let [before, after] = [none, full].map(|light| light[2][1]);
+    assert!((0.95..1.3).contains(&(after / before)), "{before} {after}");
+}
+
 /// White ground, 6 km wide.
 fn field() -> World {
     World {
