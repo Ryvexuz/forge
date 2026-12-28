@@ -806,6 +806,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "ctt-bc7f"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f759f31726cb70e089acd90c382f6dccc28b3bbe659aa56bc58df607e3e08a31"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "daw"
 version = "0.1.0"
 dependencies = [
@@ -1543,6 +1552,8 @@ dependencies = [
  "game-script",
  "game-ui",
  "live-link",
+ "materials",
+ "mediaio",
  "minds",
  "sequence",
  "vfx",
@@ -1588,15 +1599,18 @@ dependencies = [
  "game-ui",
  "gpu",
  "live-link",
+ "materials",
  "mediaio",
  "minds",
  "navigation",
+ "picture-blocks",
  "rapier3d",
  "scene",
  "sequence",
  "text",
  "vfx",
  "window-input",
+ "words",
 ]
 
 [[package]]
@@ -1607,6 +1621,7 @@ dependencies = [
  "game-ui",
  "live-link",
  "mlua",
+ "words",
 ]
 
 [[package]]
@@ -1616,6 +1631,7 @@ dependencies = [
  "foundation",
  "taffy",
  "text",
+ "words",
 ]
 
 [[package]]
@@ -1910,8 +1926,10 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "log",
+ "materials",
  "mediaio",
  "numerics",
+ "picture-blocks",
  "pollster 0.4.0",
  "scene",
  "wgpu",
@@ -2233,6 +2251,9 @@ dependencies = [
  "gpu",
  "graph-screen",
  "live-link",
+ "material-screen",
+ "materials",
+ "mediaio",
  "menu-screen",
  "mind-screen",
  "minds",
@@ -2246,6 +2267,8 @@ dependencies = [
  "vfx",
  "viewport-tools",
  "window-input",
+ "words",
+ "words-screen",
 ]
 
 [[package]]
@@ -2369,6 +2392,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "material-screen"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "effect-screen",
+ "foundation",
+ "game-runtime",
+ "gpu",
+ "graph-screen",
+ "live-link",
+ "materials",
+ "nodegraph",
+ "preview-stage",
+ "studio-ui",
+]
+
+[[package]]
+name = "materials"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
 name = "matrix-lang"
 version = "0.1.0"
 dependencies = [
@@ -2429,6 +2476,7 @@ dependencies = [
  "live-link",
  "preview-stage",
  "studio-ui",
+ "words",
 ]
 
 [[package]]
@@ -3190,6 +3238,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "picture-blocks"
+version = "0.1.0"
+dependencies = [
+ "ctt-bc7f",
+ "mediaio",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3381,11 +3437,14 @@ dependencies = [
  "gpu",
  "image",
  "live-link",
+ "materials",
  "mediaio",
+ "picture-blocks",
  "preview-stage",
  "studio-ui",
  "vfx",
  "viewport-tools",
+ "words",
 ]
 
 [[package]]
@@ -3981,6 +4040,7 @@ dependencies = [
 name = "script-screen"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "game-script",
  "regex",
  "script-check",
@@ -4035,6 +4095,7 @@ name = "sequence"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "words",
 ]
 
 [[package]]
@@ -4048,6 +4109,7 @@ dependencies = [
  "sequence",
  "sound-screen",
  "studio-ui",
+ "words",
 ]
 
 [[package]]
@@ -4561,6 +4623,8 @@ dependencies = [
  "rustybuzz",
  "ttf-parser",
  "unicode-bidi",
+ "unicode-script",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -5545,6 +5609,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "words"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
+name = "words-screen"
+version = "0.1.0"
+dependencies = [
+ "game-runtime",
+ "studio-ui",
+ "words",
 ]
 
 [[package]]

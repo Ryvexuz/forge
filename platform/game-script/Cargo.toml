@@ -11,6 +11,7 @@ foundation = { path = "../../core/foundation" }
 game-ui = { path = "../game-ui" }
 live-link = { path = "../../core/live-link" }
 mlua = { version = "0.12.3", default-features = false, features = ["luau"] }
+words = { path = "../words" }
 
 [features]
 # Lets an editor stop scripts. Games that are given to players are built without it.

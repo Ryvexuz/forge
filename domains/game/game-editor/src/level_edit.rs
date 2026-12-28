@@ -7,12 +7,13 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use foundation::mat::DMat4;
 use foundation::quat::{DQuat, Quat};
 use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
+use game_runtime::world::ShownPaths;
 use live_link::level::LevelError;
 use live_link::level_document::{
     Asset, AssetKind, ComponentKind, Components, Content, Entity, LevelDocument,
@@ -29,6 +30,7 @@ mod moving;
 mod navigation;
 mod paint;
 mod parts;
+mod paths;
 mod picture;
 mod prefabs;
 mod shapes;
@@ -41,9 +43,10 @@ pub use hanging::Joints;
 pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE};
 pub use paint::ShapeRule;
+pub use paths::NewPath;
 pub use shapes::{Limb, ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
-pub use viewport::{Button, Eye, Keys, Shapes, Viewport};
+pub use viewport::{Button, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport};
 
 /// Undo steps kept, and roughly how much memory they may hold.
 const MAX_STEPS: usize = 1000;
@@ -275,8 +278,8 @@ impl Tx<'_> {
         }
     }
 
-    /// Change what every entity value and joint of the level points at. `None`
-    /// removes the value or joint. Returns how many were removed.
+    /// Change what every entity value, joint and ride of the level points at. `None`
+    /// removes it. Returns how many were removed.
     fn retarget(&mut self, to: &dyn Fn(u64) -> Option<u64>) -> usize {
         fn wants(value: &Value, to: &dyn Fn(u64) -> Option<u64>) -> bool {
             matches!(value, Value::Entity(id) if to(*id) != Some(*id))
@@ -313,6 +316,9 @@ impl Tx<'_> {
             let scenes = moving::sequences_mut(entity);
             let mut roles = scenes.iter().flat_map(|scene| scene.roles.values());
             changes |= roles.any(|&id| to(id) != Some(id));
+            let rides = moving::rides_mut(entity);
+            let mut rides = rides.iter().filter_map(|rides| rides.as_ref());
+            changes |= rides.any(|rides| to(rides.path) != Some(rides.path));
             if changes {
                 self.keep_entity(id);
                 let Some(entity) = self.level.entities.get_mut(&id) else {
@@ -329,6 +335,17 @@ impl Tx<'_> {
                         // Half a joint holds nothing.
                         *joint = None;
                         removed += 1;
+                    }
+                }
+                for rides in moving::rides_mut(entity) {
+                    let path = rides.as_ref().map(|rides| to(rides.path));
+                    match (rides.as_mut(), path.flatten()) {
+                        (Some(rides), Some(path)) => rides.path = path,
+                        (Some(_), None) => {
+                            *rides = None;
+                            removed += 1;
+                        }
+                        (None, _) => {}
                     }
                 }
                 for scene in moving::sequences_mut(entity) {
@@ -388,6 +405,10 @@ pub struct LevelEditor {
     gesture: u64,
     stroke: Option<terrain::Stroke>,
     revision: u64,
+    /// Counts everything that happens to the level, drags and strokes included.
+    moment: u64,
+    ground_shown: Mutex<paths::ShownGround>,
+    laid: Arc<ShownPaths>,
     figures: BTreeMap<String, Arc<Joints>>,
     act: Act,
     act_changes: u64,
@@ -409,6 +430,9 @@ impl LevelEditor {
             gesture: 0,
             stroke: None,
             revision: 0,
+            moment: 0,
+            ground_shown: Mutex::default(),
+            laid: Arc::default(),
             figures: BTreeMap::new(),
             act: Act::default(),
             act_changes: 0,
@@ -425,6 +449,11 @@ impl LevelEditor {
     /// strokes count once they are finished.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// As [`Self::revision`], but every step of a drag or a stroke counts, too.
+    pub fn moment(&self) -> u64 {
+        self.moment
     }
 
     // --- Selection ---------------------------------------------------------
@@ -691,6 +720,7 @@ impl LevelEditor {
     /// Show the selection as `change` leaves it. The change counts from the
     /// start of the drag, so repeated calls do not add up.
     pub fn drag_to(&mut self, change: &Change) {
+        self.moment += 1;
         let Some(dragged) = self.drag.take() else {
             return;
         };
@@ -722,6 +752,7 @@ impl LevelEditor {
 
     /// What a drag did to the level is not kept.
     fn drop_drag(&mut self) {
+        self.moment += u64::from(self.drag.is_some());
         let dragged = self.drag.take().into_iter().flatten();
         for item in dragged.filter(|item| !item.led) {
             let original = self.original(item.id);
@@ -779,6 +810,7 @@ impl LevelEditor {
         change: impl FnOnce(&mut Tx<'_>) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
         self.cancel_live();
+        self.moment += 1;
         let mut tx = Tx {
             level: &mut self.level,
             old: Parts::default(),
@@ -887,6 +919,7 @@ impl LevelEditor {
         step.parts.swap(&mut self.level);
         std::mem::swap(&mut step.selection, &mut self.selection);
         self.revision += 1;
+        self.moment += 1;
         // The step is over once it was undone. Later edits start a new one.
         step.token = None;
         step
@@ -962,6 +995,7 @@ impl LevelEditor {
             step.parts.assets.values_mut().flatten().for_each(follow);
         }
         self.revision += 1;
+        self.moment += 1;
         true
     }
 

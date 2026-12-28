@@ -605,6 +605,55 @@ fn the_brush_shapes_the_ground_where_the_mouse_is() {
 }
 
 #[test]
+fn a_road_is_drawn_from_the_menu_and_changed_in_its_form() {
+    let folder = Folder::new("paths");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    pick_menu(&mut h, "View", "Show Selection");
+    pick_menu(&mut h, "Create", "Road");
+    assert!(text(&h).contains("Escape to end"));
+    let middle = view(&h).center();
+    for by in [vec2(-120.0, 0.0), vec2(0.0, 60.0), vec2(120.0, 0.0)] {
+        h.click_at(middle + by);
+    }
+    h.key(Key::Escape);
+    assert!(h.state.screen.viewport().drawing.is_none());
+    let &[id] = &chosen(&h)[..] else {
+        panic!("the road is selected: {:?}", chosen(&h));
+    };
+    let points = |h: &Screen| {
+        let path = h.state.screen.session().editor.path(id);
+        path.map_or(0, |path| path.points.len())
+    };
+    assert_eq!(points(&h), 3);
+    assert!(text(&h).contains("Click one in the view"));
+
+    // The one in the middle, taken in the view.
+    let editor = &h.state.screen.session().editor;
+    let at = editor.path_points(id)[1];
+    let at = spot(&h, at);
+    h.click_at(at);
+    assert!(text(&h).contains("2 of 3"), "{}", text(&h));
+    h.click(Role::CheckBox, "Own width");
+    fill(&mut h, Role::SpinButton, "Width here", "7");
+    let path = h.state.screen.session().editor.path(id).unwrap();
+    let widths: Vec<_> = path.points.iter().map(|point| point.width).collect();
+    assert_eq!(widths, [None, Some(7.0), None]);
+    h.key(Key::Delete);
+    assert_eq!(points(&h), 2);
+    assert_eq!(chosen(&h), [id]);
+    // Nothing is held any more, so the whole path goes.
+    let at = view(&h).center();
+    h.move_to(at);
+    h.key(Key::Delete);
+    assert!(chosen(&h).is_empty());
+    assert!(level(&h).entities.is_empty());
+    h.key_with(ctrl(), Key::Z);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(points(&h), 3);
+}
+
+#[test]
 fn unsaved_changes_are_asked_about() {
     let folder = Folder::new("unsaved");
     let mut h = open(&folder);
@@ -1763,6 +1812,8 @@ fn plants_are_chosen_and_placed_in_the_ground_panel() {
     press(&mut h, "Add Plants");
     let grass = plants(&h)[0].clone();
     assert_eq!((grass.model.clone(), grass.on.clone()), (None, Some(layer)));
+    // The pointer is on the panel, whose rows go on below.
+    h.wheel(vec2(0.0, -6.0));
     fill(&mut h, Role::SpinButton, "One every", "0.5");
     assert_eq!(plants(&h)[0].every, 0.5);
     // The least and the most push each other along.
@@ -1770,10 +1821,172 @@ fn plants_are_chosen_and_placed_in_the_ground_panel() {
     assert_eq!(plants(&h)[0].size, [0.6, 0.6]);
 
     // What grows on a layer stays there when it gets another name.
+    h.wheel(vec2(0.0, 60.0));
     fill(&mut h, Role::TextInput, "Name", "Moss");
     assert_eq!(plants(&h)[0].on.as_deref(), Some("Moss"));
     h.key_with(ctrl(), Key::Z);
     h.key_with(ctrl(), Key::Z);
     assert_eq!(plants(&h)[0].size, grass.size, "each change is one step");
     assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+}
+
+#[test]
+fn a_layer_gets_what_it_is_like_to_touch() {
+    let folder = Folder::new("touch-panel");
+    let drops = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"drops"}]}"#;
+    std::fs::write(folder.0.join("drops.bsfx"), drops).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    pick_menu(&mut h, "Create", "Ground");
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Ground");
+    until(&mut h, "Add Layer", |h| {
+        h.try_find(Role::Button, "Add Layer").is_some()
+    });
+    h.click(Role::Button, "Add Layer");
+    let layer = |h: &Screen| level(h).terrain.as_ref().unwrap().layers[0].clone();
+    fill(&mut h, Role::SpinButton, "Friction", "0.25");
+    assert_eq!((layer(&h).friction, layer(&h).grip), (0.25, None));
+    assert_eq!(layer(&h).tyre_grip(), 0.5, "tyres go by the friction");
+    fill(&mut h, Role::SpinButton, "Tyre grip", "0.3");
+    assert_eq!(layer(&h).grip, Some(0.3));
+    fill(&mut h, Role::SpinButton, "Tyre grip", "0.5");
+    assert_eq!(layer(&h).grip, None, "as the friction says");
+    h.click(Role::ComboBox, "Dust");
+    h.type_text("drops");
+    h.key(Key::Enter);
+    let dust = layer(&h).dust.unwrap_or_else(|| panic!("{}", text(&h)));
+    assert_eq!(level(&h).assets[&dust].path, "drops.bsfx");
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(layer(&h).dust, None);
+    assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
+}
+
+#[test]
+fn heights_are_read_and_written_beside_the_editor() {
+    let folder = Folder::new("heights-panel");
+    let mut h = new(&folder, LevelDocument::new("Empty"));
+    let (from, to) = (folder.0.join("a.r16"), folder.0.join("b"));
+    // Goes up along x, 100 steps for each point.
+    let numbers = (0..33 * 33).flat_map(|i| ((i % 33) as u16 * 100).to_le_bytes());
+    std::fs::write(&from, numbers.collect::<Vec<_>>()).unwrap();
+    h.state.screen.heights_from(&from);
+    until(&mut h, "the heights", |h| level(h).terrain.is_some());
+    assert!(
+        text(&h).contains("33 x 33 points from a.r16"),
+        "{}",
+        text(&h)
+    );
+    let ground = level(&h).terrain.clone().unwrap();
+    let field = ground.heightfield.as_ref().unwrap();
+    assert_eq!((ground.size, field.ncols), (32.0, 33));
+    // Black is 256 m below zero, as in Unreal, and white as far above it.
+    assert!((field.heights[32] - (-256.0 + 3200.0 / 128.0)).abs() < 0.001);
+
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Ground");
+    until(&mut h, "Fit", |h| h.try_find(Role::Button, "Fit").is_some());
+    h.click(Role::Button, "Fit");
+    h.state.screen.heights_to(to);
+    let png = folder.0.join("b.png");
+    until(&mut h, "the picture", |_| png.exists());
+    let picture = std::fs::File::open(&png).unwrap();
+    let picture = mediaio::grey16::read_png(picture, 100).unwrap();
+    assert_eq!((picture.values[0], picture.values[32]), (0, u16::MAX));
+
+    std::fs::write(&from, b"odd").unwrap();
+    h.state.screen.heights_from(&from);
+    until(&mut h, "what is wrong", |h| text(h).contains("no square"));
+    assert_eq!(level(&h).terrain.as_ref(), Some(&ground));
+}
+
+/// A model of one triangle twice, with two materials that have names.
+const CHEST: &str = r#"{ "asset": { "version": "2.0" },
+    "buffers": [{ "uri": "chest.bin", "byteLength": 36 }],
+    "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+    "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+        "min": [0, 0, 0], "max": [1, 1, 0] }],
+    "materials": [{ "name": "wood" }, { "name": "iron" }],
+    "meshes": [{ "primitives": [
+        { "attributes": { "POSITION": 0 }, "material": 0 },
+        { "attributes": { "POSITION": 0 }, "material": 1 }
+    ] }],
+    "nodes": [{ "mesh": 0 }], "scenes": [{ "nodes": [0] }], "scene": 0 }"#;
+
+#[test]
+fn a_material_is_made_and_put_on_a_model_or_one_of_its_parts() {
+    let folder = Folder::new("material-panel");
+    let corners = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let bytes: Vec<u8> = corners.iter().flat_map(|n| n.to_le_bytes()).collect();
+    fs::write(folder.0.join("chest.bin"), bytes).unwrap();
+    fs::write(folder.0.join("chest.gltf"), CHEST).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Chest"));
+    let session = h.state.screen.session_mut();
+    let id = session.place("chest.gltf", DVec3::ZERO).unwrap();
+    until(&mut h, "the model", |h| {
+        h.state.screen.session().loading() == 0
+    });
+    pick_menu(&mut h, "Create", "Material…");
+    h.click(Role::Button, "Make Material");
+    assert!(folder.0.join("material.bsmat").exists(), "{}", text(&h));
+    assert!(matches!(
+        h.state.screen.editor_of("material.bsmat"),
+        Some(Editor::Material(_))
+    ));
+    until(&mut h, "the new file", |h| {
+        !text(h).contains("looking for files")
+    });
+    h.state.screen.session_mut().editor.select([id]);
+    h.settle();
+    fill(&mut h, Role::TextInput, "Filter properties", "material");
+    let worn = |h: &Screen| -> Vec<(String, String)> {
+        let model = h.state.screen.session().editor.model(id).unwrap();
+        let path = |asset: &String| level(h).assets[asset].path.clone();
+        let all = model.materials.iter();
+        all.map(|(part, asset)| (part.clone(), path(asset)))
+            .collect()
+    };
+    let file = |part: &str| (part.to_owned(), "material.bsmat".to_owned());
+    for (label, wanted) in [
+        ("Material", vec![file("")]),
+        ("Material on “iron”", vec![file(""), file("iron")]),
+    ] {
+        h.click(Role::ComboBox, label);
+        h.type_text("bsmat");
+        h.key(Key::Enter);
+        h.settle();
+        assert_eq!(worn(&h), wanted, "{}", text(&h));
+    }
+    assert!(h.try_find(Role::ComboBox, "Material on “wood”").is_some());
+    // Its panel lies in front of the level, which reads materials as it shows them.
+    h.click(Role::Tab, "Chest");
+    until(&mut h, "the material", |h| {
+        h.state.screen.wearing().loaded().count() == 1
+    });
+
+    // It goes with the level, and nothing is lost on the way.
+    h.state.screen.session_mut().save(false).unwrap();
+    let saved = LevelDocument::load_from_path(&folder.0.join("levels/new.bslevel"));
+    assert_eq!(saved.unwrap(), *level(&h));
+    h.click(Role::Button, "Reset Material");
+    h.settle();
+    assert_eq!(worn(&h), [file("iron")]);
+    h.key_with(ctrl(), Key::Z);
+    assert_eq!(worn(&h).len(), 2);
+
+    // What its panel says counts before it is saved.
+    let changes = h.state.screen.wearing().changes();
+    let Some(Editor::Material(panel)) = h.state.screen.editor_of("material.bsmat") else {
+        panic!("the material is open");
+    };
+    panel.command("new_parameter");
+    assert!(panel.is_dirty());
+    until(&mut h, "the changed material", |h| {
+        h.state.screen.wearing().changes() > changes
+    });
+    let wearing = h.state.screen.wearing();
+    let session = h.state.screen.session();
+    let parameters = wearing.parameters(session, id);
+    assert_eq!(parameters["value"], [0.5]);
 }

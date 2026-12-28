@@ -3,6 +3,7 @@
 //! versioned `bwtext 1` wire format, and opaque-handle C ABI.
 
 pub mod bidi;
+pub mod breaks;
 pub mod doc;
 pub mod draw;
 pub mod edit_distance;

@@ -15,6 +15,7 @@ mod vehicle;
 pub(crate) use shape::{Tile, build, surface};
 
 use crate::character::Character;
+use crate::cover::Laid;
 use crate::shape::{finite, offset, validate};
 use crate::types::*;
 use crate::vehicle::Vehicle;
@@ -190,6 +191,8 @@ pub(crate) struct Jolt {
     /// it, both by id. Looking through `entities` for each costs more than Jolt does.
     before: Vec<(Id, State)>,
     after: Vec<(Id, State)>,
+    /// What the ground of each tile is like, by its body.
+    covers: BTreeMap<BodyId, Laid>,
     /// Those that were put to sleep at the end of the last step.
     dozed: Vec<Id>,
     sensors: BTreeSet<Id>,
@@ -326,6 +329,7 @@ impl Jolt {
             roster: OnceLock::new(),
             before: Vec::new(),
             after: Vec::new(),
+            covers: BTreeMap::new(),
             dozed: Vec::new(),
             sensors: BTreeSet::new(),
             surfaces: 0,
@@ -665,6 +669,7 @@ impl Jolt {
             character.lose_ground(id);
         }
         for body in entity.bodies.into_iter().flatten().chain(tiles) {
+            self.covers.remove(&body);
             self.jolt.remove(body);
         }
         let removed = &mut self.removed;

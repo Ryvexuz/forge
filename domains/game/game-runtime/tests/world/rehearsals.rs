@@ -31,7 +31,7 @@ fn the_rehearsal_of_the_example_game_wins_it_every_time() {
 #[test]
 fn the_other_rehearsals_of_the_example_game_go_well() {
     let level = key_and_door().join("levels/gate.bslevel");
-    for name in ["lose.txt", "together.txt"] {
+    for name in ["lose.txt", "together.txt", "german.txt"] {
         let file = key_and_door().join("rehearsals").join(name);
         let first = rehearse(Source::Level(&level), &file).unwrap();
         assert_eq!(first.outcome, Outcome::Playing);

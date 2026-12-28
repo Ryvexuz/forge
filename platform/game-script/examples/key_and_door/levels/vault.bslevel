@@ -19,8 +19,8 @@ asset camera script "scripts/camera.luau"
   bytes 345
 
 asset door script "scripts/door.luau"
-  sha256 a09a926541372e7f51a386ecbe1a8f22e46bea1720696205d1d6f8fc131c52ae
-  bytes 1051
+  sha256 2376a5a0e407031ec2a583153c9e5a32f96085f3e91c21d01a7541447a14eb3d
+  bytes 1039
 
 asset door_model model "models/door.glb"
   sha256 887c1e5830ea49288918abe68685a104b96f347ec9027668de406380be0688fc
@@ -43,8 +43,8 @@ asset gate_wall_model model "models/gate_wall.glb"
   bytes 40032
 
 asset guard script "scripts/guard.luau"
-  sha256 e16e45147ec71ef357a36a8752d4187a706d5d523c66cd4c33f0ffa9e50f7ce5
-  bytes 1879
+  sha256 a2e99712aa3c74649c5499bafaaa9f7f5034309c3dd19dc4867333f74527d81a
+  bytes 1881
 
 asset guard_model model "models/guard.glb"
   sha256 b3827f4c993bc0e95fdab21e8c52654f650105c30b6c68f78c7c056650eebfba
@@ -71,8 +71,8 @@ asset player_model model "models/player.glb"
   bytes 217300
 
 asset rules script "scripts/rules.luau"
-  sha256 f7791aaa18992d3f8d2c94706973f063dee0d6847d2af8d6ac13b1646e6faef3
-  bytes 2852
+  sha256 e031e4c1d87c477d23dd83c769569d08b5be6d6e50b68450bff73c320c9fb78f
+  bytes 3335
 
 asset steer script "scripts/lib/steer.luau"
   sha256 1d29ebfa120d734e1730ab84b9b776a5bfd3d3f023452d86424f809333b1d454

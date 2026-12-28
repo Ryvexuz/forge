@@ -136,7 +136,7 @@ fn a_game_stands_still_at_a_breakpoint_and_goes_on_line_by_line() {
     stands(&mut h, PLAYER, 20);
 
     h.key(Key::F9);
-    assert!(!shows(&h, "Breakpoint"), "{}", h.tree_text());
+    assert!(!shows(&h, "·   Breakpoint"), "{}", h.tree_text());
     h.key(Key::F5);
     runs(&mut h);
     assert!(h.find(Role::Canvas, "Game").rect.width() > 100.0);
@@ -157,6 +157,28 @@ fn a_game_stands_still_at_a_breakpoint_and_goes_on_line_by_line() {
 fn stands_after(h: &mut Screen) {
     h.click(Role::Tab, "Game");
     until(h, "the stop", |h| h.state.stands_still());
+}
+
+#[test]
+fn a_language_chosen_while_a_script_stands_still_shows_when_it_goes_on() {
+    let folder = Folder::new("debug-language");
+    let mut h = open(&folder);
+    until(&mut h, "the languages", |h| {
+        h.try_find(Role::ComboBox, "Player's Language").is_some()
+    });
+    at(&mut h, PLAYER, 20, Modifiers::NONE, Key::F9);
+    h.key(Key::F5);
+    stands(&mut h, PLAYER, 20);
+    h.click(Role::ComboBox, "Player's Language");
+    h.click(Role::ListBoxOption, "Deutsch (de)");
+    h.settle();
+    assert!(h.state.stands_still(), "the choice moves no script");
+    // The keyboard belongs to the choice until somebody goes back to the script.
+    at(&mut h, PLAYER, 20, Modifiers::NONE, Key::F9);
+    h.key(Key::F5);
+    runs(&mut h);
+    let (game, _) = h.state.game().unwrap();
+    assert_eq!(game.world().reader().language().as_str(), "de");
 }
 
 #[test]
@@ -221,11 +243,15 @@ fn values_are_looked_at_and_watched() {
     let row = row.expect("the settings").rect;
     h.double_click_at(row.center());
     h.settle();
-    assert!(shows(&h, "speed = "), "{}", h.tree_text());
+    // It is the last line that shows, and what is in it comes below.
+    h.wheel(vec2(0.0, -3.0));
+    h.settle();
+    let speed = "TreeItem \"speed = 4\"";
+    assert!(shows(&h, speed), "{}", h.tree_text());
     h.key(Key::F10);
     until(&mut h, "the next line", |h| top(h).1 == 13);
     assert!(
-        shows(&h, "speed = ") && shows(&h, "way = 0, 0, 0"),
+        shows(&h, speed) && shows(&h, "way = 0, 0, 0"),
         "{}",
         h.tree_text()
     );
@@ -288,4 +314,138 @@ fn a_script_that_is_changed_while_it_stands_still() {
     h.click(Role::MenuItem, "Remove All Breakpoints");
     h.key(Key::F5);
     runs(&mut h);
+}
+
+#[test]
+fn a_pause_and_other_values() {
+    let folder = Folder::new("debug-pause");
+    let mut h = open(&folder);
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Debugger");
+    h.key(Key::F5);
+    runs(&mut h);
+    h.click(Role::Button, "Pause in Script");
+    until(&mut h, "the stop", |h| h.state.stands_still());
+    assert!(shows(&h, "Paused"), "{}", h.tree_text());
+    h.key(Key::F5);
+    runs(&mut h);
+    h.key_with(SHIFT, Key::F6);
+    until(&mut h, "another stop", |h| h.state.stands_still());
+    h.key(Key::F5);
+    runs(&mut h);
+    h.key(Key::F5);
+
+    // `settings.speed` is changed while the script stands still.
+    at(&mut h, PLAYER, 20, Modifiers::NONE, Key::F9);
+    h.key(Key::F5);
+    stands(&mut h, PLAYER, 20);
+    let open = |h: &mut Screen, name: &str| {
+        let row = h.nodes().iter().find(|node| node.name.starts_with(name));
+        let row = row.unwrap_or_else(|| panic!("no {name}\n{}", h.tree_text()));
+        h.double_click_at(row.rect.center());
+        h.settle();
+    };
+    open(&mut h, "settings = 1 entry");
+    open(&mut h, "speed = ");
+    h.key_with(CTRL, Key::A);
+    h.type_text("settings.speed * 0 + 77");
+    h.key(Key::Enter);
+    h.settle();
+    assert!(shows(&h, "speed = 77"), "{}", h.tree_text());
+    open(&mut h, "speed = 77");
+    h.key_with(CTRL, Key::A);
+    h.type_text("nobody.there");
+    h.key(Key::Enter);
+    h.settle();
+    let why = "It stays as it is: attempt to index nil";
+    assert!(
+        shows(&h, why) && shows(&h, "speed = 77"),
+        "{}",
+        h.tree_text()
+    );
+}
+
+#[test]
+fn breakpoints_are_listed_and_there_again() {
+    let folder = Folder::new("debug-list");
+    let mut h = open(&folder);
+    at(&mut h, PLAYER, 12, Modifiers::NONE, Key::F9);
+    // The menu of the text, on that line.
+    let ask = |h: &mut Screen, item: &str, text: &str| {
+        let area = h.find(Role::MultilineTextInput, PLAYER);
+        let shown = area.value.unwrap();
+        let line = "\tlocal way = vector.zero";
+        let row = shown.lines().position(|one| one == line).unwrap();
+        let height =
+            (h.ctx).fonts_mut(|fonts| fonts.row_height(&studio_ui::theme::mono()).round() + 3.0);
+        let place = area.rect.min + vec2(120.0, (row as f32 + 0.5) * height);
+        h.secondary_click_at(place);
+        h.settle();
+        h.click(Role::MenuItem, item);
+        h.type_text(text);
+        h.key(Key::Enter);
+        h.settle();
+    };
+    ask(&mut h, "Write Instead of Stopping…", "way {1 + 1}");
+    assert!(
+        shows(&h, "Breakpoint writes “way {1 + 1}”"),
+        "{}",
+        h.tree_text()
+    );
+    ask(&mut h, "Passes Before Breakpoint…", "many");
+    assert!(shows(&h, "This is no number of passes"));
+    h.type_text("2");
+    h.key(Key::Enter);
+    h.settle();
+    at(&mut h, PLAYER, 20, Modifiers::NONE, Key::F9);
+
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Debugger");
+    let first = "Breakpoint scripts/player.luau:12   after 2 passes, writes “way {1 + 1}”";
+    let second = "Breakpoint scripts/player.luau:20";
+    assert!(shows(&h, first) && shows(&h, second), "{}", h.tree_text());
+    assert!(h.unnamed_controls().is_empty());
+    // The second one is switched off, and the first one only writes: the game runs.
+    h.click(Role::CheckBox, "Use scripts/player.luau:20");
+    h.settle();
+    assert!(shows(&h, "player.luau:20   switched off"));
+    h.click(Role::Button, first);
+    assert!(shows(&h, "Line 12, column 1"), "{}", h.tree_text());
+    h.key(Key::F5);
+    runs(&mut h);
+    until(&mut h, "some passes", |h| {
+        h.state.game().is_some_and(|(_, seconds)| seconds > 0.2)
+    });
+    h.key(Key::F5);
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Messages");
+    assert!(
+        shows(&h, "scripts/player.luau:12: way 2"),
+        "{}",
+        h.tree_text()
+    );
+
+    // Somebody writes a line above while the editor is closed.
+    let saved = h.state.breakpoints().unwrap();
+    drop(h);
+    let file = folder.0.join(PLAYER);
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("-- new\n{text}")).unwrap();
+    let mut h = open(&folder);
+    h.state.set_breakpoints(&saved).unwrap();
+    h.click(Role::MenuItem, "View");
+    h.click(Role::MenuItem, "Panels");
+    h.click(Role::MenuItem, "Debugger");
+    assert!(
+        shows(&h, &first.replace(":12", ":13")) && shows(&h, "player.luau:21   switched off"),
+        "{}",
+        h.tree_text()
+    );
+    h.click(Role::Button, "Remove scripts/player.luau:21");
+    h.settle();
+    assert!(!shows(&h, "player.luau:21"), "{}", h.tree_text());
+    assert_ne!(h.state.breakpoints().unwrap(), saved);
 }

@@ -31,6 +31,8 @@ pub enum AssetKind {
     Effect,
     /// A mark on things, such as a bullet hole or a poster.
     Decal,
+    /// What a surface looks like, made of connected nodes, or another one with values of its own.
+    Material,
     /// What a character does and when.
     Mind,
     /// A cutscene: who moves how, with sounds, cameras and lines.
@@ -46,7 +48,7 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Model,
         Self::Texture,
         Self::Sound,
@@ -55,6 +57,7 @@ impl AssetKind {
         Self::Animation,
         Self::Effect,
         Self::Decal,
+        Self::Material,
         Self::Mind,
         Self::Sequence,
         Self::Screen,
@@ -73,6 +76,7 @@ impl AssetKind {
             Self::Animation => "animation",
             Self::Effect => "effect",
             Self::Decal => "decal",
+            Self::Material => "material",
             Self::Mind => "mind",
             Self::Sequence => "sequence",
             Self::Screen => "screen",
@@ -93,6 +97,7 @@ impl AssetKind {
             Self::Animation => &["bsanim"],
             Self::Effect => &["bsfx"],
             Self::Decal => &["bsdecal"],
+            Self::Material => &["bsmat"],
             Self::Mind => &["bsmind"],
             Self::Sequence => &["bsseq"],
             Self::Screen => &["bsui"],
@@ -107,6 +112,7 @@ impl AssetKind {
             Self::Model | Self::Data => 1024 * MIB,
             Self::Texture | Self::Sound => 256 * MIB,
             Self::Script | Self::Effect | Self::Decal | Self::Mind | Self::Screen => MIB,
+            Self::Material => 4 * MIB,
             Self::SoundBank | Self::Animation | Self::Sequence => 16 * MIB,
             // Fonts for Chinese and Japanese are the largest.
             Self::Font => 64 * MIB,

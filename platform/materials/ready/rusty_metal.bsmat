@@ -1,0 +1,31 @@
+{
+  "format": "material",
+  "version": 1,
+  "parameters": [
+    {"name": "rust", "type": "number", "value": 0.5, "range": [0, 1], "about": "How much of it has rusted"},
+    {"name": "scale", "type": "number", "value": 2, "range": [0.1, 20], "about": "How many patches a metre has"},
+    {"name": "metal", "type": "color", "value": [0.56, 0.57, 0.58, 1], "about": "The bare metal"},
+    {"name": "rust color", "type": "color", "value": [0.28, 0.09, 0.03, 1], "about": "Where the rust is thick"}
+  ],
+  "nodes": [
+    {"id": 1, "kind": "parameter", "at": [-1500, 0], "set": {"name": "rust"}},
+    {"id": 2, "kind": "parameter", "at": [-1250, 132], "set": {"name": "scale"}},
+    {"id": 3, "kind": "parameter", "at": [-500, 0], "set": {"name": "metal"}},
+    {"id": 4, "kind": "parameter", "at": [-1000, 0], "set": {"name": "rust color"}},
+    {"id": 5, "kind": "position", "at": [-1250, 0], "set": {"in": "model"}},
+    {"id": 6, "kind": "noise", "name": "Patches", "at": [-1000, 132], "set": {"detail": 5, "rough": 0.6, "style": "gradient"}, "in": {"position": "5", "scale": "2"}},
+    {"id": 7, "kind": "noise", "name": "Grain", "at": [-750, 132], "set": {"scale": 60, "detail": 2, "style": "value"}, "in": {"position": "5"}},
+    {"id": 8, "kind": "remap", "name": "How High Rust Begins", "at": [-1250, 264], "set": {"new_low": 0.75, "new_high": 0.2}, "in": {"x": "1"}},
+    {"id": 9, "kind": "add", "at": [-1000, 336], "set": {"b": 0.08}, "in": {"a": "8"}},
+    {"id": 10, "kind": "smoothstep", "name": "Where It Is Rusty", "at": [-750, 312], "in": {"x": "6", "low": "8", "high": "9"}},
+    {"id": 11, "kind": "multiply", "name": "Fresh Rust", "at": [-750, 0], "set": {"b": 2.2}, "in": {"a": "4"}},
+    {"id": 12, "kind": "mix", "name": "Rust", "at": [-500, 132], "in": {"a": "4", "b": "11", "share": "7"}},
+    {"id": 13, "kind": "mix", "at": [-250, 0], "in": {"a": "3", "b": "12", "share": "10"}},
+    {"id": 14, "kind": "invert", "at": [-250, 156], "in": {"x": "10"}},
+    {"id": 15, "kind": "remap", "at": [-500, 288], "set": {"new_low": 0.25, "new_high": 0.4}, "in": {"x": "7"}},
+    {"id": 16, "kind": "mix", "at": [-250, 288], "set": {"b": 0.92}, "in": {"a": "15", "share": "10"}},
+    {"id": 17, "kind": "multiply", "name": "Height of the Rust", "at": [-500, 444], "in": {"a": "10", "b": "7"}},
+    {"id": 18, "kind": "bump", "at": [-250, 444], "set": {"strength": 0.004}, "in": {"height": "17"}}
+  ],
+  "output": {"at": [0, 0], "in": {"color": "13", "metallic": "14", "roughness": "16", "normal": "18"}}
+}

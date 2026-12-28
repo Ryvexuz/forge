@@ -11,7 +11,7 @@ use game_physics::{
     GroundTile, Hit, Mesh, Post, QueryFilter, Shape as Solid, World as Physics,
 };
 use game_script::{Contact, ContactKind, EntityId, Ray, RayHit, Shove};
-use live_link::level_document::{Body, Collider, Falling, Shape};
+use live_link::level_document::{Body, Collider, Falling, Shape, Terrain};
 
 use super::breaking::{Breaking, Broke, BrokenState, CHARACTERS, CRUMBS, News, Outline, Whole};
 use super::carry::pace;
@@ -21,6 +21,7 @@ use super::joints::Joints;
 use super::limp::{LimpState, Limps, Unsteady};
 use super::models::{Model, Rows};
 use super::solid::{Arrived, Key, could_fall};
+use super::touch::cover_whole;
 use super::vehicles::Vehicles;
 
 pub struct Bodies {
@@ -96,11 +97,21 @@ impl Bodies {
     }
 
     /// Adds the terrain, which belongs to an entity of its own.
-    pub fn add_ground(&mut self, id: EntityId, ground: &Ground) -> Result<(), String> {
+    ///
+    /// `terrain` says what it is like to touch, which is as usual without it.
+    pub fn add_ground(
+        &mut self,
+        id: EntityId,
+        ground: &Ground,
+        terrain: Option<&Terrain>,
+    ) -> Result<(), String> {
         let shown = |e: game_physics::Error| e.to_string();
         let size = [ground.size; 2];
         let tile = GroundTile::new(&ground.heights, ground.columns, size, |_, _| false);
-        let tile = tile.map_err(shown)?;
+        let mut tile = tile.map_err(shown)?;
+        if let Some(terrain) = terrain {
+            tile = cover_whole(tile, terrain)?;
+        }
         self.add_wide_ground(id)?;
         let put = self.physics.put_ground_tile(id, [0; 2], &tile, Vec3::ZERO);
         put.map_err(shown)

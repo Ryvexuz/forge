@@ -1,6 +1,7 @@
 //! Vehicles: the springs and tyres of [`crate::vehicle`], on rays and impulses of Jolt.
 
 use super::{Jolt, Kind, vec3};
+use crate::cover::grip_on;
 use crate::shape::{pose, vector};
 use crate::types::*;
 use crate::vehicle::{Chassis, Riding, Roads, Under, Vehicle};
@@ -161,7 +162,10 @@ impl Roads for Jolt {
             distance: hit.distance,
             normal: vector(vec3(hit.normal)),
             moves,
-            friction: self.jolt.friction(hit.body),
+            grip: match self.covers.get(&hit.body) {
+                Some(cover) => cover.at(at.x, at.z).grip,
+                None => grip_on(self.jolt.friction(hit.body)),
+            },
         })
     }
 

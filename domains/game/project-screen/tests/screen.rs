@@ -27,6 +27,7 @@ fn folders_and_files_show_and_every_control_has_a_name() {
             "rehearsals",
             "scripts",
             "sounds",
+            "words",
             "make_models.py"
         ]
     );

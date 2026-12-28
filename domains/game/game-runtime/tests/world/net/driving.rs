@@ -505,3 +505,55 @@ end
     );
     assert!(seen.jolt < real.jolt + 0.02);
 }
+
+/// Wet grass from one side to the other of an otherwise dry field: the car slides there for the one
+/// who drives it exactly as it does at the server.
+#[test]
+fn a_car_slides_on_wet_ground_for_everybody() {
+    let ground = "terrain\n  size 600\n  heights 2 2\n  row 0 0 0\n  row 1 0 0\n  \
+                  layer Dry\n  layer Wet friction 0.3 grip 0.3\n  mix 2 7\n";
+    let rows: String = (0..7)
+        .map(|row| {
+            let share = if row == 2 { "00ff" } else { "ff00" };
+            format!("  mix-row {row} {share}{share}\n")
+        })
+        .collect();
+    let scripts = [("rules", SEATS), ("wheel", WHEEL)];
+    let body = format!(
+        "{ground}{rows}entity 99 \"Rules\"\n  script rules\n{}",
+        car(1, [0.0, 0.75, 0.0], true)
+    );
+    let mut table = Table::new(
+        "wet",
+        bad_line(),
+        NetSettings::default(),
+        None,
+        &scripts,
+        &body,
+    );
+    table.join(1);
+    play(&mut table);
+    let mut seen = Ride::default();
+    let mut slid = 0.0_f32;
+    for frame in 0..900 {
+        let steer = if at(&table.guests[0], 1).z < -60.0 {
+            0.5
+        } else {
+            0.0
+        };
+        let gas = if frame < 600 { -1.0 } else { 0.0 };
+        stick(&mut table.guests[0], steer, gas);
+        table.frame();
+        seen.look(drawn(&table.guests[0], 1));
+        let wheels = table.guests[0].world().wheels(1).unwrap();
+        slid = (wheels.iter()).fold(slid, |most, wheel| most.max(wheel.slides[1].abs()));
+    }
+    stick(&mut table.guests[0], 0.0, 0.0);
+    let report = table.guests[0].net_report().unwrap();
+    println!("slid at {slid} m/s, jolt {}, {report:?}", seen.jolt);
+    assert!(slid > 2.0, "{slid}");
+    assert!(report.compared > 300);
+    assert!(report.corrections <= 2 && report.worst < 0.1, "{report:?}");
+    table.wait(600);
+    same_world(&table.server, &table.guests[0]);
+}

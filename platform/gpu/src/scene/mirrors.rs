@@ -4,8 +4,9 @@
 use super::light::View;
 use super::pipelines::{DISTANCE, Layouts, ModelPipelines, Pipelines};
 use super::renderer::{bind, color_target, extent, texture};
+use super::temporal::around;
 use super::timing::{Part, Stamps};
-use super::{Vec3, dot, sub};
+use super::{dot, sub};
 use crate::GpuContext;
 
 /// Each has half the sides of the one before. As many as nearest.wgsl makes.
@@ -24,23 +25,24 @@ pub(super) struct Mirrors {
     last: wgpu::Texture,
     pub seen: wgpu::TextureView,
     first: wgpu::TextureView,
-    resolved: wgpu::BindGroup,
+    /// Reads the finished picture, for each of the textures where it may be.
+    finished: Vec<wgpu::BindGroup>,
     /// Where the last picture was taken from.
-    then: Option<([f32; 16], Vec3, Vec3)>,
+    then: Option<View>,
 }
 
 impl Mirrors {
-    /// `inner` is the size of the scene, `resolved` its picture.
+    /// `inner` is the size of the scene, and `finished` reads its picture as
+    /// [`Layouts::bloom`] has it.
     pub(super) fn new(
         ctx: &GpuContext,
         layouts: &Layouts,
         inner: (u32, u32),
-        [distance, resolved]: [&wgpu::TextureView; 2],
+        (distance, finished): (&wgpu::TextureView, Vec<wgpu::BindGroup>),
         globals: &wgpu::Buffer,
         light: wgpu::TextureFormat,
-        smooth: &wgpu::Sampler,
     ) -> Self {
-        use wgpu::BindingResource::{Sampler, TextureView};
+        use wgpu::BindingResource::TextureView;
         let device = &ctx.device;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let (width, height) = (inner.0.div_ceil(2), inner.1.div_ceil(2));
@@ -82,23 +84,23 @@ impl Mirrors {
             seen: last.create_view(&Default::default()),
             first: level(&last, 0),
             last,
-            resolved: bind(
-                device,
-                "last picture",
-                &layouts.bloom,
-                &[TextureView(resolved), Sampler(smooth)],
-            ),
+            finished,
             then: None,
         }
     }
 
-    /// Remembers where this picture is taken from. Returns that of the last one, if it is of use.
-    pub(super) fn turn(&mut self, view_proj: [f32; 16], view: &View) -> Option<[f32; 16]> {
-        let now = (view_proj, view.eye, view.forward);
-        let (before, eye, forward) = self.then.replace(now)?;
-        let way = sub(view.eye, eye);
-        let near = dot(way, way) < JUMP_M * JUMP_M && dot(view.forward, forward) > JUMP_TURN;
-        near.then_some(before)
+    /// The last picture is of no use.
+    pub(super) fn forget(&mut self) {
+        self.then = None;
+    }
+
+    /// Remembers where this picture is taken from. Returns where the last one, if it is of use, shows
+    /// what is around the eye.
+    pub(super) fn turn(&mut self, view: &View) -> Option<[f32; 16]> {
+        let last = self.then.replace(*view)?;
+        let way = sub(view.eye, last.eye);
+        let near = dot(way, way) < JUMP_M * JUMP_M && dot(view.forward, last.forward) > JUMP_TURN;
+        near.then(|| around(&last, view.eye))
     }
 
     /// Finds how near everything is. The distances must be there.
@@ -117,10 +119,11 @@ impl Mirrors {
         pass.dispatch_workgroups(self.groups[0], self.groups[1], 1);
     }
 
-    /// Keeps a finished picture for the next one.
+    /// Keeps a finished picture for the next one. `turn` says where it is.
     pub(super) fn keep(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        turn: usize,
         (ctx, layouts): (&GpuContext, &Layouts),
         pipelines: &ModelPipelines,
         stamps: Stamps,
@@ -129,7 +132,7 @@ impl Mirrors {
         fill(
             encoder,
             pipelines.half(),
-            &self.resolved,
+            &self.finished[turn],
             &self.first,
             times,
         );

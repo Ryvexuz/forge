@@ -635,7 +635,7 @@ impl<'a> Drawing<'a> {
                 name: breakable.inside.clone(),
                 mime_type: None,
                 uri: None,
-                data,
+                data: data.into(),
             });
         }
         let last = self.out.len() - 1;

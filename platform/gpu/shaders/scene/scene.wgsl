@@ -33,7 +33,7 @@ struct MeshOut {
     // The depth pass has to land on exactly the same values.
     @invariant @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,      // as in model.wgsl
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) material: u32,
@@ -85,8 +85,8 @@ fn fs_mark_all() -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_mark_seen() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+fn fs_mark_seen(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, seen_here(clip), 0.0, 0.0);
 }
 
 struct Texel {
@@ -96,8 +96,9 @@ struct Texel {
 
 fn texel(layer: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Texel {
     var out: Texel;
-    out.color = textureSampleGrad(colors, tiled, uv, layer, dx, dy);
-    let d = textureSampleGrad(details, tiled, uv, layer, dx, dy);
+    let step = g.past.y;
+    out.color = textureSampleGrad(colors, tiled, uv, layer, dx * step, dy * step);
+    let d = textureSampleGrad(details, tiled, uv, layer, dx * step, dy * step);
     out.detail = vec4<f32>(d.xy * 2.0 - 1.0039216, d.zw);
     return out;
 }
@@ -265,6 +266,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     b.roughness = look.roughness;
     b.soft = 0.0;
     b.open = in.color.a * look.cavity;
+    b.sun = 1.0;
     b.thin = info.y;
     // Meshes are drawn from both sides, so the normal turns towards the eye. Leaves keep theirs.
     let flat = cross(at.pos_dy, at.pos_dx);
@@ -288,70 +290,95 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
 // ---- Grass --------------------------------------------------------------------------------------
 
 struct BladeOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) color: vec3<f32>,
+    // As in moved.wgsl.
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,      // w: how far up
+    @location(3) even: vec4<f32>,       // w: how much of the sun gets there
+    @location(4) lamplight: vec3<f32>,
 };
 
-// A tapering blade of five vertices. It is lit at the root and the tip, which is ample for
-// something a few pixels wide.
-@vertex
-fn vs_blade(
-    @builtin(vertex_index) index: u32,
+// What grass.wgsl found.
+struct BladeIn {
     @location(0) root: vec3<f32>,
     @location(1) shape: vec4<f32>,
     @location(2) tint: vec4<f32>,
-    @location(3) size: vec2<f32>,       // reach and height
-) -> BladeOut {
-    let along = f32(index / 2u) * 0.5;
-    let edge = select(1.0, -1.0, (index & 1u) == 0u) * (1.0 - along);
-    let dist = looks_away(distance(g.eye.xyz, root));
-    // Every blade has its own reach, so a meadow thins with distance instead of ending.
-    let reach = size.x * (0.38 + 0.62 * shape.w);
-    if (dist > reach) {
-        // Behind the far side of the clip volume, so nothing more is spent on it.
-        var none: BladeOut;
-        none.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
-        none.color = vec3<f32>(0.0);
-        return none;
-    }
-    let grow = smoothstep(reach, reach * 0.72, dist);
-    let yaw = shape.x * 6.2832;
-    let across = vec3<f32>(cos(yaw), 0.0, sin(yaw));
-    let tall = size.y * grow;
-    let gust = sin(g.eye.w * 1.7 + root.x * 0.35 + root.z * 0.22)
-        + 0.5 * sin(g.eye.w * 3.9 + root.x * 1.3 - root.z * 0.9);
-    let lean = vec3<f32>(-across.z, 0.0, across.x) * (shape.z * 2.0 - 1.0) * 0.6
-        + vec3<f32>(g.air.y, 0.0, g.air.z) * ((0.1 * gust + 0.05) * shape.y);
-    // Never much thinner than a pixel, so far blades do not sparkle.
-    let width = max(0.012 + 0.022 * min(size.y, 1.0), widened(dist) * g.right.w * 0.55) * step(0.001, grow);
-    let bend = along * along;
-    let pos = root + across * edge * width
-        + vec3<f32>(lean.x * bend, along - 0.25 * bend * dot(lean, lean), lean.z * bend) * tall;
+    @location(3) size: vec2<f32>,
+    @location(4) light: vec2<u32>,
+};
 
-    let up = normalize(vec3<f32>(lean.x * along * 0.5, 1.0, lean.z * along * 0.5));
-    let lit = sunlight_at(root + vec3<f32>(0.0, tall * 0.6, 0.0));
-    let tip = tint.rgb * tint.rgb;
-    let albedo = tip * mix(0.28, 1.0, along);
-    let back = pow(max(dot(-toward_eye(root), g.sun_dir.xyz), 0.0), 2.0);
-    let indirect = baked(root, vec3<f32>(0.0, 1.0, 0.0));
-    let sun = g.sun_color.rgb * (lit / PI)
-        * (max(dot(up, g.sun_dir.xyz), 0.0) * 0.75 + back * along * 0.9) * (0.4 + 0.6 * along);
-    let even = surrounding_seen(root, up, indirect);
-    var color = sun + even * (0.45 + 0.55 * along);
-    var walk = lamps_at(root);
-    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
-        let ray = local_light(lights[i], root, up, 1.0);
-        color = color + lights[i].color.rgb * (ray.power * (0.3 + 0.7 * max(ray.matte.y, 0.0)) / PI);
-    }
-
+fn blade_out(index: u32, in: BladeIn) -> BladeOut {
+    let vertex = blade_vertex(index, blade_rows);
+    let lean = blade_lean(in.root, in.shape, g.eye.w);
+    let across = blade_across(in.shape);
+    let along = blade_along(in.shape, vertex.x, lean);
     var out: BladeOut;
-    out.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    out.color = select(hazed(color * albedo, pos), albedo, is_flat());
+    out.world = blade_at(in.root, in.shape, in.size, vertex, lean);
+    out.clip = g.view_proj * vec4<f32>(out.world, 1.0);
+    // As round as a blade that folds along its middle looks.
+    out.normal = normalize(cross(across, along)) + across * (0.6 * sign(vertex.y));
+    out.color = vec4<f32>(in.tint.rgb * in.tint.rgb, vertex.x);
+    out.even = vec4<f32>(unpack_bright(in.light.x), in.shape.w);
+    out.lamplight = unpack_bright(in.light.y);
     return out;
+}
+
+@vertex
+fn vs_blade(@builtin(vertex_index) index: u32, in: BladeIn) -> BladeOut {
+    return blade_out(index, in);
+}
+
+fn blade_color(in: BladeOut) -> vec3<f32> {
+    let along = in.color.w;
+    let albedo = in.color.rgb * mix(0.5, 1.0, along);
+    if (is_flat()) {
+        return albedo;
+    }
+    let view = toward_eye(in.world);
+    var n = normalize(in.normal);
+    n = n * select(-1.0, 1.0, dot(n, view) >= 0.0);
+    // The blades around take light from the lower part.
+    let open = mix(0.12, 1.0, along * (2.0 - along));
+    // Light that went through the blades around lights both sides, much as if they lay flat.
+    let soft = normalize(n + vec3<f32>(0.0, 0.8, 0.0));
+    let slant = dot(soft, g.sun_dir.xyz);
+    let through = max(-dot(n, g.sun_dir.xyz), 0.0);
+    let sun = g.sun_color.rgb * (in.even.w * open);
+    // What comes through is more yellow than what comes back.
+    var color = albedo * (sun * (max(slant, 0.0) / PI)
+        + sun * vec3<f32>(1.0, 1.0, 0.5) * (0.75 * through / PI)
+        + in.even.rgb * open + in.lamplight * open);
+    // A shine like that of wax.
+    let half_way = normalize(view + g.sun_dir.xyz);
+    let n_dot_l = max(dot(n, g.sun_dir.xyz), 0.0);
+    let n_dot_v = max(dot(n, view), 0.05);
+    // One that shows a pixel or two would flash as it turns.
+    let alpha = min(0.22 + 12.0 * widened(looks_away(distance(g.eye.xyz, in.world))) * g.right.w, 0.6);
+    color = color + sun * (n_dot_l * ggx_d(n, half_way, alpha) * smith_v(n_dot_l, n_dot_v, alpha)
+        * schlick(vec3<f32>(0.035), dot(view, half_way)).g * along);
+    return hazed(color, in.world);
 }
 
 @fragment
 fn fs_blade(in: BladeOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(stored(blade_color(in), in.clip.xy), 1.0);
+}
+
+struct SmallBladeOut {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+// A blade that is few pixels wide is lit where its vertices are.
+@vertex
+fn vs_blade_small(@builtin(vertex_index) index: u32, in: BladeIn) -> SmallBladeOut {
+    let blade = blade_out(index, in);
+    return SmallBladeOut(blade.clip, blade_color(blade));
+}
+
+@fragment
+fn fs_blade_small(in: SmallBladeOut) -> @location(0) vec4<f32> {
     return vec4<f32>(stored(in.color, in.clip.xy), 1.0);
 }
 
@@ -414,9 +441,62 @@ fn vs_sky(@builtin(vertex_index) index: u32) -> SkyOut {
     out.clip = vec4<f32>(uv, 0.0, 1.0);
     out.ray = g.forward.xyz;
     if (!is_parallel()) {
-        out.ray = out.ray + g.right.xyz * uv.x + g.up.xyz * uv.y;
+        out.ray = out.ray + g.right.xyz * (uv.x - g.shift.x) + g.up.xyz * (uv.y - g.shift.y);
     }
     return out;
+}
+
+// A number by chance for each cell, from 0 to 1 (Jarzynski and Olano 2020).
+fn by_chance(cell: vec3<i32>) -> vec4<f32> {
+    var v = vec4<u32>(vec3<u32>(cell + 4096), 7u) * 1664525u + 1013904223u;
+    v = v + v.yzxy * v.wxyz;
+    v = v ^ (v >> vec4<u32>(16u));
+    v = v + v.yzxy * v.wxyz;
+    return vec4<f32>(v >> vec4<u32>(8u)) / 16777216.0;
+}
+
+// The light of the stars that one sees with bare eyes, about 9000 of them all around. They are points, so each
+// spreads its light over a pixel or two however large the picture is.
+fn stars(dir: vec3<f32>) -> vec3<f32> {
+    let side = 44.0;
+    // The side of a cube around the eye, and the place on it.
+    let far = abs(dir);
+    var face = 0;
+    var at = dir.yz / far.x;
+    if (far.y > far.x && far.y >= far.z) {
+        face = 1;
+        at = dir.xz / far.y;
+    } else if (far.z > far.x) {
+        face = 2;
+        at = dir.xy / far.z;
+    }
+    let front = dir[face] > 0.0;
+    let spread = max(g.right.w * 0.8, 0.0004);
+    var light = vec3<f32>(0.0);
+    let cell = floor(at * side - 0.5);
+    for (var i = 0; i < 4; i = i + 1) {
+        let c = cell + vec2<f32>(f32(i & 1), f32(i >> 1u));
+        let dice = by_chance(vec3<i32>(vec2<i32>(c), face * 2 + i32(front)));
+        // In the middle half of the cell, so that four cells are enough to find it.
+        let place = (c + 0.25 + 0.5 * dice.xy) / side;
+        var to = vec3<f32>(select(-1.0, 1.0, front), place);
+        if (face == 1) {
+            to = to.yxz;
+        } else if (face == 2) {
+            to = to.yzx;
+        }
+        let off = distance(normalize(to), dir) / spread;
+        if (off > 3.0) {
+            continue;
+        }
+        // For each that is ten times as bright there are ten times as few.
+        let bright = 0.006 / (0.004 + dice.z);
+        let warm = mix(vec3<f32>(1.0, 0.78, 0.6), vec3<f32>(0.72, 0.84, 1.0), dice.w);
+        light = light + warm * (bright * exp(-off * off));
+    }
+    // One that covers more of the picture gives each part of it less.
+    let share = 0.0006 / spread;
+    return light * share * share * g.glow.w;
 }
 
 @fragment
@@ -428,12 +508,13 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let at = vec2<f32>(atan2(to.z, to.x) / (2.0 * PI) + 0.5,
             clamp(0.5 - asin(clamp(to.y, -1.0, 1.0)) / PI, edge, 1.0 - edge));
         let light = textureSampleLevel(panorama, tiled, at, 0.0).rgb * g.surround.z;
-        return vec4<f32>(stored(light, in.clip.xy), 1.0);
+        let mist = mist_at(g.eye.xyz + dir * 2.0 * MIST_FAR);
+        return vec4<f32>(stored(light * mist.a + mist.rgb, in.clip.xy), 1.0);
     }
     let sky = air(dir);
     var shown = sky.rgb;
     var cover = 0.0;
-    if (g.cloud.w > 0.0 && dir.y > 0.015) {
+    if (!has_clouds() && g.cloud.w > 0.0 && dir.y > 0.015) {
         // Noise on a curved shell, which bounds foreshortening near the horizon.
         let k = 1.0 / (dir.y + 0.16);
         let at = dir.xz * k;
@@ -449,12 +530,33 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let edge = 0.78 - 0.6 * g.cloud.w;
         cover = smoothstep(edge, edge + 0.24, mass) * smoothstep(0.015, 0.16, dir.y);
         let bright = clamp(0.80 + (shape - lit_side) * 4.0, 0.45, 1.1);
-        shown = mix(shown, mix(g.cloud.rgb, g.glow.rgb, 0.45 * sky.a * g.glow.w) * bright,
+        shown = mix(shown, cloud(sky.a) * bright,
             cover * 0.78);
     }
     var color = to_linear(shown);
+    var through = 1.0 - 0.9 * cover;
+    if (is_computed() && g.glow.w > 0.0 && dir.y > -g.below.w) {
+        // Eyes do not see them in front of a bright sky, and low down the air takes most of them.
+        let dim = clamp(1.0 - dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)) * 50.0, 0.0, 1.0);
+        if (dim > 0.0) {
+            color = color + stars(dir) * (dim * dim * smoothstep(0.0, 0.25, dir.y) * through);
+        }
+    }
+    if (has_clouds()) {
+        let clouds = clouds_along(dir);
+        color = color * clouds.a + clouds.rgb;
+        through = clouds.a;
+    }
 
-    if (g.sun_color.w > 0.0) {
+    if (is_computed()) {
+        // As large as it is. The land hides it.
+        let off = distance(dir, g.sun_dir.xyz);
+        let edge = max(g.right.w, 0.0002);
+        let disc = 1.0 - smoothstep(g.haze.w - edge, g.haze.w + edge, off);
+        let rim = sqrt(max(1.0 - off * off / (g.haze.w * g.haze.w), 0.0));
+        let above = f32(dir.y > -g.below.w);
+        color = color + g.sun_color.rgb * (g.sun_color.w * disc * above * (0.4 + 0.6 * rim) * through);
+    } else if (g.sun_color.w > 0.0) {
         // The disc is larger than life. Its light is what the bloom picks up.
         let off = distance(dir, g.sun_dir.xyz);
         let edge = max(g.right.w * 1.5, 0.0004);
@@ -463,5 +565,6 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let core = to_linear(mix(g.glow.rgb, vec3<f32>(1.0), 0.6)) * g.sun_color.w;
         color = color + core * (disc + corona * 0.06) * (1.0 - 0.75 * cover);
     }
-    return vec4<f32>(stored(color, in.clip.xy), 1.0);
+    let mist = mist_at(g.eye.xyz + dir * 2.0 * MIST_FAR);
+    return vec4<f32>(stored(color * mist.a + mist.rgb, in.clip.xy), 1.0);
 }

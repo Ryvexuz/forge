@@ -72,7 +72,11 @@ pub fn title(part: &PartDef) -> String {
     if !part.name.is_empty() {
         return part.name.clone();
     }
-    let text: String = part.text.iter().map(|piece| &*piece.text).collect();
+    let words = part.text.iter().map(|piece| {
+        let key = words::taken_apart(&piece.text).map(|(key, _)| key);
+        key.unwrap_or_else(|| words::without_marks(&piece.text).into_owned())
+    });
+    let text: String = words.collect();
     let short: String = text.trim().chars().take(24).collect();
     if !short.is_empty() {
         return format!("“{short}”");

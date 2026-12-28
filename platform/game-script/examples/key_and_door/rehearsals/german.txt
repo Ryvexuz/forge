@@ -1,0 +1,18 @@
+# The same game in another language. What is on the screen changes with it.
+wait 10
+hold w
+until 1200 reads "The door is locked."
+let go w
+language de
+expect reads "Die Tür ist verschlossen."
+# Players change it with a key.
+tap l
+wait 2
+expect reads "The door is locked."
+tap l
+wait 2
+until 4000 lost
+wait 2
+expect reads "Die Zeit ist um."
+press "Noch einmal"
+until 60 playing

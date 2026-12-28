@@ -8,6 +8,7 @@
 mod engine;
 mod tyre;
 
+use crate::cover::grip_on;
 use crate::rapier::Rapier;
 use crate::shape::{finite, vec3, vector};
 use crate::types::{
@@ -22,8 +23,6 @@ use tyre::{Touch, Ways};
 const PARTS: usize = 4;
 /// Mass of a wheel in parts of that of the vehicle.
 const WHEEL_MASS: f32 = 0.015;
-/// Friction of a collider on which tyres hold as `grip` says.
-const USUAL_FRICTION: f32 = 0.5;
 /// Resistance of a rolling tyre in parts of its load.
 const ROLLS: f32 = 0.01;
 /// Load that the hand brake can hold, in parts of the weight.
@@ -68,7 +67,7 @@ struct Ground<On> {
     /// How the tyre slides over the ground, along and across.
     slides: Ways,
     /// What the tyres hold here in parts of what they usually do.
-    friction: f32,
+    grip: f32,
 }
 
 fn wheel_ok(w: &WheelSpec) -> bool {
@@ -110,7 +109,8 @@ pub(crate) struct Under<On> {
     pub(crate) normal: Vector,
     /// How what is there moves.
     pub(crate) moves: Vector,
-    pub(crate) friction: f32,
+    /// What the tyres hold here in parts of what they usually do.
+    pub(crate) grip: f32,
 }
 
 /// What the wheels need of the engine whose world they stand in.
@@ -357,7 +357,7 @@ impl<On: Copy> Vehicle<On> {
                     moves: under.moves,
                     load: 0.0,
                     slides: Ways::default(),
-                    friction: under.friction / USUAL_FRICTION,
+                    grip: under.grip,
                 }
             });
             if wheel.ground.is_none() {
@@ -485,12 +485,16 @@ impl Roads for Rapier {
         let known = self.rapier.colliders.get(collider)?;
         let body = known.parent().and_then(|body| self.rapier.bodies.get(body));
         let at = ray.point_at(hit.time_of_impact);
+        let grip = match self.covers.get(&collider) {
+            Some(cover) => cover.at(at.x, at.z).grip,
+            None => grip_on(known.friction()),
+        };
         Some(Under {
             on: collider,
             distance: hit.time_of_impact,
             normal: hit.normal,
             moves: body.map_or(Vector::ZERO, |body| body.velocity_at_point(at)),
-            friction: known.friction(),
+            grip,
         })
     }
 
@@ -795,7 +799,7 @@ impl<On: Copy> Vehicle<On> {
             across: runs.dot(across),
         };
         let answers = [along, across].map(|way| chassis.answers(way, at));
-        let most = self.spec.grip * ground.friction * ground.load * part;
+        let most = self.spec.grip * ground.grip * ground.load * part;
         let across_stops = -runs.across / answers[1];
 
         // A wheel that the brake holds pulls with all that the brake can bear.

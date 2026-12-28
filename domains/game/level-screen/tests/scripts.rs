@@ -300,15 +300,18 @@ fn all_scripts_are_searched_and_changed_at_once() {
     h.click(Role::CheckBox, "Pattern");
     h.settle();
     assert!(shows(&h, "6 places in 6 scripts"), "{}", h.tree_text());
-    let rows = h.nodes().iter().filter(|node| node.role == Role::Button);
-    let skip = rows.filter(|node| node.name == "Leave this place out");
-    let skip = skip.map(|node| node.rect.center()).next().unwrap();
-    h.click_at(skip);
-    h.settle();
-    assert!(shows(&h, "5 places in 5 scripts"), "{}", h.tree_text());
     h.click(Role::TextInput, "Replace in scripts with");
     h.key_with(Modifiers::CTRL, Key::A);
     h.type_text("local $1 = own.$2");
+    h.settle();
+    // What comes of it shows below each place that is ticked.
+    let after = "becomes  local settings = own.parameters({ offset";
+    assert!(shows(&h, after), "{}", h.tree_text());
+    h.click(Role::CheckBox, "Replace in line 3 of scripts/camera.luau");
+    h.settle();
+    assert!(!shows(&h, after), "{}", h.tree_text());
+    assert!(shows(&h, "5 of 6 places in 6 scripts"), "{}", h.tree_text());
+    assert!(h.unnamed_controls().is_empty());
     let camera = read("scripts/camera.luau");
     h.click(Role::Button, "Replace in All Scripts");
     h.settle();

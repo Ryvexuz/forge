@@ -87,6 +87,42 @@ fn light_through_a_narrow_gap_has_no_dark_specks() {
     assert!(image.pixel(10, 128)[1] < 20);
 }
 
+/// Holes of a few centimetres in a roof, as between leaves. Each lets a round spot of light through, with an
+/// edge that gets darker step by step.
+#[test]
+fn small_spots_of_light_have_no_dark_specks() {
+    let _gpu = serial();
+    const STEP: f32 = 0.16;
+    let mut world = sheet_over_ground(0.01, 0.0);
+    world.meshes.push(Mesh::cuboid([0.06, 0.01, 0.08]));
+    world.meshes.push(Mesh::cuboid([0.08, 0.01, 0.05]));
+    world.instances.truncate(1);
+    for (x, z) in (-14..=14).flat_map(|z| (-14..=14).map(move |x| (x, z))) {
+        let at = [x as f32 * STEP, 2.0, z as f32 * STEP];
+        let next = [at[0] + 0.5 * STEP, 2.0, at[2] + 0.02];
+        world.instances.push(Instance::at(2, 0, at));
+        world.instances.push(Instance::at(3, 0, next));
+    }
+    let mut scene = capture(&world);
+    let mut env = sunny(unit([0.2, 1.0, 0.1]), 4.0);
+    // In finer maps the samples that look for shade lie close enough together, and in coarser ones they
+    // are not needed.
+    for reach in [60.0, 120.0, 180.0, 240.0] {
+        env.sun.shadow_distance = reach;
+        let frame = Frame::new(overhead(0.0, 0.0, 0.8), env);
+        let image = scene.capture(&frame, 256, 256).unwrap();
+        let at = |x: u32, y: u32| i32::from(image.pixel(x, y)[1]);
+        let (mut specks, mut lit) = (0, 0);
+        for (x, y) in (1..255).flat_map(|y| (1..255).map(move |x| (x, y))) {
+            let around = [at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)];
+            lit += i32::from(at(x, y) > 60);
+            specks += i32::from(at(x, y) + 12 < *around.iter().min().unwrap());
+        }
+        println!("{reach} m: {specks} dark specks, {lit} pixels in the light");
+        assert!(lit > 1_000 && specks == 0, "{reach}: {specks} {lit}");
+    }
+}
+
 #[test]
 fn lamps_cast_shadows_all_around() {
     let _gpu = serial();
@@ -566,4 +602,51 @@ fn a_frame_need_not_wait_for_the_fastest_shaders() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert_eq!(furthest(&last, &shot(true, Quality::LOW).0), 0);
+}
+
+#[test]
+fn the_glass_of_a_lamp_lets_its_light_out() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(20.0)],
+        materials: vec![grey(0.6, 1.0)],
+        instances: vec![Instance::at(0, 0, [0.0; 3])],
+        ..World::default()
+    });
+    // A ball of one metre whose upper half is of metal, so that it is two draws of one model.
+    let whole = ball(24);
+    let mut bulb = |glow: f32| {
+        let glass = format!(r#"{{"emissiveFactor":[{glow},{glow},{glow}]}}"#);
+        let middle = whole.indices.len() / 2;
+        let half = |range: std::ops::Range<usize>| whole.indices[range].to_vec();
+        let upper = Mesh {
+            indices: half(0..middle),
+            ..whole.clone()
+        };
+        let mut file = File::new(&upper, &format!("{{}},{glass}"));
+        file.piece(&half(middle..whole.indices.len()), 1);
+        scene.renderer_mut().add_model(&file.read()).unwrap()
+    };
+    let (glowing, dark) = (bulb(0.01), bulb(0.0));
+    let lamp = [PointLight {
+        position: [0.0, 1.9, 0.0],
+        color: [10.0; 3],
+        range: 12.0,
+        shadow: true,
+        ..PointLight::default()
+    }];
+    let mut floor = |models: &[Placed]| {
+        let frame = Frame {
+            models,
+            lights: &lamp,
+            ..Frame::new(overhead(0.0, 0.0, 12.0), super::dark())
+        };
+        // Beside the ball, which hides what is under it.
+        let image = scene.capture(&frame, 160, 160).expect("render");
+        mean(&image, 104..110, 76..84)[1]
+    };
+    let place = |id| [Placed::new(id, at([0.0, 2.0, 0.0]))];
+    let (bare, lit, shut) = (floor(&[]), floor(&place(glowing)), floor(&place(dark)));
+    println!("{bare} without a ball, {lit} in one that glows, {shut} in one that does not");
+    assert!(bare > 60.0 && (bare - lit).abs() < 2.0 && shut < 3.0);
 }

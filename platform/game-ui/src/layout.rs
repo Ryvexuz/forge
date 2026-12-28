@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use taffy::prelude::*;
-use taffy::{Overflow, Point, compute_leaf_layout};
+use taffy::{Direction, Overflow, Point, compute_leaf_layout};
 use text::layout::TextLayout;
+use words::Reader;
 
 use crate::fonts::Fonts;
 use crate::node::{Fit, Kind};
 use crate::screen::{Held, Item};
-use crate::style::{Align, Justify, Style, TextStyle};
+use crate::style::{Align, Justify, Style, TextStyle, turn_sides};
 
 /// Texts that are laid out already. Most stay the same from one picture to the next.
 #[derive(Default)]
@@ -75,18 +76,19 @@ impl Texts {
     }
 }
 
-/// The text a node shows, in pieces. `None` for nodes without text.
-pub(crate) fn text_of(item: &Item) -> Option<(String, Vec<(usize, TextStyle)>)> {
+/// The text a node shows in the language of the player, in pieces. `None` for nodes without text.
+pub(crate) fn text_of(item: &Item, words: &Reader) -> Option<(String, Vec<(usize, TextStyle)>)> {
     let style = &item.style.text;
     match &item.node.kind {
         Kind::Text(spans) => {
             let mut text = String::new();
             let mut pieces = Vec::new();
             for span in spans {
-                let mut own = Style::below(style);
+                let mut own = Style::below(&item.style);
                 own.apply(&span.props);
-                text.push_str(&span.text);
-                pieces.push((span.text.len(), own.text));
+                let shown = words.show(&span.text);
+                text.push_str(&shown);
+                pieces.push((shown.len(), own.text));
             }
             Some((text, pieces))
         }
@@ -96,7 +98,7 @@ pub(crate) fn text_of(item: &Item) -> Option<(String, Vec<(usize, TextStyle)>)> 
                 _ => "",
             };
             let text = match (typed.is_empty(), secret) {
-                (true, _) => hint.clone(),
+                (true, _) => words.show(hint).into_owned(),
                 (false, true) => "•".repeat(typed.chars().count()),
                 (false, false) => typed.to_owned(),
             };
@@ -126,6 +128,7 @@ pub(crate) struct Room<'a> {
     pub fonts: &'a Fonts,
     pub texts: &'a mut Texts,
     pub images: &'a Images,
+    pub words: &'a Reader,
     /// Pixels per unit.
     pub scale: f32,
 }
@@ -215,12 +218,14 @@ impl Room<'_> {
                 let share = [width as f32 * part[2], height as f32 * part[3]];
                 Some(Leaf::Image(share.map(|side| side * self.scale)))
             }
-            Kind::Field { .. } | Kind::Text(_) => text_of(item).map(|(text, spans)| Leaf::Text {
-                text,
-                spans,
-                wrap: item.style.text_wrap,
-                field: matches!(item.node.kind, Kind::Field { .. }),
-            }),
+            Kind::Field { .. } | Kind::Text(_) => {
+                text_of(item, self.words).map(|(text, spans)| Leaf::Text {
+                    text,
+                    spans,
+                    wrap: item.style.text_wrap,
+                    field: matches!(item.node.kind, Kind::Field { .. }),
+                })
+            }
             _ => None,
         };
         match leaf {
@@ -276,6 +281,10 @@ impl Room<'_> {
             // one further up.
             position: Position::Relative,
             display,
+            direction: match style.turned() {
+                true => Direction::Rtl,
+                false => Direction::Ltr,
+            },
             flex_direction: direction,
             flex_wrap: match style.wrap {
                 true => FlexWrap::Wrap,
@@ -297,7 +306,7 @@ impl Room<'_> {
             flex_grow: style.grow,
             flex_shrink: style.shrink,
             margin: {
-                let [left, top, right, bottom] = style.margin;
+                let [left, top, right, bottom] = turn_sides(style.margin, style.in_turned);
                 let side = |v: f32| LengthPercentageAuto::length(v * scale);
                 Rect {
                     left: side(left),
@@ -306,7 +315,7 @@ impl Room<'_> {
                     bottom: side(bottom),
                 }
             },
-            padding: sides(style.padding),
+            padding: sides(style.padding_seen()),
             border: sides([style.border; 4]),
             gap: Size {
                 width: length(style.gap[0] * scale),
@@ -342,7 +351,8 @@ impl Room<'_> {
                 y: Overflow::Hidden,
             };
         }
-        if let Some([left, top, right, bottom]) = style.at {
+        if let Some(at) = style.at {
+            let [left, top, right, bottom] = turn_sides(at, style.in_turned);
             out.position = Position::Absolute;
             out.inset = Rect {
                 left: edge(left),
@@ -428,7 +438,11 @@ fn place(tree: &TaffyTree<Leaf>, id: NodeId, item: &mut Item, at: [f32; 2]) {
             false => layout.scroll_height(),
         };
         item.scroll = item.scroll.min(item.scroll_most);
-        inside[side] -= item.scroll.round();
+        // In a turned row it starts on the right, and what comes next is on the left.
+        match across && item.style.turned() {
+            true => inside[side] += item.scroll.round(),
+            false => inside[side] -= item.scroll.round(),
+        }
     }
     let Ok(children) = tree.children(id) else {
         return;

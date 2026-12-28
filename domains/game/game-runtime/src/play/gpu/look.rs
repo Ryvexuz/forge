@@ -322,11 +322,13 @@ impl Look {
                 clouds: Some(Clouds {
                     color: shown(theme.cloud_color),
                     cover: 0.5,
+                    layer: None,
                 }),
                 ground: self.bounce.map(|v| v * 1.3),
                 ambient: self.ambient,
                 tint: 1.0,
                 panorama: None,
+                air: None,
             },
             fog: Fog {
                 start,
@@ -337,6 +339,8 @@ impl Look {
             },
             post: Post {
                 exposure: 1.0,
+                adapt: None,
+                even: [0.0; 2],
                 tone: Tone::Neutral,
                 bloom,
                 saturation,
@@ -347,6 +351,7 @@ impl Look {
             wind: [0.75, 0.45],
             bounce: 0.0,
             mirrors: 0.0,
+            mist: None,
         }
     }
 }

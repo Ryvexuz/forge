@@ -15,6 +15,7 @@ use studio_ui::{
 use crate::colors::{Colors, Part};
 use crate::document::Document;
 use crate::editing;
+use crate::stops::Breakpoint;
 use crate::text::{Text, in_word};
 
 /// Longer lines show only so many characters. Nobody writes them by hand.
@@ -39,7 +40,8 @@ pub struct Mark {
 pub struct Stop {
     /// The first letter in the line. It moves with the text.
     pub at: usize,
-    pub condition: Option<String>,
+    /// What it does. Its line is the one in the file, and not used here.
+    pub what: Breakpoint,
     /// The line is in the file, too, and so in the game.
     pub known: bool,
 }
@@ -459,17 +461,31 @@ fn paint(ui: &Ui, look: &Look<'_>, rows: &Rows, (left, across): (f32, f32), stil
     }
 }
 
-/// A breakpoint: a disc, with a line in it if it has a condition, and empty while the game cannot
-/// know the line.
+/// A breakpoint: a disc, or a diamond if it only writes, with a line in it if it is not for every
+/// pass. It is empty while the game does not know it.
 fn sign(painter: &Painter, middle: Pos2, stop: &Stop, p: &Palette) {
-    let radius = 5.0;
-    if stop.known {
-        painter.circle_filled(middle, radius, p.error);
+    let full = stop.known && !stop.what.off;
+    let color = if stop.what.off { p.text_weak } else { p.error };
+    let edge = Stroke::new(1.0, color);
+    if stop.what.log.is_some() {
+        let points = [
+            vec2(0.0, -5.5),
+            vec2(5.5, 0.0),
+            vec2(0.0, 5.5),
+            vec2(-5.5, 0.0),
+        ];
+        let points = points.map(|to| middle + to).to_vec();
+        painter.add(match full {
+            true => Shape::convex_polygon(points, color, Stroke::NONE),
+            false => Shape::closed_line(points, edge),
+        });
+    } else if full {
+        painter.circle_filled(middle, 5.0, color);
     } else {
-        painter.circle_stroke(middle, radius - 0.5, Stroke::new(1.0, p.error));
+        painter.circle_stroke(middle, 4.5, edge);
     }
-    if stop.condition.is_some() {
-        let color = if stop.known { p.field } else { p.error };
+    if stop.what.condition.is_some() || stop.what.skip > 0 {
+        let color = if full { p.field } else { color };
         let across = middle.x - 3.0..=middle.x + 3.0;
         painter.hline(across, middle.y, Stroke::new(2.0, color));
     }

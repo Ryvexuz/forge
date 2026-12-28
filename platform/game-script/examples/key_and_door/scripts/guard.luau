@@ -55,7 +55,7 @@ end
 
 function on_collision(other: Entity)
 	if other:has_tag("player") and net.owner(other) then
-		world.broadcast("lost", "A guard caught you.")
+		world.broadcast("lost", text.get("lost.caught"))
 	end
 end
 

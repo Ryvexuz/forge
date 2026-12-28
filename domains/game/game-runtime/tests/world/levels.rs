@@ -191,33 +191,42 @@ fn documented(block: &str) -> Vec<&'static str> {
     lines.filter(|line| !line.ends_with("KIND ...")).collect()
 }
 
-/// A line as somebody could write it: the names for values become values, and the words that can
-/// be left out are there or not. Of several ways it takes the first.
-fn written(line: &str, with_all: bool) -> String {
+/// The words of a line that can be left out are there or not, also those within such words. Of
+/// several ways it takes the first.
+fn chosen(line: &str, with_all: bool) -> String {
     let mut out = String::new();
     let mut rest = line;
     while let Some(at) = rest.find(['[', '(']) {
-        let close = if rest[at..].starts_with('[') {
-            ']'
-        } else {
-            ')'
-        };
-        let end = at + rest[at..].find(close).unwrap();
+        let can_go = rest[at..].starts_with('[');
+        let mut open = 0;
+        let end = rest.find(|c| {
+            open += i32::from(matches!(c, '[' | '(')) - i32::from(matches!(c, ']' | ')'));
+            matches!(c, ']' | ')') && open == 0
+        });
+        let end = end.unwrap_or_else(|| panic!("a bracket stays open: {line}"));
         out += &rest[..at];
-        if with_all || close == ')' {
-            out += rest[at + 1..end].split(" | ").next().unwrap();
+        if with_all || !can_go {
+            let inside = chosen(&rest[at + 1..end], with_all);
+            out += inside.split(" | ").next().unwrap();
         }
         rest = &rest[end + 1..];
     }
-    out += rest;
+    out + rest
+}
+
+/// A line as somebody could write it: the names for values become values.
+fn written(line: &str, with_all: bool) -> String {
+    let out = chosen(line, with_all);
     let words = out.split_whitespace().map(|word| match word {
         "SHAPE" => "box 1 1 1",
         "BODY" => "static",
         "PATTERN" => "chunks 5",
         "HOW" => "bottom",
+        "CURVE" => "natural",
         "TYPE" => "number",
         "AXES" => "x z",
-        "ASSET" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME" | "GROUP" | "TAG" => "thing",
+        "ASSET" | "LAYER" | "PREFAB" | "MATERIAL" | "TEXTURE" | "EFFECT" | "SOUND" | "NAME"
+        | "GROUP" | "TAG" => "thing",
         "..." => "",
         value if value.chars().all(|c| c.is_ascii_uppercase()) => "1",
         word => word,
@@ -227,7 +236,11 @@ fn written(line: &str, with_all: bool) -> String {
 
 #[test]
 fn every_line_in_the_document_of_the_format_can_be_written_like_that() {
-    let blocks = [("components", "entity 1 \"Thing\""), ("world", "world")];
+    let blocks = [
+        ("components", "entity 1 \"Thing\""),
+        ("path", "entity 1 \"Thing\"\n  path"),
+        ("world", "world"),
+    ];
     for (block, above) in blocks {
         let lines = documented(block);
         assert!(lines.len() > 6, "{lines:?}");

@@ -1,11 +1,14 @@
 //! Reads glTF models into what the GPU takes. All of the slow work happens here, away from the
 //! renderer, so a model can be prepared on another thread.
+use super::decoded::{Decoded, decoded};
 use super::{Rows, Vec3, cross, dot, sub, unit};
 use mediaio::image::{Image, SampleFormat};
 use mediaio::limits::DecodeLimits;
 use mediaio::{jpeg::decode_jpeg, png::decode_png};
+use picture_blocks::Kind;
 use scene::gltf::{GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Largest pictures a model may bring.
 const LIMITS: DecodeLimits = DecodeLimits {
@@ -37,7 +40,7 @@ pub struct Model {
     pub(super) samplers: Vec<GlbSampler>,
     /// For each texture, its picture in `images`.
     pub(super) textures: Vec<Option<usize>>,
-    pub(super) images: Vec<Option<Picture>>,
+    pub(super) images: Vec<Option<Arc<Decoded>>>,
     /// Where the file itself puts each joint.
     pub(super) rest: Vec<Rows>,
     pub(super) weights: usize,
@@ -475,7 +478,7 @@ impl Model {
     }
 
     /// Decodes the pictures that a material uses.
-    fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Picture>>, String> {
+    fn decode(&self, document: &GlbDocument) -> Result<Vec<Option<Arc<Decoded>>>, String> {
         let mut wanted = vec![false; document.images.len()];
         for part in &self.parts {
             let maps = maps_of(&self.materials[part.material]);
@@ -490,13 +493,13 @@ impl Model {
             let mut done = Vec::new();
             while let Some(&i) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                 let image = &document.images[i];
-                let picture = decode_picture(&image.data);
+                let picture = decoded(&image.data);
                 let name = image.name.as_deref().or(image.uri.as_deref()).unwrap_or("");
                 done.push((i, picture.map_err(|e| format!("image {i} {name}: {e}"))));
             }
             done
         };
-        let mut out: Vec<Option<Picture>> = vec![None; wanted.len()];
+        let mut out: Vec<Option<Arc<Decoded>>> = vec![None; wanted.len()];
         std::thread::scope(|scope| {
             let threads: Vec<_> = (0..workers.min(jobs.len()))
                 .map(|_| scope.spawn(work))
@@ -565,11 +568,18 @@ pub(super) fn maps_of(m: &GlbMaterial) -> [Option<GlbTextureInfo>; 19] {
     ]
 }
 
-/// Which of [`maps_of`] hold colours, stored in sRGB. The rest are plain numbers.
-pub(super) const COLORED: [bool; 19] = {
-    let mut out = [false; 19];
-    (out[0], out[4], out[6], out[10], out[18]) = (true, true, true, true, true);
-    out
+/// What each of [`maps_of`] holds. Shaders read only the red channel of those that are single.
+pub(super) const KINDS: [Kind; 19] = {
+    use Kind::{Color, Numbers, Relief, Single};
+    [
+        Color, Numbers, Relief, Single, Color, // the core of glTF
+        Numbers, Color, // specular
+        Single, Numbers, Relief, // coat
+        Color, Numbers, // sheen
+        Single, Numbers, Numbers, // through, thickness, grain
+        Single, Numbers, // film
+        Numbers, Color, // leaf
+    ]
 };
 
 /// A copy in which every triangle has corners and a normal of its own, as glTF asks for when a

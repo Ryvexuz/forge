@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{Error, Table, UserDataFields, UserDataMethods, UserDataRegistry, Vector};
+use mlua::{Error, Table, UserDataFields, UserDataMethods, UserDataRegistry, Value, Vector};
 
 use crate::api::{EntityRef, Library, Options, fail, finite, vec3, vector};
 use crate::host::EntityId;
@@ -53,6 +53,18 @@ pub struct Coloring {
     pub seconds: f32,
 }
 
+/// Another value for a parameter of the materials that a model wears.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialChange {
+    pub name: String,
+    /// One to four numbers, or `None` for how the material has it.
+    pub numbers: Option<Vec<f32>>,
+    /// Only on this one of the materials of the model.
+    pub part: Option<String>,
+    /// How long it takes to get there from the value of now.
+    pub seconds: f32,
+}
+
 /// One thing about the look of an entity. An outer `None` goes back to how the level has it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
@@ -63,6 +75,14 @@ pub enum Look {
     Tint(Coloring),
     /// Light that the surface of its model gives off, besides what its materials do.
     Glow(Coloring),
+    /// What its model wears.
+    Material {
+        /// A material of the level, or an empty name for what the model has itself.
+        asset: Option<String>,
+        /// In place of the material of this name, or else of all that wear nothing else.
+        part: Option<String>,
+    },
+    Parameter(MaterialChange),
     /// Whether the effect that the level gave it makes new particles, and how.
     Effect(Option<(Option<bool>, EffectChange)>),
 }
@@ -129,6 +149,25 @@ fn coloring(
     })
 }
 
+/// A number, a vector, or a list of one to four numbers.
+fn numbers(what: &str, value: Value) -> mlua::Result<Option<Vec<f32>>> {
+    let all = match value {
+        Value::Nil => return Ok(None),
+        Value::Integer(value) => vec![value as f64],
+        Value::Number(value) => vec![value],
+        Value::Vector(value) => return Ok(Some(vec3(what, value)?.to_array().to_vec())),
+        Value::Table(list) => list.sequence_values().collect::<mlua::Result<Vec<f64>>>()?,
+        _ => Vec::new(),
+    };
+    if !(1..=4).contains(&all.len()) {
+        return fail(format_args!(
+            "{what} has to be a number, a vector or a list of up to four numbers"
+        ));
+    }
+    let all = all.into_iter().map(|v| finite(what, v));
+    all.collect::<mlua::Result<_>>().map(Some)
+}
+
 const EFFECT: [&str; 5] = ["amount", "size", "speed", "tint", "opacity"];
 
 fn effect_change(options: &Options) -> mlua::Result<EffectChange> {
@@ -191,6 +230,35 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         let glow = coloring("the glow", glow)?;
         set(&s, "entity:set_glow", this.0, Look::Glow(glow))
     });
+    let s = shared.clone();
+    r.add_method(
+        "set_material",
+        move |_, this, (asset, options): (Option<String>, Option<Table>)| {
+            let options = Options::new(options, &["on"])?;
+            let part = options.get("on")?;
+            set(
+                &s,
+                "entity:set_material",
+                this.0,
+                Look::Material { asset, part },
+            )
+        },
+    );
+    let s = shared.clone();
+    r.add_method(
+        "set_material_value",
+        move |_, this, (name, value, options): (String, Value, Option<Table>)| {
+            let options = Options::new(options, &["on", "seconds"])?;
+            let change = MaterialChange {
+                numbers: numbers(&format!("`{name}`"), value)?,
+                part: options.get("on")?,
+                seconds: positive(&options, "seconds")?.unwrap_or(0.0),
+                name,
+            };
+            let look = Look::Parameter(change);
+            set(&s, "entity:set_material_value", this.0, look)
+        },
+    );
     let s = shared.clone();
     r.add_method("set_effect", move |_, this, change: Option<Table>| {
         let change = match change {

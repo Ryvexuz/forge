@@ -112,16 +112,33 @@ Colours are `"#rgb"`, `"#rgba"`, `"#rrggbb"`, `"#rrggbbaa"` or numbers from 0 to
 | Box | `background`: a colour or `{ from, to, degrees }`; `border`, `border_color`, `radius`, `shadow` = `{ colour, blur, x, y }`, `clip` |
 | Picture | `opacity`, `offset`, `scale`, `rotate`: without a change to the room it takes |
 | Text | `color`, `text_size`, `weight`, `italic`, `font`, `outline`, `outline_color`, `text_shadow`, `text_align`, `text_wrap` |
+| Sides | `mirror`: `false` keeps it as it is in languages that are read from the right |
 | Others | `accent`: colour of an image, and of what is on in a control; `through`: clicks go to what is behind |
 
 What texts look like goes down to the children. `font` is the asset name of a `.ttf` or `.otf` file in
 the level (`asset title font "fonts/title.ttf"`). Letters that a font does not have come from the others
-and from the built-in Inter, which covers Latin, Greek and Cyrillic. Other scripts need a font.
+and from the built-in Inter, which covers Latin, Greek and Cyrillic. Other scripts need a font. The
+languages of a game can name fonts for all texts in them.
 
 `hover`, `focused`, `pressed`, `checked` and `disabled_style` are tables of the same names that hold in
 that state, the later ones over the earlier ones. `disabled = true` turns a part off. `enter` is where a
 part comes from and `leave` where it goes before it disappears. `transition` is how many seconds such
 changes take and `ease` how they run: `linear`, `in`, `out`, `in_out`, `back` or `bounce`.
+
+## Several languages
+
+Where a file has a text it can also have the key of one, with values if it needs some, and a script takes
+one from `text.get`. An open screen follows when the player changes the language.
+[WORDS.md](../../words/docs/WORDS.md) has the rest.
+
+```json
+{ "kind": "label", "text": { "key": "menu.coins", "values": { "count": 12 } } }
+```
+
+In a language that is read from the right, screens turn around: rows begin at the right, `left` and
+`right`, the sides of `margin` and `padding`, the corners of pictures behind them, `text_align`, sliders
+and switches change sides, and so do the keys that move through a text. `mirror = false` keeps a part and
+what is in it as it is, `mirror = true` turns it around again. Pictures themselves are never turned.
 
 ## Input
 
@@ -139,6 +156,5 @@ clips and an atlas of letters, which `gpu::flat` draws in one pass per picture.
 
 - 5,000 parts and 48 levels in one screen.
 - Long lists make all their rows, also those out of view.
-- Texts run from left to right or right to left by their letters, but rows do not turn around for
-  languages that are written from the right.
+- Thai, Lao, Khmer and Burmese lines break between words only where the text has U+200B.
 - Input methods for Chinese, Japanese and Korean type only what they have finished.

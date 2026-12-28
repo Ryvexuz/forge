@@ -3,6 +3,7 @@
 use super::outline::Form;
 use super::shape::{Made, upright};
 use super::{Entity, Jolt, Kind};
+use crate::cover::{Laid, Surface};
 use crate::ground::{GroundTile, Post};
 use crate::shape::finite;
 use crate::types::{BodySpec, BodyType, Error, Id, Shape};
@@ -35,6 +36,7 @@ impl Jolt {
         shape: &Made,
         at: Vec3,
         ground: u16,
+        surface: Surface,
     ) -> Result<BodyId, Error> {
         let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
         self.jolt
@@ -44,8 +46,8 @@ impl Jolt {
                 rotation: Quat::IDENTITY.to_xyzw(),
                 velocity: [0.0; 3],
                 spin: [0.0; 3],
-                friction: usual.friction,
-                restitution: usual.bounce,
+                friction: surface.friction,
+                restitution: surface.bounce,
                 gravity: 0.0,
                 linear_damping: 0.0,
                 angular_damping: 0.0,
@@ -76,11 +78,17 @@ impl Jolt {
         self.take_ground_tile(id, key)?;
         let made = tile.jolt()?;
         let mut bodies = [None; 2];
-        let shapes = [(&made.ground, GROUND), (&made.posts, 0)];
-        for (body, (shape, ground)) in bodies.iter_mut().zip(shapes) {
+        let shapes = [
+            (&made.ground, GROUND, tile.cover.base()),
+            (&made.posts, 0, Surface::default()),
+        ];
+        for (body, (shape, ground, surface)) in bodies.iter_mut().zip(shapes) {
             if let Some(shape) = shape {
-                *body = Some(self.ground_body(id, shape, at, ground)?);
+                *body = Some(self.ground_body(id, shape, at, ground, surface)?);
             }
+        }
+        if let Some(body) = bodies[0] {
+            self.lay(body, tile, at);
         }
         self.surfaces += usize::from(bodies[0].is_some());
         if let Some(tiles) = self.grounds.get_mut(&id) {
@@ -89,6 +97,25 @@ impl Jolt {
             tiles.insert(key, Tiled { bodies, form });
         }
         Ok(())
+    }
+
+    /// Keeps what the ground of a tile is like, for the tyres, and tells Jolt where it is not
+    /// the same everywhere.
+    fn lay(&mut self, body: BodyId, tile: &GroundTile, at: Vec3) {
+        let size = tile.size();
+        if let Some((columns, points)) = tile.cover.grid() {
+            let friction: Vec<f32> = points.iter().map(|point| point.friction).collect();
+            let bounce: Vec<f32> = points.iter().map(|point| point.bounce).collect();
+            self.jolt
+                .cover(body, [at.x, at.z], size, columns, &friction, &bounce);
+        }
+        let cover = tile.cover.clone();
+        let laid = Laid {
+            cover,
+            middle: at,
+            size,
+        };
+        self.covers.insert(body, laid);
     }
 
     pub(crate) fn put_posts(
@@ -108,7 +135,7 @@ impl Jolt {
             self.jolt.remove(old);
         }
         let new = match shape {
-            Some(shape) => Some(self.ground_body(id, &shape, at, 0)?),
+            Some(shape) => Some(self.ground_body(id, &shape, at, 0, Surface::default())?),
             None => None,
         };
         if let Some(tiles) = self.grounds.get_mut(&id) {
@@ -131,6 +158,7 @@ impl Jolt {
         // Those that still touch another tile are seen to in the next step.
         self.wake_neighbours(id);
         for body in tile.bodies.into_iter().flatten() {
+            self.covers.remove(&body);
             self.jolt.remove(body);
         }
         Ok(true)

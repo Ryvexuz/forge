@@ -348,3 +348,42 @@ fn what_it_stands_on_feels_its_weight() {
     let fall = w.body(1).unwrap().velocity.y;
     assert!((fall + 0.5 * G).abs() < 0.8, "{fall}");
 }
+
+#[test]
+fn tyres_slide_on_the_wet_part_of_the_ground() {
+    // The left half holds as usual, the right one a third of that. The friction is the same.
+    let like = |grip: f32| Surface {
+        grip,
+        ..Surface::default()
+    };
+    let part = 1.0 / 3.0;
+    let points = [1.0, 1.0, part, part].map(like).repeat(2);
+    let way = |x: f32| {
+        let mut w = World::new(Config::default()).unwrap();
+        let flat = GroundTile::new(&[0.0; 4], 2, [900.0; 2], |_, _| false).unwrap();
+        w.add_ground(1).unwrap();
+        let tile = flat.with_surfaces(4, points.clone()).unwrap();
+        w.put_ground_tile(1, [0; 2], &tile, Vec3::ZERO).unwrap();
+        let car = dynamic(cube(v(1.8, 0.6, 4.0)), 1200.0, v(x, 0.75, 0.0));
+        w.add(CAR, &car).unwrap();
+        w.add_vehicle(CAR, &spec()).unwrap();
+        run(&mut w, 1.0);
+        roll_out(&mut w, 15.0);
+        let from = place(&w).z;
+        w.drive(
+            CAR,
+            VehicleInput {
+                brake: 1.0,
+                ..gas(0.0)
+            },
+        )
+        .unwrap();
+        run(&mut w, 12.0);
+        assert!(pace(&w).abs() < 0.01, "{}", pace(&w));
+        place(&w).z - from
+    };
+    let (dry, wet) = (way(-300.0), way(300.0));
+    println!("dry {dry:.1} m, wet {wet:.1} m");
+    // Locked wheels slide three times as far, less what tyres lose with speed.
+    assert!(wet > dry * 2.5 && wet < dry * 3.5);
+}

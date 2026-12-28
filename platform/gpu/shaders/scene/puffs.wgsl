@@ -48,8 +48,9 @@ fn around(out: ptr<function, PuffOut>, pos: vec3<f32>, right: vec3<f32>, up: vec
     }
     let toward = toward_eye(pos);
     let air = haze_at(pos);
-    (*out).haze = air.rgb * air.a;
-    let color = (*out).base.rgb * (1.0 - air.a);
+    let mist = mist_at(pos);
+    (*out).haze = air.rgb * (air.a * mist.a) + mist.rgb;
+    let color = (*out).base.rgb * ((1.0 - air.a) * mist.a);
     let lit = puffs.light.x;
     if (lit <= 0.0) {
         (*out).base = vec4<f32>(color, (*out).base.a);

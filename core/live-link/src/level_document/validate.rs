@@ -131,9 +131,15 @@ impl LevelDocument {
                 }
             }
             for layer in &terrain.layers {
+                let at = format!("terrain layer `{}`", layer.name);
                 for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
-                    let at = format!("terrain layer `{}`", layer.name);
                     self.check_picture(&at, asset)?;
+                }
+                for sound in [&layer.step, &layer.hit].into_iter().flatten() {
+                    self.check_sound(&at, sound)?;
+                }
+                if let Some(effect) = &layer.dust {
+                    self.check_asset(&at, effect, AssetKind::Effect)?;
                 }
             }
         }
@@ -200,7 +206,7 @@ impl LevelDocument {
             .is_some_and(|node| node.parent.is_some())
     }
 
-    fn check_asset(&self, at: &str, name: &str, kind: AssetKind) -> Checked {
+    pub(super) fn check_asset(&self, at: &str, name: &str, kind: AssetKind) -> Checked {
         let asset = self
             .assets
             .get(name)
@@ -216,7 +222,7 @@ impl LevelDocument {
     }
 
     /// A picture whose white is as bright as it gets. Only the sky can be brighter.
-    fn check_picture(&self, at: &str, name: &str) -> Checked {
+    pub(super) fn check_picture(&self, at: &str, name: &str) -> Checked {
         self.check_asset(at, name, AssetKind::Texture)?;
         match self.assets.get(name) {
             Some(asset) if asset.path.ends_with(".hdr") => Err(malformed(format!(
@@ -277,6 +283,30 @@ impl LevelDocument {
         if world.sky.mirrors > 1.0 {
             return Err(range("mirrors is a share from 0 to 1"));
         }
+        if let Some(air) = &world.sky.air {
+            at_least_zero("air", &[air.dust, air.density, air.clouds, air.above, air.stars])?;
+            if air.dust > 100.0 || air.density > 100.0 {
+                return Err(range(
+                    "dust and air are at most 100 times those of a clear day",
+                ));
+            }
+            if air.clouds > 1.0 {
+                return Err(range("clouds cover a share from 0 to 1"));
+            }
+            if !(100.0..=10_000.0).contains(&air.clouds_from)
+                || !(100.0..=10_000.0).contains(&air.clouds_high)
+            {
+                return Err(range(
+                    "clouds begin at 100 to 10000 metres and are as high as that",
+                ));
+            }
+            if air.above > 50_000.0 {
+                return Err(range("a level is at most 50000 metres above the sea"));
+            }
+            if !air.land.iter().all(|part| (0.0..=1.0).contains(part)) {
+                return Err(range("land sends back a share from 0 to 1 of each colour"));
+            }
+        }
         if let Some(texture) = &world.sky.texture {
             self.check_asset("the sky", texture, AssetKind::Texture)?;
         }
@@ -291,6 +321,25 @@ impl LevelDocument {
         if let Some(fog) = &world.fog {
             at_least_zero("fog colour", &fog.color)?;
             at_least_zero("fog density and start", &[fog.density, fog.start])?;
+        }
+        let look = &world.look;
+        let shares = [look.adapt, look.even[0], look.even[1]];
+        if !shares.iter().all(|share| (0.0..=1.0).contains(share)) {
+            return Err(range("a look adapts and evens by shares from 0 to 1"));
+        }
+        let [down, up] = look.stops;
+        if !(-16.0..=0.0).contains(&down) || !(0.0..=16.0).contains(&up) {
+            return Err(range(
+                "a look goes from -16 to 0 stops down and from 0 to 16 up",
+            ));
+        }
+        if let Some(mist) = &world.mist {
+            at_least_zero("mist colour", &mist.color)?;
+            at_least_zero("mist density and height", &[mist.density, mist.height])?;
+            finite("mist floor", &[mist.floor])?;
+            if !(-0.95..=0.95).contains(&mist.forward) {
+                return Err(range("mist goes forward by a share from -0.95 to 0.95"));
+            }
         }
         if let Some(parts) = &world.parts {
             check_parts(parts)?;
@@ -318,6 +367,12 @@ impl LevelDocument {
                     self.check_asset(at, asset, AssetKind::Animation)?;
                 }
                 None => {}
+            }
+            for (part, material) in &model.materials {
+                self.check_asset(at, material, AssetKind::Material)?;
+                if !part.is_empty() {
+                    display_name(part)?;
+                }
             }
         }
         if let Some(collider) = &c.collider {
@@ -474,6 +529,19 @@ impl LevelDocument {
         }
         if let Some(grips) = &c.grips {
             super::grips::check(at, grips)?;
+        }
+        if let Some(path) = &c.path {
+            path.check(at, self)?;
+        }
+        if let Some(rides) = &c.rides {
+            rides.check(at, entity_exists)?;
+            let body = c.collider.as_ref().map(|collider| collider.body);
+            if matches!(body, Some(Body::Static | Body::Dynamic { .. })) {
+                return Err(malformed(format!(
+                    "{at} rides along a path, so its collider has to be `kinematic`, `character` or \
+                     `sensor`"
+                )));
+            }
         }
         if let Some(sequence) = &c.sequence {
             self.check_asset(at, &sequence.asset, AssetKind::Sequence)?;
@@ -974,6 +1042,11 @@ fn check_terrain(terrain: &Terrain) -> Checked {
         at_least_zero("terrain layer color", &layer.color)?;
         if !(0.0..=1.0).contains(&layer.roughness) {
             return Err(range("terrain layer roughness must be 0 to 1"));
+        }
+        let holds = [layer.friction, layer.grip.unwrap_or_default()];
+        at_least_zero("terrain layer friction and grip", &holds)?;
+        if !(0.0..=1.0).contains(&layer.bounce) {
+            return Err(range("terrain layer bounce must be 0 to 1"));
         }
     }
     super::plants::check(terrain)?;

@@ -1068,8 +1068,11 @@ fn a_long_table_shows_the_old_order_until_the_new_one_is_ready() {
     // A name far away is found, even if it takes several frames.
     h.click(Role::Row, "clip_0299999");
     h.type_text("clip_0000007");
-    for _ in 0..200 {
+    // Each frame looks for a few milliseconds, so how many it takes depends on the computer.
+    let mut frames = 0;
+    while selected(&h) != [7] {
         h.frame();
+        frames += 1;
+        assert!(frames < 5_000, "{:?} is still selected", selected(&h));
     }
-    assert_eq!(selected(&h), [7]);
 }

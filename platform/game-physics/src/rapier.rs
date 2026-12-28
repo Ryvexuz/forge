@@ -4,6 +4,7 @@
 //! order, so that results repeat.
 
 use crate::character::{self, Character};
+use crate::cover::{Covers, Touches};
 use crate::joint::Joint;
 use crate::shape::{self, finite, pose, quat, vec3, vector};
 use crate::types::*;
@@ -118,6 +119,7 @@ pub(crate) struct Rapier {
     pub(crate) entities: BTreeMap<Id, Entity>,
     /// Which entity a collider belongs to. Only ever looked up.
     pub(crate) owners: HashMap<ColliderHandle, Id>,
+    pub(crate) covers: Covers,
     /// The tiles of ground that comes in tiles: what they are of, and what stands on them.
     pub(crate) grounds: BTreeMap<Id, BTreeMap<[u32; 2], [Option<ColliderHandle>; 2]>>,
     pub(crate) characters: BTreeMap<Id, Character<ColliderHandle>>,
@@ -189,6 +191,7 @@ impl Rapier {
             rapier,
             entities: BTreeMap::new(),
             owners: HashMap::new(),
+            covers: Covers::new(),
             grounds: BTreeMap::new(),
             characters: BTreeMap::new(),
             vehicles: BTreeMap::new(),
@@ -609,6 +612,7 @@ impl Rapier {
         self.rapier.remove_body(entity.body);
         for collider in colliders {
             self.owners.remove(&collider);
+            self.covers.remove(&collider);
         }
         self.characters.remove(&id);
         for character in self.characters.values_mut() {
@@ -964,7 +968,8 @@ impl Rapier {
         let (forces, _) = mpsc::channel();
         let (tears, _) = mpsc::channel();
         let collector = ChannelEventCollector::new(collisions, forces, tears);
-        self.rapier.step_with_events(&(), &collector);
+        self.rapier
+            .step_with_events(&Touches(&self.covers), &collector);
         drop(collector);
         self.end_forces();
         for event in received.try_iter() {

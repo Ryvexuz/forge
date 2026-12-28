@@ -77,11 +77,24 @@ pub trait TableSource: Sync {
         self.cell(row, column).into_owned()
     }
 
+    /// What is wrong with a cell as it is. It gets a mark, and pointing at it says why.
+    fn problem(&self, _row: usize, _column: usize) -> Option<CellProblem> {
+        None
+    }
+
     /// Says what is wrong with a new text. It shows at the cell, and Enter does
     /// not take the text.
     fn check(&self, _row: usize, _column: usize, _text: &str) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// Something about a cell that somebody should look at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellProblem {
+    pub text: String,
+    /// It is wrong, and not only something that could be better.
+    pub error: bool,
 }
 
 /// A new text for a cell, for the application to put into its source. It is one
@@ -1154,11 +1167,15 @@ impl<'a> Table<'a> {
                 }
                 let text = source.cell(row, index);
                 let cell_id = row_id.with(index);
-                row_ui.interact(cell, cell_id, Sense::hover());
+                let response = row_ui.interact(cell, cell_id, Sense::hover());
+                let problem = source.problem(row, index);
                 let changeable = self.editable && enabled && source.can_edit(row, index);
                 describe(row_ui.ctx(), cell_id, cell, |node| {
                     node.set_role(Role::GridCell);
                     node.set_label(text.as_ref());
+                    if let Some(problem) = &problem {
+                        node.set_description(problem.text.as_str());
+                    }
                     node.set_column_index(place);
                     node.set_row_index(position + 1);
                     if changeable {
@@ -1184,6 +1201,12 @@ impl<'a> Table<'a> {
                     let mut cell_ui = row_ui.new_child(UiBuilder::new().max_rect(cell));
                     edit_cell(&mut cell_ui, cell_id, column.name, state, source, out);
                     continue;
+                }
+                if let Some(problem) = problem {
+                    let color = if problem.error { p.error } else { p.warning };
+                    let mark = cell.with_max_x(cell.left() + 3.0).shrink2(vec2(0.0, 2.0));
+                    painter.rect_filled(mark, 0.0, color);
+                    response.on_hover_text(problem.text);
                 }
                 let mut inside = cell.shrink2(vec2(PADDING, 0.0));
                 if index == 0

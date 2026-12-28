@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
@@ -11,12 +12,13 @@ use decals::DecalDef;
 use foundation::json::JsonValue;
 use foundation::native::resolve_under_root;
 use foundation::vec::{DVec3, Vec3};
-use game_runtime::world::{Game, GameOptions, Model, Project, SoundBank};
+use game_runtime::world::{Game, GameOptions, Model, PathScene, Project, SoundBank};
 use game_ui::{FileUse, ScreenDef};
 use live_link::land::{Land, TILE};
 use live_link::level_document::{
     Asset, AssetKind, Components, Decal, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
 };
+use materials::MaterialFile;
 use minds::MindDef;
 use sequence::SequenceDef;
 use vfx::EffectDef;
@@ -24,12 +26,14 @@ use vfx::EffectDef;
 use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
 
 mod files;
+mod laid;
 mod moment;
 mod navigation;
 
 pub use moment::{Moment, Reads};
 pub use navigation::{NavShown, SurfaceView};
 
+use crate::heights;
 use files::{Files, Stamp};
 
 /// An open level.
@@ -46,6 +50,7 @@ pub struct Session {
     /// Why that file cannot be used.
     land_problem: Option<String>,
     others: Others,
+    laid: laid::Laid,
     rehearsing: moment::Rehearsing,
 }
 
@@ -182,6 +187,7 @@ impl Session {
             root,
             file,
             others: Others::default(),
+            laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
         })
     }
@@ -198,6 +204,12 @@ impl Session {
     /// Call this once for each frame. It never waits for a file. `true` if
     /// models, the sky or problems changed.
     pub fn update(&mut self) -> bool {
+        let moment = self.editor.moment();
+        let moved = self.laid.moment != Some(moment);
+        if moved {
+            self.laid.moment = Some(moment);
+            self.laid.pictures = self.editor.pictures_of_roads().cloned().collect();
+        }
         let level = self.editor.level();
         let assets = &level.assets;
         let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
@@ -205,8 +217,9 @@ impl Session {
             .flat_map(|layer| [&layer.texture, &layer.normal])
             .chain([&level.world.sky.texture])
             .flatten()
+            .chain(&self.laid.pictures)
             .filter_map(|name| Some(assets.get(name)?.path.as_str()));
-        let changed = self.files.update(assets, &pictures.collect());
+        let mut changed = self.files.update(assets, &pictures.collect());
         if changed {
             self.others.revision = None;
         }
@@ -217,7 +230,11 @@ impl Session {
                 Some((name.clone(), shape))
             })
             .collect();
+        let paths = (changed || moved).then(|| self.paths());
+        changed |= self.laid.update(paths);
         self.shapes = ModelShapes(shapes);
+        let laid = self.laid.shapes.iter();
+        (self.shapes.0).extend(laid.map(|(name, shape)| (name.clone(), shape.clone())));
         let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
         let figures = models.filter_map(|(name, asset)| {
             let joints = &self.files.model(&asset.path)?.joints;
@@ -225,10 +242,41 @@ impl Session {
         });
         let figures = figures.collect();
         self.editor.set_figures(figures);
+        if !Arc::ptr_eq(&self.laid.shown, self.editor.laid()) {
+            self.editor.set_laid(self.laid.shown.clone());
+        }
         if changed {
             self.forget_rehearsed();
         }
         changed
+    }
+
+    /// The paths of the level that put something into it, with what is known of their files.
+    fn paths(&self) -> PathScene {
+        let mut scene = PathScene::default();
+        for path in self.editor.laying_paths() {
+            let prefabs = &self.editor.level().prefabs;
+            scene.add(
+                path,
+                prefabs,
+                |name| self.model(name),
+                |name| self.picture(name),
+            );
+        }
+        if !scene.paths.is_empty() {
+            scene.ground = self.editor.shown_ground();
+        }
+        scene
+    }
+
+    /// What is wrong with paths.
+    pub fn path_problems(&self) -> &[String] {
+        &self.laid.shown.problems
+    }
+
+    /// Whether roads and what stands along paths are still being made for the last change.
+    pub fn laying(&self) -> bool {
+        self.laid.pending()
     }
 
     /// How many models are still being read.
@@ -248,14 +296,16 @@ impl Session {
         Some(&self.files.model(&asset.path)?.model)
     }
 
-    /// The models that are read, by asset name.
+    /// The models that are read, by asset name, and those that paths put into the level.
     pub fn models(&self) -> impl Iterator<Item = (&str, &Arc<Model>)> + Clone {
         let models = self.editor.level().assets.iter();
+        let laid = self.laid.shown.models.iter();
         models
             .filter(|(_, asset)| asset.kind == AssetKind::Model)
             .filter_map(|(name, asset)| {
                 Some((name.as_str(), &self.files.model(&asset.path)?.model))
             })
+            .chain(laid.map(|(name, model)| (name.as_str(), model)))
     }
 
     /// The file with the picture of the sky, if the level has one and it is
@@ -349,6 +399,29 @@ impl Session {
                 let picture =
                     |file| Ok((AssetKind::Texture, part(path, file, AssetKind::Texture)?));
                 decal.pictures().map(picture).collect()
+            }
+            AssetKind::Material => {
+                // What it is an instance of can be one as well.
+                let mut found: Vec<(AssetKind, String)> = Vec::new();
+                let mut open = vec![path.to_owned()];
+                while let Some(path) = open.pop() {
+                    let material = MaterialFile::from_json(&self.text_of(kind, &path)?);
+                    let material = material.map_err(|e| wrong(&path, &e))?;
+                    for (what, file) in material.files() {
+                        let kind = match what {
+                            materials::FileUse::Picture => AssetKind::Texture,
+                            materials::FileUse::Material => AssetKind::Material,
+                        };
+                        let file = (kind, part(&path, &file, kind)?);
+                        if !found.contains(&file) {
+                            if kind == AssetKind::Material {
+                                open.push(file.1.clone());
+                            }
+                            found.push(file);
+                        }
+                    }
+                }
+                Ok(found)
             }
             AssetKind::Mind => {
                 // Those that it goes on in, and those of theirs. One of them may name it again.
@@ -461,6 +534,18 @@ impl Session {
     /// The events of a sound bank file, by name.
     pub fn events_of(&self, path: &str) -> Result<Vec<String>, EditError> {
         Ok(self.bank(path)?.events.events.into_keys().collect())
+    }
+
+    /// The events of all sound banks that the level has. A bank that cannot be read has none here, and
+    /// is reported with the other files.
+    pub fn level_events(&self) -> Vec<String> {
+        let banks = self.editor.level().assets.values();
+        let banks = banks.filter(|asset| asset.kind == AssetKind::SoundBank);
+        let events = banks.filter_map(|bank| self.events_of(&bank.path).ok());
+        let mut events: Vec<String> = events.flatten().collect();
+        events.sort();
+        events.dedup();
+        events
     }
 
     /// The sound files of a bank. It writes a name of the level's table, a path in the project, or
@@ -655,10 +740,7 @@ impl Session {
         let mut components = Components::default();
         match kind_of(path) {
             Some(AssetKind::Model) => {
-                components.model = Some(live_link::level_document::Model {
-                    asset,
-                    animation: None,
-                });
+                components.model = Some(live_link::level_document::Model::new(asset));
             }
             Some(kind @ (AssetKind::Sound | AssetKind::SoundBank)) => {
                 let event = match kind {
@@ -725,6 +807,69 @@ impl Session {
         })?;
         self.land = Some(land);
         Ok(())
+    }
+
+    /// Prepares to read the heights of the ground from a picture. With more points than ground in the
+    /// level itself can have, it becomes large ground. Without any, it gets one metre for each point.
+    pub fn heights_from(&self, picture: &Path, range: heights::Range) -> heights::Import {
+        // One that nobody waits for any more may still be on its way.
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("heights-{}-{count}.land", std::process::id());
+        heights::Import {
+            picture: picture.to_owned(),
+            range,
+            terrain: self.editor.level().terrain.clone(),
+            scratch: self.root.join(asset_db::catalog::FOLDER).join(name),
+            revision: self.editor.revision(),
+        }
+    }
+
+    /// Goes on with the heights that were read, unless the level has changed since.
+    pub fn take_heights(&mut self, new: heights::Imported) -> Result<(), EditError> {
+        if new.revision != self.editor.revision() {
+            return refuse("the level has changed since. Import the heights again");
+        }
+        let mut terrain = new.terrain;
+        let grows = terrain
+            .file
+            .is_none()
+            .then(|| terrain.land.take())
+            .flatten();
+        let mut file = None;
+        if let Some(land) = grows {
+            let path = self.land_path(&self.path)?;
+            let (land, asset) = self.write_land(&land, &path)?;
+            let table = &self.editor.level().assets;
+            let name = free_name(&path, |name| table.contains_key(name));
+            terrain.file = Some(name.clone());
+            terrain.land = Some(land.clone());
+            self.land = Some(land);
+            file = Some((name, asset));
+        }
+        self.editor.edit("Import Heights", |tx| {
+            if let Some((name, asset)) = file {
+                tx.put_asset(&name, Some(asset));
+            }
+            *tx.terrain() = Some(terrain);
+            Ok(())
+        })
+    }
+
+    /// Prepares to write the heights of the ground as they are now.
+    pub fn heights_to(
+        &self,
+        picture: &Path,
+        range: heights::Range,
+    ) -> Result<heights::Export, EditError> {
+        let Some(terrain) = self.editor.level().terrain.clone() else {
+            return refuse("the level has no ground");
+        };
+        Ok(heights::Export {
+            picture: picture.to_owned(),
+            range,
+            terrain,
+        })
     }
 
     /// A free place for the ground of a level, next to it.

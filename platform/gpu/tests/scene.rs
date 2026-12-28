@@ -10,10 +10,20 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[path = "scene/bounce.rs"]
 mod bounce;
+#[path = "scene/clouds.rs"]
+mod clouds;
 #[path = "scene/decals.rs"]
 mod decals;
+#[path = "scene/eyes.rs"]
+mod eyes;
+#[path = "scene/glows.rs"]
+mod glows;
+#[path = "scene/graphs.rs"]
+mod graphs;
 #[path = "scene/ground.rs"]
 mod ground;
+#[path = "scene/kept.rs"]
+mod kept;
 #[path = "scene/levels.rs"]
 mod levels;
 #[path = "scene/lights.rs"]
@@ -22,14 +32,22 @@ mod lights;
 mod marks;
 #[path = "scene/mirrors.rs"]
 mod mirrors;
+#[path = "scene/mist.rs"]
+mod mist;
 #[path = "scene/models.rs"]
 mod models;
+#[path = "scene/packed.rs"]
+mod packed;
 #[path = "scene/particles.rs"]
 mod particles;
 #[path = "scene/pieces.rs"]
 mod pieces;
 #[path = "scene/plants.rs"]
 mod plants;
+#[path = "scene/sky.rs"]
+mod sky;
+#[path = "scene/temporal.rs"]
+mod temporal;
 #[path = "scene/views.rs"]
 mod views;
 
@@ -591,6 +609,7 @@ fn with_busy_frame<T>(draw: impl FnOnce(&Frame) -> T) -> T {
     ];
     let mut environment = Environment::default();
     environment.sky.clouds = Some(Clouds {
+        layer: None,
         color: [0.9; 3],
         cover: 0.6,
     });
@@ -721,6 +740,11 @@ fn the_overlay_lands_exactly_and_only_where_it_covers() {
 fn a_smaller_scene_keeps_the_picture_and_a_sharp_overlay() {
     let _gpu = serial();
     let mut scene = capture(&busy_world());
+    // A smaller picture has fewer and wider blades of grass. At a quarter there is one for each root in both.
+    scene.renderer_mut().set_quality(Quality {
+        plants: 25,
+        ..Quality::HIGH
+    });
     with_busy_frame(|frame| {
         let (w, h) = (320, 180);
         let mut overlay = vec![0; (w * h * 4) as usize];
@@ -744,6 +768,7 @@ fn a_smaller_scene_keeps_the_picture_and_a_sharp_overlay() {
                 count += 1.0;
             }
         }
+        println!("{} levels apart", off / count);
         assert_ne!(full, small);
         assert!(off / count < 4.0, "{} levels apart", off / count);
         scene.renderer_mut().set_scale(1.0);
@@ -1007,6 +1032,174 @@ fn occlusion_darkens_corners_but_not_open_ground() {
     let open = [2.6, 0.0, 1.5];
     assert!(around(&shaded, corner) < around(&plain, corner) - 12.0);
     assert!((around(&shaded, open) - around(&plain, open)).abs() < 3.0);
+}
+
+/// A long step up from flat ground hides a share of the sky that is known exactly.
+#[test]
+fn occlusion_is_as_strong_as_the_corner_makes_it() {
+    let _gpu = serial();
+    let high = 0.3;
+    let mut scene = capture(&World {
+        meshes: vec![plane(20.0), Mesh::cuboid([10.0, 0.5 * high, 0.5])],
+        materials: vec![grey(0.7, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [0.0, 0.5 * high, -0.5]),
+        ],
+        ..World::default()
+    });
+    let mut env = uniform(0.5);
+    let camera = Camera::look_at([0.0, 2.0, 2.0], [0.0, 0.0, 0.4], 0.7);
+    let plain = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    env.post.occlusion = 1.0;
+    let shaded = (scene.capture(&Frame::new(camera, env), 640, 480)).expect("render");
+    let (f, up) = (unit([0.0, -2.0, -1.6]), unit([0.0, 1.6, -2.0]));
+    let linear = |v: f32| (v / 255.0).powf(2.2);
+    let mut worst = 0.0_f32;
+    for x in [0.06, 0.12, 0.2, 0.35, 0.6, 0.9] {
+        let rel = [0.0, -2.0, x - 2.0];
+        let row = 240.0 - dot(rel, up) / dot(rel, f) * 240.0 / 0.35_f32.tan();
+        let row = row as u32;
+        let at = |image: &CapturedImage| linear(mean(image, 280..360, row..row + 1)[0]);
+        let open = at(&shaded) / at(&plain);
+        let exact = 0.5 + 0.5 * x / x.hypot(high);
+        println!("{x} from the step: {open:.3} open, {exact:.3} would be right");
+        worst = worst.max((open - exact).abs());
+    }
+    assert!(worst < 0.04, "{worst} off");
+}
+
+/// A slab five centimetres high, too thin for shadow maps that reach far, and a ball beside it that must
+/// not shade itself.
+/// `most` is what is left right behind the slab of the light on open ground, and `around` how many in a
+/// hundred pixels around the ball may be darker than they should.
+fn small_things_stand_in(mut env: Environment, lights: &[PointLight], (most, around): (f32, i32)) {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![
+            plane(20.0),
+            Mesh::cuboid([0.5, 0.025, 0.5]),
+            Mesh::sphere(0.3, 64),
+        ],
+        materials: vec![grey(0.7, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [-0.5, 0.025, -0.5]),
+            Instance::at(2, 0, [0.6, 0.3, 0.0]),
+        ],
+        ..World::default()
+    });
+    let camera = Camera::look_at([0.0, 2.0, 2.0], [0.0, 0.0, 0.4], 0.7);
+    let mut shot = |env, lights: &[PointLight]| {
+        let frame = Frame {
+            lights,
+            ..Frame::new(camera, env)
+        };
+        scene.capture(&frame, 640, 480).expect("render")
+    };
+    // With shadow maps one knows what a lamp should reach.
+    let mapped = lights.iter().map(|light| PointLight {
+        shadow: true,
+        ..*light
+    });
+    let plain = shot(env, &mapped.collect::<Vec<_>>());
+    env.post.occlusion = 1.0;
+    let shaded = shot(env, lights);
+    let (f, up) = (unit([0.0, -2.0, -1.6]), unit([0.0, 1.6, -2.0]));
+    let row = |y: f32, z: f32| {
+        let rel = [0.0, y - 2.0, z - 2.0];
+        (240.0 - dot(rel, up) / dot(rel, f) * 240.0 / 0.35_f32.tan()) as u32
+    };
+    let at = |image: &CapturedImage, y, z| mean(image, 180..260, row(y, z)..row(y, z) + 1)[0];
+    let lit = at(&plain, 0.0, 0.5);
+    let near = (at(&plain, 0.0, 0.02), at(&shaded, 0.0, 0.02));
+    println!(
+        "lit {lit:.0}, behind the slab {:.0} before, {:.0} now",
+        near.0, near.1
+    );
+    assert!(near.1 < most * lit, "no shadow behind the slab");
+    for (y, z) in [(0.0, 0.12), (0.0, 0.5), (0.05, -0.1), (0.05, -0.3)] {
+        let (a, b) = (at(&plain, y, z), at(&shaded, y, z));
+        assert!((a - b).abs() < 0.03 * lit, "{y} {z}: {a} became {b}");
+    }
+    // Where the light shines on the ball it stays as it was, and so does the ground around it, as far as the
+    // picture tells how thick the ball is.
+    for (rows, most) in [(30..150, 1), (100..400, around)] {
+        let (mut lost, mut seen) = (0, 0);
+        for (x, y) in rows.flat_map(|y| (400..560).map(move |x| (x, y))) {
+            let (a, b) = (
+                f32::from(plain.pixel(x, y)[0]),
+                f32::from(shaded.pixel(x, y)[0]),
+            );
+            if a > 0.5 * lit {
+                seen += 1;
+                lost += i32::from(b < 0.9 * a);
+            }
+        }
+        println!("{lost} of {seen} lit pixels got darker on the ball or around it");
+        assert!(seen > 7_000 && lost * 100 < seen * most, "{lost} of {seen}");
+    }
+}
+
+#[test]
+fn small_things_stand_in_the_sun_where_shadow_maps_are_too_coarse() {
+    let mut env = sunny(unit([0.0, 1.0, -1.0]), 2.0);
+    env.sun.shadow_distance = 400.0;
+    small_things_stand_in(env, &[], (0.2, 1));
+}
+
+#[test]
+fn the_shadow_of_a_low_step_has_no_gaps() {
+    let _gpu = serial();
+    let mut scene = capture(&World {
+        meshes: vec![plane(40.0), Mesh::cuboid([5.0, 0.015, 2.0])],
+        materials: vec![grey(0.7, 1.0)],
+        instances: vec![
+            Instance::at(0, 0, [0.0; 3]),
+            Instance::at(1, 0, [0.0, 0.015, -2.0]),
+        ],
+        ..World::default()
+    });
+    // Late in the day, so far away that the shadow is as thin as a line.
+    let mut env = sunny(unit([0.1, 0.2, -1.0]), 6.0);
+    env.sun.shadow_distance = 400.0;
+    env.post.occlusion = 1.0;
+    let mut worst = 0.0_f32;
+    for away in [6.0, 9.0, 12.0] {
+        let camera = Camera::look_at([0.0, 1.7, away], [0.0; 3], 0.5);
+        let image = scene
+            .capture(&Frame::new(camera, env), 640, 480)
+            .expect("render");
+        let lit = mean(&image, 200..440, 300..310)[0];
+        let column = |x: u32| {
+            let dark = (220..260).map(|y| (lit - mean(&image, x..x + 1, y..y + 1)[0]).max(0.0));
+            dark.sum::<f32>()
+        };
+        let dark: Vec<f32> = (200..440).map(column).collect();
+        let average = dark.iter().sum::<f32>() / dark.len() as f32;
+        let off = dark.iter().map(|v| (v - average).abs()).sum::<f32>() / dark.len() as f32;
+        println!(
+            "{away} m: {average:.0} dark, {:.3} off on average",
+            off / average
+        );
+        assert!(average > 0.1 * lit, "no shadow");
+        worst = worst.max(off / average);
+    }
+    assert!(worst < 0.05, "{worst}");
+}
+
+#[test]
+fn small_things_stand_in_the_light_of_lamps_without_shadow_maps() {
+    let lamp = |z: f32, light: f32| PointLight {
+        position: [0.0, 4.0, z],
+        color: [light; 3],
+        range: 30.0,
+        radius: 0.02,
+        ..PointLight::default()
+    };
+    small_things_stand_in(dark(), &[lamp(-4.0, 60.0)], (0.2, 4));
+    // Another one of a fifth of its strength from the other side still lights what is behind the slab.
+    small_things_stand_in(dark(), &[lamp(-4.0, 60.0), lamp(4.5, 12.0)], (0.6, 4));
 }
 
 #[test]

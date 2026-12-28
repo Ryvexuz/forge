@@ -4,6 +4,7 @@
 //! role and value, and report changes as an [`Edit`].
 
 mod band;
+pub mod board;
 pub mod button;
 pub mod card;
 pub mod choice;

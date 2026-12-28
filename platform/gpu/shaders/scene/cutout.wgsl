@@ -78,12 +78,18 @@ fn vs_cut_shadow(in: CutIn) -> CutOut {
     return CutOut(clip, map_at(finish.maps[0], in.uv), in.color.a);
 }
 
-// Covers as many of the four samples as the edge of the hole leaves of the pixel. The scene pass
+// Covers as many of the samples as the edge of the hole leaves of the pixel. The scene pass
 // then draws only where the depth is equal.
 @fragment
 fn fs_cut_depth(in: CutOut) -> @builtin(sample_mask) u32 {
-    let alpha = textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha;
+    let alpha = textureSampleBias(base, base_way, in.uv, g.shift.w).a * finish.base.a * in.alpha;
     let share = (alpha - finish.emissive.w) / max(fwidth(alpha), 1e-4) + 0.5;
+    if (SAMPLES == 1) {
+        if (share < 0.5) {
+            discard;
+        }
+        return 1u;
+    }
     var masks = array<u32, 5>(0u, 1u, 9u, 11u, 15u);
     let mask = masks[u32(clamp(share, 0.0, 1.0) * 4.0 + 0.5)];
     if (mask == 0u) {
@@ -106,8 +112,8 @@ fn fs_mark_all() -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_mark_seen() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+fn fs_mark_seen(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, seen_here(clip), 0.0, 0.0);
 }
 
 @fragment
@@ -123,5 +129,5 @@ fn fs_mark_holed_seen(in: CutOut) -> @location(0) vec4<f32> {
     if (textureSample(base, base_way, in.uv).a * finish.base.a * in.alpha < finish.emissive.w) {
         discard;
     }
-    return vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    return vec4<f32>(0.0, seen_here(in.clip), 0.0, 0.0);
 }

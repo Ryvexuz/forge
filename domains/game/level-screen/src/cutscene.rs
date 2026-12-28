@@ -12,7 +12,7 @@ use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{EditError, Eye, LevelEditor, Viewport};
 use game_editor::session::{Moment, Reads, Session};
-use game_runtime::world::{Cover, Model, View, degrees, scene_looks};
+use game_runtime::world::{Cover, Model, SCENE_MATERIAL, View, degrees, scene_looks};
 use game_script::space::{place, unplace};
 use graph_screen::{Models, read_model};
 use live_link::level_document::{Animation, AssetKind, Components, Entity, LightKind, Value};
@@ -22,6 +22,7 @@ use studio_ui::Context;
 use studio_ui::loading::Library;
 
 use crate::inspector::{self, asset_path};
+use crate::wearing::Wearing;
 
 /// Files that a cutscene names and the level does not have.
 struct Files {
@@ -225,6 +226,7 @@ pub struct LevelStage<'a> {
     pub session: &'a mut Session,
     pub viewport: &'a mut Viewport,
     pub staging: &'a mut Staging,
+    pub wearing: &'a Wearing,
     pub file: &'a str,
 }
 
@@ -446,6 +448,9 @@ impl Stage for LevelStage<'_> {
             };
         }
         let id = self.player(role)?;
+        if let Some(name) = of.strip_prefix(SCENE_MATERIAL) {
+            return self.wearing.parameters(self.session, id).remove(name);
+        }
         let editor = &self.session.editor;
         match of {
             "visible" => Some(vec![1.0]),
@@ -516,6 +521,9 @@ impl Stage for LevelStage<'_> {
             if matches!(known.kind, ParameterKind::Float { .. }) {
                 add(format!("graph.{}", known.name), 1);
             }
+        }
+        for (name, usual) in self.wearing.parameters(self.session, id) {
+            add(format!("{SCENE_MATERIAL}{name}"), usual.len());
         }
         let properties = editor.components(id).map(|parts| parts.properties.clone());
         for (key, value) in properties.iter().flatten() {

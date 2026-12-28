@@ -44,6 +44,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 JPH_SUPPRESS_WARNINGS
@@ -108,7 +109,53 @@ struct Contact {
     uint32_t added;
 };
 
+// Friction and bounce that differ over the top of a body: points from edge to edge along x and z,
+// row by row, mixed between them.
+struct Cover {
+    float middle[2], size[2];
+    uint32_t columns, rows;
+    std::vector<float> friction, bounce;
+
+    float at(const std::vector<float> &of, float x, float z) const {
+        uint32_t cell[2];
+        float part[2];
+        const float where[2] = {x, z};
+        const uint32_t sides[2] = {columns, rows};
+        for (int axis : {0, 1}) {
+            const float cells = float(sides[axis] - 1);
+            const float along = std::clamp(((where[axis] - middle[axis]) / size[axis] + 0.5f) * cells, 0.0f, cells);
+            cell[axis] = std::min(uint32_t(along), sides[axis] - 2);
+            part[axis] = along - float(cell[axis]);
+        }
+        const auto row = [&](uint32_t j) {
+            const uint32_t first = j * columns + cell[0];
+            return of[first] + (of[first + 1] - of[first]) * part[0];
+        };
+        return row(cell[1]) + (row(cell[1] + 1) - row(cell[1])) * part[1];
+    }
+};
+
 struct Listener final : ContactListener {
+    // By body. Changed only between steps.
+    std::unordered_map<uint32_t, Cover> covers;
+
+    // What a contact with a covered body is like where they touch.
+    void cover(const Body &ground, const Body &other, const ContactManifold &manifold, bool first,
+               ContactSettings &settings) const {
+        const auto found = covers.find(ground.GetID().GetIndexAndSequenceNumber());
+        if (found == covers.end()) return;
+        const auto &points = first ? manifold.mRelativeContactPointsOn1 : manifold.mRelativeContactPointsOn2;
+        if (points.empty()) return;
+        Vec3 middle = Vec3::sZero();
+        for (Vec3 point : points) middle += point;
+        const RVec3 at = manifold.mBaseOffset + middle / float(points.size());
+        const Cover &c = found->second;
+        const float x = float(at.GetX()), z = float(at.GetZ());
+        // Mixed with the other body's as between any two bodies.
+        settings.mCombinedFriction = 0.5f * (c.at(c.friction, x, z) + other.GetFriction());
+        settings.mCombinedRestitution = 0.5f * (c.at(c.bounce, x, z) + other.GetRestitution());
+    }
+
     // Pairs of bodies that pass through each other, counted. Changed only between steps.
     std::map<uint64_t, uint32_t> ignored;
     static uint64_t key(const BodyID &a, const BodyID &b) {
@@ -161,6 +208,10 @@ struct Listener final : ContactListener {
             ((two.GetObjectLayer() & GROUND) && (up > 0.0f || seam(two, one, manifold, false)))) {
             settings.mIsSensor = true;
             return;
+        }
+        if (!covers.empty()) {
+            cover(one, two, manifold, true, settings);
+            cover(two, one, manifold, false, settings);
         }
         uint32_t at = count.fetch_add(1, std::memory_order_relaxed);
         if (at >= found.size()) return;
@@ -669,6 +720,7 @@ uint32_t jb_body_add(World *world, const BodyDesc *desc) {
 void jb_body_remove(World *world, uint32_t id) {
     BodyInterface &bodies = world->system.GetBodyInterfaceNoLock();
     if (world->system.GetBodyLockInterfaceNoLock().TryGetBody(BodyID(id)) == nullptr) return;
+    world->listener.covers.erase(id);
     bodies.RemoveBody(BodyID(id));
     bodies.DestroyBody(BodyID(id));
 }
@@ -760,6 +812,19 @@ float jb_body_inertia(const World *world, uint32_t id, const float *point, const
         if (within[i] != 0.0f) inertia += within[i] * within[i] / inverse[i];
     const Vec3 away = Vec3(body->GetCenterOfMassPosition() - place(point));
     return inertia + away.Cross(along).LengthSq() / inverse_mass;
+}
+
+void jb_body_cover(World *world, uint32_t id, const float *middle, const float *size, uint32_t columns,
+                   uint32_t rows, const float *friction, const float *bounce) {
+    Cover &c = world->listener.covers[id];
+    c.middle[0] = middle[0];
+    c.middle[1] = middle[1];
+    c.size[0] = size[0];
+    c.size[1] = size[1];
+    c.columns = columns;
+    c.rows = rows;
+    c.friction.assign(friction, friction + size_t(columns) * rows);
+    c.bounce.assign(bounce, bounce + size_t(columns) * rows);
 }
 
 float jb_body_friction(const World *world, uint32_t id) {

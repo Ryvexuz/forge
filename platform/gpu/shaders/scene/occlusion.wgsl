@@ -1,8 +1,16 @@
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var distances: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> lights: array<Light>;
+@group(0) @binding(3) var<storage, read> cells: array<u32>;
 
-const TAPS: i32 = 12;
-const RADIUS: f32 = 1.1;    // metres
+// How far around corners and gaps count, in metres. Bounced light knows of what is further away.
+const RADIUS: f32 = 1.5;
+// What is nearer than this part of that counts in full.
+const FULL: f32 = 0.6;
+const SLICES: i32 = 2;
+const STEPS: i32 = 6;       // to each side
+const WAY_STEPS: i32 = 14;
+const PI: f32 = 3.14159265;
 
 fn limit() -> vec2<i32> {
     return vec2<i32>(textureDimensions(distances)) - 1;
@@ -17,45 +25,186 @@ fn position(pixel: vec2<i32>) -> vec3<f32> {
     return vec3<f32>(ndc * wide, z);
 }
 
-// The way to the next pixel, from the one or the other side. Seen from the flatter one both lie on the
-// same surface. Past the border of the picture there is none.
-fn way_along(pixel: vec2<i32>, p: vec3<f32>, step: vec2<i32>) -> vec3<f32> {
-    let a = position(pixel + step) - p;
-    let b = p - position(pixel - step);
-    let first = any(pixel - step < vec2<i32>(0));
-    let last = any(pixel + step > limit());
-    return select(b, a, !last && (first || abs(a.z) < abs(b.z)));
+// How far off a pixel is from where the two next to it on one side lead. Along a flat surface one over the
+// distance grows evenly, however steeply it is seen.
+fn off_line(pixel: vec2<i32>, step: vec2<i32>) -> f32 {
+    let here = 1.0 / textureLoad(distances, pixel, 0).r;
+    let next = 1.0 / textureLoad(distances, clamp(pixel + step, vec2<i32>(0), limit()), 0).r;
+    let after = 1.0 / textureLoad(distances, clamp(pixel + step * 2, vec2<i32>(0), limit()), 0).r;
+    return abs(2.0 * next - after - here);
 }
 
-// Ambient occlusion from the depth of the scene at half size (McGuire et al. 2011). Red is the
-// open share of the hemisphere, green the distance it belongs to.
+// The way to the next pixel, from the side where that lies on the same surface. With the nearer of both a step in
+// the ground far away would make its edge look steep. Past the border of the picture there is none.
+fn way_along(pixel: vec2<i32>, p: vec3<f32>, step: vec2<i32>) -> vec3<f32> {
+    let first = any(pixel - step < vec2<i32>(0));
+    let last = any(pixel + step > limit());
+    if (!last && (first || off_line(pixel, step) < off_line(pixel, -step))) {
+        return position(pixel + step) - p;
+    }
+    return p - position(pixel - step);
+}
+
+// Where a place in the view is among the pixels.
+fn pixel_of(p: vec3<f32>) -> vec2<f32> {
+    let wide = vec2<f32>(length(g.right.xyz), -length(g.up.xyz)) * widened(p.z);
+    return (p.xy / wide * 0.5 + 0.5) * vec2<f32>(limit() + 1);
+}
+
+// Share of the light from above a surface, more from where it faces, that comes through between two
+// horizons. All angles are from the eye, that of the normal too.
+fn between(horizon: f32, normal: f32) -> f32 {
+    return 0.25 * (cos(normal) + 2.0 * horizon * sin(normal) - cos(2.0 * horizon - normal));
+}
+
+// How much of its surroundings a surface sees (Jimenez et al. 2016, "Practical realtime strategies for
+// accurate indirect occlusion"): in each slice through the eye and the surface, how high things rise to
+// both sides.
+fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: vec2<f32>) -> f32 {
+    let reach = min(0.5 * RADIUS / (widened(p.z) * g.right.w), 0.5 * f32(limit().y + 1));
+    var open = 0.0;
+    for (var i = 0; i < SLICES; i = i + 1) {
+        let angle = (f32(i) + turn.x) * PI / f32(SLICES);
+        let across = vec3<f32>(cos(angle), sin(angle), 0.0);
+        let way = across - eye * dot(across, eye);
+        let axis = normalize(cross(way, eye));
+        let flat = n - axis * dot(n, axis);
+        let size = max(length(flat), 1e-4);
+        let lean = sign(dot(way, flat)) * acos(clamp(dot(flat, eye) / size, -1.0, 1.0));
+        for (var side = -1.0; side < 2.0; side = side + 2.0) {
+            // As far down as the surface itself lets light come from.
+            let lowest = cos(lean + side * 0.5 * PI);
+            var highest = lowest;
+            for (var k = 0; k < STEPS; k = k + 1) {
+                let r = (f32(k) + turn.y) / f32(STEPS);
+                let off = vec2<f32>(across.x, -across.y) * (side * (r * r * reach + 1.0));
+                let v = position(pixel + vec2<i32>(round(off))) - p;
+                let long = max(length(v), 1e-5);
+                let counts = clamp((RADIUS - long) / (RADIUS * (1.0 - FULL)), 0.0, 1.0);
+                highest = max(highest, mix(lowest, dot(v, eye) / long, counts));
+            }
+            open = open + size * between(side * acos(clamp(highest, -1.0, 1.0)), lean);
+        }
+    }
+    return clamp(open / f32(SLICES), 0.0, 1.0);
+}
+
+// How much of the light from a direction gets past what the picture shows within `long` metres.
+fn way_open(p: vec3<f32>, n: vec3<f32>, dir: vec3<f32>, long: f32, turn: f32) -> f32 {
+    let far = looks_away(p.z);
+    let start = p + n * (0.002 + 0.001 * far);
+    // Thicker things could be anything behind what is seen of them.
+    let thick = 0.05 + 0.3 * long;
+    for (var i = 0; i < WAY_STEPS; i = i + 1) {
+        let t = (f32(i) + turn) / f32(WAY_STEPS);
+        let at = start + dir * (t * t * long);
+        if (at.z <= 0.0) {
+            break;
+        }
+        let there = vec2<i32>(floor(pixel_of(at)));
+        if (any(there < vec2<i32>(0)) || any(there > limit())) {
+            break;
+        }
+        let behind = at.z - textureLoad(distances, there, 0).r;
+        if (behind > 0.001 * far && behind < thick) {
+            // What is at the end of the way would come and go.
+            return smoothstep(0.7, 1.0, t);
+        }
+    }
+    return 1.0;
+}
+
+fn to_view(dir: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(dir, normalize(g.right.xyz)), dot(dir, normalize(g.up.xyz)),
+        dot(dir, g.forward.xyz));
+}
+
+// Whether something small stands between a surface and the sun, which the shadow maps are too coarse for or
+// hold off to keep surfaces from shading themselves.
+fn sun_open(p: vec3<f32>, n: vec3<f32>, turn: f32) -> f32 {
+    let sun = to_view(g.sun_dir.xyz);
+    if (max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) <= 0.0 || dot(n, sun) <= 0.0) {
+        return 1.0;
+    }
+    return way_open(p, n, sun, min(0.25 + 0.02 * looks_away(p.z), 1.5), turn);
+}
+
+// How much of the light of lamps without shadow maps gets past what is close to a surface. Only the way to the
+// brightest there is looked at, so the more of them are alike the less one sees of it.
+fn lamps_open(p: vec3<f32>, n: vec3<f32>, turn: vec2<f32>) -> f32 {
+    let far = looks_away(p.z);
+    if (g.cells.z == 0.0 || far > 60.0) {
+        return 1.0;
+    }
+    let pos = g.eye.xyz + normalize(g.right.xyz) * p.x + normalize(g.up.xyz) * p.y + g.forward.xyz * p.z;
+    let face = normalize(g.right.xyz) * n.x + normalize(g.up.xyz) * n.y + g.forward.xyz * n.z;
+    var sum = 0.0;
+    var most = 0.0;
+    var way = vec4<f32>(0.0);
+    var walk = lamps_at(pos);
+    for (var i = next_lamp(&walk); i >= 0; i = next_lamp(&walk)) {
+        let place = lights[i].position;
+        let size = lights[i].size;
+        let d = place.xyz - pos;
+        let dist2 = max(dot(d, d), 1e-6);
+        let x = dist2 / (place.w * place.w);
+        let above = dot(d, face);
+        if (x >= 1.0 || above <= 0.0) {
+            continue;
+        }
+        let l = d * inverseSqrt(dist2);
+        let axis = lights[i].axis;
+        var cone = clamp((dot(-l, axis.xyz) - lights[i].color.w) * axis.w, 0.0, 1.0);
+        if (lights[i].across.w > 0.5) {
+            cone = sqrt(max(dot(-l, axis.xyz), 0.0));
+        }
+        let color = lights[i].color.rgb;
+        let light = max(color.r, max(color.g, color.b)) * cone * cone * (1.0 - x * x) * (1.0 - x * x)
+            * dot(l, face) / max(dist2, size.x * size.x);
+        if (size.y < 0.0) {
+            sum = sum + light;
+            if (light > most) {
+                most = light;
+                way = vec4<f32>(d, size.x);
+            }
+        }
+    }
+    if (most <= 0.0) {
+        return 1.0;
+    }
+    // Another part of the lamp for each pixel in a tile, whose mean has soft edges.
+    let dist = length(way.xyz);
+    let dir = way.xyz / dist;
+    let side = normalize(cross(dir, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.y) > 0.9)));
+    let angle = turn.y * 2.0 * PI;
+    let aim = way.xyz + (side * cos(angle) + cross(dir, side) * sin(angle)) * (way.w * sqrt(turn.x));
+    let long = min(0.6 + 0.04 * far, dist - way.w);
+    if (long <= 0.0) {
+        return 1.0;
+    }
+    let open = way_open(p, n, to_view(normalize(aim)), long, turn.x);
+    return 1.0 - most / sum * (1.0 - open);
+}
+
+// For one pixel in four. Red is the open share of the hemisphere, green the distance it belongs to, and the
+// others how much small things leave of the sun and of lamps.
 @fragment
 fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(in.clip.xy);
     let p = position(pixel);
-    let far = looks_away(p.z);
-    if (far > 150.0) {
-        return vec4<f32>(1.0, p.z, 0.0, 1.0);
+    if (looks_away(p.z) > 150.0) {
+        return vec4<f32>(1.0, p.z, 1.0, 1.0);
     }
     let dx = way_along(pixel, p, vec2<i32>(1, 0));
     let dy = way_along(pixel, p, vec2<i32>(0, 1));
+    let eye = select(-normalize(p), vec3<f32>(0.0, 0.0, -1.0), is_parallel());
     var n = normalize(cross(dx, dy));
-    n = n * select(1.0, -1.0, dot(n, select(p, vec3<f32>(0.0, 0.0, 1.0), is_parallel())) > 0.0);
+    n = n * select(1.0, -1.0, dot(n, eye) < 0.0);
 
     // Sixteen rotations in a tile of four by four. The blur averages exactly one tile.
-    let cell = vec2<i32>(in.clip.xy) & vec2<i32>(3);
+    let cell = pixel & vec2<i32>(3);
     let turn = f32((cell.x * 5 + cell.y * 3 + (cell.x ^ cell.y) * 6) & 15) / 16.0;
-    let reach = min(0.5 * RADIUS / (widened(p.z) * g.right.w), 0.12 * f32(limit().y + 1));
-    var shut = 0.0;
-    for (var i = 0; i < TAPS; i = i + 1) {
-        let r = (f32(i) + 0.3 + 0.7 * fract(turn * 7.0)) / f32(TAPS);
-        let angle = (r * 5.0 + turn) * 6.2832;
-        let step = vec2<f32>(cos(angle), sin(angle)) * (r * reach + 0.75);
-        let v = position(pixel + vec2<i32>(step)) - p;
-        let vv = dot(v, v);
-        let near = max(1.0 - vv / (RADIUS * RADIUS), 0.0);
-        shut = shut + near * near * max(dot(v, n) - 0.004 * far - 0.01, 0.0) / (sqrt(vv) + 0.05);
-    }
-    let open = clamp(1.0 - shut * 2.6 / f32(TAPS), 0.0, 1.0);
-    return vec4<f32>(open, p.z, 0.0, 1.0);
+    let other = fract(turn * 7.0 + 0.5 / 16.0);
+    return vec4<f32>(openness(pixel, p, n, eye, vec2<f32>(turn, other)), p.z, sun_open(p, n, other),
+        lamps_open(p, n, vec2<f32>(other, turn)));
 }

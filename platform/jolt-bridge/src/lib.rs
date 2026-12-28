@@ -357,6 +357,16 @@ unsafe extern "C" {
     fn jb_body_mass(world: *const RawWorld, id: u32) -> f32;
     fn jb_body_inertia(world: *const RawWorld, id: u32, point: *const f32, axis: *const f32)
     -> f32;
+    fn jb_body_cover(
+        world: *mut RawWorld,
+        id: u32,
+        middle: *const f32,
+        size: *const f32,
+        columns: u32,
+        rows: u32,
+        friction: *const f32,
+        bounce: *const f32,
+    );
     fn jb_body_friction(world: *const RawWorld, id: u32) -> f32;
     fn jb_body_answers(world: *const RawWorld, id: u32, out: *mut f32);
     fn jb_body_impulse(
@@ -697,6 +707,40 @@ impl World {
     pub fn inertia(&self, id: BodyId, point: [f32; 3], axis: [f32; 3]) -> f32 {
         // SAFETY: two arrays of the lengths read.
         unsafe { jb_body_inertia(self.ptr(), id.0, point.as_ptr(), axis.as_ptr()) }
+    }
+
+    /// Says that friction and bounce differ over this body. The points reach from edge to edge of
+    /// a rectangle of `size` along x and z around `middle`, `columns` of them in a row, and are
+    /// mixed in between. What touches the body takes them where it touches.
+    ///
+    /// # Panics
+    /// If there are not at least two rows and two columns, as many of each value as there are
+    /// points.
+    pub fn cover(
+        &mut self,
+        id: BodyId,
+        middle: [f32; 2],
+        size: [f32; 2],
+        columns: usize,
+        friction: &[f32],
+        bounce: &[f32],
+    ) {
+        let rows = friction.len() / columns.max(1);
+        assert!(columns >= 2 && rows >= 2 && rows * columns == friction.len());
+        assert!(bounce.len() == friction.len());
+        // SAFETY: two floats each, and columns × rows of both, which the asserts hold to.
+        unsafe {
+            jb_body_cover(
+                self.ptr(),
+                id.0,
+                middle.as_ptr(),
+                size.as_ptr(),
+                columns as u32,
+                rows as u32,
+                friction.as_ptr(),
+                bounce.as_ptr(),
+            )
+        }
     }
 
     pub fn friction(&self, id: BodyId) -> f32 {

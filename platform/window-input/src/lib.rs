@@ -10,6 +10,7 @@ pub mod host;
 pub mod latency;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+pub mod locale;
 pub mod pen;
 pub mod ui_window;
 pub mod win32;

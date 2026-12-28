@@ -3169,6 +3169,7 @@ impl PrintMapTextEngine {
             base_level: None,
             features: Vec::new(),
             disable_bidi: false,
+            language: String::new(),
         };
         let layout = layout_text(text, &[span], print_map_fonts(), &opts).unwrap_or(TextLayout {
             width: 0.0,

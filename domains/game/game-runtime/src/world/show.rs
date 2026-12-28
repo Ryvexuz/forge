@@ -4,6 +4,8 @@
 //! too, and says once for each level what is not in the picture; see [`Show::take_notes`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,10 +13,11 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Camera, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama, Placed, PointLight,
-    Post, SceneRenderer, Surrounded,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Environment, Frame, LoadedModel, ModelId, Panorama,
+    Placed, PointLight, Post, SceneRenderer, Surrounded, Tone,
 };
-use live_link::level_document::{LightKind, Sky, Terrain};
+use live_link::level_document::{Curve, LightKind, Sky, Terrain};
+use picture_blocks::Store;
 
 use super::crew::{Crew, Task};
 use super::decals::LoadedDecal;
@@ -22,8 +25,9 @@ use super::floor::Floor;
 use super::game::Game;
 use super::greenery::Greenery;
 use super::marks::Marks;
+use super::materials::{LoadedMaterial, Wardrobe};
 use super::models::{Model, Rows};
-use super::picture::Picture;
+use super::picture::{Lens, Picture};
 use super::project::LoadedLevel;
 use super::puffs::Puffs;
 
@@ -39,6 +43,8 @@ const UPLOADS: u64 = 4 << 20;
 /// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
 const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
+/// How much faster it blows where clouds are.
+const ALOFT: f32 = 2.0;
 /// Radius of a lamp in metres. The format does not have one.
 const LAMP: f32 = 0.05;
 
@@ -79,6 +85,12 @@ impl Look {
     }
 }
 
+/// A material that is not as the level has it, with its pictures.
+type Tried = (
+    Arc<LoadedMaterial>,
+    BTreeMap<String, Arc<gpu::scene::Picture>>,
+);
+
 /// What the renderer has of a level, and room for what changes in every frame.
 #[derive(Default)]
 pub struct Show {
@@ -88,6 +100,8 @@ pub struct Show {
     greenery: Greenery,
     /// Where the last picture was seen from.
     eye: Option<Vec3>,
+    /// What the last picture was seen through.
+    lens: Option<Lens>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
@@ -95,6 +109,11 @@ pub struct Show {
     lights: Vec<PointLight>,
     puffs: Puffs,
     marks: Marks,
+    wardrobe: Wardrobe,
+    /// Materials that somebody edits while the game goes on, by asset name.
+    tried: BTreeMap<String, Tried>,
+    /// The project whose compressed pictures the renderer uses.
+    root: Option<PathBuf>,
     notes: Vec<String>,
 }
 
@@ -103,6 +122,10 @@ impl Show {
     /// player has chosen.
     pub fn sync(&mut self, game: &Game, renderer: &mut SceneRenderer) -> Result<(), String> {
         renderer.set_quality(game.quality());
+        self.compress_pictures(&game.project.root, renderer);
+        for (name, fault) in self.wardrobe.faults(renderer) {
+            self.notes.push(format!("material `{name}`: {fault}"));
+        }
         let level = &game.world().level;
         let known = self.level.take();
         let world = game.world();
@@ -129,7 +152,7 @@ impl Show {
         if let Some(terrain) = &mut terrain {
             terrain.land.clone_from(&level.land);
         }
-        let file = |name: &str| level.textures.get(name).map(Vec::as_slice);
+        let file = |name: &str| level.textures.get(name).map(|bytes| &**bytes);
         self.set_ground(terrain.as_ref(), file, renderer)?;
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
@@ -149,16 +172,66 @@ impl Show {
         Ok(())
     }
 
+    /// Has the renderer compress the pictures that come from now on, and keeps them for the next
+    /// start: in a folder of the project at `root`, or if nobody may write there in the one for
+    /// this user. [`Self::sync`] does this for a game.
+    pub fn compress_pictures(&mut self, root: &Path, renderer: &mut SceneRenderer) {
+        if self.root.as_deref() != Some(root) {
+            let store = Store::new(picture_folders(root, |key| std::env::var_os(key)));
+            renderer.compress_pictures(Some(Arc::new(store)));
+            self.root = Some(root.to_path_buf());
+        }
+    }
+
+    /// Shows a material of the level like this from now on, and with `None` as the level has it.
+    /// `pictures` are by the names in [`LoadedMaterial::pictures`]. Somebody who drags a number may
+    /// call this in every frame.
+    pub fn try_on(&mut self, name: &str, material: Option<Tried>, renderer: &mut SceneRenderer) {
+        let Some(tried) = material else {
+            if self.tried.remove(name).is_some() {
+                self.level = None;
+            }
+            return;
+        };
+        // Before the first picture of a level there is nothing to change.
+        if self.level.is_some() {
+            let picture = |name: &str| tried.1.get(name);
+            let failed = self.wardrobe.put(name, &tried.0, picture, renderer);
+            for (name, error) in failed {
+                self.notes.push(format!("texture `{name}`: {error}"));
+            }
+        }
+        self.tried.insert(name.to_owned(), tried);
+    }
+
+    /// The names of materials that are shown another way than the level has them.
+    pub fn tried(&self) -> impl Iterator<Item = &str> {
+        self.tried.keys().map(String::as_str)
+    }
+
     /// The pictures of the level's particles, of which those without one are soft dots, and of its
-    /// decals.
+    /// decals and materials, and these materials.
     fn sync_pictures(&mut self, level: &LoadedLevel, renderer: &mut SceneRenderer) {
         let effects = level.effects.values();
         let puffs: BTreeSet<&String> = effects.flat_map(|e| e.pictures.values()).collect();
         let decals = level.decals.values().map(|decal| &**decal);
         let marks = decals.clone().flat_map(|d| d.pictures.iter().flatten());
-        let names: BTreeSet<&String> = puffs.iter().copied().chain(marks).collect();
+        let tried = &self.tried;
+        let materials = level.materials.iter().map(|(name, material)| {
+            let tried = tried.get(name);
+            (name.as_str(), tried.map_or(material, |(tried, _)| tried))
+        });
+        let worn = materials
+            .clone()
+            .flat_map(|(_, m)| m.pictures.iter().flatten());
+        let names: BTreeSet<&String> = puffs.iter().copied().chain(marks).chain(worn).collect();
         let mut pictures = BTreeMap::new();
         for name in names {
+            let given = tried.values().find_map(|(_, pictures)| pictures.get(name));
+            if let Some(given) = given {
+                pictures.insert(name.as_str(), given.clone());
+                continue;
+            }
             let bytes = level.textures.get(name);
             let read = (bytes.ok_or_else(|| "it is not loaded".to_owned()))
                 .and_then(|bytes| gpu::scene::Picture::from_file(bytes));
@@ -174,6 +247,7 @@ impl Show {
         let mut failed = self.puffs.set_pictures(known, renderer);
         let picture = |name: &str| pictures.get(name);
         failed.extend(self.marks.set_pictures(decals, picture, renderer));
+        failed.extend(self.wardrobe.set(materials, picture, renderer));
         for (name, error) in failed {
             self.notes.push(format!("texture `{name}`: {error}"));
         }
@@ -200,6 +274,23 @@ impl Show {
     ) -> Vec<(String, String)> {
         self.level = None;
         self.marks.set_pictures(decals, picture, renderer)
+    }
+
+    /// The same for `materials`, by their names in [`ShownDress::material`](super::ShownDress).
+    /// Things look as they did until the shaders of a material are there.
+    pub fn set_materials<'a>(
+        &mut self,
+        materials: impl Iterator<Item = (&'a str, &'a Arc<LoadedMaterial>)>,
+        picture: impl Fn(&str) -> Option<&'a Arc<gpu::scene::Picture>>,
+        renderer: &mut SceneRenderer,
+    ) -> Vec<(String, String)> {
+        self.level = None;
+        self.wardrobe.set(materials, picture, renderer)
+    }
+
+    /// The materials that the renderer has, to ask how far they have come.
+    pub fn wardrobe(&mut self) -> &mut Wardrobe {
+        &mut self.wardrobe
     }
 
     /// Uploads the models that the renderer does not have yet and frees those not used any more.
@@ -343,9 +434,12 @@ impl Show {
         self.floor.forget();
         self.greenery.forget();
         self.surrounded = false;
+        self.lens = None;
+        self.root = None;
         self.stood.clear();
         self.puffs.forget();
         self.marks.forget();
+        self.wardrobe.forget();
     }
 
     /// What is in the level but not in the picture.
@@ -367,10 +461,18 @@ impl Show {
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
         let before = std::mem::take(&mut self.stood);
+        let mut dresses = Vec::new();
+        let mut worn = Vec::new();
+        for shown in &picture.models {
+            let from = dresses.len();
+            dresses.extend(self.wardrobe.dresses(&shown.dresses));
+            worn.push(from..dresses.len());
+        }
         let mut models: Vec<Placed> = picture
             .models
             .iter()
-            .filter_map(|shown| {
+            .zip(worn)
+            .filter_map(|(shown, worn)| {
                 // An editor may still be reading it.
                 let id = self.models.get(shown.model)?.1.id()?;
                 let images = match before.get(&shown.entity) {
@@ -388,6 +490,8 @@ impl Show {
                     glow: shown.glow,
                     takes: shown.takes,
                     paints: &shown.paints,
+                    dresses: &dresses[worn],
+                    key: key_of(shown.entity),
                     ..Placed::new(id, shown.place)
                 })
             })
@@ -443,6 +547,9 @@ impl Show {
         }
         let view = &picture.view;
         self.eye = Some(view.eye);
+        let [_, now] = picture.lenses;
+        let before = self.lens.replace(now);
+        let cut = before.is_some_and(|before| !picture.lenses.contains(&before));
         let camera = Camera {
             eye: view.eye.to_array(),
             forward: view.forward.to_array(),
@@ -463,10 +570,33 @@ impl Show {
             grounds: self.floor.ids(),
             stands: &self.greenery.stands(),
             meadows: &self.greenery.meadows(),
+            presses: &picture.presses,
             lights: &self.lights,
+            cut,
             ..Frame::new(camera, environment)
         })
     }
+}
+
+/// Names an entity for the renderer, to which zero is something that never moves. All that is drawn of
+/// one, such as the pieces it broke into, is one model.
+const fn key_of(entity: EntityId) -> u64 {
+    entity.wrapping_add(1)
+}
+
+/// Where the compressed pictures of a project may be, from the environment that `var` reads.
+fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let absolute = |key: &str| var(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let user = if cfg!(windows) {
+        absolute("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        absolute("HOME").map(|home| home.join("Library/Caches"))
+    } else {
+        absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))
+    };
+    let own = root.join(asset_db::catalog::FOLDER).join("pictures");
+    let shared = user.map(|user| user.join("broadsword-games").join("pictures"));
+    std::iter::once(own).chain(shared).collect()
 }
 
 fn add_model(
@@ -484,6 +614,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         ambient,
         bounce,
         mirrors,
+        air,
         ..
     } = *picture.sky;
     let mut out = Environment::default();
@@ -512,8 +643,22 @@ fn environment(picture: &Picture<'_>) -> Environment {
     out.bounce = bounce;
     out.mirrors = mirrors;
     out.sky.clouds = out.sky.clouds.map(|clouds| Clouds {
-        cover: 0.25,
+        cover: air.map_or(0.25, |air| air.clouds),
+        layer: air.map(|air| CloudLayer {
+            from: air.clouds_from,
+            high: air.clouds_high,
+            // It blows harder up there.
+            drift: [x, z].map(|v| v * ALOFT),
+        }),
         ..clouds
+    });
+    out.sky.air = air.map(|air| gpu::scene::Air {
+        density: air.density,
+        dust: air.dust,
+        height: air.above,
+        land: air.land,
+        stars: air.stars,
+        ..gpu::scene::Air::default()
     });
     match picture.fog {
         Some(fog) => {
@@ -526,6 +671,13 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
+    out.mist = picture.mist.map(|mist| gpu::scene::Mist {
+        density: mist.density,
+        height: (mist.height > 0.0).then_some(mist.height),
+        floor: mist.floor,
+        color: mist.color,
+        forward: mist.forward,
+    });
     let finishing = picture.finishing;
     out.post = Post {
         exposure: finishing.exposure,
@@ -533,6 +685,17 @@ fn environment(picture: &Picture<'_>) -> Environment {
         contrast: finishing.contrast,
         bloom: finishing.bloom,
         vignette: finishing.vignette,
+        tone: match picture.look.curve {
+            Curve::Neutral => Tone::Neutral,
+            Curve::Film => Tone::Film,
+            Curve::Natural => Tone::Natural,
+        },
+        adapt: (picture.look.adapt > 0.0).then_some(Adapt {
+            share: picture.look.adapt,
+            stops: picture.look.stops,
+            ..Adapt::default()
+        }),
+        even: picture.look.even,
         ..out.post
     };
     out

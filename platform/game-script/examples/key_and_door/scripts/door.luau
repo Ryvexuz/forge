@@ -7,7 +7,7 @@ calls({
 	hint = {
 		to = "player",
 		run = function()
-			ui.text("hint", "The door is locked. Find the key.", { x = 0.35, y = 0.8 })
+			ui.text("hint", text.get("door.locked"), { x = 0.35, y = 0.8 })
 			task.delay(2, ui.clear, "hint")
 		end,
 	},
