@@ -491,7 +491,11 @@ fn light_that_is_kept_for_a_frame_looks_like_light_found_anew() {
         let frame = Frame::new(camera, env);
         let [right, image] = [&mut anew, &mut keeps].map(|s| {
             // A game says in each frame what quality it wants.
-            s.renderer_mut().set_quality(Quality::HIGH);
+            s.renderer_mut().set_quality(Quality {
+                // Pictures that add up differ from one to the next by more than this is about.
+                smoothing: Smoothing::Samples,
+                ..Quality::HIGH
+            });
             s.capture(&frame, 480, 270).expect("render")
         });
         assert!(!anew.renderer().stats().light_kept);

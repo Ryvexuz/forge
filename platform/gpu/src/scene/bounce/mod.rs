@@ -1054,8 +1054,13 @@ pub(super) struct Bounce {
 
 fn pictures(device: &wgpu::Device, whole: bool) -> [wgpu::Texture; 4] {
     let make = |label, side| {
+        // Below how probes lean is what they make of the whole sky, see keep.wgsl.
+        let more = if side == 1 { LIGHT.0 } else { 0 };
         let (across, down) = if whole {
-            ((CELLS[0] * CELLS[1]) as u32 * side, CELLS[2] as u32 * side)
+            (
+                (CELLS[0] * CELLS[1]) as u32 * side,
+                CELLS[2] as u32 * side + more,
+            )
         } else {
             (1, 1)
         };

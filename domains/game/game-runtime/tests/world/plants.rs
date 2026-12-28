@@ -7,7 +7,7 @@ use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, Show};
 use game_script::{
     GameHost as _, NavHost as _, PlantFound, PlantHost as _, Ray, ScriptValue, Walking,
 };
-use gpu::scene::{CapturedImage, Press, Quality, SceneCapture, SceneStats};
+use gpu::scene::{CapturedImage, Press, Quality, SceneCapture, SceneStats, Smoothing};
 use live_link::land::Land;
 use live_link::level::TerrainHeightfield;
 use live_link::level_document::{LevelDocument, Terrain};
@@ -477,6 +477,8 @@ fn whoever_moves_in_grass_leaves_a_path() {
     assert_eq!(bare.picture().presses, []);
 
     let mut game = start(&level(grass));
+    // Single pixels of the first picture are compared with those of a later one, so each has to stand alone.
+    game.set_smoothing(Some(Smoothing::Samples));
     let mut seen = Seen::new();
     seen.capture.renderer_mut().set_stills(false);
     wait(&mut game, 30);

@@ -8,7 +8,8 @@
                                                                 // open for as far as corners count
 
 @group(0) @binding(20) var probe_lean: texture_2d_array<f32>;   // a texel for each: how its brightness grows along
-                                                                // each axis, and what that is on average
+                                                                // each axis, and what that is on average; below them
+                                                                // what their texels make of the whole sky, and its lean
 
 @group(0) @binding(26) var probe_sight: texture_2d_array<f32>;  // what it sees in each direction, times w
 
@@ -108,6 +109,20 @@ fn probe_grid(i: i32, at: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, lift: vec3
     // A few that see it are enough, as others may stand in a wall or behind it.
     return Probed(vec4<f32>(root * root, min(known * known * 64.0, 1.0)), lean.xyz / max(lean.w, 1e-9), 1.0,
         sky / max(total, 1e-9), free / max(total, 1e-9));
+}
+
+// The light that probes have found around `dir`, where the whole sky gives `sky`. Their few texels blend to something a
+// little else, up to a tenth under a sky with a lamp in it, and other for each way that a face looks. As far as it is the
+// light of the sky that is known.
+fn mended(found: Probed, dir: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
+    let lean = textureLoad(probe_lean, vec2<i32>(8, PROBE_CELLS.z), 0, 0);
+    if (lean.w <= 0.0 || found.sky <= 0.0) {
+        return found.light.rgb;
+    }
+    let way = vec2<f32>(0.0, f32(PROBE_CELLS.z)) + unfolded(dir) * 6.0 + 1.0;
+    let made = textureSampleLevel(probe_lean, clamped, way / vec2<f32>(textureDimensions(probe_lean)), 0, 0.0).rgb;
+    let light = found.light.rgb;
+    return max(light + found.sky * (sky - made * sloped(lean, dir)), 0.5 * light);
 }
 
 struct Sighted {

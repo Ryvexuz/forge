@@ -487,8 +487,8 @@ fn surrounding(pos: vec3<f32>, face: vec3<f32>, dir: vec3<f32>, view: vec3<f32>,
     if (!is_bounced()) {
         return far;
     }
-    let near = probed(pos, face, dir, view).light;
-    return mix(far, near.rgb, near.w);
+    let near = probed(pos, face, dir, view);
+    return mix(far, mended(near, dir, hemisphere(dir, 1.0)), near.light.w);
 }
 
 // The same from what `nearby` has found.
@@ -519,6 +519,21 @@ fn leaning(mirror_dir: vec3<f32>, s: Lit, roughness: f32, table: vec2<f32>) -> v
 // it. Light cannot come from there, so take it from the horizon.
 fn above(dir: vec3<f32>, face: vec3<f32>) -> vec3<f32> {
     return normalize(dir - face * min(dot(dir, face), 0.0));
+}
+
+// The share of the light around a normal that comes past the surface that carries it. What relief turns to the side has
+// a part of that surface before it, which sends back some of the light that it gets itself.
+fn beside(normal: vec3<f32>, face: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    return mix(albedo, vec3<f32>(1.0), 0.5 + 0.5 * clamp(dot(normal, face), 0.0, 1.0));
+}
+
+// What relief mirrors, where the direction for that is below the surface that carries it: that surface, which mirrors
+// `mirrors` of the same light, `light`, and scatters `matte` of the light around it.
+fn over(light: vec3<f32>, mirrors: vec3<f32>, matte: vec3<f32>, s: Lit, face: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let high = dot(reflect(-s.view, s.normal), face);
+    // What is flat never mirrors itself, from however low it is seen.
+    let wide = 0.04 + roughness * roughness;
+    return mix(light * mirrors + matte, light, smoothstep(-wide, 0.0, high));
 }
 
 // The surroundings as a mirror of the given roughness would show them.
@@ -833,7 +848,10 @@ fn relief_seen(normal: vec3<f32>, face: vec3<f32>, view: vec3<f32>) -> f32 {
 // stand upright and face all ways.
 fn grass_over(pos: vec3<f32>) -> vec2<f32> {
     // Square metres of leaf over one of ground.
-    let leaf = textureSampleLevel(grass_cover, tiled, pos.xz / 144.0, 0.0).r * 4.0;
+    // The picture of them repeats 72 metres from the eye, so further away there is nothing to know.
+    let away = abs(pos.xz - g.eye.xz);
+    let known = 1.0 - smoothstep(58.0, 70.0, max(away.x, away.y));
+    let leaf = textureSampleLevel(grass_cover, tiled, pos.xz / 144.0, 0.0).r * 4.0 * known;
     let up = clamp(g.sun_dir.y, 0.1, 1.0);
     return exp(-leaf * vec2<f32>(sqrt(1.0 - up * up) / up * 2.0 / PI, 0.9));
 }

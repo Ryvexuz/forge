@@ -349,10 +349,16 @@ fn nothing_trails_behind_what_moves() {
     let mut scene = capture(&lattice());
     let model = striped(|_, _| {});
     let model = scene.renderer_mut().add_model(&model).unwrap();
-    add_up(&mut scene, 0.77);
+    for scale in [0.77, 1.0] {
+        add_up(&mut scene, scale);
+        nothing_trails(&mut scene, model);
+    }
+}
+
+fn nothing_trails(scene: &mut SceneCapture, model: ModelId) {
     // Nine metres a second, so far that it is out of view in the end.
     let mut run = |there: bool, count: u32| {
-        clip(&mut scene, count, |scene, i| {
+        clip(scene, count, |scene, i| {
             let t = i as f32 * STEP;
             let models = [Placed {
                 key: 1,
@@ -378,6 +384,7 @@ fn nothing_trails_behind_what_moves() {
             worst = (0..3).map(|k| (a[k] - b[k]).abs()).fold(worst, f32::max);
         }
     }
+    println!("{worst} of the shadow is left");
     assert!(worst < 90.0 / 7.0, "{worst}");
 }
 

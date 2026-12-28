@@ -8,9 +8,11 @@ use super::renderer::{
     PackedInstance, PackedSprite, PackedVertex, bind, color_target, extent, texture,
 };
 use crate::GpuContext;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The same at half the size, without alpha. Steps are 1/64 of the value, 1/32 for blue.
@@ -504,7 +506,24 @@ pub(super) struct Adding {
 }
 
 macro_rules! wgsl {
-    ($($file:literal),+) => { concat!($(include_str!(concat!("../../shaders/scene/", $file)), "\n"),+) };
+    ($($file:literal),+) => {
+        concat!($("//@ ", $file, "\n", include_str!(concat!("../../shaders/scene/", $file)), "\n"),+)
+    };
+}
+
+/// The same shaders, from the folder in `FORGE_SHADERS` if that is set, so that a change to them needs no build. What
+/// is not there stays as it was built.
+fn fresh(text: &'static str) -> Cow<'static, str> {
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let folder = FOLDER.get_or_init(|| std::env::var_os("FORGE_SHADERS").map(PathBuf::from));
+    folder.as_ref().map_or(Cow::Borrowed(text), |folder| {
+        let parts = text.split("//@ ").filter_map(|part| part.split_once('\n'));
+        let read = parts.map(|(file, built)| {
+            let read = std::fs::read_to_string(folder.join(file));
+            read.unwrap_or_else(|_| built.to_owned()) + "\n"
+        });
+        Cow::Owned(read.collect())
+    })
 }
 
 /// Every shader module, by name. Those in [`SAMPLED`] need another part before them.
@@ -816,6 +835,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
             "globals.wgsl",
             "fullscreen.wgsl",
             "stops.wgsl",
+            "light_scale.wgsl",
             "present.wgsl"
         ),
     ),
@@ -1058,8 +1078,13 @@ impl Hunter {
 fn ray_source(hunter: Hunter, name: &str) -> String {
     let text = source(Sampling::Four, name);
     match hunter {
-        Hunter::Boxes => text + wgsl!("walk.wgsl"),
-        Hunter::Units => ["enable wgpu_ray_query;\n", &text, wgsl!("units.wgsl")].concat(),
+        Hunter::Boxes => text + &fresh(wgsl!("walk.wgsl")),
+        Hunter::Units => [
+            "enable wgpu_ray_query;\n",
+            &text,
+            &fresh(wgsl!("units.wgsl")),
+        ]
+        .concat(),
     }
 }
 
@@ -1092,7 +1117,7 @@ pub(super) fn source(sampling: Sampling, name: &str) -> String {
         "ground" | "wide ground" => materials::walk("layer", "i: i32, ", "i, ", "layer_high"),
         _ => String::new(),
     };
-    [first, text, &walk].concat()
+    [&fresh(first), &fresh(text), walk.as_str()].concat()
 }
 
 // Depth is reversed: one at the near plane, zero at infinity.

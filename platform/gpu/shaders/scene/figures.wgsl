@@ -37,6 +37,18 @@ fn figures_at(pos: vec3<f32>) -> u32 {
     return figures.cells[cell / 4u][cell % 4u];
 }
 
+// Whether one of them keeps light away from a place at all.
+fn by_figures(pos: vec3<f32>) -> bool {
+    for (var bits = figures_at(pos); bits != 0u; bits = bits & (bits - 1u)) {
+        let ball = figures.figures[firstTrailingBit(bits)].ball;
+        let off = ball.xyz - pos;
+        if (dot(off, off) < ball.w * ball.w) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Share of the light around a surface at `pos` that these figures leave. `mean` is the mean of the ways that light comes from,
 // and `even` what a surface would get if as much came evenly from everywhere, as a share of what this one gets.
 fn past_figures(around: u32, pos: vec3<f32>, face: vec3<f32>, mean: vec3<f32>, even: f32) -> f32 {

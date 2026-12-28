@@ -256,7 +256,7 @@ which has several times the speed of the graphics card above.
 
 `Smoothing::Samples` takes four samples of the shape of things for each pixel, and every picture stands alone.
 `Smoothing::Temporal` takes one, in another place for each picture, and pictures add up at the full size of the
-target. All levels of quality start with samples, and a player can choose.
+target. `high` and `best` start with temporal, `low` and `medium` with samples, and a player can choose.
 
 - Everything that moves says where it was: things, joints, morph targets, plants and grass in the wind, and the
   camera. Things need a `Placed::key` for that. Zero is for what never moves.
@@ -269,6 +269,10 @@ target. All levels of quality start with samples, and a player can choose.
 - The first picture and one after `Frame::cut` stand alone, and so does one after the camera has jumped. A cut also ends
   what mirrors, light in the air and exposure know of the last picture. When the
   scene gets more or fewer pixels to keep to its time, what has added up stays.
+- Surfaces take their pictures one size finer than one sample for each pixel asks for, as several of them meet in a
+  pixel. What has added up is sharpened a little on its way to the screen, never in what adds up.
+- Which part of a pixel far leaves cover is chance, and each picture takes the next number along the golden section.
+  Few in a row are then far apart, and no dots stay in front of the sky.
 - The same sequence always gives the same pictures. A `SceneCapture` has four samples unless it is asked to
   go through a sequence.
 
@@ -277,59 +281,81 @@ The method is written for this renderer from what is published: how to add pictu
 ([Salvi 2016](https://developer.nvidia.com/gdc-2016)), and the
 [documentation of FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2). It has none of their code.
 
-`cargo run --release --example smoothing` plays the same clips of a yard with trees, grass, wires, leaves and
-rolling balls both ways and compares them with 16 samples at twice the size. This is how far they are off at
-1280 × 720, of 255, and how much more they change between pictures than they should. On a Radeon 740M the
-left one took 13.4 ms and the right one 12.7 ms:
+`cargo run --release --example smoothing -- domains/game/game-runtime/examples/wood/models` plays the same clips of a
+yard with trees, grass, wires, leaves and rolling balls both ways and compares them with 16 samples at twice the size.
+This is how far they are off at 1280 × 720, of 255, and how much more they change between pictures than they should.
+At less than full size temporal gets fewer pixels, as its last steps take longer:
 
-| | Samples, 819 × 461 | | Temporal, 768 × 432 | |
+| Off by / flicker | Samples, all pixels | Temporal, all pixels | Samples, 819 × 461 | Temporal, 768 × 432 |
 |---|---|---|---|---|
-| | Off by | Flicker | Off by | Flicker |
-| Nothing moves but the wind | 10.9 | 2.9 | **8.5** | 2.9 |
-| The camera moves slowly | 11.1 | 12.6 | **10.2** | **11.5** |
-| It walks | 10.6 | 14.6 | 10.5 | 14.5 |
-| Balls roll past fast | 10.9 | **3.4** | **9.1** | 4.2 |
-| The camera goes sideways fast | **11.0** | **14.5** | 11.8 | 15.9 |
+| Nothing moves but the wind | 15.4 / 4.5 | **13.4** / **3.9** | 18.5 / 4.2 | **16.8** / 4.2 |
+| The camera moves slowly | 15.4 / 16.0 | **14.8** / **15.4** | 18.7 / 17.4 | **18.5** / **17.2** |
+| It walks | 15.6 / 21.7 | **15.3** / **21.3** | **19.2** / **26.7** | 19.6 / 27.2 |
+| Balls roll past fast | 15.3 / 4.9 | **13.6** / **4.7** | 18.5 / **4.8** | **17.1** / 5.3 |
+| The camera goes sideways fast | 15.4 / **20.6** | 15.4 / 21.2 | **18.6** / **25.0** | 18.8 / 25.5 |
+
+In whole levels with all their pixels at 1920 × 1080, against 32 pictures of the same moment averaged. Off by how
+much, of 255, over 25 pictures of each clip. Thin things are pixels lighter or darker than what is two pixels away on
+both sides:
+
+| | Samples | Temporal | Samples, thin things | Temporal, thin things |
+|---|---|---|---|---|
+| A clearing in the wood, standing | 7.3 | **4.9** | 13.3 | **9.3** |
+| A clearing in the wood, walking | 7.3 | **6.7** | 12.3 | **11.5** |
+| A clearing in the wood, turning | 7.1 | **6.4** | 11.8 | **10.8** |
+| Firs close by, standing | 11.8 | **8.4** | 17.5 | **11.7** |
+| Firs close by, walking | 11.2 | **9.7** | 17.4 | **15.4** |
+| Trees in a meadow, standing | 8.7 | **6.4** | 12.5 | **9.6** |
+| Trees in a meadow, walking | 8.8 | **8.4** | **12.5** | 12.6 |
+| Firs on far hills, standing | 7.9 | **4.2** | 11.2 | **6.4** |
+| Firs on far hills, walking | 8.1 | **6.2** | 11.4 | **9.2** |
+| A street of the Bistro, standing | 6.4 | **5.1** | 9.2 | **6.5** |
+| A street of the Bistro, walking | 6.4 | **6.1** | 9.5 | **9.1** |
+| A street of the Bistro, turning | 6.6 | **6.4** | 11.2 | **11.1** |
+| A yard at night, standing | 1.8 | **1.4** | 4.7 | **4.2** |
+| A yard at night, walking | 2.2 | 2.2 | 5.2 | **5.1** |
+| A yard at night, running | 4.4 | 4.5 | 5.9 | **5.2** |
+| A yard at night, turning | 2.9 | **2.5** | 5.7 | **4.7** |
+| A gate of Foundry, standing | 3.1 | **2.2** | 7.9 | **6.5** |
+| A gate of Foundry, walking | 3.5 | 3.5 | **8.7** | 9.0 |
+
+Light dots in the firs on the far ridge, which are pixels lighter than all around them by 20 or more: 518 with samples,
+36 with temporal and 74 in the average of 32. While one walks they are 492, 41 and 88.
 
 What it is not good at:
 
-- With all pixels and a camera that moves, four samples are closer: 6.6 against 8.3 when it moves slowly, and
-  6.6 against 9.1 when it moves fast.
-- A wire a third of a pixel wide looks dotted in places while the camera moves.
+- A wire a third of a pixel wide looks dotted in places while the camera moves, and what moves is softer than with
+  samples: it keeps about 85 % of the finest contrast, and samples 105 %, as they add steps of their own.
+- A balcony or a roof line that is seen sharply with samples is a little further off while one walks past it.
+- After a cut the first picture has a single sample. It is as close as four samples from the second picture on.
+- Light in the air that follows a torch comes a little late both ways.
 - The edge of something fast shows small steps at 0.6 of the size, and a surface that moves fast a faint grid.
   Sparks are a little dimmer.
 
-What it costs at 1920 × 1080 on a Radeon 740M, in milliseconds. Rounds were taken in turns while other programs
-were compiling, which slows the card down by about half, so compare only within a line. The yard with nothing
-that moves:
+What it costs at 1920 × 1080 on a Radeon 740M at quality `high` with all pixels, in milliseconds. Three rounds of
+both in turns, 40 pictures of the same moment each:
 
-| | Samples | Temporal | Finding the way back | From samples to pixels |
-|---|---|---|---|---|
-| The yard, all pixels | 29.8 | 30.7 | 3.2 | 1.3 → 2.3 |
-| 0.77 of its size | 24.4 | 24.9 | 2.2 | 1.0 → 2.4 |
-| 0.6 of its size | 18.4 | 18.7 | 1.4 | 0.7 → 2.5 |
+| | The level "wood" | | The yard of "night_watch" | | A street of the Bistro | |
+|---|---|---|---|---|---|---|
+| | Samples | Temporal | Samples | Temporal | Samples | Temporal |
+| Depth | 6.9 | 3.0 | 0.9 | 0.3 | 5.5 | 2.5 |
+| Solid surfaces | 18.2 | 10.1 | 12.5 | 11.5 | 14.8 | 11.5 |
+| Less light in corners and gaps | 2.0 | 1.6 | 2.1 | 1.7 | 2.5 | 2.0 |
+| Finding the way back | – | 0.9 | – | 0.9 | – | 1.3 |
+| From samples to pixels | 0.8 | 1.9 | 0.8 | 2.1 | 1.0 | 2.3 |
+| Bloom, tone and what lies on top | 1.8 | 2.5 | 1.8 | 2.4 | 2.0 | 2.7 |
+| **All of it** | **41.9** | **31.8** | **23.5** | **24.6** | **37.1** | **33.8** |
 
-Depth and solid surfaces get cheaper. A scene with little in it saves less than the new steps cost.
-
-The same in games that go on meanwhile, with everything that moves or sways followed, light in the air, kept
-shadows and mirrors. 50 pictures each, two rounds of both in turns, at quality `high`:
-
-| | Samples | Temporal | Finding the way back | From samples to pixels | Bloom |
-|---|---|---|---|---|---|
-| The level "wood", all pixels | 35.3 | 31.3 | 2.7 | 0.8 → 1.9 | 0.9 → 1.4 |
-| 0.5 of its size | 15.1 | 15.4 | 0.8 | 0.2 → 1.7 | 0.4 → 1.2 |
-| The last wave of Foundry, all pixels | 32.8 | 32.6 | 1.7 | 1.5 → 2.3 | 1.1 → 1.6 |
-| 0.5 of its size | 15.9 | 17.6 | 0.5 | 0.5 → 2.2 | 0.5 → 1.4 |
-
-Other programs kept the processor busy meanwhile, and so the memory that both share. Numbers of one round go
-with each other, and those of another day may all be a tenth higher or lower.
+With four samples a pixel at an edge is shaded once for each surface in it, and leaves are all edges. A scene with few
+of them saves less than the new steps cost. Temporal takes 18 to 26 MB more on the card.
 
 Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
 There temporal costs more than samples, as its last steps work on all pixels of the screen.
 
 The two fragment passes of [Snapdragon GSR 2](https://github.com/SnapdragonStudios/snapdragon-gsr) (BSD-3-Clause)
-were tried in place of these on the same clips, with colours compressed first because its limits are made for 0
-to 1. They took about as long, and were further off in every clip at 960 × 540:
+were tried in place of these on those clips, with the plants and the filter of that time, and with colours compressed
+first because its limits are made for 0 to 1. They took about as long, and were further off in every clip at
+960 × 540:
 
 | 0.6 of the size, off by | Still | Slow | Walk | Fast balls | Sideways |
 |---|---|---|---|---|---|
@@ -381,7 +407,7 @@ What the others give, and that of a lamp that is about to be overtaken, comes th
 
 In motion the pass for one pixel in four finds the light of every second one, like the fields of a chessboard, and
 the rest takes what the last frame found there, moved to where it is now. That goes for what is still in view, at
-the same distance and not next to a figure that moves; all else is found at once. A lamp that suddenly gives more
+the same distance and out of the reach of figures, which move; all else is found at once. A lamp that suddenly gives more
 or less than a twentieth of the brightest one starts everything anew, as do a cut and a change of quality. What is kept
 came from the pass itself and never from what was kept before, so nothing trails or fades in. A moving picture is on
 average 0.1 of 255 off one that finds all of it, and stills find all of it (`light_that_is_kept_for_a_frame…` in
@@ -457,7 +483,7 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
 | | As close to Cycles as that median, or closer |
 |---|---|
 | Light of the surroundings goes through everything, as in those five | 34 of 44 |
-| With light that bounces and is blocked, as in games (`--bounced`) | 29 of 44 |
+| With light that bounces and is blocked, as in games (`--bounced`) | 35 of 44 |
 
 - The hall of Sponza is where it matters most: 2.1 off with bounced light, and 50 without, as in the other five.
   A black picture would be 3.8 off there, so that number says little about the rest: the walls inside get about
@@ -466,10 +492,21 @@ Filament, three.js, Babylon.js, model-viewer and the Khronos sample viewer.
   sun and the lamps of a level are found exactly there: a court of about the same size is 4 of 255 off paths of light
   when a sun lights it, and 13 when the picture of the sky does. So the sun of a photographed sky should also be the
   sun of the level. Shading of corners takes about a tenth, on top of what probes know of them.
-- With bounced light the scenes that are further off are mostly single smooth things in front of a studio, which other
-  renderers light with the exact picture of that studio, and probes with 64 rays of it.
+- A probe keeps the light of 36 directions, and between them it blends. Under a studio with small lamps that is up to
+  a tenth off, and other for each way that a face looks, so smooth things of few triangles showed their edges. As the
+  light of the whole sky is known, so is how far that is off, and `mended` takes it back as far as a place has light of
+  the open sky: a ball with nothing around it is 0.1 of 255 off the exact light of a studio where it was 2.6 (`bounce::a_ball_with_nothing_around_it_is_as_the_sky_lights_it`),
+  and six more of these scenes are as close as the median.
+- Relief in a normal map stands on a surface. What it turns to the side has part of that before it, so it gets some of
+  its light from there (`beside`), and where it mirrors something from below that surface, it shows the surface with
+  the surroundings in it once more (`over`). Buttons and joints get dark edges by it, as in Cycles. Of nine scenes with
+  relief seven get closer, one of them by a tenth; boards of balls that are only painted as normals get up to 0.4
+  further away, as Cycles bends those reflections up to the horizon and leaves it at that.
 - What the pictures brought to light were mistakes for every game: flat faces that tipped when a model got simpler, a
   highlight that ended in a hard line, and shaded sides that were 15 % too bright.
+
+With `FORGE_SHADERS=platform/gpu/shaders/scene` every program that draws takes the shaders from that folder when it
+starts, and not those that it was built with, so a change to them shows without a build.
 
 ## What `high` costs, part by part
 
