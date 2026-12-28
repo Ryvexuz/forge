@@ -489,8 +489,13 @@ fn light_that_is_kept_for_a_frame_looks_like_light_found_anew() {
         let along = 0.03 * (step - 9_i32).max(0) as f32;
         let camera = Camera::look_at([along - 0.3, 1.1, 1.8], [0.5 * along, 0.2, -0.2], 1.0);
         let frame = Frame::new(camera, env);
-        let [right, image] =
-            [&mut anew, &mut keeps].map(|s| s.capture(&frame, 480, 270).expect("render"));
+        let [right, image] = [&mut anew, &mut keeps].map(|s| {
+            // A game says in each frame what quality it wants.
+            s.renderer_mut().set_quality(Quality::HIGH);
+            s.capture(&frame, 480, 270).expect("render")
+        });
+        assert!(!anew.renderer().stats().light_kept);
+        assert_eq!(keeps.renderer().stats().light_kept, step > 0, "{step}");
         let apart = right
             .rgba
             .iter()

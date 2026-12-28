@@ -600,6 +600,8 @@ pub struct SceneStats {
     pub lamp_maps: u32,
     /// Shadow maps of the sun that something was drawn to.
     pub sun_maps: u32,
+    /// Whether one half of the pixels kept the light that the last frame had found for them.
+    pub light_kept: bool,
     /// Things nearby that light goes through and does not bounce off, because the card has no room for them.
     pub left_out: u32,
     /// How often [`SceneRenderer::load`] has uploaded a world.
@@ -927,8 +929,10 @@ impl SceneRenderer {
 
     /// Which costly parts to draw. All of them at first.
     pub fn set_quality(&mut self, quality: Quality) {
+        if quality != self.quality {
+            self.find_anew();
+        }
         self.quality = quality;
-        self.find_anew();
         // Models that are loaded from now on get ready for that.
         let sampling = sampling_of(quality, self.stills);
         self.models.pipelines().set_sampling(sampling);
@@ -2283,6 +2287,7 @@ impl SceneRenderer {
             }
             self.eyes.forget();
         }
+        let mut light_kept = false;
         if let Some(nearby) = &mut targets.nearby {
             if globals.bounced[0] > 0.0 {
                 if self.stills || frame.cut {
@@ -2292,6 +2297,7 @@ impl SceneRenderer {
                 let lamps = &packed[placed_lamps..];
                 let leading = first_glowing - placed_lamps;
                 targets.now = nearby.turn(&ctx, &view, lamps, leading);
+                light_kept = nearby.keeps();
             } else {
                 nearby.forget();
             }
@@ -3215,6 +3221,7 @@ impl SceneRenderer {
             plants: planted.copies,
             lamp_maps: renewed.len() as u32,
             left_out: rule.left_out,
+            light_kept,
             sun_maps: drawn_to as u32,
             loads: self.stats.loads,
             compiling,

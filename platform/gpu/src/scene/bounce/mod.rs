@@ -842,6 +842,11 @@ impl Nearby {
         self.then = None;
     }
 
+    /// Whether this frame finds only every second pixel.
+    pub(super) const fn keeps(&self) -> bool {
+        !self.whole
+    }
+
     /// Goes on to the next frame and says which of the two sets of pictures it fills. `lamps` are those of things that
     /// glow, of which the first `leading` can lead.
     pub(super) fn turn(
