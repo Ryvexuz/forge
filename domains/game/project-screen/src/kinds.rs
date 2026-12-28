@@ -6,6 +6,7 @@ use studio_ui::Icon;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileKind {
     Picture,
+    ColorTable,
     Model,
     Material,
     Sound,
@@ -26,8 +27,9 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Picture,
+        Self::ColorTable,
         Self::Model,
         Self::Material,
         Self::Sound,
@@ -62,6 +64,7 @@ impl FileKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Picture => "Picture",
+            Self::ColorTable => "Color table",
             Self::Model => "Model",
             Self::Material => "Material",
             Self::Sound => "Sound",
@@ -84,7 +87,7 @@ impl FileKind {
 
     pub const fn icon(self) -> Icon {
         match self {
-            Self::Picture => Icon::Image,
+            Self::Picture | Self::ColorTable => Icon::Image,
             Self::Model => Icon::Mesh,
             Self::Material => Icon::Material,
             Self::Sound | Self::SoundBank => Icon::Sound,
@@ -109,6 +112,7 @@ impl FileKind {
                 "png", "jpg", "jpeg", "tga", "bmp", "dds", "hdr", "exr", "webp", "ktx2", "tif",
                 "tiff", "gif",
             ],
+            Self::ColorTable => &["cube"],
             Self::Model => &[
                 "glb", "gltf", "fbx", "obj", "stl", "ply", "msh", "usd", "usda", "usdc", "usdz",
             ],
