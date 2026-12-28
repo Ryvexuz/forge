@@ -996,6 +996,9 @@ impl SceneRenderer {
     /// megabytes in each frame, and everything else has them at the next start. Decals are the
     /// exception: they have to be alike, and are small enough to be compressed right away.
     ///
+    /// The store also has the light of skies ([`Self::set_panorama_file`]) and the sizes of decal
+    /// pictures, which any card can take as they are.
+    ///
     /// Pictures stay as they are if their sides are not multiples of 4, if they are small, if they
     /// are to be seen pixel by pixel, and on cards that cannot read compressed ones.
     pub fn compress_pictures(&mut self, store: Option<Arc<Store>>) {

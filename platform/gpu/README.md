@@ -776,6 +776,12 @@ Graphics cards read pictures that are compressed in blocks of 4 × 4 pixels as f
 the memory. `SceneRenderer::compress_pictures` gives the renderer a folder for them (`picture_blocks::Store`). Games and
 Studio use `.broadsword/pictures` in the project, or the cache folder of the user where the project is read-only.
 
+The folder also has what a start would otherwise make anew from a picture, under a name that sums the file it comes
+from and, for a sky, the shader: the blurred cubes that a sky picture lights the scene with (17 MB at 512 texels a side)
+and the levels of decal pictures. With all of it there, neither file is unpacked. A damaged file is made again. Who
+changes how these are made has to raise `MADE` in `surroundings.rs` or `decals.rs`; the shader of the sky counts by
+itself.
+
 | Picture | Kept as |
 |---|---|
 | Colours, also with holes, and glow | BC7 |
