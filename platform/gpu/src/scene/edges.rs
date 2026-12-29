@@ -7,7 +7,7 @@
 //! each end where something rises from the side, as a wall does from a floor, tell corners from edges:
 //! 4 for the low end, 8 for the high one.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use scene::gltf::GlbPrimitive;
 
@@ -46,6 +46,52 @@ fn root(of: &mut [u32], mut i: u32) -> u32 {
     i
 }
 
+/// The lines between corners of triangles, those with the same ends together.
+struct Lines {
+    /// Both ends, the lower one first, and which line of which triangle it is.
+    sorted: Vec<(u64, u32)>,
+    /// Where those like each line of each triangle begin.
+    first: Vec<u32>,
+}
+
+impl Lines {
+    fn new(corners: impl ExactSizeIterator<Item = [u32; 3]>) -> Self {
+        let mut sorted = Vec::with_capacity(corners.len() * 3);
+        for (t, corner) in (0..).zip(corners) {
+            for k in 0..3 {
+                let [a, b] = [corner[k], corner[(k + 1) % 3]];
+                let ends = u64::from(a.min(b)) << 32 | u64::from(a.max(b));
+                sorted.push((ends, t * 3 + k as u32));
+            }
+        }
+        sorted.sort_unstable();
+        let mut first = vec![0; sorted.len()];
+        let mut start = 0;
+        for (at, (ends, line)) in sorted.iter().enumerate() {
+            if sorted[start].0 != *ends {
+                start = at;
+            }
+            first[*line as usize] = start as u32;
+        }
+        Self { sorted, first }
+    }
+
+    const fn triangle((_, line): (u64, u32)) -> u32 {
+        line / 3
+    }
+
+    fn all(&self) -> impl Iterator<Item = &[(u64, u32)]> {
+        self.sorted.chunk_by(|(a, _), (b, _)| a == b)
+    }
+
+    /// Those with the ends of line `k` of triangle `t`, itself too.
+    fn at(&self, t: usize, k: usize) -> &[(u64, u32)] {
+        let from = &self.sorted[self.first[t * 3 + k] as usize..];
+        let count = from.iter().take_while(|line| line.0 == from[0].0).count();
+        &from[..count]
+    }
+}
+
 /// Two numbers for each vertex, or nothing if there is no flat side with an edge.
 pub(super) fn sides(of: &GlbPrimitive) -> Option<Vec<[f32; 2]>> {
     let points = &of.positions;
@@ -68,7 +114,7 @@ pub(super) fn sides(of: &GlbPrimitive) -> Option<Vec<[f32; 2]>> {
     }
 
     // Vertices at the same place are one.
-    let mut same = BTreeMap::new();
+    let mut same = HashMap::with_capacity(points.len());
     let place: Vec<u32> = (points.iter().enumerate())
         .map(|(i, p)| {
             *same
@@ -76,47 +122,42 @@ pub(super) fn sides(of: &GlbPrimitive) -> Option<Vec<[f32; 2]>> {
                 .or_insert(i as u32)
         })
         .collect();
-    let mut shared: BTreeMap<[u32; 2], Vec<u32>> = BTreeMap::new();
-    for (t, corner) in corners.iter().enumerate() {
-        for k in 0..3 {
-            let [a, b] = [corner[k], corner[(k + 1) % 3]].map(|i| place[i as usize]);
-            shared
-                .entry([a.min(b), a.max(b)])
-                .or_default()
-                .push(t as u32);
-        }
-    }
+    let shared = Lines::new(
+        corners
+            .iter()
+            .map(|corner| corner.map(|i| place[i as usize])),
+    );
     let mut group: Vec<u32> = (0..corners.len() as u32).collect();
-    for all in shared.values() {
+    for all in shared.all() {
         for pair in all.windows(2) {
-            let [a, b] = [pair[0] as usize, pair[1] as usize];
+            let pair = [pair[0], pair[1]].map(Lines::triangle);
+            let [a, b] = pair.map(|t| t as usize);
             if flat[a] && flat[b] && dot(faces[a], faces[b]) > FLAT {
                 let (a, b) = (root(&mut group, pair[0]), root(&mut group, pair[1]));
                 group[b.max(a) as usize] = a.min(b);
             }
         }
     }
-    let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for t in (0..corners.len()).filter(|t| flat[*t]) {
-        groups
-            .entry(root(&mut group, t as u32))
-            .or_default()
-            .push(t);
-    }
+    let mut groups: Vec<(u32, usize)> = (0..corners.len())
+        .filter(|t| flat[*t])
+        .map(|t| (root(&mut group, t as u32), t))
+        .collect();
+    groups.sort_unstable();
 
     let mut out = vec![[0.0; 2]; points.len()];
     let mut largest = vec![0.0_f32; points.len()];
     let mut any = false;
-    for triangles in groups.values() {
+    let mut triangles: Vec<usize> = Vec::new();
+    for all in groups.chunk_by(|(a, _), (b, _)| a == b) {
+        triangles.clear();
+        triangles.extend(all.iter().map(|(_, t)| *t));
         // The outline: what is beyond each line of it.
         let mut outline = Vec::new();
-        for &t in triangles {
+        for &t in &triangles {
             for k in 0..3 {
                 let [a, b] = [corners[t][k], corners[t][(k + 1) % 3]].map(|i| place[i as usize]);
-                let all = &shared[&[a.min(b), a.max(b)]];
-                let others = all
-                    .iter()
-                    .map(|other| *other as usize)
+                let others = (shared.at(t, k).iter())
+                    .map(|line| Lines::triangle(*line) as usize)
                     .filter(|other| *other != t);
                 let mut kind = 2;
                 let mut inside = false;

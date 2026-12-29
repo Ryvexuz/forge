@@ -5,13 +5,14 @@
 //! with steps that grow with the distance. A river is a strip of its own. Both move up and down
 //! with the waves, whose finer parts only bend the light.
 use super::light::View;
-use super::pipelines::{DEPTH, Layouts, Sampling, WaterPipelines, without};
+use super::pipelines::{DEPTH, Layouts, Sampling, Task, WaterPipelines, without};
 use super::renderer::{bind, color_target, depth_target, extent, texture};
 use super::{Vec3, dot, sub};
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, bytes_of, cast_slice};
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use wgpu::util::DeviceExt;
 
@@ -587,6 +588,8 @@ pub(super) struct Waters {
     /// stand in for others until those are made.
     pipelines: Vec<(Kind, WaterPipelines)>,
     making: Option<(Kind, JoinHandle<WaterPipelines>)>,
+    /// Some that were made for another way of smoothing, see [`Self::other`].
+    brought: Arc<Mutex<Vec<(Kind, WaterPipelines)>>>,
     /// For each of [`STEPS`].
     grids: Vec<wgpu::Buffer>,
     stands: Option<Stands>,
@@ -754,6 +757,9 @@ impl Waters {
         kind: Kind,
         wait: bool,
     ) -> bool {
+        let mut brought = (self.brought.lock()).unwrap_or_else(PoisonError::into_inner);
+        self.pipelines.append(&mut brought);
+        drop(brought);
         if self.drawn.is_empty() {
             return false;
         }
@@ -786,6 +792,30 @@ impl Waters {
             self.making = thread.ok().map(|thread| (kind, thread));
         }
         kind != whole
+    }
+
+    /// Makes what the next picture needs if it has the other `sampling`, and water as the last one.
+    pub(super) fn other(
+        &self,
+        (device, layouts): (&wgpu::Device, &Layouts),
+        light: wgpu::TextureFormat,
+        (sampling, lacks): Kind,
+    ) -> impl Iterator<Item = Task> {
+        let has = |wanted| self.pipelines.iter().any(|(kind, _)| *kind == wanted);
+        let kinds = BTreeSet::from([(sampling, 0), (sampling, lacks)]);
+        let used = !self.drawn.is_empty();
+        let missing: Vec<Kind> = (kinds.into_iter())
+            .filter(|kind| used && !has(*kind))
+            .collect();
+        missing.into_iter().map(move |kind| {
+            let (device, layouts) = (device.clone(), layouts.clone());
+            let brought = self.brought.clone();
+            Box::new(move || {
+                let made = WaterPipelines::new(&device, &layouts, light, kind);
+                let mut brought = brought.lock().unwrap_or_else(PoisonError::into_inner);
+                brought.push((kind, made));
+            }) as Task
+        })
     }
 
     fn pipelines(&self, kind: Kind) -> Option<&WaterPipelines> {

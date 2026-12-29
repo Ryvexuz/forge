@@ -311,21 +311,22 @@ impl Show {
             .clone()
             .flat_map(|(_, m)| m.pictures.iter().flatten());
         let names: BTreeSet<&String> = puffs.iter().copied().chain(marks).chain(worn).collect();
-        let mut pictures = BTreeMap::new();
-        for name in names {
-            let given = tried.values().find_map(|(_, pictures)| pictures.get(name));
-            if let Some(given) = given {
-                pictures.insert(name.as_str(), given.clone());
-                continue;
+        let names: Vec<_> = names.into_iter().collect();
+        let read = threads::each(names.len(), |at| {
+            let mut given = tried.values();
+            if let Some(given) = given.find_map(|(_, pictures)| pictures.get(names[at])) {
+                return Ok(given.clone());
             }
-            let file = level.textures.get(name);
-            let read = (file.ok_or_else(|| "it is not loaded".to_owned())).and_then(|file| {
-                let file = gpu::scene::PictureFile::open(file);
-                file.map_err(|error| format!("the picture {error}"))
-            });
+            let file = level.textures.get(names[at]);
+            let file = file.ok_or_else(|| "it is not loaded".to_owned())?;
+            let file = gpu::scene::PictureFile::open(file).map(Arc::new);
+            file.map_err(|error| format!("the picture {error}"))
+        });
+        let mut pictures = BTreeMap::new();
+        for (name, read) in names.into_iter().zip(read) {
             match read {
                 Ok(picture) => {
-                    pictures.insert(name.as_str(), Arc::new(picture));
+                    pictures.insert(name.as_str(), picture);
                 }
                 Err(error) => self.notes.push(format!("texture `{name}`: {error}")),
             }
@@ -402,19 +403,26 @@ impl Show {
             return Vec::new();
         }
         let mut old: Vec<_> = std::mem::take(&mut self.models).into_values().collect();
-        let mut failed = Vec::new();
-        for (name, model) in models {
+        let looks = models.clone().map(|(_, model)| {
             let kept = old.iter().position(|(has, _)| Arc::ptr_eq(has, model));
-            let look = match kept.map(|at| old.swap_remove(at)) {
-                Some((_, look)) => look,
-                None => {
-                    let look = gpu::scene::Model::from_document(&model.document);
-                    add_model(look, renderer).unwrap_or_else(|error| {
+            kept.map(|at| old.swap_remove(at).1)
+        });
+        let looks: Vec<_> = looks.collect();
+        let new = std::iter::zip(models.clone(), &looks);
+        let new = new.filter_map(|((_, model), look)| look.is_none().then_some(model));
+        let mut made = add_models(&new.collect::<Vec<_>>(), renderer).into_iter();
+        let mut failed = Vec::new();
+        for ((name, model), look) in models.zip(looks) {
+            let look = look.unwrap_or_else(|| {
+                let made = made.next().expect("there is one for each");
+                made.map_or_else(
+                    |error| {
                         failed.push((name.to_owned(), error));
                         Look::Missing
-                    })
-                }
-            };
+                    },
+                    Look::Ready,
+                )
+            });
             self.models.insert(name.to_owned(), (model.clone(), look));
         }
         for id in old.into_iter().filter_map(|(_, look)| look.id()) {
@@ -432,19 +440,25 @@ impl Show {
         renderer: &mut SceneRenderer,
     ) {
         // One that shows and is another way now would be gone for a moment.
-        for (name, model) in models.clone() {
-            if let Some((has, look @ Look::Ready(_))) = self.models.get_mut(name)
-                && !Arc::ptr_eq(has, model)
-            {
-                let new = gpu::scene::Model::from_document(&model.document);
-                let new = add_model(new, renderer).unwrap_or_else(|error| {
+        let changed = models.clone().filter(|(name, model)| {
+            let known = self.models.get(*name);
+            known.is_some_and(|(has, look)| {
+                matches!(look, Look::Ready(_)) && !Arc::ptr_eq(has, model)
+            })
+        });
+        let changed: Vec<_> = changed.collect();
+        let new: Vec<_> = changed.iter().map(|(_, model)| *model).collect();
+        for ((name, model), made) in changed.into_iter().zip(add_models(&new, renderer)) {
+            let new = made.map_or_else(
+                |error| {
                     self.notes.push(format!("model `{name}`: {error}"));
                     Look::Missing
-                });
-                *has = model.clone();
-                if let Some(old) = std::mem::replace(look, new).id() {
-                    renderer.remove_model(old);
-                }
+                },
+                Look::Ready,
+            );
+            let old = self.models.insert(name.to_owned(), (model.clone(), new));
+            if let Some(old) = old.and_then(|(_, look)| look.id()) {
+                renderer.remove_model(old);
             }
         }
         let crew = std::mem::take(&mut self.crew);
@@ -918,9 +932,8 @@ pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
         for level in project.in_all_languages(name)? {
             for model in level.models.values() {
                 until_all_are_there(Box::new(|| {
-                    let look = gpu::scene::Model::from_document(&model.document);
                     // The game says what is wrong with it when somebody plays.
-                    if let Ok(Look::Ready(id)) = add_model(look, &mut models) {
+                    for id in add_models(&[model], &mut models).into_iter().flatten() {
                         models.remove_model(id);
                     }
                     Ok(())
@@ -936,8 +949,8 @@ pub(super) fn compress_all(project: &Project) -> Result<Vec<PathBuf>, String> {
     Ok(store.wanted().0)
 }
 
-/// Where the compressed pictures of a project may be, from the environment that `var` reads.
-fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+/// Where programs of this user keep what they can make again, from the environment that `var` reads.
+fn user_cache(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let absolute = |key: &str| var(key).map(PathBuf::from).filter(|p| p.is_absolute());
     let user = if cfg!(windows) {
         absolute("LOCALAPPDATA")
@@ -946,17 +959,41 @@ fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<P
     } else {
         absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))
     };
+    Some(user?.join("broadsword-games"))
+}
+
+/// Has the graphics card's compiled shaders kept for this user, so that later starts need not wait for
+/// them. Call it before anything is drawn. Each kind of `program` has a folder of its own, because they
+/// would forget what the others need.
+pub fn keep_pipelines(program: &str) {
+    if let Some(folder) = user_cache(|key| std::env::var_os(key)) {
+        gpu::keep_pipelines_in(&folder.join("pipelines").join(program));
+    }
+}
+
+/// Where the compressed pictures of a project may be, from the environment that `var` reads.
+fn picture_folders(root: &Path, var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let own = root.join(asset_db::catalog::FOLDER).join("pictures");
-    let shared = user.map(|user| user.join("broadsword-games").join("pictures"));
+    let shared = user_cache(var).map(|user| user.join("pictures"));
     std::iter::once(own).chain(shared).collect()
 }
 
-fn add_model(
-    look: Result<gpu::scene::Model, String>,
+/// Uploads several models at once.
+fn add_models(
+    models: &[&Arc<Model>],
     renderer: &mut SceneRenderer,
-) -> Result<Look, String> {
-    let id = renderer.add_model(&look?).map_err(|e| e.to_string())?;
-    Ok(Look::Ready(id))
+) -> Vec<Result<ModelId, String>> {
+    let loader = renderer.loader();
+    let made = threads::each(models.len(), |at| {
+        let look = gpu::scene::Model::from_document(&models[at].document)?;
+        loader.load_now(&look).map_err(|e| e.to_string())
+    });
+    let taken = made.into_iter().map(|made| {
+        let id = renderer.take_model(&mut made?, &mut 0);
+        let id = id.map_err(|e| e.to_string())?;
+        id.ok_or_else(|| "the graphics card did not get all of it".to_owned())
+    });
+    taken.collect()
 }
 
 /// The moon beside this sun, while there is something of it to see.

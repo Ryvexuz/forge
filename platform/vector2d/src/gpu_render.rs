@@ -107,7 +107,7 @@ impl GpuVectorRenderer {
             bind_group_layouts: &[Some(&raster_bgl)],
             immediate_size: 0,
         });
-        let raster_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let raster_pipe = gpu::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("raster-pipe"),
             layout: Some(&raster_pl),
             module: &shader,
@@ -135,7 +135,7 @@ impl GpuVectorRenderer {
             bind_group_layouts: &[Some(&blend_bgl)],
             immediate_size: 0,
         });
-        let clear_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let clear_pipe = gpu::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("clear-pipe"),
             layout: Some(&blend_pl),
             module: &shader,
@@ -143,7 +143,7 @@ impl GpuVectorRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
-        let blend_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let blend_pipe = gpu::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("blend-pipe"),
             layout: Some(&blend_pl),
             module: &shader,
@@ -165,7 +165,7 @@ impl GpuVectorRenderer {
             bind_group_layouts: &[Some(&quantize_bgl)],
             immediate_size: 0,
         });
-        let quantize_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let quantize_pipe = gpu::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("quantize-pipe"),
             layout: Some(&quantize_pl),
             module: &shader,
@@ -187,7 +187,7 @@ impl GpuVectorRenderer {
             bind_group_layouts: &[Some(&clip_mul_bgl)],
             immediate_size: 0,
         });
-        let clip_mul_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let clip_mul_pipe = gpu::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("clip-mul-pipe"),
             layout: Some(&clip_mul_pl),
             module: &shader,

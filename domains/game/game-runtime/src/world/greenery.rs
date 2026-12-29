@@ -135,9 +135,21 @@ fn worth(pixels: f32, triangles: u32) -> f32 {
     pixels * (triangles as f32 / HEAVY).sqrt().clamp(0.2, 1.0)
 }
 
-fn simplify(model: &Model, loader: &gpu::scene::ModelLoader) -> Result<Simpler, String> {
+/// With `waits` the next picture is not drawn before they are there.
+fn simplify(
+    model: &Model,
+    loader: &gpu::scene::ModelLoader,
+    waits: bool,
+) -> Result<Simpler, String> {
     let whole = gpu::scene::Model::from_document(&model.document)?;
-    let load = |model: &gpu::scene::Model| loader.load(model).map_err(|e| e.to_string());
+    let load = |model: &gpu::scene::Model| {
+        let loaded = if waits {
+            loader.load_now(model)
+        } else {
+            loader.load(model)
+        };
+        loaded.map_err(|e| e.to_string())
+    };
     let heavy = whole.triangles() as f32 > HEAVY;
     let first = heavy.then(|| whole.lighter()).flatten();
     let next = |model: &gpu::scene::Model| {
@@ -161,7 +173,7 @@ pub(super) fn prepare(level: &LoadedLevel, loader: &gpu::scene::ModelLoader) {
     let plants = level.document.terrain.iter().flat_map(|t| &t.plants);
     let names: BTreeSet<&String> = plants.filter_map(|plant| plant.model.as_ref()).collect();
     for model in names.into_iter().filter_map(|name| level.models.get(name)) {
-        let _ = simplify(model, loader);
+        let _ = simplify(model, loader, true);
     }
 }
 
@@ -261,31 +273,43 @@ impl Kind {
         gap(cell[0], eye[0]).hypot(gap(cell[1], eye[1]))
     }
 
-    /// Follows the model that the renderer has. Returns whether something is still on its way.
-    fn follow_model(
+    /// Has the forms made of the model that the renderer has now, beside the game.
+    fn ask(
         &mut self,
         model: Option<(&Arc<Model>, Option<ModelId>)>,
         crew: &Crew,
         renderer: &mut SceneRenderer,
-        budget: &mut u64,
         waits: bool,
-    ) -> Result<bool, String> {
+    ) {
         if matches!(self.form, Form::Blades) {
-            return Ok(false);
+            return;
         }
-        let Some((model, Some(id))) = model else {
+        let Some((model, Some(_))) = model else {
             // It comes later, or cannot be drawn, which others say.
             if self.model.take().is_some() {
                 self.remove(renderer);
             }
-            return Ok(false);
+            return;
         };
         if !(self.model.as_ref()).is_some_and(|known| Arc::ptr_eq(known, model)) {
             self.remove(renderer);
             self.model = Some(model.clone());
             let (model, loader) = (model.clone(), renderer.loader());
-            self.form = Form::Coming(crew.run(move || simplify(&model, &loader)));
+            self.form = Form::Coming(crew.run(move || simplify(&model, &loader, waits)));
         }
+    }
+
+    /// Takes what is there of the forms of model `id`. Returns whether something is still on its way.
+    fn follow_model(
+        &mut self,
+        id: Option<ModelId>,
+        renderer: &mut SceneRenderer,
+        budget: &mut u64,
+        waits: bool,
+    ) -> Result<bool, String> {
+        let Some(id) = id.filter(|_| !matches!(self.form, Form::Blades)) else {
+            return Ok(false);
+        };
         let form = std::mem::replace(&mut self.form, Form::Broken);
         self.form = match form {
             Form::Coming(task) if waits => landing(task.wait()??, id),
@@ -459,9 +483,14 @@ impl Greenery {
         // The first picture has all of it.
         let begins = std::mem::take(&mut self.begins);
         let mut goes_on = false;
+        let mut ids = Vec::with_capacity(self.kinds.len());
         for kind in &mut self.kinds {
             let known = kind.plant.model.as_ref().and_then(|name| model(name));
-            let done = kind.follow_model(known, &self.crew, renderer, budget, begins);
+            kind.ask(known, &self.crew, renderer, begins);
+            ids.push(known.and_then(|(_, id)| id));
+        }
+        for (kind, id) in self.kinds.iter_mut().zip(ids) {
+            let done = kind.follow_model(id, renderer, budget, begins);
             goes_on |= done.unwrap_or_else(|error| {
                 notes.push(format!("plant `{}`: {error}", kind.plant.name));
                 kind.form = Form::Broken;

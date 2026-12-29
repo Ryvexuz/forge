@@ -59,14 +59,14 @@ fn adds_up(samples: u32) -> (&'static str, f64) {
 /// Something for each [`Sampling`], made when it is first needed.
 pub(super) struct Each<T> {
     now: Sampling,
-    made: [Option<T>; 2],
+    made: [Arc<OnceLock<T>>; 2],
 }
 
 impl<T> Default for Each<T> {
     fn default() -> Self {
         Self {
             now: Sampling::default(),
-            made: [None, None],
+            made: Default::default(),
         }
     }
 }
@@ -82,18 +82,42 @@ impl<T> Each<T> {
     }
 
     pub(super) fn get(&self) -> Option<&T> {
-        self.made[self.now as usize].as_ref()
+        self.made[self.now as usize].get()
     }
 
     /// Makes the present one if that has not happened yet.
-    pub(super) fn need(&mut self, make: impl FnOnce(Sampling) -> T) -> &T {
-        let now = self.now;
-        self.made[now as usize].get_or_insert_with(|| make(now))
+    pub(super) fn need(&self, make: impl FnOnce(Sampling) -> T) -> &T {
+        let slot = &self.made[self.now as usize];
+        if let Some(made) = slot.get() {
+            return made;
+        }
+        // Not while the slot is locked, because several threads may take part.
+        let made = make(self.now);
+        slot.get_or_init(|| made)
     }
 
     /// Whether there is one for either.
     pub(super) fn is_used(&self) -> bool {
-        self.made.iter().any(Option::is_some)
+        self.made.iter().any(|slot| slot.get().is_some())
+    }
+
+    /// Makes the one for `sampling` before anybody switches to it, if it is missing.
+    pub(super) fn job(
+        &self,
+        sampling: Sampling,
+        make: impl FnOnce(Sampling) -> T + Send + 'static,
+    ) -> Option<Task>
+    where
+        T: Send + Sync + 'static,
+    {
+        let slot = &self.made[sampling as usize];
+        slot.get().is_none().then(|| {
+            let slot = slot.clone();
+            Box::new(move || {
+                // Somebody may have been faster.
+                let _ = slot.set(make(sampling));
+            }) as Task
+        })
     }
 }
 
@@ -435,45 +459,61 @@ impl Recipe<'_> {
         } else {
             &targets[..]
         };
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(self.label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: self.module,
-                entry_point: Some(self.vertex),
-                compilation_options: options(),
-                buffers: &buffers,
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: if self.strip {
-                    wgpu::PrimitiveTopology::TriangleStrip
-                } else {
-                    wgpu::PrimitiveTopology::TriangleList
+        crate::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(self.label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: self.module,
+                    entry_point: Some(self.vertex),
+                    compilation_options: options(),
+                    buffers: &buffers,
                 },
-                cull_mode: self.cull,
-                polygon_mode: if self.wire {
-                    wgpu::PolygonMode::Line
-                } else {
-                    wgpu::PolygonMode::Fill
+                primitive: wgpu::PrimitiveState {
+                    topology: if self.strip {
+                        wgpu::PrimitiveTopology::TriangleStrip
+                    } else {
+                        wgpu::PrimitiveTopology::TriangleList
+                    },
+                    cull_mode: self.cull,
+                    polygon_mode: if self.wire {
+                        wgpu::PolygonMode::Line
+                    } else {
+                        wgpu::PolygonMode::Fill
+                    },
+                    front_face: self.front,
+                    ..Default::default()
                 },
-                front_face: self.front,
-                ..Default::default()
+                depth_stencil: self.depth.clone(),
+                multisample: wgpu::MultisampleState {
+                    count: self.samples,
+                    ..Default::default()
+                },
+                fragment: self.fragment.map(|entry| wgpu::FragmentState {
+                    module: self.module,
+                    entry_point: Some(entry),
+                    compilation_options: options(),
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
             },
-            depth_stencil: self.depth.clone(),
-            multisample: wgpu::MultisampleState {
-                count: self.samples,
-                ..Default::default()
-            },
-            fragment: self.fragment.map(|entry| wgpu::FragmentState {
-                module: self.module,
-                entry_point: Some(entry),
-                compilation_options: options(),
-                targets,
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        )
     }
+}
+
+/// Makes all of these, on several threads.
+fn build_each(device: &wgpu::Device, recipes: &[Recipe]) -> Vec<wgpu::RenderPipeline> {
+    threads::each(recipes.len(), |i| recipes[i].build(device))
+}
+
+fn build_all<const N: usize>(
+    device: &wgpu::Device,
+    recipes: &[Recipe; N],
+) -> [wgpu::RenderPipeline; N] {
+    let made = build_each(device, recipes);
+    made.try_into().expect("there is one for each")
 }
 
 pub(super) struct Pipelines {
@@ -489,11 +529,11 @@ pub(super) struct Pipelines {
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
     pub mesh: Fitted,
-    pub glass: wgpu::RenderPipeline,
+    pub glass: Rare,
     /// The shape of meshes for an outline, and what is seen of it.
     pub shape: [wgpu::RenderPipeline; 2],
     /// Edges of meshes, where the graphics card can draw them.
-    pub wire: Option<wgpu::RenderPipeline>,
+    pub wire: Option<Rare>,
     pub blades: [wgpu::RenderPipeline; ROWS.len()],
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
@@ -1061,6 +1101,22 @@ const SAMPLED: [&str; 10] = [
     "resolve",
 ];
 
+/// Tells one version of all shaders here from another.
+pub(crate) fn sum_of_shaders() -> picture_blocks::Sum {
+    let texts = SHADERS.iter().map(|(_, text)| text.as_bytes());
+    picture_blocks::Sum::of_all(&texts.collect::<Vec<_>>())
+}
+
+/// Several of [`module`], on as many threads.
+fn modules<const N: usize>(
+    device: &wgpu::Device,
+    sampling: Sampling,
+    names: [&str; N],
+) -> [wgpu::ShaderModule; N] {
+    let made = threads::each(N, |i| module(device, sampling, names[i]));
+    made.try_into().expect("there is one for each")
+}
+
 /// A module of ours, without the counters that would end a loop which has no end: they cost time in every loop. Text that a game brings along goes through `create_shader_module`.
 pub(super) fn trusted(
     device: &wgpu::Device,
@@ -1176,86 +1232,168 @@ pub(super) type Task = Box<dyn FnOnce() + Send>;
 
 type Make = dyn Fn(u32) -> wgpu::RenderPipeline + Send + Sync;
 
+/// When somebody needs what a [`Task`] makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum When {
+    /// The next picture has nothing to draw with.
+    Now,
+    /// The pictures until then take longer.
+    Soon,
+    /// Perhaps never.
+    Later,
+}
+
+/// Makes what a recipe says at any time, with these values of switches.
+fn kept(
+    recipe: &Recipe,
+    device: &wgpu::Device,
+) -> impl Fn(&[(&str, f64)]) -> wgpu::RenderPipeline + Send + Sync + use<> {
+    let (device, module) = (device.clone(), recipe.module.clone());
+    let layouts: Vec<_> = recipe.layouts.iter().copied().cloned().collect();
+    let buffers: Vec<_> = (recipe.buffers.iter())
+        .map(|b| (b.array_stride, b.step_mode, b.attributes.to_vec()))
+        .collect();
+    let [label, vertex] = [recipe.label, recipe.vertex].map(str::to_owned);
+    let fragment = recipe.fragment.map(str::to_owned);
+    let depth = recipe.depth.clone();
+    let (strip, format, blend, samples) =
+        (recipe.strip, recipe.format, recipe.blend, recipe.samples);
+    let (cull, front, wire) = (recipe.cull, recipe.front, recipe.wire);
+    move |switches| {
+        let layouts: Vec<_> = layouts.iter().collect();
+        let buffers: Vec<_> = (buffers.iter())
+            .map(
+                |(array_stride, step_mode, attributes)| wgpu::VertexBufferLayout {
+                    array_stride: *array_stride,
+                    step_mode: *step_mode,
+                    attributes,
+                },
+            )
+            .collect();
+        Recipe {
+            label: &label,
+            layouts: &layouts,
+            module: &module,
+            vertex: &vertex,
+            fragment: fragment.as_deref(),
+            buffers: &buffers,
+            strip,
+            format,
+            blend,
+            depth: depth.clone(),
+            samples,
+            cull,
+            front,
+            switches,
+            wire,
+        }
+        .build(&device)
+    }
+}
+
+/// A pipeline that few pictures need. The first of them has it made.
+pub(super) struct Rare {
+    made: Arc<OnceLock<wgpu::RenderPipeline>>,
+    make: Arc<dyn Fn() -> wgpu::RenderPipeline + Send + Sync>,
+}
+
+impl Rare {
+    fn new(recipe: &Recipe, device: &wgpu::Device) -> Self {
+        let make = kept(recipe, device);
+        Self {
+            made: Arc::default(),
+            make: Arc::new(move || make(&[])),
+        }
+    }
+
+    /// Nothing before [`Self::job`] is done.
+    pub(super) fn get(&self) -> Option<&wgpu::RenderPipeline> {
+        self.made.get()
+    }
+
+    /// Makes it, if nobody has.
+    pub(super) fn job(&self) -> Option<(When, Task)> {
+        let missing = self.made.get().is_none();
+        missing.then(|| {
+            let (made, make) = (self.made.clone(), self.make.clone());
+            let task = move || {
+                made.get_or_init(|| make());
+            };
+            (When::Now, Box::new(task) as Task)
+        })
+    }
+}
+
 /// Draws a kind of surface that the depth pass has. There is a pipeline that can do everything, and ones
-/// that have only what a picture needs.
+/// that have only what a picture needs. All of them are made by [`Self::jobs`].
 pub(super) struct Fitted {
-    general: wgpu::RenderPipeline,
+    /// The general one is that without nothing.
     made: Arc<Mutex<BTreeMap<u32, wgpu::RenderPipeline>>>,
     make: Arc<Make>,
 }
 
 impl Fitted {
     fn new(recipe: &Recipe, device: &wgpu::Device) -> Self {
-        let (device, module) = (device.clone(), recipe.module.clone());
-        let layouts: Vec<_> = recipe.layouts.iter().copied().cloned().collect();
-        let buffers: Vec<_> = (recipe.buffers.iter())
-            .map(|b| (b.array_stride, b.step_mode, b.attributes.to_vec()))
-            .collect();
-        let [label, vertex] = [recipe.label, recipe.vertex].map(str::to_owned);
-        let fragment = recipe.fragment.map(str::to_owned);
-        let depth = recipe.depth.clone();
-        let (strip, format, blend, samples) =
-            (recipe.strip, recipe.format, recipe.blend, recipe.samples);
-        let (cull, front) = (recipe.cull, recipe.front);
-        let make = move |without: u32| {
-            let layouts: Vec<_> = layouts.iter().collect();
-            let buffers: Vec<_> = (buffers.iter())
-                .map(
-                    |(array_stride, step_mode, attributes)| wgpu::VertexBufferLayout {
-                        array_stride: *array_stride,
-                        step_mode: *step_mode,
-                        attributes,
-                    },
-                )
-                .collect();
-            Recipe {
-                label: &label,
-                layouts: &layouts,
-                module: &module,
-                vertex: &vertex,
-                fragment: fragment.as_deref(),
-                buffers: &buffers,
-                strip,
-                format,
-                blend,
-                depth: depth.clone(),
-                samples,
-                cull,
-                front,
-                switches: &[
-                    ("without", f64::from(without | without::UNSEEN)),
-                    adds_up(samples),
-                ],
-                wire: false,
-            }
-            .build(&device)
-        };
+        let make = kept(recipe, device);
+        let switch = |without| ("without", f64::from(without | without::UNSEEN));
+        let adds_up = adds_up(recipe.samples);
         Self {
-            general: make(0),
             made: Arc::default(),
-            make: Arc::new(make),
+            make: Arc::new(move |without| make(&[switch(without), adds_up])),
         }
     }
 
-    /// The one that lacks what `without` names, or the general one while that is being made. They draw the same.
-    pub(super) fn get(&self, without: u32) -> wgpu::RenderPipeline {
-        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        made.get(&without).unwrap_or(&self.general).clone()
+    /// The one that lacks what `without` names, or while that is being made, the one that lacks most of it
+    /// and nothing else. They draw the same.
+    pub(super) fn get(&self, without: u32) -> Option<wgpu::RenderPipeline> {
+        let made = self.made();
+        (made.iter())
+            .filter(|(lacks, _)| *lacks & !without == 0)
+            .max_by_key(|(lacks, _)| lacks.count_ones())
+            .map(|(_, pipeline)| pipeline.clone())
     }
 
-    /// Makes that one, if it is missing.
-    pub(super) fn job(&self, without: u32) -> Option<Task> {
-        let made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        if made.contains_key(&without) {
-            return None;
-        }
-        let (made, make) = (self.made.clone(), self.make.clone());
-        Some(Box::new(move || {
-            let pipeline = make(without);
-            let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
-            made.insert(without, pipeline);
-        }))
+    /// Makes that one, and the general one for when pictures change, as far as they are missing.
+    pub(super) fn jobs(&self, without: u32) -> impl Iterator<Item = (When, Task)> {
+        let made = self.made();
+        let [own, general] = [without, 0].map(|which| !made.contains_key(&which));
+        drop(made);
+        let when = match self.get(without) {
+            Some(_) => When::Soon,
+            None => When::Now,
+        };
+        let jobs = [
+            own.then_some((when, without)),
+            (general && without != 0).then_some((When::Later, 0)),
+        ];
+        jobs.into_iter().flatten().map(|(when, which)| {
+            let (made, make) = (self.made.clone(), self.make.clone());
+            let task = move || {
+                let pipeline = make(which);
+                let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
+                made.insert(which, pipeline);
+            };
+            (when, Box::new(task) as Task)
+        })
     }
+
+    /// Whether any picture had such surfaces.
+    pub(super) fn is_used(&self) -> bool {
+        !self.made().is_empty()
+    }
+
+    fn made(&self) -> MutexGuard<'_, BTreeMap<u32, wgpu::RenderPipeline>> {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Makes at the same time what is asked for.
+pub(super) fn do_all(jobs: impl Iterator<Item = (When, Task)>) {
+    threads::scope(|scope| {
+        for (_, job) in jobs {
+            scope.spawn(job);
+        }
+    });
 }
 
 fn wires(device: &wgpu::Device) -> bool {
@@ -1292,6 +1430,19 @@ impl Pipelines {
         target: wgpu::TextureFormat,
         sampling: Sampling,
     ) -> Self {
+        let names = [
+            "scene",
+            "shadow",
+            "distance",
+            "nearest",
+            "occlusion",
+            "blur",
+            "resolve",
+            "bloom",
+            "glare",
+            "present",
+            "sun kept",
+        ];
         let [
             scene,
             shadow,
@@ -1304,20 +1455,7 @@ impl Pipelines {
             glare,
             present,
             kept,
-        ] = [
-            "scene",
-            "shadow",
-            "distance",
-            "nearest",
-            "occlusion",
-            "blur",
-            "resolve",
-            "bloom",
-            "glare",
-            "present",
-            "sun kept",
-        ]
-        .map(|name| module(device, sampling, name));
+        ] = modules(device, sampling, names);
 
         use wgpu::VertexStepMode::{Instance, Vertex};
         const fn stride<T>() -> u64 {
@@ -1366,62 +1504,12 @@ impl Pipelines {
             switches: &[],
             wire: false,
         };
-        let with = |label: &str,
-                    layout: &wgpu::BindGroupLayout,
-                    module: &wgpu::ShaderModule,
-                    fragment: &str,
-                    (format, blend): (wgpu::TextureFormat, Option<wgpu::BlendState>),
-                    switches: &[(&str, f64)]| {
-            Recipe {
-                label,
-                layouts: &[layout],
-                module,
-                vertex: "vs_full",
-                fragment: Some(fragment),
-                buffers: &[],
-                strip: false,
-                format,
-                blend,
-                depth: None,
-                samples: 1,
-                cull: None,
-                front: wgpu::FrontFace::Ccw,
-                switches,
-                wire: false,
-            }
-            .build(device)
-        };
-        let full = |label: &str,
-                    layout: &wgpu::BindGroupLayout,
-                    module: &wgpu::ShaderModule,
-                    fragment: &str,
-                    format: wgpu::TextureFormat,
-                    blend: Option<wgpu::BlendState>| {
-            with(label, layout, module, fragment, (format, blend), &[])
-        };
-        let adding = || {
-            let [moved, past, upscale] =
-                ["moved", "past", "upscale"].map(|name| module(device, sampling, name));
-            Adding {
-                blades: ROWS.map(|rows| {
-                    Recipe {
-                        label: "way of grass",
-                        layouts: &[&layouts.globals],
-                        module: &moved,
-                        vertex: "vs_blade",
-                        fragment: Some("fs_moved"),
-                        buffers: &blades,
-                        strip: true,
-                        format: WAY,
-                        depth: depth(false, wgpu::CompareFunction::Equal),
-                        switches: &[("blade_rows", f64::from(rows))],
-                        ..mesh.clone()
-                    }
-                    .build(device)
-                }),
-                past: full("past", &layouts.past, &past, "fs_past", WAY, None),
-                upscale: super::temporal::upscaling(device, &layouts.upscale, &upscale, light),
-            }
+        let full = Recipe {
+            vertex: "vs_full",
+            buffers: &[],
+            depth: None,
+            samples: 1,
+            ..mesh.clone()
         };
         let one = sampling == Sampling::One;
         let filled =
@@ -1429,33 +1517,120 @@ impl Pipelines {
                 format: SHADOW,
                 ..state
             });
-        Self {
-            adding: one.then(adding),
-            keep: Recipe {
-                label: "kept shadows",
-                layouts: &[&layouts.kept],
-                module: &kept,
-                vertex: "vs_full",
-                fragment: Some("fs_keep"),
-                buffers: &[],
-                depth: filled.clone(),
-                samples: 1,
+        let switches = ROWS.map(|rows| [("blade_rows", f64::from(rows))]);
+        let (globals, marked) = ([&layouts.globals], [shape_layout(layouts, sampling)]);
+        let adding = || {
+            let [moved, past, upscale] = modules(device, sampling, ["moved", "past", "upscale"]);
+            let blade = |i: usize| Recipe {
+                label: "way of grass",
+                layouts: &globals,
+                module: &moved,
+                vertex: "vs_blade",
+                fragment: Some("fs_moved"),
+                buffers: &blades,
+                strip: true,
+                format: WAY,
+                depth: depth(false, wgpu::CompareFunction::Equal),
+                switches: &switches[i],
                 ..mesh.clone()
+            };
+            let past = Recipe {
+                label: "past",
+                layouts: &[&layouts.past],
+                module: &past,
+                fragment: Some("fs_past"),
+                format: WAY,
+                ..full.clone()
+            };
+            let pool = threads::Pool::shared();
+            let (blades, (past, upscale)) = pool.join(
+                || build_all(device, &std::array::from_fn::<_, { ROWS.len() }, _>(blade)),
+                || {
+                    pool.join(
+                        || past.build(device),
+                        || super::temporal::upscaling(device, &layouts.upscale, &upscale, light),
+                    )
+                },
+            );
+            Adding {
+                blades,
+                past,
+                upscale,
             }
-            .build(device),
-            wipe: Recipe {
+        };
+        let adds_up = [adds_up(sampling.count())];
+        let blade = |i: usize| Recipe {
+            label: "grass",
+            vertex: if ROWS[i] > 4 {
+                "vs_blade"
+            } else {
+                "vs_blade_small"
+            },
+            fragment: Some(if ROWS[i] > 4 {
+                "fs_blade"
+            } else {
+                "fs_blade_small"
+            }),
+            buffers: &blades,
+            strip: true,
+            depth: depth(true, wgpu::CompareFunction::Greater),
+            switches: &switches[i],
+            ..mesh.clone()
+        };
+        let shape = |stage| Recipe {
+            label: "mesh shape",
+            layouts: &marked,
+            vertex: "vs_depth",
+            fragment: Some(if stage == Stage::MarkAll {
+                "fs_mark_all"
+            } else {
+                "fs_mark_seen"
+            }),
+            format: MASK,
+            blend: mark_blend(stage),
+            depth: mark_depth(stage).filter(|_| !one),
+            samples: SAMPLES,
+            ..mesh.clone()
+        };
+        let compute = || {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nearest"),
+                bind_group_layouts: &[Some(&layouts.nearest)],
+                immediate_size: 0,
+            });
+            crate::compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("nearest"),
+                    layout: Some(&layout),
+                    module: &nearest,
+                    entry_point: Some("cs_nearest"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
+        };
+        let recipes = [
+            Recipe {
                 label: "shadow wipe",
                 layouts: &[&layouts.caster],
                 module: &shadow,
                 vertex: "vs_wipe",
                 fragment: None,
                 buffers: &[],
-                depth: filled,
+                depth: filled.clone(),
                 samples: 1,
                 ..mesh.clone()
-            }
-            .build(device),
-            shadow: Recipe {
+            },
+            Recipe {
+                label: "kept shadows",
+                layouts: &[&layouts.kept],
+                module: &kept,
+                fragment: Some("fs_keep"),
+                depth: filled,
+                ..full.clone()
+            },
+            Recipe {
                 label: "shadow",
                 layouts: &[&layouts.caster],
                 module: &shadow,
@@ -1465,64 +1640,43 @@ impl Pipelines {
                 depth: shadow_state(),
                 samples: 1,
                 ..mesh.clone()
-            }
-            .build(device),
-            depth: Recipe {
+            },
+            Recipe {
                 label: "depth",
                 layouts: &[&layouts.globals],
                 vertex: "vs_depth",
                 fragment: None,
                 depth: depth(true, wgpu::CompareFunction::Greater),
                 ..mesh.clone()
-            }
-            .build(device),
-            wire: wires(device).then(|| mesh.clone().wire().build(device)),
-            shape: [Stage::MarkAll, Stage::MarkSeen].map(|stage| {
-                Recipe {
-                    label: "mesh shape",
-                    layouts: &[shape_layout(layouts, sampling)],
-                    vertex: "vs_depth",
-                    fragment: Some(if stage == Stage::MarkAll {
-                        "fs_mark_all"
-                    } else {
-                        "fs_mark_seen"
-                    }),
-                    format: MASK,
-                    blend: mark_blend(stage),
-                    depth: mark_depth(stage).filter(|_| !one),
-                    samples: SAMPLES,
-                    ..mesh.clone()
-                }
-                .build(device)
-            }),
-            glass: Recipe {
-                label: "blended meshes",
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                ..mesh.clone()
-            }
-            .build(device),
-            blades: ROWS.map(|rows| {
-                Recipe {
-                    label: "grass",
-                    vertex: if rows > 4 {
-                        "vs_blade"
-                    } else {
-                        "vs_blade_small"
-                    },
-                    fragment: Some(if rows > 4 {
-                        "fs_blade"
-                    } else {
-                        "fs_blade_small"
-                    }),
-                    buffers: &blades,
-                    strip: true,
-                    depth: depth(true, wgpu::CompareFunction::Greater),
-                    switches: &[("blade_rows", f64::from(rows))],
-                    ..mesh.clone()
-                }
-                .build(device)
-            }),
-            sprite: Recipe {
+            },
+            Recipe {
+                label: "distance",
+                layouts: &[&layouts.distance[sampling as usize]],
+                module: &distance,
+                fragment: Some("fs_distance"),
+                format: DISTANCE,
+                ..full.clone()
+            },
+            Recipe {
+                label: "occlusion",
+                layouts: &[&layouts.occlusion],
+                module: &occlusion,
+                fragment: Some("fs_occlusion"),
+                format: OCCLUSION,
+                switches: &adds_up,
+                ..full.clone()
+            },
+            Recipe {
+                label: "occlusion blur",
+                layouts: &[&layouts.blur],
+                module: &blur,
+                fragment: Some("fs_blur"),
+                format: OCCLUSION,
+                ..full.clone()
+            },
+            shape(Stage::MarkAll),
+            shape(Stage::MarkSeen),
+            Recipe {
                 label: "sprites",
                 vertex: "vs_sprite",
                 fragment: Some("fs_sprite"),
@@ -1531,96 +1685,112 @@ impl Pipelines {
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 depth: depth(false, wgpu::CompareFunction::Greater),
                 ..mesh.clone()
-            }
-            .build(device),
-            sky: Recipe {
+            },
+            Recipe {
                 label: "sky",
                 vertex: "vs_sky",
                 fragment: Some("fs_sky"),
                 buffers: &[],
                 ..mesh.clone()
-            }
-            .build(device),
-            mesh: Fitted::new(&mesh, device),
-            distance: full(
-                "distance",
-                &layouts.distance[sampling as usize],
-                &distance,
-                "fs_distance",
-                DISTANCE,
-                None,
-            ),
-            nearest: {
-                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("nearest"),
-                    bind_group_layouts: &[Some(&layouts.nearest)],
-                    immediate_size: 0,
-                });
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("nearest"),
-                    layout: Some(&layout),
-                    module: &nearest,
-                    entry_point: Some("cs_nearest"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
             },
-            occlusion: with(
-                "occlusion",
-                &layouts.occlusion,
-                &occlusion,
-                "fs_occlusion",
-                (OCCLUSION, None),
-                &[adds_up(sampling.count())],
-            ),
-            blur: full(
-                "occlusion blur",
-                &layouts.blur,
-                &blur,
-                "fs_blur",
-                OCCLUSION,
-                None,
-            ),
-            resolve: full(
-                "resolve",
-                &layouts.resolve[sampling as usize],
-                &resolve,
-                "fs_resolve",
-                light,
-                None,
-            ),
-            bright: full(
-                "bloom bright",
-                &layouts.glare,
-                &glare,
-                "fs_glare",
-                light,
-                None,
-            ),
-            shrink: full(
-                "bloom shrink",
-                &layouts.bloom,
-                &bloom,
-                "fs_shrink",
-                light,
-                None,
-            ),
-            grow: full(
-                "bloom grow",
-                &layouts.bloom,
-                &bloom,
-                "fs_grow",
-                light,
-                Some(SHARED),
-            ),
-            present: full(
-                "present",
-                &layouts.present,
-                &present,
-                "fs_present",
-                target,
-                None,
-            ),
+            Recipe {
+                label: "resolve",
+                layouts: &[&layouts.resolve[sampling as usize]],
+                module: &resolve,
+                fragment: Some("fs_resolve"),
+                ..full.clone()
+            },
+            Recipe {
+                label: "bloom bright",
+                layouts: &[&layouts.glare],
+                module: &glare,
+                fragment: Some("fs_glare"),
+                ..full.clone()
+            },
+            Recipe {
+                label: "bloom shrink",
+                layouts: &[&layouts.bloom],
+                module: &bloom,
+                fragment: Some("fs_shrink"),
+                ..full.clone()
+            },
+            Recipe {
+                label: "bloom grow",
+                layouts: &[&layouts.bloom],
+                module: &bloom,
+                fragment: Some("fs_grow"),
+                blend: Some(SHARED),
+                ..full.clone()
+            },
+            Recipe {
+                label: "present",
+                layouts: &[&layouts.present],
+                module: &present,
+                fragment: Some("fs_present"),
+                format: target,
+                ..full.clone()
+            },
+        ];
+        let pool = threads::Pool::shared();
+        let ((made, blades), (adding, nearest)) = pool.join(
+            || {
+                pool.join(
+                    || build_all(device, &recipes),
+                    || build_all(device, &std::array::from_fn::<_, { ROWS.len() }, _>(blade)),
+                )
+            },
+            || pool.join(|| one.then(adding), compute),
+        );
+        let glass = Rare::new(
+            &Recipe {
+                label: "blended meshes",
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                ..mesh.clone()
+            },
+            device,
+        );
+        let wire = wires(device).then(|| Rare::new(&mesh.clone().wire(), device));
+        let mesh = Fitted::new(&mesh, device);
+        let [
+            wipe,
+            keep,
+            shadow,
+            depth,
+            distance,
+            occlusion,
+            blur,
+            all,
+            seen,
+            sprite,
+            sky,
+            resolve,
+            bright,
+            shrink,
+            grow,
+            present,
+        ] = made;
+        Self {
+            wipe,
+            keep,
+            shadow,
+            depth,
+            distance,
+            nearest,
+            occlusion,
+            blur,
+            mesh,
+            glass,
+            shape: [all, seen],
+            wire,
+            blades,
+            sprite,
+            sky,
+            resolve,
+            bright,
+            shrink,
+            grow,
+            present,
+            adding,
         }
     }
 }
@@ -1738,17 +1908,33 @@ pub(super) mod without {
     pub const GLANCES: u32 = 256;
 }
 
+impl ModelKey {
+    /// The key of the pipeline that draws this whatever the picture does without.
+    pub(super) const fn general(self) -> Self {
+        Self { without: 0, ..self }
+    }
+}
+
 impl ModelPipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
         light: wgpu::TextureFormat,
     ) -> Self {
+        let of = [
+            (Sampling::Four, "model"),
+            (Sampling::Four, "cutout"),
+            (Sampling::One, "cutout"),
+            (Sampling::One, "moved"),
+            (Sampling::Four, "bloom"),
+        ];
+        let made = threads::each(of.len(), |i| module(device, of[i].0, of[i].1));
+        let [model, four, one, moved, bloom] = made.try_into().expect("there is one for each");
         let mut out = Self {
-            model: module(device, Sampling::Four, "model"),
-            cutout: [Sampling::Four, Sampling::One].map(|s| module(device, s, "cutout")),
-            moved: module(device, Sampling::One, "moved"),
-            bloom: module(device, Sampling::Four, "bloom"),
+            model,
+            cutout: [four, one],
+            moved,
+            bloom,
             light,
             made: Arc::default(),
             graphs: Arc::default(),
@@ -1762,15 +1948,18 @@ impl ModelPipelines {
                 ..Default::default()
             }),
         };
-        for format in [
+        let formats = [
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             wgpu::TextureFormat::Rg16Float,
             light,
-        ] {
-            let pipeline = Recipe {
+        ];
+        let read = [&layouts.bloom];
+        let halve = build_all(
+            device,
+            &formats.map(|format| Recipe {
                 label: "halve",
-                layouts: &[&layouts.bloom],
+                layouts: &read,
                 module: &out.bloom,
                 vertex: "vs_full",
                 fragment: Some("fs_halve"),
@@ -1784,10 +1973,9 @@ impl ModelPipelines {
                 front: wgpu::FrontFace::Ccw,
                 switches: &[],
                 wire: false,
-            }
-            .build(device);
-            out.halve.push((format, pipeline));
-        }
+            }),
+        );
+        out.halve = std::iter::zip(formats, halve).collect();
         out
     }
 
@@ -1804,6 +1992,21 @@ impl ModelPipelines {
             self.need(device, layouts, Stage::Depth, key);
             self.need(device, layouts, Stage::Shadow, key);
         }
+    }
+
+    /// Whether all is there that [`Self::prepare`] makes.
+    pub(super) fn is_prepared(&self, key: ModelKey) -> bool {
+        let made = self.made();
+        let there = |stage, key| made.contains_key(&self.name(stage, key));
+        let hides = key.features & (BLENDED | THROUGH) == 0;
+        there(Stage::Scene, key)
+            && there(Stage::Scene, self.fitted(key))
+            && (!hides || (there(Stage::Depth, key) && there(Stage::Shadow, key)))
+    }
+
+    /// What the last picture did without.
+    pub(super) fn without(&self) -> u32 {
+        self.without.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_without(&self, without: u32) {
@@ -1824,11 +2027,31 @@ impl ModelPipelines {
 
     /// Names a pipeline by what makes a difference to it.
     fn name(&self, stage: Stage, key: ModelKey) -> Made {
+        Self::named(self.sampling(), stage, key)
+    }
+
+    fn named(sampling: Sampling, stage: Stage, key: ModelKey) -> Made {
         let sampling = match stage {
             Stage::Shadow | Stage::Glance => Sampling::Four,
-            _ => self.sampling(),
+            _ => sampling,
         };
         (stage, sampling, Self::relevant(stage, key))
+    }
+
+    /// Those that pictures with `sampling` need to go on with what the others have drawn, as far as they
+    /// are missing. For [`Self::make`].
+    pub(super) fn others(&self, sampling: Sampling) -> BTreeSet<Made> {
+        let made = self.made();
+        // Wire frames never add up, and only pictures that do ask where something was.
+        let shared = |name: &&Made| !matches!(name.0, Stage::Wire | Stage::Moved);
+        let used = made.keys().filter(shared);
+        let alike = used.flat_map(|&(stage, _, key)| {
+            let moved = stage == Stage::Depth && sampling == Sampling::One;
+            let moved = moved.then_some(Stage::Moved);
+            let stages = std::iter::once(stage).chain(moved);
+            stages.map(move |stage| Self::named(sampling, stage, key))
+        });
+        alike.filter(|name| !made.contains_key(name)).collect()
     }
 
     /// The key of the pipeline that has only what the picture needs.
@@ -1840,9 +2063,12 @@ impl ModelPipelines {
         ModelKey { without, ..key }
     }
 
-    /// Those of `keys` that have no fitted pipeline to draw the scene with yet, each once.
-    pub(super) fn missing(&self, keys: impl Iterator<Item = ModelKey>) -> Vec<ModelKey> {
-        let sampling = self.sampling();
+    /// Those of `keys` that have no pipeline for this stage yet, each once.
+    pub(super) fn unmade(
+        &self,
+        stage: Stage,
+        keys: impl Iterator<Item = ModelKey>,
+    ) -> Vec<(Stage, ModelKey)> {
         let made = self.made();
         let (mut last, mut out) = (None, Vec::new());
         for key in keys {
@@ -1850,9 +2076,10 @@ impl ModelPipelines {
             if last.replace(key) == Some(key) {
                 continue;
             }
-            let fitted = Self::relevant(Stage::Scene, self.fitted(key));
-            if !made.contains_key(&(Stage::Scene, sampling, fitted)) && !out.contains(&fitted) {
-                out.push(fitted);
+            let name = self.name(stage, key);
+            let new = (stage, name.2);
+            if !made.contains_key(&name) && !out.contains(&new) {
+                out.push(new);
             }
         }
         out
@@ -1918,6 +2145,26 @@ impl ModelPipelines {
         self.made().get(&self.name(stage, key)).cloned()
     }
 
+    /// The same, or while that is missing, the one that leaves out most of what `key` does and nothing
+    /// else. It draws the same, only slower.
+    pub(super) fn like(&self, stage: Stage, key: ModelKey) -> Option<wgpu::RenderPipeline> {
+        if let Some(own) = self.get(stage, key) {
+            return Some(own);
+        }
+        let (stage, sampling, key) = self.name(stage, key);
+        let alike = |(other, with, has): &Made| {
+            let same = ModelKey {
+                without: key.without,
+                ..*has
+            };
+            (*other, *with, same) == (stage, sampling, key) && has.without & !key.without == 0
+        };
+        (self.made().iter())
+            .filter(|(name, _)| alike(name))
+            .max_by_key(|((.., has), _)| has.without.count_ones())
+            .map(|(_, pipeline)| pipeline.clone())
+    }
+
     fn made(&self) -> MutexGuard<'_, BTreeMap<Made, wgpu::RenderPipeline>> {
         self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1929,11 +2176,14 @@ impl ModelPipelines {
         stage: Stage,
         key: ModelKey,
     ) {
-        let name = self.name(stage, key);
+        self.make(device, layouts, self.name(stage, key));
+    }
+
+    pub(super) fn make(&self, device: &wgpu::Device, layouts: &Layouts, name: Made) {
         if self.made().contains_key(&name) {
             return;
         }
-        let (_, sampling, key) = name;
+        let (stage, sampling, key) = name;
         use wgpu::VertexStepMode::{Instance, Vertex};
         let buffer = |array_stride, step_mode, attributes| wgpu::VertexBufferLayout {
             array_stride,
@@ -2173,7 +2423,7 @@ impl ModelPipelines {
 pub(super) struct GroundPipelines {
     shadow: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
-    wire: Option<wgpu::RenderPipeline>,
+    pub wire: Option<Rare>,
     pub scene: Fitted,
     /// Shadow and depth of pieces with holes.
     holed: Option<[wgpu::RenderPipeline; 2]>,
@@ -2238,24 +2488,23 @@ impl GroundPipelines {
             depth: depth_state(true, wgpu::CompareFunction::Greater),
             ..scene.clone()
         };
-        let holed = |recipe: &Recipe, vertex| {
-            Recipe {
-                vertex,
-                fragment: Some("fs_cut_ground"),
-                ..recipe.clone()
+        let mut recipes = vec![shadow.clone(), depth.clone()];
+        if wide {
+            for (recipe, vertex) in [(shadow, "vs_holed_shadow"), (depth, "vs_holed_depth")] {
+                recipes.push(Recipe {
+                    vertex,
+                    fragment: Some("fs_cut_ground"),
+                    ..recipe
+                });
             }
-            .build(device)
-        };
+        }
+        let mut made = build_each(device, &recipes).into_iter();
+        let mut next = || made.next().expect("there is one for each");
         Self {
-            holed: wide.then(|| {
-                [
-                    holed(&shadow, "vs_holed_shadow"),
-                    holed(&depth, "vs_holed_depth"),
-                ]
-            }),
-            shadow: shadow.build(device),
-            depth: depth.build(device),
-            wire: wires(device).then(|| scene.clone().wire().build(device)),
+            shadow: next(),
+            depth: next(),
+            holed: wide.then(|| [next(), next()]),
+            wire: wires(device).then(|| Rare::new(&scene.clone().wire(), device)),
             scene: Fitted::new(&scene, device),
         }
     }
@@ -2272,8 +2521,8 @@ impl GroundPipelines {
             (Stage::Depth, Some([_, depth])) if holed => Some(depth.clone()),
             (Stage::Shadow, _) => Some(self.shadow.clone()),
             (Stage::Depth, _) => Some(self.depth.clone()),
-            (Stage::Scene, _) => Some(self.scene.get(without)),
-            (Stage::Wire, _) => self.wire.clone(),
+            (Stage::Scene, _) => self.scene.get(without),
+            (Stage::Wire, _) => self.wire.as_ref()?.get().cloned(),
             (Stage::MarkAll | Stage::MarkSeen | Stage::Moved | Stage::Glance, _) => None,
         }
     }
@@ -2345,33 +2594,34 @@ impl WaterPipelines {
             depth: None,
             ..wide.clone()
         };
-        let stands = |recipe: &Recipe| {
-            let recipe = Recipe {
-                fragment: Some("fs_stands"),
-                format: super::water::STANDS,
-                samples: 1,
-                ..recipe.clone()
-            };
-            recipe.build(device)
-        };
-        let moved = |recipe: &Recipe| {
-            let recipe = Recipe {
-                label: "way of water",
-                layouts: &[&layouts.globals, &layouts.world, &layouts.water],
-                module: &ways,
-                fragment: Some("fs_moved"),
-                format: WAY,
-                depth: depth_state(false, wgpu::CompareFunction::Equal),
-                switches: &[],
-                ..recipe.clone()
-            };
-            recipe.build(device)
-        };
+        let ways_of = [&layouts.globals, &layouts.world, &layouts.water];
+        let surfaces = [wide, river];
+        let stands = surfaces.clone().map(|surface| Recipe {
+            fragment: Some("fs_stands"),
+            format: super::water::STANDS,
+            samples: 1,
+            ..surface
+        });
+        let moved = surfaces.clone().map(|surface| Recipe {
+            label: "way of water",
+            layouts: &ways_of,
+            module: &ways,
+            fragment: Some("fs_moved"),
+            format: WAY,
+            depth: depth_state(false, wgpu::CompareFunction::Equal),
+            switches: &[],
+            ..surface
+        });
+        let moves = sampling == Sampling::One;
+        let recipes = surfaces.into_iter().chain(stands).chain([under]);
+        let recipes: Vec<_> = recipes.chain(moved.into_iter().filter(|_| moves)).collect();
+        let mut made = build_each(device, &recipes).into_iter();
+        let mut next = || made.next().expect("there is one for each");
         Self {
-            surface: [wide.build(device), river.build(device)],
-            stands: [stands(&wide), stands(&river)],
-            under: under.build(device),
-            moved: (sampling == Sampling::One).then(|| [moved(&wide), moved(&river)]),
+            surface: [next(), next()],
+            stands: [next(), next()],
+            under: next(),
+            moved: moves.then(|| [next(), next()]),
         }
     }
 }

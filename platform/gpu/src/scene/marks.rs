@@ -1,6 +1,6 @@
 //! Lines, grids and outlines over the finished picture.
 use super::light::View;
-use super::pipelines::{Each, Layouts, MASK, MarkPipelines, SAMPLES, Sampling};
+use super::pipelines::{Each, Layouts, MASK, MarkPipelines, SAMPLES, Sampling, Task};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Grid, Line, Outline, Vec3, dot, sub};
 use crate::GpuContext;
@@ -147,6 +147,19 @@ impl Marks {
 
     pub(super) const fn set_sampling(&mut self, sampling: Sampling) {
         self.pipelines.set(sampling);
+    }
+
+    /// Makes what pictures with the other `sampling` need, if there have been any marks.
+    pub(super) fn other(
+        &self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        sampling: Sampling,
+    ) -> Option<Task> {
+        let (device, layouts, format) = (device.clone(), layouts.clone(), self.format);
+        let make = move |sampling| MarkPipelines::new(&device, &layouts, format, sampling);
+        let used = self.pipelines.is_used();
+        used.then(|| self.pipelines.job(sampling, make)).flatten()
     }
 
     /// Uploads one set of settings and binds it.
