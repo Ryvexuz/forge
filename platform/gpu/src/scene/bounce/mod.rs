@@ -939,7 +939,7 @@ struct Pipelines {
 /// What finds the light on what the picture shows.
 struct Seen {
     nearby: wgpu::ComputePipeline,
-    again: wgpu::ComputePipeline,
+    half: wgpu::ComputePipeline,
     late: wgpu::ComputePipeline,
 }
 
@@ -1015,8 +1015,7 @@ pub(super) struct Nearby {
 struct Past {
     before: [f32; 16],
     turn: u32,
-    every: u32,
-    pad: [u32; 2],
+    pad: [u32; 3],
     names: [u8; 256],
 }
 
@@ -1077,8 +1076,7 @@ impl Nearby {
         let past = Past {
             before,
             turn: self.turn,
-            every: if self.whole { 1 } else { 2 },
-            pad: [0; 2],
+            pad: [0; 3],
             names,
         };
         ctx.queue.write_buffer(&self.numbers, 0, bytes_of(&past));
@@ -1351,16 +1349,14 @@ impl Bounce {
         pass.set_bind_group(1, &nearby.from[(nearby.turn & 1) as usize], &[]);
         let [width, height] = nearby.size;
         let down = height.div_ceil(8);
-        pass.set_pipeline(&pipelines.nearby);
         if nearby.whole {
+            pass.set_pipeline(&pipelines.nearby);
             pass.dispatch_workgroups(width.div_ceil(8), down, 1);
             return;
         }
-        let across = width.div_ceil(16);
-        pass.dispatch_workgroups(across, down, 1);
-        pass.set_pipeline(&pipelines.again);
+        pass.set_pipeline(&pipelines.half);
         pass.set_bind_group(2, &nearby.lists[0], &[]);
-        pass.dispatch_workgroups(across, down, 1);
+        pass.dispatch_workgroups(width.div_ceil(16), down, 1);
         pass.set_pipeline(&pipelines.late);
         pass.set_bind_group(2, &nearby.lists[1], &[]);
         pass.dispatch_workgroups_indirect(&nearby.late[1], 0);
@@ -1537,7 +1533,7 @@ impl Works {
                 };
                 Seen {
                     nearby: pipeline("cs_nearby", &[&frame, &near]),
-                    again: pipeline("cs_again", &[&frame, &near, &late[0]]),
+                    half: pipeline("cs_half", &[&frame, &near, &late[0]]),
                     late: pipeline("cs_late", &[&frame, &near, &late[1]]),
                 }
             };
