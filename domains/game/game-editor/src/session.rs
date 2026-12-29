@@ -639,7 +639,7 @@ impl Session {
     }
 
     fn text_of(&self, kind: AssetKind, path: &str) -> Result<String, EditError> {
-        let bytes = Asset::from_file(&self.root, kind, path)?.read(&self.root)?;
+        let bytes = Asset::contents(&self.root, kind, path)?;
         String::from_utf8(bytes).map_err(|e| wrong(path, &e))
     }
 
@@ -648,8 +648,8 @@ impl Session {
         if path.ends_with(".glb") && self.files.model(path).is_some_and(|m| m.alone.is_some()) {
             return Ok(Vec::new());
         }
-        let asset = Asset::from_file(&self.root, AssetKind::Model, path)?;
-        let json = gltf_json(path, &asset.read(&self.root)?).map_err(EditError::Refused)?;
+        let bytes = Asset::contents(&self.root, AssetKind::Model, path)?;
+        let json = gltf_json(path, &bytes).map_err(EditError::Refused)?;
         let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
         let mut parts: Vec<(AssetKind, String)> = Vec::new();
         for list in ["buffers", "images"] {
