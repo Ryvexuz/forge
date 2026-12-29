@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use foundation::mat::DMat4;
 use foundation::quat::Quat;
 use foundation::rng::SplitMix64;
 use foundation::transform::Transform;
@@ -565,4 +566,90 @@ fn a_level_that_is_saved_in_the_middle_of_a_group_is_known_to_be_saved_then() {
     editor.mark_saved();
     editor.abort_group();
     assert!(editor.is_dirty(), "the disk has the stone");
+}
+
+/// Every object with where it is.
+fn listed(editor: &LevelEditor) -> Vec<(u64, Option<u64>, DMat4)> {
+    let all = editor.roll();
+    let all = all.all().iter();
+    all.map(|one| (one.id, one.parent, one.world_matrix()))
+        .collect()
+}
+
+#[test]
+fn what_an_edit_moves_is_known_without_starting_over() {
+    let mut editor = cart();
+    // A copy of a prefab with a part, and many that nothing happens to.
+    let rack = editor.add(plain("Rack")).unwrap();
+    let shelf = under(plain("Shelf"), rack, placed(0.0, 1.0, 0.0));
+    editor.add(shelf).unwrap();
+    editor.make_prefab(rack, "rack").unwrap();
+    for i in 0..60_u8 {
+        let mut one = plain("Stone");
+        one.transform = placed(f32::from(i), 0.0, 3.0);
+        editor.add(one).unwrap();
+    }
+    let mut editor = LevelEditor::new(editor.level().clone()).unwrap();
+    let mut random = SplitMix64::new(7);
+    let mut quick = 0;
+    for step in 0..400 {
+        let before = (editor.state(), listed(&editor));
+        let far = DVec3::new(random.next_f64_unit(), random.next_f64_unit(), -0.5);
+        let one = [1, 2, 4, rack, 30][(random.next_u64() % 5) as usize];
+        let places = match random.next_u64() % 8 {
+            0 => {
+                editor.select([one]);
+                editor.begin_drag();
+                editor.drag_to(&Change::Move(far));
+                editor.drag_to(&Change::Move(far * 2.0));
+                true
+            }
+            1 => {
+                editor.finish_drag("Move").unwrap();
+                true
+            }
+            2 => {
+                editor.cancel_drag();
+                true
+            }
+            3 => editor.undo(),
+            4 => editor.redo(),
+            5 => {
+                let mut to = editor.local(one).unwrap();
+                to.translation += Vec3::from(far);
+                editor.set_local(one, to).unwrap();
+                true
+            }
+            6 => {
+                editor.select([4]);
+                let above = [Some(1), Some(30), None][(random.next_u64() % 3) as usize];
+                editor.reparent_selected(above).unwrap();
+                false
+            }
+            _ => {
+                editor
+                    .edit("Name", |tx| {
+                        let name = format!("Stone {step}");
+                        let stone = tx.entity(20)?;
+                        stone.name = name;
+                        Ok(())
+                    })
+                    .unwrap();
+                false
+            }
+        };
+        let now = listed(&editor);
+        let fresh = LevelEditor::new(editor.level().clone()).unwrap();
+        assert_eq!(now, listed(&fresh), "step {step}");
+        let Some(moved) = editor.moved_since(before.0) else {
+            continue;
+        };
+        quick += usize::from(places && !moved.is_empty());
+        assert_eq!(now.len(), before.1.len());
+        for (was, is) in before.1.iter().zip(&now) {
+            assert!(was == is || moved.contains(&is.0), "step {step}: {}", is.0);
+        }
+        assert!(moved.len() < 10, "{moved:?}");
+    }
+    assert!(quick > 100, "{quick}");
 }

@@ -21,13 +21,14 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use foundation::vec::Vec3;
+use foundation::vec::{DVec3, Vec3};
 use studio::settings::Store;
 use studio::{Output, Studio};
 use studio_ui::egui::{Event, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase, ViewportId};
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::output::Tessellated;
 use studio_ui::{Context, Modifiers, Pos2, Rect, Theme, pos2, vec2};
+use viewport_tools::Change;
 
 struct Counted;
 
@@ -384,6 +385,14 @@ fn main() {
         report(name, costs);
         report("the frame after", after);
     }
+    let mut costs = Vec::new();
+    assert!(editor!().begin_drag());
+    for i in 0..100 {
+        editor!().drag_to(&Change::Move(DVec3::X * 0.02 * f64::from(i)));
+        costs.push(it.frame(Vec::new()));
+    }
+    editor!().cancel_drag();
+    report("one object is dragged", costs);
     editor!().select(level_ids.iter().copied());
     once("the frame after choosing all", it.frame(Vec::new()));
     it.frames("everything is chosen", 100, |_| Vec::new());

@@ -359,4 +359,14 @@ fn models_that_are_kept_are_drawn_like_those_of_a_picture() {
         same(&picture, frame == 0);
     }
     assert!(seen.len() > 20, "{}", seen.len());
+    // Moving one is as good as giving them all again.
+    for frame in 0..8 {
+        let one = &mut picture.models[1];
+        one.place[0][3] += if frame < 3 { 0.25 } else { 0.0 };
+        let moved = [(one.entity, one.place)];
+        kept.move_kept(&moved);
+        let wanted = each.frame(&picture, 0.0, |frame| format!("{:#?}", frame.models));
+        let given = kept.frame_kept(&picture, 0.0, |frame| format!("{:#?}", frame.models));
+        assert!(wanted == given, "{wanted}\n{given}");
+    }
 }

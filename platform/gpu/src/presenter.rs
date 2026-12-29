@@ -558,7 +558,7 @@ impl BlitPipeline {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("surface-blit-pipeline"),
             layout: Some(&pl),
             vertex: wgpu::VertexState {

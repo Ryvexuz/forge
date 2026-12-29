@@ -8,7 +8,7 @@ use super::light::View;
 use super::loading::{Coming, ModelLoader, Shared};
 use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
-use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task};
+use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task, When};
 use super::plants::Stand;
 use super::quick::Quick;
 use super::renderer::bind;
@@ -20,6 +20,7 @@ use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbMaterial};
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -524,6 +525,10 @@ pub(super) struct Models {
     bend: wgpu::ComputePipeline,
     bend_layout: wgpu::BindGroupLayout,
     tailor: Tailor,
+    /// Pipelines that were not needed yet, for the tailor to make when there is nothing else to do.
+    owed: BTreeSet<ModelKey>,
+    /// There are models or passes since pipelines were last looked through.
+    fresh: bool,
     pub graphs: Graphs,
     /// What the last picture showed, by [`Placed::key`], when pictures add up.
     known: Option<Quick<u64, Known>>,
@@ -581,6 +586,9 @@ fn subset(
     body
 }
 
+/// How many of the pipelines that nobody waits for are made at once.
+const OWED: usize = 4;
+
 /// Compiles pipelines while pictures go on without them.
 #[derive(Default)]
 pub(super) struct Tailor(Option<JoinHandle<()>>);
@@ -590,10 +598,11 @@ impl Tailor {
         self.0.as_ref().is_some_and(|work| !work.is_finished())
     }
 
-    pub(super) fn start(&mut self, work: impl FnOnce() + Send + 'static) {
+    /// Returns whether it does. Without a thread what is there goes on, and somebody asks again.
+    pub(super) fn start(&mut self, work: impl FnOnce() + Send + 'static) -> bool {
         self.wait();
-        // Without a thread what is there goes on, and somebody asks again.
         self.0 = threads::spawn_beside("pipelines", work).ok();
+        self.0.is_some()
     }
 
     pub(super) fn wait(&mut self) {
@@ -871,14 +880,17 @@ impl Models {
             bind_group_layouts: &[Some(&bend_layout)],
             immediate_size: 0,
         });
-        let bend = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("pose"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("cs_pose"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let bend = crate::compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("pose"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("cs_pose"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let pieces = Pieces::new(device, loader.fine_layout.clone(), pieces_source.into());
         Self {
             pieces,
@@ -891,11 +903,23 @@ impl Models {
             bend,
             bend_layout,
             tailor: Tailor::default(),
+            owed: BTreeSet::new(),
+            fresh: false,
             graphs: Graphs::new(),
             known: None,
             turns: 0,
             changes: 0,
             fits: false,
+        }
+    }
+
+    /// Notes the pipelines of a model, for when it comes into a picture.
+    fn expect(&mut self, model: &Shelved) {
+        self.fresh = true;
+        for part in &model.parts {
+            if let Some(look) = &model.materials[part.material] {
+                self.owed.insert(key_of(look, part, false));
+            }
         }
     }
 
@@ -950,6 +974,7 @@ impl Models {
         for look in shelved.materials.iter_mut().flatten() {
             self.loader.renew(look);
         }
+        self.expect(&shelved);
         let free = self.slots.iter().position(|s| s.model.is_none());
         let slot = free.unwrap_or_else(|| {
             self.slots.push(Slot {
@@ -1033,6 +1058,7 @@ impl Models {
 
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
         self.changes += 1;
+        self.expect(&shelved);
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
         self.subsets.retain(|p| p.model != id);
@@ -1165,6 +1191,13 @@ impl Models {
     ) -> (Vec<Drawn>, Vec<Drawn>) {
         self.improve();
         self.graphs.begin(ctx, &self.loader, waits);
+        if waits {
+            let models = placed.iter().filter(|p| p.visible && !p.dresses.is_empty());
+            let models = models.filter_map(|p| Some((p, self.slots.get(p.model.slot as usize)?)));
+            let models = models.filter(|(p, slot)| slot.turn == p.model.turn);
+            let models = models.filter_map(|(p, slot)| Some((p, slot.model.as_ref()?)));
+            self.graphs.make_all(ctx, &self.loader, models);
+        }
         // A pose may skip a few frames, such as when two views take turns. Old ones go before any is
         // handed out, because the parts below find theirs by its place in the list.
         self.posed.retain_mut(|posed| {
@@ -1238,6 +1271,7 @@ impl Models {
 
     /// Remembers from now on what moves, or forgets it.
     pub(super) fn set_follows(&mut self, follows: bool) {
+        self.fresh |= follows != self.known.is_some();
         if follows {
             self.known.get_or_insert_default();
         } else {
@@ -1297,7 +1331,7 @@ impl Models {
         self.get(id).map_or(0, |model| model.parts.len())
     }
 
-    /// Has the pipelines made that draw these batches.
+    /// Has the pipelines made that draw these batches. [`Self::fit`] has those of the scene.
     pub(super) fn need(
         &self,
         (device, layouts): (&wgpu::Device, &Layouts),
@@ -1305,6 +1339,9 @@ impl Models {
         all: &[Drawn],
         batches: &[ModelBatch],
     ) {
+        if stage == Stage::Scene {
+            return;
+        }
         for batch in batches {
             let key = all[batch.drawn as usize].key;
             self.loader.pipelines().need(device, layouts, stage, key);
@@ -1469,9 +1506,12 @@ impl Models {
                     last.others.push(i);
                 }
                 _ => {
-                    self.loader
-                        .pipelines()
-                        .need(device, layouts, stage, drawn.key);
+                    // Those of the scene come from `fit`.
+                    if stage != Stage::Scene {
+                        self.loader
+                            .pipelines()
+                            .need(device, layouts, stage, drawn.key);
+                    }
                     out.push(ModelBatch {
                         drawn: i,
                         others: Vec::new(),
@@ -1489,43 +1529,98 @@ impl Models {
         out
     }
 
-    /// Has pipelines made for what a picture does without, and does `others` at the same time. Until they
-    /// are there, general ones draw it. Says whether some are missing, which never happens with `wait`.
+    /// Has the pipelines made that draw a picture which does without some things, and does `others`
+    /// beside that. Where a general one is there, it draws until the better one is. Says whether some are
+    /// missing, which never happens with `wait`.
     pub(super) fn fit<'a>(
         &mut self,
         (device, layouts): (&wgpu::Device, &Layouts),
         without: u32,
         all: impl Iterator<Item = &'a Drawn> + Clone,
-        others: Vec<Task>,
+        others: impl Iterator<Item = (When, Task)>,
         wait: bool,
     ) -> bool {
+        if wait {
+            self.tailor.wait();
+        }
         let pipelines = self.loader.pipelines();
         pipelines.set_without(without);
-        let missing = |pipelines: &ModelPipelines| pipelines.missing(all.clone().map(|d| d.key));
-        let mut keys = missing(pipelines);
-        let done = keys.is_empty() && others.is_empty();
-        if done || (self.tailor.busy() && !wait) {
-            return !done;
-        }
-        self.tailor.wait();
-        let (pipelines, device, layouts) = (pipelines.clone(), device.clone(), layouts.clone());
-        if wait {
-            keys = missing(&pipelines);
-        }
-        let work = move || {
-            for key in keys {
-                pipelines.need(&device, &layouts, Stage::Scene, key);
+        // With several models a pass would otherwise make one after the other.
+        let mut now = Vec::new();
+        if std::mem::take(&mut self.fresh) {
+            let hiding = |d: &&Drawn| !d.blended && !d.through;
+            let moving = self.known.is_some().then_some(Stage::Moved);
+            for stage in [Stage::Depth, Stage::Shadow].into_iter().chain(moving) {
+                let keys = all.clone().filter(hiding).map(|d| d.key);
+                now.extend(pipelines.unmade(stage, keys));
             }
-            for job in others {
-                job();
+        }
+        let missing = pipelines.unmade(Stage::Scene, all.map(|d| pipelines.fitted(d.key)));
+        let (missing, later): (Vec<_>, Vec<_>) = (missing.into_iter())
+            .partition(|(_, key)| wait || pipelines.like(Stage::Scene, *key).is_none());
+        // The general one is for when the picture changes.
+        let general = missing.iter().chain(&later).map(|(_, key)| key.general());
+        self.owed.extend(general.filter(|_| !wait));
+        now.extend(missing);
+        let (mut urgent, mut soon, mut idle) = (Vec::new(), Vec::new(), Vec::new());
+        for (when, job) in others {
+            match when {
+                When::Now => urgent.push(job),
+                When::Soon if wait => urgent.push(job),
+                When::Soon => soon.push(job),
+                When::Later => idle.push(job),
             }
-        };
+        }
+        if !now.is_empty() || !urgent.is_empty() {
+            threads::scope(|scope| {
+                // The ground takes the longest, so that comes first.
+                for job in urgent {
+                    scope.spawn(job);
+                }
+                for (stage, key) in now {
+                    scope.spawn(move || pipelines.need(device, layouts, stage, key));
+                }
+            });
+        }
         if wait {
-            work();
             return false;
         }
-        self.tailor.start(work);
-        true
+        let done = later.is_empty() && soon.is_empty();
+        if self.tailor.busy() {
+            return !done;
+        }
+        // Few at a time, because whoever leaves waits for them.
+        let mut owed = Vec::new();
+        while done && idle.is_empty() && owed.len() < OWED {
+            let Some(key) = self.owed.pop_first() else {
+                break;
+            };
+            if !pipelines.is_prepared(key) {
+                owed.push(key);
+            }
+        }
+        if done {
+            soon = idle;
+        }
+        if later.is_empty() && soon.is_empty() && owed.is_empty() {
+            return false;
+        }
+        let (pipelines, device, layouts) = (pipelines.clone(), device.clone(), layouts.clone());
+        self.tailor.start(move || {
+            threads::scope(|scope| {
+                let (pipelines, device, layouts) = (&pipelines, &device, &layouts);
+                for (stage, key) in later {
+                    scope.spawn(move || pipelines.need(device, layouts, stage, key));
+                }
+                for job in soon {
+                    scope.spawn(job);
+                }
+                for key in owed {
+                    scope.spawn(move || pipelines.prepare(device, layouts, key));
+                }
+            });
+        });
+        !done
     }
 
     /// Sets everything but the bind groups that all models share.
@@ -1561,10 +1656,8 @@ impl Models {
                 continue;
             };
             if with != Some(d.key) {
-                // The general one does the same, only slower.
                 let pipelines = self.loader.pipelines();
-                let fitted = pipelines.get(stage, pipelines.fitted(d.key));
-                let next = fitted.or_else(|| pipelines.get(stage, d.key));
+                let next = pipelines.like(stage, pipelines.fitted(d.key));
                 // Not every key makes a difference to every stage.
                 if next != pipeline {
                     if let Some(next) = &next {

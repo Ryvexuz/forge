@@ -3,7 +3,7 @@ use super::decoded::PictureFile;
 use super::light::View;
 use super::loading::{Changing, ModelLoader};
 use super::marks::covered;
-use super::pipelines::{DEPTH, Each, Layouts, PuffPipelines, Sampling, VEIL};
+use super::pipelines::{DEPTH, Each, Layouts, PuffPipelines, Sampling, Task, VEIL};
 use super::renderer::{Stream, bind, color_target, extent, texture};
 use super::{Blend, Facing, Particle, ParticleBatch, ParticleLook, RibbonBatch, Vec3, dot, sub};
 use crate::GpuContext;
@@ -197,6 +197,20 @@ impl Particles {
 
     pub(super) const fn set_sampling(&mut self, sampling: Sampling) {
         self.pipelines.set(sampling);
+    }
+
+    /// Makes the pipelines for `sampling`, if there are pictures for particles. The first puff of smoke
+    /// would otherwise wait for them.
+    pub(super) fn job(
+        &self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        sampling: Sampling,
+    ) -> Option<Task> {
+        let used = self.slots.iter().any(|slot| slot.picture.is_some());
+        let (device, layouts, light) = (device.clone(), layouts.clone(), self.light);
+        let make = move |sampling| PuffPipelines::new(&device, &layouts, light, sampling);
+        used.then(|| self.pipelines.job(sampling, make)).flatten()
     }
 
     fn picture(&self, id: PictureId) -> Option<&(Changing, [u32; 2])> {

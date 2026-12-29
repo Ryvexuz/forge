@@ -1,6 +1,8 @@
 //! What the camera of the editor sees, as the plain data that a running game
 //! gives the renderer, too.
 
+use std::collections::BTreeSet;
+
 use foundation::mat::DMat4;
 use foundation::transform::DTransform;
 use foundation::vec::{DVec3, Vec3};
@@ -57,6 +59,17 @@ impl LevelEditor {
         // The renderer wants them in ascending order.
         models.sort_by_key(|model| model.entity);
         models
+    }
+
+    /// Where these objects are in the list of [`Self::shown_models`], in ascending order.
+    pub fn shown_places(&self, ids: &BTreeSet<u64>) -> Vec<(u64, Rows)> {
+        let roll = self.roll();
+        let some = roll.with(Has::MODEL).filter(|one| ids.contains(&one.id));
+        let mut places: Vec<_> = some
+            .map(|one| (one.id, rows(one.world.to_mat4())))
+            .collect();
+        places.sort_unstable_by_key(|(id, _)| *id);
+        places
     }
 
     /// [`Self::picture`] with everything but the models.

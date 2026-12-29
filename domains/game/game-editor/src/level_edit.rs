@@ -5,7 +5,7 @@
 //! result is not valid, so the level can always be saved and played.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,9 @@ pub use viewport::{
 /// Undo steps kept, and roughly how much memory they may hold.
 const MAX_STEPS: usize = 1000;
 const MAX_BYTES: usize = 512 << 20;
+/// How many moments are known at which only places changed, and up to how many places at once.
+const MOVES: usize = 16;
+const FEW: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditError {
@@ -139,13 +142,34 @@ impl Parts {
             .retain(|key, old| old.as_ref() != level.entities.get(key));
     }
 
+    fn count(&self) -> usize {
+        usize::from(self.name.is_some())
+            + usize::from(self.world.is_some())
+            + usize::from(self.terrain.is_some())
+            + self.assets.len()
+            + self.prefabs.len()
+            + self.entities.len()
+    }
+
     fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.world.is_none()
-            && self.terrain.is_none()
-            && self.assets.is_empty()
-            && self.prefabs.is_empty()
-            && self.entities.is_empty()
+        self.count() == 0
+    }
+
+    /// The objects, if all that these change is where some objects are. More than a few are not looked
+    /// at, because starting over is as fast then.
+    fn only_places(&self, level: &LevelDocument) -> Option<Vec<u64>> {
+        if self.entities.len() > FEW || self.entities.len() != self.count() {
+            return None;
+        }
+        let moved = |(id, old): (&u64, &Option<Entity>)| {
+            let (old, new) = (old.as_ref()?, level.entities.get(id)?);
+            let there = Entity {
+                transform: new.transform,
+                ..old.clone()
+            };
+            (there == *new).then_some(*id)
+        };
+        self.entities.iter().map(moved).collect()
     }
 
     /// The objects, if these are only objects that nothing else depends on. Then only they have to
@@ -469,6 +493,8 @@ pub struct LevelEditor {
     revision: u64,
     /// Counts everything that happens to the level, drags and strokes included.
     moment: u64,
+    /// The last moments at which nothing but the places of these objects changed.
+    moves: VecDeque<(u64, Vec<u64>)>,
     ground_shown: Mutex<paths::ShownGround>,
     basins_shown: Mutex<water::ShownBasins>,
     rolled: Mutex<Option<Arc<Roll>>>,
@@ -510,6 +536,7 @@ impl LevelEditor {
             stroke: None,
             revision: 0,
             moment: 0,
+            moves: VecDeque::new(),
             ground_shown: Mutex::default(),
             basins_shown: Mutex::default(),
             rolled: Mutex::default(),
@@ -546,6 +573,49 @@ impl LevelEditor {
             moment: self.moment,
             act: self.act_changes,
             around: self.around,
+        }
+    }
+
+    /// The objects that are elsewhere than in an older state, and all that moves along with them, if
+    /// nothing else is different since then. `None` can also mean that nobody knows.
+    pub fn moved_since(&self, old: State) -> Option<BTreeSet<u64>> {
+        self.moved_among(old, self.roll().all())
+    }
+
+    /// [`Self::moved_since`], where all objects are known apart from where they are.
+    fn moved_among(&self, old: State, all: &[Listed]) -> Option<BTreeSet<u64>> {
+        let now = self.state();
+        if (old.act, old.around) != (now.act, now.around) || old.moment > now.moment {
+            return None;
+        }
+        let later = self.moves.iter().filter(|(at, _)| *at > old.moment);
+        if later.clone().count() as u64 != now.moment - old.moment {
+            return None;
+        }
+        let mut moved: BTreeSet<u64> = later.flat_map(|(_, ids)| ids).copied().collect();
+        if moved.is_empty() {
+            return Some(moved);
+        }
+        // What hangs on a joint can follow a figure that is not above it.
+        moved.extend(all.iter().filter(|one| one.hangs).map(|one| one.id));
+        loop {
+            let before = moved.len();
+            for one in all {
+                if one.parent.is_some_and(|parent| moved.contains(&parent)) {
+                    moved.insert(one.id);
+                }
+            }
+            if moved.len() == before {
+                return Some(moved);
+            }
+        }
+    }
+
+    /// Remembers that nothing but the places of these objects changed at this moment.
+    fn note_moves(&mut self, ids: Vec<u64>) {
+        self.moves.push_back((self.moment, ids));
+        if self.moves.len() > MOVES {
+            self.moves.pop_front();
         }
     }
 
@@ -836,7 +906,17 @@ impl LevelEditor {
             let original = self.original(item.id);
             Self::write_local(&mut self.level, item.id, original, item.after(change));
         }
+        self.note_drag(&dragged);
         self.drag = Some(dragged);
+    }
+
+    /// Parts of prefab copies are left to those that go through everything.
+    fn note_drag(&mut self, dragged: &[Dragged]) {
+        let own = dragged.iter().filter(|item| !item.led);
+        let ids: Vec<u64> = own.map(|item| item.id).collect();
+        if ids.iter().all(|id| self.level.entities.contains_key(id)) {
+            self.note_moves(ids);
+        }
     }
 
     /// Take back whatever the mouse is still doing.
@@ -856,12 +936,15 @@ impl LevelEditor {
 
     /// What a drag did to the level is not kept.
     fn drop_drag(&mut self) {
-        self.moment += u64::from(self.drag.is_some());
-        let dragged = self.drag.take().into_iter().flatten();
-        for item in dragged.filter(|item| !item.led) {
+        let Some(dragged) = self.drag.take() else {
+            return;
+        };
+        self.moment += 1;
+        for item in dragged.iter().filter(|item| !item.led) {
             let original = self.original(item.id);
             Self::write_local(&mut self.level, item.id, original, item.local);
         }
+        self.note_drag(&dragged);
     }
 
     /// Keep the drag as one undo step.
@@ -940,6 +1023,9 @@ impl LevelEditor {
         let before = self.selection.clone();
         self.select(selection.unwrap_or_else(|| before.clone()));
         old.drop_unchanged(&self.level);
+        if let Some(moved) = old.only_places(&self.level) {
+            self.note_moves(moved);
+        }
         if old.is_empty() {
             return Ok(value);
         }
@@ -1111,6 +1197,9 @@ impl LevelEditor {
         std::mem::swap(&mut step.selection, &mut self.selection);
         self.revision += 1;
         self.moment += 1;
+        if let Some(moved) = step.parts.only_places(&self.level) {
+            self.note_moves(moved);
+        }
         // The step is over once it was undone. Later edits start a new one.
         step.token = None;
         step

@@ -2,10 +2,12 @@
 
 use std::path::Path;
 
+use studio_ui::egui::Shape;
 use studio_ui::egui::accesskit::Role;
 use studio_ui::harness::Harness;
+use studio_ui::stamps::Stamps;
 use studio_ui::theme::{Theme, contrast};
-use studio_ui::{Color32, Icon, Rect, fonts, pos2, vec2};
+use studio_ui::{Color32, Icon, Rect, Stroke, Ui, fonts, lines, pos2, vec2};
 
 fn check(theme: Theme, what: &str, ink: Color32, on: Color32, at_least: f32) {
     let ratio = contrast(ink, on);
@@ -259,4 +261,102 @@ fn the_harness_sees_names_and_roles() {
     let button = harness.find(Role::Button, "Save");
     assert!(button.enabled);
     assert!(button.rect.width() > 20.0);
+}
+
+#[test]
+fn many_lines_at_once_look_like_each_by_itself() {
+    // Level and upright ones, thin and thick ones, and some that leave the picture.
+    let line_of = |i: u16| {
+        let at = |n: u16| f32::from(i * n % 331) / 2.0 - 20.0;
+        let from = pos2(at(7), at(13));
+        let to = match i % 4 {
+            0 => pos2(from.x, at(29)),
+            1 => pos2(at(31), from.y),
+            _ => pos2(at(17), at(23)),
+        };
+        let color = Color32::from_rgb((i % 256) as u8, 90, 200);
+        ([from, to], Stroke::new(0.5 + f32::from(i % 3), color))
+    };
+    let items: Vec<u16> = (0..700).collect();
+    for scale in [1.0, 1.5, 2.0] {
+        let draw = |at_once: bool| {
+            let items = items.clone();
+            Harness::with([120.0, 120.0], scale, Theme::Dark, (), move |ui, ()| {
+                let inside = Rect::from_min_size(pos2(5.0, 5.0), vec2(100.0, 110.0));
+                let painter = ui.painter().with_clip_rect(inside);
+                if at_once {
+                    lines::paint(&painter, &items, |&i, line| {
+                        let (ends, stroke) = line_of(i);
+                        line(ends, stroke);
+                    });
+                } else {
+                    for &i in &items {
+                        let (ends, stroke) = line_of(i);
+                        painter.line_segment(ends, stroke);
+                    }
+                }
+            })
+        };
+        let (each, all) = (draw(false), draw(true));
+        assert!(each.image().pixels == all.image().pixels, "at {scale}");
+    }
+}
+
+#[test]
+fn stamps_look_like_what_they_were_drawn_from() {
+    type Sign = (Icon, Color32);
+    fn shapes((icon, ink): Sign, scale: f32, place: Rect, add: &mut dyn FnMut(Shape)) {
+        let back = Color32::from_rgb(20, 30, 40).gamma_multiply(0.75);
+        add(Shape::rect_filled(place, 4.0, back));
+        icon.shapes(scale, place.shrink(4.0), ink, add);
+    }
+    const SIDE: f32 = 24.0;
+    // They lie over each other and between the pixels, and the second half comes later.
+    let signs = |count: u16| -> Vec<(Sign, _)> {
+        let sign = |i: u16| {
+            let icon = Icon::ALL[usize::from(i) % Icon::ALL.len()];
+            let ink = Color32::from_rgb(250, (i % 200) as u8 / 100 * 90, 200);
+            let at = |n: u16| f32::from(i * n % 997) / 7.0;
+            ((icon, ink), pos2(at(37), at(101)))
+        };
+        (0..count).map(sign).collect()
+    };
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let draw = |stamped: bool| {
+            let mut stamps = Stamps::new(SIDE);
+            let app = move |ui: &mut Ui, count: &mut u16| {
+                let painter = ui.painter();
+                if stamped {
+                    stamps.paint(painter, &signs(*count), shapes);
+                    return;
+                }
+                for (sign, at) in signs(*count) {
+                    let place = Rect::from_center_size(at, vec2(SIDE, SIDE));
+                    shapes(sign, scale, place, &mut |shape| {
+                        painter.add(shape);
+                    });
+                }
+            };
+            let mut h = Harness::with([140.0, 140.0], scale, Theme::Dark, 30, app);
+            h.state = 300;
+            h.settle();
+            h
+        };
+        let (each, all) = (draw(false), draw(true));
+        let pixels = each.image().pixels.iter().zip(&all.image().pixels);
+        // Colors in the picture of the stamps are rounded once more.
+        let differs = |(a, b): &(&Color32, &Color32)| {
+            let (a, b) = (a.to_array(), b.to_array());
+            a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 3)
+        };
+        let different = pixels.filter(differs).count();
+        // Between whole scales some slanting lines go right through the middle of pixels. Whether
+        // they are in depends on where an icon is, and a stamp is the same everywhere.
+        let most = if scale.fract() == 0.0 {
+            0
+        } else {
+            all.image().pixels.len() / 200
+        };
+        assert!(different <= most, "at {scale}: {different} pixels");
+    }
 }

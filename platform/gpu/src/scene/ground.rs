@@ -5,7 +5,9 @@ use super::describe::is_finite;
 use super::light::View;
 use super::loading::{Changing, ModelLoader};
 use super::model::Picture;
-use super::pipelines::{Each, GroundPipelines, Layouts, ModelPipelines, Sampling, Stage, Task};
+use super::pipelines::{
+    Each, GroundPipelines, Layouts, ModelPipelines, Rare, Sampling, Stage, Task, When, do_all,
+};
 use super::renderer::{bind, extent, guarded, texture};
 use super::texture::half;
 use super::wide::{
@@ -928,9 +930,13 @@ const PIECE_INDICES: u32 = PIECE * PIECE * 6;
 
 impl Grounds {
     /// Makes what draws grounds with only what a picture needs, as far as it is missing.
-    pub(super) fn jobs(&self, without: u32) -> impl Iterator<Item = Task> {
+    pub(super) fn jobs(&self, without: u32, wire: bool) -> impl Iterator<Item = (When, Task)> {
         let kinds = [self.grid.get(), self.wide.get()].into_iter().flatten();
-        kinds.filter_map(move |kind| kind.scene.job(without))
+        kinds.flat_map(move |kind| {
+            let lines = kind.wire.as_ref().filter(|_| wire).and_then(Rare::job);
+            let scene = (!wire).then(|| kind.scene.jobs(without));
+            scene.into_iter().flatten().chain(lines)
+        })
     }
 
     /// Has what draws grounds made for pictures with so many samples.
@@ -947,6 +953,28 @@ impl Grounds {
                 each.need(|s| GroundPipelines::new(device, layouts, pictures.light(), (wide, s)));
             }
         }
+    }
+
+    /// Makes what pictures with the other `sampling` need, for grounds of the kinds that there are.
+    pub(super) fn others(
+        &self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        sampling: Sampling,
+    ) -> impl Iterator<Item = Task> {
+        let kinds = [(&self.grid, false), (&self.wide, true)].into_iter();
+        let (light, without) = (pictures.light(), pictures.without());
+        kinds
+            .filter(|(each, _)| each.is_used())
+            .filter_map(move |(each, wide)| {
+                let (device, layouts) = (device.clone(), layouts.clone());
+                each.job(sampling, move |sampling| {
+                    let made = GroundPipelines::new(&device, &layouts, light, (wide, sampling));
+                    do_all(made.scene.jobs(without));
+                    made
+                })
+            })
     }
 
     fn get(&self, id: GroundId) -> Option<&Shelved> {

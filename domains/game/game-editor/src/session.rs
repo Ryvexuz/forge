@@ -293,6 +293,9 @@ impl Session {
         if other || changed || laid {
             self.take_shapes();
         }
+        if changed {
+            self.editor.files_changed();
+        }
         changed |= laid;
         if !Arc::ptr_eq(&self.laid.shown, self.editor.laid()) {
             self.editor.set_laid(self.laid.shown.clone());
