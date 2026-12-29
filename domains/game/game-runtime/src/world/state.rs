@@ -83,6 +83,9 @@ pub const STEP: f64 = 1.0 / 60.0;
 /// The terrain is an entity too, so that scripts can ask what they hit. No level uses this id.
 pub const TERRAIN_ENTITY: EntityId = FIRST_RUNTIME_ENTITY_ID - 1;
 
+/// Figures that one thread moves at once.
+const TOGETHER: usize = 4;
+
 /// Messages kept until someone reads them.
 const MAX_LOG: usize = 1_000;
 
@@ -268,7 +271,8 @@ impl World {
     pub(super) fn step_effects(&mut self) {
         profiler::zone!("particles");
         let air = effects::air(&self.level.document.world);
-        (self.effects).step(STEP as f32, &self.entities, &self.bodies, &air);
+        let (entities, bodies) = (&self.entities, &self.bodies);
+        (self.effects).step(STEP as f32, entities, bodies, &air, &self.pool);
     }
 
     /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
@@ -830,13 +834,16 @@ impl World {
         if self.party.side.server {
             self.looks.clock += 1.0;
         }
-        for animation in self.animations.values_mut() {
-            animation.advance(STEP);
-        }
+        let all = self.animations.iter_mut();
+        let mut all: Vec<_> = all.map(|(id, it)| (*id, it, Ok(()))).collect();
+        self.pool
+            .change(&mut all, TOGETHER, |(_, animation, done)| {
+                animation.advance(STEP);
+                *done = animation.step(STEP);
+            });
         let mut events = Vec::new();
-        for (&id, animation) in &mut self.animations {
-            let wrong = |e| format!("the animation graph of entity {id}: {e}");
-            animation.step(STEP).map_err(wrong)?;
+        for (id, animation, done) in all {
+            done.map_err(|e| format!("the animation graph of entity {id}: {e}"))?;
             events.extend(animation.take_events().into_iter().map(|event| (id, event)));
         }
         self.carry()?;
@@ -1445,13 +1452,19 @@ impl GameHost for World {
         let Some(found) = self.entities.get_mut(entity) else {
             return Ok(());
         };
-        if found.properties.get(key) != value.as_ref() {
+        let known = found.properties.get_mut(key);
+        if known.as_deref() != value.as_ref() {
             self.minds.changed(entity, key);
         }
-        match value {
-            Some(value) => found.properties.insert(key.to_owned(), value),
-            None => found.properties.remove(key),
-        };
+        match (known, value) {
+            (Some(known), Some(value)) => *known = value,
+            (None, Some(value)) => {
+                found.properties.insert(key.to_owned(), value);
+            }
+            (_, None) => {
+                found.properties.remove(key);
+            }
+        }
         self.note(entity);
         Ok(())
     }
