@@ -127,6 +127,30 @@ const PAINT: &str =
     r#"{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0}}"#;
 const BENT: &str = r#"{"pbrMetallicRoughness":{"metallicFactor":0},"normalTexture":{"index":0}}"#;
 
+/// How much light one channel of a pixel has gained or lost, and how much lies between the darkest and
+/// the brightest pixel around it.
+fn change_among(
+    got: &CapturedImage,
+    want: &CapturedImage,
+    at: usize,
+    channel: usize,
+) -> (f64, f64) {
+    let light = |image: &CapturedImage, at: usize| {
+        let value = f64::from(image.rgba[4 * at + channel]) / 255.0;
+        value.powf(2.2)
+    };
+    let wide = want.width as usize;
+    let around =
+        [at - wide, at, at + wide].map(|row| [row - 1, row, row + 1].map(|at| light(want, at)));
+    let (low, high) = around
+        .as_flattened()
+        .iter()
+        .fold((1.0f64, 0.0f64), |(low, high), v| {
+            (low.min(*v), high.max(*v))
+        });
+    ((light(got, at) - light(want, at)).abs(), high - low)
+}
+
 #[test]
 fn compressed_pictures_look_the_same_and_the_next_start_has_them() {
     let _gpu = serial();
@@ -195,18 +219,27 @@ fn compressed_pictures_look_the_same_and_the_next_start_has_them() {
         assert_ne!(got.rgba, want.rgba, "{name}: nothing has changed");
         let (mean, most) = gap(&got, &want);
         assert!(mean < 0.8 && mean < without / 10.0, "{name}: {mean} {most}");
+        let all = got.rgba.len() / 4;
         // The edge of a hole covers one more or one less of the four samples of a pixel where the
         // two are close, and which one that is differs between cards. That is a quarter of all
-        // there is between dark and bright, and few pixels are that close.
+        // there is between dark and bright around there, and few pixels are that close.
         let pixels = got.rgba.chunks(4).zip(want.rgba.chunks(4));
-        let far = pixels.filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) >= 40));
-        let (far, all) = (far.count(), got.rgba.len() / 4);
-        let (limit, few) = if name == "holes" {
-            (64, all / 2000)
-        } else {
-            (40, 0)
-        };
-        assert!(most < limit && far <= few, "{name}: {most}, {far} of {all}");
+        let far = pixels.enumerate().filter(|(_, (a, b))| {
+            let mut both = a.iter().zip(*b);
+            both.any(|(a, b)| a.abs_diff(*b) >= 40)
+        });
+        let far: Vec<_> = far.map(|(at, _)| at).collect();
+        let few = if name == "holes" { all / 2000 } else { 0 };
+        assert!(far.len() <= few, "{name}: {most}, {} of {all}", far.len());
+        for at in far {
+            for channel in 0..3 {
+                let (change, range) = change_among(&got, &want, at, channel);
+                assert!(
+                    change < range * 0.3 + 0.02,
+                    "{name}: {change} of {range} at {at}"
+                );
+            }
+        }
         let renderer = first.renderer_mut();
         assert_eq!(renderer.model_textures(), 1);
         let taken = renderer.take_model(&mut on_its_way, &mut u64::MAX.clone());
