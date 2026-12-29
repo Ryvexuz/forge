@@ -98,6 +98,8 @@ struct Bench {
     /// When the interface wants its next frame.
     alarm: Arc<Mutex<Option<Instant>>>,
     only: Option<String>,
+    /// Whether the person works in this window.
+    focused: bool,
 }
 
 impl Bench {
@@ -111,7 +113,7 @@ impl Bench {
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))),
             time: Some(time),
-            focused: true,
+            focused: self.focused,
             events,
             ..RawInput::default()
         };
@@ -150,12 +152,14 @@ impl Bench {
     /// Frames until nothing is read or looked for any more, and how long that takes.
     fn loaded(&mut self) -> Duration {
         let start = Instant::now();
+        let mut costs = Vec::new();
         loop {
-            self.frame(Vec::new());
+            costs.push(self.frame(Vec::new()));
             let level = self.studio.level().expect("a level is open");
             let files = level.files();
             let busy = level.session().loading() > 0 || level.session().laying();
             if !busy && !files.scanning() && !files.drawing() {
+                report("frames until everything is read", costs);
                 return start.elapsed();
             }
             assert!(start.elapsed() < Duration::from_secs(120), "never at rest");
@@ -164,8 +168,8 @@ impl Bench {
     }
 
     /// As the window does it: frames only when something asks for one.
-    fn quiet(&mut self, seconds: f64) {
-        if !self.wanted("left alone") {
+    fn quiet(&mut self, name: &str, seconds: f64) {
+        if !self.wanted(name) {
             return;
         }
         let (start, used) = (Instant::now(), cpu());
@@ -181,8 +185,8 @@ impl Bench {
             std::thread::sleep(Duration::from_millis(1));
         }
         println!(
-            "{:<34} {:.1} frames a second, {:.2} % of one core",
-            "left alone",
+            "{:<40} {:.1} frames a second, {:.2} % of one core",
+            name,
             frames.len() as f64 / seconds,
             (cpu() - used) / seconds * 100.0
         );
@@ -284,6 +288,7 @@ fn main() {
         begun,
         alarm,
         only,
+        focused: true,
     };
     once("the first frame of the start page", it.frame(Vec::new()));
     once("the second", it.frame(Vec::new()));
@@ -308,15 +313,21 @@ fn main() {
             level.session().editor.level().assets.len()
         );
     }
+    // What is made for the picture goes on for a while.
     let start = Instant::now();
+    let mut costs = Vec::new();
     while start.elapsed() < Duration::from_secs(5) {
-        it.frame(Vec::new());
+        costs.push(it.frame(Vec::new()));
         std::thread::sleep(Duration::from_millis(16));
     }
+    report("the five seconds after that", costs);
     memory("with the level");
 
     it.frames("at rest", 300, |_| Vec::new());
-    it.quiet(6.0);
+    it.quiet("left alone", 6.0);
+    it.focused = false;
+    it.quiet("left alone while another window is used", 6.0);
+    it.focused = true;
     let line = |from: Pos2, to: Pos2, count: usize| {
         move |i: usize| vec![Event::PointerMoved(from.lerp(to, i as f32 / count as f32))]
     };
@@ -377,10 +388,20 @@ fn main() {
     once("the frame after choosing all", it.frame(Vec::new()));
     it.frames("everything is chosen", 100, |_| Vec::new());
     editor!().select([]);
-    for _ in 0..2 {
-        let (done, took) = cost(|| it.studio.level_mut().unwrap().session_mut().save(true));
+    // First as scripts do it, then as the window does.
+    for (beside, name) in [
+        (false, "saving"),
+        (false, "saving"),
+        (true, "saving beside the window"),
+        (true, "saving beside the window"),
+    ] {
+        let session = it.studio.level_mut().unwrap().session_mut();
+        session.save_beside(beside);
+        let (done, took) = cost(|| session.save(true));
         done.unwrap();
-        once("saving", took);
+        once(name, took);
+        session.finish_saving();
+        session.take_saved().transpose().unwrap();
     }
     it.frames("at rest in the end", 200, |_| Vec::new());
     memory("in the end");
