@@ -1,12 +1,18 @@
 //! Face classification by positive-x ray parity. Exact predicates and a
 //! symbolic transverse perturbation avoid tolerances and double-counted edges.
 
-use crate::halfedge::Mesh;
+use crate::halfedge::{FxHashMap, FxHashSet, Mesh};
 use crate::predicates::{orient2d, orient3d};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 type Point = [f64; 3];
 type Triangle = [Point; 3];
+
+struct TargetTri {
+    tri: Triangle,
+    min: [f64; 3],
+    max: [f64; 3],
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Side {
@@ -25,14 +31,14 @@ pub enum Side {
 /// when its three vertices are exactly coplanar with a solid face containing
 /// the centroid. Boundary orientation is meaningful for coplanar faces, not for transverse contacts.
 pub fn classify_faces(mesh: &Mesh, solid: &Mesh) -> Vec<Side> {
-    let targets = triangles(solid);
+    let targets = target_triangles(solid);
     triangles(mesh)
         .into_iter()
         .map(|face| classify_one(face, &targets))
         .collect()
 }
 
-fn classify_one(face: Triangle, targets: &[Triangle]) -> Side {
+fn classify_one(face: Triangle, targets: &[TargetTri]) -> Side {
     let point = std::array::from_fn(|axis| {
         let values = face.map(|p| p[axis]);
         if values[0] == values[1] && values[1] == values[2] {
@@ -64,13 +70,15 @@ fn root(parents: &mut [usize], mut face: usize) -> usize {
 /// Seam indices must be canonical `[min, max]` mesh vertex indices.
 pub fn face_regions(mesh: &Mesh, seams: &BTreeSet<[usize; 2]>) -> Vec<usize> {
     let mut parents: Vec<_> = (0..mesh.faces.len()).collect();
-    let mut ranks = vec![0; mesh.faces.len()];
-    let mut edges = BTreeMap::new();
+    let mut ranks = vec![0_u8; mesh.faces.len()];
+    let seam_set: FxHashSet<[usize; 2]> = seams.iter().copied().collect();
+    let mut edges: FxHashMap<[usize; 2], usize> =
+        FxHashMap::with_capacity_and_hasher(mesh.faces.len() * 2, Default::default());
     for h in &mesh.halfedges {
         let a = h.origin;
         let b = mesh.halfedges[h.next].origin;
         let edge = [a.min(b), a.max(b)];
-        if seams.contains(&edge) {
+        if !seam_set.is_empty() && seam_set.contains(&edge) {
             continue;
         }
         if let Some(other) = edges.insert(edge, h.face) {
@@ -113,7 +121,7 @@ pub fn face_regions(mesh: &Mesh, seams: &BTreeSet<[usize; 2]>) -> Vec<usize> {
 /// one side. Extra seam edges can only make regions smaller, never wrong;
 /// missing seam edges can merge different sides and violate this precondition.
 pub fn classify_regions(mesh: &Mesh, seams: &BTreeSet<[usize; 2]>, solid: &Mesh) -> Vec<Side> {
-    let targets = triangles(solid);
+    let targets = target_triangles(solid);
     let regions = face_regions(mesh, seams);
     let mut sides = Vec::new();
     triangles(mesh)
@@ -124,6 +132,27 @@ pub fn classify_regions(mesh: &Mesh, seams: &BTreeSet<[usize; 2]>, solid: &Mesh)
                 sides.push(classify_one(face, &targets));
             }
             sides[region]
+        })
+        .collect()
+}
+
+fn target_triangles(mesh: &Mesh) -> Vec<TargetTri> {
+    let (vertices, indices) = mesh.to_triangles();
+    indices
+        .into_iter()
+        .map(|t| {
+            let tri = t.map(|i| [vertices[i].x, vertices[i].y, vertices[i].z]);
+            let min = [
+                tri[0][0].min(tri[1][0]).min(tri[2][0]),
+                tri[0][1].min(tri[1][1]).min(tri[2][1]),
+                tri[0][2].min(tri[1][2]).min(tri[2][2]),
+            ];
+            let max = [
+                tri[0][0].max(tri[1][0]).max(tri[2][0]),
+                tri[0][1].max(tri[1][1]).max(tri[2][1]),
+                tri[0][2].max(tri[1][2]).max(tri[2][2]),
+            ];
+            TargetTri { tri, min, max }
         })
         .collect()
 }
@@ -178,19 +207,23 @@ fn covers(t: Triangle, p: Point, axis: usize, sign: i8, perturb: bool) -> bool {
     })
 }
 
-fn classify(p: Point, face: Triangle, targets: &[Triangle]) -> Side {
+fn classify(p: Point, face: Triangle, targets: &[TargetTri]) -> Side {
     let mut odd = false;
-    for &t in targets {
+    for target in targets {
+        let in_y = p[1] >= target.min[1] && p[1] <= target.max[1];
+        let in_z = p[2] >= target.min[2] && p[2] <= target.max[2];
+        let in_x = p[0] >= target.min[0] && p[0] <= target.max[0];
+        // A triangle can only cover `p` in axis 0 (YZ), axis 1 (ZX), or axis 2 (XY)
+        // when at least two coordinate intervals contain `p`.
+        if !((in_y && in_z) || (in_x && (in_y || in_z))) {
+            continue;
+        }
+        let t = target.tri;
         // Coplanar means all three face vertices lie exactly on the solid face's
         // plane; the rounded sample point is only used for coverage and parity.
         let coplanar = face
             .iter()
             .all(|&v| orient3d(t[0], t[1], t[2], v).expect("finite mesh coordinates") == 0);
-        let plane = if coplanar {
-            0
-        } else {
-            orient3d(t[0], t[1], t[2], p).expect("finite mesh coordinates")
-        };
         if coplanar {
             for axis in 0..3 {
                 let sign = orientation(t, axis);
@@ -203,9 +236,16 @@ fn classify(p: Point, face: Triangle, targets: &[Triangle]) -> Side {
                 }
             }
         }
-        let sign = orientation(t, 0);
-        if sign != 0 && plane == sign && covers(t, p, 0, sign, true) {
-            odd = !odd;
+        // A +x ray from `p` can only cross `t` if `(p[1], p[2])` lies in `t`'s YZ box
+        // and `t` extends to at least `p[0]`.
+        if !coplanar && in_y && in_z && target.max[0] >= p[0] {
+            let sign = orientation(t, 0);
+            if sign != 0 {
+                let plane = orient3d(t[0], t[1], t[2], p).expect("finite mesh coordinates");
+                if plane == sign && covers(t, p, 0, sign, true) {
+                    odd = !odd;
+                }
+            }
         }
     }
     if odd {

@@ -155,9 +155,37 @@ pub(super) struct Rays {
     each_ms: f64,
     others_ms: f64,
     allowed_ms: f64,
+    /// Between two pictures. Zero as long as nobody asks how long they take.
+    gap_ms: f64,
 }
 
+/// Milliseconds between pictures in which work that goes on from one to the next is done in full.
+const FULL_MS: f64 = 1000.0 / 30.0;
+/// The least part of that work, for a time that is far shorter.
+const SLOWEST: f64 = 0.25;
+
 impl Rays {
+    /// A picture begins so long after the one before.
+    pub(super) fn begin(&mut self, gap_ms: f64, governor: &Governor) {
+        if !governor.has_budget() {
+            self.gap_ms = 0.0;
+        } else if self.gap_ms > 0.0 {
+            self.gap_ms += NEWS * (gap_ms.min(FULL_MS) - self.gap_ms);
+        } else {
+            self.gap_ms = FULL_MS;
+        }
+    }
+
+    /// Which part of the work that makes things better from picture to picture this one does. What is lit anew, how the
+    /// air glows and where clouds are takes as long to be right as with 30 pictures in a second, however many there are.
+    pub(super) fn pace(&self) -> f64 {
+        if self.gap_ms > 0.0 {
+            (self.gap_ms / FULL_MS).clamp(SLOWEST, 1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// What a frame took in which so many groups of rays were sent.
     pub(super) fn observe(&mut self, times: GpuTimes, groups: u32, governor: &Governor) {
         let Some(budget) = governor.budget_ms else {
@@ -185,11 +213,12 @@ impl Rays {
     /// Which part of so many groups there is time for.
     pub(super) fn part(&self, groups: u32) -> f64 {
         let cost = self.each_ms * f64::from(groups);
-        if cost > self.allowed_ms {
+        let fits = if cost > self.allowed_ms {
             (self.allowed_ms / cost).max(FEWEST)
         } else {
             1.0
-        }
+        };
+        fits.min(self.pace())
     }
 }
 
@@ -234,6 +263,24 @@ mod tests {
         assert!((1.9..2.05).contains(&took), "{took}");
         // And some even where there is no time at all.
         assert_eq!(rays(&budget, 1.0, 20.0).0, FEWEST);
+    }
+
+    #[test]
+    fn many_pictures_in_a_second_share_the_work_of_thirty() {
+        let pace = |governor: &Governor, gap_ms: f64| {
+            let mut rays = Rays::default();
+            for _ in 0..200 {
+                rays.begin(gap_ms, governor);
+            }
+            assert_eq!(rays.part(240), rays.pace());
+            rays.pace()
+        };
+        let budget = Governor::budget(8.0);
+        assert_eq!(pace(&budget, 100.0), 1.0);
+        assert!((pace(&budget, 1000.0 / 60.0) - 0.5).abs() < 1e-6);
+        assert_eq!(pace(&budget, 2.0), SLOWEST);
+        // Nobody asks how long pictures take.
+        assert_eq!(pace(&Governor::default(), 2.0), 1.0);
     }
 
     #[test]

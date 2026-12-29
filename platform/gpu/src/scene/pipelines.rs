@@ -30,8 +30,8 @@ pub(super) const SAMPLES: u32 = 4;
 /// How far each pixel has come since the last picture, how much of the history holds, and distance.
 /// For things that move by themselves how far they have come and the distance they had.
 pub(super) const WAY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// What has added up, and how much that is.
-pub(super) const HISTORY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// How much has added up, as a share of the most.
+pub(super) const COUNT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Samples that a pixel of the scene has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -311,6 +311,7 @@ impl Layouts {
                     storage,
                     image(D3),
                     texture(float(false), D3, false),
+                    plain(false),
                 ],
             ),
             finish: layout("finish", &finish),
@@ -346,6 +347,7 @@ impl Layouts {
                     image(D2),
                     filtering,
                     storage,
+                    image(D2),
                 ],
             ),
             water: layout("water", &[uniform, plain(false), image(D2)]),
@@ -519,7 +521,7 @@ macro_rules! wgsl {
 
 /// The same shaders, from the folder in `FORGE_SHADERS` if that is set, so that a change to them needs no build. What
 /// is not there stays as it was built.
-fn fresh(text: &'static str) -> Cow<'static, str> {
+pub(super) fn fresh(text: &'static str) -> Cow<'static, str> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let folder = FOLDER.get_or_init(|| std::env::var_os("FORGE_SHADERS").map(PathBuf::from));
     folder.as_ref().map_or(Cow::Borrowed(text), |folder| {
@@ -642,6 +644,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
         "upscale",
         wgsl!(
             "globals.wgsl",
+            "stored.wgsl",
             "fullscreen.wgsl",
             "light_scale.wgsl",
             "upscale.wgsl"
@@ -1363,12 +1366,12 @@ impl Pipelines {
             switches: &[],
             wire: false,
         };
-        let full = |label: &str,
+        let with = |label: &str,
                     layout: &wgpu::BindGroupLayout,
                     module: &wgpu::ShaderModule,
                     fragment: &str,
-                    format: wgpu::TextureFormat,
-                    blend: Option<wgpu::BlendState>| {
+                    (format, blend): (wgpu::TextureFormat, Option<wgpu::BlendState>),
+                    switches: &[(&str, f64)]| {
             Recipe {
                 label,
                 layouts: &[layout],
@@ -1383,10 +1386,18 @@ impl Pipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                switches: &[],
+                switches,
                 wire: false,
             }
             .build(device)
+        };
+        let full = |label: &str,
+                    layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    fragment: &str,
+                    format: wgpu::TextureFormat,
+                    blend: Option<wgpu::BlendState>| {
+            with(label, layout, module, fragment, (format, blend), &[])
         };
         let adding = || {
             let [moved, past, upscale] =
@@ -1409,14 +1420,7 @@ impl Pipelines {
                     .build(device)
                 }),
                 past: full("past", &layouts.past, &past, "fs_past", WAY, None),
-                upscale: full(
-                    "upscale",
-                    &layouts.upscale,
-                    &upscale,
-                    "fs_upscale",
-                    HISTORY,
-                    None,
-                ),
+                upscale: super::temporal::upscaling(device, &layouts.upscale, &upscale, light),
             }
         };
         let one = sampling == Sampling::One;
@@ -1561,13 +1565,13 @@ impl Pipelines {
                     cache: None,
                 })
             },
-            occlusion: full(
+            occlusion: with(
                 "occlusion",
                 &layouts.occlusion,
                 &occlusion,
                 "fs_occlusion",
-                OCCLUSION,
-                None,
+                (OCCLUSION, None),
+                &[adds_up(sampling.count())],
             ),
             blur: full(
                 "occlusion blur",

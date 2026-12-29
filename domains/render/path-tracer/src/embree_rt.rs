@@ -1114,7 +1114,16 @@ impl CpuRtAccel for StudioBvhAccel {
 
     #[inline]
     fn occluded(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool {
-        self.intersect_closest(origin, dir, t_min, t_max).is_some()
+        if !valid_ray(origin, dir, t_min, t_max) {
+            return false;
+        }
+        let ray = Ray {
+            origin: Vec3::new(f64::from(origin[0]), f64::from(origin[1]), f64::from(origin[2])),
+            dir: Vec3::new(f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])),
+            t_min: f64::from(t_min),
+            t_max: f64::from(t_max),
+        };
+        self.bvh.any_hit_opaque(&ray)
     }
 }
 

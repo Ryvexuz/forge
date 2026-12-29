@@ -41,6 +41,7 @@ use super::pipelines::{
     Sampling, Stage, source, without,
 };
 use super::plants;
+use super::quick::Mixed;
 use super::shutter::{Moving, Shutter, smeared};
 use super::sizes::Gaze;
 use super::sky::Atmosphere;
@@ -60,9 +61,10 @@ use foundation::file_bytes::FileBytes;
 use materials::Compiled;
 use picture_blocks::Store;
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
+use threads::Later;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
 /// The widest has a pixel for 128 by 128, so glare fades over a third of the picture.
@@ -715,6 +717,8 @@ pub struct SceneRenderer {
     rest: Rest,
     /// How many there were.
     frames: u64,
+    /// When the last picture began.
+    begun: Option<std::time::Instant>,
     stats: SceneStats,
     format: wgpu::TextureFormat,
     /// Format of the scene before tone mapping.
@@ -931,6 +935,7 @@ impl SceneRenderer {
             rays: Rays::default(),
             rest: Rest::default(),
             frames: 0,
+            begun: None,
             stats: SceneStats::default(),
             format,
             light,
@@ -1539,6 +1544,10 @@ impl SceneRenderer {
             self.governor.observe(times, steady);
             self.rays.observe(times, groups, &self.governor);
         }
+        let now = std::time::Instant::now();
+        let gap = (self.begun.replace(now))
+            .map_or(f64::INFINITY, |then| (now - then).as_secs_f64() * 1000.0);
+        self.rays.begin(gap, &self.governor);
         self.set_sampling(sampling);
         self.frames += 1;
         let full = std::mem::take(&mut self.rest).full;
@@ -1562,8 +1571,11 @@ impl SceneRenderer {
         let changed = if bounces {
             let outlooks = mirrored && self.quality.outlooks > 0;
             let units = self.quality.ray_units;
-            self.bounce
-                .begin(&self.ctx, &self.layouts.frame, outlooks, units)
+            self.bounce.begin(
+                &self.ctx,
+                &self.layouts.frame,
+                [outlooks, units, adds, self.waits],
+            )
         } else {
             self.bounce.end(&self.ctx.device)
         };
@@ -1597,7 +1609,7 @@ impl SceneRenderer {
                 self.temporal = None;
             } else if self.temporal.as_ref().is_none_or(|t| t.size != size) {
                 self.temporal = None;
-                self.temporal = Some(Temporal::new(&self.ctx.device, size));
+                self.temporal = Some(Temporal::new(&self.ctx.device, size, self.light));
             }
             self.targets = Some(self.create_targets(wanted));
         }
@@ -2075,8 +2087,8 @@ impl SceneRenderer {
             let maps = lamp_shadows.maps(own).iter().enumerate();
             let shown = maps.map(|(m, map)| {
                 let mut shading = Vec::new();
-                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut DefaultHasher)| {
-                    let mut hash = DefaultHasher::new();
+                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut Mixed)| {
+                    let mut hash = Mixed::default();
                     say(&mut hash);
                     let name = hash.finish();
                     shading.push(Shading { name, ball });
@@ -2475,7 +2487,7 @@ impl SceneRenderer {
         if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
             && self.mist.ready()
         {
-            cells.turn(&ctx, mist, globals.view_proj, &view);
+            cells.turn(&ctx, mist, globals.view_proj, &view, self.rays.pace());
             globals.mist[0] = 1.0;
         }
         globals.finish[2] = f32::from(u8::from(self.format.is_srgb()));
@@ -2544,7 +2556,7 @@ impl SceneRenderer {
                 sky: self.atmosphere.picture(),
             };
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            self.clouds.make(&ctx, &mut encoder, given, true, None);
+            self.clouds.make(&ctx, &mut encoder, given, true, 1.0, None);
             crate::submit(queue, Some(encoder.finish()));
             self.painted_as = None;
             self.painted.forget();
@@ -2650,8 +2662,16 @@ impl SceneRenderer {
         };
         let mut encoder = next();
         // To translate all that for the driver takes longer than anything else here, so several
-        // threads do it, each a part.
+        // threads do it, each a part, and begin while the rest is still recorded.
         let mut parts_done = Vec::new();
+        let translate = |part: wgpu::CommandEncoder| {
+            threads::Pool::shared().later(move || {
+                let zone = profiler::open!("driver: a part");
+                let done = part.finish();
+                zone.end();
+                done
+            })
+        };
         if let Some(timer) = &mut self.timer {
             timer.begin(&ctx, self.bounce.groups());
         }
@@ -2665,8 +2685,8 @@ impl SceneRenderer {
                 globals: &self.globals,
                 sky: self.atmosphere.picture(),
             };
-            self.clouds
-                .make(&ctx, &mut encoder, given, false, Some(stamps));
+            let pace = self.rays.pace();
+            (self.clouds).make(&ctx, &mut encoder, given, false, pace, Some(stamps));
         }
         self.models.choose(&mut encoder, stamps);
         self.hiding.before(&mut encoder, stamps);
@@ -2677,11 +2697,11 @@ impl SceneRenderer {
         let cut_at = std::cell::Cell::new(0_u32);
         // What costs as much to hand over as so many draws, but is none.
         let besides = std::cell::Cell::new(0_u32);
-        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<wgpu::CommandEncoder>| {
+        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<Later<_>>| {
             let all = draws.get() + besides.get();
             if all - cut_at.get() >= WORTH_A_THREAD {
                 cut_at.set(all);
-                done.push(std::mem::replace(encoder, next()));
+                done.push(translate(std::mem::replace(encoder, next())));
             }
         };
         let supply = |revealed| {
@@ -2942,8 +2962,8 @@ impl SceneRenderer {
                 globals: &self.globals,
                 sky: self.atmosphere.picture(),
             };
-            self.clouds
-                .look(&ctx, enc, given, above, &view, self.stills, stamps);
+            let pace = self.rays.pace();
+            (self.clouds).look(&ctx, enc, given, above, &view, self.stills, pace, stamps);
         }
         if shades {
             let [rough, smooth] = &targets.occlusion;
@@ -2953,7 +2973,8 @@ impl SceneRenderer {
             full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
         if let Some(nearby) = gathers {
-            self.bounce.gather(enc, &targets.before, nearby, stamps);
+            self.bounce
+                .gather(&ctx, enc, &targets.before, nearby, stamps);
         } else if let Some(nearby) = targets.nearby.as_ref().filter(|_| shades) {
             // The scene pass reads it there even as long as shaders for bounced light are not ready.
             let [.., open] = &nearby.views[targets.now];
@@ -3049,7 +3070,7 @@ impl SceneRenderer {
             }
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
-                self.grass.draw(&mut pass, &p.blades);
+                self.grass.draw(&mut pass, &p.blades, f32::INFINITY);
             }
             pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
@@ -3241,7 +3262,7 @@ impl SceneRenderer {
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
                 if grass.iter().any(|patch| patch.away < sways) {
-                    self.grass.draw(&mut pass, &adding.blades);
+                    self.grass.draw(&mut pass, &adding.blades, sways);
                 }
                 let kind = (sampling, lacks);
                 let count = self.waters.draw_moved(gpu, &mut pass, &basin, kind);
@@ -3278,18 +3299,11 @@ impl SceneRenderer {
                     TextureView(&temporal.pictures[1 - turn]),
                     Sampler(&self.clamped),
                     self.eyes.state.as_entire_binding(),
+                    TextureView(&temporal.counts[1 - turn]),
                 ],
             );
             let to = &temporal.pictures[turn];
-            full(
-                enc,
-                "upscale",
-                &adding.upscale,
-                &from,
-                to,
-                Part::Resolve,
-                clear,
-            );
+            temporal.add(enc, &adding.upscale, &from, stamps);
             let open = frame.environment.post.shutter;
             if open > 0.0 && self.quality.shutter && frame.display == Display::Lit {
                 let moving = Moving {
@@ -3325,11 +3339,10 @@ impl SceneRenderer {
         }
         if eyes::wanted(&frame.environment.post) && frame.display == Display::Lit {
             let post = (&frame.environment.post, frame.time);
-            let added = self.temporal.as_ref().map(|t| &t.pictures[turn]);
+            // Where pictures add up the samples of this one say as well how bright it is, and are fewer to read.
             let resolved = blurred.as_ref().or(targets.resolved.as_ref());
-            if let Some(picture) = resolved.or(added) {
-                self.eyes.look(&ctx, enc, (picture, !adds), post, stamps);
-            }
+            let picture = resolved.unwrap_or(&targets.color);
+            self.eyes.look(&ctx, enc, (picture, !adds), post, stamps);
         }
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };
@@ -3344,7 +3357,9 @@ impl SceneRenderer {
                 overlay: &targets.overlay.texture,
                 lookup: &self.lookup.0,
             };
-            (ending.bright(&picture), ending.of(&picture))
+            let counts = self.temporal.as_ref().map(|t| &t.counts[turn]);
+            let present = ending.of(&picture, counts.unwrap_or(&self.nothing));
+            (ending.bright(&picture), present)
         });
         let (bright, present) = match &blurred {
             Some((bright, present)) => (bright, present),
@@ -3413,15 +3428,12 @@ impl SceneRenderer {
         }
         record.end();
         let hand_over = profiler::open!("hand over");
-        let translate = profiler::open!("for the driver");
-        parts_done.push(encoder);
-        let commands = threads::Pool::shared().map(parts_done, |part: wgpu::CommandEncoder| {
-            let zone = profiler::open!("driver: a part");
-            let done = part.finish();
-            zone.end();
-            done
-        });
-        translate.end();
+        let waits = profiler::open!("for the driver");
+        let last = encoder.finish();
+        // What no thread has begun yet is done here.
+        let mut commands: Vec<_> = parts_done.into_iter().map(Later::wait).collect();
+        commands.push(last);
+        waits.end();
         crate::submit(queue, commands);
         hand_over.end();
         if let Some(timer) = &mut self.timer {
@@ -3644,7 +3656,11 @@ impl SceneRenderer {
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
-                .map(|finished| ending.of(finished))
+                .enumerate()
+                .map(|(i, finished)| {
+                    let counts = self.temporal.as_ref().filter(|_| adds);
+                    ending.of(finished, counts.map_or(&self.nothing, |t| &t.counts[i]))
+                })
                 .collect(),
             // New textures read as zero, so an empty overlay is already on the GPU.
             overlay: Overlay {
@@ -3679,7 +3695,8 @@ struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    fn of(&self, finished: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// For a finished picture and how much of it has added up.
+    fn of(&self, finished: &wgpu::TextureView, counts: &wgpu::TextureView) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         let what = [
             self.globals.as_entire_binding(),
@@ -3690,6 +3707,7 @@ impl Ending<'_> {
             self.eyes.state.as_entire_binding(),
             TextureView(&self.eyes.around),
             TextureView(self.lookup),
+            TextureView(counts),
         ];
         let layout = &self.layouts.present;
         bind(&self.ctx.device, "present", layout, &what)

@@ -8,7 +8,7 @@ use game_runtime::world::ShownWater;
 use live_link::level_document::{ComponentKind, Path, Water};
 use live_link::water::Basin;
 
-use super::LevelEditor;
+use super::{Has, LevelEditor};
 
 /// The surfaces that were shown last.
 #[derive(Debug, Default)]
@@ -37,7 +37,9 @@ impl LevelEditor {
         let mut known = (self.basins_shown.lock()).unwrap_or_else(PoisonError::into_inner);
         if known.moment != Some(self.moment) {
             let old = std::mem::take(&mut known.all);
-            let waters = self.objects().filter_map(|id| Some((id, self.water(id)?)));
+            let roll = self.roll();
+            let waters = roll.with(Has::WATER);
+            let waters = waters.filter_map(|one| Some((one.id, self.water(one.id)?)));
             known.all = waters
                 .map(|(id, water)| self.basin(id, water, &old))
                 .collect();

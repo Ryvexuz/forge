@@ -6,6 +6,7 @@
 use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,8 +15,9 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, Grade, LoadedModel,
-    Lookup, ModelId, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Dress, Environment, Frame, Grade, GraphId,
+    GraphValue, LoadedModel, Lookup, ModelId, Paint, Placed, PointLight, Post, Quality,
+    SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Moon, Sky, Terrain};
 use picture_blocks::Store;
@@ -27,9 +29,9 @@ use super::game::Game;
 use super::greenery::Greenery;
 use super::marks::Marks;
 use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
-use super::models::{Model, Rows};
+use super::models::{Model, Rows, ShownPose};
 use super::package::PACKED_PICTURES;
-use super::picture::{Lens, Picture};
+use super::picture::{Lens, Picture, ShownModel};
 use super::pools::Pools;
 use super::project::{LoadedLevel, Project};
 use super::puffs::Puffs;
@@ -48,6 +50,8 @@ const SETTLED: u8 = 60;
 /// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
 /// fraction of a millisecond for the slowest cards and 240 MB per second.
 const UPLOADS: u64 = 4 << 20;
+/// The same for a window in which nobody plays: a level should be whole soon.
+const BROUGHT: u64 = 32 << 20;
 /// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
 const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
@@ -71,6 +75,10 @@ impl Look {
             Self::Ready(id) => Some(*id),
             _ => None,
         }
+    }
+
+    fn waits(&self) -> bool {
+        matches!(self, Self::Coming(_) | Self::Landing(_))
     }
 
     /// Goes on with one that is on its way, as far as `budget` bytes allow.
@@ -97,6 +105,26 @@ type Tried = (
     BTreeMap<String, Arc<gpu::scene::PictureFile>>,
 );
 
+/// A model of [`Show::keep_models`], as the renderer is told of it in each frame.
+struct Kept {
+    entity: EntityId,
+    id: ModelId,
+    place: Rows,
+    pose: Option<ShownPose>,
+    tint: [f32; 3],
+    glow: [f32; 3],
+    takes: u8,
+    paints: Vec<Paint>,
+    /// Those of [`Show::worn`].
+    dresses: Range<usize>,
+    chance: u32,
+    /// Pictures since it moved, as in [`Show::stood`].
+    images: u8,
+}
+
+/// What one of them wears: on which material, what, and with which values.
+type Worn = (Option<u32>, GraphId, Vec<GraphValue>);
+
 #[derive(Clone, Copy)]
 struct Stood {
     entity: EntityId,
@@ -109,6 +137,8 @@ struct Stood {
 pub struct Show {
     level: Option<Rc<LoadedLevel>>,
     models: BTreeMap<String, (Arc<Model>, Look)>,
+    /// Makes models ready for [`Self::bring_models`].
+    crew: Crew,
     floor: Floor,
     greenery: Greenery,
     /// Where the last picture was seen from.
@@ -120,6 +150,9 @@ pub struct Show {
     /// Where each entity was last drawn, and for how many images it has been there. In ascending
     /// order, each once.
     stood: Vec<Stood>,
+    /// In ascending order.
+    kept: Vec<Kept>,
+    worn: Vec<Worn>,
     lights: Vec<PointLight>,
     puffs: Puffs,
     marks: Marks,
@@ -150,7 +183,7 @@ impl Show {
         let world = game.world();
         if level.document.world.parts.is_some() && world.stream.is_smooth() {
             let models = world.assets.models().chain(world.far.models());
-            self.follow_models(models, &world.crew, renderer);
+            self.follow_models(models, &world.crew, UPLOADS, renderer);
         } else {
             let failed = self.set_models(world.assets.models(), renderer);
             if let Some((name, error)) = failed.first() {
@@ -359,6 +392,8 @@ impl Show {
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
+        // Those that are on their way are made ready here and now.
+        self.models.retain(|_, (_, look)| !look.waits());
         let known = self.models.iter().map(|(name, (model, _))| (name, model));
         if models.clone().count() == known.len()
             && (models.clone().zip(known))
@@ -388,6 +423,40 @@ impl Show {
         failed
     }
 
+    /// The same as [`Self::set_models`] without waiting for it: a window with a large level would
+    /// stand still for seconds. Call it again until [`Self::waits_for_models`] is `false`. What
+    /// cannot be drawn is in [`Self::take_notes`].
+    pub fn bring_models<'a>(
+        &mut self,
+        models: impl Iterator<Item = (&'a str, &'a Arc<Model>)> + Clone,
+        renderer: &mut SceneRenderer,
+    ) {
+        // One that shows and is another way now would be gone for a moment.
+        for (name, model) in models.clone() {
+            if let Some((has, look @ Look::Ready(_))) = self.models.get_mut(name)
+                && !Arc::ptr_eq(has, model)
+            {
+                let new = gpu::scene::Model::from_document(&model.document);
+                let new = add_model(new, renderer).unwrap_or_else(|error| {
+                    self.notes.push(format!("model `{name}`: {error}"));
+                    Look::Missing
+                });
+                *has = model.clone();
+                if let Some(old) = std::mem::replace(look, new).id() {
+                    renderer.remove_model(old);
+                }
+            }
+        }
+        let crew = std::mem::take(&mut self.crew);
+        self.follow_models(models, &crew, BROUGHT, renderer);
+        self.crew = crew;
+    }
+
+    /// Whether models are on their way to the graphics card.
+    pub fn waits_for_models(&self) -> bool {
+        self.models.values().any(|(_, look)| look.waits())
+    }
+
     /// The same for a world that is loaded in parts, where models come and go all the time. They
     /// are made ready beside the game and copied to the graphics card a little in each frame.
     /// Pictures leave them out until then, and those for good that cannot be drawn.
@@ -395,11 +464,11 @@ impl Show {
         &mut self,
         models: impl Iterator<Item = (&'a str, &'a Arc<Model>)>,
         crew: &Crew,
+        mut budget: u64,
         renderer: &mut SceneRenderer,
     ) {
         self.level = None;
         let mut old = std::mem::take(&mut self.models);
-        let mut budget = UPLOADS;
         for (name, model) in models {
             let known = old.remove(name);
             let (known, other) = match known {
@@ -519,6 +588,7 @@ impl Show {
         self.lens = None;
         self.root = None;
         self.stood.clear();
+        self.kept.clear();
         self.puffs.forget();
         self.marks.forget();
         self.wardrobe.forget();
@@ -562,7 +632,7 @@ impl Show {
             dresses.extend(self.wardrobe.dresses(&shown.dresses));
             worn.push(from..dresses.len());
         }
-        let mut models: Vec<Placed> = picture
+        let models: Vec<Placed> = picture
             .models
             .iter()
             .zip(worn)
@@ -601,6 +671,94 @@ impl Show {
             self.stood.sort_by_key(|stood| stood.entity);
             self.stood.dedup_by_key(|stood| stood.entity);
         }
+        self.frame_of(picture, models, seconds, draw)
+    }
+
+    /// Takes the models of a picture for all frames of [`Self::frame_kept`] from now on, for an
+    /// editor where the eye moves more often than the level changes. Do this again when any of them
+    /// or their materials change, and when [`Self::waits_for_models`] or the wardrobe waited.
+    pub fn keep_models(&mut self, models: &[ShownModel<'_>]) {
+        let mut before = std::mem::take(&mut self.kept).into_iter().peekable();
+        self.worn.clear();
+        for shown in models {
+            // An editor may still be reading it.
+            let Some(id) = (self.models.get(shown.model)).and_then(|(_, look)| look.id()) else {
+                continue;
+            };
+            let from = self.worn.len();
+            let dresses = self.wardrobe.dresses(&shown.dresses);
+            let worn = dresses.map(|dress| (dress.material, dress.graph, dress.values.to_vec()));
+            self.worn.extend(worn);
+            while before.next_if(|old| old.entity < shown.entity).is_some() {}
+            let old = before.next_if(|old| old.entity == shown.entity);
+            self.kept.push(Kept {
+                entity: shown.entity,
+                id,
+                place: shown.place,
+                pose: shown.pose.clone(),
+                tint: shown.tint,
+                glow: shown.glow,
+                takes: shown.takes,
+                paints: shown.paints.clone(),
+                dresses: from..self.worn.len(),
+                chance: chance_of(shown.entity, shown.model),
+                images: match old {
+                    Some(old) if old.place == shown.place => old.images,
+                    Some(_) => 0,
+                    None => SETTLED,
+                },
+            });
+        }
+    }
+
+    /// [`Self::frame`] with the models of [`Self::keep_models`]. Those of the picture do not count.
+    pub fn frame_kept<R>(
+        &mut self,
+        picture: &Picture<'_>,
+        seconds: f32,
+        draw: impl FnOnce(&Frame<'_>) -> R,
+    ) -> R {
+        let mut kept = std::mem::take(&mut self.kept);
+        let worn = std::mem::take(&mut self.worn);
+        let dresses = worn.iter().map(|(material, graph, values)| Dress {
+            material: *material,
+            graph: *graph,
+            values,
+        });
+        let dresses: Vec<Dress> = dresses.collect();
+        let models = kept.iter().map(|one| {
+            let pose = one.pose.as_ref();
+            Placed {
+                joints: pose.map_or(&[], |pose| &pose.joints),
+                weights: pose.map_or(&[], |pose| &pose.shapes),
+                still: one.images >= SETTLED && pose.is_none(),
+                tint: one.tint,
+                glow: one.glow,
+                takes: one.takes,
+                paints: &one.paints,
+                dresses: &dresses[one.dresses.clone()],
+                key: key_of(one.entity),
+                chance: one.chance,
+                ..Placed::new(one.id, one.place)
+            }
+        });
+        let done = self.frame_of(picture, models.collect(), seconds, draw);
+        for one in &mut kept {
+            one.images = one.images.saturating_add(1);
+        }
+        self.kept = kept;
+        self.worn = worn;
+        done
+    }
+
+    /// One image with these models and those that stand far away.
+    fn frame_of<R>(
+        &mut self,
+        picture: &Picture<'_>,
+        mut models: Vec<Placed<'_>>,
+        seconds: f32,
+        draw: impl FnOnce(&Frame<'_>) -> R,
+    ) -> R {
         models.extend(picture.far.iter().filter_map(|(name, place)| {
             let id = self.models.get(*name)?.1.id()?;
             Some(Placed {

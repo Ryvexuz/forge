@@ -481,8 +481,10 @@ pub(super) fn one_cascade(
     out
 }
 
-/// How far behind the sun a map may be, as a share of half its width. The edge of a shadow is as soft as the sun is
-/// wide, and off by no more than a 16th of that.
+/// From how far behind the sun a map has its turn, as a share of half its width. The edge of a shadow is as soft as the
+/// sun is wide, and with a slow one off by a 64th of that.
+const DUE: f32 = 1.0 / 32.0;
+/// How far behind a faster one may leave it, as they have turns one at a time.
 const BEHIND: f32 = 1.0 / 8.0;
 
 /// Where the sun was when each map was drawn. While it moves they follow in turns, as to draw all of them again for
@@ -501,13 +503,13 @@ impl Followed {
             let d = super::sub(sun, from);
             dot(d, d).sqrt()
         };
-        let allowed = BEHIND * size.max(0.0);
+        let size = size.max(0.0);
         let mut all = self.drawn.filter(|_| !cut).unwrap_or([sun; CASCADES]);
         let most = (0..CASCADES).max_by(|a, b| off(all[*a]).total_cmp(&off(all[*b])));
         for (i, from) in all.iter_mut().enumerate() {
             // One at a time before it is too late, and once the sun rests as well.
-            let turn = Some(i) == most && (rests || off(*from) > 0.5 * allowed);
-            if turn || off(*from) > allowed {
+            let turn = Some(i) == most && (rests || off(*from) > DUE * size);
+            if turn || off(*from) > BEHIND * size {
                 *from = sun;
             }
         }

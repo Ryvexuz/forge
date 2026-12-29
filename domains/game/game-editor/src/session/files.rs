@@ -197,12 +197,20 @@ impl Files {
             .collect()
     }
 
-    /// Take what is finished and start what is needed for `assets` and the
-    /// `pictures`. `true` if a model, a picture or a problem changed.
-    pub fn update(&mut self, assets: &BTreeMap<String, Asset>, pictures: &BTreeSet<&str>) -> bool {
+    /// Take what is finished and start what is needed for `assets` and the pictures. `true` if a
+    /// model, a picture or a problem changed. The pictures are `None` if they and the assets are the
+    /// same as in the last call.
+    pub fn update(
+        &mut self,
+        assets: &BTreeMap<String, Asset>,
+        pictures: Option<BTreeSet<String>>,
+    ) -> bool {
         let mut changed = false;
+        let mut news = pictures.is_some();
         loop {
-            match self.done.try_recv() {
+            let done = self.done.try_recv();
+            news |= done.is_ok();
+            match done {
                 Ok(Done::Read(path, read)) => {
                     let slot = self.models.entry(path).or_default();
                     slot.reading = false;
@@ -241,6 +249,26 @@ impl Files {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        if news {
+            changed |= self.ask_for(assets, pictures);
+        }
+        if !self.looking && (self.again || Instant::now() >= self.next_look) {
+            self.again = false;
+            let parts = self.models.values().flat_map(|slot| slot.stamps.keys());
+            let paths = assets.values().map(|asset| &asset.path).chain(parts);
+            self.looking = self.jobs.send(Job::Look(paths.cloned().collect())).is_ok();
+            self.next_look = Instant::now() + LOOK_EVERY;
+        }
+        changed
+    }
+
+    /// Has everything read that is new or changed. `true` if other pictures are wanted now.
+    fn ask_for(
+        &mut self,
+        assets: &BTreeMap<String, Asset>,
+        pictures: Option<BTreeSet<String>>,
+    ) -> bool {
+        let mut changed = false;
         for asset in assets.values().filter(|a| a.kind == AssetKind::Model) {
             let slot = self.models.entry(asset.path.clone()).or_default();
             let stale = slot.stamps.is_empty()
@@ -250,15 +278,17 @@ impl Files {
                 slot.reading = self.jobs.send(Job::Read(asset.path.clone())).is_ok();
             }
         }
-        self.pictures.retain(|path, _| {
-            let wanted = pictures.contains(path.as_str());
-            changed |= !wanted;
-            wanted
-        });
-        for path in pictures {
-            if !self.pictures.contains_key(*path) {
-                self.pictures.insert((*path).to_owned(), Plain::default());
-                changed = true;
+        if let Some(pictures) = pictures {
+            self.pictures.retain(|path, _| {
+                let wanted = pictures.contains(path);
+                changed |= !wanted;
+                wanted
+            });
+            for path in pictures {
+                self.pictures.entry(path).or_insert_with(|| {
+                    changed = true;
+                    Plain::default()
+                });
             }
         }
         for (path, plain) in &mut self.pictures {
@@ -270,13 +300,6 @@ impl Files {
                 let job = Job::Bytes(AssetKind::Texture, path.clone());
                 plain.reading = self.jobs.send(job).is_ok();
             }
-        }
-        if !self.looking && (self.again || Instant::now() >= self.next_look) {
-            self.again = false;
-            let parts = self.models.values().flat_map(|slot| slot.stamps.keys());
-            let paths = assets.values().map(|asset| &asset.path).chain(parts);
-            self.looking = self.jobs.send(Job::Look(paths.cloned().collect())).is_ok();
-            self.next_look = Instant::now() + LOOK_EVERY;
         }
         changed
     }

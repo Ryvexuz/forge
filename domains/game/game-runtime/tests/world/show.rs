@@ -3,11 +3,14 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use game_audio::{AudioEngine, EngineConfig};
-use game_runtime::world::{Model, Overlay, STEP, Show, SoundCommand, Speaker};
+use game_runtime::world::{Model, Overlay, Picture, STEP, Show, SoundCommand, Speaker};
 use game_script::{AnimationRequest, GameHost as _};
 use gpu::scene::SceneCapture;
+use live_link::level_document::{AssetKind, LevelDocument};
 
 use crate::support::{Folder, key_and_door, start, stick, wait};
 
@@ -263,4 +266,97 @@ fn the_gpu_draws_the_example() {
     let walking = draw(&game, "walking");
     assert_ne!(standing.rgba, walking.rgba);
     stick(&mut game, 0.0, 0.0);
+}
+
+#[test]
+fn models_that_come_beside_the_frames_look_like_those_that_were_waited_for() {
+    let folder = key_and_door();
+    let path = folder.join("levels/gate.bslevel");
+    let mut game = start(&path);
+    wait(&mut game, 30);
+    let (width, height) = (320, 180);
+    game.set_window(width as usize, height as usize);
+    let level = LevelDocument::load_from_path(&path).unwrap();
+    let models = level.assets.iter();
+    let models = models.filter(|(_, asset)| asset.kind == AssetKind::Model);
+    let models: Vec<(&str, Arc<Model>)> = models
+        .map(|(name, asset)| {
+            let data = fs::read(folder.join(&asset.path)).unwrap();
+            let model = Model::new(data, |uri| Err(uri.into())).unwrap();
+            (name.as_str(), Arc::new(model))
+        })
+        .collect();
+    assert!(models.len() >= 7);
+    let all = || models.iter().map(|(name, model)| (*name, model));
+    let look = |ready: &dyn Fn(&mut Show, &mut SceneCapture)| {
+        let mut capture = SceneCapture::new().unwrap();
+        let mut show = Show::default();
+        ready(&mut show, &mut capture);
+        assert!(!show.waits_for_models());
+        let notes = show.take_notes();
+        assert!(notes.is_empty(), "{notes:?}");
+        show.frame(&game.picture(), 0.0, |frame| {
+            assert_eq!(frame.models.len(), game.picture().models.len());
+            capture.capture_with(frame, width, height, |_, _| Ok(()))
+        })
+        .unwrap()
+        .rgba
+    };
+    let waited = look(&|show, capture| {
+        assert!(show.set_models(all(), capture.renderer_mut()).is_empty());
+    });
+    let came = look(&|show, capture| {
+        show.bring_models(all(), capture.renderer_mut());
+        let start = Instant::now();
+        while show.waits_for_models() {
+            assert!(start.elapsed() < Duration::from_secs(60), "they never come");
+            std::thread::sleep(Duration::from_millis(1));
+            show.bring_models(all(), capture.renderer_mut());
+        }
+    });
+    assert!(waited == came, "another picture");
+    // Whoever cannot wait any longer has them at once.
+    let hurried = look(&|show, capture| {
+        show.bring_models(all(), capture.renderer_mut());
+        assert!(show.set_models(all(), capture.renderer_mut()).is_empty());
+    });
+    assert!(waited == hurried, "another picture");
+}
+
+/// An editor keeps the list of models while only the eye moves.
+#[test]
+fn models_that_are_kept_are_drawn_like_those_of_a_picture() {
+    let folder = key_and_door();
+    let mut game = start(&folder.join("levels/gate.bslevel"));
+    wait(&mut game, 30);
+    let mut captures = [(); 2].map(|()| (Show::default(), SceneCapture::new().unwrap()));
+    for (show, capture) in &mut captures {
+        show.sync(&game, capture.renderer_mut()).unwrap();
+    }
+    let [(each, _), (kept, _)] = &mut captures;
+    let mut seen = BTreeSet::new();
+    let mut same = |picture: &Picture<'_>, changed: bool| {
+        if changed {
+            kept.keep_models(&picture.models);
+        }
+        let wanted = each.frame(picture, 0.0, |frame| format!("{:#?}", frame.models));
+        let given = kept.frame_kept(picture, 0.0, |frame| format!("{:#?}", frame.models));
+        assert!(wanted == given, "{wanted}\n{given}");
+        seen.insert(wanted);
+    };
+    stick(&mut game, 1.0, 0.0);
+    for _ in 0..20 {
+        wait(&mut game, 1);
+        same(&game.picture(), true);
+    }
+    // Then nothing changes any more, until that counts as standing still.
+    let mut picture = game.picture();
+    picture
+        .models
+        .iter_mut()
+        .for_each(|shown| shown.pose = None);
+    for frame in 0..70 {
+        same(&picture, frame == 0);
+    }
+    assert!(seen.len() > 20, "{}", seen.len());
 }

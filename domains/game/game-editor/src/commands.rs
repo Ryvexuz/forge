@@ -382,6 +382,10 @@ impl Session {
     /// Whether commands wait until the models that they need are read. A window must not stand
     /// still, so it says no, and reads them with [`Self::update`] in each frame.
     pub fn set_patient(&mut self, patient: bool) {
+        if patient {
+            // Whoever comes now finds the level as it is on the disk.
+            self.finish_saving();
+        }
         self.patient = patient;
     }
 

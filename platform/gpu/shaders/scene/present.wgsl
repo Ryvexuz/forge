@@ -6,6 +6,7 @@
 @group(0) @binding(5) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
 @group(0) @binding(6) var around: texture_3d<f32>;          // from eyes_soften.wgsl
 @group(0) @binding(7) var table: texture_3d<f32>;           // a colour for each colour, or a single texel
+@group(0) @binding(8) var counts: texture_2d<f32>;          // from upscale.wgsl
 
 // Khronos PBR Neutral, as in domains/render/render/shaders/pbr.wgsl. Base colours survive it.
 fn neutral(light: vec3<f32>) -> vec3<f32> {
@@ -97,29 +98,29 @@ fn decode(c: vec3<f32>) -> vec3<f32> {
 const CRISPER: f32 = 0.2;
 const CRISPEST: f32 = 0.32;
 
-fn told(p: vec2<i32>) -> vec4<f32> {
-    let limit = vec2<i32>(textureDimensions(scene)) - 1;
-    let c = textureLoad(scene, clamp(p, vec2<i32>(0), limit), 0);
-    return vec4<f32>(compressed(c.rgb * exposure()), c.a);
+// As `compressed` with the exposure, of which `dim` is one part.
+fn told(p: vec2<i32>, dim: f32) -> vec3<f32> {
+    let light = textureLoad(scene, p, 0).rgb;
+    return light / (dim + max(light.r, max(light.g, light.b)));
 }
 
 // Pictures that have added up are a little soft, as each is read between the pixels of the last one. This
 // takes away some of the four around, but never so much that a pixel would leave what a screen can show, as
 // the documentation of AMD's RCAS describes it. It comes last, so nothing of it adds up.
 fn crisp(p: vec2<i32>) -> vec3<f32> {
-    let own = told(p);
-    let c = own.rgb;
-    let a = told(p + vec2<i32>(-1, 0)).rgb;
-    let b = told(p + vec2<i32>(1, 0)).rgb;
-    let d = told(p + vec2<i32>(0, -1)).rgb;
-    let e = told(p + vec2<i32>(0, 1)).rgb;
+    let dim = 1.0 / exposure();
+    let limit = vec2<i32>(textureDimensions(scene)) - 1;
+    let c = told(p, dim);
+    let a = told(vec2<i32>(max(p.x - 1, 0), p.y), dim);
+    let b = told(vec2<i32>(min(p.x + 1, limit.x), p.y), dim);
+    let d = told(vec2<i32>(p.x, max(p.y - 1, 0)), dim);
+    let e = told(vec2<i32>(p.x, min(p.y + 1, limit.y)), dim);
     let low = min(min(min(a, b), min(d, e)), c);
     let high = max(max(max(a, b), max(d, e)), c);
     let room = max(-low / (4.0 * high + 1e-4), (1.0 - high) / (4.0 * low - 4.0001));
-    // From upscale.wgsl: how much there is of what adds up at most.
-    let most = mix(CRISPEST, CRISPER, smoothstep(0.25, 0.7, own.a));
+    let most = mix(CRISPEST, CRISPER, smoothstep(0.25, 0.7, textureLoad(counts, p, 0).r));
     let share = most * clamp(max(room.r, max(room.g, room.b)), -0.1875, 0.0);
-    return expanded((c + (a + b + d + e) * share) / (1.0 + 4.0 * share)) / exposure();
+    return expanded((c + (a + b + d + e) * share) / (1.0 + 4.0 * share)) * dim;
 }
 
 // Catmull-Rom in five fetches. It works on compressed light, so its sharpening does not ring
@@ -208,14 +209,13 @@ fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     if (g.finish.w > 0.5) {
         color = enlarged(in.uv);
         alpha = textureSampleLevel(scene, linear_clamp, in.uv, 0.0).a;
+    } else if (g.finish.w < -0.5) {
+        color = crisp(at);
+        alpha = 1.0;
     } else {
         let texel = textureLoad(scene, at, 0);
         color = texel.rgb;
         alpha = texel.a;
-        if (g.finish.w < -0.5) {
-            color = crisp(at);
-            alpha = 1.0;
-        }
     }
     let off = in.uv - 0.5;
     if (g.grade[1].w > 0.0 && alpha >= 1.0) {

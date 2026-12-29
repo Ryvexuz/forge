@@ -6,7 +6,8 @@ struct Cells {
     much: vec4<f32>,        // share of the light that a metre takes at the floor, 1 / the height at which a third
                             // is left, height of the floor, how much the air throws forward
     color: vec4<f32>,       // what is left of light that it scatters; w: share that this frame adds to the last ones
-    shift: vec4<f32>,       // where in its cell each place is looked at in this frame; w: its number
+    shift: vec4<f32>,       // where in its cell each place is looked at in this frame
+    turn: vec4<u32>,        // counts frames; one cell of how many has a look in each of them, a power of two
 };
 
 @group(1) @binding(0) var<uniform> m: Cells;
@@ -131,8 +132,18 @@ fn light_in(pos: vec3<f32>, dice: vec3<f32>, way: Within) -> vec3<f32> {
     return light;
 }
 
+// At least half of the cells go without a look in each frame. Those of a row go one after the other, first the one with
+// a look, so that nobody waits for others that have one.
 @compute @workgroup_size(4, 4, 4)
-fn cs_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cs_scatter(@builtin(global_invocation_id) at: vec3<u32>) {
+    let row = m.turn.y;
+    let first = at.y + at.z + m.turn.x;
+    for (var k = 0u; k < row; k = k + 1u) {
+        scatter(vec3<u32>(at.x * row + ((first + k) & (row - 1u)), at.yz), k > 0u);
+    }
+}
+
+fn scatter(id: vec3<u32>, rests: bool) {
     let count = textureDimensions(into);
     if (any(id >= count)) {
         return;
@@ -156,9 +167,7 @@ fn cs_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    // Half of the cells go without a look in each frame.
-    let odd = (id.x + id.y + id.z + u32(m.shift.w)) & 1u;
-    if (known.a >= 0.0 && odd == 1u) {
+    if (known.a >= 0.0 && rests) {
         textureStore(into, id, known);
         return;
     }
