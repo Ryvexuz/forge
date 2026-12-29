@@ -7,6 +7,8 @@ use mediaio::exr::{
     ExrBounds, ExrChannel, ExrCompression, ExrImage, ExrLayer, ExrLayout, ExrSamples,
 };
 use mediaio::limits::DecodeLimits;
+use threads::Pool;
+use threads::prelude::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRgba {
@@ -95,22 +97,158 @@ pub(crate) fn over(bg: [f32; 4], fg: [f32; 4]) -> [f32; 4] {
     [channel(0), channel(1), channel(2), alpha]
 }
 
+#[inline(always)]
 fn valid_pixel(p: &[f32; 4]) -> bool {
-    p.iter().all(|c| c.is_finite()) && (0.0..=1.0).contains(&p[3])
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3] >= 0.0 && p[3] <= 1.0
+}
+
+pub(crate) fn validate_pixels(
+    width: usize,
+    height: usize,
+    pixels: &[[f32; 4]],
+) -> Result<(), ImageError> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
+        return Err(ImageError::InvalidDimensions);
+    }
+    let valid = if pixels.len() >= 65_536 {
+        Pool::shared().run(|| {
+            pixels
+                .par_chunks(16_384)
+                .all(|chunk| chunk.iter().all(valid_pixel))
+        })
+    } else {
+        pixels.iter().all(valid_pixel)
+    };
+    if !valid {
+        return Err(ImageError::InvalidValue);
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn sample_bilinear_slice(
+    width: usize,
+    height: usize,
+    pixels: &[[f32; 4]],
+    x: f64,
+    y: f64,
+) -> [f32; 4] {
+    if x < -0.5 || y < -0.5 || x > (width as f64 - 0.5) || y > (height as f64 - 0.5) {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let fx = x.clamp(0.0, (width - 1) as f64);
+    let fy = y.clamp(0.0, (height - 1) as f64);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let ty = (fy - y0 as f64) as f32;
+    let p00 = pixels[y0 * width + x0];
+    let p10 = pixels[y0 * width + x1];
+    let p01 = pixels[y1 * width + x0];
+    let p11 = pixels[y1 * width + x1];
+    bilinear([p00, p10, p01, p11], tx, ty)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn composite_over_slices(
+    width: usize,
+    height: usize,
+    bg: &[[f32; 4]],
+    fg_w: usize,
+    fg_h: usize,
+    fg: &[[f32; 4]],
+    dx: f64,
+    dy: f64,
+) -> Result<ImageRgba, ImageError> {
+    validate_pixels(width, height, bg)?;
+    validate_pixels(fg_w, fg_h, fg)?;
+    if !dx.is_finite() || !dy.is_finite() {
+        return Err(ImageError::InvalidValue);
+    }
+    if width != fg_w || height != fg_h {
+        return Err(ImageError::InvalidDimensions);
+    }
+    let mut out = vec![[0.0_f32; 4]; bg.len()];
+    if bg.len() >= 16_384 {
+        Pool::shared().run(|| {
+            out.par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let bg_row = &bg[y * width..(y + 1) * width];
+                    let sy = y as f64 - dy;
+                    for (x, (dst, &bgp)) in dst_row.iter_mut().zip(bg_row).enumerate() {
+                        let fgp = sample_bilinear_slice(width, height, fg, x as f64 - dx, sy);
+                        *dst = over(bgp, fgp);
+                    }
+                });
+        });
+    } else {
+        for y in 0..height {
+            let row = y * width;
+            let sy = y as f64 - dy;
+            for x in 0..width {
+                let bgp = bg[row + x];
+                let fgp = sample_bilinear_slice(width, height, fg, x as f64 - dx, sy);
+                out[row + x] = over(bgp, fgp);
+            }
+        }
+    }
+    Ok(ImageRgba {
+        width,
+        height,
+        pixels: out,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_slices(
+    width: usize,
+    height: usize,
+    bg: &[[f32; 4]],
+    fg_w: usize,
+    fg_h: usize,
+    fg: &[[f32; 4]],
+    mode: MergeMode,
+    mix: f32,
+) -> Result<ImageRgba, ImageError> {
+    validate_pixels(width, height, bg)?;
+    validate_pixels(fg_w, fg_h, fg)?;
+    if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+        return Err(ImageError::InvalidValue);
+    }
+    if width != fg_w || height != fg_h {
+        return Err(ImageError::InvalidDimensions);
+    }
+    let mut pixels = vec![[0.0_f32; 4]; bg.len()];
+    if bg.len() >= 16_384 {
+        Pool::shared().run(|| {
+            pixels
+                .par_chunks_mut(4096)
+                .zip(bg.par_chunks(4096))
+                .zip(fg.par_chunks(4096))
+                .for_each(|((dst, b_blk), f_blk)| {
+                    for ((d, &b), &f) in dst.iter_mut().zip(b_blk).zip(f_blk) {
+                        *d = merge_pixel(b, f, mode, mix);
+                    }
+                });
+        });
+    } else {
+        for ((d, &b), &f) in pixels.iter_mut().zip(bg).zip(fg) {
+            *d = merge_pixel(b, f, mode, mix);
+        }
+    }
+    Ok(ImageRgba {
+        width,
+        height,
+        pixels,
+    })
 }
 
 impl ImageRgba {
     pub(crate) fn validate(&self) -> Result<(), ImageError> {
-        if self.width == 0
-            || self.height == 0
-            || self.width.checked_mul(self.height) != Some(self.pixels.len())
-        {
-            return Err(ImageError::InvalidDimensions);
-        }
-        if !self.pixels.iter().all(valid_pixel) {
-            return Err(ImageError::InvalidValue);
-        }
-        Ok(())
+        validate_pixels(self.width, self.height, &self.pixels)
     }
 
     pub fn filled(
@@ -166,22 +304,7 @@ impl ImageRgba {
 
     #[must_use]
     pub fn sample_bilinear(&self, x: f64, y: f64) -> [f32; 4] {
-        if x < -0.5 || y < -0.5 || x > (self.width as f64 - 0.5) || y > (self.height as f64 - 0.5) {
-            return [0.0, 0.0, 0.0, 0.0];
-        }
-        let fx = x.clamp(0.0, (self.width - 1) as f64);
-        let fy = y.clamp(0.0, (self.height - 1) as f64);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(self.width - 1);
-        let y1 = (y0 + 1).min(self.height - 1);
-        let tx = (fx - x0 as f64) as f32;
-        let ty = (fy - y0 as f64) as f32;
-        let p00 = self.get(x0, y0);
-        let p10 = self.get(x1, y0);
-        let p01 = self.get(x0, y1);
-        let p11 = self.get(x1, y1);
-        bilinear([p00, p10, p01, p11], tx, ty)
+        sample_bilinear_slice(self.width, self.height, &self.pixels, x, y)
     }
 
     #[must_use]
@@ -191,27 +314,16 @@ impl ImageRgba {
     }
 
     pub fn composite_over(&self, fg: &Self, dx: f64, dy: f64) -> Result<Self, ImageError> {
-        self.validate()?;
-        fg.validate()?;
-        if !dx.is_finite() || !dy.is_finite() {
-            return Err(ImageError::InvalidValue);
-        }
-        if self.width != fg.width || self.height != fg.height {
-            return Err(ImageError::InvalidDimensions);
-        }
-        let mut out = Vec::with_capacity(self.pixels.len());
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let bgp = self.get(x, y);
-                let fgp = fg.sample_bilinear(x as f64 - dx, y as f64 - dy);
-                out.push(over(bgp, fgp));
-            }
-        }
-        Ok(Self {
-            width: self.width,
-            height: self.height,
-            pixels: out,
-        })
+        composite_over_slices(
+            self.width,
+            self.height,
+            &self.pixels,
+            fg.width,
+            fg.height,
+            &fg.pixels,
+            dx,
+            dy,
+        )
     }
 
     #[must_use]
@@ -231,25 +343,16 @@ impl ImageRgba {
 
     /// Merges `fg` over `self` (`bg`) in linear floating point without clamping HDR RGB values.
     pub fn merge_with(&self, fg: &Self, mode: MergeMode, mix: f32) -> Result<Self, ImageError> {
-        self.validate()?;
-        fg.validate()?;
-        if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
-            return Err(ImageError::InvalidValue);
-        }
-        if self.width != fg.width || self.height != fg.height {
-            return Err(ImageError::InvalidDimensions);
-        }
-        let pixels = self
-            .pixels
-            .iter()
-            .zip(fg.pixels.iter())
-            .map(|(&b, &f)| merge_pixel(b, f, mode, mix))
-            .collect();
-        Ok(Self {
-            width: self.width,
-            height: self.height,
-            pixels,
-        })
+        merge_slices(
+            self.width,
+            self.height,
+            &self.pixels,
+            fg.width,
+            fg.height,
+            &fg.pixels,
+            mode,
+            mix,
+        )
     }
 }
 
@@ -317,7 +420,17 @@ pub fn apply_gaussian_blur(
     sigma_x: f32,
     sigma_y: f32,
 ) -> Result<ImageRgba, ImageError> {
-    img.validate()?;
+    apply_gaussian_blur_slice(img.width, img.height, &img.pixels, sigma_x, sigma_y)
+}
+
+pub(crate) fn apply_gaussian_blur_slice(
+    w: usize,
+    h: usize,
+    src_pixels: &[[f32; 4]],
+    sigma_x: f32,
+    sigma_y: f32,
+) -> Result<ImageRgba, ImageError> {
+    validate_pixels(w, h, src_pixels)?;
     if !sigma_x.is_finite()
         || !sigma_y.is_finite()
         || !(0.0..=256.0).contains(&sigma_x)
@@ -326,79 +439,150 @@ pub fn apply_gaussian_blur(
         return Err(ImageError::InvalidValue);
     }
     if sigma_x == 0.0 && sigma_y == 0.0 {
-        return Ok(img.clone());
+        return Ok(ImageRgba {
+            width: w,
+            height: h,
+            pixels: src_pixels.to_vec(),
+        });
     }
 
-    let w = img.width;
-    let h = img.height;
+    let n = w * h;
+    let use_par = n >= 16_384;
 
     // Premultiply RGB by alpha so transparent pixels do not tint opaque edges.
-    let mut premul: Vec<[f32; 4]> = img
-        .pixels
-        .iter()
-        .map(|&p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
-        .collect();
+    let mut premul = vec![[0.0_f32; 4]; n];
+    if use_par {
+        Pool::shared().run(|| {
+            premul
+                .par_chunks_mut(4096)
+                .zip(src_pixels.par_chunks(4096))
+                .for_each(|(dst, src)| {
+                    for (d, &p) in dst.iter_mut().zip(src) {
+                        *d = [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]];
+                    }
+                });
+        });
+    } else {
+        for (d, &p) in premul.iter_mut().zip(src_pixels) {
+            *d = [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]];
+        }
+    }
 
     // Horizontal pass
-    let mut horiz = vec![[0.0_f32; 4]; w * h];
+    let mut horiz = vec![[0.0_f32; 4]; n];
     if sigma_x > 0.0 {
         let kernel = gaussian_kernel_1d(sigma_x);
         let radius = (kernel.len() / 2) as isize;
         let max_x = (w - 1) as isize;
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
+        let horiz_row = |dst_row: &mut [[f32; 4]], src_row: &[[f32; 4]]| {
+            let rad_u = radius as usize;
+            let inner_start = rad_u.min(w);
+            let inner_end = w.saturating_sub(rad_u).max(inner_start);
+            for (x, dst_px) in dst_row[..inner_start].iter_mut().enumerate() {
                 let mut acc = [0.0_f32; 4];
                 for (ki, &weight) in kernel.iter().enumerate() {
                     let sx = (x as isize + ki as isize - radius).clamp(0, max_x) as usize;
-                    let p = premul[row + sx];
+                    let p = src_row[sx];
                     acc[0] += p[0] * weight;
                     acc[1] += p[1] * weight;
                     acc[2] += p[2] * weight;
                     acc[3] += p[3] * weight;
                 }
-                horiz[row + x] = acc;
+                *dst_px = acc;
+            }
+            for (off, dst_px) in dst_row[inner_start..inner_end].iter_mut().enumerate() {
+                let base = inner_start + off - rad_u;
+                let mut acc = [0.0_f32; 4];
+                for (ki, &weight) in kernel.iter().enumerate() {
+                    let p = src_row[base + ki];
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+                *dst_px = acc;
+            }
+            for (off, dst_px) in dst_row[inner_end..].iter_mut().enumerate() {
+                let x = inner_end + off;
+                let mut acc = [0.0_f32; 4];
+                for (ki, &weight) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - radius).clamp(0, max_x) as usize;
+                    let p = src_row[sx];
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+                *dst_px = acc;
+            }
+        };
+        if use_par {
+            Pool::shared().run(|| {
+                horiz
+                    .par_chunks_mut(w)
+                    .zip(premul.par_chunks(w))
+                    .for_each(|(dst_row, src_row)| horiz_row(dst_row, src_row));
+            });
+        } else {
+            for (dst_row, src_row) in horiz.chunks_exact_mut(w).zip(premul.chunks_exact(w)) {
+                horiz_row(dst_row, src_row);
             }
         }
     } else {
         horiz.copy_from_slice(&premul);
     }
 
-    // Vertical pass
+    // Vertical pass (row-streaming in exact `ki` order for bit-exact parity) + unpremultiply.
     if sigma_y > 0.0 {
         let kernel = gaussian_kernel_1d(sigma_y);
         let radius = (kernel.len() / 2) as isize;
         let max_y = (h - 1) as isize;
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let mut acc = [0.0_f32; 4];
-                for (ki, &weight) in kernel.iter().enumerate() {
-                    let sy = (y as isize + ki as isize - radius).clamp(0, max_y) as usize;
-                    let p = horiz[sy * w + x];
+        let vert_row = |y: usize, dst_row: &mut [[f32; 4]]| {
+            dst_row.fill([0.0_f32; 4]);
+            for (ki, &weight) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - radius).clamp(0, max_y) as usize;
+                let src_row = &horiz[sy * w..(sy + 1) * w];
+                for (acc, &p) in dst_row.iter_mut().zip(src_row) {
                     acc[0] += p[0] * weight;
                     acc[1] += p[1] * weight;
                     acc[2] += p[2] * weight;
                     acc[3] += p[3] * weight;
                 }
-                premul[row + x] = acc;
+            }
+            for p in dst_row {
+                let alpha = p[3].clamp(0.0, 1.0);
+                if alpha > 0.0 {
+                    let inv = 1.0 / alpha;
+                    p[0] *= inv;
+                    p[1] *= inv;
+                    p[2] *= inv;
+                    p[3] = alpha;
+                } else {
+                    *p = [0.0; 4];
+                }
+            }
+        };
+        if use_par {
+            Pool::shared().run(|| {
+                premul
+                    .par_chunks_mut(w)
+                    .enumerate()
+                    .for_each(|(y, dst_row)| vert_row(y, dst_row));
+            });
+        } else {
+            for (y, dst_row) in premul.chunks_exact_mut(w).enumerate() {
+                vert_row(y, dst_row);
             }
         }
     } else {
-        premul.copy_from_slice(&horiz);
-    }
-
-    // Unpremultiply back to straight linear RGBA.
-    for p in &mut premul {
-        let alpha = p[3].clamp(0.0, 1.0);
-        if alpha > 0.0 {
-            let inv = 1.0 / alpha;
-            p[0] *= inv;
-            p[1] *= inv;
-            p[2] *= inv;
-            p[3] = alpha;
-        } else {
-            *p = [0.0; 4];
+        for (dst, &p) in premul.iter_mut().zip(&horiz) {
+            let alpha = p[3].clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                let inv = 1.0 / alpha;
+                *dst = [p[0] * inv, p[1] * inv, p[2] * inv, alpha];
+            } else {
+                *dst = [0.0; 4];
+            }
         }
     }
 

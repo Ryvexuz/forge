@@ -3,8 +3,10 @@
 use color::ocio::Lut3D as ColorLut3D;
 use color::ocio_lut::BakedLut3D;
 use color::{ColorPipeline, ColorPipelineSpec};
+use threads::Pool;
+use threads::prelude::*;
 
-use crate::image::{ImageError, ImageRgba};
+use crate::image::{ImageError, ImageRgba, validate_pixels};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorWheelsGrade {
@@ -44,19 +46,82 @@ pub fn grade_pixel_scalar(rgb: [f32; 3], g: &ColorWheelsGrade) -> [f32; 3] {
     c
 }
 
+#[inline]
+fn grade_pixel_precomputed(
+    rgb: [f32; 3],
+    exp_mul: f32,
+    gain: [f32; 3],
+    lift: [f32; 3],
+    inv_gamma: [f32; 3],
+    saturation: f32,
+) -> [f32; 3] {
+    let mut c = [0.0_f32; 3];
+    for ch in 0..3 {
+        let base = ((rgb[ch] * exp_mul * gain[ch]) + lift[ch]).clamp(0.0, 100.0);
+        let p = inv_gamma[ch];
+        c[ch] = if p == 1.0 {
+            base.clamp(0.0, 1.0)
+        } else {
+            base.powf(p).clamp(0.0, 1.0)
+        };
+    }
+    let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    for val in &mut c {
+        *val = (luma + (*val - luma) * saturation).clamp(0.0, 1.0);
+    }
+    c
+}
+
 #[must_use]
 pub fn apply_color_grade(img: &ImageRgba, grade: &ColorWheelsGrade) -> ImageRgba {
-    let pixels = img
-        .pixels
-        .iter()
-        .map(|&p| {
-            let rgb = grade_pixel_scalar([p[0], p[1], p[2]], grade);
-            [rgb[0], rgb[1], rgb[2], p[3]]
-        })
-        .collect();
+    apply_color_grade_slice(img.width, img.height, &img.pixels, grade)
+}
+
+pub(crate) fn apply_color_grade_slice(
+    width: usize,
+    height: usize,
+    src_pixels: &[[f32; 4]],
+    grade: &ColorWheelsGrade,
+) -> ImageRgba {
+    let exp_mul = 2.0_f32.powf(grade.exposure_stops);
+    let inv_gamma = [
+        1.0 / grade.gamma[0].max(1e-4),
+        1.0 / grade.gamma[1].max(1e-4),
+        1.0 / grade.gamma[2].max(1e-4),
+    ];
+    let gain = grade.gain;
+    let lift = grade.lift;
+    let sat = grade.saturation;
+    let mut pixels = vec![[0.0_f32; 4]; src_pixels.len()];
+    if src_pixels.len() >= 16_384 {
+        Pool::shared().run(|| {
+            pixels
+                .par_chunks_mut(4096)
+                .zip(src_pixels.par_chunks(4096))
+                .for_each(|(dst, src)| {
+                    for (d, &p) in dst.iter_mut().zip(src) {
+                        let rgb = grade_pixel_precomputed(
+                            [p[0], p[1], p[2]],
+                            exp_mul,
+                            gain,
+                            lift,
+                            inv_gamma,
+                            sat,
+                        );
+                        *d = [rgb[0], rgb[1], rgb[2], p[3]];
+                    }
+                });
+        });
+    } else {
+        for (d, &p) in pixels.iter_mut().zip(src_pixels) {
+            let rgb =
+                grade_pixel_precomputed([p[0], p[1], p[2]], exp_mul, gain, lift, inv_gamma, sat);
+            *d = [rgb[0], rgb[1], rgb[2], p[3]];
+        }
+    }
     ImageRgba {
-        width: img.width,
-        height: img.height,
+        width,
+        height,
         pixels,
     }
 }
@@ -260,10 +325,19 @@ pub fn apply_lut3d(
     lut: &Lut3DSource,
     interpolation: Lut3DInterpolation,
 ) -> Result<ImageRgba, ImageError> {
-    img.validate()?;
+    apply_lut3d_slice(img.width, img.height, &img.pixels, lut, interpolation)
+}
+
+pub(crate) fn apply_lut3d_slice(
+    width: usize,
+    height: usize,
+    src_pixels: &[[f32; 4]],
+    lut: &Lut3DSource,
+    interpolation: Lut3DInterpolation,
+) -> Result<ImageRgba, ImageError> {
+    validate_pixels(width, height, src_pixels)?;
     lut.validate()?;
-    let pixels = img
-        .pixels
+    let pixels = src_pixels
         .iter()
         .map(|&p| {
             let rgb = lut.sample([p[0], p[1], p[2]], interpolation);
@@ -271,8 +345,8 @@ pub fn apply_lut3d(
         })
         .collect();
     let out = ImageRgba {
-        width: img.width,
-        height: img.height,
+        width,
+        height,
         pixels,
     };
     out.validate()?;
@@ -285,15 +359,24 @@ pub fn apply_color_pipeline(
     img: &ImageRgba,
     pipeline: &ColorPipeline,
 ) -> Result<ImageRgba, ImageError> {
-    img.validate()?;
-    let w = u32::try_from(img.width).map_err(|_| ImageError::InvalidDimensions)?;
-    let h = u32::try_from(img.height).map_err(|_| ImageError::InvalidDimensions)?;
+    apply_color_pipeline_slice(img.width, img.height, &img.pixels, pipeline)
+}
+
+pub(crate) fn apply_color_pipeline_slice(
+    width: usize,
+    height: usize,
+    src_pixels: &[[f32; 4]],
+    pipeline: &ColorPipeline,
+) -> Result<ImageRgba, ImageError> {
+    validate_pixels(width, height, src_pixels)?;
+    let w = u32::try_from(width).map_err(|_| ImageError::InvalidDimensions)?;
+    let h = u32::try_from(height).map_err(|_| ImageError::InvalidDimensions)?;
     let pixels = pipeline
-        .transform_rgba_f32(w, h, &img.pixels)
+        .transform_rgba_f32(w, h, src_pixels)
         .map_err(|e| ImageError::Color(e.to_string()))?;
     let out = ImageRgba {
-        width: img.width,
-        height: img.height,
+        width,
+        height,
         pixels,
     };
     out.validate()?;
@@ -305,6 +388,15 @@ pub fn apply_ocio_transform(
     img: &ImageRgba,
     spec: &ColorPipelineSpec,
 ) -> Result<ImageRgba, ImageError> {
+    apply_ocio_transform_slice(img.width, img.height, &img.pixels, spec)
+}
+
+pub(crate) fn apply_ocio_transform_slice(
+    width: usize,
+    height: usize,
+    src_pixels: &[[f32; 4]],
+    spec: &ColorPipelineSpec,
+) -> Result<ImageRgba, ImageError> {
     let pipeline = spec.build().map_err(|e| ImageError::Color(e.to_string()))?;
-    apply_color_pipeline(img, &pipeline)
+    apply_color_pipeline_slice(width, height, src_pixels, &pipeline)
 }
