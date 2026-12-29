@@ -210,18 +210,43 @@ macro_rules! reflect {
             }
         }
 
+        impl $name {
+            #[doc(hidden)]
+            fn __reflect_cached_desc() -> &'static $crate::desc::TypeDesc {
+                static DESC: ::std::sync::OnceLock<$crate::desc::TypeDesc> =
+                    ::std::sync::OnceLock::new();
+                DESC.get_or_init(|| {
+                    $crate::desc::TypeDesc::new(
+                        ::core::stringify!($name),
+                        $version,
+                        ::std::vec![
+                            $($crate::__reflect_attrs!(
+                                $crate::desc::FieldDesc::new(
+                                    ::core::stringify!($field),
+                                    <$ty as $crate::macros::Field>::kind()
+                                ),
+                                $ty;
+                                $($($attrs)*)?
+                            )),*
+                        ],
+                    )
+                    .expect(::core::concat!(
+                        "reflect!: invalid descriptor for ",
+                        ::core::stringify!($name)
+                    ))
+                })
+            }
+        }
+
         impl $crate::desc::Reflect for $name {
             fn desc() -> $crate::desc::TypeDesc {
-                $crate::desc::TypeDesc::new(::core::stringify!($name), $version, ::std::vec![
-                    $($crate::__reflect_attrs!(
-                        $crate::desc::FieldDesc::new(
-                            ::core::stringify!($field), <$ty as $crate::macros::Field>::kind()
-                        ), $ty; $($($attrs)*)?
-                    )),*
-                ]).expect(::core::concat!("reflect!: invalid descriptor for ", ::core::stringify!($name)))
+                ::core::clone::Clone::clone(Self::__reflect_cached_desc())
             }
             fn dyn_desc(&self) -> $crate::desc::TypeDesc {
-                <Self as $crate::desc::Reflect>::desc()
+                ::core::clone::Clone::clone(Self::__reflect_cached_desc())
+            }
+            fn dyn_desc_ref(&self) -> ::core::option::Option<&$crate::desc::TypeDesc> {
+                ::core::option::Option::Some(Self::__reflect_cached_desc())
             }
             fn get(&self, index: usize) -> ::core::option::Option<$crate::value::Value> {
                 let names: &[&str] = &[$(::core::stringify!($field)),*];
