@@ -363,13 +363,14 @@ fn meshes(
             return Err(bad_accessor(pos, "position accessor must be VEC3 FLOAT"));
         }
         let bytes = data(pos, a, views, bin, 12, 4)?;
-        let mut positions = Vec::new();
+        let mut positions = Vec::with_capacity(a.count);
         for chunk in bytes.as_chunks::<12>().0 {
-            let p: [f32; 3] = std::array::from_fn(|k| {
-                let j = k * 4;
-                f32::from_le_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]])
-            });
-            if !p.iter().all(|v| v.is_finite()) {
+            let p = [
+                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+            ];
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
                 return Err(bad_accessor(pos, "non-finite position"));
             }
             positions.push(p);
@@ -391,17 +392,36 @@ fn meshes(
             _ => 4,
         };
         let bytes = data(idx, a, views, bin, size, size)?;
-        let mut indices = Vec::new();
-        for c in bytes.chunks_exact(size) {
-            let n = match size {
-                1 => u32::from(c[0]),
-                2 => u32::from(u16::from_le_bytes([c[0], c[1]])),
-                _ => u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
-            };
-            if u64::from(n) >= positions.len() as u64 {
-                return Err(bad_accessor(idx, "index >= vertex count"));
+        let mut indices = Vec::with_capacity(a.count);
+        let limit = positions.len() as u64;
+        match size {
+            1 => {
+                for &b in bytes {
+                    let n = u32::from(b);
+                    if u64::from(n) >= limit {
+                        return Err(bad_accessor(idx, "index >= vertex count"));
+                    }
+                    indices.push(n);
+                }
             }
-            indices.push(n);
+            2 => {
+                for c in bytes.as_chunks::<2>().0 {
+                    let n = u32::from(u16::from_le_bytes(*c));
+                    if u64::from(n) >= limit {
+                        return Err(bad_accessor(idx, "index >= vertex count"));
+                    }
+                    indices.push(n);
+                }
+            }
+            _ => {
+                for c in bytes.as_chunks::<4>().0 {
+                    let n = u32::from_le_bytes(*c);
+                    if u64::from(n) >= limit {
+                        return Err(bad_accessor(idx, "index >= vertex count"));
+                    }
+                    indices.push(n);
+                }
+            }
         }
         meshes.push(Mesh { positions, indices });
     }
@@ -1140,51 +1160,6 @@ fn glb_type_lanes(kind: &str) -> Option<usize> {
     }
 }
 
-fn glb_accessor_elem<'a>(
-    acc_idx: usize,
-    acc: &GlbSource,
-    views: &[GlbView],
-    bin: &'a [u8],
-    item: usize,
-    comp_size: usize,
-    lanes: usize,
-) -> Result<Option<&'a [u8]>, GltfError> {
-    let Some(view_idx) = acc.view else {
-        return Ok(None);
-    };
-    let view = views
-        .get(view_idx)
-        .ok_or(GltfError::BadIndex { kind: "bufferView", index: view_idx })?;
-    let elem_bytes = comp_size
-        .checked_mul(lanes)
-        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
-    let stride = view.stride.unwrap_or(elem_bytes);
-    if stride < elem_bytes {
-        return Err(bad_accessor(acc_idx, "byteStride smaller than element"));
-    }
-    let rel = acc
-        .offset
-        .checked_add(item.checked_mul(stride).ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?)
-        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
-    let rel_end = rel
-        .checked_add(elem_bytes)
-        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
-    if rel_end > view.length {
-        return Err(GltfError::OutOfRange(format!("accessors[{acc_idx}]")));
-    }
-    let abs = view
-        .offset
-        .checked_add(rel)
-        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
-    let abs_end = abs
-        .checked_add(elem_bytes)
-        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
-    let slice = bin
-        .get(abs..abs_end)
-        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
-    Ok(Some(slice))
-}
-
 fn glb_decode_f32(raw: &[u8], comp: usize, normalized: bool) -> f32 {
     match comp {
         5126 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
@@ -1212,25 +1187,78 @@ fn glb_decode_f32(raw: &[u8], comp: usize, normalized: bool) -> f32 {
     }
 }
 
-/// Hands every element of an accessor to `put`, first the dense ones and then those that replace
-/// them. Elements without a buffer view are zero and stay out.
-fn glb_each_elem<'a>(
+struct GlbSourceSpan<'a> {
+    slice: &'a [u8],
+    stride: usize,
+    elem_bytes: usize,
+}
+
+struct GlbChecked<'a> {
+    acc: &'a GlbAccessor,
+    lanes: usize,
+    comp_size: usize,
+    source: Option<GlbSourceSpan<'a>>,
+}
+
+/// Validates a source's bufferView range once and returns its slice, stride, and element byte size.
+fn glb_source_slice<'a>(
+    acc_idx: usize,
+    acc: &GlbSource,
+    views: &[GlbView],
+    bin: &'a [u8],
+    comp_size: usize,
+    lanes: usize,
+) -> Result<Option<GlbSourceSpan<'a>>, GltfError> {
+    let Some(view_idx) = acc.view else {
+        return Ok(None);
+    };
+    let view = views
+        .get(view_idx)
+        .ok_or(GltfError::BadIndex { kind: "bufferView", index: view_idx })?;
+    let elem_bytes = comp_size
+        .checked_mul(lanes)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let stride = view.stride.unwrap_or(elem_bytes);
+    if stride < elem_bytes {
+        return Err(bad_accessor(acc_idx, "byteStride smaller than element"));
+    }
+    if acc.count == 0 {
+        return Ok(Some(GlbSourceSpan { slice: &[], stride, elem_bytes }));
+    }
+    let last_off = (acc.count - 1)
+        .checked_mul(stride)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let rel_end = acc
+        .offset
+        .checked_add(last_off)
+        .and_then(|v| v.checked_add(elem_bytes))
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    if rel_end > view.length {
+        return Err(GltfError::OutOfRange(format!("accessors[{acc_idx}]")));
+    }
+    let abs_start = view
+        .offset
+        .checked_add(acc.offset)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let abs_end = view
+        .offset
+        .checked_add(rel_end)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let slice = bin
+        .get(abs_start..abs_end)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    Ok(Some(GlbSourceSpan { slice, stride, elem_bytes }))
+}
+
+fn glb_apply_sparse<'a>(
     acc_idx: usize,
     acc: &GlbAccessor,
     views: &[GlbView],
     bin: &'a [u8],
+    comp_size: usize,
     lanes: usize,
     mut put: impl FnMut(usize, &'a [u8]) -> Result<(), GltfError>,
 ) -> Result<(), GltfError> {
-    let comp_size = glb_component_size(acc.source.component)
-        .ok_or_else(|| bad_accessor(acc_idx, "unsupported componentType"))?;
-    if acc.source.view.is_some() {
-        for i in 0..acc.source.count {
-            if let Some(raw) = glb_accessor_elem(acc_idx, &acc.source, views, bin, i, comp_size, lanes)? {
-                put(i, raw)?;
-            }
-        }
-    }
     let Some(GlbSparse { indices, values }) = &acc.sparse else {
         return Ok(());
     };
@@ -1238,21 +1266,25 @@ fn glb_each_elem<'a>(
         return Err(bad_accessor(acc_idx, "sparse indices must be unsigned"));
     }
     let index_size = glb_component_size(indices.component).unwrap();
+    let Some(idx_span) = glb_source_slice(acc_idx, indices, views, bin, index_size, 1)? else {
+        return Err(bad_accessor(acc_idx, "sparse part without bufferView"));
+    };
+    let Some(val_span) = glb_source_slice(acc_idx, values, views, bin, comp_size, lanes)? else {
+        return Err(bad_accessor(acc_idx, "sparse part without bufferView"));
+    };
     for i in 0..indices.count {
-        let at = glb_accessor_elem(acc_idx, indices, views, bin, i, index_size, 1)?;
-        let raw = glb_accessor_elem(acc_idx, values, views, bin, i, comp_size, lanes)?;
-        let (Some(at), Some(raw)) = (at, raw) else {
-            return Err(bad_accessor(acc_idx, "sparse part without bufferView"));
-        };
-        let at = glb_index(at, indices.component) as usize;
+        let at_raw = &idx_span.slice[i * idx_span.stride..i * idx_span.stride + index_size];
+        let at = glb_index(at_raw, indices.component) as usize;
         if at >= acc.source.count {
             return Err(bad_accessor(acc_idx, "sparse index >= count"));
         }
+        let raw = &val_span.slice[i * val_span.stride..i * val_span.stride + val_span.elem_bytes];
         put(at, raw)?;
     }
     Ok(())
 }
 
+#[inline(always)]
 fn glb_index(raw: &[u8], component: usize) -> u32 {
     match component {
         5121 => u32::from(raw[0]),
@@ -1267,21 +1299,19 @@ fn glb_checked<'a>(
     acc_idx: usize,
     accessors: &'a [GlbAccessor],
     views: &[GlbView],
-    bin: &[u8],
-) -> Result<(&'a GlbAccessor, usize), GltfError> {
+    bin: &'a [u8],
+) -> Result<GlbChecked<'a>, GltfError> {
     let acc = accessors
         .get(acc_idx)
         .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
     let lanes = glb_type_lanes(&acc.kind).ok_or_else(|| bad_accessor(acc_idx, "unsupported type"))?;
     let comp_size = glb_component_size(acc.source.component)
         .ok_or_else(|| bad_accessor(acc_idx, "unsupported componentType"))?;
-    if acc.source.count > 0 {
-        let _ = glb_accessor_elem(acc_idx, &acc.source, views, bin, acc.source.count - 1, comp_size, lanes)?;
-    }
+    let source = glb_source_slice(acc_idx, &acc.source, views, bin, comp_size, lanes)?;
     if acc.source.view.is_none() && acc.source.count > GLB_MAX_IMPLIED {
         return Err(bad_accessor(acc_idx, "too many elements without a bufferView"));
     }
-    Ok((acc, lanes))
+    Ok(GlbChecked { acc, lanes, comp_size, source })
 }
 
 /// Most elements an accessor may leave to be zero. Nothing in the file bounds that number.
@@ -1293,13 +1323,110 @@ fn glb_read_f32_vec<const N: usize>(
     views: &[GlbView],
     bin: &[u8],
 ) -> Result<Vec<[f32; N]>, GltfError> {
-    let (acc, lanes) = glb_checked(acc_idx, accessors, views, bin)?;
+    let GlbChecked { acc, lanes, comp_size, source } = glb_checked(acc_idx, accessors, views, bin)?;
     if lanes != N {
         return Err(bad_accessor(acc_idx, "unexpected accessor lane count"));
     }
-    let comp_size = glb_component_size(acc.source.component).unwrap();
-    let mut out = vec![[0.0_f32; N]; acc.source.count];
-    glb_each_elem(acc_idx, acc, views, bin, lanes, |i, raw| {
+    let count = acc.source.count;
+    let mut out = if source.is_some() {
+        Vec::with_capacity(count)
+    } else {
+        vec![[0.0_f32; N]; count]
+    };
+    if let Some(GlbSourceSpan { slice, stride, elem_bytes }) = source {
+        let mut non_finite = false;
+        match (acc.source.component, acc.normalized) {
+            (5126, _) if stride == elem_bytes => {
+                let chunks = slice.chunks_exact(N * 4);
+                for raw in chunks {
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let o = k * 4;
+                        let f = f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                        non_finite |= !f.is_finite();
+                        *slot = f;
+                    }
+                    out.push(elem);
+                }
+            }
+            (5126, _) => {
+                for i in 0..count {
+                    let raw = &slice[i * stride..i * stride + elem_bytes];
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let o = k * 4;
+                        let f = f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+                        non_finite |= !f.is_finite();
+                        *slot = f;
+                    }
+                    out.push(elem);
+                }
+            }
+            (5121, norm) => {
+                for i in 0..count {
+                    let raw = &slice[i * stride..i * stride + N];
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let v = f32::from(raw[k]);
+                        *slot = if norm { v / 255.0 } else { v };
+                    }
+                    out.push(elem);
+                }
+            }
+            (5120, norm) => {
+                for i in 0..count {
+                    let raw = &slice[i * stride..i * stride + N];
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let v = f32::from(raw[k] as i8);
+                        *slot = if norm { (v / 127.0).max(-1.0) } else { v };
+                    }
+                    out.push(elem);
+                }
+            }
+            (5123, norm) => {
+                for i in 0..count {
+                    let raw = &slice[i * stride..i * stride + N * 2];
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let o = k * 2;
+                        let v = f32::from(u16::from_le_bytes([raw[o], raw[o + 1]]));
+                        *slot = if norm { v / 65535.0 } else { v };
+                    }
+                    out.push(elem);
+                }
+            }
+            (5122, norm) => {
+                for i in 0..count {
+                    let raw = &slice[i * stride..i * stride + N * 2];
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let o = k * 2;
+                        let v = f32::from(i16::from_le_bytes([raw[o], raw[o + 1]]));
+                        *slot = if norm { (v / 32767.0).max(-1.0) } else { v };
+                    }
+                    out.push(elem);
+                }
+            }
+            (5125, norm) => {
+                for i in 0..count {
+                    let raw = &slice[i * stride..i * stride + N * 4];
+                    let mut elem = [0.0_f32; N];
+                    for (k, slot) in elem.iter_mut().enumerate() {
+                        let o = k * 4;
+                        let v = u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]) as f64;
+                        *slot = if norm { (v / f64::from(u32::MAX)) as f32 } else { v as f32 };
+                    }
+                    out.push(elem);
+                }
+            }
+            _ => out.resize(count, [0.0_f32; N]),
+        }
+        if non_finite {
+            return Err(bad_accessor(acc_idx, "non-finite attribute value"));
+        }
+    }
+    glb_apply_sparse(acc_idx, acc, views, bin, comp_size, lanes, |i, raw| {
         for (k, slot) in out[i].iter_mut().enumerate() {
             let f = glb_decode_f32(&raw[k * comp_size..(k + 1) * comp_size], acc.source.component, acc.normalized);
             if !f.is_finite() {
@@ -1332,16 +1459,61 @@ fn glb_read_u16_vec4(
     views: &[GlbView],
     bin: &[u8],
 ) -> Result<Vec<[u16; 4]>, GltfError> {
-    let (acc, lanes) = glb_checked(acc_idx, accessors, views, bin)?;
+    let GlbChecked { acc, lanes, comp_size, source } = glb_checked(acc_idx, accessors, views, bin)?;
     if lanes != 4 {
         return Err(bad_accessor(acc_idx, "JOINTS_0 must be VEC4"));
     }
     if !matches!(acc.source.component, 5121 | 5123 | 5125) {
         return Err(bad_accessor(acc_idx, "JOINTS_0 must be integer"));
     }
-    let comp_size = glb_component_size(acc.source.component).unwrap();
-    let mut out = vec![[0_u16; 4]; acc.source.count];
-    glb_each_elem(acc_idx, acc, views, bin, lanes, |i, raw| {
+    let count = acc.source.count;
+    let mut out = if source.is_some() {
+        Vec::with_capacity(count)
+    } else {
+        vec![[0_u16; 4]; count]
+    };
+    if let Some(GlbSourceSpan { slice, stride, .. }) = source {
+        match acc.source.component {
+            5121 if stride == 4 => {
+                for c in slice.as_chunks::<4>().0 {
+                    out.push([u16::from(c[0]), u16::from(c[1]), u16::from(c[2]), u16::from(c[3])]);
+                }
+            }
+            5121 => {
+                for i in 0..count {
+                    let o = i * stride;
+                    out.push([
+                        u16::from(slice[o]),
+                        u16::from(slice[o + 1]),
+                        u16::from(slice[o + 2]),
+                        u16::from(slice[o + 3]),
+                    ]);
+                }
+            }
+            5123 => {
+                for i in 0..count {
+                    let o = i * stride;
+                    out.push([
+                        u16::from_le_bytes([slice[o], slice[o + 1]]),
+                        u16::from_le_bytes([slice[o + 2], slice[o + 3]]),
+                        u16::from_le_bytes([slice[o + 4], slice[o + 5]]),
+                        u16::from_le_bytes([slice[o + 6], slice[o + 7]]),
+                    ]);
+                }
+            }
+            _ => {
+                for i in 0..count {
+                    let o = i * stride;
+                    let read = |off: usize| {
+                        u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+                            .min(u32::from(u16::MAX)) as u16
+                    };
+                    out.push([read(o), read(o + 4), read(o + 8), read(o + 12)]);
+                }
+            }
+        }
+    }
+    glb_apply_sparse(acc_idx, acc, views, bin, comp_size, lanes, |i, raw| {
         for (slot, raw) in out[i].iter_mut().zip(raw.chunks_exact(comp_size)) {
             *slot = glb_index(raw, acc.source.component).min(u32::from(u16::MAX)) as u16;
         }
@@ -1357,19 +1529,78 @@ fn glb_read_indices(
     bin: &[u8],
     vert_count: usize,
 ) -> Result<Vec<u32>, GltfError> {
-    let (acc, _) = glb_checked(acc_idx, accessors, views, bin)?;
+    let GlbChecked { acc, comp_size, source, .. } = glb_checked(acc_idx, accessors, views, bin)?;
     if acc.kind != "SCALAR" || !matches!(acc.source.component, 5121 | 5123 | 5125) {
         return Err(bad_accessor(acc_idx, "index accessor must be unsigned SCALAR"));
     }
     if acc.source.view.is_none() && acc.sparse.is_none() && acc.source.count > 0 {
         return Err(bad_accessor(acc_idx, "indices missing bufferView"));
     }
-    let mut out = vec![0; acc.source.count];
-    glb_each_elem(acc_idx, acc, views, bin, 1, |i, raw| {
-        out[i] = glb_index(raw, acc.source.component);
-        Ok(())
-    })?;
-    if out.iter().any(|&index| index as usize >= vert_count) {
+    let count = acc.source.count;
+    let mut out = if source.is_some() {
+        Vec::with_capacity(count)
+    } else {
+        vec![0; count]
+    };
+    let mut max_idx = 0_u32;
+    if let Some(GlbSourceSpan { slice, stride, .. }) = source {
+        match acc.source.component {
+            5121 if stride == 1 => {
+                for &b in slice {
+                    let v = u32::from(b);
+                    max_idx = max_idx.max(v);
+                    out.push(v);
+                }
+            }
+            5121 => {
+                for i in 0..count {
+                    let v = u32::from(slice[i * stride]);
+                    max_idx = max_idx.max(v);
+                    out.push(v);
+                }
+            }
+            5123 if stride == 2 => {
+                for c in slice.as_chunks::<2>().0 {
+                    let v = u32::from(u16::from_le_bytes(*c));
+                    max_idx = max_idx.max(v);
+                    out.push(v);
+                }
+            }
+            5123 => {
+                for i in 0..count {
+                    let o = i * stride;
+                    let v = u32::from(u16::from_le_bytes([slice[o], slice[o + 1]]));
+                    max_idx = max_idx.max(v);
+                    out.push(v);
+                }
+            }
+            _ if stride == 4 => {
+                for c in slice.as_chunks::<4>().0 {
+                    let v = u32::from_le_bytes(*c);
+                    max_idx = max_idx.max(v);
+                    out.push(v);
+                }
+            }
+            _ => {
+                for i in 0..count {
+                    let o = i * stride;
+                    let v = u32::from_le_bytes([slice[o], slice[o + 1], slice[o + 2], slice[o + 3]]);
+                    max_idx = max_idx.max(v);
+                    out.push(v);
+                }
+            }
+        }
+    }
+    if acc.sparse.is_some() {
+        glb_apply_sparse(acc_idx, acc, views, bin, comp_size, 1, |i, raw| {
+            let v = glb_index(raw, acc.source.component);
+            out[i] = v;
+            Ok(())
+        })?;
+        if out.iter().any(|&index| index as usize >= vert_count) {
+            return Err(bad_accessor(acc_idx, "index >= vertex count"));
+        }
+    } else if !out.is_empty() && max_idx as usize >= vert_count {
         return Err(bad_accessor(acc_idx, "index >= vertex count"));
     }
     Ok(out)

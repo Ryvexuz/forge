@@ -47,14 +47,29 @@ impl Vec3 {
 
     #[inline]
     pub fn length(self) -> f64 {
-        self.to_dvec3().length_hypot()
+        let sq = self.x * self.x + self.y * self.y + self.z * self.z;
+        if sq > 1e-200 && sq < 1e200 {
+            sq.sqrt()
+        } else {
+            self.to_dvec3().length_hypot()
+        }
     }
 
     /// Scale first so finite nonzero vectors, including subnormals, normalize
     /// without squaring overflow or underflow. Zero maps to zero.
     #[inline]
     pub fn normalized(self) -> Self {
-        Self::from_dvec3(self.to_dvec3().normalize_scaled_hypot())
+        let sq = self.x * self.x + self.y * self.y + self.z * self.z;
+        if sq > 1e-200 && sq < 1e200 {
+            let len = sq.sqrt();
+            Self {
+                x: self.x / len,
+                y: self.y / len,
+                z: self.z / len,
+            }
+        } else {
+            Self::from_dvec3(self.to_dvec3().normalize_scaled_hypot())
+        }
     }
 }
 
