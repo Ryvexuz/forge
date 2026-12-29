@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::board::{
     Geom2D, Layer, PadLayers, PcbBoard, ResolvedPad, TraceSegment, Via, check_finite,
-    check_pos_finite, dist_point_aabb, dist_point_point, geom_distance, segments_intersect,
+    check_pos_finite, dist_point_aabb, dist_point_point, geom_distance, geom_distance_lt,
+    segments_intersect,
 };
 use crate::drc::{DesignRules, DrcViolationKind, run_drc};
 use crate::error::EdaError;
@@ -200,6 +201,54 @@ impl GridSpec {
     }
 }
 
+struct AstarScratch {
+    g_score: Vec<f64>,
+    parent: Vec<usize>,
+    parent_dir: Vec<u8>,
+    seen_gen: Vec<u32>,
+    closed_gen: Vec<u32>,
+    goal_gen: Vec<u32>,
+    goal_anchor: Vec<SnapAnchor>,
+    epoch: u32,
+    heap: BinaryHeap<HeapItem>,
+}
+
+impl AstarScratch {
+    fn new(total_nodes: usize) -> Self {
+        let dummy = SnapAnchor {
+            gx: 0,
+            gy: 0,
+            layer_idx: 0,
+            pad_center: [0.0, 0.0],
+            stub_len: 0.0,
+        };
+        Self {
+            g_score: vec![0.0; total_nodes],
+            parent: vec![usize::MAX; total_nodes],
+            parent_dir: vec![255u8; total_nodes],
+            seen_gen: vec![0u32; total_nodes],
+            closed_gen: vec![0u32; total_nodes],
+            goal_gen: vec![0u32; total_nodes],
+            goal_anchor: vec![dummy; total_nodes],
+            epoch: 0,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    #[inline]
+    fn next_epoch(&mut self) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seen_gen.fill(0);
+            self.closed_gen.fill(0);
+            self.goal_gen.fill(0);
+            self.epoch = 1;
+        }
+        self.heap.clear();
+        self.epoch
+    }
+}
+
 struct QueryScratch {
     tmp_traces: Vec<usize>,
     tmp_vias: Vec<usize>,
@@ -218,10 +267,21 @@ impl QueryScratch {
             stamp: 0,
         }
     }
+
+    #[inline]
+    fn ensure_len(&mut self, trace_len: usize, via_len: usize) {
+        if self.seen_traces.len() < trace_len {
+            self.seen_traces.resize(trace_len, 0);
+        }
+        if self.seen_vias.len() < via_len {
+            self.seen_vias.resize(via_len, 0);
+        }
+    }
 }
 
 struct SpatialBuckets {
     cell_size: f64,
+    inv_cell_size: f64,
     bx: usize,
     by: usize,
     trace_buckets: Vec<Vec<usize>>,
@@ -238,51 +298,75 @@ impl SpatialBuckets {
         let cell_size = 2.0f64;
         let bx = ((width_mm / cell_size).ceil() as usize).max(1) + 1;
         let by = ((height_mm / cell_size).ceil() as usize).max(1) + 1;
-        let mut trace_buckets = vec![Vec::new(); bx * by];
-        let mut via_buckets = vec![Vec::new(); bx * by];
-
-        for (idx, tr) in traces.iter().enumerate() {
-            let (min, max) = tr.geom.aabb();
-            let pad = 1.5;
-            let x0 =
-                (((min[0] - pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
-            let x1 =
-                (((max[0] + pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
-            let y0 =
-                (((min[1] - pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
-            let y1 =
-                (((max[1] + pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
-            for cy in y0..=y1 {
-                for cx in x0..=x1 {
-                    trace_buckets[cy * bx + cx].push(idx);
-                }
-            }
-        }
-
-        for (idx, via) in vias.iter().enumerate() {
-            let (min, max) = via.pad_geom.aabb();
-            let pad = 1.5;
-            let x0 =
-                (((min[0] - pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
-            let x1 =
-                (((max[0] + pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
-            let y0 =
-                (((min[1] - pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
-            let y1 =
-                (((max[1] + pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
-            for cy in y0..=y1 {
-                for cx in x0..=x1 {
-                    via_buckets[cy * bx + cx].push(idx);
-                }
-            }
-        }
-
-        Self {
+        let mut buckets = Self {
             cell_size,
+            inv_cell_size: 1.0 / cell_size,
             bx,
             by,
-            trace_buckets,
-            via_buckets,
+            trace_buckets: vec![Vec::new(); bx * by],
+            via_buckets: vec![Vec::new(); bx * by],
+        };
+        for (idx, tr) in traces.iter().enumerate() {
+            buckets.insert_trace(idx, tr);
+        }
+        for (idx, via) in vias.iter().enumerate() {
+            buckets.insert_via(idx, via);
+        }
+        buckets
+    }
+
+    fn rebuild(&mut self, traces: &[CommittedTrace], vias: &[CommittedVia]) {
+        for b in &mut self.trace_buckets {
+            b.clear();
+        }
+        for b in &mut self.via_buckets {
+            b.clear();
+        }
+        for (idx, tr) in traces.iter().enumerate() {
+            self.insert_trace(idx, tr);
+        }
+        for (idx, via) in vias.iter().enumerate() {
+            self.insert_via(idx, via);
+        }
+    }
+
+    #[inline]
+    fn insert_trace(&mut self, idx: usize, tr: &CommittedTrace) {
+        let (min, max) = tr.geom.aabb();
+        let pad = 1.5;
+        let x0 = (((min[0] - pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.bx as isize - 1) as usize;
+        let x1 = (((max[0] + pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.bx as isize - 1) as usize;
+        let y0 = (((min[1] - pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.by as isize - 1) as usize;
+        let y1 = (((max[1] + pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.by as isize - 1) as usize;
+        for cy in y0..=y1 {
+            let row = cy * self.bx;
+            for cx in x0..=x1 {
+                self.trace_buckets[row + cx].push(idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_via(&mut self, idx: usize, via: &CommittedVia) {
+        let (min, max) = via.pad_geom.aabb();
+        let pad = 1.5;
+        let x0 = (((min[0] - pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.bx as isize - 1) as usize;
+        let x1 = (((max[0] + pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.bx as isize - 1) as usize;
+        let y0 = (((min[1] - pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.by as isize - 1) as usize;
+        let y1 = (((max[1] + pad) * self.inv_cell_size).floor() as isize)
+            .clamp(0, self.by as isize - 1) as usize;
+        for cy in y0..=y1 {
+            let row = cy * self.bx;
+            for cx in x0..=x1 {
+                self.via_buckets[row + cx].push(idx);
+            }
         }
     }
 
@@ -297,18 +381,20 @@ impl SpatialBuckets {
         q.tmp_traces.clear();
         q.tmp_vias.clear();
 
-        let x0 = (((min[0] - margin) / self.cell_size).floor() as isize)
+        let _ = self.cell_size;
+        let x0 = (((min[0] - margin) * self.inv_cell_size).floor() as isize)
             .clamp(0, self.bx as isize - 1) as usize;
-        let x1 = (((max[0] + margin) / self.cell_size).floor() as isize)
+        let x1 = (((max[0] + margin) * self.inv_cell_size).floor() as isize)
             .clamp(0, self.bx as isize - 1) as usize;
-        let y0 = (((min[1] - margin) / self.cell_size).floor() as isize)
+        let y0 = (((min[1] - margin) * self.inv_cell_size).floor() as isize)
             .clamp(0, self.by as isize - 1) as usize;
-        let y1 = (((max[1] + margin) / self.cell_size).floor() as isize)
+        let y1 = (((max[1] + margin) * self.inv_cell_size).floor() as isize)
             .clamp(0, self.by as isize - 1) as usize;
 
         for cy in y0..=y1 {
+            let row = cy * self.bx;
             for cx in x0..=x1 {
-                let b_idx = cy * self.bx + cx;
+                let b_idx = row + cx;
                 for &ti in &self.trace_buckets[b_idx] {
                     if q.seen_traces[ti] != s {
                         q.seen_traces[ti] = s;
@@ -528,6 +614,10 @@ pub fn route_board(
         BTreeSet::new()
     };
 
+    let mut buckets = SpatialBuckets::new(grid.width_mm, grid.height_mm, &traces, &vias);
+    let mut query_scratch = QueryScratch::new(traces.len(), vias.len());
+    let mut astar_scratch = AstarScratch::new(total_nodes);
+
     let mut unrouted: Vec<usize> = Vec::new();
     for (idx, nw) in nets_to_route.iter().enumerate() {
         if routed_set.contains(&nw.net_id) {
@@ -542,6 +632,9 @@ pub fn route_board(
             options,
             &mut traces,
             &mut vias,
+            &mut buckets,
+            &mut query_scratch,
+            &mut astar_scratch,
         )? {
             routed_set.insert(nw.net_id);
         } else {
@@ -578,6 +671,8 @@ pub fn route_board(
                 }
             }
         }
+        buckets.rebuild(&traces, &vias);
+        query_scratch.ensure_len(traces.len(), vias.len());
 
         let mut retry_order = Vec::new();
         for &u in &unrouted {
@@ -604,6 +699,9 @@ pub fn route_board(
                 options,
                 &mut traces,
                 &mut vias,
+                &mut buckets,
+                &mut query_scratch,
+                &mut astar_scratch,
             )? {
                 routed_set.insert(nw.net_id);
             } else {
@@ -773,18 +871,18 @@ fn segment_static_clear(
             min: [k.min_x_mm, k.min_y_mm],
             max: [k.max_x_mm, k.max_y_mm],
         };
-        if geom_distance(seg, k_geom) < MARGIN_EPS {
+        if geom_distance_lt(seg, k_geom, MARGIN_EPS) {
             return false;
         }
     }
 
+    let clr_limit = env.options.clearance_mm + MARGIN_EPS;
+    let drill_limit = env.grid.drill_to_copper_mm + MARGIN_EPS;
     for pad in env.pad_index.near(seg).map(|idx| &env.pads[idx]) {
         if pad.net_id == Some(net_id) {
             continue;
         }
-        if pad.layers.includes(layer)
-            && geom_distance(seg, pad.geom) < env.options.clearance_mm + MARGIN_EPS
-        {
+        if pad.layers.includes(layer) && geom_distance_lt(seg, pad.geom, clr_limit) {
             return false;
         }
         if let Some(drill_r) = pad.drill_r {
@@ -792,7 +890,7 @@ fn segment_static_clear(
                 center: pad.center,
                 radius: drill_r,
             };
-            if geom_distance(seg, drill_disk) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+            if geom_distance_lt(seg, drill_disk, drill_limit) {
                 return false;
             }
         }
@@ -802,7 +900,7 @@ fn segment_static_clear(
             center: [hole.x_mm, hole.y_mm],
             radius: hole.drill_mm * 0.5,
         };
-        if geom_distance(seg, drill_disk) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(seg, drill_disk, drill_limit) {
             return false;
         }
     }
@@ -834,13 +932,15 @@ fn segment_clear_for_net(
         + 0.2;
     env.buckets.query_region(min, max, query_margin, q);
 
+    let clr_limit = env.options.clearance_mm + MARGIN_EPS;
+    let drill_limit = env.grid.drill_to_copper_mm + MARGIN_EPS;
     let is_diag = (a[0] - b[0]).abs() > 1e-6 && (a[1] - b[1]).abs() > 1e-6;
     for &ti in &q.tmp_traces {
         let tr = &env.traces[ti];
         if tr.net_id == net_id || tr.layer != layer {
             continue;
         }
-        if geom_distance(seg, tr.geom) < env.options.clearance_mm + MARGIN_EPS {
+        if geom_distance_lt(seg, tr.geom, clr_limit) {
             return false;
         }
         if is_diag {
@@ -857,14 +957,14 @@ fn segment_clear_for_net(
         if via.net_id == net_id {
             continue;
         }
-        if geom_distance(seg, via.pad_geom) < env.options.clearance_mm + MARGIN_EPS {
+        if geom_distance_lt(seg, via.pad_geom, clr_limit) {
             return false;
         }
         let drill_disk = Geom2D::Disk {
             center: via.center,
             radius: via.drill_r,
         };
-        if geom_distance(seg, drill_disk) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(seg, drill_disk, drill_limit) {
             return false;
         }
     }
@@ -904,30 +1004,36 @@ fn via_allowed_for_net(
         return (false, false);
     }
 
+    let clr_limit = env.options.clearance_mm + MARGIN_EPS;
+    let d2c_limit = env.grid.drill_to_copper_mm + MARGIN_EPS;
+    let d2d_limit = env.grid.drill_to_drill_mm + MARGIN_EPS;
+
     for k in &env.board.keepouts {
         let k_geom = Geom2D::Rect {
             min: [k.min_x_mm, k.min_y_mm],
             max: [k.max_x_mm, k.max_y_mm],
         };
-        if geom_distance(via_pad_geom, k_geom) < MARGIN_EPS {
+        if geom_distance_lt(via_pad_geom, k_geom, MARGIN_EPS) {
             return (false, false);
         }
     }
 
     for pad in env.pad_index.near(via_pad_geom).map(|idx| &env.pads[idx]) {
-        if let Some(drill_r) = pad.drill_r
-            && dist_point_point(pos, pad.center) - via_drill_r - drill_r
-                < env.grid.drill_to_drill_mm + MARGIN_EPS
-        {
-            return (false, false);
+        if let Some(drill_r) = pad.drill_r {
+            let lim = d2d_limit + via_drill_r + drill_r;
+            let dx = pos[0] - pad.center[0];
+            let dy = pos[1] - pad.center[1];
+            if dx * dx + dy * dy < lim * lim {
+                return (false, false);
+            }
         }
         if pad.net_id == Some(net_id) {
             continue;
         }
-        if geom_distance(via_pad_geom, pad.geom) < env.options.clearance_mm + MARGIN_EPS {
+        if geom_distance_lt(via_pad_geom, pad.geom, clr_limit) {
             return (false, false);
         }
-        if geom_distance(via_drill_geom, pad.geom) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(via_drill_geom, pad.geom, d2c_limit) {
             return (false, false);
         }
     }
@@ -935,16 +1041,17 @@ fn via_allowed_for_net(
     for hole in &env.board.mounting_holes {
         let hole_center = [hole.x_mm, hole.y_mm];
         let hole_r = hole.drill_mm * 0.5;
-        if dist_point_point(pos, hole_center) - via_drill_r - hole_r
-            < env.grid.drill_to_drill_mm + MARGIN_EPS
-        {
+        let lim = d2d_limit + via_drill_r + hole_r;
+        let dx = pos[0] - hole_center[0];
+        let dy = pos[1] - hole_center[1];
+        if dx * dx + dy * dy < lim * lim {
             return (false, false);
         }
         let hole_disk = Geom2D::Disk {
             center: hole_center,
             radius: hole_r,
         };
-        if geom_distance(via_pad_geom, hole_disk) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(via_pad_geom, hole_disk, d2c_limit) {
             return (false, false);
         }
     }
@@ -953,34 +1060,35 @@ fn via_allowed_for_net(
         if tr.net_id == net_id {
             continue;
         }
-        if geom_distance(via_pad_geom, tr.geom) < env.options.clearance_mm + MARGIN_EPS {
+        if geom_distance_lt(via_pad_geom, tr.geom, clr_limit) {
             return (false, false);
         }
-        if geom_distance(via_drill_geom, tr.geom) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(via_drill_geom, tr.geom, d2c_limit) {
             return (false, false);
         }
     }
 
     for via in q.tmp_vias.iter().map(|&vi| &env.vias[vi]) {
-        if dist_point_point(pos, via.center) - via_drill_r - via.drill_r
-            < env.grid.drill_to_drill_mm + MARGIN_EPS
-        {
+        let lim = d2d_limit + via_drill_r + via.drill_r;
+        let dx = pos[0] - via.center[0];
+        let dy = pos[1] - via.center[1];
+        if dx * dx + dy * dy < lim * lim {
             return (false, false);
         }
         if via.net_id == net_id {
             continue;
         }
-        if geom_distance(via_pad_geom, via.pad_geom) < env.options.clearance_mm + MARGIN_EPS {
+        if geom_distance_lt(via_pad_geom, via.pad_geom, clr_limit) {
             return (false, false);
         }
-        if geom_distance(via_drill_geom, via.pad_geom) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(via_drill_geom, via.pad_geom, d2c_limit) {
             return (false, false);
         }
         let foreign_drill = Geom2D::Disk {
             center: via.center,
             radius: via.drill_r,
         };
-        if geom_distance(via_pad_geom, foreign_drill) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+        if geom_distance_lt(via_pad_geom, foreign_drill, d2c_limit) {
             return (false, false);
         }
     }
@@ -1052,6 +1160,9 @@ fn route_single_net(
     options: &RouterOptions,
     traces: &mut Vec<CommittedTrace>,
     vias: &mut Vec<CommittedVia>,
+    buckets: &mut SpatialBuckets,
+    q: &mut QueryScratch,
+    scratch: &mut AstarScratch,
 ) -> Result<bool, EdaError> {
     let edges = mst_order(&net.pad_indices, pads);
     if edges.is_empty() {
@@ -1065,8 +1176,7 @@ fn route_single_net(
     let mut routed_tree_set: BTreeSet<usize> = BTreeSet::new();
 
     for (edge_idx, &(src_pad_idx, dst_pad_idx)) in edges.iter().enumerate() {
-        let buckets = SpatialBuckets::new(grid.width_mm, grid.height_mm, traces, vias);
-        let mut q = QueryScratch::new(traces.len(), vias.len());
+        q.ensure_len(traces.len(), vias.len());
         let env = RouteEnv {
             pads,
             pad_index,
@@ -1075,21 +1185,24 @@ fn route_single_net(
             options,
             traces,
             vias,
-            buckets: &buckets,
+            buckets,
         };
 
         let src_anchors = if edge_idx == 0 {
-            find_snap_anchors_for_pad(&pads[src_pad_idx], net.net_id, &env, &mut q, false)
+            find_snap_anchors_for_pad(&pads[src_pad_idx], net.net_id, &env, q, false)
         } else {
             Vec::new()
         };
 
         let dst_anchors =
-            find_snap_anchors_for_pad(&pads[dst_pad_idx], net.net_id, &env, &mut q, false);
+            find_snap_anchors_for_pad(&pads[dst_pad_idx], net.net_id, &env, q, false);
 
         if (edge_idx == 0 && src_anchors.is_empty()) || dst_anchors.is_empty() {
-            traces.truncate(snapshot_traces_len);
-            vias.truncate(snapshot_vias_len);
+            if traces.len() != snapshot_traces_len || vias.len() != snapshot_vias_len {
+                traces.truncate(snapshot_traces_len);
+                vias.truncate(snapshot_vias_len);
+                buckets.rebuild(traces, vias);
+            }
             return Ok(false);
         }
 
@@ -1104,7 +1217,7 @@ fn route_single_net(
                 source_map.insert(nid, None);
             }
             let extra =
-                find_snap_anchors_for_pad(&pads[src_pad_idx], net.net_id, &env, &mut q, false);
+                find_snap_anchors_for_pad(&pads[src_pad_idx], net.net_id, &env, q, false);
             for a in extra {
                 let nid = grid.node_id(a.layer_idx, a.gx, a.gy);
                 source_map.entry(nid).or_insert(Some(a));
@@ -1118,13 +1231,18 @@ fn route_single_net(
         }
 
         let Some((path_nodes, used_src_anchor, used_dst_anchor)) =
-            astar_route(net.net_id, &source_map, &goal_map, &env, &mut q)
+            astar_route(net.net_id, &source_map, &goal_map, &env, q, scratch)
         else {
-            traces.truncate(snapshot_traces_len);
-            vias.truncate(snapshot_vias_len);
+            if traces.len() != snapshot_traces_len || vias.len() != snapshot_vias_len {
+                traces.truncate(snapshot_traces_len);
+                vias.truncate(snapshot_vias_len);
+                buckets.rebuild(traces, vias);
+            }
             return Ok(false);
         };
 
+        let prev_t = traces.len();
+        let prev_v = vias.len();
         commit_path(
             net.net_id,
             &path_nodes,
@@ -1137,6 +1255,12 @@ fn route_single_net(
             &mut routed_tree_nodes,
             &mut routed_tree_set,
         );
+        for (ti, tr) in traces.iter().enumerate().skip(prev_t) {
+            buckets.insert_trace(ti, tr);
+        }
+        for (vi, via) in vias.iter().enumerate().skip(prev_v) {
+            buckets.insert_via(vi, via);
+        }
     }
 
     Ok(true)
@@ -1148,35 +1272,40 @@ fn astar_route(
     goals: &BTreeMap<usize, SnapAnchor>,
     env: &RouteEnv<'_>,
     q: &mut QueryScratch,
+    scratch: &mut AstarScratch,
 ) -> Option<(Vec<usize>, Option<SnapAnchor>, SnapAnchor)> {
-    let total_nodes = 2 * env.grid.layer_size();
-    let mut g_score = vec![f64::INFINITY; total_nodes];
-    let mut parent = vec![usize::MAX; total_nodes];
-    let mut parent_dir = vec![255u8; total_nodes];
-    let mut closed = vec![false; total_nodes];
-    let mut heap = BinaryHeap::new();
+    let epoch = scratch.next_epoch();
 
-    let goal_coords: Vec<[f64; 2]> = goals
-        .keys()
-        .map(|&nid| {
-            let (_, gx, gy) = env.grid.decode(nid);
-            env.grid.xy(gx, gy)
-        })
-        .collect();
+    let mut goal_coords: Vec<[f64; 2]> = Vec::with_capacity(goals.len());
+    for (&nid, &anchor) in goals {
+        scratch.goal_gen[nid] = epoch;
+        scratch.goal_anchor[nid] = anchor;
+        let (_, gx, gy) = env.grid.decode(nid);
+        goal_coords.push(env.grid.xy(gx, gy));
+    }
 
     let heuristic = |ix: usize, iy: usize| -> f64 {
         let p = env.grid.xy(ix, iy);
-        goal_coords
-            .iter()
-            .map(|&g| dist_point_point(p, g))
-            .fold(f64::INFINITY, f64::min)
+        let mut min_d2 = f64::INFINITY;
+        for &g in &goal_coords {
+            let dx = p[0] - g[0];
+            let dy = p[1] - g[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 < min_d2 {
+                min_d2 = d2;
+            }
+        }
+        min_d2.sqrt()
     };
 
     for (&nid, &anchor_opt) in sources {
         let init_g = anchor_opt.map_or(0.0, |a| a.stub_len);
         let (_, ix, iy) = env.grid.decode(nid);
-        g_score[nid] = init_g;
-        heap.push(HeapItem {
+        scratch.seen_gen[nid] = epoch;
+        scratch.g_score[nid] = init_g;
+        scratch.parent[nid] = usize::MAX;
+        scratch.parent_dir[nid] = 255;
+        scratch.heap.push(HeapItem {
             f_cost: init_g + heuristic(ix, iy),
             g_cost: init_g,
             node: nid,
@@ -1195,21 +1324,33 @@ fn astar_route(
         (-1, -1, 7),
     ];
 
+    let dirs: &[(isize, isize, u8)] = if env.options.octilinear {
+        &OCTILINEAR_DIRS
+    } else {
+        &CARDINAL_DIRS
+    };
+    let pitch = env.grid.pitch;
+    let diag_pitch = pitch * std::f64::consts::SQRT_2;
+    let bend_cost = env.options.bend_cost;
+    let nx_i_max = env.grid.nx as isize;
+    let ny_i_max = env.grid.ny as isize;
+    let layer_size = env.grid.layer_size();
+
     let mut reached_goal: Option<(usize, f64)> = None;
 
-    while let Some(cur) = heap.pop() {
+    while let Some(cur) = scratch.heap.pop() {
         if let Some((_, best_goal_g)) = reached_goal
             && cur.f_cost >= best_goal_g
         {
             break;
         }
-        if closed[cur.node] {
+        if scratch.closed_gen[cur.node] == epoch {
             continue;
         }
-        closed[cur.node] = true;
+        scratch.closed_gen[cur.node] = epoch;
 
-        if let Some(goal_anchor) = goals.get(&cur.node) {
-            let total_g = cur.g_cost + goal_anchor.stub_len;
+        if scratch.goal_gen[cur.node] == epoch {
+            let total_g = cur.g_cost + scratch.goal_anchor[cur.node].stub_len;
             if reached_goal.is_none_or(|(_, bg)| total_g < bg) {
                 reached_goal = Some((cur.node, total_g));
             }
@@ -1219,67 +1360,64 @@ fn astar_route(
         let (layer_idx, ix, iy) = env.grid.decode(cur.node);
         let layer = Layer::from_index(layer_idx).unwrap();
         let cur_p = env.grid.xy(ix, iy);
-        let cur_dir = parent_dir[cur.node];
-
-        let dirs: &[(isize, isize, u8)] = if env.options.octilinear {
-            &OCTILINEAR_DIRS
-        } else {
-            &CARDINAL_DIRS
-        };
+        let cur_dir = scratch.parent_dir[cur.node];
+        let layer_base = layer_idx * layer_size;
 
         for &(dx, dy, dir_code) in dirs {
             let nx_i = ix as isize + dx;
             let ny_i = iy as isize + dy;
-            if nx_i < 0 || ny_i < 0 || nx_i >= env.grid.nx as isize || ny_i >= env.grid.ny as isize
-            {
+            if nx_i < 0 || ny_i < 0 || nx_i >= nx_i_max || ny_i >= ny_i_max {
                 continue;
             }
             let nx_u = nx_i as usize;
             let ny_u = ny_i as usize;
-            let next_node = env.grid.node_id(layer_idx, nx_u, ny_u);
-            if closed[next_node] {
+            let next_node = layer_base + ny_u * env.grid.nx + nx_u;
+            if scratch.closed_gen[next_node] == epoch {
                 continue;
             }
+
+            let step_len = if dx != 0 && dy != 0 { diag_pitch } else { pitch };
+            let bend = if cur_dir != 255 && cur_dir != dir_code {
+                bend_cost
+            } else {
+                0.0
+            };
+            let next_g = cur.g_cost + step_len + bend;
+            if scratch.seen_gen[next_node] == epoch && next_g >= scratch.g_score[next_node] {
+                continue;
+            }
+
             let next_p = env.grid.xy(nx_u, ny_u);
             if !segment_clear_for_net(cur_p, next_p, layer, net_id, env, q) {
                 continue;
             }
 
-            let step_len = if dx != 0 && dy != 0 {
-                env.grid.pitch * std::f64::consts::SQRT_2
-            } else {
-                env.grid.pitch
-            };
-            let bend = if cur_dir != 255 && cur_dir != dir_code {
-                env.options.bend_cost
-            } else {
-                0.0
-            };
-            let next_g = cur.g_cost + step_len + bend;
-            if next_g < g_score[next_node] {
-                g_score[next_node] = next_g;
-                parent[next_node] = cur.node;
-                parent_dir[next_node] = dir_code;
-                heap.push(HeapItem {
-                    f_cost: next_g + heuristic(nx_u, ny_u),
-                    g_cost: next_g,
-                    node: next_node,
-                });
-            }
+            scratch.seen_gen[next_node] = epoch;
+            scratch.g_score[next_node] = next_g;
+            scratch.parent[next_node] = cur.node;
+            scratch.parent_dir[next_node] = dir_code;
+            scratch.heap.push(HeapItem {
+                f_cost: next_g + heuristic(nx_u, ny_u),
+                g_cost: next_g,
+                node: next_node,
+            });
         }
 
         let other_layer_idx = 1 - layer_idx;
-        let via_node = env.grid.node_id(other_layer_idx, ix, iy);
-        if !closed[via_node] {
+        let via_node = other_layer_idx * layer_size + iy * env.grid.nx + ix;
+        if scratch.closed_gen[via_node] != epoch
+            && (scratch.seen_gen[via_node] != epoch || cur.g_cost < scratch.g_score[via_node])
+        {
             let (allowed, exists) = via_allowed_for_net(cur_p, net_id, env, q);
             if allowed {
                 let v_cost = if exists { 0.0 } else { env.options.via_cost };
                 let next_g = cur.g_cost + v_cost;
-                if next_g < g_score[via_node] {
-                    g_score[via_node] = next_g;
-                    parent[via_node] = cur.node;
-                    parent_dir[via_node] = 254;
-                    heap.push(HeapItem {
+                if scratch.seen_gen[via_node] != epoch || next_g < scratch.g_score[via_node] {
+                    scratch.seen_gen[via_node] = epoch;
+                    scratch.g_score[via_node] = next_g;
+                    scratch.parent[via_node] = cur.node;
+                    scratch.parent_dir[via_node] = 254;
+                    scratch.heap.push(HeapItem {
                         f_cost: next_g + heuristic(ix, iy),
                         g_cost: next_g,
                         node: via_node,
@@ -1294,10 +1432,10 @@ fn astar_route(
     let mut cur = goal_node;
     while cur != usize::MAX {
         path.push(cur);
-        if sources.contains_key(&cur) && parent[cur] == usize::MAX {
+        if sources.contains_key(&cur) && scratch.parent[cur] == usize::MAX {
             break;
         }
-        cur = parent[cur];
+        cur = scratch.parent[cur];
     }
     path.reverse();
 

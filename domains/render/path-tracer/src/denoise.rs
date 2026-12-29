@@ -58,10 +58,10 @@ pub fn denoise_atrous(output: &RenderOutput, sigma_color: f64, sigma_normal: f64
                             let dn = normal[sidx] - n0;
                             let da = albedo[sidx] - a0;
 
-                            let wc = (-dc.length_sq() * phi_c).exp();
-                            let wn = (-dn.length_sq() * inv_sn2).exp();
-                            let wa = (-da.length_sq() * inv_sa2).exp();
-                            let weight = wx * wy * wc * wn * wa;
+                            let expo = -(dc.length_sq() * phi_c
+                                + dn.length_sq() * inv_sn2
+                                + da.length_sq() * inv_sa2);
+                            let weight = (wx * wy) * expo.exp();
                             sum += cs * weight;
                             wsum += weight;
                         }

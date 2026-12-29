@@ -118,17 +118,27 @@ impl NurbsCurve {
         let _ = self.validate_param(t)?;
         let n = self.poles.len() - 1;
         let span = find_span(n, self.degree, t, &self.knots);
-        let basis = basis_funs(span, t, self.degree, &self.knots);
+        let p = self.degree;
+        let mut stack = [0.0_f64; MAX_STACK_BASIS];
+        let heap;
+        let basis: &[f64] = if p < MAX_STACK_BASIS {
+            basis_funs_into(span, t, p, &self.knots, &mut stack[..=p]);
+            &stack[..=p]
+        } else {
+            heap = basis_funs(span, t, p, &self.knots);
+            &heap
+        };
 
         let mut num = [0.0; 3];
         let mut w_sum = 0.0;
-        for (j, &b_val) in basis.iter().enumerate().take(self.degree + 1) {
-            let idx = span - self.degree + j;
+        let base = span - p;
+        for (j, &b_val) in basis.iter().enumerate() {
+            let idx = base + j;
             let bw = b_val * self.weights[idx];
-            let p = self.poles[idx];
-            num[0] += bw * p[0];
-            num[1] += bw * p[1];
-            num[2] += bw * p[2];
+            let pt = self.poles[idx];
+            num[0] += bw * pt[0];
+            num[1] += bw * pt[1];
+            num[2] += bw * pt[2];
             w_sum += bw;
         }
         if !w_sum.is_finite() || w_sum.abs() <= 1e-15 {
@@ -144,24 +154,35 @@ impl NurbsCurve {
         let _ = self.validate_param(t)?;
         let n = self.poles.len() - 1;
         let span = find_span(n, self.degree, t, &self.knots);
-        let ders = basis_funs_and_ders(span, t, self.degree, 1, &self.knots);
+        let p = self.degree;
+        let mut s0 = [0.0_f64; MAX_STACK_BASIS];
+        let mut s1 = [0.0_f64; MAX_STACK_BASIS];
+        let heap;
+        let (d0, d1): (&[f64], &[f64]) = if p < MAX_STACK_BASIS {
+            basis_funs_and_d1_into(span, t, p, &self.knots, &mut s0[..=p], &mut s1[..=p]);
+            (&s0[..=p], &s1[..=p])
+        } else {
+            heap = basis_funs_and_ders(span, t, p, 1, &self.knots);
+            (&heap[0], &heap[1])
+        };
 
         let mut a0 = [0.0; 3];
         let mut a1 = [0.0; 3];
         let mut w0 = 0.0;
         let mut w1 = 0.0;
-        for j in 0..=self.degree {
-            let idx = span - self.degree + j;
+        let base = span - p;
+        for j in 0..=p {
+            let idx = base + j;
             let w = self.weights[idx];
-            let p = self.poles[idx];
-            let b0 = ders[0][j] * w;
-            let b1 = ders[1][j] * w;
-            a0[0] += b0 * p[0];
-            a0[1] += b0 * p[1];
-            a0[2] += b0 * p[2];
-            a1[0] += b1 * p[0];
-            a1[1] += b1 * p[1];
-            a1[2] += b1 * p[2];
+            let pt = self.poles[idx];
+            let b0 = d0[j] * w;
+            let b1 = d1[j] * w;
+            a0[0] += b0 * pt[0];
+            a0[1] += b0 * pt[1];
+            a0[2] += b0 * pt[2];
+            a1[0] += b1 * pt[0];
+            a1[1] += b1 * pt[1];
+            a1[2] += b1 * pt[2];
             w0 += b0;
             w1 += b1;
         }
@@ -333,30 +354,50 @@ impl NurbsSurface {
         let (u, v) = self.validate_params(u, v)?;
         let nu_idx = self.poles.len() - 1;
         let nv_idx = self.poles[0].len() - 1;
-        let span_u = find_span(nu_idx, self.degree_u, u, &self.knots_u);
-        let span_v = find_span(nv_idx, self.degree_v, v, &self.knots_v);
-        let bu = basis_funs(span_u, u, self.degree_u, &self.knots_u);
-        let bv = basis_funs(span_v, v, self.degree_v, &self.knots_v);
+        let pu = self.degree_u;
+        let pv = self.degree_v;
+        let span_u = find_span(nu_idx, pu, u, &self.knots_u);
+        let span_v = find_span(nv_idx, pv, v, &self.knots_v);
+        let mut su = [0.0_f64; MAX_STACK_BASIS];
+        let mut sv = [0.0_f64; MAX_STACK_BASIS];
+        let (hu, hv);
+        let bu: &[f64] = if pu < MAX_STACK_BASIS {
+            basis_funs_into(span_u, u, pu, &self.knots_u, &mut su[..=pu]);
+            &su[..=pu]
+        } else {
+            hu = basis_funs(span_u, u, pu, &self.knots_u);
+            &hu
+        };
+        let bv: &[f64] = if pv < MAX_STACK_BASIS {
+            basis_funs_into(span_v, v, pv, &self.knots_v, &mut sv[..=pv]);
+            &sv[..=pv]
+        } else {
+            hv = basis_funs(span_v, v, pv, &self.knots_v);
+            &hv
+        };
 
         let mut num = [0.0; 3];
         let mut w_sum = 0.0;
-        for (iu, &nu_val) in bu.iter().enumerate().take(self.degree_u + 1) {
-            let i = span_u - self.degree_u + iu;
+        let base_u = span_u - pu;
+        let base_v = span_v - pv;
+        for (iu, &nu_val) in bu.iter().enumerate() {
+            let i = base_u + iu;
+            let row_p = &self.poles[i][base_v..=span_v];
+            let row_w = &self.weights[i][base_v..=span_v];
             let mut row_num = [0.0; 3];
-            let mut row_w = 0.0;
-            for (jv, &bv_val) in bv.iter().enumerate().take(self.degree_v + 1) {
-                let j = span_v - self.degree_v + jv;
-                let bw = bv_val * self.weights[i][j];
-                let p = self.poles[i][j];
+            let mut row_w_sum = 0.0;
+            for jv in 0..=pv {
+                let bw = bv[jv] * row_w[jv];
+                let p = row_p[jv];
                 row_num[0] += bw * p[0];
                 row_num[1] += bw * p[1];
                 row_num[2] += bw * p[2];
-                row_w += bw;
+                row_w_sum += bw;
             }
             num[0] += nu_val * row_num[0];
             num[1] += nu_val * row_num[1];
             num[2] += nu_val * row_num[2];
-            w_sum += nu_val * row_w;
+            w_sum += nu_val * row_w_sum;
         }
         if !w_sum.is_finite() || w_sum.abs() <= 1e-15 {
             return Err(CadError::invalid_input(
@@ -391,6 +432,145 @@ impl NurbsSurface {
         Ok((point, cross3(du, dv)))
     }
 
+    /// Evaluates a 16x16 Gauss-Legendre tensor-product span for divergence integration,
+    /// precomputing the 16 U and 16 V basis/derivative vectors once per span.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn integrate_gl16_span(
+        &self,
+        u_nodes: &[f64; 16],
+        u_weights: &[f64; 16],
+        v_nodes: &[f64; 16],
+        v_weights: &[f64; 16],
+        sense: f64,
+    ) -> Result<(f64, f64, [f64; 3]), CadError> {
+        let pu = self.degree_u;
+        let pv = self.degree_v;
+        if pu >= MAX_STACK_BASIS || pv >= MAX_STACK_BASIS {
+            let mut area = 0.0;
+            let mut vol_3x = 0.0;
+            let mut moment_2x = [0.0; 3];
+            for iu in 0..16 {
+                for iv in 0..16 {
+                    let w = u_weights[iu] * v_weights[iv];
+                    let (pt, raw_cross) = self.point_and_cross(u_nodes[iu], v_nodes[iv])?;
+                    let c = scale3(raw_cross, sense);
+                    area += w * crate::math::norm3(c);
+                    vol_3x += w * crate::math::dot3(pt, c);
+                    for k in 0..3 {
+                        moment_2x[k] += w * pt[k] * pt[k] * c[k];
+                    }
+                }
+            }
+            return Ok((area, vol_3x, moment_2x));
+        }
+
+        let nu_idx = self.poles.len() - 1;
+        let nv_idx = self.poles[0].len() - 1;
+
+        let mut v_spans = [0_usize; 16];
+        let mut dv0_all = [[0.0_f64; MAX_STACK_BASIS]; 16];
+        let mut dv1_all = [[0.0_f64; MAX_STACK_BASIS]; 16];
+        for iv in 0..16 {
+            let v = v_nodes[iv];
+            let _ = self.validate_params(u_nodes[0], v)?;
+            let sv = find_span(nv_idx, pv, v, &self.knots_v);
+            v_spans[iv] = sv;
+            basis_funs_and_d1_into(
+                sv,
+                v,
+                pv,
+                &self.knots_v,
+                &mut dv0_all[iv][..=pv],
+                &mut dv1_all[iv][..=pv],
+            );
+        }
+
+        let mut area = 0.0;
+        let mut vol_3x = 0.0;
+        let mut moment_2x = [0.0; 3];
+        let mut du0 = [0.0_f64; MAX_STACK_BASIS];
+        let mut du1 = [0.0_f64; MAX_STACK_BASIS];
+
+        for iu in 0..16 {
+            let u = u_nodes[iu];
+            let _ = self.validate_params(u, v_nodes[0])?;
+            let span_u = find_span(nu_idx, pu, u, &self.knots_u);
+            basis_funs_and_d1_into(span_u, u, pu, &self.knots_u, &mut du0[..=pu], &mut du1[..=pu]);
+            let base_u = span_u - pu;
+            let wu = u_weights[iu];
+
+            for iv in 0..16 {
+                let span_v = v_spans[iv];
+                let base_v = span_v - pv;
+                let dv0 = &dv0_all[iv][..=pv];
+                let dv1 = &dv1_all[iv][..=pv];
+
+                let mut a00 = [0.0; 3];
+                let mut a10 = [0.0; 3];
+                let mut a01 = [0.0; 3];
+                let mut w00 = 0.0;
+                let mut w10 = 0.0;
+                let mut w01 = 0.0;
+
+                for iu_b in 0..=pu {
+                    let i = base_u + iu_b;
+                    let nu0 = du0[iu_b];
+                    let nu1 = du1[iu_b];
+                    let row_p = &self.poles[i][base_v..=span_v];
+                    let row_w = &self.weights[i][base_v..=span_v];
+                    let mut row_a0 = [0.0; 3];
+                    let mut row_a1 = [0.0; 3];
+                    let mut row_w0 = 0.0;
+                    let mut row_w1 = 0.0;
+                    for jv in 0..=pv {
+                        let w = row_w[jv];
+                        let p = row_p[jv];
+                        let nv0 = dv0[jv] * w;
+                        let nv1 = dv1[jv] * w;
+                        row_a0[0] += nv0 * p[0];
+                        row_a0[1] += nv0 * p[1];
+                        row_a0[2] += nv0 * p[2];
+                        row_w0 += nv0;
+                        row_a1[0] += nv1 * p[0];
+                        row_a1[1] += nv1 * p[1];
+                        row_a1[2] += nv1 * p[2];
+                        row_w1 += nv1;
+                    }
+                    a00[0] += nu0 * row_a0[0];
+                    a00[1] += nu0 * row_a0[1];
+                    a00[2] += nu0 * row_a0[2];
+                    w00 += nu0 * row_w0;
+                    a10[0] += nu1 * row_a0[0];
+                    a10[1] += nu1 * row_a0[1];
+                    a10[2] += nu1 * row_a0[2];
+                    w10 += nu1 * row_w0;
+                    a01[0] += nu0 * row_a1[0];
+                    a01[1] += nu0 * row_a1[1];
+                    a01[2] += nu0 * row_a1[2];
+                    w01 += nu0 * row_w1;
+                }
+
+                if !w00.is_finite() || w00.abs() <= 1e-15 {
+                    return Err(CadError::invalid_input(
+                        "nurbs_surface.derivatives",
+                        "zero homogeneous weight sum",
+                    ));
+                }
+                let pt = [a00[0] / w00, a00[1] / w00, a00[2] / w00];
+                let du = scale3(sub3(a10, scale3(pt, w10)), 1.0 / w00);
+                let dv = scale3(sub3(a01, scale3(pt, w01)), 1.0 / w00);
+                let c = scale3(cross3(du, dv), sense);
+                let w = wu * v_weights[iv];
+                area += w * crate::math::norm3(c);
+                vol_3x += w * crate::math::dot3(pt, c);
+                for k in 0..3 {
+                    moment_2x[k] += w * pt[k] * pt[k] * c[k];
+                }
+            }
+        }
+        Ok((area, vol_3x, moment_2x))
+    }
+
     fn homogeneous_partials(
         &self,
         u: f64,
@@ -399,10 +579,30 @@ impl NurbsSurface {
         let (u, v) = self.validate_params(u, v)?;
         let nu_idx = self.poles.len() - 1;
         let nv_idx = self.poles[0].len() - 1;
-        let span_u = find_span(nu_idx, self.degree_u, u, &self.knots_u);
-        let span_v = find_span(nv_idx, self.degree_v, v, &self.knots_v);
-        let du_ders = basis_funs_and_ders(span_u, u, self.degree_u, 1, &self.knots_u);
-        let dv_ders = basis_funs_and_ders(span_v, v, self.degree_v, 1, &self.knots_v);
+        let pu = self.degree_u;
+        let pv = self.degree_v;
+        let span_u = find_span(nu_idx, pu, u, &self.knots_u);
+        let span_v = find_span(nv_idx, pv, v, &self.knots_v);
+
+        let mut su0 = [0.0_f64; MAX_STACK_BASIS];
+        let mut su1 = [0.0_f64; MAX_STACK_BASIS];
+        let mut sv0 = [0.0_f64; MAX_STACK_BASIS];
+        let mut sv1 = [0.0_f64; MAX_STACK_BASIS];
+        let (hu, hv);
+        let (du0, du1): (&[f64], &[f64]) = if pu < MAX_STACK_BASIS {
+            basis_funs_and_d1_into(span_u, u, pu, &self.knots_u, &mut su0[..=pu], &mut su1[..=pu]);
+            (&su0[..=pu], &su1[..=pu])
+        } else {
+            hu = basis_funs_and_ders(span_u, u, pu, 1, &self.knots_u);
+            (&hu[0], &hu[1])
+        };
+        let (dv0, dv1): (&[f64], &[f64]) = if pv < MAX_STACK_BASIS {
+            basis_funs_and_d1_into(span_v, v, pv, &self.knots_v, &mut sv0[..=pv], &mut sv1[..=pv]);
+            (&sv0[..=pv], &sv1[..=pv])
+        } else {
+            hv = basis_funs_and_ders(span_v, v, pv, 1, &self.knots_v);
+            (&hv[0], &hv[1])
+        };
 
         let mut a00 = [0.0; 3];
         let mut a10 = [0.0; 3];
@@ -410,22 +610,25 @@ impl NurbsSurface {
         let mut w00 = 0.0;
         let mut w10 = 0.0;
         let mut w01 = 0.0;
+        let base_u = span_u - pu;
+        let base_v = span_v - pv;
 
-        for iu in 0..=self.degree_u {
-            let i = span_u - self.degree_u + iu;
-            let nu0 = du_ders[0][iu];
-            let nu1 = du_ders[1][iu];
+        for iu in 0..=pu {
+            let i = base_u + iu;
+            let nu0 = du0[iu];
+            let nu1 = du1[iu];
+            let row_p = &self.poles[i][base_v..=span_v];
+            let row_w = &self.weights[i][base_v..=span_v];
             let mut row_a0 = [0.0; 3];
             let mut row_a1 = [0.0; 3];
             let mut row_w0 = 0.0;
             let mut row_w1 = 0.0;
 
-            for jv in 0..=self.degree_v {
-                let j = span_v - self.degree_v + jv;
-                let w = self.weights[i][j];
-                let p = self.poles[i][j];
-                let nv0 = dv_ders[0][jv] * w;
-                let nv1 = dv_ders[1][jv] * w;
+            for jv in 0..=pv {
+                let w = row_w[jv];
+                let p = row_p[jv];
+                let nv0 = dv0[jv] * w;
+                let nv1 = dv1[jv] * w;
                 row_a0[0] += nv0 * p[0];
                 row_a0[1] += nv0 * p[1];
                 row_a0[2] += nv0 * p[2];
@@ -693,6 +896,80 @@ pub(crate) fn find_span(n: usize, p: usize, u: f64, knots: &[f64]) -> usize {
         mid = (low + high) / 2;
     }
     mid
+}
+
+const MAX_STACK_BASIS: usize = 17;
+
+/// Zero-allocation stack version of Piegl & Tiller Algorithm A2.2 (`p < MAX_STACK_BASIS`).
+#[inline]
+fn basis_funs_into(span: usize, u: f64, p: usize, knots: &[f64], n: &mut [f64]) {
+    let mut left = [0.0_f64; MAX_STACK_BASIS];
+    let mut right = [0.0_f64; MAX_STACK_BASIS];
+    n[0] = 1.0;
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let temp = n[r] / (right[r + 1] + left[j - r]);
+            n[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        n[j] = saved;
+    }
+}
+
+/// Zero-allocation stack version of Piegl & Tiller Algorithm A2.3 for `n_der == 1`
+/// (`p < MAX_STACK_BASIS`), matching `basis_funs_and_ders` bit-for-bit.
+#[inline]
+fn basis_funs_and_d1_into(
+    span: usize,
+    u: f64,
+    p: usize,
+    knots: &[f64],
+    d0: &mut [f64],
+    d1: &mut [f64],
+) {
+    let stride = p + 1;
+    let mut ndu = [0.0_f64; MAX_STACK_BASIS * MAX_STACK_BASIS];
+    let mut left = [0.0_f64; MAX_STACK_BASIS];
+    let mut right = [0.0_f64; MAX_STACK_BASIS];
+
+    ndu[0] = 1.0;
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r];
+            ndu[j * stride + r] = denom;
+            let temp = ndu[r * stride + (j - 1)] / denom;
+            ndu[r * stride + j] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        ndu[j * stride + j] = saved;
+    }
+
+    for j in 0..=p {
+        d0[j] = ndu[j * stride + p];
+    }
+
+    // k = 1 specialization of A2.3 with identical arithmetic order.
+    let pk = p - 1;
+    let pf = p as f64;
+    for r in 0..=p {
+        let mut d = 0.0;
+        if r >= 1 {
+            let rku = r - 1;
+            let a0 = 1.0 / ndu[p * stride + rku];
+            d = a0 * ndu[rku * stride + pk];
+        }
+        if r <= pk {
+            let a1 = -1.0 / ndu[p * stride + r];
+            d += a1 * ndu[r * stride + pk];
+        }
+        d1[r] = d * pf;
+    }
 }
 
 /// Piegl & Tiller Algorithm A2.2: computes all non-vanishing B-spline basis functions `N[0..=p]`.

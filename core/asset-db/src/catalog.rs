@@ -21,6 +21,7 @@ mod search;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -28,6 +29,7 @@ use foundation::json::{JsonValue, parse_json, to_json_pretty};
 use foundation::native::validate_relative_path;
 use rkyv::{Archive, Deserialize, Serialize};
 use threads::Pool;
+use threads::prelude::*;
 
 pub use added::Additions;
 pub use gltf::{Gltf, json as gltf_json, relative_uri, resolve_uri};
@@ -175,7 +177,78 @@ pub struct Missing {
     pub maybe: Vec<String>,
 }
 
-type Formats = HashMap<String, Arc<dyn Format>>;
+/// Fast non-cryptographic hasher for internal catalogue maps/sets.
+#[derive(Clone, Default)]
+pub(super) struct FxBuildHasher;
+
+pub(super) struct FxHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+impl FxHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.mix(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.mix(u64::from(w));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let w = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
+            self.mix(u64::from(w));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(super) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+type Formats = FxHashMap<String, Arc<dyn Format>>;
 /// Of every file that has any.
 type Labels = BTreeMap<String, BTreeSet<String>>;
 
@@ -184,9 +257,16 @@ struct Listing {
     /// In byte order of the path.
     entries: Vec<Arc<Entry>>,
     /// Which entries use a path, whether that path exists or not.
-    users: HashMap<String, Vec<u32>>,
+    users: FxHashMap<String, Vec<u32>>,
+    /// Bitset over `entries`: bit `i` is set iff at least one entry uses `entries[i].path`.
+    used_bits: Vec<u64>,
     /// Needed files that are not there, in order.
     missing: Vec<String>,
+    /// Byte offset where `file_name(&e.lower)` starts inside `e.lower`.
+    name_starts: Vec<u32>,
+    /// Entry indices in natural name order and natural path order.
+    by_name: Vec<u32>,
+    by_path: Vec<u32>,
     /// The place of every entry when sorted by name and by path.
     name_ranks: Vec<u32>,
     path_ranks: Vec<u32>,
@@ -195,9 +275,23 @@ struct Listing {
 }
 
 impl Listing {
+    #[inline]
+    fn is_used(&self, index: usize) -> bool {
+        (self.used_bits[index >> 6] >> (index & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn lower_name(&self, index: usize) -> &str {
+        &self.entries[index].lower[self.name_starts[index] as usize..]
+    }
+
     fn new(entries: Vec<Arc<Entry>>, folders: Vec<String>) -> Self {
-        let mut users: HashMap<String, Vec<u32>> = HashMap::new();
+        let n = entries.len();
+        let mut users: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let mut name_starts = Vec::with_capacity(n);
         for (i, entry) in entries.iter().enumerate() {
+            let start = entry.lower.rfind('/').map_or(0, |pos| pos + 1);
+            name_starts.push(start as u32);
             for used in &entry.uses {
                 match users.get_mut(used) {
                     Some(list) => list.push(i as u32),
@@ -207,27 +301,53 @@ impl Listing {
                 }
             }
         }
-        let is_there = |path: &String| entries.binary_search_by(|e| e.path.cmp(path)).is_ok();
-        let mut missing: Vec<_> = users.keys().filter(|p| !is_there(p)).cloned().collect();
-        missing.sort_unstable();
-        let rank = |order: &dyn Fn(&Entry, &Entry) -> Ordering| {
-            let mut sorted: Vec<u32> = (0..entries.len() as u32).collect();
-            sorted.sort_unstable_by(|&a, &b| {
-                let (a, b) = (&entries[a as usize], &entries[b as usize]);
-                order(a, b).then_with(|| a.path.cmp(&b.path))
-            });
-            let mut ranks = vec![0; entries.len()];
-            for (rank, i) in sorted.into_iter().enumerate() {
-                ranks[i as usize] = rank as u32;
+        let mut used_bits = vec![0_u64; n.div_ceil(64)];
+        let mut missing = Vec::new();
+        for p in users.keys() {
+            match entries.binary_search_by(|e| e.path.cmp(p)) {
+                Ok(idx) => used_bits[idx >> 6] |= 1_u64 << (idx & 63),
+                Err(_) => missing.push(p.clone()),
             }
-            ranks
+        }
+        missing.sort_unstable();
+
+        let (by_name, name_ranks, by_path, path_ranks) = if n <= 1 {
+            let ids: Vec<u32> = (0..n as u32).collect();
+            (ids.clone(), ids.clone(), ids.clone(), ids)
+        } else {
+            let mut by_name: Vec<u32> = (0..n as u32).collect();
+            let mut by_path: Vec<u32> = (0..n as u32).collect();
+            Pool::shared().run(|| {
+                by_name.par_sort_unstable_by(|&a, &b| {
+                    let na = &entries[a as usize].lower[name_starts[a as usize] as usize..];
+                    let nb = &entries[b as usize].lower[name_starts[b as usize] as usize..];
+                    search::natural_order_lower(na, nb).then_with(|| a.cmp(&b))
+                });
+                by_path.par_sort_unstable_by(|&a, &b| {
+                    search::natural_order_lower(&entries[a as usize].lower, &entries[b as usize].lower)
+                        .then_with(|| a.cmp(&b))
+                });
+            });
+            let mut name_ranks = vec![0_u32; n];
+            for (rank, &i) in by_name.iter().enumerate() {
+                name_ranks[i as usize] = rank as u32;
+            }
+            let mut path_ranks = vec![0_u32; n];
+            for (rank, &i) in by_path.iter().enumerate() {
+                path_ranks[i as usize] = rank as u32;
+            }
+            (by_name, name_ranks, by_path, path_ranks)
         };
         Self {
-            name_ranks: rank(&|a, b| natural_order(file_name(&a.lower), file_name(&b.lower))),
-            path_ranks: rank(&|a, b| natural_order(&a.lower, &b.lower)),
             entries,
             users,
+            used_bits,
             missing,
+            name_starts,
+            by_name,
+            by_path,
+            name_ranks,
+            path_ranks,
             folders,
         }
     }
@@ -267,7 +387,7 @@ impl Catalog {
                 root.display()
             )));
         }
-        let mut formats = Formats::new();
+        let mut formats = Formats::default();
         let built_in: [Arc<dyn Format>; 3] = [Arc::new(Image), Arc::new(Sound), Arc::new(Gltf)];
         for format in built_in.into_iter().chain(extra) {
             for extension in format.extensions() {
@@ -370,7 +490,14 @@ impl Catalog {
 
     /// Everything that needs any of `paths`, directly or through something else.
     pub fn everything_using(&self, paths: &[&str]) -> Vec<&Arc<Entry>> {
-        let mut found = HashSet::new();
+        self.everything_using_indices(paths)
+            .into_iter()
+            .map(|i| &self.listing.entries[i as usize])
+            .collect()
+    }
+
+    pub(super) fn everything_using_indices(&self, paths: &[&str]) -> Vec<u32> {
+        let mut found: FxHashSet<u32> = FxHashSet::default();
         let mut queue: VecDeque<&str> = paths.iter().copied().collect();
         while let Some(path) = queue.pop_front() {
             for &user in self.listing.users.get(path).into_iter().flatten() {
@@ -379,12 +506,21 @@ impl Catalog {
                 }
             }
         }
-        self.pick(found)
+        let mut out: Vec<u32> = found.into_iter().collect();
+        out.sort_unstable();
+        out
     }
 
     /// Everything `paths` need, directly or through something else, as far as it exists.
     pub fn everything_used_by(&self, paths: &[&str]) -> Vec<&Arc<Entry>> {
-        let mut found = HashSet::new();
+        self.everything_used_by_indices(paths)
+            .into_iter()
+            .map(|i| &self.listing.entries[i as usize])
+            .collect()
+    }
+
+    pub(super) fn everything_used_by_indices(&self, paths: &[&str]) -> Vec<u32> {
+        let mut found: FxHashSet<u32> = FxHashSet::default();
         let mut queue: VecDeque<&str> = paths.iter().copied().collect();
         while let Some(path) = queue.pop_front() {
             for used in self.uses(path) {
@@ -395,16 +531,9 @@ impl Catalog {
                 }
             }
         }
-        self.pick(found)
-    }
-
-    fn pick(&self, found: HashSet<u32>) -> Vec<&Arc<Entry>> {
-        let mut found: Vec<u32> = found.into_iter().collect();
-        found.sort_unstable();
-        found
-            .into_iter()
-            .map(|i| &self.listing.entries[i as usize])
-            .collect()
+        let mut out: Vec<u32> = found.into_iter().collect();
+        out.sort_unstable();
+        out
     }
 
     /// Needed files that are not there.
@@ -439,10 +568,11 @@ impl Catalog {
             .collect()
     }
 
-    fn is_unused(&self, entry: &Entry) -> bool {
+    #[inline]
+    fn is_unused_index(&self, index: usize, entry: &Entry) -> bool {
         // Scenes are what everything else is for, and nobody knows what a generic file is for.
         !matches!(entry.kind, AssetKind::Scene | AssetKind::Generic)
-            && !self.listing.users.contains_key(&entry.path)
+            && !self.listing.is_used(index)
     }
 
     /// Labels in use, with the number of files.
@@ -683,7 +813,11 @@ fn format_names(formats: &Formats) -> Vec<String> {
 }
 
 fn new_entry(path: String, bytes: u64, modified: u64) -> Entry {
-    let lower = path.to_lowercase();
+    let lower = if path.is_ascii() {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_lowercase()
+    };
     Entry {
         kind: classify_extension(extension_of(&lower)),
         path,
@@ -849,25 +983,32 @@ struct Walked {
 
 impl Scan {
     pub fn run(self) -> Result<Found, AssetDbError> {
-        let mut walked = Walked::default();
-        self.walk(&self.root, "", &mut walked)?;
+        let walked = self.walk_root()?;
         let Walked {
             mut files,
             mut folders,
             mut skipped,
         } = walked;
-        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        folders.sort_unstable();
+        if files.len() >= 1024 {
+            Pool::shared().run(|| {
+                files.par_sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                folders.par_sort_unstable();
+            });
+        } else {
+            files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            folders.sort_unstable();
+        }
 
         let mut entries: Vec<Option<Arc<Entry>>> = Vec::with_capacity(files.len());
         let mut to_read = Vec::new();
+        let known = &self.known.entries;
+        let mut ki = 0_usize;
         for file in files {
-            let same = self
-                .known
-                .entries
-                .binary_search_by(|e| e.path.cmp(&file.path))
-                .ok()
-                .map(|i| &self.known.entries[i])
+            while ki < known.len() && known[ki].path < file.path {
+                ki += 1;
+            }
+            let same = (ki < known.len() && known[ki].path == file.path)
+                .then(|| &known[ki])
                 .filter(|e| e.bytes == file.bytes && e.modified == file.modified);
             if same.is_none() {
                 to_read.push((entries.len(), Mutex::new(Some(file))));
@@ -957,19 +1098,90 @@ impl Scan {
         }
     }
 
-    fn walk(&self, dir: &Path, prefix: &str, out: &mut Walked) -> Result<(), AssetDbError> {
+    fn walk_root(&self) -> Result<Walked, AssetDbError> {
+        let mut root_out = Walked::default();
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        self.collect_dir(&self.root, "", &mut root_out, &mut subdirs)?;
+
+        // Fan out one level deeper when the root only has a handful of directories,
+        // e.g. `folder_0/set_0..set_N`, so parallel workers stay balanced.
+        let mut work: Vec<(PathBuf, String)> = Vec::new();
+        if subdirs.len() < 8 {
+            for (path, shown) in subdirs {
+                let prefix = format!("{shown}/");
+                if let Err(e) = self.collect_dir(&path, &prefix, &mut root_out, &mut work) {
+                    root_out.skipped.push((shown.clone(), e.to_string()));
+                }
+                root_out.folders.push(shown);
+            }
+        } else {
+            work = subdirs;
+        }
+
+        if work.len() < 2 {
+            for (path, shown) in work {
+                if let Err(e) = self.walk(&path, &format!("{shown}/"), &mut root_out) {
+                    root_out.skipped.push((shown.clone(), e.to_string()));
+                }
+                root_out.folders.push(shown);
+            }
+            return Ok(root_out);
+        }
+
+        let slots: Vec<Mutex<Walked>> = (0..work.len()).map(|_| Mutex::new(Walked::default())).collect();
+        let _ = Pool::beside().parallel_for(work.len(), |i| {
+            let (ref path, ref shown) = work[i];
+            let mut local = Walked::default();
+            if let Err(e) = self.walk(path, &format!("{shown}/"), &mut local) {
+                local.skipped.push((shown.clone(), e.to_string()));
+            }
+            local.folders.push(shown.clone());
+            *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = local;
+        });
+
+        let mut total_files = root_out.files.len();
+        let mut total_folders = root_out.folders.len();
+        let parts: Vec<Walked> = slots
+            .into_iter()
+            .map(|m| {
+                let w = m.into_inner().unwrap_or_else(PoisonError::into_inner);
+                total_files += w.files.len();
+                total_folders += w.folders.len();
+                w
+            })
+            .collect();
+        root_out.files.reserve(total_files - root_out.files.len());
+        root_out.folders.reserve(total_folders - root_out.folders.len());
+        for mut part in parts {
+            root_out.files.append(&mut part.files);
+            root_out.folders.append(&mut part.folders);
+            root_out.skipped.append(&mut part.skipped);
+        }
+        Ok(root_out)
+    }
+
+    fn collect_dir(
+        &self,
+        dir: &Path,
+        prefix: &str,
+        out: &mut Walked,
+        subdirs: &mut Vec<(PathBuf, String)>,
+    ) -> Result<(), AssetDbError> {
         for item in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
             let item = item.map_err(|e| io_err(dir, e))?;
             let name = item.file_name();
-            let shown = format!("{prefix}{}", name.to_string_lossy());
-            let Some(name) = name.to_str() else {
+            let Some(name_str) = name.to_str() else {
+                let shown = format!("{prefix}{}", name.to_string_lossy());
                 out.skipped
                     .push((shown, "the name is not valid Unicode".to_owned()));
                 continue;
             };
-            if name.starts_with('.') {
+            if name_str.starts_with('.') {
                 continue;
             }
+            let mut shown = String::with_capacity(prefix.len() + name_str.len());
+            shown.push_str(prefix);
+            shown.push_str(name_str);
             // Does not follow links, which could lead out of the project or in circles.
             let meta = match item.metadata() {
                 Ok(meta) => meta,
@@ -980,7 +1192,48 @@ impl Scan {
                 }
             };
             if meta.is_dir() {
-                if let Err(e) = self.walk(&item.path(), &format!("{shown}/"), out) {
+                subdirs.push((item.path(), shown));
+            } else if meta.is_file() {
+                out.files
+                    .push(new_entry(shown, meta.len(), modified(&meta)));
+            } else {
+                out.skipped
+                    .push((shown, "links and devices are not listed".to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    fn walk(&self, dir: &Path, prefix: &str, out: &mut Walked) -> Result<(), AssetDbError> {
+        for item in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+            let item = item.map_err(|e| io_err(dir, e))?;
+            let name = item.file_name();
+            let Some(name_str) = name.to_str() else {
+                let shown = format!("{prefix}{}", name.to_string_lossy());
+                out.skipped
+                    .push((shown, "the name is not valid Unicode".to_owned()));
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let mut shown = String::with_capacity(prefix.len() + name_str.len());
+            shown.push_str(prefix);
+            shown.push_str(name_str);
+            // Does not follow links, which could lead out of the project or in circles.
+            let meta = match item.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    out.skipped.push((shown, e.to_string()));
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                let mut child_prefix = String::with_capacity(shown.len() + 1);
+                child_prefix.push_str(&shown);
+                child_prefix.push('/');
+                if let Err(e) = self.walk(&item.path(), &child_prefix, out) {
                     out.skipped.push((shown.clone(), e.to_string()));
                 }
                 out.folders.push(shown);

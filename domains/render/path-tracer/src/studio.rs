@@ -1703,20 +1703,21 @@ pub fn denoise_atrous_f32(
                             let cs = cur_ref[sidx];
                             let ns = normal[sidx];
                             let as_ = albedo[sidx];
-                            let dc2 = (cs[0] - c0[0]).powi(2)
-                                + (cs[1] - c0[1]).powi(2)
-                                + (cs[2] - c0[2]).powi(2);
-                            let dn2 = (ns[0] - n0[0]).powi(2)
-                                + (ns[1] - n0[1]).powi(2)
-                                + (ns[2] - n0[2]).powi(2);
-                            let da2 = (as_[0] - a0[0]).powi(2)
-                                + (as_[1] - a0[1]).powi(2)
-                                + (as_[2] - a0[2]).powi(2);
+                            let dc0 = cs[0] - c0[0];
+                            let dc1 = cs[1] - c0[1];
+                            let dc2 = cs[2] - c0[2];
+                            let dc2_sum = dc0 * dc0 + dc1 * dc1 + dc2 * dc2;
+                            let dn0 = ns[0] - n0[0];
+                            let dn1 = ns[1] - n0[1];
+                            let dn2 = ns[2] - n0[2];
+                            let dn2_sum = dn0 * dn0 + dn1 * dn1 + dn2 * dn2;
+                            let da0 = as_[0] - a0[0];
+                            let da1 = as_[1] - a0[1];
+                            let da2 = as_[2] - a0[2];
+                            let da2_sum = da0 * da0 + da1 * da1 + da2 * da2;
 
-                            let wc = (-dc2 * phi_c).exp();
-                            let wn = (-dn2 * inv_sn2).exp();
-                            let wa = (-da2 * inv_sa2).exp();
-                            let weight = wx * wy * wc * wn * wa;
+                            let expo = -(dc2_sum * phi_c + dn2_sum * inv_sn2 + da2_sum * inv_sa2);
+                            let weight = (wx * wy) * expo.exp();
                             sum[0] += cs[0] * weight;
                             sum[1] += cs[1] * weight;
                             sum[2] += cs[2] * weight;

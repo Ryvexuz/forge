@@ -558,26 +558,43 @@ impl Geom2D {
 
 #[inline]
 pub(crate) fn dist_point_point(a: [f64; 2], b: [f64; 2]) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let d2 = dx * dx + dy * dy;
+    if d2.is_finite() && (d2 == 0.0 || d2 >= 1e-300) {
+        d2.sqrt()
+    } else {
+        dx.hypot(dy)
+    }
 }
 
-pub(crate) fn dist_point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+#[inline]
+pub(crate) fn dist2_point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let abx = b[0] - a[0];
     let aby = b[1] - a[1];
     let len2 = abx * abx + aby * aby;
     if len2 <= 1e-24 {
-        return dist_point_point(p, a);
+        let dx = p[0] - a[0];
+        let dy = p[1] - a[1];
+        return dx * dx + dy * dy;
     }
     let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len2).clamp(0.0, 1.0);
-    let qx = a[0] + t * abx;
-    let qy = a[1] + t * aby;
-    (p[0] - qx).hypot(p[1] - qy)
+    let dx = p[0] - (a[0] + t * abx);
+    let dy = p[1] - (a[1] + t * aby);
+    dx * dx + dy * dy
 }
 
+#[inline]
+pub(crate) fn dist_point_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    dist2_point_segment(p, a, b).sqrt()
+}
+
+#[inline]
 fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
+#[inline]
 fn on_segment_bbox(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
     p[0] >= a[0].min(b[0]) - 1e-12
         && p[0] <= a[0].max(b[0]) + 1e-12
@@ -618,32 +635,30 @@ pub(crate) fn segments_intersect(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [
     false
 }
 
-pub(crate) fn dist_segment_segment(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> f64 {
+#[inline]
+pub(crate) fn dist2_segment_segment(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> f64 {
     if segments_intersect(a1, a2, b1, b2) {
         return 0.0;
     }
-    dist_point_segment(a1, b1, b2)
-        .min(dist_point_segment(a2, b1, b2))
-        .min(dist_point_segment(b1, a1, a2))
-        .min(dist_point_segment(b2, a1, a2))
+    dist2_point_segment(a1, b1, b2)
+        .min(dist2_point_segment(a2, b1, b2))
+        .min(dist2_point_segment(b1, a1, a2))
+        .min(dist2_point_segment(b2, a1, a2))
+}
+
+pub(crate) fn dist_segment_segment(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> f64 {
+    dist2_segment_segment(a1, a2, b1, b2).sqrt()
+}
+
+#[inline]
+pub(crate) fn dist2_point_aabb(p: [f64; 2], min: [f64; 2], max: [f64; 2]) -> f64 {
+    let dx = (min[0] - p[0]).max(0.0).max(p[0] - max[0]);
+    let dy = (min[1] - p[1]).max(0.0).max(p[1] - max[1]);
+    dx * dx + dy * dy
 }
 
 pub(crate) fn dist_point_aabb(p: [f64; 2], min: [f64; 2], max: [f64; 2]) -> f64 {
-    let dx = if p[0] < min[0] {
-        min[0] - p[0]
-    } else if p[0] > max[0] {
-        p[0] - max[0]
-    } else {
-        0.0
-    };
-    let dy = if p[1] < min[1] {
-        min[1] - p[1]
-    } else if p[1] > max[1] {
-        p[1] - max[1]
-    } else {
-        0.0
-    };
-    dx.hypot(dy)
+    dist2_point_aabb(p, min, max).sqrt()
 }
 
 pub(crate) fn dist_aabb_aabb(
@@ -659,7 +674,9 @@ pub(crate) fn dist_aabb_aabb(
     if dx <= 0.0 && dy <= 0.0 {
         dx.max(dy)
     } else {
-        dx.max(0.0).hypot(dy.max(0.0))
+        let px = dx.max(0.0);
+        let py = dy.max(0.0);
+        (px * px + py * py).sqrt()
     }
 }
 
@@ -701,7 +718,8 @@ fn segment_intersects_aabb(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2
     t0 <= t1 + 1e-12
 }
 
-pub(crate) fn dist_segment_aabb(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2]) -> f64 {
+#[inline]
+pub(crate) fn dist2_segment_aabb(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2]) -> f64 {
     if segment_intersects_aabb(a, b, min, max) {
         return 0.0;
     }
@@ -709,12 +727,102 @@ pub(crate) fn dist_segment_aabb(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f
     let c1 = [max[0], min[1]];
     let c2 = [max[0], max[1]];
     let c3 = [min[0], max[1]];
-    dist_point_aabb(a, min, max)
-        .min(dist_point_aabb(b, min, max))
-        .min(dist_point_segment(c0, a, b))
-        .min(dist_point_segment(c1, a, b))
-        .min(dist_point_segment(c2, a, b))
-        .min(dist_point_segment(c3, a, b))
+    dist2_point_aabb(a, min, max)
+        .min(dist2_point_aabb(b, min, max))
+        .min(dist2_point_segment(c0, a, b))
+        .min(dist2_point_segment(c1, a, b))
+        .min(dist2_point_segment(c2, a, b))
+        .min(dist2_point_segment(c3, a, b))
+}
+
+pub(crate) fn dist_segment_aabb(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2]) -> f64 {
+    dist2_segment_aabb(a, b, min, max).sqrt()
+}
+
+/// Fast exact `geom_distance(g1, g2) < limit` using AABB rejection and squared distances.
+#[inline]
+pub(crate) fn geom_distance_lt(g1: Geom2D, g2: Geom2D, limit: f64) -> bool {
+    let (min1, max1) = g1.aabb();
+    let (min2, max2) = g2.aabb();
+    if max1[0] + limit <= min2[0]
+        || max2[0] + limit <= min1[0]
+        || max1[1] + limit <= min2[1]
+        || max2[1] + limit <= min1[1]
+    {
+        return false;
+    }
+    match (g1, g2) {
+        (
+            Geom2D::Disk {
+                center: c1,
+                radius: r1,
+            },
+            Geom2D::Disk {
+                center: c2,
+                radius: r2,
+            },
+        ) => {
+            let eff = limit + r1 + r2;
+            if eff <= 0.0 {
+                return false;
+            }
+            let dx = c1[0] - c2[0];
+            let dy = c1[1] - c2[1];
+            dx * dx + dy * dy < eff * eff
+        }
+        (
+            Geom2D::Disk {
+                center: c,
+                radius: r1,
+            },
+            Geom2D::Capsule { a, b, radius: r2 },
+        )
+        | (
+            Geom2D::Capsule { a, b, radius: r2 },
+            Geom2D::Disk {
+                center: c,
+                radius: r1,
+            },
+        ) => {
+            let eff = limit + r1 + r2;
+            eff > 0.0 && dist2_point_segment(c, a, b) < eff * eff
+        }
+        (Geom2D::Disk { center, radius }, Geom2D::Rect { min, max })
+        | (Geom2D::Rect { min, max }, Geom2D::Disk { center, radius }) => {
+            let eff = limit + radius;
+            eff > 0.0 && dist2_point_aabb(center, min, max) < eff * eff
+        }
+        (
+            Geom2D::Capsule {
+                a: a1,
+                b: b1,
+                radius: r1,
+            },
+            Geom2D::Capsule {
+                a: a2,
+                b: b2,
+                radius: r2,
+            },
+        ) => {
+            let eff = limit + r1 + r2;
+            eff > 0.0 && dist2_segment_segment(a1, b1, a2, b2) < eff * eff
+        }
+        (Geom2D::Capsule { a, b, radius }, Geom2D::Rect { min, max })
+        | (Geom2D::Rect { min, max }, Geom2D::Capsule { a, b, radius }) => {
+            let eff = limit + radius;
+            eff > 0.0 && dist2_segment_aabb(a, b, min, max) < eff * eff
+        }
+        (
+            Geom2D::Rect {
+                min: min1,
+                max: max1,
+            },
+            Geom2D::Rect {
+                min: min2,
+                max: max2,
+            },
+        ) => dist_aabb_aabb(min1, max1, min2, max2) < limit,
+    }
 }
 
 pub(crate) fn geom_distance(g1: Geom2D, g2: Geom2D) -> f64 {
