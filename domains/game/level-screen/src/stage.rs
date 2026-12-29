@@ -4,6 +4,7 @@
 use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use game_editor::level_edit::State;
 use game_editor::session::Session;
@@ -24,6 +25,9 @@ use crate::inspector::asset_path;
 const BUDGET_MS: f64 = 8.0;
 /// The same for the small 3D view of a file beside the level.
 const SMALL_MS: f64 = 5.0;
+
+/// Between two looks at whether pictures were compressed in the background.
+const LOOK: Duration = Duration::from_millis(50);
 
 /// What a picture of the level depends on. The same again is not drawn again.
 #[derive(PartialEq)]
@@ -164,8 +168,9 @@ impl Stage {
     /// then the picture and the handles over it belong to the same moment.
     ///
     /// `true` if [`Self::picture`] changed, so that the screen has to be shown
-    /// again, or if more of the ground will come with the next one. After an error make another stage. While the graphics device is
-    /// lost there is no picture, and with the next one it comes back.
+    /// again, or if more of the ground will come with the next one. If not, [`Self::looks_again`]
+    /// may still want it a little later. After an error make another stage. While the graphics
+    /// device is lost there is no picture, and with the next one it comes back.
     pub fn draw(
         &mut self,
         output: &mut GpuOutput,
@@ -283,7 +288,7 @@ impl Stage {
             self.coming = (self.show).follow_ground(eye, &mut self.renderer)
                 | self.show.wardrobe().waits(&self.renderer)
                 | self.show.waits_for_models();
-            if self.coming || self.renderer.has_better_pictures() {
+            if self.coming || self.is_getting_better(screen) {
                 self.drawn = None;
             }
             let now = Drawn {
@@ -354,7 +359,26 @@ impl Stage {
             Err(_) if output.context().lost().is_some() => false,
             Err(error) => return Err(error.to_string()),
         };
-        Ok(self.picture() != before || self.coming || self.is_sharpening())
+        // What burns looks different again before a picture could be drawn at full size.
+        let rests = self.drawn.is_some() && !screen.burning().goes();
+        let rough = self.current && rests && self.renderer.is_rough();
+        let soon = self.is_getting_better(screen) || rough;
+        Ok(self.picture() != before || self.coming || soon)
+    }
+
+    /// Whether the next picture brings better pictures of models closer. While something burns, the
+    /// next one comes soon enough for those that can only be asked for after a few more.
+    fn is_getting_better(&self, screen: &LevelScreen) -> bool {
+        let asks = self.renderer.asks_for_sizes() && !screen.burning().goes();
+        asks || self.renderer.brings_better_pictures()
+    }
+
+    /// After how long to show the screen again although nothing has changed, once [`Self::draw`] has
+    /// said `false`: pictures of models are made on other threads, and before one is done the level
+    /// would look the same.
+    pub fn looks_again(&self) -> Option<Duration> {
+        let waits = self.renderer.is_compressing() || self.renderer.has_better_pictures();
+        waits.then_some(LOOK)
     }
 
     /// Whether the same view will soon look better: at full size, once nothing moves, with the

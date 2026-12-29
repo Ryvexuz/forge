@@ -995,6 +995,16 @@ impl Models {
         self.coming.is_some() || self.loader.has_better() || self.turns > 0
     }
 
+    /// Whether the next image sends or shows some of them.
+    pub(super) fn brings_better_pictures(&self) -> bool {
+        self.coming.is_some() || self.loader.has_ready()
+    }
+
+    /// Whether other sizes of them are asked for within the next few images.
+    pub(super) const fn asks_for_sizes(&self) -> bool {
+        self.turns > 0
+    }
+
     /// Every few frames, asks for the sizes of pictures that can be seen from here, if the loader
     /// keeps only those on the card.
     pub(super) fn look_at(&mut self, placed: &[Placed], stands: &[Stand], gaze: &Gaze) {

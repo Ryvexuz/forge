@@ -922,7 +922,8 @@ impl LevelScreen {
             // Nobody sees them while a game runs or the view is behind others.
             if self.playing.is_none() {
                 let changes = self.changes + self.drags;
-                (self.burning).update(&ctx, &self.session, &self.beside, changes);
+                let eye = (self.viewport.view(), self.staging.seen());
+                (self.burning).update(&ctx, &self.session, &self.beside, changes, eye);
                 self.hanging.update(&ctx, &self.session, &self.beside);
                 let decals = self.hanging.take_problems();
                 for problem in self.burning.take_problems().into_iter().chain(decals) {

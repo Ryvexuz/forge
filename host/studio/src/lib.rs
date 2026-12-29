@@ -498,6 +498,8 @@ impl View3d {
         };
         if stage.draw(output, screen, size)? {
             ctx.request_repaint();
+        } else if let Some(after) = stage.looks_again() {
+            ctx.request_repaint_after(after);
         }
         for problem in stage.take_problems() {
             screen.warn(problem);

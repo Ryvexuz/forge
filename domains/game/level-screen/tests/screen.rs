@@ -1441,6 +1441,46 @@ fn effects_go_on_in_the_level_and_hit_what_is_there() {
     assert!(h.state.screen.burning().shown().is_empty());
 }
 
+/// The mouse over a panel makes frames of the interface, but no more pictures of the level.
+#[test]
+fn effects_are_drawn_as_seldom_as_at_rest_until_the_view_moves() {
+    let folder = Folder::new("effect-pace");
+    let sparks = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"sparks",
+        "rate":100,"life":1,"speed":1,"size":0.1}]}"#;
+    std::fs::write(folder.0.join("sparks.bsfx"), sparks).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Sparks"));
+    let session = h.state.screen.session_mut();
+    session.place("sparks.bsfx", DVec3::ZERO).unwrap();
+    until(&mut h, "sparks", |h| h.state.screen.burning().count() > 50);
+    let mut time = 1000.0;
+    // Two seconds, and in how many of their 240 frames the level looked different.
+    let mut pictures = |h: &mut Screen, turn: f64| {
+        let mut last = h.state.screen.burning().changes();
+        let mut count = 0;
+        for _ in 0..240 {
+            time += 1.0 / 120.0;
+            h.state.screen.viewport_mut().camera.orbit([turn, 0.0]);
+            h.frame_with(RawInput {
+                time: Some(time),
+                ..RawInput::default()
+            });
+            let now = h.state.screen.burning().changes();
+            count += usize::from(now != last);
+            last = now;
+        }
+        count
+    };
+    pictures(&mut h, 0.0);
+    let there = h.state.screen.burning().count();
+    let still = pictures(&mut h, 0.0);
+    assert!((55..=61).contains(&still), "{still}");
+    // They are as fast as before: as many begin as end.
+    let now = h.state.screen.burning().count();
+    assert!(now.abs_diff(there) < 10, "{there} and {now}");
+    let moving = pictures(&mut h, 1.0);
+    assert!(moving > 230, "{moving}");
+}
+
 /// Nothing is drawn for a person who works in another window.
 #[test]
 fn effects_stand_still_while_no_window_of_studio_is_used() {

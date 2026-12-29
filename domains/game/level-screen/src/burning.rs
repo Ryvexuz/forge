@@ -11,12 +11,14 @@ use foundation::vec::Vec3;
 use game_editor::level_edit::{Has, LevelEditor, State};
 use game_editor::session::Session;
 use game_runtime::world::{
-    Ground, GroundAround, LoadedEffect, STEP, ShownEffect, Surroundings, air, place_of, tuning_of,
+    Ground, GroundAround, LoadedEffect, STEP, ShownEffect, Surroundings, View as GameView, air,
+    place_of, tuning_of,
 };
 use live_link::level_document::Terrain;
 use studio_ui::Context;
 use studio_ui::loading::Library;
 use vfx::{Air, Effect, EffectDef, Place, Running, Solid, Tuning};
+use viewport_tools::View;
 
 use crate::beside::{Beside, Editor};
 use crate::inspector::asset_path;
@@ -37,6 +39,9 @@ const PAUSE: f64 = 1.0;
 const BEHIND: f64 = 0.25;
 /// Seconds that new effects go on even if nobody works in Studio, so that the picture shows them.
 const START: f64 = 2.0;
+
+/// From where the level is seen: the view, and the camera of a cutscene.
+pub type Eye = (Option<View>, Option<GameView>);
 
 /// What an effect was made from.
 #[derive(Clone)]
@@ -117,6 +122,9 @@ pub struct Burning {
     changes: u64,
     /// Seconds since the last step.
     left: f64,
+    /// Seconds since the last picture that they are not told of yet.
+    waited: f64,
+    eye: Eye,
     time: f64,
     problems: Vec<String>,
 }
@@ -145,6 +153,8 @@ impl Burning {
             pictured: 0,
             changes: 0,
             left: 0.0,
+            waited: 0.0,
+            eye: (None, None),
             time: 0.0,
             problems: Vec::new(),
         }
@@ -158,6 +168,11 @@ impl Burning {
 
     pub fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// Whether another picture of what burns comes soon.
+    pub fn goes(&self) -> bool {
+        self.goes && !self.going.is_empty()
     }
 
     /// The pictures of the particles by their names in [`Self::shown`], and a
@@ -210,7 +225,17 @@ impl Burning {
 
     /// Follow the level and let time go on, unless the person works in another window: then what
     /// burns stands still. `changes` are those of the level that are not steps of its editor.
-    pub fn update(&mut self, ctx: &Context, session: &Session, beside: &Beside, changes: u64) {
+    ///
+    /// While the level and the `eye` stay as they are, there are no more pictures than at rest,
+    /// however often the interface is shown.
+    pub fn update(
+        &mut self,
+        ctx: &Context,
+        session: &Session,
+        beside: &Beside,
+        changes: u64,
+        eye: Eye,
+    ) {
         let (now, focused) = ctx.input(|input| {
             let mut windows = input.raw.viewports.values();
             let any = windows.any(|window| window.focused == Some(true));
@@ -222,11 +247,16 @@ impl Burning {
         self.files.update();
         self.pictures.update();
         let editor = &session.editor;
+        let mut drawn = self.eye != eye;
+        self.eye = eye;
         if self.of.replace(editor.state()) != Some(editor.state()) {
             self.wanted = burning(editor);
+            drawn = true;
         }
+        self.waited += passed;
+        let still = !drawn && self.waited < PICTURE.as_secs_f64();
         let wanted = std::mem::take(&mut self.wanted);
-        self.go_on(ctx, session, beside, changes, passed, &wanted);
+        self.go_on(ctx, session, beside, changes, still, &wanted);
         self.wanted = wanted;
     }
 
@@ -236,7 +266,7 @@ impl Burning {
         session: &Session,
         beside: &Beside,
         changes: u64,
-        passed: f64,
+        still: bool,
         wanted: &[Wanted],
     ) {
         let editor = &session.editor;
@@ -245,8 +275,14 @@ impl Burning {
         self.follow(wanted, &air);
         self.goes |= self.moves && self.starts > 0.0;
         if !self.goes || self.going.is_empty() {
+            self.waited = 0.0;
             return;
         }
+        if still {
+            let rest = PICTURE.saturating_sub(Duration::from_secs_f64(self.waited));
+            return ctx.request_repaint_after(rest);
+        }
+        let passed = std::mem::take(&mut self.waited);
         ctx.request_repaint_after(PICTURE);
         let places: Vec<Vec3> = (self.going.values())
             .filter(|going| hits(&going.loaded))

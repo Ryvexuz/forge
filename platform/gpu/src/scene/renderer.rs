@@ -1133,6 +1133,19 @@ impl SceneRenderer {
         self.models.has_better_pictures()
     }
 
+    /// Whether the next image brings such pictures closer. If not, other threads still work on
+    /// them, and an image before they are done looks the same.
+    #[must_use]
+    pub fn brings_better_pictures(&self) -> bool {
+        self.models.brings_better_pictures()
+    }
+
+    /// Whether other sizes of pictures may be asked for after a few more images.
+    #[must_use]
+    pub const fn asks_for_sizes(&self) -> bool {
+        self.models.asks_for_sizes()
+    }
+
     /// The bytes on the graphics card that [`Self::fit_pictures`] has a say in.
     #[must_use]
     pub fn fitted_bytes(&self) -> u64 {
