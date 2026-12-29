@@ -1,5 +1,5 @@
 //! Local lights: which of them reach each part of the view, and the shadow maps that they keep.
-use super::keep::Rect;
+use super::keep::{Rect, gathered};
 use super::light::{MAP_SIZE, Tile, View, near_of};
 use super::{Cone, Panel, PointLight, Vec3, dot, sub, unit};
 use bytemuck::{Pod, Zeroable};
@@ -292,23 +292,54 @@ impl Source {
     }
 }
 
-/// Something that throws a shadow into a map: a name that changes when it does, and a sphere around it. One
-/// that is everywhere has an endless one.
+/// Something that throws a shadow into a map, or a part of that: a name that changes when it does, and where it is. What
+/// is everywhere has no end.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Shading {
+    /// Of all that is drawn together. It changes when any part of it does.
+    pub thing: u64,
     pub name: u64,
     pub ball: (Vec3, f32),
 }
 
-/// Which map of which light in the list, and the texels of it to draw.
-pub(super) type Renewed = (usize, usize, Rect);
+/// A map to draw again.
+pub(super) struct Renewed {
+    /// Which light in the list, and which of its maps.
+    pub light: usize,
+    pub map: usize,
+    /// The texels to draw.
+    pub parts: Vec<Rect>,
+    /// What has only to be copied, if there is a copy.
+    pub still: Option<Still>,
+}
+
+/// The copy of a map with only what stands still in it, at the same place of another texture.
+pub(super) struct Still {
+    /// What is in it, in order.
+    names: Vec<u64>,
+    /// It has to be drawn first.
+    pub is_new: bool,
+}
+
+impl Still {
+    pub(super) fn has(&self, name: u64) -> bool {
+        self.names.binary_search(&name).is_ok()
+    }
+}
+
+/// A map that changes twice within so many frames gets a copy of what stands still. Something moves in it then, and
+/// most of what it shows does not.
+const SOON: u64 = 8;
 
 /// One shadow map.
 pub(super) struct Map {
     pub place: Place,
     pub view: Tile,
-    /// What was drawn in it, once something was, by name.
+    /// What was drawn in it, once something was, by name, and in which frame.
     holds: Option<Vec<Shading>>,
+    drawn: u64,
+    /// What the copy has in it, see [`Still`]. Nothing if there is none.
+    still: Vec<u64>,
     /// Frames since something else should have been in it.
     late: u32,
 }
@@ -337,6 +368,7 @@ impl LampShadows {
     pub(super) fn forget(&mut self) {
         for map in self.kept.iter_mut().flat_map(|k| &mut k.maps) {
             map.holds = None;
+            map.still.clear();
         }
     }
 
@@ -452,6 +484,8 @@ impl LampShadows {
                 place,
                 view,
                 holds: None,
+                drawn: 0,
+                still: Vec::new(),
                 late: 0,
             });
         }
@@ -506,7 +540,9 @@ impl LampShadows {
     /// is drawn.
     pub(super) fn only_holds(&self, layer: u32, these: &[Renewed]) -> bool {
         let whole = |k: usize, m: usize| Rect::all(self.kept[k].maps[m].place.size);
-        let drawn = |k: usize, m: usize| these.contains(&(k, m, whole(k, m)));
+        let drawn = |k: usize, m: usize| {
+            (these.iter()).any(|r| (r.light, r.map) == (k, m) && r.parts == [whole(k, m)])
+        };
         let maps = (0..).zip(&self.kept).flat_map(|(k, kept)| {
             let maps = (0..).zip(&kept.maps);
             maps.map(move |(m, map)| (k, m, map))
@@ -548,22 +584,48 @@ impl LampShadows {
                 let map = &mut self.kept[*k].maps[*m];
                 map.late = 0;
                 let shading = std::mem::take(shading);
-                let part = map.changed(&shading);
+                let parts = map.changed(&shading);
+                let still = map.stay(&shading, self.frame);
                 map.holds = Some(shading);
-                (*k, *m, part)
+                map.drawn = self.frame;
+                Renewed {
+                    light: *k,
+                    map: *m,
+                    parts,
+                    still,
+                }
             })
             .collect()
     }
 }
 
 impl Map {
+    /// What of all this, which is sorted by name, the copy has or gets.
+    fn stay(&mut self, now: &[Shading], frame: u64) -> Option<Still> {
+        let mut things: Vec<u64> = now.iter().map(|s| s.thing).collect();
+        things.sort_unstable();
+        let is_there = |thing: &u64| things.binary_search(thing).is_ok();
+        let is_new = self.still.is_empty() || !self.still.iter().all(is_there);
+        if is_new {
+            self.still.clear();
+            let before = self.holds.iter().flatten().map(|s| s.thing);
+            if self.drawn + SOON >= frame {
+                self.still.extend(before.filter(is_there));
+                self.still.sort_unstable();
+                self.still.dedup();
+            }
+        }
+        let names = self.still.clone();
+        (!names.is_empty()).then_some(Still { names, is_new })
+    }
+
     /// The texels in which it would look different with these in it, which are sorted by name.
-    fn changed(&self, now: &[Shading]) -> Rect {
+    fn changed(&self, now: &[Shading]) -> Vec<Rect> {
         let size = self.place.size;
         let Some(before) = &self.holds else {
-            return Rect::all(size);
+            return vec![Rect::all(size)];
         };
-        let mut out: Option<Rect> = None;
+        let mut out = Vec::new();
         let mut add = |s: &Shading| {
             let (center, radius) = s.ball;
             let part = if radius.is_finite() {
@@ -571,10 +633,7 @@ impl Map {
             } else {
                 Some(Rect::all(size))
             };
-            out = match (out, part) {
-                (Some(a), Some(b)) => Some(a.with(b)),
-                (a, b) => a.or(b),
-            };
+            out.extend(part);
         };
         let (mut a, mut b) = (before.iter().peekable(), now.iter().peekable());
         loop {
@@ -600,8 +659,7 @@ impl Map {
                 _ => break,
             }
         }
-        // Drawing nothing takes no time, but a pass wants something.
-        out.unwrap_or(Rect([0, 0, 1, 1]))
+        gathered(&out, size)
     }
 
     pub(super) fn packed(&self) -> PackedTile {
@@ -793,7 +851,13 @@ mod tests {
                 .flat_map(|&k| (0..6).map(move |m| (k, m)));
             // Something moves on one side of each light.
             let ball = ([0.0; 3], 1.0);
-            let named = |name| vec![Shading { name, ball }];
+            let named = |name| {
+                vec![Shading {
+                    thing: name,
+                    name,
+                    ball,
+                }]
+            };
             let wanted: Vec<_> = maps
                 .map(|at| (at, named(if at.1 == 2 { moved } else { 7 })))
                 .collect();
@@ -827,6 +891,7 @@ mod tests {
             let own = shadows.assign(&[(&light, 1000.0)], 1024)[0].unwrap();
             let shading = |tile: &Tile| -> Vec<Shading> {
                 let balls = things.iter().map(|&(name, at)| Shading {
+                    thing: name,
                     name,
                     ball: (at, 0.5),
                 });
@@ -840,15 +905,15 @@ mod tests {
         };
         let [near, far] = [[5.0, 0.0, 0.0], [5.0, 0.0, 3.0]];
         let all = frame(&[(1, near), (2, far)]);
-        assert!(all.len() == 6 && all.iter().all(|r| r.2 == Rect::all(1024)));
+        assert!(all.len() == 6 && all.iter().all(|r| r.parts == [Rect::all(1024)]));
         assert!(frame(&[(2, far), (1, near)]).is_empty());
         // One goes a little to the side: where it was and where it is now.
-        let [(_, side, Rect([left, top, right, bottom]))] =
-            frame(&[(3, [5.0, 0.0, 0.5]), (2, far)])[..]
-        else {
-            panic!("only one side sees it");
-        };
-        assert_eq!(side, 0);
+        let moved = frame(&[(3, [5.0, 0.0, 0.5]), (2, far)]);
+        assert!(
+            moved.len() == 1 && moved[0].map == 0,
+            "only one side sees it"
+        );
+        let Rect([left, top, right, bottom]) = moved[0].parts[0];
         let (wide, high) = (right - left, bottom - top);
         assert!(
             (100..240).contains(&high) && (150..340).contains(&wide),

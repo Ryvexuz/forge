@@ -146,6 +146,7 @@ impl Model {
             half: half_box(points(), center),
             reach: Vec::new(),
             joints: Vec::new(),
+            seams: Vec::new(),
             tangents: shape.tangents,
             ends: shape.ends,
         }

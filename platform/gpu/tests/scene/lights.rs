@@ -1,5 +1,5 @@
 //! The size of lights, and the shadows of lamps.
-use super::models::{File, at, ball, furthest};
+use super::models::{File, at, ball, factors, furthest};
 use super::*;
 use gpu::scene::{MAX_LIGHTS, Panel, Placed, Quality};
 
@@ -536,6 +536,55 @@ fn shadows_of_lamps_stay_until_something_in_them_moves() {
     let fresh = scene.capture(&frame, 256, 256).unwrap();
     assert_eq!(scene.renderer().stats().lamp_maps, 9 * 6);
     assert!(fresh.rgba == moved.rgba);
+}
+
+/// While something moves in the light of a lamp, what stands still there is copied, and of what bends only the
+/// texels around the joints that move are drawn again.
+#[test]
+fn shadows_of_lamps_in_which_much_moves_are_as_good_as_new() {
+    let _gpu = serial();
+    let (world, lights) = hall(1);
+    // Large triangles, some of which hang on both joints.
+    let mesh = ball(4);
+    let mut bent = File::new(&mesh, &factors([0.7; 3], 0.0, 0.6));
+    let high = |y: f32| if y > 0.1 { 1.0 } else { 0.0 };
+    bent.skin(mesh.vertices.iter().map(|v| high(v.position[1])));
+    let bent = bent.read();
+    let [mut kept, mut fresh] = [(); 2].map(|()| capture(&world));
+    let model = kept.renderer_mut().add_model(&bent).unwrap();
+    assert_eq!(fresh.renderer_mut().add_model(&bent).unwrap(), model);
+    let mut before = None;
+    for i in 0..12 {
+        // One moves all the time, one from the sixth picture on, and one joint only in some of them.
+        let step = i as f32 * 0.07;
+        let moving = [
+            Instance::at(1, 0, [step - 1.0, 0.5, -1.4]),
+            Instance::at(1, 0, [-1.2, 0.7, (step - 0.35).max(0.0) - 0.8]),
+        ];
+        let swing = (i / 3) as f32 * 0.6;
+        // Far enough apart that most of what is between them is near neither.
+        let pose = [at([0.0; 3]), at([5.0, 0.0, swing])];
+        let mut place = at([-1.0, 0.5, 1.1]);
+        for (axis, row) in place.iter_mut().enumerate() {
+            row[axis] = 0.4;
+        }
+        let placed = [Placed {
+            joints: &pose,
+            ..Placed::new(model, place)
+        }];
+        let frame = Frame {
+            lights: &lights,
+            instances: &moving,
+            models: &placed,
+            ..Frame::new(overhead(0.0, 0.0, 6.0), dark())
+        };
+        let old = kept.capture(&frame, 256, 256).unwrap();
+        fresh.renderer_mut().load(&world).unwrap();
+        let new = fresh.capture(&frame, 256, 256).unwrap();
+        assert_eq!(fresh.renderer().stats().lamp_maps, 6);
+        assert!(old.rgba == new.rgba, "picture {i}");
+        assert!(before.replace(old.rgba) != Some(new.rgba), "nothing moved");
+    }
 }
 
 /// Balls of several materials on a floor, all of them models, and the sun with lamps over them.

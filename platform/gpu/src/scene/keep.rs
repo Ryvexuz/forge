@@ -28,7 +28,7 @@ impl Rect {
         Self([0, 0, size, size])
     }
 
-    fn area(self) -> u64 {
+    pub(super) fn area(self) -> u64 {
         let [a, b, c, d] = self.0;
         u64::from(c - a) * u64::from(d - b)
     }
@@ -109,17 +109,28 @@ impl Shift {
         scale: 1.0,
         offset: 0.0,
     };
+
+    /// For the shader, with the side of the map.
+    pub(super) const fn packed(&self, size: u32) -> PackedShift {
+        PackedShift {
+            texels: self.texels,
+            scale: self.scale,
+            offset: self.offset,
+            size: size as i32,
+            pad: [0; 3],
+        }
+    }
 }
 
 /// The same as in sun_kept.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct PackedShift {
-    pub texels: [i32; 2],
-    pub scale: f32,
-    pub offset: f32,
-    pub size: i32,
-    pub pad: [i32; 3],
+    texels: [i32; 2],
+    scale: f32,
+    offset: f32,
+    size: i32,
+    pad: [i32; 3],
 }
 
 /// What to draw again.
