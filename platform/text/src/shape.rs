@@ -1,8 +1,14 @@
-use rustybuzz::{Direction, Feature, Script, UnicodeBuffer, script};
+use std::cell::RefCell;
+
+use rustybuzz::{Direction, Feature, Language, Script, UnicodeBuffer, script};
 use ttf_parser::Tag;
 
 use crate::error::TextError;
 use crate::font::FontFace;
+
+thread_local! {
+    static SHAPE_BUFFER: RefCell<Option<UnicodeBuffer>> = const { RefCell::new(None) };
+}
 
 /// Text direction for shaping and layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,24 +171,38 @@ pub fn shape_run_in(
         return Ok(Vec::new());
     }
 
-    let buzz_face = font.buzz_face()?;
-    let mut buffer = UnicodeBuffer::new();
-    buffer.push_str(text);
-    buffer.set_script(script_tag.to_rb_script());
-    if let Ok(language) = language.parse() {
-        buffer.set_language(language);
-    }
-    buffer.set_direction(match direction {
+    let buzz_face = font.buzz_face_ref()?;
+    let rb_script = script_tag.to_rb_script();
+    let rb_dir = match direction {
         TextDirection::Ltr => Direction::LeftToRight,
         TextDirection::Rtl => Direction::RightToLeft,
-    });
+    };
+    let parsed_lang: Option<Language> = if language.is_empty() {
+        None
+    } else {
+        language.parse().ok()
+    };
 
-    let rb_features: Vec<Feature> = features
-        .iter()
-        .map(|f| Feature::new(Tag::from_bytes(&f.tag), u32::from(f.enabled), ..))
-        .collect();
+    let mut buffer = SHAPE_BUFFER
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    buffer.push_str(text);
+    buffer.set_script(rb_script);
+    if let Some(ref lang) = parsed_lang {
+        buffer.set_language(lang.clone());
+    }
+    buffer.set_direction(rb_dir);
 
-    let glyph_buffer = rustybuzz::shape(&buzz_face, &rb_features, buffer);
+    let glyph_buffer = if features.is_empty() {
+        let plan = font.default_shape_plan(rb_dir, rb_script, parsed_lang.as_ref())?;
+        rustybuzz::shape_with_plan(buzz_face, &plan, buffer)
+    } else {
+        let rb_features: Vec<Feature> = features
+            .iter()
+            .map(|f| Feature::new(Tag::from_bytes(&f.tag), u32::from(f.enabled), ..))
+            .collect();
+        rustybuzz::shape(buzz_face, &rb_features, buffer)
+    };
     let infos = glyph_buffer.glyph_infos();
     let positions = glyph_buffer.glyph_positions();
 
@@ -197,5 +217,9 @@ pub fn shape_run_in(
             y_offset: pos.y_offset,
         });
     }
+    let cleared = glyph_buffer.clear();
+    SHAPE_BUFFER.with(|cell| {
+        *cell.borrow_mut() = Some(cleared);
+    });
     Ok(out)
 }

@@ -65,7 +65,9 @@ impl Lut3D {
                     .parse()
                     .map_err(|_| OcioError::InvalidLut("invalid LUT_3D_SIZE".into()))?;
                 if !(2..=65).contains(&n) {
-                    return Err(OcioError::InvalidLut(format!("LUT_3D_SIZE {n} outside 2..=65")));
+                    return Err(OcioError::InvalidLut(format!(
+                        "LUT_3D_SIZE {n} outside 2..=65"
+                    )));
                 }
                 size = Some(n);
                 data.reserve(n * n * n);
@@ -94,7 +96,9 @@ impl Lut3D {
         }
         for c in 0..3 {
             if domain_max[c] <= domain_min[c] {
-                return Err(OcioError::InvalidLut("DOMAIN_MAX must exceed DOMAIN_MIN".into()));
+                return Err(OcioError::InvalidLut(
+                    "DOMAIN_MAX must exceed DOMAIN_MIN".into(),
+                ));
             }
         }
         Ok(Self {
@@ -149,12 +153,16 @@ impl Lut3D {
 }
 
 fn parse_triple(s: &str) -> Result<[f64; 3], OcioError> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() != 3 {
-        return Err(OcioError::InvalidLut(format!("expected 3 floats, got `{s}`")));
-    }
+    let mut parts = s.split_whitespace();
+    let (Some(p0), Some(p1), Some(p2), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(OcioError::InvalidLut(format!(
+            "expected 3 floats, got `{s}`"
+        )));
+    };
     let mut vals = [0.0_f64; 3];
-    for (i, p) in parts.iter().enumerate() {
+    for (i, p) in [p0, p1, p2].into_iter().enumerate() {
         let v: f64 = p
             .parse()
             .map_err(|_| OcioError::InvalidLut(format!("bad float `{p}`")))?;
@@ -230,7 +238,11 @@ pub fn khronos_pbr_neutral_tonemap(rgb: [f64; 3]) -> [f64; 3] {
 #[must_use]
 pub fn apply_ocio_view(scene_rgb: [f64; 3], cfg: &OcioViewConfig) -> [f64; 3] {
     let scale = 2.0_f64.powf(cfg.exposure_stops);
-    let mut rgb = [scene_rgb[0] * scale, scene_rgb[1] * scale, scene_rgb[2] * scale];
+    let mut rgb = [
+        scene_rgb[0] * scale,
+        scene_rgb[1] * scale,
+        scene_rgb[2] * scale,
+    ];
 
     if cfg.working_space == WorkingSpace::AcesCg {
         rgb = [

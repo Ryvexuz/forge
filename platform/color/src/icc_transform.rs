@@ -6,6 +6,9 @@
 //! source primary matrix, the chromatic adaptation and the inverse destination primary matrix into a
 //! single 3×3 matrix once, so per-pixel work is three TRC evaluations and one matrix multiply.
 
+use threads::Pool;
+use threads::prelude::*;
+
 use crate::icc::{
     D50_WHITE, IccCurve, IccError, IccMatrixProfile, MAX_ICC_BYTES, RenderingIntent,
     encode_icc_profile,
@@ -383,18 +386,42 @@ impl IccTransform {
 
     /// Transforms every RGB sample in place.
     pub fn apply_rgb_slice(&self, pixels: &mut [[f64; 3]]) {
-        for px in pixels {
-            *px = self.apply_rgb(*px);
+        if pixels.len() >= 16_384 {
+            Pool::shared().run(|| {
+                pixels.par_chunks_mut(4096).for_each(|chunk| {
+                    for px in chunk {
+                        *px = self.apply_rgb(*px);
+                    }
+                });
+            });
+        } else {
+            for px in pixels {
+                *px = self.apply_rgb(*px);
+            }
         }
     }
 
     /// Transforms RGB of every RGBA `f32` pixel in place; alpha is preserved bit-identically.
     pub fn apply_rgba_f32_slice(&self, pixels: &mut [[f32; 4]]) {
-        for px in pixels {
-            let out = self.apply_rgb([f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]);
-            px[0] = out[0] as f32;
-            px[1] = out[1] as f32;
-            px[2] = out[2] as f32;
+        if pixels.len() >= 16_384 {
+            Pool::shared().run(|| {
+                pixels.par_chunks_mut(4096).for_each(|chunk| {
+                    for px in chunk {
+                        let out =
+                            self.apply_rgb([f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]);
+                        px[0] = out[0] as f32;
+                        px[1] = out[1] as f32;
+                        px[2] = out[2] as f32;
+                    }
+                });
+            });
+        } else {
+            for px in pixels {
+                let out = self.apply_rgb([f64::from(px[0]), f64::from(px[1]), f64::from(px[2])]);
+                px[0] = out[0] as f32;
+                px[1] = out[1] as f32;
+                px[2] = out[2] as f32;
+            }
         }
     }
 }

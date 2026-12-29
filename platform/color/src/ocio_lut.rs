@@ -7,9 +7,10 @@ use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use threads::Pool;
+use threads::prelude::*;
 
 use crate::boundary::{BoundaryError, MAX_BUFFER_PIXELS, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH};
-use crate::linear::srgb_to_linear_f32;
+use crate::linear::srgb_u8_to_linear_f32_table;
 use crate::ocio::{Lut3D, WorkingSpace};
 use crate::ocio_native::{
     BUILTIN_STUDIO_CONFIG_V5, OcioConfig, OcioNativeError, OcioStaticCpuProcessor,
@@ -161,9 +162,7 @@ impl BakedLut3D {
         let fy = cy - (y0 as f32);
         let fz = cz - (z0 as f32);
 
-        let at = |x: usize, y: usize, z: usize| -> [f32; 4] {
-            self.data[(z * n + y) * n + x]
-        };
+        let at = |x: usize, y: usize, z: usize| -> [f32; 4] { self.data[(z * n + y) * n + x] };
 
         let c000 = at(x0, y0, z0);
         let c100 = at(x0 + 1, y0, z0);
@@ -205,26 +204,66 @@ impl BakedLut3D {
         let fy = cy - (y0 as f32);
         let fz = cz - (z0 as f32);
 
-        let at = |x: usize, y: usize, z: usize| -> [f32; 4] {
-            self.data[(z * n + y) * n + x]
-        };
+        let at = |x: usize, y: usize, z: usize| -> [f32; 4] { self.data[(z * n + y) * n + x] };
 
         let c000 = at(x0, y0, z0);
         let c111 = at(x0 + 1, y0 + 1, z0 + 1);
         let (c_a, c_b, w0, w1, w2, w3) = if fx >= fy {
             if fy >= fz {
-                (at(x0 + 1, y0, z0), at(x0 + 1, y0 + 1, z0), 1.0 - fx, fx - fy, fy - fz, fz)
+                (
+                    at(x0 + 1, y0, z0),
+                    at(x0 + 1, y0 + 1, z0),
+                    1.0 - fx,
+                    fx - fy,
+                    fy - fz,
+                    fz,
+                )
             } else if fx >= fz {
-                (at(x0 + 1, y0, z0), at(x0 + 1, y0, z0 + 1), 1.0 - fx, fx - fz, fz - fy, fy)
+                (
+                    at(x0 + 1, y0, z0),
+                    at(x0 + 1, y0, z0 + 1),
+                    1.0 - fx,
+                    fx - fz,
+                    fz - fy,
+                    fy,
+                )
             } else {
-                (at(x0, y0, z0 + 1), at(x0 + 1, y0, z0 + 1), 1.0 - fz, fz - fx, fx - fy, fy)
+                (
+                    at(x0, y0, z0 + 1),
+                    at(x0 + 1, y0, z0 + 1),
+                    1.0 - fz,
+                    fz - fx,
+                    fx - fy,
+                    fy,
+                )
             }
         } else if fz > fy {
-            (at(x0, y0, z0 + 1), at(x0, y0 + 1, z0 + 1), 1.0 - fz, fz - fy, fy - fx, fx)
+            (
+                at(x0, y0, z0 + 1),
+                at(x0, y0 + 1, z0 + 1),
+                1.0 - fz,
+                fz - fy,
+                fy - fx,
+                fx,
+            )
         } else if fz > fx {
-            (at(x0, y0 + 1, z0), at(x0, y0 + 1, z0 + 1), 1.0 - fy, fy - fz, fz - fx, fx)
+            (
+                at(x0, y0 + 1, z0),
+                at(x0, y0 + 1, z0 + 1),
+                1.0 - fy,
+                fy - fz,
+                fz - fx,
+                fx,
+            )
         } else {
-            (at(x0, y0 + 1, z0), at(x0 + 1, y0 + 1, z0), 1.0 - fy, fy - fx, fx - fz, fz)
+            (
+                at(x0, y0 + 1, z0),
+                at(x0 + 1, y0 + 1, z0),
+                1.0 - fy,
+                fy - fx,
+                fx - fz,
+                fz,
+            )
         };
 
         [
@@ -236,11 +275,53 @@ impl BakedLut3D {
 
     /// Applies the 3D LUT in-place across an `RGBA32F` buffer, preserving linear alpha.
     pub fn apply_rgba_f32(&self, pixels: &mut [[f32; 4]]) {
-        for px in pixels {
-            let rgb = self.sample_trilinear([px[0], px[1], px[2]]);
-            px[0] = rgb[0];
-            px[1] = rgb[1];
-            px[2] = rgb[2];
+        let n = self.size as usize;
+        let scale = (n - 1) as f32;
+        let max_idx = n - 2;
+        let data = &self.data;
+
+        let apply_chunk = |chunk: &mut [[f32; 4]]| match self.domain {
+            LutDomain::Linear { min, max } => {
+                let d0 = max[0] - min[0];
+                let d1 = max[1] - min[1];
+                let d2 = max[2] - min[2];
+                for px in chunk {
+                    let u0 = ((px[0] - min[0]) / d0).clamp(0.0, 1.0);
+                    let u1 = ((px[1] - min[1]) / d1).clamp(0.0, 1.0);
+                    let u2 = ((px[2] - min[2]) / d2).clamp(0.0, 1.0);
+                    let rgb = trilinear_at_normalized(data, n, max_idx, scale, [u0, u1, u2]);
+                    px[0] = rgb[0];
+                    px[1] = rgb[1];
+                    px[2] = rgb[2];
+                }
+            }
+            LutDomain::Log2Shaper {
+                epsilon,
+                max_linear,
+            } => {
+                let log_eps = epsilon.log2();
+                let inv_span = 1.0 / ((max_linear + epsilon).log2() - log_eps);
+                for px in chunk {
+                    let u0 =
+                        (((px[0].max(0.0) + epsilon).log2() - log_eps) * inv_span).clamp(0.0, 1.0);
+                    let u1 =
+                        (((px[1].max(0.0) + epsilon).log2() - log_eps) * inv_span).clamp(0.0, 1.0);
+                    let u2 =
+                        (((px[2].max(0.0) + epsilon).log2() - log_eps) * inv_span).clamp(0.0, 1.0);
+                    let rgb = trilinear_at_normalized(data, n, max_idx, scale, [u0, u1, u2]);
+                    px[0] = rgb[0];
+                    px[1] = rgb[1];
+                    px[2] = rgb[2];
+                }
+            }
+        };
+
+        if pixels.len() >= 16_384 {
+            Pool::shared().run(|| {
+                pixels.par_chunks_mut(4096).for_each(apply_chunk);
+            });
+        } else {
+            apply_chunk(pixels);
         }
     }
 
@@ -438,16 +519,82 @@ pub fn srgb_rgba8_to_linear_rgba32f(rgba8: &[u8]) -> Result<Vec<[f32; 4]>, OcioN
         ))
         .into());
     }
-    let mut out = Vec::with_capacity(px_count);
-    for chunk in rgba8.as_chunks::<4>().0 {
-        out.push([
-            srgb_to_linear_f32(f32::from(chunk[0]) / 255.0),
-            srgb_to_linear_f32(f32::from(chunk[1]) / 255.0),
-            srgb_to_linear_f32(f32::from(chunk[2]) / 255.0),
-            f32::from(chunk[3]) / 255.0,
-        ]);
+    let srgb_lut = srgb_u8_to_linear_f32_table();
+    let alpha_lut: [f32; 256] = std::array::from_fn(|i| (i as f32) / 255.0);
+    let src_chunks = rgba8.as_chunks::<4>().0;
+    let mut out = vec![[0.0_f32; 4]; px_count];
+    if px_count >= 65_536 {
+        Pool::shared().run(|| {
+            out.par_chunks_mut(16_384)
+                .zip(src_chunks.par_chunks(16_384))
+                .for_each(|(dst_blk, src_blk)| {
+                    for (dst, chunk) in dst_blk.iter_mut().zip(src_blk) {
+                        *dst = [
+                            srgb_lut[usize::from(chunk[0])],
+                            srgb_lut[usize::from(chunk[1])],
+                            srgb_lut[usize::from(chunk[2])],
+                            alpha_lut[usize::from(chunk[3])],
+                        ];
+                    }
+                });
+        });
+    } else {
+        for (dst, chunk) in out.iter_mut().zip(src_chunks) {
+            *dst = [
+                srgb_lut[usize::from(chunk[0])],
+                srgb_lut[usize::from(chunk[1])],
+                srgb_lut[usize::from(chunk[2])],
+                alpha_lut[usize::from(chunk[3])],
+            ];
+        }
     }
     Ok(out)
+}
+
+#[inline]
+fn trilinear_at_normalized(
+    data: &[[f32; 4]],
+    n: usize,
+    max_idx: usize,
+    scale: f32,
+    u: [f32; 3],
+) -> [f32; 3] {
+    let cx = u[0] * scale;
+    let cy = u[1] * scale;
+    let cz = u[2] * scale;
+
+    let x0 = (cx.floor() as usize).min(max_idx);
+    let y0 = (cy.floor() as usize).min(max_idx);
+    let z0 = (cz.floor() as usize).min(max_idx);
+    let fx = cx - (x0 as f32);
+    let fy = cy - (y0 as f32);
+    let fz = cz - (z0 as f32);
+
+    let row00 = (z0 * n + y0) * n + x0;
+    let row10 = row00 + n;
+    let row01 = row00 + n * n;
+    let row11 = row01 + n;
+
+    let c000 = data[row00];
+    let c100 = data[row00 + 1];
+    let c010 = data[row10];
+    let c110 = data[row10 + 1];
+    let c001 = data[row01];
+    let c101 = data[row01 + 1];
+    let c011 = data[row11];
+    let c111 = data[row11 + 1];
+
+    let mut out = [0.0_f32; 3];
+    for ch in 0..3 {
+        let c00 = c000[ch] + (c100[ch] - c000[ch]) * fx;
+        let c10 = c010[ch] + (c110[ch] - c010[ch]) * fx;
+        let c01 = c001[ch] + (c101[ch] - c001[ch]) * fx;
+        let c11 = c011[ch] + (c111[ch] - c011[ch]) * fx;
+        let c0 = c00 + (c10 - c00) * fy;
+        let c1 = c01 + (c11 - c01) * fy;
+        out[ch] = c0 + (c1 - c0) * fz;
+    }
+    out
 }
 
 impl OcioStaticCpuProcessor {
@@ -538,11 +685,7 @@ impl OcioStaticCpuProcessor {
     }
 
     /// Bakes a deterministic `size^3` 3D LUT from this static CPU processor.
-    pub fn bake_lut3d(
-        &self,
-        size: u32,
-        domain: LutDomain,
-    ) -> Result<BakedLut3D, OcioNativeError> {
+    pub fn bake_lut3d(&self, size: u32, domain: LutDomain) -> Result<BakedLut3D, OcioNativeError> {
         bake_lut3d(size, domain, self)
     }
 }
