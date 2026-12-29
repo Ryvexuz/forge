@@ -8,6 +8,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use live_link::level_document::{GroundLayer, is_identifier};
+use mlua::ffi;
 use mlua::{Error, FromLua as _, Function, Lua, MultiValue, Table, Value, Variadic, Vector};
 
 use crate::entity::Often;
@@ -682,7 +683,7 @@ impl<'a> Library<'a> {
     fn add_quick<A, R>(
         &self,
         name: &str,
-        usual: mlua::ffi::lua_CFunction,
+        usual: ffi::lua_CFunction,
         function: impl Fn(&Lua, &Rc<Shared>, A) -> Result<R> + 'static,
     ) -> Result<()>
     where
@@ -878,6 +879,25 @@ pub(crate) fn raycast(
     table.raw_set("distance", hit.distance)?;
     set_material(lua, shared, &table, hit.point, hit.entity)?;
     Ok(Some(table))
+}
+
+/// The table that tells a script of a touch. Where much falls and rolls these are by far the most
+/// common tables that the engine makes, so it is filled in one go.
+pub(crate) fn touch(lua: &Lua, point: Vec3, normal: Vec3, impulse: f32) -> Result<Table> {
+    // SAFETY: The closure makes one table on a stack that was checked for it and for one value
+    // more, and the names end with a zero. Nothing in it unwinds or needs dropping.
+    unsafe {
+        lua.exec_raw((), |state| {
+            ffi::luaL_checkstack(state, 2, std::ptr::null());
+            ffi::lua_createtable(state, 0, 4);
+            for (name, v) in [(c"point", point), (c"normal", normal)] {
+                ffi::lua_pushvector(state, v.x, v.y, v.z);
+                ffi::lua_rawsetfield(state, -2, name.as_ptr());
+            }
+            ffi::lua_pushnumber(state, f64::from(impulse));
+            ffi::lua_rawsetfield(state, -2, c"impulse".as_ptr());
+        })
+    }
 }
 
 /// Says in the table of a touch what the ground is like there, if it was the ground.
