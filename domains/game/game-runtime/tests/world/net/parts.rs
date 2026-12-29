@@ -194,15 +194,15 @@ fn layers_reach_everybody_with_and_without_parts() {
 }
 
 /// Reading and checking the next level takes both sides much longer than a connection waits, in
-/// the time of this network, which goes by as fast as frames are made. Four frames a second are made
-/// here, so that this holds on a fast computer too.
+/// the time of this network, which goes by as fast as frames are made. A frame takes two seconds
+/// here, so that this holds on a computer that reads fast or makes few frames.
 #[test]
 fn a_level_that_takes_long_to_read_keeps_the_connection() {
     let folder = Folder::new("net-slow");
     let rules = "function on_player_joined(player)\n\
                  net.set_owner(world.spawn(\"hero\", vector.zero), player)\nend\n";
     folder.write("rules.luau", rules.as_bytes());
-    folder.write("large.bin", &vec![7; 48 * 1024 * 1024]);
+    folder.write("large.bin", &vec![7; 96 * 1024 * 1024]);
     let body = "prefab hero\n  node 1 \"Hero\"\n    tags hero\n\
                 entity 1 \"Rules\"\n  script rules\n";
     let rules = ("rules", "rules.luau");
@@ -235,10 +235,10 @@ fn a_level_that_takes_long_to_read_keeps_the_connection() {
             table.guests[0].connection(),
             Connection::Ended(_)
         ));
-        table.frame_of(0.25);
+        table.frame_of(2.0);
     }
     table.all_playing();
-    let waited = waited.map(|frames| frames as f64 * 0.25);
+    let waited = waited.map(|frames| frames as f64 * 2.0);
     assert!(waited.iter().all(|seconds| *seconds > 15.0), "{waited:?}");
     assert_eq!(table.guests[0].notice(), None);
 }
