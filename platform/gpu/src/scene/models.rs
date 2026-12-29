@@ -584,10 +584,11 @@ impl Tailor {
         self.0.as_ref().is_some_and(|work| !work.is_finished())
     }
 
-    pub(super) fn start(&mut self, work: impl FnOnce() + Send + 'static) {
+    /// Returns whether it does. Without a thread what is there goes on, and somebody asks again.
+    pub(super) fn start(&mut self, work: impl FnOnce() + Send + 'static) -> bool {
         self.wait();
-        // Without a thread what is there goes on, and somebody asks again.
         self.0 = threads::spawn_beside("pipelines", work).ok();
+        self.0.is_some()
     }
 
     pub(super) fn wait(&mut self) {
@@ -1486,14 +1487,10 @@ impl Models {
         }
         let missing = pipelines.unmade(Stage::Scene, all.map(|d| pipelines.fitted(d.key)));
         let (missing, later): (Vec<_>, Vec<_>) = (missing.into_iter())
-            .partition(|(_, key)| wait || pipelines.get(Stage::Scene, key.general()).is_none());
+            .partition(|(_, key)| wait || pipelines.like(Stage::Scene, *key).is_none());
         // The general one is for when the picture changes.
-        self.owed.extend(
-            missing
-                .iter()
-                .map(|(_, key)| key.general())
-                .filter(|_| !wait),
-        );
+        let general = missing.iter().chain(&later).map(|(_, key)| key.general());
+        self.owed.extend(general.filter(|_| !wait));
         now.extend(missing);
         let (mut urgent, mut soon, mut idle) = (Vec::new(), Vec::new(), Vec::new());
         for (when, job) in others {
@@ -1587,10 +1584,8 @@ impl Models {
                 continue;
             };
             if with != Some(d.key) {
-                // The general one does the same, only slower.
                 let pipelines = self.loader.pipelines();
-                let fitted = pipelines.get(stage, pipelines.fitted(d.key));
-                let next = fitted.or_else(|| pipelines.get(stage, d.key));
+                let next = pipelines.like(stage, pipelines.fitted(d.key));
                 // Not every key makes a difference to every stage.
                 if next != pipeline {
                     if let Some(next) = &next {

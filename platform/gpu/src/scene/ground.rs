@@ -6,7 +6,7 @@ use super::light::View;
 use super::loading::{Changing, ModelLoader};
 use super::model::Picture;
 use super::pipelines::{
-    Each, GroundPipelines, Later, Layouts, ModelPipelines, Sampling, Stage, Task, When,
+    Each, GroundPipelines, Later, Layouts, ModelPipelines, Sampling, Stage, Task, When, do_all,
 };
 use super::renderer::{bind, extent, guarded, texture};
 use super::texture::half;
@@ -953,6 +953,28 @@ impl Grounds {
                 each.need(|s| GroundPipelines::new(device, layouts, pictures.light(), (wide, s)));
             }
         }
+    }
+
+    /// Makes what pictures with the other `sampling` need, for grounds of the kinds that there are.
+    pub(super) fn others(
+        &self,
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        pictures: &ModelPipelines,
+        sampling: Sampling,
+    ) -> impl Iterator<Item = Task> {
+        let kinds = [(&self.grid, false), (&self.wide, true)].into_iter();
+        let (light, without) = (pictures.light(), pictures.without());
+        kinds
+            .filter(|(each, _)| each.is_used())
+            .filter_map(move |(each, wide)| {
+                let (device, layouts) = (device.clone(), layouts.clone());
+                each.job(sampling, move |sampling| {
+                    let made = GroundPipelines::new(&device, &layouts, light, (wide, sampling));
+                    do_all(made.scene.jobs(without));
+                    made
+                })
+            })
     }
 
     fn get(&self, id: GroundId) -> Option<&Shelved> {

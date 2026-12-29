@@ -33,12 +33,12 @@ use super::marks::{Canvas, Marks, Mask, covered};
 use super::mirrors::{Mirrors, ROUGHEST};
 use super::mist;
 use super::model::{Model, half_box, pack_direction, sphere, stretch, turned_box};
-use super::models::{Drawn, From, ModelBatch, ModelId, Models, Order, Placement, Shelved};
+use super::models::{Drawn, From, ModelBatch, ModelId, Models, Order, Placement, Shelved, Tailor};
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pieces::Sought;
 use super::pipelines::{
     COMPACT, DEPTH, DISTANCE, Each, HDR, Later, Layouts, ModelPipelines, OCCLUSION, Pipelines,
-    SHADOW, Sampling, Stage, source, without,
+    SHADOW, Sampling, Stage, Task, When, do_all, source, without,
 };
 use super::plants;
 use super::shutter::{Moving, Shutter, smeared};
@@ -633,6 +633,8 @@ pub struct SceneStats {
 /// Draws a [`World`] through the camera of a [`Frame`]. See the [module documentation](super).
 pub struct SceneRenderer {
     pipelines: Each<Pipelines>,
+    /// Makes those for the way of smoothing that is wanted next, while pictures go on with the old one.
+    next: (Tailor, Option<Sampling>),
     layouts: Layouts,
     globals: wgpu::Buffer,
     /// What figures keep light from, see figures.rs.
@@ -935,6 +937,7 @@ impl SceneRenderer {
             format,
             light,
             pipelines: Each::default(),
+            next: Default::default(),
             layouts,
             ctx,
         }
@@ -1529,6 +1532,7 @@ impl SceneRenderer {
             || frame.camera.parallel.is_some()
             || frame.backdrop == Backdrop::Clear;
         let sampling = sampling_of(self.quality, self.stills || alone);
+        let sampling = self.ready_for(sampling, self.stills || alone);
         let adds = sampling == Sampling::One;
         if let Some((times, groups)) = self.timer.as_mut().and_then(Timer::fresh) {
             let at_full = [Part::Resolve, Part::Bloom, Part::Present];
@@ -2037,7 +2041,9 @@ impl SceneRenderer {
         let lines = p.wire.as_ref().filter(|_| wire).and_then(Later::job);
         let meshes = (!wire && meshes.next().is_some()).then(|| p.mesh.jobs(lacks));
         let meshes = meshes.into_iter().flatten().chain(glass).chain(lines);
-        let others = self.grounds.jobs(lacks, wire).chain(meshes);
+        let puffs = self.particles.job(&ctx.device, &self.layouts, sampling);
+        let puffs = puffs.map(|job| (When::Later, job));
+        let others = self.grounds.jobs(lacks, wire).chain(meshes).chain(puffs);
         let compiling = self.models.fit(gpu, lacks, all, others, self.waits)
             | self
                 .waters
@@ -3729,6 +3735,68 @@ fn sampling_of(quality: Quality, alone: bool) -> Sampling {
 }
 
 impl SceneRenderer {
+    /// How many samples the next picture has. Somebody who changes the smoothing gets it once all is
+    /// compiled that draws with it, and pictures go on as before until then. One that has to be
+    /// `alone` waits.
+    fn ready_for(&mut self, wanted: Sampling, alone: bool) -> Sampling {
+        let (tailor, asked) = &mut self.next;
+        let now = self.pipelines.sampling();
+        if now == wanted || self.pipelines.get().is_none() {
+            *asked = None;
+            return wanted;
+        }
+        if self.waits || alone {
+            // It may be making just those.
+            tailor.wait();
+        }
+        if self.waits || alone || *asked == Some(wanted) && !tailor.busy() {
+            // What is missing by now is made with the picture.
+            *asked = None;
+            return wanted;
+        }
+        if tailor.busy() {
+            return now;
+        }
+        let (device, layouts) = (&self.ctx.device, &self.layouts);
+        let models = self.models.pipelines();
+        let (light, format, without) = (self.light, self.format, models.without());
+        let scene = {
+            let (device, layouts) = (device.clone(), layouts.clone());
+            let meshes = self.pipelines.get().is_some_and(|p| p.mesh.is_used());
+            self.pipelines.job(wanted, move |sampling| {
+                let made = Pipelines::new(&device, &layouts, light, format, sampling);
+                if meshes {
+                    do_all(made.mesh.jobs(without));
+                }
+                made
+            })
+        };
+        let mut jobs: Vec<Task> = (self.grounds)
+            .others(device, layouts, models, wanted)
+            .chain(scene)
+            .chain(self.particles.job(device, layouts, wanted))
+            .chain(self.marks.other(device, layouts, wanted))
+            .chain((self.waters).other((device, layouts), light, (wanted, without)))
+            .collect();
+        for name in models.others(wanted) {
+            let (device, layouts) = (device.clone(), layouts.clone());
+            let models = self.models.loader().pipelines().clone();
+            jobs.push(Box::new(move || models.make(&device, &layouts, name)));
+        }
+        if jobs.is_empty() {
+            return wanted;
+        }
+        let started = tailor.start(move || {
+            threads::scope(|scope| {
+                for job in jobs {
+                    scope.spawn(job);
+                }
+            });
+        });
+        *asked = started.then_some(wanted);
+        if started { now } else { wanted }
+    }
+
     /// Has everything made and ready that draws with so many samples.
     fn set_sampling(&mut self, sampling: Sampling) {
         let (device, layouts) = (&self.ctx.device, &self.layouts);

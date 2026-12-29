@@ -59,14 +59,14 @@ fn adds_up(samples: u32) -> (&'static str, f64) {
 /// Something for each [`Sampling`], made when it is first needed.
 pub(super) struct Each<T> {
     now: Sampling,
-    made: [Option<T>; 2],
+    made: [Arc<OnceLock<T>>; 2],
 }
 
 impl<T> Default for Each<T> {
     fn default() -> Self {
         Self {
             now: Sampling::default(),
-            made: [None, None],
+            made: Default::default(),
         }
     }
 }
@@ -82,18 +82,42 @@ impl<T> Each<T> {
     }
 
     pub(super) fn get(&self) -> Option<&T> {
-        self.made[self.now as usize].as_ref()
+        self.made[self.now as usize].get()
     }
 
     /// Makes the present one if that has not happened yet.
-    pub(super) fn need(&mut self, make: impl FnOnce(Sampling) -> T) -> &T {
-        let now = self.now;
-        self.made[now as usize].get_or_insert_with(|| make(now))
+    pub(super) fn need(&self, make: impl FnOnce(Sampling) -> T) -> &T {
+        let slot = &self.made[self.now as usize];
+        if let Some(made) = slot.get() {
+            return made;
+        }
+        // Not while the slot is locked, because several threads may take part.
+        let made = make(self.now);
+        slot.get_or_init(|| made)
     }
 
     /// Whether there is one for either.
     pub(super) fn is_used(&self) -> bool {
-        self.made.iter().any(Option::is_some)
+        self.made.iter().any(|slot| slot.get().is_some())
+    }
+
+    /// Makes the one for `sampling` before anybody switches to it, if it is missing.
+    pub(super) fn job(
+        &self,
+        sampling: Sampling,
+        make: impl FnOnce(Sampling) -> T + Send + 'static,
+    ) -> Option<Task>
+    where
+        T: Send + Sync + 'static,
+    {
+        let slot = &self.made[sampling as usize];
+        slot.get().is_none().then(|| {
+            let slot = slot.clone();
+            Box::new(move || {
+                // Somebody may have been faster.
+                let _ = slot.set(make(sampling));
+            }) as Task
+        })
     }
 }
 
@@ -1319,24 +1343,29 @@ impl Fitted {
         }
     }
 
-    /// The one that lacks what `without` names, or the general one while that is being made. They draw the same.
+    /// The one that lacks what `without` names, or while that is being made, the one that lacks most of it
+    /// and nothing else. They draw the same.
     pub(super) fn get(&self, without: u32) -> Option<wgpu::RenderPipeline> {
         let made = self.made();
-        made.get(&without).or_else(|| made.get(&0)).cloned()
+        (made.iter())
+            .filter(|(lacks, _)| *lacks & !without == 0)
+            .max_by_key(|(lacks, _)| lacks.count_ones())
+            .map(|(_, pipeline)| pipeline.clone())
     }
 
     /// Makes that one, and the general one for when pictures change, as far as they are missing.
     pub(super) fn jobs(&self, without: u32) -> impl Iterator<Item = (When, Task)> {
         let made = self.made();
-        let missing = [without, 0].map(|which| !made.contains_key(&which));
+        let [own, general] = [without, 0].map(|which| !made.contains_key(&which));
         drop(made);
-        let jobs = match missing {
-            [true, true] if without == 0 => [Some((When::Now, 0)), None],
-            [true, true] => [Some((When::Now, without)), Some((When::Later, 0))],
-            [true, false] => [Some((When::Soon, without)), None],
-            [false, true] => [Some((When::Later, 0)), None],
-            [false, false] => [None, None],
+        let when = match self.get(without) {
+            Some(_) => When::Soon,
+            None => When::Now,
         };
+        let jobs = [
+            own.then_some((when, without)),
+            (general && without != 0).then_some((When::Later, 0)),
+        ];
         jobs.into_iter().flatten().map(|(when, which)| {
             let (made, make) = (self.made.clone(), self.make.clone());
             let task = move || {
@@ -1348,9 +1377,23 @@ impl Fitted {
         })
     }
 
+    /// Whether any picture had such surfaces.
+    pub(super) fn is_used(&self) -> bool {
+        !self.made().is_empty()
+    }
+
     fn made(&self) -> MutexGuard<'_, BTreeMap<u32, wgpu::RenderPipeline>> {
         self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Makes at the same time what is asked for.
+pub(super) fn do_all(jobs: impl Iterator<Item = (When, Task)>) {
+    threads::scope(|scope| {
+        for (_, job) in jobs {
+            scope.spawn(job);
+        }
+    });
 }
 
 fn wires(device: &wgpu::Device) -> bool {
@@ -1961,6 +2004,11 @@ impl ModelPipelines {
             && (!hides || (there(Stage::Depth, key) && there(Stage::Shadow, key)))
     }
 
+    /// What the last picture did without.
+    pub(super) fn without(&self) -> u32 {
+        self.without.load(Ordering::Relaxed)
+    }
+
     pub(super) fn set_without(&self, without: u32) {
         self.without.store(without, Ordering::Relaxed);
     }
@@ -1979,11 +2027,31 @@ impl ModelPipelines {
 
     /// Names a pipeline by what makes a difference to it.
     fn name(&self, stage: Stage, key: ModelKey) -> Made {
+        Self::named(self.sampling(), stage, key)
+    }
+
+    fn named(sampling: Sampling, stage: Stage, key: ModelKey) -> Made {
         let sampling = match stage {
             Stage::Shadow | Stage::Glance => Sampling::Four,
-            _ => self.sampling(),
+            _ => sampling,
         };
         (stage, sampling, Self::relevant(stage, key))
+    }
+
+    /// Those that pictures with `sampling` need to go on with what the others have drawn, as far as they
+    /// are missing. For [`Self::make`].
+    pub(super) fn others(&self, sampling: Sampling) -> BTreeSet<Made> {
+        let made = self.made();
+        // Wire frames never add up, and only pictures that do ask where something was.
+        let shared = |name: &&Made| !matches!(name.0, Stage::Wire | Stage::Moved);
+        let used = made.keys().filter(shared);
+        let alike = used.flat_map(|&(stage, _, key)| {
+            let moved = stage == Stage::Depth && sampling == Sampling::One;
+            let moved = moved.then_some(Stage::Moved);
+            let stages = std::iter::once(stage).chain(moved);
+            stages.map(move |stage| Self::named(sampling, stage, key))
+        });
+        alike.filter(|name| !made.contains_key(name)).collect()
     }
 
     /// The key of the pipeline that has only what the picture needs.
@@ -2077,6 +2145,26 @@ impl ModelPipelines {
         self.made().get(&self.name(stage, key)).cloned()
     }
 
+    /// The same, or while that is missing, the one that leaves out most of what `key` does and nothing
+    /// else. It draws the same, only slower.
+    pub(super) fn like(&self, stage: Stage, key: ModelKey) -> Option<wgpu::RenderPipeline> {
+        if let Some(own) = self.get(stage, key) {
+            return Some(own);
+        }
+        let (stage, sampling, key) = self.name(stage, key);
+        let alike = |(other, with, has): &Made| {
+            let same = ModelKey {
+                without: key.without,
+                ..*has
+            };
+            (*other, *with, same) == (stage, sampling, key) && has.without & !key.without == 0
+        };
+        (self.made().iter())
+            .filter(|(name, _)| alike(name))
+            .max_by_key(|((.., has), _)| has.without.count_ones())
+            .map(|(_, pipeline)| pipeline.clone())
+    }
+
     fn made(&self) -> MutexGuard<'_, BTreeMap<Made, wgpu::RenderPipeline>> {
         self.made.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2088,11 +2176,14 @@ impl ModelPipelines {
         stage: Stage,
         key: ModelKey,
     ) {
-        let name = self.name(stage, key);
+        self.make(device, layouts, self.name(stage, key));
+    }
+
+    pub(super) fn make(&self, device: &wgpu::Device, layouts: &Layouts, name: Made) {
         if self.made().contains_key(&name) {
             return;
         }
-        let (_, sampling, key) = name;
+        let (stage, sampling, key) = name;
         use wgpu::VertexStepMode::{Instance, Vertex};
         let buffer = |array_stride, step_mode, attributes| wgpu::VertexBufferLayout {
             array_stride,
