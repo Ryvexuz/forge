@@ -1546,6 +1546,8 @@ impl Models {
         // Each of these costs time here and in the driver, so only what is different is set.
         let (mut with, mut pipeline) = (None, None::<wgpu::RenderPipeline>);
         let (mut shape, mut indexed, mut looks) = (None, None, None);
+        // Whether the places are bound from the first one on.
+        let mut plain = true;
         for b in batches {
             if revealed && b.list.is_none() && b.gate.is_none() {
                 continue;
@@ -1615,9 +1617,8 @@ impl Models {
                 let own = u64::from(b.instances.start) * size_of::<Placement>() as u64;
                 pass.set_vertex_buffer(3, placements.slice(own..));
                 self.pieces.draw(pass, list, revealed);
-                pass.set_vertex_buffer(3, placements.slice(..));
                 // They have indices of their own.
-                indexed = None;
+                (indexed, plain) = (None, false);
                 continue;
             }
             if let (Some(gate), Some(lists)) = (b.gate, lists) {
@@ -1629,8 +1630,12 @@ impl Models {
                 let first = u64::from(first) * size_of::<Placement>() as u64;
                 pass.set_vertex_buffer(3, lists.shown.slice(first..));
                 pass.draw_indexed_indirect(lists.lists, u64::from(list) * LIST_BYTES);
-                pass.set_vertex_buffer(3, placements.slice(..));
+                plain = false;
                 continue;
+            }
+            if !plain {
+                pass.set_vertex_buffer(3, placements.slice(..));
+                plain = true;
             }
             let indices = d.first_index..d.first_index + d.indices;
             pass.draw_indexed(indices, 0, b.instances.clone());
