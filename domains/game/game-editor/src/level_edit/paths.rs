@@ -14,7 +14,7 @@ use live_link::level_document::{
     Terrain, Water, WaterKind,
 };
 
-use super::{EditError, LevelEditor, refused};
+use super::{EditError, Has, LevelEditor, refused};
 
 /// Metres between two places that a path is drawn through, and how far lines may be from it.
 const LONGEST: f64 = 2.0;
@@ -377,7 +377,9 @@ impl LevelEditor {
 
     /// The roads of the level where they are.
     fn roads(&self) -> Vec<GroundPath<'_>> {
-        let paths = self.objects().filter_map(|id| Some((id, self.path(id)?)));
+        let roll = self.roll();
+        let paths = roll.with(Has::PATH);
+        let paths = paths.filter_map(|one| Some((one.id, self.path(one.id)?)));
         paths
             .map(|(id, path)| (id, path, self.water(id).filter(|water| water.is_river())))
             .filter(|(_, path, water)| path.road.is_some() || water.is_some())
@@ -434,9 +436,15 @@ impl LevelEditor {
         Some(shown)
     }
 
+    fn with_path(&self) -> impl Iterator<Item = u64> + use<> {
+        let roll = self.roll();
+        let all: Vec<u64> = roll.with(Has::PATH).map(|one| one.id).collect();
+        all.into_iter()
+    }
+
     /// The paths that put something into the level.
     pub(crate) fn laying_paths(&self) -> impl Iterator<Item = PathInLevel> + '_ {
-        self.objects().filter_map(|id| {
+        self.with_path().filter_map(|id| {
             let path = self.path(id).filter(|path| path.lays())?;
             Some(PathInLevel {
                 owner: id,
@@ -449,7 +457,9 @@ impl LevelEditor {
 
     /// The names of the pictures that roads need.
     pub(crate) fn pictures_of_roads(&self) -> impl Iterator<Item = &String> {
-        let roads = self.objects().filter_map(|id| self.path(id)?.road.as_ref());
+        let roads = self
+            .with_path()
+            .filter_map(|id| self.path(id)?.road.as_ref());
         let surfaces = roads.filter_map(|road| road.surface.as_ref());
         surfaces.flat_map(|surface| surface.texture.iter().chain(&surface.normal))
     }
@@ -457,6 +467,7 @@ impl LevelEditor {
     /// Say what the paths of the level put into it, which takes a while to make.
     pub fn set_laid(&mut self, laid: Arc<ShownPaths>) {
         self.laid = laid;
+        self.around += 1;
     }
 
     /// What the paths put into the level, as far as it is made.

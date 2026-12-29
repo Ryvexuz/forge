@@ -2,7 +2,7 @@
 //! cameras, sounds, cutscenes, spawns and the shapes that physics uses. Sizes follow the
 //! rules of the game, which differ from those for models.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 use animation_core::figure::limbs::LimbShape;
@@ -16,7 +16,7 @@ use live_link::level_document::{
     Shape, ZoneShape,
 };
 
-use super::{LevelEditor, Shapes, times};
+use super::{Has, LevelEditor, Roll, Shapes, times};
 
 /// What an object without a model shows as. One with several parts shows as
 /// the first in this order.
@@ -119,23 +119,23 @@ impl LevelEditor {
     /// as selected.
     pub fn marks(&self, shapes: &impl Shapes, options: MarkOptions) -> Marks {
         let mut marks = Marks::default();
-        // Whether an object is selected depends on all those above it.
-        let mut chosen: BTreeSet<u64> = BTreeSet::new();
-        for id in self.objects() {
-            let above = std::iter::successors(Some(id), |&at| self.parent(at));
-            if !self.selection().is_empty() && { above }
-                .any(|at| self.selection().contains(&at) || chosen.contains(&at))
-            {
-                chosen.insert(id);
-            }
+        let roll = self.roll();
+        let chosen = self.chosen(&roll);
+        for one in roll.all() {
+            let id = one.id;
             let selected = chosen.contains(&id);
+            // Most of them have nothing to show, and this is about all objects.
+            let collides = options.all_colliders && one.has.any(Has::COLLIDER);
+            if one.has.any(Has::MODEL) && !selected && !collides {
+                continue;
+            }
             let bounds = shapes.bounds(self, id);
             let collider = self.collider(id);
             let shown = collider.filter(|_| selected || options.all_colliders);
             if bounds.is_some() && !selected && shown.is_none() {
                 continue;
             }
-            let at = self.world(id);
+            let at = one.world;
             if bounds.is_none() {
                 marks.icons.push(IconMark {
                     id,
@@ -194,6 +194,27 @@ impl LevelEditor {
             }
         }
         marks
+    }
+
+    /// What is selected, and everything below it.
+    fn chosen(&self, roll: &Roll) -> BTreeSet<u64> {
+        let mut chosen = BTreeSet::new();
+        if self.selection().is_empty() {
+            return chosen;
+        }
+        let mut below: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for one in roll.all() {
+            if let Some(parent) = one.parent {
+                below.entry(parent).or_default().push(one.id);
+            }
+        }
+        let mut next: Vec<u64> = self.selection().iter().copied().collect();
+        while let Some(id) = next.pop() {
+            if chosen.insert(id) {
+                next.extend(below.get(&id).into_iter().flatten());
+            }
+        }
+        chosen
     }
 
     /// The icon of an object without a model.

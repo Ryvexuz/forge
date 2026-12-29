@@ -4,8 +4,8 @@
 use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
@@ -25,7 +25,7 @@ use sequence::SequenceDef;
 use vfx::EffectDef;
 
 use crate::commands::recording::Recorder;
-use crate::level_edit::{EditError, LevelEditor, ModelShapes, Viewport};
+use crate::level_edit::{EditError, LevelEditor, ModelShapes, Near, Reach, State, Viewport};
 
 mod files;
 mod laid;
@@ -56,6 +56,10 @@ pub struct Session {
     rehearsing: moment::Rehearsing,
     /// Something was read since [`Self::update`] was last asked, while a command waited for it.
     news: bool,
+    /// For the place under the mouse, which is asked for in every frame.
+    reach: Mutex<Reach>,
+    /// The level as it was when its files were last looked through.
+    read: Option<State>,
     /// Whether commands wait for files.
     pub(crate) patient: bool,
     /// Whether a script of [`crate::commands`] runs.
@@ -202,6 +206,8 @@ impl Session {
             laid: laid::Laid::default(),
             rehearsing: moment::Rehearsing::default(),
             news: false,
+            reach: Mutex::default(),
+            read: None,
             patient: true,
             scripting: false,
             recorder: None,
@@ -233,45 +239,62 @@ impl Session {
             self.laid.moment = Some(moment);
             self.laid.pictures = self.editor.pictures_of_roads().cloned().collect();
         }
+        // This runs in every frame, and all of it stays as it is while neither the level nor its
+        // files change.
+        let state = self.editor.state();
+        let other = self.read != Some(state);
         let level = self.editor.level();
         let assets = &level.assets;
-        let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
-        let pictures = layers
-            .flat_map(|layer| [&layer.texture, &layer.normal])
-            .chain([&level.world.sky.texture, &level.world.color_table])
-            .flatten()
-            .chain(&self.laid.pictures)
-            .filter_map(|name| Some(assets.get(name)?.path.as_str()));
-        let mut changed = self.files.update(assets, &pictures.collect());
+        let wanted = other.then(|| {
+            let layers = level.terrain.iter().flat_map(|terrain| &terrain.layers);
+            let pictures = layers
+                .flat_map(|layer| [&layer.texture, &layer.normal])
+                .chain([&level.world.sky.texture, &level.world.color_table])
+                .flatten()
+                .chain(&self.laid.pictures);
+            pictures
+                .filter_map(|name| Some(assets.get(name)?.path.clone()))
+                .collect()
+        });
+        let mut changed = self.files.update(assets, wanted);
         if changed {
             self.others.revision = None;
         }
-        let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
-        let shapes: BTreeMap<_, _> = models
-            .filter_map(|(name, asset)| {
-                let shape = self.files.model(&asset.path)?.shape.clone()?;
-                Some((name.clone(), shape))
-            })
-            .collect();
         let paths = (changed || moved).then(|| self.paths());
-        changed |= self.laid.update(paths);
-        self.shapes = ModelShapes(shapes);
+        let laid = self.laid.update(paths);
+        if other || changed || laid {
+            self.take_shapes();
+        }
+        changed |= laid;
+        if !Arc::ptr_eq(&self.laid.shown, self.editor.laid()) {
+            self.editor.set_laid(self.laid.shown.clone());
+        }
+        self.read = Some(self.editor.state());
+        if changed {
+            self.forget_rehearsed();
+        }
+        self.news |= changed;
+    }
+
+    /// Finds the shapes and the joints of all models that are read, by their names in the level.
+    fn take_shapes(&mut self) {
+        let models = || {
+            let assets = self.editor.level().assets.iter();
+            assets.filter(|(_, asset)| asset.kind == AssetKind::Model)
+        };
+        let shapes = models().filter_map(|(name, asset)| {
+            let shape = self.files.model(&asset.path)?.shape.clone()?;
+            Some((name.clone(), shape))
+        });
         let laid = self.laid.shapes.iter();
-        (self.shapes.0).extend(laid.map(|(name, shape)| (name.clone(), shape.clone())));
-        let models = assets.iter().filter(|(_, a)| a.kind == AssetKind::Model);
-        let figures = models.filter_map(|(name, asset)| {
+        let laid = laid.map(|(name, shape)| (name.clone(), shape.clone()));
+        self.shapes = ModelShapes(shapes.chain(laid).collect());
+        let figures = models().filter_map(|(name, asset)| {
             let joints = &self.files.model(&asset.path)?.joints;
             Some((name.clone(), joints.clone()))
         });
         let figures = figures.collect();
         self.editor.set_figures(figures);
-        if !Arc::ptr_eq(&self.laid.shown, self.editor.laid()) {
-            self.editor.set_laid(self.laid.shown.clone());
-        }
-        if changed {
-            self.forget_rehearsed();
-        }
-        self.news |= changed;
     }
 
     /// The paths of the level that put something into it, with what is known of their files.
@@ -870,7 +893,13 @@ impl Session {
     /// The place on a surface under `cursor`: an object, the ground, or else
     /// the plane at height zero. `None` if the view looks away from all.
     pub fn surface(&self, viewport: &Viewport, cursor: [f64; 2]) -> Option<DVec3> {
-        viewport.surface(&self.editor, &self.shapes, cursor)
+        let mut reach = self.reach.lock().unwrap_or_else(PoisonError::into_inner);
+        reach.update(&self.editor, &self.shapes);
+        let near = Near {
+            shapes: &self.shapes,
+            reach: &reach,
+        };
+        viewport.surface(&self.editor, &near, cursor)
     }
 
     // --- Large ground ------------------------------------------------------
