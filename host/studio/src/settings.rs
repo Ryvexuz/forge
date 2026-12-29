@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use foundation::json::{JsonValue, parse_json, to_json_pretty};
 
@@ -118,16 +120,38 @@ impl Settings {
     }
 }
 
-/// The file with the settings.
+/// The file with the settings. Dropping it waits for what [`Self::keep`] began.
 #[derive(Debug, Default)]
 pub struct Store {
     path: Option<PathBuf>,
+    desk: Arc<Mutex<Desk>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+/// What the interface and the thread that writes tell each other.
+#[derive(Debug, Default)]
+struct Desk {
+    /// The newest settings, until the thread takes them.
+    next: Option<String>,
+    /// The thread takes what is put into `next`.
+    works: bool,
+    problem: Option<String>,
+}
+
+fn at_desk<T>(desk: &Mutex<Desk>, work: impl FnOnce(&mut Desk) -> T) -> T {
+    work(&mut desk.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 impl Store {
     pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self::with(Some(path.into()))
+    }
+
+    fn with(path: Option<PathBuf>) -> Self {
         Self {
-            path: Some(path.into()),
+            path,
+            desk: Arc::default(),
+            writer: None,
         }
     }
 
@@ -139,9 +163,7 @@ impl Store {
     /// The file of the person, found with the environment that `variable` reads.
     pub fn of_user(variable: impl Fn(&str) -> Option<OsString>) -> Self {
         if let Some(path) = variable(PATH_VARIABLE) {
-            return Self {
-                path: (!path.is_empty()).then(|| path.into()),
-            };
+            return Self::with((!path.is_empty()).then(|| path.into()));
         }
         let folder = |name: &str| {
             let path = variable(name).map(PathBuf::from);
@@ -152,9 +174,7 @@ impl Store {
         } else {
             folder("XDG_CONFIG_HOME").or_else(|| Some(folder("HOME")?.join(".config")))
         };
-        Self {
-            path: config.map(|folder| folder.join("broadsword").join("forge-studio.json")),
-        }
+        Self::with(config.map(|folder| folder.join("broadsword").join("forge-studio.json")))
     }
 
     /// The settings, or the usual ones if there are none yet. After an error
@@ -177,14 +197,85 @@ impl Store {
         })
     }
 
-    pub fn save(&self, settings: &Settings) -> Result<(), String> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let text = to_json_pretty(&settings.to_json()).map_err(|error| error.to_string());
-        text.and_then(|text| write_whole(path, &text).map_err(|error| error.to_string()))
-            .map_err(|error| format!("The settings were not saved in {}: {error}", path.display()))
+    /// Writes the settings and waits until the disk has them.
+    pub fn save(&mut self, settings: &Settings) -> Result<(), String> {
+        // Older ones must not come after these.
+        self.wait();
+        match &self.path {
+            Some(path) => write(path, &text_of(path, settings)?),
+            None => Ok(()),
+        }
     }
+
+    /// Writes the settings on a thread, for a busy disk takes up to half a second. If that goes
+    /// wrong, `wake` is called and [`Self::problem`] says why.
+    pub fn keep(&mut self, settings: &Settings, wake: impl Fn() + Send + 'static) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let text = match text_of(path, settings) {
+            Ok(text) => text,
+            Err(problem) => return at_desk(&self.desk, |desk| desk.problem = Some(problem)),
+        };
+        let works = at_desk(&self.desk, |desk| {
+            desk.next = Some(text);
+            std::mem::replace(&mut desk.works, true)
+        });
+        if works {
+            return;
+        }
+        let (desk, path) = (Arc::clone(&self.desk), path.clone());
+        let begun = threads::spawn_beside("settings", move || {
+            while let Some(text) = at_desk(&desk, |desk| {
+                desk.works = desk.next.is_some();
+                desk.next.take()
+            }) {
+                if let Err(problem) = write(&path, &text) {
+                    at_desk(&desk, |desk| desk.problem = Some(problem));
+                    wake();
+                }
+            }
+        });
+        match begun {
+            Ok(writer) => self.writer = Some(writer),
+            Err(_) => {
+                at_desk(&self.desk, |desk| *desk = Desk::default());
+                if let Err(problem) = self.save(settings) {
+                    at_desk(&self.desk, |desk| desk.problem = Some(problem));
+                }
+            }
+        }
+    }
+
+    /// Why the settings could not be kept, once.
+    pub fn problem(&mut self) -> Option<String> {
+        at_desk(&self.desk, |desk| desk.problem.take())
+    }
+
+    fn wait(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            // It does not panic, and there is nothing to do if it did.
+            let _ = writer.join();
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+fn not_saved(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("The settings were not saved in {}: {error}", path.display())
+}
+
+fn text_of(path: &Path, settings: &Settings) -> Result<String, String> {
+    to_json_pretty(&settings.to_json()).map_err(|error| not_saved(path, error))
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    write_whole(path, text).map_err(|error| not_saved(path, error))
 }
 
 /// Replaces the file in one step, so a crash cannot leave half of one.
