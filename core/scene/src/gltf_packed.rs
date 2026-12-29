@@ -87,14 +87,22 @@ impl<'a> Reader<'a> {
         Some(own)
     }
 
+    #[inline(always)]
     fn byte(&mut self) -> Option<u8> {
-        self.take(1).map(|own| own[0])
+        let (&first, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(first)
     }
 
     /// Seven bits in each byte, the lowest first. The highest bit says that more follow.
+    #[inline(always)]
     fn number(&mut self) -> Option<u32> {
-        let mut out = 0;
-        for k in 0..5 {
+        let b0 = self.byte()?;
+        if b0 < 128 {
+            return Some(u32::from(b0));
+        }
+        let mut out = u32::from(b0 & 127);
+        for k in 1..5 {
             let byte = self.byte()?;
             out |= u32::from(byte & 127) << (7 * k);
             if byte < 128 {
@@ -338,9 +346,17 @@ fn sequence(bytes: &[u8], count: usize) -> Option<Vec<u32>> {
 }
 
 fn numbers(all: &[u32], stride: usize) -> Vec<u8> {
-    all.iter()
-        .flat_map(|v| v.to_le_bytes().into_iter().take(stride))
-        .collect()
+    let mut out = Vec::with_capacity(all.len() * stride);
+    if stride == 2 {
+        for &v in all {
+            out.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+    } else {
+        for &v in all {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
 }
 
 fn each(all: &mut [u8], change: impl Fn([i8; 4]) -> [i8; 4]) {
