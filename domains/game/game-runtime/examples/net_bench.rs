@@ -173,7 +173,7 @@ fn run(
     }
 
     let start = Instant::now();
-    let mut times = Vec::new();
+    let (mut times, mut guest_times) = (Vec::new(), Vec::new());
     let mut before = Vec::new();
     for step in 0..SETTLE + MEASURED {
         if step == SETTLE {
@@ -200,7 +200,11 @@ fn run(
                     });
                 }
             }
+            let begin = worked(start);
             guest.frame(STEP)?;
+            if step >= SETTLE {
+                guest_times.push((worked(start) - begin) * 1000.0);
+            }
         }
         if let Some(fault) = server.take_faults().first() {
             return Err(fault.to_string().into());
@@ -222,11 +226,13 @@ fn run(
     }
     let each = players.max(1) as f64;
     times.sort_by(f64::total_cmp);
+    guest_times.sort_by(f64::total_cmp);
     let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize];
+    let guest = guest_times.get(guest_times.len() / 2).unwrap_or(&0.0);
     println!(
         "{players:4} players, {snapshots} snapshots/s: step {:.2} ms median, {:.2} p95, {:.2} max; \
          {:.1} kB/s to and {:.1} kB/s from each; {:.1} steps behind, {fixes} corrections; \
-         {playing} playing",
+         {playing} playing; {guest:.2} ms for a step of theirs",
         at(0.5),
         at(0.95),
         at(1.0),

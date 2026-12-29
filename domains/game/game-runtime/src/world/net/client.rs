@@ -118,6 +118,85 @@ pub(super) struct Known {
     pub(super) pedals: Option<Pedals>,
 }
 
+/// What is known about an entity around some time.
+struct Moment<'a> {
+    /// The state at that time or before it.
+    now: &'a Rc<EntityState>,
+    /// The one after it, and how far the way there is gone.
+    next: Option<(&'a Rc<EntityState>, f32)>,
+    /// Steps between the two.
+    gap: f32,
+}
+
+impl Moment<'_> {
+    /// Where it is, next to its parent.
+    fn place(&self) -> Transform {
+        let from = self.now.place.transform();
+        // Next to something else is another place altogether.
+        let goes_on = |next: &EntityState| next.place != self.now.place && next.tie == self.now.tie;
+        let Some((next, part)) = self.next.filter(|(next, _)| goes_on(next)) else {
+            return from;
+        };
+        let to = next.place.transform();
+        // The gap is at most a few steps, so a leap is easy to tell from running.
+        if (to.translation - from.translation).length() > LEAP * self.gap {
+            return from;
+        }
+        Transform::new(
+            from.translation.lerp(to.translation, part),
+            from.rotation.slerp(to.rotation, part),
+            from.scale.lerp(to.scale, part),
+        )
+    }
+
+    /// Where the parts of something broken are, or `None` if they are where they were `shown`.
+    /// Those that were not there then jump.
+    fn parts(&self, shown: &EntityState) -> Option<BTreeMap<usize, (Transform, bool)>> {
+        let now = self.now.apart.as_ref()?;
+        let next = (self.next).and_then(|(next, part)| Some((next.apart.as_ref()?, part)));
+        let before = shown.apart.as_ref();
+        let moves = next.is_some_and(|(next, _)| next.parts != now.parts);
+        if !moves && before.is_some_and(|before| before.parts == now.parts) {
+            return None;
+        }
+        let far = LEAP * self.gap;
+        let place = |(piece, place): (&u32, &Place)| {
+            let from = place.transform();
+            let to = next.and_then(|(next, part)| Some((next.parts.get(piece)?.transform(), part)));
+            let to = to.filter(|(to, _)| (to.translation - from.translation).length() <= far);
+            let at = to.map_or(from, |(to, part)| {
+                let middle = from.translation.lerp(to.translation, part);
+                Transform::new(middle, from.rotation.slerp(to.rotation, part), Vec3::ONE)
+            });
+            let new = before.is_none_or(|before| !before.parts.contains_key(piece));
+            (*piece as usize, (at, new))
+        };
+        Some(now.parts.iter().map(place).collect())
+    }
+
+    /// Where the limbs of something limp are, or `None` if they are where they were `shown`.
+    fn limbs(&self, shown: &EntityState) -> Option<Vec<Transform>> {
+        let now = self.now.slack.as_ref().filter(|slack| slack.is_limp())?;
+        let next = (self.next).and_then(|(next, part)| Some((next.slack.as_ref()?, part)));
+        let next = next.filter(|(next, _)| next.is_limp() && next.moved_from(now));
+        let shown = shown.slack.as_ref();
+        if next.is_none() && shown.is_some_and(|shown| !shown.moved_from(now)) {
+            return None;
+        }
+        let far = LEAP * self.gap;
+        let mut limbs: Vec<Transform> = now.limbs().collect();
+        if let Some((next, part)) = next {
+            for (limb, to) in limbs.iter_mut().zip(next.limbs()) {
+                if (to.translation - limb.translation).length() <= far {
+                    limb.translation = limb.translation.lerp(to.translation, part);
+                    limb.rotation = limb.rotation.slerp(to.rotation, part);
+                }
+            }
+        }
+        Some(limbs)
+    }
+}
+
 impl Known {
     fn new(root: EntityId, start: EntityState, made: Step) -> Self {
         let start = Rc::new(start);
@@ -141,22 +220,28 @@ impl Known {
         self.busy = true;
     }
 
-    /// The sample at or before `view`, the one after it, and how far the way between them is gone.
-    fn around(&self, view: f64) -> (&Rc<EntityState>, Option<(&Rc<EntityState>, f32)>) {
-        let is_over = |sample: &&Sample| f64::from(sample.step) <= view;
-        let over = self.samples.iter().take_while(is_over).count();
+    fn around(&self, view: f64) -> Moment<'_> {
+        // Many more have passed than are to come.
+        let is_later = |sample: &&Sample| f64::from(sample.step) > view;
+        let over = self.samples.len() - self.samples.iter().rev().take_while(is_later).count();
         let now = over
             .checked_sub(1)
             .and_then(|index| self.samples.get(index));
         let Some(now) = now else {
-            return (&self.start, None);
+            return Moment {
+                now: &self.start,
+                next: None,
+                gap: 1.0,
+            };
         };
-        let next = self.samples.get(over).map(|next| {
-            let length = f64::from(next.step - now.step).max(1.0);
-            let part = ((view - f64::from(now.step)) / length) as f32;
-            (&next.state, part)
-        });
-        (&now.state, next)
+        let next = self.samples.get(over);
+        let length = next.map_or(1, |next| next.step - now.step);
+        let part = (view - f64::from(now.step)) / f64::from(length).max(1.0);
+        Moment {
+            now: &now.state,
+            next: next.map(|next| (&next.state, part as f32)),
+            gap: length as f32,
+        }
     }
 
     /// Whether the newest word on it is that it stands where it is shown.
@@ -167,101 +252,26 @@ impl Known {
 
     /// How fast it is shown to move, in metres per second next to its parent.
     pub(super) fn speed(&self, view: f64) -> Vec3 {
-        let (now, next) = self.around(view);
+        let Moment { now, next, gap } = self.around(view);
         let Some((next, _)) = next else {
             return Vec3::ZERO;
         };
         let way = next.place.transform().translation - now.place.transform().translation;
-        if way.length() > LEAP * self.gap(view) {
+        if way.length() > LEAP * gap {
             return Vec3::ZERO;
         }
-        way * (1.0 / (self.gap(view) * STEP as f32))
+        way * (1.0 / (gap * STEP as f32))
     }
 
     /// Where it is shown at that time, next to its parent.
     pub(super) fn place(&self, view: f64) -> Transform {
-        let (now, next) = self.around(view);
-        let from = now.place.transform();
-        // Next to something else is another place altogether.
-        let goes_on = |next: &EntityState| next.place != now.place && next.tie == now.tie;
-        let Some((next, part)) = next.filter(|(next, _)| goes_on(next)) else {
-            return from;
-        };
-        let to = next.place.transform();
-        // The gap is at most a few steps, so a leap is easy to tell from running.
-        if (to.translation - from.translation).length() > LEAP * self.gap(view) {
-            return from;
-        }
-        Transform::new(
-            from.translation.lerp(to.translation, part),
-            from.rotation.slerp(to.rotation, part),
-            from.scale.lerp(to.scale, part),
-        )
+        self.around(view).place()
     }
 
     /// The same, unless it was next to something else then than it is shown to be now.
     fn place_here(&self, view: f64) -> Option<Transform> {
-        let same = self.around(view).0.tie == self.shown.tie;
-        same.then(|| self.place(view))
-    }
-
-    /// Where the parts of something broken are at that time, or `None` if they are where they were
-    /// `shown`. Those that were not there then jump.
-    fn parts(&self, view: f64) -> Option<BTreeMap<usize, (Transform, bool)>> {
-        let (now, next) = self.around(view);
-        let now = now.apart.as_ref()?;
-        let next = next.and_then(|(next, part)| Some((next.apart.as_ref()?, part)));
-        let before = self.shown.apart.as_ref();
-        let moves = next.is_some_and(|(next, _)| next.parts != now.parts);
-        if !moves && before.is_some_and(|before| before.parts == now.parts) {
-            return None;
-        }
-        let far = LEAP * self.gap(view);
-        let place = |(piece, place): (&u32, &Place)| {
-            let from = place.transform();
-            let to = next.and_then(|(next, part)| Some((next.parts.get(piece)?.transform(), part)));
-            let to = to.filter(|(to, _)| (to.translation - from.translation).length() <= far);
-            let at = to.map_or(from, |(to, part)| {
-                let middle = from.translation.lerp(to.translation, part);
-                Transform::new(middle, from.rotation.slerp(to.rotation, part), Vec3::ONE)
-            });
-            let new = before.is_none_or(|before| !before.parts.contains_key(piece));
-            (*piece as usize, (at, new))
-        };
-        Some(now.parts.iter().map(place).collect())
-    }
-
-    /// Where the limbs of something limp are at that time, or `None` if they are where they were
-    /// `shown`.
-    fn limbs(&self, view: f64) -> Option<Vec<Transform>> {
-        let (now, next) = self.around(view);
-        let now = now.slack.as_ref().filter(|slack| slack.is_limp())?;
-        let next = next.and_then(|(next, part)| Some((next.slack.as_ref()?, part)));
-        let next = next.filter(|(next, _)| next.is_limp() && next.moved_from(now));
-        let shown = self.shown.slack.as_ref();
-        if next.is_none() && shown.is_some_and(|shown| !shown.moved_from(now)) {
-            return None;
-        }
-        let far = LEAP * self.gap(view);
-        let mut limbs: Vec<Transform> = now.limbs().collect();
-        if let Some((next, part)) = next {
-            for (limb, to) in limbs.iter_mut().zip(next.limbs()) {
-                if (to.translation - limb.translation).length() <= far {
-                    limb.translation = limb.translation.lerp(to.translation, part);
-                    limb.rotation = limb.rotation.slerp(to.rotation, part);
-                }
-            }
-        }
-        Some(limbs)
-    }
-
-    /// Steps between the samples around `view`.
-    fn gap(&self, view: f64) -> f32 {
-        let next = self.samples.iter().position(|s| f64::from(s.step) > view);
-        let Some(next) = next.filter(|next| *next > 0) else {
-            return 1.0;
-        };
-        (self.samples[next].step - self.samples[next - 1].step) as f32
+        let moment = self.around(view);
+        (moment.now.tie == self.shown.tie).then(|| moment.place())
     }
 }
 
@@ -1319,7 +1329,7 @@ impl Client {
             return Ok(());
         };
         world.put_as_told(id, known.place(self.clock.view), true);
-        let state = known.around(self.clock.view).0;
+        let state = known.around(self.clock.view).now;
         let keys = scripts.with_replicated(id, |keys| keys.keys().cloned().collect::<Vec<_>>());
         for key in keys.unwrap_or_default() {
             let value = self.value(world, id, &key, state);
@@ -1611,35 +1621,26 @@ impl Client {
             if !known.busy && !new || !world.exists(*id) {
                 continue;
             }
-            let state = known.around(view).0.clone();
+            let moment = known.around(view);
+            let state = moment.now.clone();
+            let shown = if new { &known.start } else { &known.shown };
             if !Rc::ptr_eq(&state, &known.shown) || new {
-                let before = if new {
-                    known.start.clone()
-                } else {
-                    known.shown.clone()
-                };
-                told.push((*id, before, state.clone()));
+                told.push((*id, shown.clone(), state.clone()));
             }
-            if new {
-                known.shown = known.start.clone();
-            }
-            parts.extend(known.parts(view).map(|parts| (*id, parts)));
-            limbs.extend(known.limbs(view).map(|limbs| (*id, limbs)));
+            parts.extend(moment.parts(shown).map(|parts| (*id, parts)));
+            limbs.extend(moment.limbs(shown).map(|limbs| (*id, limbs)));
             // What a cutscene leads goes where this computer works it out.
             let ours =
                 self.pushed.contains_key(id) || wheels.contains(id) || world.sequences.is_led(*id);
             if !world.party.predicted.contains(id) && !ours {
-                let place = known.place(view);
+                let place = moment.place();
                 let old = world.entities.get(*id).map(Entity::local);
                 let leap =
                     old.is_none_or(|old| (old.translation - place.translation).length() > LEAP);
-                let same = known.shown.place == state.place
-                    && known
-                        .around(view)
-                        .1
-                        .is_none_or(|(next, _)| next.place == state.place);
+                let same = shown.place == state.place
+                    && (moment.next).is_none_or(|(next, _)| next.place == state.place);
                 // It is put next to something else then.
-                let tied = known.shown.tie != state.tie;
+                let tied = shown.tie != state.tie;
                 if !same || new || tied {
                     moved.push((world.depth(*id), *id, place, leap || new || tied));
                 }
