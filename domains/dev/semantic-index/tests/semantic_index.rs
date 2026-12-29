@@ -3,13 +3,28 @@ use semantic_index::{Lang, RenameError, SemanticIndex, SymbolKind, safe_rename};
 #[test]
 fn indexes_multifile_rust_and_ll_definitions_and_references() {
     let files = [
-        ("src/math.rs", "pub fn compute_energy(mass: f64) -> f64 { let x = helper_scale(mass); x }", Lang::Rust),
-        ("src/helpers.rs", "fn helper_scale(v: f64) -> f64 { v * 2.0 }\nfn unused_legacy() -> i32 { 0 }", Lang::Rust),
-        ("src/kern.ll", "fn @main() {\n  call helper_scale\n}\n", Lang::Ll),
+        (
+            "src/math.rs",
+            "pub fn compute_energy(mass: f64) -> f64 { let x = helper_scale(mass); x }",
+            Lang::Rust,
+        ),
+        (
+            "src/helpers.rs",
+            "fn helper_scale(v: f64) -> f64 { v * 2.0 }\nfn unused_legacy() -> i32 { 0 }",
+            Lang::Rust,
+        ),
+        (
+            "src/kern.ll",
+            "fn @main() {\n  call helper_scale\n}\n",
+            Lang::Ll,
+        ),
     ];
     let idx = SemanticIndex::build(&files);
     assert!(!idx.definitions_named("compute_energy").is_empty());
-    assert_eq!(idx.definitions_named("helper_scale")[0].kind, SymbolKind::Function);
+    assert_eq!(
+        idx.definitions_named("helper_scale")[0].kind,
+        SymbolKind::Function
+    );
     assert_eq!(idx.references_named("helper_scale").len(), 3);
     assert!(idx.call_edges["compute_energy"].contains("helper_scale"));
     assert!(idx.call_edges["@main"].contains("helper_scale"));
@@ -23,11 +38,7 @@ fn safe_rename_updates_all_files_preserving_strings_and_comments() {
             "pub fn old_helper(v: i32) -> i32 { let msg = \"old_helper\"; // old_helper\n v + 1 }",
             Lang::Rust,
         ),
-        (
-            "b.rs",
-            "fn main() { let y = old_helper(41); }",
-            Lang::Rust,
-        ),
+        ("b.rs", "fn main() { let y = old_helper(41); }", Lang::Rust),
     ];
     let renamed = safe_rename(&files, "old_helper", "new_helper", None).expect("rename succeeds");
     assert!(renamed[0].1.contains("pub fn new_helper("));
@@ -63,7 +74,11 @@ fn dead_code_inspection_finds_unreachable_private_functions() {
         Lang::Rust,
     )];
     let idx = SemanticIndex::build(&files);
-    let dead: Vec<&str> = idx.dead_functions().into_iter().map(|d| d.name.as_str()).collect();
+    let dead: Vec<&str> = idx
+        .dead_functions()
+        .into_iter()
+        .map(|d| d.name.as_str())
+        .collect();
     assert!(dead.contains(&"dead_island_a"));
     assert!(dead.contains(&"dead_island_b"));
     assert!(dead.contains(&"orphan_fn"));
@@ -102,7 +117,10 @@ fn indexes_python_and_json_and_preserves_python_strings_in_rename() {
 
     let idx = SemanticIndex::build(&files);
     assert_eq!(idx.definitions_named("Pipeline")[0].kind, SymbolKind::Class);
-    assert_eq!(idx.definitions_named("scale_val")[0].kind, SymbolKind::Function);
+    assert_eq!(
+        idx.definitions_named("scale_val")[0].kind,
+        SymbolKind::Function
+    );
     assert!(idx.call_edges["run_job"].contains("scale_val"));
     assert!(idx.call_edges["main"].contains("run_job"));
 
@@ -111,7 +129,11 @@ fn indexes_python_and_json_and_preserves_python_strings_in_rename() {
     assert_eq!(width_defs[0].kind, SymbolKind::Key);
     assert_eq!(width_defs[0].scope, "config.render");
 
-    let dead: Vec<&str> = idx.dead_functions().into_iter().map(|d| d.name.as_str()).collect();
+    let dead: Vec<&str> = idx
+        .dead_functions()
+        .into_iter()
+        .map(|d| d.name.as_str())
+        .collect();
     assert!(dead.contains(&"unused_helper"));
     assert!(!dead.contains(&"scale_val"));
 
@@ -156,7 +178,11 @@ fn unreachable_after_err() -> i32 { 42 }
             .is_some_and(|s| s.contains("target_calc")),
         "CST index must recover call edge healthy_after -> target_calc after syntax error"
     );
-    let cst_dead: Vec<&str> = cst_idx.dead_functions().into_iter().map(|d| d.name.as_str()).collect();
+    let cst_dead: Vec<&str> = cst_idx
+        .dead_functions()
+        .into_iter()
+        .map(|d| d.name.as_str())
+        .collect();
     assert!(cst_dead.contains(&"unreachable_after_err"));
     assert!(!cst_dead.contains(&"target_calc"));
 
@@ -168,4 +194,43 @@ fn unreachable_after_err() -> i32 { 42 }
             .is_some_and(|s| s.contains("target_calc")),
         "legacy brace parser expected to fail attributing healthy_after -> target_calc"
     );
+}
+
+/// Many files are read at the same time. Nothing shows that.
+#[test]
+fn many_files_together_are_as_one_after_another() {
+    let files: Vec<(String, String, Lang)> = (0..300)
+        .map(|n| {
+            let (path, text, lang) = match n % 3 {
+                0 => (
+                    "rs",
+                    format!(
+                        "pub fn f{n}() {{ shared(); f{}(); }}\nfn shared() {{}}\n",
+                        n / 2
+                    ),
+                    Lang::Rust,
+                ),
+                1 => ("py", format!("def f{n}():\n    shared()\n"), Lang::Python),
+                _ => (
+                    "json",
+                    format!("{{\"k{n}\": {{\"inner\": {n}}}}}"),
+                    Lang::Json,
+                ),
+            };
+            (format!("part{n}/file.{path}"), text, lang)
+        })
+        .collect();
+    let files: Vec<_> = (files.iter())
+        .map(|(path, text, lang)| (path.as_str(), text.as_str(), *lang))
+        .collect();
+    let together = SemanticIndex::build(&files);
+    let mut one_by_one = SemanticIndex::default();
+    let indexer = semantic_index::CstIndex::<semantic_index::TreeSitterBackend>::default();
+    for (path, text, lang) in &files {
+        indexer.index_file(&mut one_by_one, path, text, *lang);
+    }
+    assert!(together.definitions.len() > 300);
+    assert_eq!(together.definitions, one_by_one.definitions);
+    assert_eq!(together.references, one_by_one.references);
+    assert_eq!(together.call_edges, one_by_one.call_edges);
 }

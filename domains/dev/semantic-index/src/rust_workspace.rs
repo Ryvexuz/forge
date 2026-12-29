@@ -45,9 +45,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Output,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+use crate::threads::in_order;
 use crate::{
     Lang, SemanticIndex, SymbolKind,
     cst_index::index_syntax_tree,
@@ -558,24 +562,50 @@ fn build_source_file(
     })
 }
 
+/// A file that has been read: its path, its text and the crate it belongs to.
+type Read = (String, String, usize);
+
+/// Parses the files that `next` reads. The first of them that has a fault, or why `next` gave up
+/// after them, is the error.
+fn build_source_files(
+    count: usize,
+    mut next: impl Iterator<Item = std::result::Result<Read, PlanError>>,
+    backend: &dyn SyntaxBackend,
+) -> std::result::Result<Vec<(String, SourceFile)>, PlanError> {
+    let failed = AtomicBool::new(false);
+    let mut gave_up = None;
+    let read = std::iter::from_fn(|| {
+        if failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        match next.next()? {
+            Ok(file) => Some(file),
+            Err(why) => {
+                gave_up = Some(why);
+                None
+            }
+        }
+    });
+    let built = in_order(count, read, |(rel, text, krate): Read| {
+        let file = build_source_file(&rel, text, krate, backend);
+        failed.fetch_or(file.is_err(), Ordering::Relaxed);
+        file.map(|file| (rel, file))
+    });
+    let built: Result<Vec<_>> = built.into_iter().collect();
+    let built = built.map_err(PlanError::Refused)?;
+    gave_up.map_or(Ok(built), Err)
+}
+
 /// Symbols, references and call edges of every file. Built on first use: it is
 /// large, and navigation and rename do not need it.
 fn build_semantic_index(files: &BTreeMap<String, SourceFile>) -> SemanticIndex {
-    let mut index = SemanticIndex::default();
-    for (rel, sf) in files {
+    let parts = in_order(files.len(), files.iter(), |(rel, sf)| {
         let mut file = SemanticIndex::default();
         let scope = module_name_from_path(rel);
         index_syntax_tree(&mut file, rel, &sf.text, Lang::Rust, &scope, &sf.tree);
-        for mut def in file.definitions {
-            def.id = index.definitions.len();
-            index.definitions.push(def);
-        }
-        index.references.extend(file.references);
-        for (caller, callees) in file.call_edges {
-            index.call_edges.entry(caller).or_default().extend(callees);
-        }
-    }
-    index
+        file
+    });
+    SemanticIndex::joined(parts)
 }
 
 struct WorkspaceTables {
@@ -764,18 +794,16 @@ impl RustWorkspaceIndex {
             paths,
             links,
         } = discover_workspace(root, include_custom_targets).map_err(PlanError::Refused)?;
-        let mut files = BTreeMap::new();
-        for (rel, path) in &paths {
+        let read = paths.iter().map(|(rel, path)| {
             if let Some(why) = stop() {
                 return Err(why);
             }
             let text = fs::read_to_string(path)
                 .map_err(|e| PlanError::Refused(format!("cannot read {rel}: {e}")))?;
-            let krate = owning_crate_index(&crates, rel);
-            let sf = build_source_file(rel, text, krate, backend.as_ref())
-                .map_err(PlanError::Refused)?;
-            files.insert(rel.clone(), sf);
-        }
+            Ok((rel.clone(), text, owning_crate_index(&crates, rel)))
+        });
+        let files = build_source_files(paths.len(), read, backend.as_ref())?;
+        let files: BTreeMap<_, _> = files.into_iter().collect();
         let WorkspaceTables {
             defs,
             def_at,
@@ -809,26 +837,29 @@ impl RustWorkspaceIndex {
         } = discover_workspace(&self.root, self.include_custom_targets)?;
         let mut stats = RefreshStats::default();
         let mut reused: Vec<(String, usize)> = Vec::new();
-        let mut parsed: Vec<(String, SourceFile)> = Vec::new();
-
-        for (rel, path) in &paths {
+        let read = paths.iter().filter_map(|(rel, path)| {
             let krate = owning_crate_index(&crates, rel);
-            let disk_text =
-                fs::read_to_string(path).map_err(|e| format!("cannot read {rel}: {e}"))?;
+            let disk_text = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) => {
+                    let why = format!("cannot read {rel}: {e}");
+                    return Some(Err(PlanError::Refused(why)));
+                }
+            };
             if let Some(existing) = self.files.get(rel)
                 && existing.text == disk_text
             {
                 reused.push((rel.clone(), krate));
                 stats.cached_files += 1;
-                continue;
+                return None;
             }
             if !self.files.contains_key(rel) {
                 stats.added_files += 1;
             }
-            let sf = build_source_file(rel, disk_text, krate, self.backend.as_ref())?;
-            parsed.push((rel.clone(), sf));
             stats.reparsed_files += 1;
-        }
+            Some(Ok((rel.clone(), disk_text, krate)))
+        });
+        let parsed = build_source_files(paths.len(), read, self.backend.as_ref())?;
 
         let removed: Vec<String> = self
             .files

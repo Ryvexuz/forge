@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::cst_index::index_cst_file_with_backend;
 use crate::lexer::{Lang, TokKind, Token, is_rust_keyword, tokenize};
 use crate::syntax::{SyntaxBackend, TreeSitterBackend};
+use crate::threads::in_order;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -59,11 +60,32 @@ impl SemanticIndex {
     /// Builds a [`SemanticIndex`] using a caller-supplied [`SyntaxBackend`] for
     /// languages it supports (falling back to the lexical indexer for [`Lang::Ll`]).
     pub fn build_with_backend(files: &[(&str, &str, Lang)], backend: &dyn SyntaxBackend) -> Self {
-        let mut idx = Self::default();
-        for &(path, src, lang) in files {
-            idx.index_file_with_backend(path, src, lang, backend);
+        let parts = in_order(files.len(), files.iter(), |&(path, src, lang)| {
+            let mut part = Self::default();
+            part.index_file_with_backend(path, src, lang, backend);
+            part
+        });
+        Self::joined(parts)
+    }
+
+    /// One index of all the `parts`, in their order.
+    pub(crate) fn joined(parts: Vec<Self>) -> Self {
+        let mut index = Self::default();
+        let definitions = parts.iter().map(|part| part.definitions.len()).sum();
+        index.definitions.reserve_exact(definitions);
+        let references = parts.iter().map(|part| part.references.len()).sum();
+        index.references.reserve_exact(references);
+        for part in parts {
+            for mut def in part.definitions {
+                def.id = index.definitions.len();
+                index.definitions.push(def);
+            }
+            index.references.extend(part.references);
+            for (caller, callees) in part.call_edges {
+                index.call_edges.entry(caller).or_default().extend(callees);
+            }
         }
-        idx
+        index
     }
 
     /// Legacy brace-depth lexical indexer retained as a BEFORE baseline for benchmarks.
