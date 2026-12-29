@@ -526,21 +526,18 @@ impl LevelSet3 {
         out
     }
 
-    /// Godunov upwind solve of `sum ((u - a_m) / h)^2 = 1` over the sorted
-    /// finite upwind values `a`.
-    ///
-    /// Solved in the normalized unknown `x = (u - a[0]) / h` with offsets
-    /// `d_m = (a[m] - a[0]) / h`, so no intermediate squares `h * h` or
-    /// `a_m * a_m` can overflow or underflow at extreme spacing. Every term
-    /// that is squared is bounded by the accepted root (`x <= sqrt(3)`).
-    fn godunov(a: &[f64], h: f64) -> f64 {
+    /// Godunov upwind solve of `sum ((u - a_m) / h)^2 = 1` over three sorted
+    /// upwind values `a0 <= a1 <= a2` where `a0` is finite and missing axes are
+    /// `+INFINITY`.
+    #[inline]
+    fn godunov3(a0: f64, a1: f64, a2: f64, h: f64, inv_h: f64, use_inv: bool) -> f64 {
         let mut x = 1.0;
-        if a.len() >= 2 {
-            let d1 = (a[1] - a[0]) / h;
+        if a1.is_finite() {
+            let d1 = if use_inv { (a1 - a0) * inv_h } else { (a1 - a0) / h };
             if d1 < x {
                 x = 0.5 * (d1 + (2.0 - d1 * d1).max(0.0).sqrt());
-                if a.len() == 3 {
-                    let d2 = (a[2] - a[0]) / h;
+                if a2.is_finite() {
+                    let d2 = if use_inv { (a2 - a0) * inv_h } else { (a2 - a0) / h };
                     if d2 < x {
                         let s = d1 + d2;
                         let q = d1 * d1 + d2 * d2;
@@ -550,7 +547,7 @@ impl LevelSet3 {
                 }
             }
         }
-        a[0] + h * x
+        a0 + h * x
     }
 
     /// Reinitialize `phi` to a signed distance with Zhao's fast sweeping
@@ -562,14 +559,23 @@ impl LevelSet3 {
     /// (x innermost, z outermost). Signs are preserved; nodes the sweeps never
     /// reach (no interface, or `sweeps == 0`) become `sign * max_extent()`.
     pub fn redistance(&mut self, sweeps: usize) {
+        let nx = self.nx;
+        let ny = self.ny;
+        let nz = self.nz;
+        let h = self.dx;
+        let inv_h = 1.0 / h;
+        let use_inv = inv_h.is_normal() && (1.0 / inv_h - h).abs() <= f64::EPSILON * h;
+        let stride_z = nx * ny;
         let len = self.phi.len();
         let mut dist = vec![f64::INFINITY; len];
         let mut frozen = vec![false; len];
-        for k in 0..self.nz {
-            for j in 0..self.ny {
-                for i in 0..self.nx {
+        for k in 0..nz {
+            let k_off = k * stride_z;
+            for j in 0..ny {
+                let row = k_off + j * nx;
+                for i in 0..nx {
                     if let Some(d) = self.interface_distance(i, j, k) {
-                        let idx = i + self.nx * (j + self.ny * k);
+                        let idx = row + i;
                         dist[idx] = d;
                         frozen[idx] = true;
                     }
@@ -577,42 +583,138 @@ impl LevelSet3 {
             }
         }
 
-        let ordered = |n: usize, rev: bool, t: usize| if rev { n - 1 - t } else { t };
+        let last_x = nx - 1;
+        let last_y = ny - 1;
+        let last_z = nz - 1;
+
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn relax_node(
+            dist: &mut [f64],
+            idx: usize,
+            ax: f64,
+            ay: f64,
+            az: f64,
+            h: f64,
+            inv_h: f64,
+            use_inv: bool,
+        ) {
+            // 3-element sorting network; +INFINITY naturally sorts to the end.
+            let (mut a0, mut a1, mut a2) = (ax, ay, az);
+            if a0 > a1 {
+                std::mem::swap(&mut a0, &mut a1);
+            }
+            if a1 > a2 {
+                std::mem::swap(&mut a1, &mut a2);
+            }
+            if a0 > a1 {
+                std::mem::swap(&mut a0, &mut a1);
+            }
+            if !a0.is_finite() {
+                return;
+            }
+            let u = LevelSet3::godunov3(a0, a1, a2, h, inv_h, use_inv);
+            if u < dist[idx] {
+                dist[idx] = u;
+            }
+        }
+
         for _ in 0..sweeps {
             for order in 0..8u8 {
                 let (rx, ry, rz) = (order & 1 != 0, order & 2 != 0, order & 4 != 0);
-                for tk in 0..self.nz {
-                    let k = ordered(self.nz, rz, tk);
-                    for tj in 0..self.ny {
-                        let j = ordered(self.ny, ry, tj);
-                        for ti in 0..self.nx {
-                            let i = ordered(self.nx, rx, ti);
-                            let idx = i + self.nx * (j + self.ny * k);
-                            if frozen[idx] {
-                                continue;
-                            }
-                            let mut a = [0.0; 3];
-                            let mut m = 0;
-                            for axis in 0..3 {
-                                let best = self
-                                    .axis_neighbors(i, j, k, axis)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|nb| dist[nb])
-                                    .fold(f64::INFINITY, f64::min);
-                                if best.is_finite() {
-                                    a[m] = best;
-                                    m += 1;
+                for tk in 0..nz {
+                    let k = if rz { last_z - tk } else { tk };
+                    let k_off = k * stride_z;
+                    let has_km = k > 0;
+                    let has_kp = k < last_z;
+                    for tj in 0..ny {
+                        let j = if ry { last_y - tj } else { tj };
+                        let row = k_off + j * nx;
+                        let has_jm = j > 0;
+                        let has_jp = j < last_y;
+                        let interior_yz = has_km && has_kp && has_jm && has_jp;
+                        if interior_yz && nx >= 2 {
+                            if !rx {
+                                // i = 0
+                                if !frozen[row] {
+                                    let ax = dist[row + 1];
+                                    let ay = dist[row - nx].min(dist[row + nx]);
+                                    let az = dist[row - stride_z].min(dist[row + stride_z]);
+                                    relax_node(&mut dist, row, ax, ay, az, h, inv_h, use_inv);
+                                }
+                                // Interior i = 1..last_x (completely branchless)
+                                for i in 1..last_x {
+                                    let idx = row + i;
+                                    if frozen[idx] {
+                                        continue;
+                                    }
+                                    let ax = dist[idx - 1].min(dist[idx + 1]);
+                                    let ay = dist[idx - nx].min(dist[idx + nx]);
+                                    let az = dist[idx - stride_z].min(dist[idx + stride_z]);
+                                    relax_node(&mut dist, idx, ax, ay, az, h, inv_h, use_inv);
+                                }
+                                // i = last_x
+                                let end = row + last_x;
+                                if !frozen[end] {
+                                    let ax = dist[end - 1];
+                                    let ay = dist[end - nx].min(dist[end + nx]);
+                                    let az = dist[end - stride_z].min(dist[end + stride_z]);
+                                    relax_node(&mut dist, end, ax, ay, az, h, inv_h, use_inv);
+                                }
+                            } else {
+                                // i = last_x
+                                let end = row + last_x;
+                                if !frozen[end] {
+                                    let ax = dist[end - 1];
+                                    let ay = dist[end - nx].min(dist[end + nx]);
+                                    let az = dist[end - stride_z].min(dist[end + stride_z]);
+                                    relax_node(&mut dist, end, ax, ay, az, h, inv_h, use_inv);
+                                }
+                                // Interior i = (1..last_x).rev() (completely branchless)
+                                for i in (1..last_x).rev() {
+                                    let idx = row + i;
+                                    if frozen[idx] {
+                                        continue;
+                                    }
+                                    let ax = dist[idx - 1].min(dist[idx + 1]);
+                                    let ay = dist[idx - nx].min(dist[idx + nx]);
+                                    let az = dist[idx - stride_z].min(dist[idx + stride_z]);
+                                    relax_node(&mut dist, idx, ax, ay, az, h, inv_h, use_inv);
+                                }
+                                // i = 0
+                                if !frozen[row] {
+                                    let ax = dist[row + 1];
+                                    let ay = dist[row - nx].min(dist[row + nx]);
+                                    let az = dist[row - stride_z].min(dist[row + stride_z]);
+                                    relax_node(&mut dist, row, ax, ay, az, h, inv_h, use_inv);
                                 }
                             }
-                            if m == 0 {
-                                continue;
-                            }
-                            let a = &mut a[..m];
-                            a.sort_by(f64::total_cmp);
-                            let u = Self::godunov(a, self.dx);
-                            if u < dist[idx] {
-                                dist[idx] = u;
+                        } else {
+                            for ti in 0..nx {
+                                let i = if rx { last_x - ti } else { ti };
+                                let idx = row + i;
+                                if frozen[idx] {
+                                    continue;
+                                }
+                                let ax = match (i > 0, i < last_x) {
+                                    (true, true) => dist[idx - 1].min(dist[idx + 1]),
+                                    (true, false) => dist[idx - 1],
+                                    (false, true) => dist[idx + 1],
+                                    (false, false) => f64::INFINITY,
+                                };
+                                let ay = match (has_jm, has_jp) {
+                                    (true, true) => dist[idx - nx].min(dist[idx + nx]),
+                                    (true, false) => dist[idx - nx],
+                                    (false, true) => dist[idx + nx],
+                                    (false, false) => f64::INFINITY,
+                                };
+                                let az = match (has_km, has_kp) {
+                                    (true, true) => dist[idx - stride_z].min(dist[idx + stride_z]),
+                                    (true, false) => dist[idx - stride_z],
+                                    (false, true) => dist[idx + stride_z],
+                                    (false, false) => f64::INFINITY,
+                                };
+                                relax_node(&mut dist, idx, ax, ay, az, h, inv_h, use_inv);
                             }
                         }
                     }

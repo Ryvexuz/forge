@@ -1,5 +1,5 @@
 use std::f64::consts::PI;
-use std::sync::{Barrier, RwLock};
+use std::sync::{Barrier, Mutex, RwLock};
 
 use crate::config::{FluidsConfig, validate_physical_f64};
 use crate::harness::{
@@ -11,6 +11,7 @@ use crate::harness::{
 const WENDLAND_LATTICE_NORM: f64 = 0.963_78;
 const SUPPORT_RATIO: f64 = 2.4;
 
+/// Hot particle state (56 bytes — fits in a single 64-byte cache line).
 #[derive(Debug, Clone, Copy, Default)]
 struct FastParticle {
     x: f64,
@@ -20,14 +21,14 @@ struct FastParticle {
     rho: f64,
     inv_rho: f64,
     p_over_r2: f64,
-    cell_x: usize,
-    cell_y: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 struct SubstepBuffers {
     particles: Vec<FastParticle>,
     particles_sorted: Vec<FastParticle>,
+    cell_coords: Vec<(u32, u32)>,
+    cell_coords_sorted: Vec<(u32, u32)>,
     cell_counts: Vec<usize>,
     cell_starts: Vec<usize>,
     cell_offsets: Vec<usize>,
@@ -37,6 +38,7 @@ struct SubstepBuffers {
 struct SphWorkspace {
     bufs: SubstepBuffers,
     rhs_buf: Vec<[f64; 3]>,
+    verlets: Vec<WorkerVerlet>,
     cand_pos: Vec<[f64; 3]>,
     cand_vel: Vec<[f64; 3]>,
     cand_rho: Vec<f64>,
@@ -265,64 +267,103 @@ impl SphSim {
         let w_scale = (7.0 / (PI * h2)) / WENDLAND_LATTICE_NORM;
         let dw_inv_h = (w_scale * (-20.0 / h_supp)) * inv_h;
 
+        // O(N) spatial hash grid with cell size `h_supp` for exact support-radius lookup.
+        let grid_nx = ((self.lx * inv_h).ceil() as usize).max(1);
+        let grid_ny = ((self.ly * inv_h).ceil() as usize).max(1);
+        let num_cells = grid_nx * grid_ny;
+        let max_cx = (grid_nx - 1) as isize;
+        let max_cy = (grid_ny - 1) as isize;
+        let mut counts = vec![0usize; num_cells];
+        let mut p_cell = Vec::with_capacity(n);
+        for p in &self.pos {
+            let cx = ((p[0] * inv_h).floor() as isize).clamp(0, max_cx) as usize;
+            let cy = ((p[1] * inv_h).floor() as isize).clamp(0, max_cy) as usize;
+            counts[cx + grid_nx * cy] += 1;
+            p_cell.push((cx, cy));
+        }
+        let mut starts = vec![0usize; num_cells + 1];
+        for c in 0..num_cells {
+            starts[c + 1] = starts[c] + counts[c];
+        }
+        let mut offsets = starts[..num_cells].to_vec();
+        let mut sorted_idx = vec![0usize; n];
+        for (i, &(cx, cy)) in p_cell.iter().enumerate() {
+            let cid = cx + grid_nx * cy;
+            sorted_idx[offsets[cid]] = i;
+            offsets[cid] += 1;
+        }
+
         let mut div_sq_sum = 0.0f64;
         for i in 0..n {
             let xi = self.pos[i][0];
             let yi = self.pos[i][1];
             let vxi = self.vel[i][0];
             let vyi = self.vel[i][1];
-            let mut drho_dt = 0.0f64;
+            let (cx, cy) = p_cell[i];
+            let x_lo = cx.saturating_sub(1);
+            let x_hi = (cx + 1).min(grid_nx - 1);
+            let y_lo = cy.saturating_sub(1);
+            let y_hi = (cy + 1).min(grid_ny - 1);
             let near_bot = yi < h_supp;
             let near_left = xi < h_supp;
             let near_right = self.lx - xi < h_supp;
-            for j in 0..n {
-                let xj = self.pos[j][0];
-                let yj = self.pos[j][1];
-                let vxj = self.vel[j][0];
-                let vyj = self.vel[j][1];
-                let mj = self.mass[j];
-                if i != j {
-                    let dx = xi - xj;
-                    let dy = yi - yj;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        drho_dt += mj * grad_factor * ((vxi - vxj) * dx + (vyi - vyj) * dy);
-                    }
-                }
-                if near_bot && yj < h_supp {
-                    let dx = xi - xj;
-                    let dy = yi + yj;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        drho_dt += mj * grad_factor * ((vxi - vxj) * dx + (vyi + vyj) * dy);
-                    }
-                }
-                if near_left && xj < h_supp {
-                    let dx = xi + xj;
-                    let dy = yi - yj;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        drho_dt += mj * grad_factor * ((vxi + vxj) * dx + (vyi - vyj) * dy);
-                    }
-                }
-                if near_right && self.lx - xj < h_supp {
-                    let dx = xi - (2.0 * self.lx - xj);
-                    let dy = yi - yj;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        drho_dt += mj * grad_factor * ((vxi + vxj) * dx + (vyi - vyj) * dy);
+            let mut drho_dt = 0.0f64;
+
+            for ny_cell in y_lo..=y_hi {
+                let row_off = grid_nx * ny_cell;
+                let do_bot = near_bot && ny_cell == 0;
+                for nx_cell in x_lo..=x_hi {
+                    let cid = nx_cell + row_off;
+                    for &j in &sorted_idx[starts[cid]..starts[cid + 1]] {
+                        let xj = self.pos[j][0];
+                        let yj = self.pos[j][1];
+                        let vxj = self.vel[j][0];
+                        let vyj = self.vel[j][1];
+                        let mj = self.mass[j];
+                        if i != j {
+                            let dx = xi - xj;
+                            let dy = yi - yj;
+                            let r2 = dx * dx + dy * dy;
+                            if r2 < h2 && r2 > 1e-24 {
+                                let r = r2.sqrt();
+                                let omp = 1.0 - r * inv_h;
+                                let grad_factor = dw_inv_h * (omp * omp * omp);
+                                drho_dt += mj * grad_factor * ((vxi - vxj) * dx + (vyi - vyj) * dy);
+                            }
+                        }
+                        if do_bot && yj < h_supp {
+                            let dx = xi - xj;
+                            let dy = yi + yj;
+                            let r2 = dx * dx + dy * dy;
+                            if r2 < h2 && r2 > 1e-24 {
+                                let r = r2.sqrt();
+                                let omp = 1.0 - r * inv_h;
+                                let grad_factor = dw_inv_h * (omp * omp * omp);
+                                drho_dt += mj * grad_factor * ((vxi - vxj) * dx + (vyi + vyj) * dy);
+                            }
+                        }
+                        if near_left && nx_cell == 0 && xj < h_supp {
+                            let dx = xi + xj;
+                            let dy = yi - yj;
+                            let r2 = dx * dx + dy * dy;
+                            if r2 < h2 && r2 > 1e-24 {
+                                let r = r2.sqrt();
+                                let omp = 1.0 - r * inv_h;
+                                let grad_factor = dw_inv_h * (omp * omp * omp);
+                                drho_dt += mj * grad_factor * ((vxi + vxj) * dx + (vyi - vyj) * dy);
+                            }
+                        }
+                        if near_right && nx_cell + 1 == grid_nx && self.lx - xj < h_supp {
+                            let dx = xi - (2.0 * self.lx - xj);
+                            let dy = yi - yj;
+                            let r2 = dx * dx + dy * dy;
+                            if r2 < h2 && r2 > 1e-24 {
+                                let r = r2.sqrt();
+                                let omp = 1.0 - r * inv_h;
+                                let grad_factor = dw_inv_h * (omp * omp * omp);
+                                drho_dt += mj * grad_factor * ((vxi + vxj) * dx + (vyi - vyj) * dy);
+                            }
+                        }
                     }
                 }
             }
@@ -483,6 +524,8 @@ impl SphSim {
         let mut ws = std::mem::take(&mut self.ws);
         ws.bufs.particles.resize(n, FastParticle::default());
         ws.bufs.particles_sorted.resize(n, FastParticle::default());
+        ws.bufs.cell_coords.resize(n, (0, 0));
+        ws.bufs.cell_coords_sorted.resize(n, (0, 0));
         ws.bufs.cell_counts.resize(num_cells, 0);
         ws.bufs.cell_starts.resize(num_cells + 1, 0);
         ws.bufs.cell_offsets.resize(num_cells, 0);
@@ -494,38 +537,43 @@ impl SphSim {
 
         for i in 0..n {
             let rho = self.rho[i];
+            let inv_rho = 1.0 / rho;
             ws.bufs.particles[i] = FastParticle {
                 x: self.pos[i][0],
                 y: self.pos[i][1],
                 vx: self.vel[i][0],
                 vy: self.vel[i][1],
                 rho,
-                inv_rho: 1.0 / rho,
-                p_over_r2: self.pressure[i] / (rho * rho),
-                cell_x: 0,
-                cell_y: 0,
+                inv_rho,
+                p_over_r2: self.pressure[i] * (inv_rho * inv_rho),
             };
         }
 
         let workers = config.max_workers.min(n).max(1);
         let mut bufs = std::mem::take(&mut ws.bufs);
         let mut rhs_buf = std::mem::take(&mut ws.rhs_buf);
+        let mut verlets = std::mem::take(&mut ws.verlets);
         let skin_h = 1.25 * h_supp;
         let skin2 = skin_h * skin_h;
         let max_disp_limit = 0.12 * h_supp;
 
+        if verlets.len() < workers {
+            let chunk_est = n.div_ceil(workers);
+            verlets.resize_with(workers, || WorkerVerlet::new(chunk_est));
+        }
+
         let res_workers: Result<(SubstepBuffers, Vec<[f64; 3]>), FluidsError> = if workers == 1 {
-            let mut verlet = WorkerVerlet::new(n);
+            let verlet = &mut verlets[0];
             let mut accum_disp = max_disp_limit + 1.0;
             for step_i in 0..substeps {
                 if accum_disp >= max_disp_limit {
                     prepare_step(&mut bufs, &sc);
-                    build_verlet_chunk(&bufs, &sc, 0, n, skin_h, skin2, &mut verlet);
+                    build_verlet_chunk(&bufs, &sc, 0, n, skin_h, skin2, verlet);
                     accum_disp = 0.0;
                 } else {
                     update_pressure_only(&mut bufs.particles, &sc);
                 }
-                compute_chunk_verlet(&bufs.particles, &sc, 0, &verlet, &mut rhs_buf);
+                compute_chunk_verlet(&bufs.particles, &sc, 0, verlet, &mut rhs_buf);
                 let max_v = integrate_range(&mut bufs.particles, &rhs_buf, &sc, sub_dt);
                 if step_i + 1 < substeps {
                     accum_disp += max_v * sub_dt;
@@ -542,66 +590,74 @@ impl SphSim {
                 ranges.push((offset, len));
                 offset += len;
             }
-            // Shared tuple: (bufs, rhs_buf, need_rebuild, accum_disp)
-            let shared = RwLock::new((bufs, rhs_buf, true, 0.0f64));
+            // Shared tuple: (bufs, need_rebuild, accum_disp).
+            // Each worker writes directly into its own disjoint slice of `rhs_buf` with zero copies
+            // and zero write-lock contention.
+            let shared = RwLock::new((bufs, true, 0.0f64));
             let barrier = Barrier::new(workers);
+            let mut rhs_slots: Vec<Mutex<&mut [[f64; 3]]>> = Vec::with_capacity(workers);
+            {
+                let mut rem_rhs = rhs_buf.as_mut_slice();
+                for &(_, len) in &ranges {
+                    let (head, tail) = rem_rhs.split_at_mut(len);
+                    rem_rhs = tail;
+                    rhs_slots.push(Mutex::new(head));
+                }
+            }
 
             let scope_res = std::thread::scope(|scope| {
                 let shared_ref = &shared;
                 let barrier_ref = &barrier;
                 let sc_ref = &sc;
+                let ranges_ref = &ranges;
+                let rhs_slots_ref = &rhs_slots;
                 let mut handles = Vec::with_capacity(workers);
-                for (w_id, (chunk_off, chunk_len)) in ranges.into_iter().enumerate() {
+                for (w_id, (&(chunk_off, chunk_len), verlet)) in
+                    ranges.iter().zip(verlets.iter_mut()).enumerate()
+                {
                     handles.push(scope.spawn(move || {
-                        let mut local_rhs = vec![[0.0f64; 3]; chunk_len];
-                        let mut verlet = WorkerVerlet::new(chunk_len);
                         if w_id == 0 {
                             let mut guard = shared_ref.write().unwrap();
                             prepare_step(&mut guard.0, sc_ref);
-                            guard.2 = true;
-                            guard.3 = 0.0;
+                            guard.1 = true;
+                            guard.2 = 0.0;
                         }
                         barrier_ref.wait();
                         for step_i in 0..substeps {
-                            let rebuilt = {
+                            {
                                 let guard = shared_ref.read().unwrap();
-                                if guard.2 {
+                                if guard.1 {
                                     build_verlet_chunk(
-                                        &guard.0,
-                                        sc_ref,
-                                        chunk_off,
-                                        chunk_len,
-                                        skin_h,
-                                        skin2,
-                                        &mut verlet,
+                                        &guard.0, sc_ref, chunk_off, chunk_len, skin_h, skin2,
+                                        verlet,
                                     );
                                 }
+                                let mut out_guard = rhs_slots_ref[w_id].lock().unwrap();
                                 compute_chunk_verlet(
                                     &guard.0.particles,
                                     sc_ref,
                                     chunk_off,
-                                    &verlet,
-                                    &mut local_rhs,
+                                    verlet,
+                                    &mut out_guard,
                                 );
-                                guard.2
-                            };
-                            let _ = rebuilt;
-                            {
-                                let mut guard = shared_ref.write().unwrap();
-                                guard.1[chunk_off..chunk_off + chunk_len]
-                                    .copy_from_slice(&local_rhs);
                             }
                             barrier_ref.wait();
                             if w_id == 0 {
                                 let mut guard = shared_ref.write().unwrap();
-                                let (ref mut bufs_g, ref rhs_g, ref mut need_rebuild, ref mut accum) =
-                                    *guard;
-                                let max_v = integrate_range(
-                                    &mut bufs_g.particles,
-                                    rhs_g,
-                                    sc_ref,
-                                    sub_dt,
-                                );
+                                let (ref mut bufs_g, ref mut need_rebuild, ref mut accum) = *guard;
+                                let mut max_v = 0.0f64;
+                                for (k, &(off, len)) in ranges_ref.iter().enumerate() {
+                                    let rhs_k = rhs_slots_ref[k].lock().unwrap();
+                                    let v_k = integrate_range(
+                                        &mut bufs_g.particles[off..off + len],
+                                        &rhs_k,
+                                        sc_ref,
+                                        sub_dt,
+                                    );
+                                    if v_k > max_v {
+                                        max_v = v_k;
+                                    }
+                                }
                                 if step_i + 1 < substeps {
                                     *accum += max_v * sub_dt;
                                     if *accum >= max_disp_limit {
@@ -627,14 +683,16 @@ impl SphSim {
                 }
                 Ok(())
             });
+            drop(rhs_slots);
             match scope_res {
                 Ok(()) => {
-                    let (b, r, _, _) = shared.into_inner().unwrap();
-                    Ok((b, r))
+                    let (b, _, _) = shared.into_inner().unwrap();
+                    Ok((b, rhs_buf))
                 }
                 Err(e) => Err(e),
             }
         };
+        ws.verlets = verlets;
         let (out_bufs, out_rhs) = match res_workers {
             Ok(pair) => pair,
             Err(e) => {
@@ -715,14 +773,17 @@ fn prepare_step(b: &mut SubstepBuffers, sc: &StepConstants) {
     b.cell_counts.fill(0);
     let max_cx = (sc.grid_nx - 1) as isize;
     let max_cy = (sc.grid_ny - 1) as isize;
-    for p in &mut b.particles {
+    let inv_rho0 = 1.0 / sc.rho0;
+    for (p, cc) in b.particles.iter_mut().zip(b.cell_coords.iter_mut()) {
         let cx = ((p.x * sc.inv_h).floor() as isize).clamp(0, max_cx) as usize;
         let cy = ((p.y * sc.inv_h).floor() as isize).clamp(0, max_cy) as usize;
-        p.cell_x = cx;
-        p.cell_y = cy;
+        *cc = (cx as u32, cy as u32);
         p.p_over_r2 = if sc.pressure_enabled {
-            let ratio = (p.rho / sc.rho0).max(1.0);
-            (sc.eos_b * (ratio.powi(7) - 1.0)) / (p.rho * p.rho)
+            let ratio = (p.rho * inv_rho0).max(1.0);
+            let r2 = ratio * ratio;
+            let r4 = r2 * r2;
+            let r7 = r4 * r2 * ratio;
+            (sc.eos_b * (r7 - 1.0)) * (p.inv_rho * p.inv_rho)
         } else {
             0.0
         };
@@ -734,13 +795,15 @@ fn prepare_step(b: &mut SubstepBuffers, sc: &StepConstants) {
         b.cell_offsets[c] = b.cell_starts[c];
     }
     for i in 0..sc.n {
-        let p = &b.particles[i];
-        let cid = p.cell_x + sc.grid_nx * p.cell_y;
+        let (cx, cy) = b.cell_coords[i];
+        let cid = cx as usize + sc.grid_nx * cy as usize;
         let dst = b.cell_offsets[cid];
-        b.particles_sorted[dst] = *p;
+        b.particles_sorted[dst] = b.particles[i];
+        b.cell_coords_sorted[dst] = (cx, cy);
         b.cell_offsets[cid] = dst + 1;
     }
     std::mem::swap(&mut b.particles, &mut b.particles_sorted);
+    std::mem::swap(&mut b.cell_coords, &mut b.cell_coords_sorted);
 }
 
 fn update_pressure_only(particles: &mut [FastParticle], sc: &StepConstants) {
@@ -756,6 +819,7 @@ fn update_pressure_only(particles: &mut [FastParticle], sc: &StepConstants) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
 struct WorkerVerlet {
     real_starts: Vec<usize>,
     real_nbs: Vec<u32>,
@@ -788,6 +852,7 @@ fn build_verlet_chunk(
     v: &mut WorkerVerlet,
 ) {
     let particles = &b.particles;
+    let cell_coords = &b.cell_coords;
     let starts = &b.cell_starts;
     let lx = sc.lx;
     v.real_starts.clear();
@@ -805,77 +870,102 @@ fn build_verlet_chunk(
     for local_i in 0..chunk_len {
         let i = offset + local_i;
         let pi = particles[i];
+        let (cx_u32, cy_u32) = cell_coords[i];
+        let cell_x = cx_u32 as usize;
+        let cell_y = cy_u32 as usize;
         let xi = pi.x;
         let yi = pi.y;
-        let x_lo = if (pi.x - (pi.cell_x as f64) * sc.h_supp) < extra_h {
-            pi.cell_x.saturating_sub(2)
+        let x_lo = if (xi - (cell_x as f64) * sc.h_supp) < extra_h {
+            cell_x.saturating_sub(2)
         } else {
-            pi.cell_x.saturating_sub(1)
+            cell_x.saturating_sub(1)
         };
-        let x_hi = if (((pi.cell_x + 1) as f64) * sc.h_supp - pi.x) < extra_h {
-            (pi.cell_x + 2).min(sc.grid_nx - 1)
+        let x_hi = if (((cell_x + 1) as f64) * sc.h_supp - xi) < extra_h {
+            (cell_x + 2).min(sc.grid_nx - 1)
         } else {
-            (pi.cell_x + 1).min(sc.grid_nx - 1)
+            (cell_x + 1).min(sc.grid_nx - 1)
         };
-        let y_lo = if (pi.y - (pi.cell_y as f64) * sc.h_supp) < extra_h {
-            pi.cell_y.saturating_sub(2)
+        let y_lo = if (yi - (cell_y as f64) * sc.h_supp) < extra_h {
+            cell_y.saturating_sub(2)
         } else {
-            pi.cell_y.saturating_sub(1)
+            cell_y.saturating_sub(1)
         };
-        let y_hi = if (((pi.cell_y + 1) as f64) * sc.h_supp - pi.y) < extra_h {
-            (pi.cell_y + 2).min(sc.grid_ny - 1)
+        let y_hi = if (((cell_y + 1) as f64) * sc.h_supp - yi) < extra_h {
+            (cell_y + 2).min(sc.grid_ny - 1)
         } else {
-            (pi.cell_y + 1).min(sc.grid_ny - 1)
+            (cell_y + 1).min(sc.grid_ny - 1)
         };
 
         let near_bot = yi < skin_h;
         let near_left = xi < skin_h;
         let near_right = lx - xi < skin_h;
-        let y_mir_lim = skin_h - yi;
-        let x_mir_lim = skin_h - xi;
-        let xr_mir_lim = skin_h - (lx - xi);
 
-        for ny_cell in y_lo..=y_hi {
-            let row_off = sc.grid_nx * ny_cell;
-            let do_bot = near_bot && ny_cell <= 1;
-            for nx_cell in x_lo..=x_hi {
-                let cid = nx_cell + row_off;
-                let s = starts[cid];
-                let e = starts[cid + 1];
-                for (j_rel, &pj) in particles[s..e].iter().enumerate() {
-                    let j = s + j_rel;
-                    if j != i {
-                        let dx = xi - pj.x;
-                        let dy = yi - pj.y;
-                        if dx * dx + dy * dy < skin2 {
-                            v.real_nbs.push(j as u32);
-                        }
-                    }
-                    if do_bot && pj.y < y_mir_lim {
-                        let dx = xi - pj.x;
-                        let dy = yi + pj.y;
-                        if dx * dx + dy * dy < skin2 {
-                            v.bot_nbs.push(j as u32);
-                        }
-                    }
-                    if near_left && nx_cell <= 1 && pj.x < x_mir_lim {
-                        let dx = xi + pj.x;
-                        let dy = yi - pj.y;
-                        if dx * dx + dy * dy < skin2 {
-                            v.lr_nbs.push((j as u32, 1));
-                        }
-                        if do_bot && pj.y < y_mir_lim {
-                            let dy_c = yi + pj.y;
-                            if dx * dx + dy_c * dy_c < skin2 {
-                                v.lr_nbs.push((j as u32, 2));
+        if !near_bot && !near_left && !near_right {
+            for ny_cell in y_lo..=y_hi {
+                let row_off = sc.grid_nx * ny_cell;
+                for nx_cell in x_lo..=x_hi {
+                    let cid = nx_cell + row_off;
+                    let s = starts[cid];
+                    let e = starts[cid + 1];
+                    for (j_rel, &pj) in particles[s..e].iter().enumerate() {
+                        let j = s + j_rel;
+                        if j != i {
+                            let dx = xi - pj.x;
+                            let dy = yi - pj.y;
+                            if dx * dx + dy * dy < skin2 {
+                                v.real_nbs.push(j as u32);
                             }
                         }
                     }
-                    if near_right && nx_cell + 2 >= sc.grid_nx && lx - pj.x < xr_mir_lim {
-                        let dx = xi - (2.0 * lx - pj.x);
-                        let dy = yi - pj.y;
-                        if dx * dx + dy * dy < skin2 {
-                            v.lr_nbs.push((j as u32, 4));
+                }
+            }
+        } else {
+            let y_mir_lim = skin_h - yi;
+            let x_mir_lim = skin_h - xi;
+            let xr_mir_lim = skin_h - (lx - xi);
+
+            for ny_cell in y_lo..=y_hi {
+                let row_off = sc.grid_nx * ny_cell;
+                let do_bot = near_bot && ny_cell <= 1;
+                for nx_cell in x_lo..=x_hi {
+                    let cid = nx_cell + row_off;
+                    let s = starts[cid];
+                    let e = starts[cid + 1];
+                    for (j_rel, &pj) in particles[s..e].iter().enumerate() {
+                        let j = s + j_rel;
+                        if j != i {
+                            let dx = xi - pj.x;
+                            let dy = yi - pj.y;
+                            if dx * dx + dy * dy < skin2 {
+                                v.real_nbs.push(j as u32);
+                            }
+                        }
+                        if do_bot && pj.y < y_mir_lim {
+                            let dx = xi - pj.x;
+                            let dy = yi + pj.y;
+                            if dx * dx + dy * dy < skin2 {
+                                v.bot_nbs.push(j as u32);
+                            }
+                        }
+                        if near_left && nx_cell <= 1 && pj.x < x_mir_lim {
+                            let dx = xi + pj.x;
+                            let dy = yi - pj.y;
+                            if dx * dx + dy * dy < skin2 {
+                                v.lr_nbs.push((j as u32, 1));
+                            }
+                            if do_bot && pj.y < y_mir_lim {
+                                let dy_c = yi + pj.y;
+                                if dx * dx + dy_c * dy_c < skin2 {
+                                    v.lr_nbs.push((j as u32, 2));
+                                }
+                            }
+                        }
+                        if near_right && nx_cell + 2 >= sc.grid_nx && lx - pj.x < xr_mir_lim {
+                            let dx = xi - (2.0 * lx - pj.x);
+                            let dy = yi - pj.y;
+                            if dx * dx + dy * dy < skin2 {
+                                v.lr_nbs.push((j as u32, 4));
+                            }
                         }
                     }
                 }
@@ -898,10 +988,10 @@ fn compute_chunk_verlet(
     let h_supp = sc.h_supp;
     let h2 = sc.h2;
     let inv_h = sc.inv_h;
-    let dw_inv_h = sc.dw_inv_h;
-    let delta_sph = sc.delta_sph;
+    let mj_dw_inv_h = mj * sc.dw_inv_h;
+    let delta_sph_2 = 2.0 * sc.delta_sph;
     let eps_r2 = sc.eps_r2;
-    let visc_cs = sc.visc_alpha * sc.c_s;
+    let neg_visc_cs_h = -(sc.visc_alpha * sc.c_s * h_supp);
     let lx = sc.lx;
 
     for (local_i, out_slot) in out_chunk.iter_mut().enumerate() {
@@ -927,21 +1017,19 @@ fn compute_chunk_verlet(
             if r2 < h2 && r2 > 1e-24 {
                 let r = r2.sqrt();
                 let omp = 1.0 - r * inv_h;
-                let grad_factor = dw_inv_h * (omp * omp * omp);
+                let mj_gf = mj_dw_inv_h * (omp * omp * omp);
                 let inv_r2 = 1.0 / (r2 + eps_r2);
-                let dvx = vxi - pj.vx;
-                let dvy = vyi - pj.vy;
-                let v_dot_r = dvx * dx + dvy * dy;
+                let v_dot_r = (vxi - pj.vx) * dx + (vyi - pj.vy) * dy;
                 let visc = if v_dot_r < 0.0 {
-                    -visc_cs * (h_supp * v_dot_r) * inv_r2 / (rho_i + pj.rho)
+                    neg_visc_cs_h * v_dot_r * inv_r2 / (rho_i + pj.rho)
                 } else {
                     0.0
                 };
-                let f = -mj * (p_i_r2 + pj.p_over_r2 + visc) * grad_factor;
+                let f = -(p_i_r2 + pj.p_over_r2 + visc) * mj_gf;
                 ax += f * dx;
                 ay += f * dy;
-                let diff = 2.0 * (pj.rho - rho_i) * inv_r2;
-                drho += mj * grad_factor * (v_dot_r - delta_sph * diff * r2 * pj.inv_rho);
+                drho += mj_gf
+                    * (v_dot_r - delta_sph_2 * (pj.rho - rho_i) * inv_r2 * r2 * pj.inv_rho);
             }
         }
 
@@ -955,12 +1043,12 @@ fn compute_chunk_verlet(
             if r2 < h2 && r2 > 1e-24 {
                 let r = r2.sqrt();
                 let omp = 1.0 - r * inv_h;
-                let grad_factor = dw_inv_h * (omp * omp * omp);
+                let mj_gf = mj_dw_inv_h * (omp * omp * omp);
                 let v_dot_r = (vxi - pj.vx) * dx + (vyi + pj.vy) * dy;
-                let f = -mj * (p_i_r2 + pj.p_over_r2) * grad_factor;
+                let f = -(p_i_r2 + pj.p_over_r2) * mj_gf;
                 ax += f * dx;
                 ay += f * dy;
-                drho += mj * grad_factor * v_dot_r;
+                drho += mj_gf * v_dot_r;
             }
         }
 
@@ -968,52 +1056,32 @@ fn compute_chunk_verlet(
         let lre = v.lr_starts[local_i + 1];
         for &(j_u32, kind) in &v.lr_nbs[lrs..lre] {
             let pj = particles[j_u32 as usize];
-            match kind {
+            let (dx, dy, v_dot_r) = match kind {
                 1 => {
                     let dx = xi + pj.x;
                     let dy = yi - pj.y;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        let v_dot_r = (vxi + pj.vx) * dx + (vyi - pj.vy) * dy;
-                        let f = -mj * (p_i_r2 + pj.p_over_r2) * grad_factor;
-                        ax += f * dx;
-                        ay += f * dy;
-                        drho += mj * grad_factor * v_dot_r;
-                    }
+                    (dx, dy, (vxi + pj.vx) * dx + (vyi - pj.vy) * dy)
                 }
                 2 => {
                     let dx = xi + pj.x;
                     let dy = yi + pj.y;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        let v_dot_r = (vxi + pj.vx) * dx + (vyi + pj.vy) * dy;
-                        let f = -mj * (p_i_r2 + pj.p_over_r2) * grad_factor;
-                        ax += f * dx;
-                        ay += f * dy;
-                        drho += mj * grad_factor * v_dot_r;
-                    }
+                    (dx, dy, (vxi + pj.vx) * dx + (vyi + pj.vy) * dy)
                 }
                 _ => {
                     let dx = xi - (2.0 * lx - pj.x);
                     let dy = yi - pj.y;
-                    let r2 = dx * dx + dy * dy;
-                    if r2 < h2 && r2 > 1e-24 {
-                        let r = r2.sqrt();
-                        let omp = 1.0 - r * inv_h;
-                        let grad_factor = dw_inv_h * (omp * omp * omp);
-                        let v_dot_r = (vxi + pj.vx) * dx + (vyi - pj.vy) * dy;
-                        let f = -mj * (p_i_r2 + pj.p_over_r2) * grad_factor;
-                        ax += f * dx;
-                        ay += f * dy;
-                        drho += mj * grad_factor * v_dot_r;
-                    }
+                    (dx, dy, (vxi + pj.vx) * dx + (vyi - pj.vy) * dy)
                 }
+            };
+            let r2 = dx * dx + dy * dy;
+            if r2 < h2 && r2 > 1e-24 {
+                let r = r2.sqrt();
+                let omp = 1.0 - r * inv_h;
+                let mj_gf = mj_dw_inv_h * (omp * omp * omp);
+                let f = -(p_i_r2 + pj.p_over_r2) * mj_gf;
+                ax += f * dx;
+                ay += f * dy;
+                drho += mj_gf * v_dot_r;
             }
         }
 
