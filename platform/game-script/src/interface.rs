@@ -9,7 +9,7 @@ use game_ui::{
 };
 use mlua::{Error, Function, Lua, Table, Value};
 
-use crate::api::{Library, Options, entity_id, fail, kind, plain, show, vec3};
+use crate::api::{EntityRef, Library, Options, fail, kind, plain, show, vec3};
 use crate::host::{EntityId, ScreenOptions, ScreenPlace};
 use crate::shared::Shared;
 use crate::value::ScriptValue;
@@ -181,7 +181,7 @@ fn screen_options(options: &Options, usual: ScreenOptions) -> Result<ScreenOptio
     let layer = options.number("layer", usual.layer as f32)?;
     let on = match options.get::<Value>("on")? {
         None | Some(Value::Nil) => None,
-        Some(Value::UserData(entity)) => Some(entity_id(&entity)?),
+        Some(Value::UserData(_)) => options.get::<EntityRef>("on")?.map(|on| on.0),
         Some(other) => {
             return fail(format_args!(
                 "option `on` must be an entity, not a {}",

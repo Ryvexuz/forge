@@ -368,10 +368,124 @@ impl Fir {
 
     /// Filters `min(input.len(), output.len())` samples from `input` into `output`.
     ///
-    /// Never panics on mismatched or empty slices.
+    /// Never panics on mismatched or empty slices. Produces bit-identical output and
+    /// delay-line state to calling [`Fir::process_sample`] on each sample in order.
     pub fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
-        for (&x, y) in input.iter().zip(output.iter_mut()) {
-            *y = self.process_sample(f64::from(x)) as f32;
+        let len = input.len().min(output.len());
+        let n = self.taps.len();
+        if len == 0 {
+            return;
+        }
+        if n == 0 {
+            output[..len].fill(0.0);
+            return;
+        }
+        if len < 4 || n > MAX_TAPS {
+            for (&x, y) in input[..len].iter().zip(&mut output[..len]) {
+                *y = self.process_sample(f64::from(x)) as f32;
+            }
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
+        if n <= 256 {
+            let mut win = [0.0_f64; 512];
+            self.process_block_with_window(&input[..len], &mut output[..len], &mut win, use_avx2);
+        } else {
+            self.process_block_large(&input[..len], &mut output[..len], use_avx2);
+        }
+    }
+
+    #[inline(never)]
+    fn process_block_large(&mut self, input: &[f32], output: &mut [f32], use_avx2: bool) {
+        let mut win = [0.0_f64; MAX_TAPS + 256];
+        self.process_block_with_window(input, output, &mut win, use_avx2);
+    }
+
+    fn process_block_with_window(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        win: &mut [f64],
+        use_avx2: bool,
+    ) {
+        let n = self.taps.len();
+        let hist_len = n - 1;
+        let max_chunk = (win.len() - hist_len) & !3;
+        debug_assert!(max_chunk >= 4);
+
+        // Linearize existing `n - 1` previous samples into `win[..hist_len]` in chronological
+        // order (oldest first, most recent at `hist_len - 1`).
+        let tail_len = hist_len - self.pos;
+        if tail_len > 0 {
+            win[..tail_len].copy_from_slice(&self.history[self.pos + 1..]);
+        }
+        if self.pos > 0 {
+            win[tail_len..hist_len].copy_from_slice(&self.history[..self.pos]);
+        }
+
+        let mut offset = 0usize;
+        let len = input.len();
+        while offset < len {
+            let chunk = (len - offset).min(max_chunk);
+            for (dst, &x) in win[hist_len..hist_len + chunk]
+                .iter_mut()
+                .zip(&input[offset..offset + chunk])
+            {
+                *dst = if x.is_finite() { f64::from(x) } else { 0.0 };
+            }
+
+            let out_slice = &mut output[offset..offset + chunk];
+            let body = chunk & !3;
+            if body > 0 {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: `use_avx2` verified via `is_x86_feature_detected!("avx2")`, and
+                    // `win.len() >= hist_len + body` with `hist_len == taps.len() - 1`.
+                    unsafe {
+                        fir_convolve_4x_avx2(&self.taps, win, &mut out_slice[..body]);
+                    }
+                } else {
+                    fir_convolve_4x_scalar(&self.taps, win, &mut out_slice[..body]);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = use_avx2;
+                    fir_convolve_4x_scalar(&self.taps, win, &mut out_slice[..body]);
+                }
+            }
+            for (j, dst) in out_slice[body..chunk].iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                let base = hist_len + body + j;
+                for (k, &h) in self.taps.iter().enumerate() {
+                    acc += h * win[base - k];
+                }
+                *dst = acc as f32;
+            }
+
+            // Write back the `chunk.min(n)` most recent new samples into `self.history` so
+            // `self.history` and `self.pos` match `process_sample` bit-for-bit.
+            let write_count = chunk.min(n);
+            let src_start = hist_len + chunk - write_count;
+            let dst_start = (self.pos + chunk - write_count) % n;
+            let first = write_count.min(n - dst_start);
+            self.history[dst_start..dst_start + first]
+                .copy_from_slice(&win[src_start..src_start + first]);
+            let second = write_count - first;
+            if second > 0 {
+                self.history[..second]
+                    .copy_from_slice(&win[src_start + first..src_start + write_count]);
+            }
+            self.pos = (self.pos + chunk) % n;
+
+            offset += chunk;
+            if offset < len && hist_len > 0 {
+                win.copy_within(chunk..chunk + hist_len, 0);
+            }
         }
     }
 
@@ -379,5 +493,115 @@ impl Fir {
     pub fn reset(&mut self) {
         self.history.fill(0.0);
         self.pos = 0;
+    }
+}
+
+/// Evaluates `out.len()` (multiple of 4) FIR outputs 4-at-a-time in exact `k = 0..n` order
+/// using `mul_pd` + `add_pd` (no FMA), guaranteeing bit-for-bit parity with `Fir::process_sample`.
+fn fir_convolve_4x_scalar(taps: &[f64], win: &[f64], out: &mut [f32]) {
+    let hist_len = taps.len() - 1;
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    for (block_idx, dst) in out_chunks.iter_mut().enumerate() {
+        let base = hist_len + block_idx * 4;
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        for (k, &h) in taps.iter().enumerate() {
+            let idx = base - k;
+            a0 += h * win[idx];
+            a1 += h * win[idx + 1];
+            a2 += h * win[idx + 2];
+            a3 += h * win[idx + 3];
+        }
+        *dst = [a0 as f32, a1 as f32, a2 as f32, a3 as f32];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+/// # Safety
+/// Caller must guarantee AVX2 is supported on the current CPU and `win.len() >= taps.len() - 1 + out.len()`.
+unsafe fn fir_convolve_4x_avx2(taps: &[f64], win: &[f64], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let hist_len = taps.len() - 1;
+    let win_ptr = win.as_ptr();
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    for (block_idx, dst) in out_chunks.iter_mut().enumerate() {
+        let base = hist_len + block_idx * 4;
+        let mut acc = _mm256_setzero_pd();
+        for (k, &h) in taps.iter().enumerate() {
+            let hv = _mm256_set1_pd(h);
+            // SAFETY: `base >= hist_len`, `k <= hist_len`, and `base - k + 4 <= win.len()`.
+            let xv = unsafe { _mm256_loadu_pd(win_ptr.add(base - k)) };
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(hv, xv));
+        }
+        let f32s = _mm256_cvtpd_ps(acc);
+        // SAFETY: `dst` points to 4 contiguous `f32` values (`16` bytes, unaligned store).
+        unsafe { _mm_storeu_ps(dst.as_mut_ptr(), f32s) };
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    #[test]
+    fn fir_avx2_and_scalar_match_process_sample_bit_exact() {
+        let taps = design(
+            FirKind::LowPass { cutoff_hz: 6_000.0 },
+            127,
+            48_000.0,
+            Window::Kaiser { beta: 6.0 },
+        )
+        .unwrap();
+        let input: Vec<f32> = (0..1031)
+            .map(|i| {
+                if i == 17 {
+                    f32::NAN
+                } else if i == 503 {
+                    f32::INFINITY
+                } else {
+                    ((i as f32) * 0.071).sin() * 0.8
+                }
+            })
+            .collect();
+
+        let mut ref_fir = Fir::new(taps.clone());
+        let mut ref_out = vec![0.0_f32; input.len()];
+        for (i, &x) in input.iter().enumerate() {
+            ref_out[i] = ref_fir.process_sample(f64::from(x)) as f32;
+        }
+
+        // Test scalar block path explicitly
+        let mut scalar_fir = Fir::new(taps.clone());
+        let mut scalar_out = vec![0.0_f32; input.len()];
+        let mut win = [0.0_f64; 512];
+        scalar_fir.process_block_with_window(
+            &input[..313],
+            &mut scalar_out[..313],
+            &mut win,
+            false,
+        );
+        scalar_fir.process_block_with_window(
+            &input[313..],
+            &mut scalar_out[313..],
+            &mut win,
+            false,
+        );
+        for (i, (&a, &b)) in scalar_out.iter().zip(&ref_out).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "scalar mismatch at {i}");
+        }
+        assert_eq!(scalar_fir, ref_fir);
+
+        // Test default process_block (AVX2 on x86_64 with AVX2)
+        let mut fast_fir = Fir::new(taps);
+        let mut fast_out = vec![0.0_f32; input.len()];
+        fast_fir.process_block(&input[..313], &mut fast_out[..313]);
+        fast_fir.process_block(&input[313..], &mut fast_out[313..]);
+        for (i, (&a, &b)) in fast_out.iter().zip(&ref_out).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "avx2/fast mismatch at {i}");
+        }
+        assert_eq!(fast_fir, ref_fir);
     }
 }

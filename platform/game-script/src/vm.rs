@@ -13,6 +13,7 @@ use mlua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, LuaOptions, StdLib,
 
 use crate::api;
 use crate::host::EntityId;
+use crate::safepoint;
 use crate::shared::Shared;
 
 /// Everything `require` can find, by path.
@@ -122,6 +123,18 @@ fn new_env(lua: &Lua, meta: &Table) -> mlua::Result<Table> {
     Ok(env)
 }
 
+/// `entity` is another one for each that runs the script, so what it stands for cannot be remembered
+/// with the code. Unless the compiler knows, it tries that first at every use.
+///
+/// Native code would round `lerp` once on processors that can multiply and add in one go, and twice
+/// on others. As a plain call it gives the same number everywhere.
+fn compiler() -> Compiler {
+    Compiler::new()
+        .set_optimization_level(1)
+        .set_mutable_globals(["entity"])
+        .set_disabled_builtins(["math.lerp", "vector.lerp"])
+}
+
 /// An interpreter with its limits, that knows nothing of the engine yet.
 pub(crate) fn interpreter(shared: &Rc<Shared>) -> mlua::Result<Lua> {
     let libraries = StdLib::COROUTINE
@@ -135,15 +148,16 @@ pub(crate) fn interpreter(shared: &Rc<Shared>) -> mlua::Result<Lua> {
     let lua = Lua::new_with(libraries, LuaOptions::default())?;
     lua.set_memory_limit(shared.limits.memory_per_script)?;
     // Level 1 keeps every line and function in tracebacks.
-    lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(1));
+    lua.set_compiler(compiler().set_debug_level(1));
     #[cfg(feature = "debugger")]
     if crate::debug::listen(&lua, shared)? {
         // Level 2 also keeps the names of locals. The code is the same, except in files that
         // have breakpoints.
-        lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(2));
+        lua.set_compiler(compiler().set_debug_level(2));
+        // Native code keeps no values where a debugger could see them.
+        lua.enable_jit(false);
     }
-    let watch = shared.clone();
-    lua.set_interrupt(move |lua| watch.safepoint(lua));
+    safepoint::watch(&lua, shared);
 
     let globals = lua.globals();
     // Each file gets a `require` of ours in place of the one that comes with the interpreter.

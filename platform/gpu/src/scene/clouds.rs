@@ -11,7 +11,8 @@ use crate::GpuContext;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
-/// Parts of a picture across and down, one for each frame.
+/// Parts of a picture across and down, one for each frame that has a turn. Half a part takes as long as a whole one, as
+/// long as its longest ray.
 const PARTS: [u32; 2] = [16, 8];
 const ALL_PARTS: u32 = PARTS[0] * PARTS[1];
 /// Texels of the picture of their shade along each side, and how many metres of the ground it shows.
@@ -59,6 +60,22 @@ const NEWS: f32 = 0.8;
 /// Rays for each texel of a picture that stands alone.
 const STILL_RAYS: u32 = 4;
 
+/// Which frames have a turn, when only a part of them has.
+#[derive(Clone, Copy, Debug, Default)]
+struct Turns(f64);
+
+impl Turns {
+    /// Whether the next frame has one. `pace` is the part of them that do, see [`super::governor::Rays::pace`].
+    fn next(&mut self, pace: f64) -> bool {
+        self.0 += pace;
+        let has = self.0 >= 1.0;
+        if has {
+            self.0 -= 1.0;
+        }
+        has
+    }
+}
+
 /// The clouds as one picture shows them, with half as many texels each way. A part of them has new rays in each
 /// frame, and the rest is where the last picture had it (Schneider 2015).
 pub(super) struct Above {
@@ -69,6 +86,7 @@ pub(super) struct Above {
     made: wgpu::Texture,
     fresh: wgpu::Texture,
     turn: u32,
+    turns: Turns,
     /// From where the last one was taken, and how far the clouds had moved by then.
     then: Option<(View, [f32; 2])>,
 }
@@ -94,6 +112,7 @@ impl Above {
             made: make("clouds seen next", Usage::STORAGE_BINDING | Usage::COPY_SRC),
             fresh: make("rays into clouds", Usage::STORAGE_BINDING),
             turn: 0,
+            turns: Turns::default(),
             then: None,
         }
     }
@@ -199,6 +218,7 @@ struct State {
     order: [usize; 3],
     /// How many parts of that are done.
     done: u32,
+    turns: Turns,
     /// Everything has to be made at once.
     whole: bool,
 }
@@ -247,10 +267,13 @@ fn room(
 
 fn works(ctx: &GpuContext, source: &str) -> Works {
     let device = &ctx.device;
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("clouds"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let module = super::pipelines::trusted(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some("clouds"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        },
+    );
     let pipeline = |entry| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
@@ -403,6 +426,7 @@ impl Clouds {
             taken: [now; 3],
             order: [0, 0, 1],
             done: 0,
+            turns: Turns::default(),
             whole: true,
         });
         true
@@ -443,13 +467,14 @@ impl Clouds {
         ]
     }
 
-    /// Makes the next part, or everything after [`Clouds::turn`] has asked for that.
+    /// Makes the next part if it has a turn at this `pace`, or everything after [`Clouds::turn`] has asked for that.
     pub(super) fn make(
         &mut self,
         ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         given: Given,
         whole: bool,
+        pace: f64,
         stamps: Option<Stamps>,
     ) {
         let (Some(works), Some(state)) = (&self.works, &mut self.state) else {
@@ -457,6 +482,9 @@ impl Clouds {
         };
         if state.whole && !whole {
             // It is there already.
+            return;
+        }
+        if !whole && !state.turns.next(pace) {
             return;
         }
         let layer = if whole { 0 } else { state.order[2] };
@@ -530,7 +558,7 @@ impl Clouds {
     }
 
     /// Works out what a view shows of them, as far as the sky is open. How far things are must be known.
-    /// A picture that stands `alone` has all of it at once.
+    /// A picture that stands `alone` has all of it at once, and others have new rays if they have a turn at this `pace`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn look(
         &self,
@@ -540,6 +568,7 @@ impl Clouds {
         above: &mut Above,
         view: &View,
         alone: bool,
+        pace: f64,
         stamps: Stamps,
     ) {
         use wgpu::BindingResource::{Sampler, TextureView};
@@ -559,12 +588,16 @@ impl Clouds {
         let size = above.shown.size();
         let whole = |texture: &wgpu::Texture| texture.create_view(&Default::default());
         let [made, fresh] = [&above.made, &above.fresh].map(whole);
+        let fires = alone || above.turns.next(pace);
         let [block, rounds] = if alone { [1, STILL_RAYS] } else { [BLOCK, 1] };
         for round in 0..rounds {
             let turn = if alone { round } else { above.turn };
             let place = ORDER[(turn % (BLOCK * BLOCK)) as usize];
             let (place, moves) = if alone {
                 ([0; 2], round)
+            } else if !fires {
+                // In no block is there such a texel.
+                ([BLOCK; 2], 0)
             } else {
                 ([place % BLOCK, place / BLOCK], turn / (BLOCK * BLOCK))
             };
@@ -619,7 +652,9 @@ impl Clouds {
                 (12, TextureView(&above.distances)),
             ];
             let size = [size.width, size.height];
-            run(&works.rays, &rays, size.map(|side| side.div_ceil(block)));
+            if fires {
+                run(&works.rays, &rays, size.map(|side| side.div_ceil(block)));
+            }
             let seen = [
                 (0, given.globals.as_entire_binding()),
                 (6, TextureView(&made)),
@@ -634,6 +669,6 @@ impl Clouds {
             let [from, to] = [&above.made, &above.shown].map(|texture| texture.as_image_copy());
             encoder.copy_texture_to_texture(from, to, above.shown.size());
         }
-        above.turn = above.turn.wrapping_add(1);
+        above.turn = above.turn.wrapping_add(u32::from(fires));
     }
 }

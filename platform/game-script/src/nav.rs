@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{AnyUserData, Error, Table, UserDataMethods, UserDataRegistry, Value, Vector};
+use mlua::{Error, FromLua as _, Table, Value, Vector};
 
-use crate::api::{self, EntityRef, Library, Options, fail, vector};
+use crate::api::{self, EntityRef, EntityType, Library, Options, fail, vector};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -190,7 +190,7 @@ fn result<T>(value: Result<T, String>) -> mlua::Result<T> {
     value.map_err(Error::runtime)
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method(
         "walk_to",
@@ -198,7 +198,9 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
             s.need_control("entity:walk_to", this.0)?;
             let target = match target {
                 Value::Vector(v) => WalkTarget::Point(point("walk_to", v)?),
-                Value::UserData(other) => WalkTarget::Entity(api::entity_id(&other)?),
+                other @ Value::UserData(_) => {
+                    WalkTarget::Entity(EntityRef::from_lua(other, lua)?.0)
+                }
                 other => {
                     return fail(format_args!(
                         "walk_to takes a point or an entity, not a {}",
@@ -216,14 +218,13 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     let s = shared.clone();
     r.add_method(
         "follow",
-        move |lua, this, (other, away, opts): (AnyUserData, Option<f64>, Option<Table>)| {
+        move |lua, this, (other, away, opts): (EntityRef, Option<f64>, Option<Table>)| {
             s.need_control("entity:follow", this.0)?;
-            let other = api::entity_id(&other)?;
             let away = away.map_or(Ok(FOLLOW), |v| distance("the distance", v))?;
             let opts = options(opts, &["speed", "size"])?;
             s.charge(lua, QUERY_WORK)?;
             result(navigate(&s, Ok(false), |nav| {
-                nav.follow(this.0, other, away, opts)
+                nav.follow(this.0, other.0, away, opts)
             })?)
         },
     );
@@ -234,8 +235,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
-    use mlua::UserDataFields;
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("walking", move |_, this| {
         navigate(&s, Walking::Idle, |nav| nav.walking(this.0)).map(Walking::as_str)
@@ -331,11 +331,8 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
     )?;
     lib.add(
         "group",
-        |lua, s, (entities, to, opts): (Vec<AnyUserData>, Vector, Option<Table>)| {
-            let ids = entities
-                .iter()
-                .map(api::entity_id)
-                .collect::<mlua::Result<Vec<_>>>()?;
+        |lua, s, (entities, to, opts): (Vec<EntityRef>, Vector, Option<Table>)| {
+            let ids: Vec<_> = entities.into_iter().map(|entity| entity.0).collect();
             for &id in &ids {
                 s.need_control("nav.group", id)?;
             }

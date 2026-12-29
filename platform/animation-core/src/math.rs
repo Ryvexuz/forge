@@ -160,8 +160,51 @@ impl Mat4 {
     }
 
     pub fn from_trs(t: Vec3, r: Quat, s: Vec3) -> Self {
-        let m3 = r.normalized().0.to_mat3() * DMat3::from_diagonal(s);
-        Self::from_dmat4(DMat4::from_mat3_translation(m3, t))
+        // As `DQuat::to_mat3` has it, which would normalize once more.
+        let q = r.normalized();
+        let [x2, y2, z2] = [q.x + q.x, q.y + q.y, q.z + q.z];
+        let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2);
+        let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2);
+        let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2);
+        Self {
+            cols: [
+                [
+                    (1.0 - (yy + zz)) * s.x,
+                    (xy + wz) * s.x,
+                    (xz - wy) * s.x,
+                    0.0,
+                ],
+                [
+                    (xy - wz) * s.y,
+                    (1.0 - (xx + zz)) * s.y,
+                    (yz + wx) * s.y,
+                    0.0,
+                ],
+                [
+                    (xz + wy) * s.z,
+                    (yz - wx) * s.z,
+                    (1.0 - (xx + yy)) * s.z,
+                    0.0,
+                ],
+                [t.x, t.y, t.z, 1.0],
+            ],
+        }
+    }
+
+    /// `self * rhs` for a matrix that only turns, scales and moves: its last row is `0 0 0 1`.
+    #[inline]
+    pub(crate) fn mul_affine(&self, rhs: &Self) -> Self {
+        let [x, y, z, w] = &self.cols;
+        Self {
+            cols: rhs.cols.map(|by| {
+                let mut out = [0.0; 4];
+                for row in 0..3 {
+                    out[row] = x[row] * by[0] + y[row] * by[1] + z[row] * by[2] + w[row] * by[3];
+                }
+                out[3] = by[3];
+                out
+            }),
+        }
     }
 
     #[inline]

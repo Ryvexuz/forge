@@ -95,6 +95,8 @@ const PANELS: [&str; 8] = [
 
 /// Seconds between looks at whether another program changed the level file.
 const LOOK: f64 = 1.0;
+/// Between looks at whether the level is on the disk.
+const SAVING: std::time::Duration = std::time::Duration::from_millis(30);
 
 fn arrangement() -> Layout {
     Layout::row([
@@ -209,6 +211,8 @@ pub struct LevelScreen {
     /// Whether the camera has looked at the level once.
     framed: bool,
     started: bool,
+    /// Whether the level is saved once more when it is on the disk.
+    saves_again: bool,
     /// The place under the mouse, for the line at the bottom.
     under: Option<DVec3>,
     request: Option<Request>,
@@ -484,6 +488,7 @@ impl LevelScreen {
             looked: 0.0,
             framed: false,
             started: false,
+            saves_again: false,
             under: None,
             request: None,
             playing: None,
@@ -1011,6 +1016,7 @@ impl LevelScreen {
         if !std::mem::replace(&mut self.started, true) {
             self.files.rescan(ctx, self.session.root());
         }
+        self.watch_saving(ctx);
         if self.session.update() {
             self.changes += 1;
         }
@@ -1476,6 +1482,7 @@ impl LevelScreen {
     /// Writes files of panels, and the level if only its table changes with that: it says what is in
     /// the files, and the game would refuse others.
     fn store_files(&mut self, paths: &[String]) -> Result<(), String> {
+        self.session.finish_saving();
         let clean = !self.session.editor.is_dirty() && !self.session.changed_outside();
         for path in paths {
             let file = self.beside.get_mut(path);
@@ -1501,6 +1508,7 @@ impl LevelScreen {
 
     /// Replaces what was found, in one script or in all, or takes that back.
     fn replace_in_scripts(&mut self, what: Option<Option<String>>) {
+        self.session.finish_saving();
         let clean = !self.session.editor.is_dirty() && !self.session.changed_outside();
         let mut editors = self.beside.scripts();
         let open = |path: &str| editors.remove(path);
@@ -1521,6 +1529,13 @@ impl LevelScreen {
     }
 
     fn save(&mut self, next: Option<Next>) {
+        if self.session.is_saving() {
+            if next.is_none() {
+                self.saves_again = true;
+                return;
+            }
+            self.session.finish_saving();
+        }
         if self.session.changed_outside() && self.session.path().exists() {
             self.question = Some(Question::Replace(next));
         } else {
@@ -1530,17 +1545,35 @@ impl LevelScreen {
 
     fn write(&mut self, replace: bool, next: Option<Next>) {
         let inputs = [("replace", replace.into())];
-        match self.act("level.save", inputs, Step::default()) {
-            Ok(_) => match next {
-                Some(next) => self.go(next),
-                None => self.toasts.push(ToastKind::Success, "Saved"),
-            },
-            Err(error) => self.complain(&error),
+        // What comes next can only begin when the file is there.
+        self.session.save_beside(next.is_none());
+        let done = self.act("level.save", inputs, Step::default());
+        self.session.save_beside(false);
+        match (done, next) {
+            (Ok(_), Some(next)) => self.go(next),
+            (Ok(_), None) if self.session.is_saving() => self.ctx.request_repaint_after(SAVING),
+            (Ok(_), None) => self.toasts.push(ToastKind::Success, "Saved"),
+            (Err(error), _) => self.complain(&error),
+        }
+    }
+
+    /// Tells what became of the level that was saved beside the window.
+    fn watch_saving(&mut self, ctx: &Context) {
+        match self.session.take_saved() {
+            Some(Ok(())) => self.toasts.push(ToastKind::Success, "Saved"),
+            Some(Err(error)) => self.complain(&error),
+            None => {}
+        }
+        if self.session.is_saving() {
+            ctx.request_repaint_after(SAVING);
+        } else if std::mem::take(&mut self.saves_again) {
+            self.save(None);
         }
     }
 
     /// Do something that forgets the level, after asking about changes.
     fn next(&mut self, next: Next) {
+        self.session.finish_saving();
         let leaves = matches!(next, Next::Leave(_));
         let files = leaves && self.beside.unsaved().next().is_some();
         if self.session.editor.is_dirty() || files {
@@ -1552,6 +1585,7 @@ impl LevelScreen {
 
     fn go(&mut self, next: Next) {
         self.stop();
+        self.session.finish_saving();
         match next {
             Next::Leave(request) => self.request = Some(request),
             Next::Reload => {

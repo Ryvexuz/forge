@@ -3,18 +3,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_int;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use foundation::rng::Rng;
-use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState};
+use mlua::state::{GcIncParams, GcMode};
+use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState, ffi};
 
 use crate::fault::FaultKind;
 use crate::host::{EntityId, GameHost, ScriptBinding};
 use crate::interface::Screens;
 use crate::net::{Allowance, Call, NetDeclaration, PlayerId, Side};
 use crate::runtime::Event;
+use crate::thread_time::thread_time;
 use crate::value::{MAX_ITEMS, ScriptValue};
 
 /// Due times are compared in microseconds, so that sums of many small steps still hit whole seconds
@@ -42,8 +45,9 @@ pub struct ScriptLimits {
     /// or the use of an entity's field is about one unit, expensive game calls are more. Counted,
     /// not timed, so a script that goes too far stops at the same place on every computer.
     pub work_per_step: u32,
-    /// Last resort against calls that spend long inside a single unit. It is measured on the
-    /// clock, so it must be far above anything a healthy script needs.
+    /// Last resort against calls that spend long inside a single unit. It is measured in time, so it
+    /// must be far above anything a healthy script needs. Time in which the thread of the game stood
+    /// still does not count.
     pub max_call_time: Duration,
     /// Values that leave the interpreter in one piece, such as an event or the inputs of a command,
     /// with those in tables inside of it.
@@ -208,7 +212,13 @@ pub(crate) struct Shared {
     pub tick: Cell<u64>,
     /// Work the running entity has done in this step.
     pub work: Cell<u32>,
+    /// The most room that any interpreter had between its blocks when somebody looked.
+    gaps: Cell<usize>,
+    /// Bytes in use from which every unit of work looks for the exact use of memory.
+    near: Cell<usize>,
     call_started: Cell<Instant>,
+    /// For how long the thread had run at some time before the call.
+    ran_before: Cell<Duration>,
     /// Set when a limit was hit. Survives a `pcall` in the script that swallows the error.
     pub stop: RefCell<Option<(FaultKind, Error)>>,
     pub rng: RefCell<Rng>,
@@ -260,7 +270,10 @@ impl Shared {
             time: Cell::new(0.0),
             tick: Cell::new(0),
             work: Cell::new(0),
+            gaps: Cell::new(0),
+            near: Cell::new(limits.memory_per_script / 2),
             call_started: Cell::new(Instant::now()),
+            ran_before: Cell::new(Duration::ZERO),
             stop: RefCell::new(None),
             rng: RefCell::new(Rng::from_seed(0)),
             timers: RefCell::new(Timers::default()),
@@ -304,6 +317,7 @@ impl Shared {
                 pointer,
             )
         };
+        self.start_running();
         let _take_back = TakeBack(&self.host);
         self.host.set(Some(pointer));
         run()
@@ -405,6 +419,29 @@ impl Shared {
         self.call_started.get().elapsed()
     }
 
+    /// Calls from here on are not to blame for what this thread did before.
+    fn start_running(&self) {
+        self.ran_before.set(thread_time().unwrap_or_default());
+    }
+
+    /// Whether the call has been running for longer than it may. While the thread stands still, for
+    /// example because the computer sleeps, the clock goes on, so that alone says nothing.
+    fn is_stalled(&self) -> bool {
+        let limit = self.limits.max_call_time;
+        if self.call_time() <= limit {
+            return false;
+        }
+        // What other calls did since `start_running` counts as well. Asking before each call would
+        // take longer than most calls.
+        let ran = thread_time().map(|time| time.saturating_sub(self.ran_before.get()));
+        let Some(ran) = ran.filter(|ran| *ran <= limit) else {
+            return true;
+        };
+        let now = Instant::now();
+        self.call_started.set(now.checked_sub(ran).unwrap_or(now));
+        false
+    }
+
     /// The interpreter calls this at every function call and loop pass.
     pub fn safepoint(&self, lua: &Lua) -> mlua::Result<VmState> {
         self.charge(lua, 1)?;
@@ -412,18 +449,45 @@ impl Shared {
         // leave a tenth free, so that full collections stay rare.
         let limit = self.limits.memory_per_script;
         let soft = limit - limit / 4;
-        if lua.used_memory() > soft {
+        let used = lua.used_memory();
+        // SAFETY: The count of bytes can be read at any time.
+        let bytes = lua.exec_raw_lua(|raw| unsafe { ffi::lua_totalbytes(raw.state(), -1) });
+        let gaps = self.gaps.get().max(used.saturating_sub(bytes));
+        self.gaps.set(gaps);
+        // With some room for gaps that grow until somebody looks again.
+        let near = soft.saturating_sub(gaps + limit / 16);
+        self.near.set(near.max(limit / 2));
+        if used > soft {
             lua.gc_collect()?;
-            if lua.used_memory() > soft - soft / 10 {
+            let kept = lua.used_memory();
+            if kept > soft - soft / 10 {
                 return Err(self.stop(lua, FaultKind::Memory));
             }
+            // By itself the interpreter lets garbage grow until twice as much is in use as it needs.
+            // If that is more than there may be, everything would be collected here at once again
+            // and again. With this it is done in small parts before.
+            let goal = (soft - soft / 8) * 100 / kept.max(1);
+            let goal = goal.clamp(110, 200) as c_int;
+            lua.gc_set_mode(GcMode::Incremental(GcIncParams::default().goal(goal)));
         }
-        if self.work.get().is_multiple_of(CLOCK_INTERVAL)
-            && self.call_time() > self.limits.max_call_time
-        {
+        if self.work.get().is_multiple_of(CLOCK_INTERVAL) && self.is_stalled() {
             return Err(self.stop(lua, FaultKind::Stalled));
         }
         Ok(VmState::Continue)
+    }
+
+    /// Whether so many units can be counted without anything else that [`Self::safepoint`] does.
+    /// `bytes` is what the interpreter uses, without the room between its blocks.
+    pub fn is_free(&self, units: u32, bytes: usize) -> bool {
+        let work = self.work.get();
+        let Some(after) = work.checked_add(units) else {
+            return false;
+        };
+        // The clock, whoever wants to rest, and the exact use of memory have their turn at round
+        // numbers. Memory also has it at once when the use is anywhere near the limit.
+        after <= self.limits.work_per_step
+            && after / CLOCK_INTERVAL == work / CLOCK_INTERVAL
+            && bytes < self.near.get()
     }
 
     /// Counts work and stops the script once it has done too much.
@@ -443,6 +507,7 @@ impl Shared {
             }
             // It has just shown that it is not stuck.
             self.call_started.set(Instant::now());
+            self.start_running();
         }
         if work > self.limits.work_per_step {
             return Err(self.stop(lua, FaultKind::Budget));
@@ -569,5 +634,42 @@ impl Shared {
             },
         );
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The computer may sleep within a call, or something may stop the program for a while.
+    #[test]
+    fn only_time_in_which_the_thread_runs_counts() -> mlua::Result<()> {
+        let limit = Duration::from_millis(200);
+        let shared = Rc::new(Shared::new(ScriptLimits {
+            work_per_step: u32::MAX,
+            max_call_time: limit,
+            ..ScriptLimits::default()
+        }));
+        let lua = crate::vm::interpreter(&shared)?;
+        let sleep = lua.create_function(move |_, ()| {
+            std::thread::sleep(limit + limit / 2);
+            Ok(())
+        })?;
+        lua.globals().set("sleep", sleep)?;
+        let call = |source: &str| {
+            shared.start_running();
+            shared.enter(1, &Rc::from("test"), Phase::Step, 0);
+            let begin = Instant::now();
+            let failed = shared.verdict(lua.load(source).exec());
+            (failed.map(|(kind, _)| kind), begin.elapsed())
+        };
+        let (failed, took) = call("for i = 1, 3 do sleep() for j = 1, 200 do end end");
+        assert_eq!(failed, None);
+        assert!(took > limit * 4);
+        // Whoever slept is still stopped for running too long.
+        let (failed, took) = call("sleep() while true do end");
+        assert_eq!(failed, Some(Some(FaultKind::Stalled)));
+        assert!(took > limit * 2, "{took:?}");
+        Ok(())
     }
 }

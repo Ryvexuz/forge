@@ -18,7 +18,9 @@ impl fmt::Display for AutoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonFiniteValue => write!(f, "non-finite automation value"),
-            Self::UnsortedOrDuplicateSample => write!(f, "automation sample points must strictly increase"),
+            Self::UnsortedOrDuplicateSample => {
+                write!(f, "automation sample points must strictly increase")
+            }
         }
     }
 }
@@ -34,7 +36,14 @@ pub struct AutomationLane {
 impl AutomationLane {
     #[must_use]
     pub fn new(default_value: f64) -> Self {
-        Self { default_value, points: Vec::new() }
+        Self {
+            default_value,
+            points: Vec::new(),
+        }
+    }
+
+    pub(crate) fn points(&self) -> &[AutoPoint] {
+        &self.points
     }
 
     pub fn add_point(&mut self, sample: u64, value: f64) -> Result<(), AutoError> {

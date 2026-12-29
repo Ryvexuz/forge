@@ -123,7 +123,14 @@ pub struct Greenery {
     crew: Crew,
     /// Nothing has been shown of it yet.
     begins: bool,
+    /// From where the eye looked when all was there. As long as it stays about there and nothing changes, there is
+    /// nothing to do.
+    settled: Option<[f64; 2]>,
 }
+
+/// Metres that the eye may go before somebody looks again what has come into reach. Plants at the end of their reach
+/// are still too small to be seen.
+const STEP: f64 = 0.5;
 
 /// The number of pixels from which on a model with so many triangles is worth it.
 fn worth(pixels: f32, triangles: u32) -> f32 {
@@ -361,12 +368,14 @@ impl Greenery {
     /// For a new renderer.
     pub fn forget(&mut self) {
         self.soil = None;
+        self.settled = None;
         self.kinds.clear();
     }
 
     /// Grows what this ground has from now on. What is there stays in the picture until something
     /// else has grown in its place.
     pub fn set(&mut self, terrain: Option<&Terrain>, renderer: &mut SceneRenderer) {
+        self.settled = None;
         let grows = terrain.filter(|terrain| !terrain.plants.is_empty());
         let soil = grows.and_then(|terrain| Soil::new(terrain, None));
         let (Some(terrain), Some(soil)) = (grows, soil) else {
@@ -427,6 +436,7 @@ impl Greenery {
         if Arc::ptr_eq(old.cleared(), cleared) {
             return;
         }
+        self.settled = None;
         let soil = old.with(cleared.clone());
         let changes = old.changes(&soil);
         for kind in &mut self.kinds {
@@ -480,6 +490,10 @@ impl Greenery {
         }
         let half = soil.size() * 0.5;
         let eye = [f64::from(eye.x), f64::from(eye.z)];
+        let stays = |at: [f64; 2]| (at[0] - eye[0]).hypot(at[1] - eye[1]) < STEP;
+        if !goes_on && self.settled.is_some_and(stays) {
+            return false;
+        }
         let mut busy = 0;
         // What is missing, by how much of the way to where the kind ends lies between.
         let mut missing: Vec<(f64, usize, Cell)> = Vec::new();
@@ -549,6 +563,7 @@ impl Greenery {
                 kind.patches = patches;
             }
         }
+        self.settled = (!goes_on).then_some(eye);
         goes_on
     }
 

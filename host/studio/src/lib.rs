@@ -229,9 +229,13 @@ impl Studio {
     }
 
     fn save_settings(&mut self) {
-        if let Err(problem) = self.store.save(&self.settings) {
-            self.toasts.push(ToastKind::Warning, problem);
-        }
+        let (ctx, wake) = (self.ctx.clone(), Arc::clone(&self.wake));
+        self.store.keep(&self.settings, move || {
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
+            wake();
+        });
     }
 
     /// The window has this size in points now.
@@ -271,6 +275,9 @@ impl Studio {
         }
         self.follow_level();
         self.follow_breakpoints();
+        if let Some(problem) = self.store.problem() {
+            self.toasts.push(ToastKind::Warning, problem);
+        }
         self.toasts.show(&ctx);
         self.name_window(&ctx);
         if self.files.waiting() {

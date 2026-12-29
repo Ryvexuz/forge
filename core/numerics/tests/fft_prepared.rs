@@ -1,5 +1,5 @@
 use numerics::NumericsError;
-use numerics::fft::{Complex, PreparedFft, fft_std, ifft_std};
+use numerics::fft::{Complex, FftComplex, FftPlan, PreparedFft, fft_std, ifft_std};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::f64::consts::TAU;
@@ -151,6 +151,25 @@ fn prepared_pairs_allocate_nothing_after_setup() {
             plan.inverse_in_place(black_box(&mut buf)).unwrap();
         }
         assert_eq!(ALLOCATIONS.get() - before, 0, "length {n}");
+        assert_close(&buf, &input);
+    }
+}
+
+#[test]
+fn fft_plan_with_scratch_allocates_nothing() {
+    for n in [37usize, 64, 1024] {
+        let plan = FftPlan::new(n).unwrap();
+        let mut scratch = vec![FftComplex::new(0.0, 0.0); plan.scratch_len()];
+        let input = samples(n);
+        let mut buf = black_box(input.clone());
+        let before = ALLOCATIONS.get();
+        for _ in 0..50 {
+            plan.forward_in_place_with_scratch(black_box(&mut buf), &mut scratch)
+                .unwrap();
+            plan.inverse_in_place_with_scratch(black_box(&mut buf), &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(ALLOCATIONS.get() - before, 0, "FftPlan length {n}");
         assert_close(&buf, &input);
     }
 }

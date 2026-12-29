@@ -33,6 +33,7 @@ mod parts;
 mod paths;
 mod picture;
 mod prefabs;
+mod roll;
 mod shapes;
 mod structure;
 mod terrain;
@@ -45,7 +46,9 @@ pub use marks::{Icon, IconMark, LineMark, MarkOptions, Marks, Role};
 pub use navigation::{NavKind, NavShape, WALKER_SIZE, new_link, new_volume};
 pub use paint::ShapeRule;
 pub use paths::NewPath;
+pub use roll::{Has, Listed, Roll};
 pub use shapes::{Limb, ModelShape, ModelShapes};
+pub(crate) use shapes::{Near, Reach};
 pub use terrain::{Brush, Falloff, Tool};
 pub use viewport::{
     BrushStroke, Button, Deed, Drawing, Eye, Keys, PathMark, PathMarkKind, Shapes, Viewport,
@@ -457,6 +460,8 @@ pub struct LevelEditor {
     /// The step before the oldest one kept.
     base: u64,
     saved: Option<u64>,
+    /// The step that is on its way to the disk.
+    saving: Option<u64>,
     drag: Option<Vec<Dragged>>,
     /// What the drag is for things that a cutscene leads.
     gesture: u64,
@@ -466,11 +471,25 @@ pub struct LevelEditor {
     moment: u64,
     ground_shown: Mutex<paths::ShownGround>,
     basins_shown: Mutex<water::ShownBasins>,
+    rolled: Mutex<Option<Arc<Roll>>>,
     laid: Arc<ShownPaths>,
     figures: BTreeMap<String, Arc<Joints>>,
     act: Act,
     act_changes: u64,
     hands: acting::Hands,
+    /// Counts changes of what the level does not say itself: files and what is laid along paths.
+    around: u64,
+    /// How often something was asked or done without a cutscene, or with another one.
+    asides: u64,
+}
+
+/// Everything that decides what the level looks like, apart from the selection, as numbers. What was
+/// made of a level stays right for as long as this is the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    moment: u64,
+    act: u64,
+    around: u64,
 }
 
 impl LevelEditor {
@@ -485,6 +504,7 @@ impl LevelEditor {
             next_step: 1,
             base: 0,
             saved: Some(0),
+            saving: None,
             drag: None,
             gesture: 0,
             stroke: None,
@@ -492,11 +512,14 @@ impl LevelEditor {
             moment: 0,
             ground_shown: Mutex::default(),
             basins_shown: Mutex::default(),
+            rolled: Mutex::default(),
             laid: Arc::default(),
             figures: BTreeMap::new(),
             act: Act::default(),
             act_changes: 0,
             hands: acting::Hands::default(),
+            around: 0,
+            asides: 0,
         })
     }
 
@@ -514,6 +537,16 @@ impl LevelEditor {
     /// As [`Self::revision`], but every step of a drag or a stroke counts, too.
     pub fn moment(&self) -> u64 {
         self.moment
+    }
+
+    /// Another one whenever anything shows another way: the level, what a cutscene does to it, or
+    /// the files that it is made of, as far as [`Self::set_figures`] and others said so.
+    pub fn state(&self) -> State {
+        State {
+            moment: self.moment,
+            act: self.act_changes,
+            around: self.around,
+        }
     }
 
     // --- Selection ---------------------------------------------------------
@@ -626,7 +659,14 @@ impl LevelEditor {
         kind: ComponentKind,
         get: impl Fn(&Components) -> Option<&T>,
     ) -> Option<&T> {
-        let (components, change) = match self.entity(id).map(|e| &e.content) {
+        let (components, change) = self.made_of(id)?;
+        let kept = change.is_none_or(|change| !change.remove.contains(&kind));
+        (change.and_then(|change| get(&change.set))).or_else(|| get(components).filter(|_| kept))
+    }
+
+    /// The parts of an object, and what its copy changes about them.
+    fn made_of(&self, id: u64) -> Option<(&Components, Option<&Override>)> {
+        Some(match self.entity(id).map(|e| &e.content) {
             Some(Content::Own(components)) => (components.as_ref(), None),
             Some(Content::Instance(instance)) => {
                 let nodes = &self.level.prefabs.get(&instance.prefab)?.nodes;
@@ -637,9 +677,7 @@ impl LevelEditor {
                 let (_, _, part, change) = self.part(id)?;
                 (&part.components, change)
             }
-        };
-        let kept = change.is_none_or(|change| !change.remove.contains(&kind));
-        (change.and_then(|change| get(&change.set))).or_else(|| get(components).filter(|_| kept))
+        })
     }
 
     /// Placement relative to the parent.
@@ -926,8 +964,10 @@ impl LevelEditor {
             selection: before,
             token,
         };
-        let joins =
-            |last: &mut Step| token.is_some() && last.token == token && self.saved != Some(last.id);
+        let kept = [self.saved, self.saving];
+        let joins = |last: &mut Step| {
+            token.is_some() && last.token == token && !kept.contains(&Some(last.id))
+        };
         if let Some(last) = self.undo.pop_if(joins) {
             step.parts.merge(last.parts);
             step.selection = last.selection;
@@ -1143,6 +1183,7 @@ impl LevelEditor {
     /// they need now. This is no step: the files stay as they are when a step
     /// is taken back.
     pub(crate) fn refresh_assets(&mut self, assets: BTreeMap<String, Asset>) {
+        self.around += 1;
         for (name, asset) in assets {
             let known = self
                 .level
@@ -1217,6 +1258,19 @@ impl LevelEditor {
             return;
         }
         self.saved = Some(self.current_step());
+    }
+
+    /// The step that the level now has last, for [`Self::end_saving`]. Later edits do not join it.
+    pub(crate) fn begin_saving(&mut self) -> u64 {
+        let step = self.current_step();
+        self.saving = Some(step);
+        step
+    }
+
+    /// The level as it was after that step is saved, or none.
+    pub(crate) fn end_saving(&mut self, saved: Option<u64>) {
+        self.saving = None;
+        self.saved = saved.or(self.saved);
     }
 }
 

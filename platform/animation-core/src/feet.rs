@@ -116,12 +116,11 @@ impl Feet {
         above: Mat4,
         pose: &Pose,
     ) -> Result<Vec<(Vec3, f64)>, AnimError> {
-        let world = skeleton.compute_world_transforms(pose)?;
         let spot = |leg: &Leg| {
-            let at = above.transform_point(world[leg.foot].translation());
-            (at, leg.reach)
+            let at = skeleton.world_transform(pose, leg.foot)?.translation();
+            Ok((above.transform_point(at), leg.reach))
         };
-        Ok(self.legs.iter().map(spot).collect())
+        self.legs.iter().map(spot).collect()
     }
 
     /// Changes a pose for the ground under each foot, in the order of [`Self::spots`].
@@ -171,20 +170,22 @@ pub(crate) fn stand(
     (hips_joint, sinks): (usize, f64),
     legs: &[Stand],
 ) -> Result<(), AnimError> {
-    let world = skeleton.compute_world_transforms(pose)?;
-    let world: Vec<Mat4> = world.into_iter().map(|at| above.mul_mat(at)).collect();
-    let sink = Vec3::new(0.0, -sinks, 0.0);
-    let over = match skeleton.joints[hips_joint].parent {
-        Some(parent) => world[parent],
-        None => above,
+    // Nothing else of the skeleton has a say.
+    let joints = legs.iter().flat_map(|stand| stand.leg).chain([hips_joint]);
+    let world = skeleton.world_transforms_down_to(pose, joints)?;
+    let world = |joint: usize| {
+        let known = world.iter().find(|(known, _)| *known == joint);
+        known.map_or(above, |(_, at)| above.mul_mat(*at))
     };
-    let hips = world[hips_joint].translation() + sink;
+    let sink = Vec3::new(0.0, -sinks, 0.0);
+    let over = skeleton.joints[hips_joint].parent.map_or(above, world);
+    let hips = world(hips_joint).translation() + sink;
     pose.locals[hips_joint].translation = over.inverse()?.transform_point(hips);
     for Stand { leg, by, tilt } in legs {
         let [hip_joint, knee_joint, foot_joint] = *leg;
-        let at = |joint: usize| world[joint].translation() + sink;
-        let turn = |joint: usize| world[joint].to_rotation_quat();
-        let (hip, knee, foot) = (at(hip_joint), at(knee_joint), at(foot_joint));
+        let old = leg.map(world);
+        let [hip, knee, foot] = old.map(|at| at.translation() + sink);
+        let [hip_old, knee_old, foot_old] = old.map(Mat4::to_rotation_quat);
         let target = foot + *by - sink;
         let Some((new_knee, new_foot)) = bend(hip, knee, foot, target, Vec3::Z) else {
             continue;
@@ -192,13 +193,13 @@ pub(crate) fn stand(
         let upper = Quat::from_rotation_arc(knee - hip, new_knee - hip);
         let carried = upper.rotate_vec3(foot - knee);
         let lower = Quat::from_rotation_arc(carried, new_foot - new_knee);
-        let hip_turn = (upper * turn(hip_joint)).normalized();
-        let knee_turn = (lower * upper * turn(knee_joint)).normalized();
-        let foot_turn = (*tilt * turn(foot_joint)).normalized();
+        let hip_turn = (upper * hip_old).normalized();
+        let knee_turn = (lower * upper * knee_old).normalized();
+        let foot_turn = (*tilt * foot_old).normalized();
         // No part of a leg is above the hips, so what the hip hangs on has not turned.
         let over = skeleton.joints[hip_joint]
             .parent
-            .map_or(Quat::IDENTITY, turn);
+            .map_or(Quat::IDENTITY, |joint| world(joint).to_rotation_quat());
         pose.locals[hip_joint].rotation = (over.conjugate() * hip_turn).normalized();
         pose.locals[knee_joint].rotation = (hip_turn.conjugate() * knee_turn).normalized();
         pose.locals[foot_joint].rotation = (knee_turn.conjugate() * foot_turn).normalized();

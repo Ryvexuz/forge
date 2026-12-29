@@ -10,7 +10,7 @@ use foundation::rng::{Rng, SplitMix64};
 use foundation::vec::Vec3;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
 
-use crate::api::{entity, entity_or_nil, from_lua, kind, set_material, to_lua, vector};
+use crate::api::{entity, entity_or_nil, from_lua, kind, set_material, to_lua, touch, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
 use crate::interface::Handler;
@@ -105,6 +105,17 @@ impl Hooks {
         let index = HOOKS.iter().position(|hook| *hook == name)?;
         self.0[index].as_ref()
     }
+
+    /// Writes down that `id` has these hooks, or no longer.
+    fn note(&self, id: EntityId, having: &mut [BTreeSet<EntityId>; HOOKS.len()], has: bool) {
+        for (hook, all) in self.0.iter().zip(having) {
+            match (hook, has) {
+                (Some(_), true) => all.insert(id),
+                (Some(_), false) => all.remove(&id),
+                (None, _) => continue,
+            };
+        }
+    }
 }
 
 /// What a script file left behind once it ran for one entity.
@@ -122,12 +133,14 @@ struct Loaded {
 /// The new version of a script during a hot reload, before it replaces the old one.
 struct Staged {
     script: Rc<str>,
-    vm: ScriptVm,
+    vm: Rc<ScriptVm>,
     entities: Vec<(EntityId, Loaded)>,
 }
 
 struct Instance {
     script: Rc<str>,
+    /// Its interpreter, once the script has been loaded.
+    vm: Option<Rc<ScriptVm>>,
     params: BTreeMap<String, ScriptValue>,
     hooks: Hooks,
     /// Its global variables.
@@ -143,7 +156,8 @@ struct Instance {
     rng: Rng,
     /// Separate, so that the number of frames drawn does not change what fixed steps draw.
     frame_rng: Rng,
-    work: u32,
+    /// What it has done in the round, see [`ScriptRuntime::round`].
+    work: (u64, u32),
     /// Only this computer has the entity, so nothing that decides the game runs for it.
     local: bool,
 }
@@ -176,9 +190,14 @@ pub struct ScriptRuntime {
     shared: Rc<Shared>,
     sources: Sources,
     /// Interpreters of scripts in use. A script that does not compile keeps its fault.
-    vms: BTreeMap<Rc<str>, Result<ScriptVm, Box<Fault>>>,
+    vms: BTreeMap<Rc<str>, Result<Rc<ScriptVm>, Box<Fault>>>,
     declared: BTreeMap<Rc<str>, BTreeMap<String, ScriptValue>>,
     instances: BTreeMap<EntityId, Instance>,
+    /// Who has which hook, in the order of [`HOOKS`]. Most scripts wait for something to happen, and
+    /// a step does not even look at them.
+    having: [BTreeSet<EntityId>; HOOKS.len()],
+    /// Counts up whenever everybody may do a full share of work again.
+    round: u64,
     /// Entities whose script has not been loaded yet.
     waiting: BTreeSet<EntityId>,
     faults: Vec<Fault>,
@@ -206,6 +225,8 @@ impl ScriptRuntime {
             vms: BTreeMap::new(),
             declared: BTreeMap::new(),
             instances: BTreeMap::new(),
+            having: Default::default(),
+            round: 0,
             waiting: BTreeSet::new(),
             faults: Vec::new(),
             runaways: BTreeMap::new(),
@@ -239,6 +260,7 @@ impl ScriptRuntime {
     pub fn restart(&mut self, seed: u64) {
         let limits = self.shared.limits;
         self.instances.clear();
+        self.having = Default::default();
         self.waiting.clear();
         self.vms.clear();
         self.runaways.clear();
@@ -355,7 +377,7 @@ impl ScriptRuntime {
                     .screens
                     .borrow_mut()
                     .leave(&BTreeSet::from([id]));
-                self.install(id, loaded);
+                self.install(id, &vm, loaded);
                 reloaded.insert(id);
             }
             // Those that failed before their first `start` get another complete try.
@@ -387,6 +409,7 @@ impl ScriptRuntime {
             entity,
             Instance {
                 script: Rc::from(binding.script),
+                vm: None,
                 params: binding.params,
                 hooks: Hooks::default(),
                 env: None,
@@ -397,7 +420,7 @@ impl ScriptRuntime {
                 stopped: false,
                 rng: Rng::from_seed(streams.next_u64()),
                 frame_rng: Rng::from_seed(streams.next_u64()),
-                work: 0,
+                work: (0, 0),
                 local: false,
             },
         );
@@ -413,7 +436,7 @@ impl ScriptRuntime {
                 out.insert(*id, kept);
             }
             self.waiting.remove(id);
-            if self.instances.remove(id).is_some() {
+            if self.remove_instance(*id) {
                 had.insert(*id);
             }
         }
@@ -450,9 +473,18 @@ impl ScriptRuntime {
     /// Takes the script of an entity away without running `on_destroy`.
     pub fn detach(&mut self, entity: EntityId) {
         self.waiting.remove(&entity);
-        if self.instances.remove(&entity).is_some() {
+        if self.remove_instance(entity) {
             self.forget_all(&BTreeSet::from([entity]));
         }
+    }
+
+    /// Returns whether the entity had a script.
+    fn remove_instance(&mut self, id: EntityId) -> bool {
+        let Some(instance) = self.instances.remove(&id) else {
+            return false;
+        };
+        instance.hooks.note(id, &mut self.having, false);
+        true
     }
 
     /// Drops what the interpreters share about entities.
@@ -521,7 +553,7 @@ impl ScriptRuntime {
         let mut rng = Rng::from_seed(streams.next_u64());
         shared.lend(host, || {
             if let Some(instance) = self.instances.get_mut(&entity) {
-                instance.work = 0;
+                instance.work = (self.round, 0);
                 std::mem::swap(&mut instance.frame_rng, &mut rng);
             }
             self.call_hook(entity, Phase::Control, "control", |_| Ok(dt));
@@ -545,8 +577,7 @@ impl ScriptRuntime {
 
     /// The entities that have `control`, in ascending order.
     pub fn steered(&self) -> Vec<EntityId> {
-        let ids = self.instances.keys().copied();
-        ids.filter(|id| self.has_control(*id)).collect()
+        self.ids_with("control")
     }
 
     /// Runs one step on a computer that only shows what a server decides, `time` seconds after the
@@ -573,7 +604,7 @@ impl ScriptRuntime {
             self.use_screens();
             self.deliver_events(events);
             self.run_timers(age);
-            for id in self.ids() {
+            for id in self.ids_with("fixed_update") {
                 self.call_hook(id, Phase::Step, "fixed_update", |_| Ok(dt));
             }
             self.adopt_spawned();
@@ -647,12 +678,11 @@ impl ScriptRuntime {
     /// Calls `on_quit` of every script that has it. Returns whether any does, because then it is up
     /// to the scripts whether the program ends.
     pub fn asked_to_quit(&mut self, host: &mut dyn GameHost) -> bool {
-        let has = |i: &Instance| i.started && !i.stopped && i.hooks.get("on_quit").is_some();
+        let started = |id: &EntityId| self.instances.get(id).is_some_and(|i| i.started);
         let ids: Vec<EntityId> = self
-            .instances
-            .iter()
-            .filter(|(_, i)| has(i))
-            .map(|(id, _)| *id)
+            .ids_with("on_quit")
+            .into_iter()
+            .filter(started)
             .collect();
         let shared = self.shared.clone();
         shared.lend(host, || {
@@ -675,7 +705,7 @@ impl ScriptRuntime {
         let shared = self.shared.clone();
         shared.lend(host, || {
             self.renew_work();
-            for id in self.ids() {
+            for id in self.ids_with("frame_update") {
                 self.call_hook(id, Phase::Frame, "frame_update", |_| Ok((dt, real)));
             }
             shared.close_screens();
@@ -841,7 +871,7 @@ impl ScriptRuntime {
             } else {
                 "on_player_left"
             };
-            for id in self.ids() {
+            for id in self.ids_with(hook) {
                 self.call_hook(id, Phase::Step, hook, |_| Ok(player));
             }
         }
@@ -853,7 +883,7 @@ impl ScriptRuntime {
         self.use_screens();
         self.deliver_events(events);
         self.run_timers(age);
-        for id in self.ids() {
+        for id in self.ids_with("fixed_update") {
             self.call_hook(id, Phase::Step, "fixed_update", |_| Ok(dt));
         }
         self.adopt_spawned();
@@ -929,12 +959,12 @@ impl ScriptRuntime {
             let Some(instance) = self.instances.get_mut(&call.entity) else {
                 continue;
             };
-            let own = std::mem::replace(&mut instance.work, used);
+            let own = std::mem::replace(&mut instance.work, (self.round, used));
             self.shared.caller.set(Some((player, call.late)));
             let ran = self.run(call.entity, Phase::Step, "call", run);
             self.shared.caller.set(None);
             if let Some(instance) = self.instances.get_mut(&call.entity) {
-                self.call_work.insert(player, instance.work);
+                self.call_work.insert(player, instance.work.1);
                 instance.work = own;
             }
             if let Ran::Failed(fault) = ran {
@@ -964,13 +994,15 @@ impl ScriptRuntime {
     fn renew_work(&mut self) {
         self.runaways.clear();
         self.call_work.clear();
-        for instance in self.instances.values_mut() {
-            instance.work = 0;
-        }
+        self.round += 1;
     }
 
-    fn ids(&self) -> Vec<EntityId> {
-        self.instances.keys().copied().collect()
+    /// The entities whose script runs and has the hook `name`, in ascending order.
+    fn ids_with(&self, name: &str) -> Vec<EntityId> {
+        let index = HOOKS.iter().position(|hook| *hook == name);
+        index.map_or_else(Vec::new, |index| {
+            self.having[index].iter().copied().collect()
+        })
     }
 
     /// Takes over the scripts of entities that `world.spawn` created.
@@ -1028,21 +1060,16 @@ impl ScriptRuntime {
             }
             self.vms.insert(script.clone(), vm);
         }
-        // Taken out for the moment, because loading needs the rest of `self`.
-        let Some((script, vm)) = self.vms.remove_entry(&script) else {
+        let Some(Ok(vm)) = self.vms.get(&script).cloned() else {
+            // Reported once above, not again for every entity.
+            self.stop(id, None);
             return;
         };
         let instance = self.instances.get(&id);
         let kept = instance.filter(|i| i.returns).and_then(|i| i.kept.clone());
-        let loaded = match &vm {
-            Ok(vm) => self.load_body(vm, id, kept).map_err(Some),
-            // Reported once above, not again for every entity.
-            Err(_) => Err(None),
-        };
-        self.vms.insert(script, vm);
-        match loaded {
-            Ok(loaded) => self.install(id, loaded),
-            Err(fault) => self.stop(id, fault),
+        match self.load_body(&vm, id, kept) {
+            Ok(loaded) => self.install(id, &vm, loaded),
+            Err(fault) => self.stop(id, Some(fault)),
         }
     }
 
@@ -1125,10 +1152,7 @@ impl ScriptRuntime {
                     } => {
                         let shared = self.shared.clone();
                         self.call_hook(me, Phase::Step, "on_collision", |lua| {
-                            let hit = lua.create_table_with_capacity(0, 4)?;
-                            hit.raw_set("point", vector(point))?;
-                            hit.raw_set("normal", vector(normal * side))?;
-                            hit.raw_set("impulse", impulse)?;
+                            let hit = touch(lua, point, normal * side, impulse)?;
                             set_material(lua, &shared, &hit, point, other)?;
                             Ok((entity(lua, other)?, hit))
                         });
@@ -1163,7 +1187,10 @@ impl ScriptRuntime {
     }
 
     fn deliver_events(&mut self, events: Vec<(Option<EntityId>, Event)>) {
-        let everyone = self.ids();
+        let everyone = match events.iter().any(|(target, _)| target.is_none()) {
+            true => self.ids_with("on_event"),
+            false => Vec::new(),
+        };
         for (target, event) in events {
             if let Some(id) = target.filter(|id| !self.instances.contains_key(id)) {
                 let _ = self.shared.host(|host| host.keep_event(id, &event));
@@ -1276,7 +1303,7 @@ impl ScriptRuntime {
             }
             let _ = self.shared.host(|host| host.destroy(root));
             for id in &all {
-                self.instances.remove(id);
+                self.remove_instance(*id);
                 self.waiting.remove(id);
             }
             self.forget_all(&all.into_iter().collect());
@@ -1307,6 +1334,13 @@ impl ScriptRuntime {
         hook: &'static str,
         args: impl FnOnce(&Lua) -> mlua::Result<A>,
     ) -> bool {
+        if let Some(instance) = self.instances.get(&id)
+            && !instance.stopped
+            && instance.hooks.get(hook).is_none()
+        {
+            let runs = phase != Phase::Step || self.shared.side.get().server || instance.local;
+            return runs && !self.waiting.contains(&id);
+        }
         self.call(id, phase, hook, |hooks, lua| match hooks.get(hook) {
             Some(function) => invoke(lua, function, args(lua)?),
             None => Ok(()),
@@ -1322,12 +1356,6 @@ impl ScriptRuntime {
         hook: &'static str,
         run: impl FnOnce(&Hooks, &Lua) -> mlua::Result<()>,
     ) -> bool {
-        let phase = match phase {
-            Phase::Step if !self.lives(id) => return false,
-            // Things that only this computer has decide about themselves and nothing else.
-            Phase::Step => self.usual_phase(id),
-            _ => phase,
-        };
         match self.run(id, phase, hook, run) {
             Ran::Skipped => false,
             Ran::Fine => true,
@@ -1351,7 +1379,13 @@ impl ScriptRuntime {
         let Some(instance) = self.instances.get_mut(&id).filter(|i| !i.stopped) else {
             return Ran::Skipped;
         };
-        let Some(Ok(vm)) = self.vms.get(&instance.script) else {
+        let phase = match phase {
+            // Things that only this computer has decide about themselves and nothing else.
+            Phase::Step if instance.local => Phase::Client,
+            Phase::Step if !self.shared.side.get().server => return Ran::Skipped,
+            _ => phase,
+        };
+        let Some(vm) = &instance.vm else {
             return Ran::Skipped;
         };
         let rng = match phase {
@@ -1359,11 +1393,15 @@ impl ScriptRuntime {
             Phase::Load | Phase::Step => &mut instance.rng,
         };
         let shared = &self.shared;
-        shared.enter(id, &instance.script, phase, instance.work);
+        let work = match instance.work {
+            (round, work) if round == self.round => work,
+            _ => 0,
+        };
+        shared.enter(id, &instance.script, phase, work);
         std::mem::swap(&mut *shared.rng.borrow_mut(), rng);
         let result = run(&instance.hooks, &vm.lua);
         std::mem::swap(&mut *shared.rng.borrow_mut(), rng);
-        instance.work = shared.work.get();
+        instance.work = (self.round, shared.work.get());
         if let Some(costs) = &mut self.costs {
             let cost = costs.entry((instance.script.clone(), hook)).or_default();
             cost.0 += 1;
@@ -1393,7 +1431,8 @@ impl ScriptRuntime {
         let script = instance.script.clone();
         instance.stopped = true;
         instance.kept = kept;
-        instance.hooks = Hooks::default();
+        std::mem::take(&mut instance.hooks).note(id, &mut self.having, false);
+        instance.vm = None;
         instance.env = None;
         instance.persisted = None;
         (self.shared.timers.borrow_mut()).remove_entities(&BTreeSet::from([id]));
@@ -1493,14 +1532,14 @@ impl ScriptRuntime {
     }
 
     fn running_vms(&self) -> impl Iterator<Item = &ScriptVm> {
-        self.vms.values().filter_map(|vm| vm.as_ref().ok())
+        self.vms.values().filter_map(|vm| vm.as_deref().ok())
     }
 
-    fn new_vm(&self, script: &Rc<str>) -> Result<ScriptVm, Box<Fault>> {
+    fn new_vm(&self, script: &Rc<str>) -> Result<Rc<ScriptVm>, Box<Fault>> {
         self.shared.enter(0, script, Phase::Load, 0);
         let result = ScriptVm::new(script, &self.sources, &self.shared);
         let stopped = self.shared.stop.take();
-        result.map_err(|error| {
+        result.map(Rc::new).map_err(|error| {
             let (kind, error) = match stopped {
                 Some((kind, error)) => (Some(kind), error),
                 None => (None, error),
@@ -1571,11 +1610,14 @@ impl ScriptRuntime {
         })
     }
 
-    fn install(&mut self, id: EntityId, loaded: Loaded) {
+    fn install(&mut self, id: EntityId, vm: &Rc<ScriptVm>, loaded: Loaded) {
         let Some(instance) = self.instances.get_mut(&id) else {
             return;
         };
+        instance.hooks.note(id, &mut self.having, false);
+        loaded.hooks.note(id, &mut self.having, true);
         instance.hooks = loaded.hooks;
+        instance.vm = Some(vm.clone());
         instance.env = loaded.env;
         instance.persisted = loaded.persisted;
         instance.kept = None;

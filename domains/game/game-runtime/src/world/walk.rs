@@ -283,6 +283,8 @@ pub(super) struct Walk {
     crowd: Option<Crowd>,
     walkers: BTreeMap<EntityId, Walker>,
     things: BTreeMap<EntityId, Thing>,
+    /// Those of `things` that can stand in the way: whatever is not static.
+    loose: BTreeSet<EntityId>,
     /// Kinematic things that moved and have not rested long enough.
     settling: BTreeSet<EntityId>,
     flooded: water::Flooded,
@@ -775,6 +777,9 @@ impl World {
                     link: has_link,
                     volume: has_volume,
                 };
+                if (thing.collider.as_ref()).is_some_and(|collider| collider.body != Body::Static) {
+                    self.walk.loose.insert(id);
+                }
                 self.walk.things.insert(id, thing);
             }
             if let Some(geometry) = geometry {
@@ -806,6 +811,7 @@ impl World {
             }
             crowd.remove_obstacle(id);
         }
+        self.walk.loose.remove(&id);
         let Some(thing) = self.walk.things.remove(&id) else {
             return;
         };
@@ -1259,8 +1265,9 @@ impl World {
         let Some(crowd) = &mut self.walk.crowd else {
             return;
         };
-        for (&id, thing) in &self.walk.things {
-            let Some(collider) = thing.collider.as_ref().filter(|_| thing.in_the_way()) else {
+        for &id in &self.walk.loose {
+            let thing = self.walk.things.get(&id).filter(|thing| thing.in_the_way());
+            let Some(collider) = thing.and_then(|thing| thing.collider.as_ref()) else {
                 continue;
             };
             let Some(entity) = self.entities.get(id) else {

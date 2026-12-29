@@ -132,14 +132,12 @@ pub struct RichHit {
     pub kind: RichHitKind,
 }
 
-#[inline]
-#[must_use]
-pub fn intersect_compact_triangle(
+#[inline(always)]
+fn intersect_compact_triangle_t(
     tri: &CompactTriangle,
-    tri_idx: u32,
     ray: &Ray,
     t_max: f64,
-) -> Option<RichHit> {
+) -> Option<(f64, f64, f64)> {
     let v0 = Vec3::new(f64::from(tri.v[0][0]), f64::from(tri.v[0][1]), f64::from(tri.v[0][2]));
     let v1 = Vec3::new(f64::from(tri.v[1][0]), f64::from(tri.v[1][1]), f64::from(tri.v[1][2]));
     let v2 = Vec3::new(f64::from(tri.v[2][0]), f64::from(tri.v[2][1]), f64::from(tri.v[2][2]));
@@ -167,6 +165,23 @@ pub fn intersect_compact_triangle(
     if t < ray.t_min || t > t_max || !t.is_finite() {
         return None;
     }
+    Some((t, u, v))
+}
+
+#[inline]
+fn finalize_compact_triangle_hit(
+    tri: &CompactTriangle,
+    tri_idx: u32,
+    ray: &Ray,
+    t: f64,
+    u: f64,
+    v: f64,
+) -> Option<RichHit> {
+    let v0 = Vec3::new(f64::from(tri.v[0][0]), f64::from(tri.v[0][1]), f64::from(tri.v[0][2]));
+    let v1 = Vec3::new(f64::from(tri.v[1][0]), f64::from(tri.v[1][1]), f64::from(tri.v[1][2]));
+    let v2 = Vec3::new(f64::from(tri.v[2][0]), f64::from(tri.v[2][1]), f64::from(tri.v[2][2]));
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
 
     let u_c = u.clamp(0.0, 1.0);
     let v_c = v.clamp(0.0, 1.0 - u_c);
@@ -228,6 +243,18 @@ pub fn intersect_compact_triangle(
         front_face,
         kind: RichHitKind::Triangle { tri_idx },
     })
+}
+
+#[inline]
+#[must_use]
+pub fn intersect_compact_triangle(
+    tri: &CompactTriangle,
+    tri_idx: u32,
+    ray: &Ray,
+    t_max: f64,
+) -> Option<RichHit> {
+    let (t, u, v) = intersect_compact_triangle_t(tri, ray, t_max)?;
+    finalize_compact_triangle_hit(tri, tri_idx, ray, t, u, v)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -299,9 +326,34 @@ impl Aabb32 {
         }
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub fn hit_finite(&self, origin: Vec3, inv_dir: Vec3, t_min: f64, t_max: f64) -> Option<f64> {
+        const EPS: f64 = 1e-6;
+        let tx0 = (f64::from(self.min[0]) - EPS - origin.x) * inv_dir.x;
+        let tx1 = (f64::from(self.max[0]) + EPS - origin.x) * inv_dir.x;
+        let t0 = t_min.max(tx0.min(tx1));
+        let t1 = t_max.min(tx0.max(tx1));
+
+        let ty0 = (f64::from(self.min[1]) - EPS - origin.y) * inv_dir.y;
+        let ty1 = (f64::from(self.max[1]) + EPS - origin.y) * inv_dir.y;
+        let t0 = t0.max(ty0.min(ty1));
+        let t1 = t1.min(ty0.max(ty1));
+
+        let tz0 = (f64::from(self.min[2]) - EPS - origin.z) * inv_dir.z;
+        let tz1 = (f64::from(self.max[2]) + EPS - origin.z) * inv_dir.z;
+        let t0 = t0.max(tz0.min(tz1));
+        let t1 = t1.min(tz0.max(tz1));
+
+        (t1 >= t0).then_some(t0)
+    }
+
     #[inline]
     #[must_use]
     pub fn hit(&self, origin: Vec3, inv_dir: Vec3, mut t_min: f64, mut t_max: f64) -> Option<f64> {
+        if inv_dir.x.is_finite() && inv_dir.y.is_finite() && inv_dir.z.is_finite() {
+            return self.hit_finite(origin, inv_dir, t_min, t_max);
+        }
         let eps = 1e-6;
         for axis in 0..3 {
             let o = origin.get(axis);
@@ -698,75 +750,227 @@ impl StudioBvh {
         self.intersect_filtered(ray, Some(sss_group_id), None)
     }
 
+    /// Returns `true` as soon as any triangle intersects `ray` within `[ray.t_min, ray.t_max]`.
+    /// Intended for shadow rays on scenes with no hair, no alpha cutouts, and no transmissive materials.
+    #[must_use]
+    pub fn any_hit_opaque(&self, ray: &Ray) -> bool {
+        let inv_dir = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
+        let all_finite = inv_dir.x.is_finite() && inv_dir.y.is_finite() && inv_dir.z.is_finite();
+        let hit_box = |b: &Aabb32| -> Option<f64> {
+            if all_finite {
+                b.hit_finite(ray.origin, inv_dir, ray.t_min, ray.t_max)
+            } else {
+                b.hit(ray.origin, inv_dir, ray.t_min, ray.t_max)
+            }
+        };
+
+        if hit_box(&self.nodes[0].bounds).is_none() {
+            return false;
+        }
+
+        let mut stack = [0_u32; 64];
+        let mut sp = 0_usize;
+        let mut cur = 0_usize;
+
+        loop {
+            let node = &self.nodes[cur];
+            if node.count > 0 {
+                let start = node.right_or_start as usize;
+                let end = start + (node.count as usize);
+                for &tagged in &self.prim_indices[start..end] {
+                    if (tagged & HAIR_TAG) == 0
+                        && intersect_compact_triangle_t(
+                            &self.triangles[tagged as usize],
+                            ray,
+                            ray.t_max,
+                        )
+                        .is_some()
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let left = cur + 1;
+                let right = node.right_or_start as usize;
+                let tl = hit_box(&self.nodes[left].bounds);
+                let tr = hit_box(&self.nodes[right].bounds);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) => {
+                        if dl <= dr {
+                            if sp < stack.len() {
+                                stack[sp] = right as u32;
+                                sp += 1;
+                            }
+                            cur = left;
+                            continue;
+                        }
+                        if sp < stack.len() {
+                            stack[sp] = left as u32;
+                            sp += 1;
+                        }
+                        cur = right;
+                        continue;
+                    }
+                    (Some(_), None) => {
+                        cur = left;
+                        continue;
+                    }
+                    (None, Some(_)) => {
+                        cur = right;
+                        continue;
+                    }
+                    (None, None) => {}
+                }
+            }
+
+            if sp == 0 {
+                return false;
+            }
+            sp -= 1;
+            cur = stack[sp] as usize;
+        }
+    }
+
     fn intersect_filtered(
         &self,
         ray: &Ray,
         sss_group_filter: Option<u32>,
         exclude_hair_seg: Option<u32>,
     ) -> Option<RichHit> {
+        enum BestHit {
+            None,
+            Tri {
+                t: f64,
+                u: f64,
+                v: f64,
+                tri_idx: u32,
+            },
+            Hair(RichHit),
+        }
+
+        #[inline(always)]
+        fn better(cand_t: f64, cand_key: u32, best: &BestHit) -> bool {
+            let (prev_t, prev_key) = match best {
+                BestHit::None => return true,
+                BestHit::Tri { t, tri_idx, .. } => (*t, *tri_idx),
+                BestHit::Hair(h) => {
+                    let pk = match h.kind {
+                        RichHitKind::Triangle { tri_idx } => tri_idx,
+                        RichHitKind::Hair { seg_idx, .. } => HAIR_TAG | seg_idx,
+                    };
+                    (h.t, pk)
+                }
+            };
+            cand_t < prev_t - 1e-9 || ((cand_t - prev_t).abs() <= 1e-9 && cand_key < prev_key)
+        }
+
         let inv_dir = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
-        let mut best: Option<RichHit> = None;
-        let mut t_max = ray.t_max;
-        let mut stack = [0_u32; 64];
-        let mut sp = 0_usize;
-
-        self.nodes[0].bounds.hit(ray.origin, inv_dir, ray.t_min, t_max)?;
-        stack[sp] = 0;
-        sp += 1;
-
-        while sp > 0 {
-            sp -= 1;
-            let idx = stack[sp] as usize;
-            let node = &self.nodes[idx];
-            if node.bounds.hit(ray.origin, inv_dir, ray.t_min, t_max).is_none() {
-                continue;
+        let all_finite = inv_dir.x.is_finite() && inv_dir.y.is_finite() && inv_dir.z.is_finite();
+        let hit_box = |b: &Aabb32, t_max: f64| -> Option<f64> {
+            if all_finite {
+                b.hit_finite(ray.origin, inv_dir, ray.t_min, t_max)
+            } else {
+                b.hit(ray.origin, inv_dir, ray.t_min, t_max)
             }
+        };
+
+        let mut t_max = ray.t_max;
+        hit_box(&self.nodes[0].bounds, t_max)?;
+
+        let mut best = BestHit::None;
+        let mut stack = [(0_u32, 0.0_f64); 64];
+        let mut sp = 0_usize;
+        let mut cur = 0_usize;
+
+        loop {
+            let node = &self.nodes[cur];
             if node.count > 0 {
                 let start = node.right_or_start as usize;
                 let end = start + (node.count as usize);
                 for &tagged in &self.prim_indices[start..end] {
-                    if let Some(hit) = self.intersect_tagged(tagged, ray, t_max, sss_group_filter, exclude_hair_seg)
-                        && Self::tie_break_better(&hit, best.as_ref())
+                    if (tagged & HAIR_TAG) == 0 {
+                        let tri_idx = tagged;
+                        let tri = &self.triangles[tri_idx as usize];
+                        if let Some(gid) = sss_group_filter
+                            && tri.sss_group_id != gid
+                        {
+                            continue;
+                        }
+                        if let Some((t, u, v)) = intersect_compact_triangle_t(tri, ray, t_max)
+                            && better(t, tri_idx, &best)
+                        {
+                            t_max = t + 1e-9;
+                            best = BestHit::Tri { t, u, v, tri_idx };
+                        }
+                    } else if let Some(hit) = self.intersect_tagged(
+                        tagged,
+                        ray,
+                        t_max,
+                        sss_group_filter,
+                        exclude_hair_seg,
+                    ) && better(hit.t, tagged, &best)
                     {
                         t_max = hit.t + 1e-9;
-                        best = Some(hit);
+                        best = BestHit::Hair(hit);
                     }
                 }
             } else {
-                let left = idx + 1;
+                let left = cur + 1;
                 let right = node.right_or_start as usize;
-                let tl = self.nodes[left].bounds.hit(ray.origin, inv_dir, ray.t_min, t_max);
-                let tr = self.nodes[right].bounds.hit(ray.origin, inv_dir, ray.t_min, t_max);
+                let tl = hit_box(&self.nodes[left].bounds, t_max);
+                let tr = hit_box(&self.nodes[right].bounds, t_max);
                 match (tl, tr) {
                     (Some(dl), Some(dr)) => {
-                        if sp + 2 <= stack.len() {
-                            if dl <= dr {
-                                stack[sp] = right as u32;
-                                stack[sp + 1] = left as u32;
-                            } else {
-                                stack[sp] = left as u32;
-                                stack[sp + 1] = right as u32;
+                        if dl <= dr {
+                            if sp < stack.len() {
+                                stack[sp] = (right as u32, dr);
+                                sp += 1;
                             }
-                            sp += 2;
+                            cur = left;
+                            continue;
                         }
+                        if sp < stack.len() {
+                            stack[sp] = (left as u32, dl);
+                            sp += 1;
+                        }
+                        cur = right;
+                        continue;
                     }
                     (Some(_), None) => {
-                        if sp < stack.len() {
-                            stack[sp] = left as u32;
-                            sp += 1;
-                        }
+                        cur = left;
+                        continue;
                     }
                     (None, Some(_)) => {
-                        if sp < stack.len() {
-                            stack[sp] = right as u32;
-                            sp += 1;
-                        }
+                        cur = right;
+                        continue;
                     }
                     (None, None) => {}
                 }
             }
+
+            loop {
+                if sp == 0 {
+                    return match best {
+                        BestHit::None => None,
+                        BestHit::Tri { t, u, v, tri_idx } => finalize_compact_triangle_hit(
+                            &self.triangles[tri_idx as usize],
+                            tri_idx,
+                            ray,
+                            t,
+                            u,
+                            v,
+                        ),
+                        BestHit::Hair(h) => Some(h),
+                    };
+                }
+                sp -= 1;
+                let (next_idx, next_t) = stack[sp];
+                if next_t <= t_max {
+                    cur = next_idx as usize;
+                    break;
+                }
+            }
         }
-        best
     }
 
     /// Exhaustive brute-force linear scan oracle over all primitives for BVH parity verification.

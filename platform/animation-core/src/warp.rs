@@ -71,7 +71,7 @@ impl Warp {
         let mut arrives = Vec3::ZERO;
         if let Some(joint) = joint {
             let mut pose = vec![Transform::IDENTITY; skeleton.joints.len()];
-            bound.sample(to, &mut pose);
+            bound.sample(to, None, &mut pose);
             let mut at = Some(joint);
             while let Some(joint) = at {
                 let Transform {

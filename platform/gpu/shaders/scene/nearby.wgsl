@@ -21,7 +21,6 @@
 struct Past {
     before: mat4x4<f32>,            // from places as seen from the eye to where they were in the picture
     turn: u32,                      // counts frames
-    every: u32,                     // 1 when each pixel has to be found, else 2
     names: array<vec4<u32>, 16>,    // for each name of a lamp the one it has now, or 0, in 8 bits each
 };
 @group(1) @binding(8) var old_light: texture_2d<f32>;
@@ -33,6 +32,22 @@ struct Past {
 // The same as `openness`, but without what the light of the probes knows as well. In y how much that says is open.
 @group(1) @binding(14) var shade_out: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var old_shade: texture_2d<f32>;
+
+// The pixels that found nothing to keep. They have to be found, which takes many times as long: a few among those that
+// keep theirs would hold up all that are on their way with them.
+struct Late {
+    count: atomic<u32>,
+    pixels: array<u32>,
+};
+// What the card needs to know to go through the list.
+struct Order {
+    groups: atomic<u32>,
+    y: u32,
+    z: u32,
+    pad: u32,
+};
+@group(2) @binding(0) var<storage, read_write> late: Late;
+@group(2) @binding(1) var<storage, read_write> order: Order;
 
 const FURTHEST: f32 = 60000.0;
 
@@ -80,16 +95,15 @@ fn shown(light: Light) -> f32 {
 // What of the light of a round lamp arrives. On a surface that faces away from it that makes no difference, but what
 // is next to it in the picture may face the lamp and be too narrow to have a pixel here. So it is that of a place in the
 // air right in front of it.
-fn arrives(light: Light, pos: vec3<f32>, face: vec3<f32>) -> f32 {
+fn arrives(light: Light, pos: vec3<f32>, face: vec3<f32>, turn: f32) -> f32 {
     let way = light.position.xyz - pos;
     let far = length(way);
     if (far >= light.position.w) {
         return 1.0;
     }
-    if (dot(face, way) > 0.05 * far) {
-        return lamplight(light, pos, face, 0.0, 1.0);
-    }
-    return lamplight(light, pos + face * 0.04, way / far, 0.0, 1.0);
+    // Asked for once, as pixels next to each other go both ways.
+    let faces = dot(face, way) > 0.05 * far;
+    return lamplight(light, select(pos + face * 0.04, pos, faces), select(way / far, face, faces), turn, 1.0);
 }
 
 // A lamp that gives less than the first share of what else arrives is not worth its shadow, and from the second on it
@@ -119,6 +133,8 @@ fn from_glows(pixel: vec2<i32>, pos: vec3<f32>, face: vec3<f32>, known: f32) -> 
     let names = pack4x8unorm(vec4<f32>(at.lamp - first + 1) / 255.0);
     let shares = pack4x8unorm(led(at));
     var opens = 0u;
+    // Pictures that add up look in other places each time.
+    let turn = select(0.0, turn_at(vec2<f32>(pixel)), adds_up);
     for (var k = 0u; k < 4u; k = k + 1u) {
         let name = extractBits(names, 8u * k, 8u);
         if (name == 0u) {
@@ -134,7 +150,7 @@ fn from_glows(pixel: vec2<i32>, pos: vec3<f32>, face: vec3<f32>, known: f32) -> 
         if (counts <= 0.0) {
             continue;
         }
-        let arrived = counts * arrives(lights[i], pos, face);
+        let arrived = counts * arrives(lights[i], pos, face, turn);
         let slant = max(dot(face, ray.matte), 0.0);
         let share = f32(extractBits(shares, 8u * k, 8u)) / 255.0;
         total = total + bright * arrived * slant;
@@ -178,27 +194,39 @@ fn beyond(p: vec4<f32>) -> bool {
     return dot(gap, gap) > last * last;
 }
 
-// All pixels, or the half of them whose turn it is: like the black fields of a chessboard, and the white ones in the
-// next frame.
+// All pixels.
 @compute @workgroup_size(8, 8)
 fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
+    find(vec2<i32>(id.xy), vec2<i32>(textureDimensions(distances)) - 1);
+}
+
+// The half of them whose turn it is: like the black fields of a chessboard, and the white ones in the next frame. The
+// one next to each keeps what the frame before has found for the same surface. Both go together, as writing every other
+// pixel of a picture takes about as long as writing all.
+@compute @workgroup_size(8, 8)
+fn cs_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let limit = vec2<i32>(textureDimensions(distances)) - 1;
-    let pixel = vec2<i32>(id.xy);
-    if (past.every == 1u) {
-        find(pixel, limit);
-    } else {
-        find(vec2<i32>(pixel.x * 2 + ((pixel.y + i32(past.turn)) & 1), pixel.y), limit);
+    let odd = i32((id.y + past.turn) & 1u);
+    let pair = vec2<i32>(i32(id.x) * 2, i32(id.y));
+    find(pair + vec2<i32>(odd, 0), limit);
+    let pixel = pair + vec2<i32>(1 - odd, 0);
+    if (any(pixel > limit) || kept(pixel, limit)) {
+        return;
+    }
+    let i = atomicAdd(&late.count, 1u);
+    late.pixels[i] = u32(pixel.x) | (u32(pixel.y) << 16u);
+    if (i % 64u == 0u) {
+        atomicAdd(&order.groups, 1u);
     }
 }
 
-// The other half. They keep what the frame before has found for the same surface.
-@compute @workgroup_size(8, 8)
-fn cs_again(@builtin(global_invocation_id) id: vec3<u32>) {
-    let limit = vec2<i32>(textureDimensions(distances)) - 1;
-    let pixel = vec2<i32>(vec2<i32>(id.xy).x * 2 + ((i32(id.y) + i32(past.turn) + 1) & 1), i32(id.y));
-    if (any(pixel > limit) || !kept(pixel, limit)) {
-        find(pixel, limit);
+@compute @workgroup_size(64)
+fn cs_late(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= atomicLoad(&late.count)) {
+        return;
     }
+    let pixel = late.pixels[id.x];
+    find(vec2<i32>(vec2<u32>(pixel & 0xffffu, pixel >> 16u)), vec2<i32>(textureDimensions(distances)) - 1);
 }
 
 // Takes what is known of a place from the last frame, if that has found it. What it had taken from the one before

@@ -10,6 +10,7 @@ use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
 use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task};
 use super::plants::Stand;
+use super::quick::Quick;
 use super::renderer::bind;
 use super::sizes::{self, Gaze, Laid, Lie, Rates};
 use super::texture::half;
@@ -19,7 +20,6 @@ use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbMaterial};
-use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -256,6 +256,7 @@ impl Shelved {
             fine: false,
             key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
             dress: worn.map(|worn| worn.place),
+            kind: 0,
             stamp: worn.map_or(0, |worn| worn.stamp),
             moved: was.map(|was| Moved {
                 transform: after(&was.transform, &part.transform),
@@ -403,6 +404,8 @@ pub(super) struct Drawn {
     key: ModelKey,
     /// What [`Graphs::set`] needs, if it is made of nodes.
     dress: Option<(u32, u32)>,
+    /// The same for all in a picture that one draw can have together, and ordered like [`What`].
+    kind: u32,
     /// What else its shadow depends on, or zero.
     pub stamp: u64,
     /// When it is not where it was in the last picture, or in another pose.
@@ -438,6 +441,9 @@ pub(super) struct MovedBatch {
 #[derive(Clone, Copy)]
 pub(super) enum Order {
     AsGiven,
+    /// Together what is drawn with the same shaders and textures. It is quicker where the depth is there
+    /// already, as then nothing is shaded that something else hides.
+    Alike,
     /// What is all within the shortest way from a place, so large things come after what stands
     /// before them.
     From(Vec3),
@@ -449,7 +455,7 @@ impl Order {
     /// Less for what comes first.
     fn rank(self, d: &Drawn) -> f32 {
         let gap = match self {
-            Self::AsGiven => return 0.0,
+            Self::AsGiven | Self::Alike => return 0.0,
             Self::From(eye) => {
                 let gap = super::sub(d.center, eye);
                 super::dot(gap, gap).sqrt()
@@ -457,6 +463,16 @@ impl Order {
             Self::Toward(light) => -super::dot(d.center, light),
         };
         gap + d.radius
+    }
+}
+
+/// A whole number that is less where `f32::total_cmp` says less.
+const fn ordered(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits >> 31 == 0 {
+        bits | 1 << 31
+    } else {
+        !bits
     }
 }
 
@@ -511,12 +527,14 @@ pub(super) struct Models {
     tailor: Tailor,
     pub graphs: Graphs,
     /// What the last picture showed, by [`Placed::key`], when pictures add up.
-    known: Option<BTreeMap<u64, Known>>,
+    known: Option<Quick<u64, Known>>,
     pieces: Pieces,
     /// Frames since somebody last looked at which sizes of pictures are needed.
     turns: u32,
     /// Whether pictures had only the sizes that are needed in the last frame.
     fits: bool,
+    /// How often a model has gone or become another one.
+    pub changes: u64,
 }
 
 /// The triangles of a model that have some of its materials, for bounced light.
@@ -620,10 +638,43 @@ impl ModelBatch {
     }
 }
 
+/// What parts have in common that are drawn at once.
+type What = (
+    ModelKey,
+    (u32, u32, u32, u32),
+    Option<u32>,
+    Option<(u32, u32)>,
+);
+
+/// Numbers what there is among some of the parts, in the order it turns up.
+#[derive(Default)]
+struct Kinds {
+    known: Quick<What, u32>,
+    all: Vec<What>,
+}
+
+impl Kinds {
+    fn number(&mut self, some: &mut [Drawn]) {
+        for d in some {
+            let next = self.all.len() as u32;
+            let what = d.what();
+            d.kind = *self.known.entry(what).or_insert(next);
+            if d.kind == next {
+                self.all.push(what);
+            }
+        }
+    }
+}
+
 impl Drawn {
     /// Whether it has holes.
     pub(super) const fn is_cut(&self) -> bool {
         self.key.cut
+    }
+
+    const fn what(&self) -> What {
+        let triangles = (self.slot, self.part, self.first_index, self.indices);
+        (self.key, triangles, self.posed, self.dress)
     }
 
     pub(super) fn triangles(&self) -> u64 {
@@ -640,6 +691,11 @@ impl Drawn {
 
     pub(super) const fn transform(&self) -> Rows {
         self.placement.transform
+    }
+
+    /// Whether it is in a pose of its own.
+    pub(super) const fn is_posed(&self) -> bool {
+        self.posed.is_some()
     }
 
     pub(super) const fn has_moved(&self) -> bool {
@@ -683,6 +739,112 @@ impl Drawn {
     }
 }
 
+/// How a placed model is drawn.
+struct Stance {
+    posed: Option<u32>,
+    /// Of the pose, if it has one.
+    version: u64,
+    moved: Option<Moved>,
+    /// Whether what moves has to be known.
+    adds_up: bool,
+    worn: Vec<Option<Worn>>,
+}
+
+/// How many threads share the placed models at most, and fewer than how many are not worth another.
+const SHARES: usize = 8;
+const SHARE: usize = 128;
+
+/// What one of them makes: every part, what hides things, and the kinds of both.
+type Share = (Vec<Drawn>, Vec<Drawn>, Vec<What>);
+
+fn model_of(slots: &[Slot], id: ModelId) -> Option<&Shelved> {
+    let slot = slots.get(id.slot as usize)?;
+    slot.model.as_ref().filter(|_| slot.turn == id.turn)
+}
+
+/// Adds what one of them is made of.
+fn shape(
+    slots: &[Slot],
+    (of, p): (u32, &Placed),
+    how: &Stance,
+    (fineness, parts, solids): (Fineness, &mut Vec<Drawn>, &mut Vec<Drawn>),
+) {
+    let Some(model) = model_of(slots, p.model) else {
+        return;
+    };
+    let Stance {
+        posed,
+        version,
+        moved,
+        adds_up,
+        ref worn,
+    } = *how;
+    let first = parts.len();
+    let all = (0..model.parts.len()).map(|i| {
+        let worn = worn.get(i).and_then(Option::as_ref);
+        // Nodes move points while the model stands still.
+        let here = || Moved {
+            transform: p.transform,
+            posed,
+        };
+        let alive = adds_up && worn.is_some_and(|worn| worn.moves);
+        let moved = moved.or_else(|| alive.then(here));
+        model.drawn(of, p, (posed, version), moved, i..i + 1, worn)
+    });
+    parts.extend(all.flatten());
+    // Nodes that move points count on having all of them.
+    let sight = match fineness {
+        Fineness::Seen(sight) => Some(sight),
+        _ => None,
+    };
+    let sight = sight.filter(|_| worn.iter().flatten().all(|worn| worn.reach == 0.0));
+    let level = match fineness {
+        Fineness::Version(i) => model.levels.get(i),
+        _ => model.level(p, &parts[first..], sight),
+    };
+    let fine = sight.is_some_and(|sight| model.varies(p, &parts[first..], level, sight));
+    for part in &mut parts[first..] {
+        part.simplify(level, 1);
+        part.fine = fine && posed.is_none() && !part.blended && !part.through;
+    }
+    let dressed = worn.iter().any(Option::is_some);
+    if dressed {
+        // Which of its parts hide things is another matter now.
+        let hiding = parts[first..].iter().filter(|d| !d.blended && !d.through);
+        solids.extend(hiding.filter(|d| d.indices > 0).map(Drawn::bare));
+    }
+    let single: Vec<Range<usize>>;
+    let ranges = if dressed {
+        &[][..]
+    } else if fine {
+        // Every part has a list of its own.
+        let all = model.solids.iter();
+        single = all
+            .flat_map(|range| range.clone().map(|i| i..i + 1))
+            .collect();
+        &single
+    } else {
+        &model.solids[..]
+    };
+    for range in ranges {
+        // Most have one part, which is there already.
+        let own = &parts[first..];
+        let known = own.binary_search_by_key(&(range.start as u32), |d| d.part);
+        let known = known.ok().filter(|_| range.len() == 1).map(|at| own[at]);
+        let solid = known.or_else(|| {
+            let mut solid = model.drawn(of, p, (posed, version), moved, range.clone(), None)?;
+            solid.simplify(level, range.len());
+            Some(solid)
+        });
+        solids.extend(solid.filter(|solid| solid.indices > 0).map(|s| s.bare()));
+    }
+    // Small parts may be left out altogether.
+    if parts[first..].iter().any(|part| part.indices == 0) {
+        let own = parts.split_off(first);
+        parts.extend(own.into_iter().filter(|part| part.indices > 0));
+    }
+}
+
 impl Models {
     pub(super) fn new(
         device: &wgpu::Device,
@@ -690,10 +852,13 @@ impl Models {
         pose_source: &str,
         pieces_source: &str,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pose"),
-            source: wgpu::ShaderSource::Wgsl(pose_source.into()),
-        });
+        let module = super::pipelines::trusted(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("pose"),
+                source: wgpu::ShaderSource::Wgsl(pose_source.into()),
+            },
+        );
         let storage = |read_only| wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only },
             has_dynamic_offset: false,
@@ -735,6 +900,7 @@ impl Models {
             graphs: Graphs::new(),
             known: None,
             turns: 0,
+            changes: 0,
             fits: false,
         }
     }
@@ -744,8 +910,7 @@ impl Models {
     }
 
     fn get(&self, id: ModelId) -> Option<&Shelved> {
-        let slot = self.slots.get(id.slot as usize)?;
-        slot.model.as_ref().filter(|_| slot.turn == id.turn)
+        model_of(&self.slots, id)
     }
 
     /// Says what is wrong with a placement.
@@ -873,6 +1038,7 @@ impl Models {
     }
 
     pub(super) fn replace(&mut self, id: ModelId, shelved: Shelved) {
+        self.changes += 1;
         self.slots[id.slot as usize].model = Some(shelved);
         self.posed.retain(|p| p.model != id);
         self.subsets.retain(|p| p.model != id);
@@ -880,6 +1046,7 @@ impl Models {
 
     pub(super) fn remove(&mut self, id: ModelId) {
         if self.holds(id) {
+            self.changes += 1;
             let slot = &mut self.slots[id.slot as usize];
             slot.model = None;
             slot.turn += 1;
@@ -1010,8 +1177,11 @@ impl Models {
             posed.idle += 1;
             posed.idle < 8
         });
-        let (mut parts, mut solids) = (Vec::new(), Vec::new());
-        let mut known = BTreeMap::new();
+        let mut looks = Vec::with_capacity(placed.len());
+        let mut known = Quick::default();
+        if self.known.is_some() {
+            known.reserve(placed.len());
+        }
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
             let posed = self.pose(ctx, p);
             let version = posed.map_or(0, |i| self.posed[i as usize].version);
@@ -1024,13 +1194,51 @@ impl Models {
                 };
                 known.insert(p.key, now);
             }
-            let into = (Fineness::Seen(sight), &mut parts, &mut solids);
-            self.shape(ctx, (of, p), (posed, moved), into);
+            let how = Stance {
+                posed,
+                version,
+                moved,
+                adds_up: self.known.is_some(),
+                worn: self.worn(ctx, p),
+            };
+            looks.push((of, p, how));
         }
         if let Some(last) = &mut self.known {
             *last = known;
         }
         self.graphs.end(ctx, &self.loader);
+        // A few threads share the rest, each some that lie side by side.
+        let slots = &self.slots[..];
+        let look = |some: &[(u32, &Placed, Stance)]| -> Share {
+            let (mut parts, mut solids) = (Vec::new(), Vec::new());
+            for (of, p, how) in some {
+                let into = (Fineness::Seen(sight), &mut parts, &mut solids);
+                shape(slots, (*of, p), how, into);
+            }
+            let mut kinds = Kinds::default();
+            kinds.number(&mut parts);
+            kinds.number(&mut solids);
+            (parts, solids, kinds.all)
+        };
+        let share = looks.len().div_ceil(SHARES).max(SHARE);
+        let shares = looks.chunks(share).collect();
+        let all = threads::Pool::shared().map(shares, look);
+        let mut kinds: Vec<What> = all.iter().flat_map(|share| &share.2).copied().collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let count = |of: fn(&Share) -> usize| all.iter().map(of).sum();
+        let mut parts = Vec::with_capacity(count(|share| share.0.len()));
+        let mut solids = Vec::with_capacity(count(|share| share.1.len()));
+        for (some, solid, own) in all {
+            let place = |what| kinds.partition_point(|kind| kind < what) as u32;
+            let places: Vec<u32> = own.iter().map(place).collect();
+            let known = |d: Drawn| Drawn {
+                kind: places[d.kind as usize],
+                ..d
+            };
+            parts.extend(some.into_iter().map(known));
+            solids.extend(solid.into_iter().map(known));
+        }
         (parts, solids)
     }
 
@@ -1066,99 +1274,29 @@ impl Models {
     ) {
         let posed = self.pose(ctx, p);
         let fineness = version.map_or(Fineness::Whole, Fineness::Version);
-        self.shape(ctx, (0, p), (posed, None), (fineness, parts, solids));
+        let how = Stance {
+            posed,
+            version: posed.map_or(0, |i| self.posed[i as usize].version),
+            moved: None,
+            adds_up: self.known.is_some(),
+            worn: self.worn(ctx, p),
+        };
+        shape(&self.slots, (0, p), &how, (fineness, parts, solids));
+    }
+
+    /// The materials made of nodes that it wears, for each of its parts, or none at all.
+    fn worn(&mut self, ctx: &GpuContext, p: &Placed) -> Vec<Option<Worn>> {
+        let model = model_of(&self.slots, p.model);
+        match (p.dresses, model) {
+            ([], _) | (_, None) => Vec::new(),
+            (_, Some(model)) => self.graphs.wear(ctx, &self.loader, model, p),
+        }
     }
 
     /// How far each simpler version of a model strays from it, in its own units.
     pub(super) fn strays(&self, id: ModelId) -> Vec<f32> {
         let model = self.get(id);
         model.map_or(Vec::new(), |m| m.levels.iter().map(|l| l.error).collect())
-    }
-
-    /// Adds what one of them is made of.
-    fn shape(
-        &mut self,
-        ctx: &GpuContext,
-        (of, p): (u32, &Placed),
-        (posed, moved): (Option<u32>, Option<Moved>),
-        (fineness, parts, solids): (Fineness, &mut Vec<Drawn>, &mut Vec<Drawn>),
-    ) {
-        let version = posed.map_or(0, |i| self.posed[i as usize].version);
-        let slot = self.slots.get(p.model.slot as usize);
-        let slot = slot.filter(|slot| slot.turn == p.model.turn);
-        let Some(model) = slot.and_then(|slot| slot.model.as_ref()) else {
-            return;
-        };
-        let worn = match p.dresses {
-            [] => Vec::new(),
-            _ => self.graphs.wear(ctx, &self.loader, model, p),
-        };
-        let first = parts.len();
-        let adds_up = self.known.is_some();
-        let all = (0..model.parts.len()).map(|i| {
-            let worn = worn.get(i).and_then(Option::as_ref);
-            // Nodes move points while the model stands still.
-            let here = || Moved {
-                transform: p.transform,
-                posed,
-            };
-            let alive = adds_up && worn.is_some_and(|worn| worn.moves);
-            let moved = moved.or_else(|| alive.then(here));
-            model.drawn(of, p, (posed, version), moved, i..i + 1, worn)
-        });
-        parts.extend(all.flatten());
-        // Nodes that move points count on having all of them.
-        let sight = match fineness {
-            Fineness::Seen(sight) => Some(sight),
-            _ => None,
-        };
-        let sight = sight.filter(|_| worn.iter().flatten().all(|worn| worn.reach == 0.0));
-        let level = match fineness {
-            Fineness::Version(i) => model.levels.get(i),
-            _ => model.level(p, &parts[first..], sight),
-        };
-        let fine = sight.is_some_and(|sight| model.varies(p, &parts[first..], level, sight));
-        for part in &mut parts[first..] {
-            part.simplify(level, 1);
-            part.fine = fine && posed.is_none() && !part.blended && !part.through;
-        }
-        let dressed = worn.iter().any(Option::is_some);
-        if dressed {
-            // Which of its parts hide things is another matter now.
-            let hiding = parts[first..].iter().filter(|d| !d.blended && !d.through);
-            solids.extend(hiding.filter(|d| d.indices > 0).map(Drawn::bare));
-        }
-        let single: Vec<Range<usize>>;
-        let ranges = if dressed {
-            &[][..]
-        } else if fine {
-            // Every part has a list of its own.
-            let all = model.solids.iter();
-            single = all
-                .flat_map(|range| range.clone().map(|i| i..i + 1))
-                .collect();
-            &single
-        } else {
-            &model.solids[..]
-        };
-        for range in ranges {
-            // Most have one part, which is there already.
-            let known = parts[first..]
-                .iter()
-                .find(|d: &&Drawn| d.part == range.start as u32);
-            let known = known.filter(|_| range.len() == 1).copied();
-            let solid = known.or_else(|| {
-                let mut solid = model.drawn(of, p, (posed, version), moved, range.clone(), None)?;
-                solid.simplify(level, range.len());
-                Some(solid)
-            });
-            solids.extend(solid.filter(|solid| solid.indices > 0).map(|s| s.bare()));
-        }
-        // Small parts may be left out altogether.
-        if parts[first..].iter().any(|part| part.indices == 0) {
-            let own = parts.split_off(first);
-            parts.extend(own.into_iter().filter(|part| part.indices > 0));
-        }
     }
 
     pub(super) fn parts(&self, id: ModelId) -> usize {
@@ -1293,7 +1431,8 @@ impl Models {
         }
     }
 
-    /// Groups equal parts into instanced draws of `stage`, appending where they are to `stream`.
+    /// Groups equal parts into instanced draws of `stage`, appending where they are to `stream`. `all`
+    /// has to come from [`Models::gather`], which says what is equal.
     /// With `ordered` only neighbours are merged. What has a list of its triangles for `view` is drawn
     /// from that, by itself.
     pub(super) fn batch(
@@ -1305,18 +1444,20 @@ impl Models {
         order: Order,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
-        let same = |d: &Drawn| {
-            let what = (d.slot, d.part, d.first_index, d.indices);
-            (d.key, what, d.posed, d.dress)
-        };
         let mut chosen: Vec<u32> = chosen.collect();
         let grouped = !matches!(order, Order::AsGiven);
         if grouped {
-            chosen.sort_by(|&a, &b| {
-                let (a, b) = (&all[a as usize], &all[b as usize]);
-                let nearer = || order.rank(a).total_cmp(&order.rank(b));
-                same(a).cmp(&same(b)).then_with(nearer)
-            });
+            let place = |i: u32| {
+                let d = &all[i as usize];
+                (
+                    (u64::from(d.kind) << 32) | u64::from(ordered(order.rank(d))),
+                    i,
+                )
+            };
+            let mut places: Vec<(u64, u32)> = chosen.iter().map(|i| place(*i)).collect();
+            places.sort_by_key(|(place, _)| *place);
+            chosen.clear();
+            chosen.extend(places.iter().map(|(_, i)| *i));
         }
         let mut out: Vec<ModelBatch> = Vec::new();
         for i in chosen {
@@ -1328,7 +1469,7 @@ impl Models {
                 Some(last)
                     if list.is_none()
                         && last.list.is_none()
-                        && same(&all[last.drawn as usize]) == same(drawn) =>
+                        && all[last.drawn as usize].kind == drawn.kind =>
                 {
                     last.instances.end = at + 1;
                     last.others.push(i);
@@ -1347,7 +1488,7 @@ impl Models {
                 }
             }
         }
-        if grouped {
+        if grouped && !matches!(order, Order::Alike) {
             let rank = |batch: &ModelBatch| order.rank(&all[batch.drawn as usize]);
             out.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
         }
@@ -1408,7 +1549,11 @@ impl Models {
             revealed,
         } = from;
         pass.set_vertex_buffer(3, placements.slice(..));
-        let mut last = None;
+        // Each of these costs time here and in the driver, so only what is different is set.
+        let (mut with, mut pipeline) = (None, None::<wgpu::RenderPipeline>);
+        let (mut shape, mut indexed, mut looks) = (None, None, None);
+        // Whether the places are bound from the first one on.
+        let mut plain = true;
         for b in batches {
             if revealed && b.list.is_none() && b.gate.is_none() {
                 continue;
@@ -1421,14 +1566,26 @@ impl Models {
             let Some(look) = &model.materials[part.material] else {
                 continue;
             };
-            // The general one does the same, only slower.
-            let pipelines = self.loader.pipelines();
-            let fitted = pipelines.get(stage, pipelines.fitted(d.key));
-            let Some(pipeline) = fitted.or_else(|| pipelines.get(stage, d.key)) else {
+            if with != Some(d.key) {
+                // The general one does the same, only slower.
+                let pipelines = self.loader.pipelines();
+                let fitted = pipelines.get(stage, pipelines.fitted(d.key));
+                let next = fitted.or_else(|| pipelines.get(stage, d.key));
+                // Not every key makes a difference to every stage.
+                if next != pipeline {
+                    if let Some(next) = &next {
+                        pass.set_pipeline(next);
+                    }
+                    pipeline = next;
+                    // Another one can have other groups.
+                    looks = None;
+                }
+                with = Some(d.key);
+            }
+            if pipeline.is_none() {
                 continue;
-            };
-            if last != Some((d.key, d.slot, part.material, d.posed, d.dress)) {
-                pass.set_pipeline(&pipeline);
+            }
+            if shape != Some((d.slot, d.posed)) {
                 let (positions, frames) = match d.posed {
                     Some(i) => {
                         let posed = &self.posed[i as usize];
@@ -1439,7 +1596,13 @@ impl Models {
                 pass.set_vertex_buffer(0, positions.slice(..));
                 pass.set_vertex_buffer(1, frames.slice(..));
                 pass.set_vertex_buffer(2, model.looks.slice(..));
+                shape = Some((d.slot, d.posed));
+            }
+            if b.list.is_none() && indexed != Some(d.slot) {
                 pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                indexed = Some(d.slot);
+            }
+            if looks != Some((d.slot, part.material, d.dress)) {
                 // The passes for depth leave out what does not shape it.
                 let dress = d.dress.filter(|_| {
                     matches!(stage, Stage::Scene | Stage::Wire | Stage::Glance)
@@ -1453,15 +1616,15 @@ impl Models {
                     (_, Some(holes), _) => pass.set_bind_group(1, holes, &[]),
                     (_, None, _) => {}
                 }
-                last = Some((d.key, d.slot, part.material, d.posed, d.dress));
+                looks = Some((d.slot, part.material, d.dress));
             }
             if let Some(list) = b.list {
                 // Not every card can begin with another instance than the first here.
                 let own = u64::from(b.instances.start) * size_of::<Placement>() as u64;
                 pass.set_vertex_buffer(3, placements.slice(own..));
                 self.pieces.draw(pass, list, revealed);
-                pass.set_vertex_buffer(3, placements.slice(..));
-                last = None;
+                // They have indices of their own.
+                (indexed, plain) = (None, false);
                 continue;
             }
             if let (Some(gate), Some(lists)) = (b.gate, lists) {
@@ -1473,8 +1636,12 @@ impl Models {
                 let first = u64::from(first) * size_of::<Placement>() as u64;
                 pass.set_vertex_buffer(3, lists.shown.slice(first..));
                 pass.draw_indexed_indirect(lists.lists, u64::from(list) * LIST_BYTES);
-                pass.set_vertex_buffer(3, placements.slice(..));
+                plain = false;
                 continue;
+            }
+            if !plain {
+                pass.set_vertex_buffer(3, placements.slice(..));
+                plain = true;
             }
             let indices = d.first_index..d.first_index + d.indices;
             pass.draw_indexed(indices, 0, b.instances.clone());
@@ -1820,6 +1987,23 @@ mod tests {
         assert_eq!(join(a, ([0.5, 0.0, 0.0], 0.2)), a);
         let large = ([1.0, 0.0, 0.0], 5.0);
         assert_eq!(join(a, large), large);
+    }
+
+    #[test]
+    fn ordered_numbers_are_in_the_order_of_what_they_stand_for() {
+        let all = [
+            f32::NEG_INFINITY,
+            -8.5,
+            -1e-40,
+            -0.0,
+            0.0,
+            1e-40,
+            0.5,
+            7.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        assert!(all.is_sorted_by(|a, b| ordered(*a) < ordered(*b) && a.total_cmp(b).is_lt()));
     }
 
     #[test]

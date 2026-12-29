@@ -264,71 +264,199 @@ pub fn aabb_bipartite_pairs(a: &[DAabb3], b: &[DAabb3]) -> Vec<(u32, u32)> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
-    let scale = a
+    let mut tot_a = a[0];
+    for &bounds in &a[1..] {
+        tot_a = tot_a.union(bounds);
+    }
+    let mut tot_b = b[0];
+    for &bounds in &b[1..] {
+        tot_b = tot_b.union(bounds);
+    }
+    if !tot_a.overlaps(tot_b) {
+        return Vec::new();
+    }
+    let overlap = DAabb3::new(
+        DVec3::new(
+            tot_a.min.x.max(tot_b.min.x),
+            tot_a.min.y.max(tot_b.min.y),
+            tot_a.min.z.max(tot_b.min.z),
+        ),
+        DVec3::new(
+            tot_a.max.x.min(tot_b.max.x),
+            tot_a.max.y.min(tot_b.max.y),
+            tot_a.max.z.min(tot_b.max.z),
+        ),
+    );
+    let active_a: Vec<usize> = a
         .iter()
-        .chain(b)
-        .flat_map(|bounds| bounds.min.to_array().into_iter().chain(bounds.max.to_array()))
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max);
+        .enumerate()
+        .filter_map(|(i, bounds)| bounds.overlaps(overlap).then_some(i))
+        .collect();
+    if active_a.is_empty() {
+        return Vec::new();
+    }
+    let active_b: Vec<usize> = b
+        .iter()
+        .enumerate()
+        .filter_map(|(j, bounds)| bounds.overlaps(overlap).then_some(j))
+        .collect();
+    if active_b.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scale = 0.0_f64;
+    for &i in &active_a {
+        let bnd = a[i];
+        scale = scale
+            .max(bnd.min.x.abs())
+            .max(bnd.min.y.abs())
+            .max(bnd.min.z.abs())
+            .max(bnd.max.x.abs())
+            .max(bnd.max.y.abs())
+            .max(bnd.max.z.abs());
+    }
+    for &j in &active_b {
+        let bnd = b[j];
+        scale = scale
+            .max(bnd.min.x.abs())
+            .max(bnd.min.y.abs())
+            .max(bnd.min.z.abs())
+            .max(bnd.max.x.abs())
+            .max(bnd.max.y.abs())
+            .max(bnd.max.z.abs());
+    }
     let scale = if scale == 0.0 { 1.0 } else { scale };
     let mut origin = [f64::INFINITY; 3];
     let mut upper = [f64::NEG_INFINITY; 3];
-    for bounds in a.iter().chain(b) {
-        let bmin = bounds.min.to_array();
-        let bmax = bounds.max.to_array();
+    for &i in &active_a {
+        let bmin = a[i].min.to_array();
+        let bmax = a[i].max.to_array();
         for axis in 0..3 {
             origin[axis] = origin[axis].min(bmin[axis] / scale);
             upper[axis] = upper[axis].max(bmax[axis] / scale);
         }
     }
-    let extent = (0..3)
-        .map(|axis| upper[axis] - origin[axis])
-        .fold(0.0_f64, f64::max);
-    let resolution = (a.len().max(b.len()) as f64).cbrt().ceil();
-    let cell = |point: DVec3| -> [u32; 3] {
+    for &j in &active_b {
+        let bmin = b[j].min.to_array();
+        let bmax = b[j].max.to_array();
+        for axis in 0..3 {
+            origin[axis] = origin[axis].min(bmin[axis] / scale);
+            upper[axis] = upper[axis].max(bmax[axis] / scale);
+        }
+    }
+    let extent = (upper[0] - origin[0])
+        .max(upper[1] - origin[1])
+        .max(upper[2] - origin[2]);
+    let res_usize = ((active_a.len().max(active_b.len()) as f64).cbrt().ceil() as usize).clamp(1, 128);
+    let stride = res_usize + 1;
+    let num_cells = stride * stride * stride;
+    let factor = if extent == 0.0 {
+        0.0
+    } else {
+        (res_usize as f64) / extent
+    };
+    let cell = |point: DVec3| -> [usize; 3] {
+        if extent == 0.0 {
+            return [0, 0, 0];
+        }
         let coords = point.to_array();
         std::array::from_fn(|axis| {
-            if extent == 0.0 {
+            let v = ((coords[axis] / scale - origin[axis]) * factor).floor();
+            if v <= 0.0 {
                 0
             } else {
-                (((coords[axis] / scale - origin[axis]) / extent) * resolution).floor() as u32
+                (v as usize).min(res_usize)
             }
         })
     };
-    let visit = |bounds: &DAabb3, action: &mut dyn FnMut([u32; 3])| {
-        let lo = cell(bounds.min);
-        let hi = cell(bounds.max);
-        for x in lo[0]..=hi[0] {
-            for y in lo[1]..=hi[1] {
-                for z in lo[2]..=hi[2] {
-                    action([x, y, z]);
+
+    const LARGE_CELL_THRESHOLD: usize = 64;
+    let mut counts = vec![0_u32; num_cells + 1];
+    let mut b_ranges: Vec<([usize; 3], [usize; 3])> = Vec::with_capacity(active_b.len());
+    let mut large_b: Vec<usize> = Vec::new();
+    for (bj, &j) in active_b.iter().enumerate() {
+        let lo = cell(b[j].min);
+        let hi = cell(b[j].max);
+        let span = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+        if span > LARGE_CELL_THRESHOLD {
+            large_b.push(bj);
+            b_ranges.push(([1, 0, 0], [0, 0, 0]));
+        } else {
+            b_ranges.push((lo, hi));
+            for x in lo[0]..=hi[0] {
+                let xoff = x * stride;
+                for y in lo[1]..=hi[1] {
+                    let xyoff = (xoff + y) * stride;
+                    for z in lo[2]..=hi[2] {
+                        counts[xyoff + z + 1] += 1;
+                    }
                 }
             }
         }
-    };
-    let mut grid: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
-    for (index, bounds) in b.iter().enumerate() {
-        visit(bounds, &mut |key| {
-            grid.entry(key).or_default().push(index);
-        });
     }
-    let mut seen = vec![usize::MAX; b.len()];
+    for c in 1..counts.len() {
+        counts[c] += counts[c - 1];
+    }
+    let total_entries = counts[num_cells] as usize;
+    let mut items = vec![0_u32; total_entries];
+    let mut cursor = counts[..num_cells].to_vec();
+    for (bj, &(lo, hi)) in b_ranges.iter().enumerate() {
+        if lo[0] > hi[0] {
+            continue;
+        }
+        let bj_u32 = bj as u32;
+        for x in lo[0]..=hi[0] {
+            let xoff = x * stride;
+            for y in lo[1]..=hi[1] {
+                let xyoff = (xoff + y) * stride;
+                for z in lo[2]..=hi[2] {
+                    let c = xyoff + z;
+                    let pos = cursor[c] as usize;
+                    items[pos] = bj_u32;
+                    cursor[c] = (pos + 1) as u32;
+                }
+            }
+        }
+    }
+
+    let mut seen = vec![u32::MAX; active_b.len()];
     let mut pairs = Vec::new();
-    for (i, bounds) in a.iter().enumerate() {
-        visit(bounds, &mut |key| {
-            if let Some(indices) = grid.get(&key) {
-                for &j in indices {
-                    if seen[j] != i {
-                        seen[j] = i;
-                        if bounds.overlaps(b[j]) {
-                            pairs.push((i as u32, j as u32));
+    for (stamp, &i) in active_a.iter().enumerate() {
+        let stamp = stamp as u32;
+        let ba = a[i];
+        let i_u32 = i as u32;
+        let start_len = pairs.len();
+        for &bj in &large_b {
+            let j = active_b[bj];
+            if ba.overlaps(b[j]) {
+                pairs.push((i_u32, j as u32));
+            }
+        }
+        let lo = cell(ba.min);
+        let hi = cell(ba.max);
+        for x in lo[0]..=hi[0] {
+            let xoff = x * stride;
+            for y in lo[1]..=hi[1] {
+                let xyoff = (xoff + y) * stride;
+                for z in lo[2]..=hi[2] {
+                    let c = xyoff + z;
+                    let s = counts[c] as usize;
+                    let e = counts[c + 1] as usize;
+                    for &bj_u32 in &items[s..e] {
+                        let bj = bj_u32 as usize;
+                        if seen[bj] != stamp {
+                            seen[bj] = stamp;
+                            let j = active_b[bj];
+                            if ba.overlaps(b[j]) {
+                                pairs.push((i_u32, j as u32));
+                            }
                         }
                     }
                 }
             }
-        });
+        }
+        pairs[start_len..].sort_unstable_by_key(|&(_, j)| j);
     }
-    pairs.sort_unstable();
     pairs
 }
 

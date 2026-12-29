@@ -38,8 +38,9 @@ pub(super) const HELD: usize = 4;
 pub(super) const NAMES: u64 = 1 << 24;
 
 /// The side of a step.
-fn step(kinds: u32, axis: usize) -> f32 {
-    ((kinds >> (6 * axis) & 63) as f32 - 32.0).exp2()
+const fn step(kinds: u32, axis: usize) -> f32 {
+    // A power of two is all in the exponent.
+    f32::from_bits(((kinds >> (6 * axis) & 63) + 127 - 32) << 23)
 }
 
 impl Quad {
@@ -59,21 +60,21 @@ impl Quad {
             // Rounding may take a step more than there is.
             let sides = loop {
                 let step = step(size, 0);
-                let sides = parts.iter().map(|([low, high], _)| {
+                let mut sides = [[0.0; 2]; 4];
+                for (side, ([low, high], _)) in sides.iter_mut().zip(parts) {
                     let mut a = ((low[axis] - from) / step).floor();
                     let mut b = ((high[axis] - from) / step).ceil();
                     a -= f32::from(u8::from(from + a * step > low[axis]));
                     b += f32::from(u8::from(from + b * step < high[axis]));
-                    [a, b]
-                });
-                let sides: Vec<[f32; 2]> = sides.collect();
+                    *side = [a, b];
+                }
                 if size == 63 || sides.iter().all(|[a, b]| *a >= 0.0 && *b <= 255.0) {
                     break sides;
                 }
                 size += 1;
             };
             out.kinds |= size << (6 * axis);
-            for (i, [a, b]) in sides.into_iter().enumerate() {
+            for (i, [a, b]) in sides.into_iter().take(parts.len()).enumerate() {
                 // What is too large for any step ends in the last one.
                 out.low[axis] |= u32::from(a as u8) << (8 * i);
                 out.high[axis] |= u32::from(b as u8) << (8 * i);
@@ -165,37 +166,39 @@ pub(super) fn grow(spans: &[Span], most: usize, deepest: usize) -> (Vec<Quad>, V
     let (mut quads, mut sorted) = (vec![Quad::default()], Vec::with_capacity(order.len()));
     let mut open = vec![(0, 0)];
     while let Some((node, at)) = open.pop() {
-        let mut parts = vec![node];
+        // The first `used` of these.
+        let (mut parts, mut used) = ([node; 4], 1);
         // Those two steps down, and further where that leaves room.
-        let divide = |parts: &mut Vec<usize>, i: usize| {
+        let divide = |parts: &mut [usize; 4], used: &mut usize, i: usize| {
             let Node { first, count, .. } = nodes[parts[i]];
             if count == 0 {
                 parts[i] = first;
-                parts.push(first + 1);
+                parts[*used] = first + 1;
+                *used += 1;
             }
         };
-        divide(&mut parts, 0);
-        for i in 0..parts.len() {
-            divide(&mut parts, i);
+        divide(&mut parts, &mut used, 0);
+        let two = used;
+        for i in 0..two {
+            divide(&mut parts, &mut used, i);
         }
-        while parts.len() < 4
-            && let Some(largest) = (0..parts.len())
-                .filter(|i| nodes[parts[*i]].count == 0)
-                .max_by(|a, b| {
-                    let size = |i: usize| surface(nodes[parts[i]].span);
-                    size(*a).total_cmp(&size(*b))
-                })
+        while used < 4
+            && let Some(largest) =
+                (0..used)
+                    .filter(|i| nodes[parts[*i]].count == 0)
+                    .max_by(|a, b| {
+                        let size = |i: usize| surface(nodes[parts[i]].span);
+                        size(*a).total_cmp(&size(*b))
+                    })
         {
-            divide(&mut parts, largest);
+            divide(&mut parts, &mut used, largest);
         }
-        let own: Vec<_> = (parts.iter())
-            .map(|part| match nodes[*part] {
-                Node { span, count: 0, .. } => (span, MORE),
-                Node { span, count, .. } => (span, count as u32),
-            })
-            .collect();
-        quads[at] = Quad::new(&own, quads.len(), sorted.len());
-        for part in parts {
+        let own = parts.map(|part| match nodes[part] {
+            Node { span, count: 0, .. } => (span, MORE),
+            Node { span, count, .. } => (span, count as u32),
+        });
+        quads[at] = Quad::new(&own[..used], quads.len(), sorted.len());
+        for part in parts.into_iter().take(used) {
             let Node { first, count, .. } = nodes[part];
             if count == 0 {
                 open.push((part, quads.len()));

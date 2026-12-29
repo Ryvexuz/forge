@@ -17,8 +17,9 @@ use crate::{
     ThermalSolution,
 };
 use fem::{
-    ElasticMaterial, FemConfig, SolverError, TetElasticProblem, TetElasticSolution, TetMesh,
-    ThermalStrainLoad, TractionFace, Vec3, solve_tet3d_elasticity_general,
+    ElasticMaterial, FemConfig, PreparedTetElastic, SolverError, TetElasticProblem,
+    TetElasticSolution, TetMesh, ThermalStrainLoad, TractionFace, Vec3,
+    solve_tet3d_elasticity_general,
 };
 
 /// Mechanical problem on the tet mesh of a 3D [`CoupledThermalProblem`].
@@ -270,12 +271,63 @@ impl CoupledThermoElasticProblem {
             ));
         }
         let states = thermal.solve_transient(limits, initial_k, dt_s, steps)?;
+        let first = states
+            .first()
+            .ok_or(invalid("transient produced no steps"))?;
+        if first.temperatures_k.len() != self.mesh.nodes.len() {
+            return Err(invalid(
+                "thermal solution must have one temperature per mesh node",
+            ));
+        }
+        if first
+            .temperatures_k
+            .iter()
+            .any(|t| !(t.is_finite() && *t > 0.0))
+        {
+            return Err(invalid("temperatures must be finite and positive kelvin"));
+        }
+        if self
+            .supports
+            .iter()
+            .any(|&(node, axis, _)| node >= self.mesh.nodes.len() || axis > 2)
+        {
+            return Err(invalid("support node or axis out of range"));
+        }
+        let dirichlet: Vec<(usize, f64)> = self
+            .supports
+            .iter()
+            .map(|&(node, axis, value)| (3 * node + axis, value))
+            .collect();
+        let base_problem = TetElasticProblem {
+            mesh: &self.mesh,
+            materials: &self.materials,
+            element_material: &self.element_material,
+            dirichlet: &dirichlet,
+            nodal_forces: &self.nodal_forces,
+            tractions: &self.tractions,
+            thermal: None,
+        };
+        let prepared = PreparedTetElastic::prepare(&base_problem, cfg).map_err(map_solver)?;
+
         let mut out = Vec::with_capacity(states.len());
-        let mut last = None;
+        let mut last_elastic = None;
+        let mut last_state: Option<&ThermalSolution> = None;
         for state in &states {
-            let sol = self.solve(state, cfg)?;
-            let temps = &sol.temperatures_k;
-            let el = &sol.elastic;
+            let temps = &state.temperatures_k;
+            if temps.len() != self.mesh.nodes.len() {
+                return Err(invalid(
+                    "thermal solution must have one temperature per mesh node",
+                ));
+            }
+            if temps.iter().any(|t| !(t.is_finite() && *t > 0.0)) {
+                return Err(invalid("temperatures must be finite and positive kelvin"));
+            }
+            let el = prepared
+                .solve_with_thermal(Some(ThermalStrainLoad {
+                    temperatures_k: temps,
+                    reference_k: self.reference_k,
+                }))
+                .map_err(map_solver)?;
             out.push(ThermoElasticTransientStep {
                 time_s: state.time_s,
                 peak_temperature_k: temps.iter().copied().fold(f64::NEG_INFINITY, f64::max),
@@ -292,9 +344,16 @@ impl CoupledThermoElasticProblem {
                     .fold(0.0, f64::max),
                 thermal_energy: state.energy,
             });
-            last = Some(sol);
+            last_elastic = Some(el);
+            last_state = Some(state);
         }
-        let final_solution = last.ok_or(invalid("transient produced no steps"))?;
+        let last_state = last_state.ok_or(invalid("transient produced no steps"))?;
+        let final_solution = ThermoElasticSolution {
+            temperatures_k: last_state.temperatures_k.clone(),
+            reference_k: self.reference_k,
+            thermal_energy: last_state.energy,
+            elastic: last_elastic.ok_or(invalid("transient produced no steps"))?,
+        };
         let envelope = |key: fn(&ThermoElasticTransientStep) -> f64| {
             out.iter().fold((f64::NEG_INFINITY, 0.0), |(best, t), s| {
                 if key(s) > best {

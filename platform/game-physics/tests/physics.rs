@@ -954,6 +954,35 @@ fn many_contacts_at_once_are_told_the_same_on_any_thread_count() {
 }
 
 #[test]
+fn what_removed_bodies_touched_ends_at_the_next_step() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let size = cube(v(1.0, 1.0, 1.0));
+    for id in 2..10 {
+        let place = v((id % 2) as f32, 0.5 + ((id - 2) / 2) as f32, 0.0);
+        w.add(id, &dynamic(size.clone(), 1.0, place)).unwrap();
+    }
+    run(&mut w, 0.5);
+    let out = [4, 5, 2, 9];
+    let gone = |&(a, b): &(Id, Id)| out.contains(&a) || out.contains(&b);
+    let theirs: Vec<(Id, Id)> = w.touching().filter(gone).collect();
+    assert!(theirs.len() >= 8, "{theirs:?}");
+    out.iter().for_each(|&id| w.remove(id).unwrap());
+    // Nothing touches them any more, also when an id comes back before the step.
+    assert!(!w.touching().any(|pair| gone(&pair)));
+    w.add(4, &dynamic(size, 1.0, v(5.0, 3.0, 0.0))).unwrap();
+    assert!(!w.touching().any(|pair| gone(&pair)));
+    w.step(1.0 / 60.0).unwrap();
+    for pair in theirs {
+        let ends =
+            |e: &&ContactEvent| matches!(e, ContactEvent::End { a, b, .. } if (*a, *b) == pair);
+        assert_eq!(w.events().iter().filter(ends).count(), 1, "{pair:?}");
+    }
+    assert!(!w.touching().any(|pair| gone(&pair)));
+    assert_eq!(w.remove(2), Err(Error::Unknown(2)));
+}
+
+#[test]
 fn the_same_calls_give_the_same_state_on_any_thread_count() {
     let first = busy(1);
     for threads in [1, 2, 4, 6] {

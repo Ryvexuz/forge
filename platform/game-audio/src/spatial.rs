@@ -371,11 +371,24 @@ pub fn evaluate_spatial(
     doppler: &DopplerConfig,
     layout: SpeakerLayout,
 ) -> SpatialResult {
-    let blend = source.spatial_blend.clamp(0.0, 1.0);
-    let mut flat_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
-    center_gains(layout, &mut flat_gains);
+    let basis = listener.basis();
+    evaluate_spatial_with_basis(listener, basis, source, doppler, layout)
+}
 
+/// Evaluates full 3D spatialization reusing a precomputed listener orthonormal `(right, up, fwd)`
+/// basis (avoids recomputing 3 `sqrt`s and 2 cross products per voice on listener updates).
+#[inline]
+pub(crate) fn evaluate_spatial_with_basis(
+    listener: &Listener,
+    basis: ([f32; 3], [f32; 3], [f32; 3]),
+    source: &Source3D,
+    doppler: &DopplerConfig,
+    layout: SpeakerLayout,
+) -> SpatialResult {
+    let blend = source.spatial_blend.clamp(0.0, 1.0);
     if blend <= 1e-6 {
+        let mut flat_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
+        center_gains(layout, &mut flat_gains);
         return SpatialResult {
             attenuation: 1.0,
             channel_gains: flat_gains,
@@ -386,21 +399,23 @@ pub fn evaluate_spatial(
     }
 
     let to_source = sub(source.position, listener.position);
-    let dist = len(to_source);
+    let dist_sq = dot(to_source, to_source);
+    let dist = dist_sq.sqrt();
+    let inv_dist = if dist > 1e-5 { 1.0 / dist } else { 0.0 };
     let dist_atten = source.distance_model.attenuation(dist);
 
-    let (cone_atten, cone_lpf) = if dist > 1e-5 {
-        let dir_to_listener = scale(to_source, -1.0 / dist);
+    let (cone_atten, cone_lpf) = if dist > 1e-5 && source.cone.inner_angle_rad < 2.0 * PI - 1e-5 {
+        let dir_to_listener = scale(to_source, -inv_dist);
         let src_dir = normalize_or(source.direction, [0.0, 0.0, -1.0]);
         source.cone.evaluate(src_dir, dir_to_listener)
     } else {
         (1.0, None)
     };
 
-    let (right, up, fwd) = listener.basis();
+    let (right, up, fwd) = basis;
     let mut pan_3d = [0.0_f32; MAX_OUTPUT_CHANNELS];
     let listener_dir = if dist > 1e-5 {
-        let dir = scale(to_source, 1.0 / dist);
+        let dir = scale(to_source, inv_dist);
         let x_right = dot(dir, right);
         let y_up = dot(dir, up);
         let z_fwd = dot(dir, fwd);
@@ -411,32 +426,55 @@ pub fn evaluate_spatial(
         [0.0, 0.0, 1.0]
     };
 
-    // Blend between 2D center gains and 3D pan gains while preserving constant power.
-    let mut blended = [0.0_f32; MAX_OUTPUT_CHANNELS];
-    let ch = layout.channels();
-    let mut power = 0.0_f32;
-    for c in 0..ch {
-        let g = flat_gains[c] * (1.0 - blend) + pan_3d[c] * blend;
-        blended[c] = g;
-        power += g * g;
-    }
-    if power > 1e-8 {
-        let inv = 1.0 / power.sqrt();
-        for g in blended.iter_mut().take(ch) {
-            *g *= inv;
+    let blended = if blend >= 1.0 - 1e-6 {
+        pan_3d
+    } else {
+        // Blend between 2D center gains and 3D pan gains while preserving constant power.
+        let mut flat_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
+        center_gains(layout, &mut flat_gains);
+        let mut out = [0.0_f32; MAX_OUTPUT_CHANNELS];
+        let ch = layout.channels();
+        let mut power = 0.0_f32;
+        for c in 0..ch {
+            let g = flat_gains[c] * (1.0 - blend) + pan_3d[c] * blend;
+            out[c] = g;
+            power += g * g;
         }
-    }
+        if power > 1e-8 {
+            let inv = 1.0 / power.sqrt();
+            for g in out.iter_mut().take(ch) {
+                *g *= inv;
+            }
+        }
+        out
+    };
 
     let raw_atten = dist_atten * cone_atten;
     let attenuation = 1.0 + (raw_atten - 1.0) * blend;
-    let raw_doppler = compute_doppler_ratio(
-        listener.position,
-        listener.velocity,
-        source.position,
-        source.velocity,
-        doppler,
-        source.doppler_scale,
-    );
+
+    let eff_factor = (doppler.factor * source.doppler_scale).max(0.0);
+    let raw_doppler = if eff_factor <= 1e-6 || doppler.speed_of_sound <= 1.0 || dist <= 1e-5 {
+        1.0
+    } else {
+        let has_vel = listener.velocity[0] != 0.0
+            || listener.velocity[1] != 0.0
+            || listener.velocity[2] != 0.0
+            || source.velocity[0] != 0.0
+            || source.velocity[1] != 0.0
+            || source.velocity[2] != 0.0;
+        if !has_vel {
+            1.0
+        } else {
+            // `u` points from source toward listener (`-to_source / dist`).
+            let u = scale(to_source, -inv_dist);
+            let v_ls = dot(listener.velocity, u);
+            let v_ss = dot(source.velocity, u);
+            let c = doppler.speed_of_sound;
+            let num = (c - eff_factor * v_ls).max(1.0);
+            let den = (c - eff_factor * v_ss).max(1.0);
+            (num / den).clamp(doppler.min_ratio.max(0.05), doppler.max_ratio.max(1.0))
+        }
+    };
     let doppler_ratio = 1.0 + (raw_doppler - 1.0) * blend;
 
     SpatialResult {
@@ -477,8 +515,9 @@ pub fn compute_pan_gains(
         SpeakerLayout::Stereo => {
             let pan = x_right.clamp(-1.0, 1.0);
             let angle = (pan + 1.0) * FRAC_PI_4;
-            out[0] = angle.cos().max(0.0);
-            out[1] = angle.sin().max(0.0);
+            let (s, c) = angle.sin_cos();
+            out[0] = c.max(0.0);
+            out[1] = s.max(0.0);
         }
         SpeakerLayout::Surround51 => {
             // Standard ITU-R BS.775 speaker azimuths in degrees (0° = front, +90° = right):

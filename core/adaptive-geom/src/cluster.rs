@@ -1520,8 +1520,8 @@ fn clusterize_mesh_internal(
             MAX_CLUSTER_TRIS,
             if mesh.is_foliage { 0.0 } else { 0.25 },
         );
-        let mut clusters = Vec::with_capacity(batch.descriptors.len());
-        for (cid, desc) in batch.descriptors.iter().enumerate() {
+        let build_one = |cid: usize| {
+            let desc = &batch.descriptors[cid];
             let v0 = desc.vertex_offset as usize;
             let v1 = v0 + desc.vertex_count as usize;
             let t0 = desc.triangle_offset as usize;
@@ -1537,7 +1537,7 @@ fn clusterize_mesh_internal(
                 local_colors.push(mesh.colors.get(vi).copied().unwrap_or([0.7, 0.7, 0.7]));
             }
             let local_tris = batch.triangle_indices[t0..t1].to_vec();
-            clusters.push(Cluster::from_local_data(
+            Cluster::from_local_data(
                 cid,
                 0,
                 &local_positions,
@@ -1547,9 +1547,14 @@ fn clusterize_mesh_internal(
                 src_verts,
                 mesh.is_foliage,
                 None,
-            ));
-        }
-        return clusters;
+            )
+        };
+        let count = batch.descriptors.len();
+        return if count >= 32 {
+            threads::each(count, build_one)
+        } else {
+            (0..count).map(build_one).collect()
+        };
     }
 
     let (min, max) = compute_aabb(&mesh.positions);

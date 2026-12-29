@@ -22,6 +22,8 @@ use super::state::TERRAIN_ENTITY;
 
 /// Effects going on at a time. The oldest that scripts started make room for new ones.
 const MOST: usize = 500;
+/// With fewer particles than this, waking other threads takes longer than they help.
+const WORTH_IT: usize = 4000;
 
 /// An effect of the level, ready to start.
 #[derive(Debug)]
@@ -161,9 +163,17 @@ impl Effects {
         }
     }
 
-    /// Goes on by one step, after everything has moved.
-    pub fn step(&mut self, seconds: f32, entities: &Entities, bodies: &Bodies, air: &Air) {
-        self.going.retain(|_, going| {
+    /// Goes on by one step, after everything has moved. Effects know nothing of each other, so many
+    /// go on at a time.
+    pub fn step(
+        &mut self,
+        seconds: f32,
+        entities: &Entities,
+        bodies: &Bodies,
+        air: &Air,
+        pool: &Pool,
+    ) {
+        let step = |going: &mut Going| {
             let Going {
                 running,
                 entity,
@@ -183,8 +193,15 @@ impl Effects {
                 except: *entity,
             };
             running.step(seconds, place, air, Some(&around));
-            !running.finished()
-        });
+        };
+        let particles = self.going.values().map(|going| going.running.count());
+        if particles.sum::<usize>() < WORTH_IT {
+            self.going.values_mut().for_each(step);
+        } else {
+            let mut all: Vec<&mut Going> = self.going.values_mut().collect();
+            pool.change(&mut all, 1, |going| step(going));
+        }
+        self.going.retain(|_, going| !going.running.finished());
     }
 
     /// Everything that has particles, after what it hangs on.

@@ -8,11 +8,11 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use live_link::level_document::{GroundLayer, is_identifier};
-use mlua::{
-    AnyUserData, Error, Function, Lua, MetaMethod, MultiValue, Table, UserDataFields,
-    UserDataMethods, Value, Variadic, Vector,
-};
+use mlua::ffi;
+use mlua::{Error, FromLua as _, Function, Lua, MultiValue, Table, Value, Variadic, Vector};
 
+use crate::entity::Often;
+pub(crate) use crate::entity::{EntityRef, EntityType, entity};
 use crate::host::{
     AnimationRequest, EffectRequest, EntityId, GameHost, GraphMotion, GraphValue, LevelRequest,
     LoadCenter, LoadPoint, LogLevel, Menu, MusicRequest, MusicSync, Ray, RayHit, ScreenText,
@@ -20,6 +20,7 @@ use crate::host::{
 };
 use crate::interface;
 use crate::net;
+use crate::quick;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
 use crate::value::{MAX_DEPTH, ScriptValue};
@@ -29,20 +30,8 @@ type Result<T> = mlua::Result<T>;
 /// Shortest pause between two runs of `task.every`, so that it cannot fall behind forever.
 const MIN_INTERVAL: f64 = 0.001;
 
-/// What a script holds when it holds an entity. The entity itself may be gone.
-pub(crate) struct EntityRef(pub(crate) EntityId);
-
-pub(crate) fn entity(lua: &Lua, id: EntityId) -> Result<AnyUserData> {
-    lua.create_any_userdata(EntityRef(id))
-}
-
 pub(crate) fn entity_or_nil(lua: &Lua, id: Option<EntityId>) -> Result<Value> {
     id.map_or(Ok(Value::Nil), |id| entity(lua, id).map(Value::UserData))
-}
-
-/// The entity a script handed over.
-pub(crate) fn entity_id(value: &AnyUserData) -> Result<EntityId> {
-    Ok(value.borrow::<EntityRef>()?.0)
 }
 
 pub(crate) fn fail<T>(message: impl std::fmt::Display) -> Result<T> {
@@ -142,7 +131,7 @@ fn copy(
             ScriptValue::Text(text.to_owned())
         }
         Value::Vector(v) => ScriptValue::Vec3([v.x(), v.y(), v.z()]),
-        Value::UserData(v) => ScriptValue::Entity(v.borrow::<EntityRef>()?.0),
+        Value::UserData(_) => ScriptValue::Entity(EntityRef::from_lua(value.clone(), lua)?.0),
         Value::Table(table) => {
             let length = table.raw_len();
             let mut list = Vec::new();
@@ -315,207 +304,222 @@ fn look_rotation(direction: Vec3) -> Result<Quat> {
     Ok(Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch))
 }
 
-fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
-    lua.register_userdata_type::<EntityRef>(|r| {
-        let s = shared.clone();
-        r.add_field_method_get("id", |_, this| Ok(this.0 as f64));
-        r.add_field_method_get("valid", move |_, this| {
-            Ok(!s.is_doomed(this.0) && s.host(|host| host.exists(this.0))?)
-        });
-        let s = shared.clone();
-        r.add_field_method_get("asleep", move |_, this| {
-            Ok(!s.is_doomed(this.0) && s.host(|host| host.is_asleep(this.0))?)
-        });
-        let s = shared.clone();
-        r.add_field_method_get("name", move |_, this| {
-            s.host(|host| host.name(this.0))?
-                .ok_or_else(|| s.missing(this.0))
-        });
-        let s = shared.clone();
-        r.add_field_method_get("parent", move |lua, this| {
-            entity_or_nil(lua, s.host(|host| host.parent(this.0))?)
-        });
-
-        let s = shared.clone();
-        r.add_field_method_get("position", move |_, this| {
-            Ok(vector(s.transform_of(this.0)?.translation))
-        });
-        let s = shared.clone();
-        r.add_field_method_set("position", move |_, this, v: Vector| {
-            let v = vec3("position", v)?;
-            s.change_transform(this.0, "position", |t| t.translation = v)
-        });
-        let s = shared.clone();
-        r.add_field_method_get("rotation", move |_, this| {
-            Ok(to_degrees(s.transform_of(this.0)?.rotation))
-        });
-        let s = shared.clone();
-        r.add_field_method_set("rotation", move |_, this, v: Vector| {
-            let q = from_degrees(vec3("rotation", v)?);
-            s.change_transform(this.0, "rotation", |t| t.rotation = q)
-        });
-        let s = shared.clone();
-        r.add_field_method_get("scale", move |_, this| {
-            Ok(vector(s.transform_of(this.0)?.scale))
-        });
-        let s = shared.clone();
-        r.add_field_method_set("scale", move |_, this, v: Vector| {
-            let v = vec3("scale", v)?;
-            if v.to_array().contains(&0.0) {
-                return fail("scale must not be zero");
-            }
-            s.change_transform(this.0, "scale", |t| t.scale = v)
-        });
-        crate::nav::entity_fields(r, shared);
-        crate::look::entity_fields(r, shared);
-        crate::breaking::entity_fields(r, shared);
-        crate::joints::entity_fields(r, shared);
-        crate::limp::entity_fields(r, shared);
-        crate::carry::entity_fields(r, shared);
-        crate::sequence::entity_fields(r, shared);
-        crate::paths::entity_fields(r, shared);
-        crate::water::entity_fields(r, shared);
-        crate::nav::entity_methods(r, shared);
-        crate::look::entity_methods(r, shared);
-        crate::breaking::entity_methods(r, shared);
-        crate::joints::entity_methods(r, shared);
-        crate::limp::entity_methods(r, shared);
-        crate::carry::entity_methods(r, shared);
-        crate::minds::entity_methods(r, shared);
-        crate::aim::entity_methods(r, shared);
-        crate::sequence::entity_methods(r, shared);
-        crate::paths::entity_methods(r, shared);
-        let s = shared.clone();
-        r.add_field_method_get("forward", move |_, this| {
-            let t = s.transform_of(this.0)?;
-            Ok(vector(t.rotation.rotate_vec(-Vec3::Z)))
-        });
-        let s = shared.clone();
-        r.add_field_method_get("velocity", move |_, this| {
-            Ok(vector(s.host(|host| host.velocity(this.0))?.unwrap_or(Vec3::ZERO)))
-        });
-        let s = shared.clone();
-        r.add_field_method_set("velocity", move |_, this, v: Vector| {
-            s.need_control("velocity", this.0)?;
-            let v = vec3("velocity", v)?;
-            s.host(|host| host.set_velocity(this.0, v))?
-                .map_err(Error::runtime)
-        });
-
-        crate::forces::entity_methods(r, shared);
-
-        let s = shared.clone();
-        r.add_method("has_tag", move |_, this, tag: String| {
-            s.host(|host| host.has_tag(this.0, &tag))
-        });
-        for (name, on) in [("add_tag", true), ("remove_tag", false)] {
-            let s = shared.clone();
-            r.add_method(name, move |_, this, tag: String| {
-                // Guests can do that with what is only on their own computer.
-                let own = s.phase.get() == Phase::Client && s.host(|host| host.is_local(this.0))?;
-                if !own {
-                    s.need_step(&format!("entity:{name}"))?;
-                }
-                if !is_identifier(&tag) {
-                    return fail(format_args!(
-                        "a tag has 1 to 64 letters, digits, `_`, `-` or `.`, and starts with a letter or `_`"
-                    ));
-                }
-                s.host(|host| host.set_tag(this.0, &tag, on))?
-                    .map_err(Error::runtime)
-            });
+/// Sets one of the fields that are vectors and are set all the time.
+pub(crate) fn set_field(s: &Shared, id: EntityId, field: Often, v: Vec3) -> Result<()> {
+    let what = field.name();
+    if field == Often::Velocity {
+        s.need_control(what, id)?;
+    }
+    if !v.is_finite() {
+        return fail(format_args!("{what} must be made of finite numbers"));
+    }
+    match field {
+        Often::Position => s.change_transform(id, what, |t| t.translation = v),
+        Often::Rotation => {
+            let q = from_degrees(v);
+            s.change_transform(id, what, |t| t.rotation = q)
         }
+        Often::Scale if v.to_array().contains(&0.0) => fail("scale must not be zero"),
+        Often::Scale => s.change_transform(id, what, |t| t.scale = v),
+        Often::Velocity => s
+            .host(|host| host.set_velocity(id, v))?
+            .map_err(Error::runtime),
+        Often::Forward | Often::Id | Often::Valid => {
+            fail(format_args!("`{what}` of an entity cannot be set"))
+        }
+    }
+}
+
+/// Changes a property, and remembers what it was where somebody waits for changes.
+pub(crate) fn set_property(
+    s: &Shared,
+    id: EntityId,
+    key: &str,
+    value: Option<ScriptValue>,
+) -> Result<()> {
+    let seen = s.side.get().shows
+        && s.nets.borrow().get(&id).is_some_and(|net| {
+            net.replicated
+                .as_ref()
+                .is_some_and(|keys| keys.contains_key(key))
+        });
+    let old = match seen {
+        true => s.host(|host| host.property(id, key))?,
+        false => None,
+    };
+    let changed = seen && old != value;
+    s.host(|host| host.set_property(id, key, value))?
+        .map_err(Error::runtime)?;
+    if changed && !s.is_replay() {
+        s.changes.borrow_mut().push((id, key.to_owned(), old));
+    }
+    Ok(())
+}
+
+fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
+    let mut made = EntityType::new(lua)?;
+    let r = &mut made;
+    let s = shared.clone();
+    r.add_field_method_get("id", |_, this| Ok(this.0 as f64));
+    r.add_field_method_get("valid", move |_, this| {
+        Ok(!s.is_doomed(this.0) && s.host(|host| host.exists(this.0))?)
+    });
+    let s = shared.clone();
+    r.add_field_method_get("asleep", move |_, this| {
+        Ok(!s.is_doomed(this.0) && s.host(|host| host.is_asleep(this.0))?)
+    });
+    let s = shared.clone();
+    r.add_field_method_get("name", move |_, this| {
+        s.host(|host| host.name(this.0))?
+            .ok_or_else(|| s.missing(this.0))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("parent", move |lua, this| {
+        entity_or_nil(lua, s.host(|host| host.parent(this.0))?)
+    });
+
+    let s = shared.clone();
+    r.add_field_method_get("position", move |_, this| {
+        Ok(vector(s.transform_of(this.0)?.translation))
+    });
+    let s = shared.clone();
+    r.add_field_method_set("position", move |_, this, v: Vector| {
+        set_field(&s, this.0, Often::Position, Vec3::new(v.x(), v.y(), v.z()))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("rotation", move |_, this| {
+        Ok(to_degrees(s.transform_of(this.0)?.rotation))
+    });
+    let s = shared.clone();
+    r.add_field_method_set("rotation", move |_, this, v: Vector| {
+        set_field(&s, this.0, Often::Rotation, Vec3::new(v.x(), v.y(), v.z()))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("scale", move |_, this| {
+        Ok(vector(s.transform_of(this.0)?.scale))
+    });
+    let s = shared.clone();
+    r.add_field_method_set("scale", move |_, this, v: Vector| {
+        set_field(&s, this.0, Often::Scale, Vec3::new(v.x(), v.y(), v.z()))
+    });
+    crate::nav::entity_fields(r, shared);
+    crate::look::entity_fields(r, shared);
+    crate::breaking::entity_fields(r, shared);
+    crate::joints::entity_fields(r, shared);
+    crate::limp::entity_fields(r, shared);
+    crate::carry::entity_fields(r, shared);
+    crate::sequence::entity_fields(r, shared);
+    crate::paths::entity_fields(r, shared);
+    crate::water::entity_fields(r, shared);
+    crate::nav::entity_methods(r, shared);
+    crate::look::entity_methods(r, shared);
+    crate::breaking::entity_methods(r, shared);
+    crate::joints::entity_methods(r, shared);
+    crate::limp::entity_methods(r, shared);
+    crate::carry::entity_methods(r, shared);
+    crate::minds::entity_methods(r, shared);
+    crate::aim::entity_methods(r, shared);
+    crate::sequence::entity_methods(r, shared);
+    crate::paths::entity_methods(r, shared);
+    let s = shared.clone();
+    r.add_field_method_get("forward", move |_, this| {
+        let t = s.transform_of(this.0)?;
+        Ok(vector(t.rotation.rotate_vec(-Vec3::Z)))
+    });
+    let s = shared.clone();
+    r.add_field_method_get("velocity", move |_, this| {
+        Ok(vector(
+            s.host(|host| host.velocity(this.0))?.unwrap_or(Vec3::ZERO),
+        ))
+    });
+    let s = shared.clone();
+    r.add_field_method_set("velocity", move |_, this, v: Vector| {
+        set_field(&s, this.0, Often::Velocity, Vec3::new(v.x(), v.y(), v.z()))
+    });
+
+    crate::forces::entity_methods(r, shared);
+
+    let s = shared.clone();
+    r.add_method("has_tag", move |_, this, tag: String| {
+        s.host(|host| host.has_tag(this.0, &tag))
+    });
+    for (name, on) in [("add_tag", true), ("remove_tag", false)] {
         let s = shared.clone();
-        r.add_method("get", move |lua, this, key: String| {
-            match s.host(|host| host.property(this.0, &key))? {
-                Some(value) => to_lua(lua, &value),
-                None => Ok(Value::Nil),
+        r.add_method(name, move |_, this, tag: String| {
+            // Guests can do that with what is only on their own computer.
+            let own = s.phase.get() == Phase::Client && s.host(|host| host.is_local(this.0))?;
+            if !own {
+                s.need_step(&format!("entity:{name}"))?;
             }
-        });
-        let s = shared.clone();
-        r.add_method("set", move |lua, this, (key, value): (String, Value)| {
-            s.need_control("entity:set", this.0)?;
-            let value = from_lua_or_nil(lua, &s, &value)?;
-            let seen = s.side.get().shows
-                && s.nets.borrow().get(&this.0).is_some_and(|net| {
-                    net.replicated.as_ref().is_some_and(|keys| keys.contains_key(&key))
-                });
-            let old = match seen {
-                true => s.host(|host| host.property(this.0, &key))?,
-                false => None,
-            };
-            let changed = seen && old != value;
-            s.host(|host| host.set_property(this.0, &key, value))?
-                .map_err(Error::runtime)?;
-            if changed && !s.is_replay() {
-                s.changes.borrow_mut().push((this.0, key, old));
+            if !is_identifier(&tag) {
+                return fail(format_args!(
+                    "a tag has 1 to 64 letters, digits, `_`, `-` or `.`, and starts with a letter or `_`"
+                ));
             }
-            Ok(())
-        });
-        let s = shared.clone();
-        r.add_method("send", move |lua, this, (name, data): (String, Value)| {
-            send(lua, &s, "entity:send", Some(this.0), name, &data)
-        });
-        let s = shared.clone();
-        r.add_method("call", move |lua, this, args: (String, Variadic<Value>)| {
-            net::call(lua, &s, this.0, args)
-        });
-        let s = shared.clone();
-        r.add_method("destroy", move |_, this, ()| {
-            // What is only here may go at any time.
-            let anytime = matches!(s.phase.get(), Phase::Client | Phase::Frame);
-            if !anytime || !s.host(|host| host.is_local(this.0))? {
-                s.need_step("entity:destroy")?;
-            }
-            // Its children stop acting at once as well.
-            let gone = s.host(|host| match host.exists(this.0) {
-                true => host.subtree(this.0),
-                false if host.is_asleep(this.0) => vec![this.0],
-                false => Vec::new(),
-            })?;
-            s.doomed.borrow_mut().extend(gone);
-            Ok(())
-        });
-        let s = shared.clone();
-        r.add_method("keep_loaded", move |_, this, keep: bool| {
-            s.need_step("entity:keep_loaded")?;
-            s.host(|host| host.keep_loaded(this.0, keep))?
+            s.host(|host| host.set_tag(this.0, &tag, on))?
                 .map_err(Error::runtime)
         });
-        let s = shared.clone();
-        r.add_method("look_at", move |_, this, point: Vector| {
-            let from = s.transform_of(this.0)?.translation;
-            let q = look_rotation(vec3("the point", point)? - from)?;
-            s.change_transform(this.0, "entity:look_at", |t| t.rotation = q)
-        });
-        let s = shared.clone();
-        r.add_method(
-            "play_animation",
-            move |_, this, (clip, options): (String, Option<Table>)| {
-                s.need_running("entity:play_animation")?;
-                let options = Options::new(options, &["loop", "speed", "blend"])?;
-                let request = AnimationRequest {
-                    clip: Some(clip),
-                    looping: options.flag("loop")?,
-                    speed: options.number("speed", 1.0)?,
-                    blend: options.number("blend", 0.2)?.max(0.0),
-                    everyone: s.is_for_everyone(),
-                };
-                if s.is_replay() {
-                    return Ok(());
-                }
-                s.host(|host| host.play_animation(this.0, request))?
-                    .map_err(Error::runtime)
-            },
-        );
-        let s = shared.clone();
-        r.add_method("stop_animation", move |_, this, blend: Option<f64>| {
-            s.need_running("entity:stop_animation")?;
+    }
+    let s = shared.clone();
+    r.add_method("get", move |lua, this, key: String| {
+        match s.host(|host| host.property(this.0, &key))? {
+            Some(value) => to_lua(lua, &value),
+            None => Ok(Value::Nil),
+        }
+    });
+    let s = shared.clone();
+    r.add_method("set", move |lua, this, (key, value): (String, Value)| {
+        s.need_control("entity:set", this.0)?;
+        let value = from_lua_or_nil(lua, &s, &value)?;
+        set_property(&s, this.0, &key, value)
+    });
+    let s = shared.clone();
+    r.add_method("send", move |lua, this, (name, data): (String, Value)| {
+        send(lua, &s, "entity:send", Some(this.0), name, &data)
+    });
+    let s = shared.clone();
+    r.add_method("call", move |lua, this, args: (String, Variadic<Value>)| {
+        net::call(lua, &s, this.0, args)
+    });
+    let s = shared.clone();
+    r.add_method("destroy", move |_, this, ()| {
+        // What is only here may go at any time.
+        let anytime = matches!(s.phase.get(), Phase::Client | Phase::Frame);
+        if !anytime || !s.host(|host| host.is_local(this.0))? {
+            s.need_step("entity:destroy")?;
+        }
+        // Its children stop acting at once as well.
+        let gone = s.host(|host| match host.exists(this.0) {
+            true => host.subtree(this.0),
+            false if host.is_asleep(this.0) => vec![this.0],
+            false => Vec::new(),
+        })?;
+        s.doomed.borrow_mut().extend(gone);
+        Ok(())
+    });
+    let s = shared.clone();
+    r.add_method("keep_loaded", move |_, this, keep: bool| {
+        s.need_step("entity:keep_loaded")?;
+        s.host(|host| host.keep_loaded(this.0, keep))?
+            .map_err(Error::runtime)
+    });
+    let s = shared.clone();
+    r.add_method("look_at", move |_, this, point: Vector| {
+        let from = s.transform_of(this.0)?.translation;
+        let q = look_rotation(vec3("the point", point)? - from)?;
+        s.change_transform(this.0, "entity:look_at", |t| t.rotation = q)
+    });
+    let s = shared.clone();
+    r.add_method(
+        "play_animation",
+        move |_, this, (clip, options): (String, Option<Table>)| {
+            s.need_running("entity:play_animation")?;
+            let options = Options::new(options, &["loop", "speed", "blend"])?;
             let request = AnimationRequest {
-                clip: None,
-                looping: false,
-                speed: 1.0,
-                blend: finite("blend", blend.unwrap_or(0.2))?.max(0.0),
+                clip: Some(clip),
+                looping: options.flag("loop")?,
+                speed: options.number("speed", 1.0)?,
+                blend: options.number("blend", 0.2)?.max(0.0),
                 everyone: s.is_for_everyone(),
             };
             if s.is_replay() {
@@ -523,103 +527,101 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
             }
             s.host(|host| host.play_animation(this.0, request))?
                 .map_err(Error::runtime)
-        });
-        let s = shared.clone();
-        r.add_method(
-            "animate",
-            move |_, this, (name, value): (String, Option<Value>)| {
-                s.need_running("entity:animate")?;
-                let value = match value {
-                    None | Some(Value::Nil) => GraphValue::Trigger,
-                    Some(Value::Boolean(value)) => GraphValue::Switch(value),
-                    Some(Value::Integer(value)) => GraphValue::Number(value as f64),
-                    Some(Value::Number(value)) => GraphValue::Number(value),
-                    Some(other) => {
-                        return Err(Error::runtime(format!(
-                            "an animation graph takes numbers and booleans, not a {}",
-                            other.type_name()
-                        )));
-                    }
-                };
-                if s.is_replay() {
-                    return Ok(());
+        },
+    );
+    let s = shared.clone();
+    r.add_method("stop_animation", move |_, this, blend: Option<f64>| {
+        s.need_running("entity:stop_animation")?;
+        let request = AnimationRequest {
+            clip: None,
+            looping: false,
+            speed: 1.0,
+            blend: finite("blend", blend.unwrap_or(0.2))?.max(0.0),
+            everyone: s.is_for_everyone(),
+        };
+        if s.is_replay() {
+            return Ok(());
+        }
+        s.host(|host| host.play_animation(this.0, request))?
+            .map_err(Error::runtime)
+    });
+    let s = shared.clone();
+    r.add_method(
+        "animate",
+        move |_, this, (name, value): (String, Option<Value>)| {
+            let value = match value {
+                None | Some(Value::Nil) => GraphValue::Trigger,
+                Some(Value::Boolean(value)) => GraphValue::Switch(value),
+                Some(Value::Integer(value)) => GraphValue::Number(value as f64),
+                Some(Value::Number(value)) => GraphValue::Number(value),
+                Some(other) => {
+                    return Err(Error::runtime(format!(
+                        "an animation graph takes numbers and booleans, not a {}",
+                        other.type_name()
+                    )));
                 }
-                let everyone = s.is_for_everyone();
-                s.host(|host| host.set_graph_value(this.0, &name, value, everyone))?
-                    .map_err(Error::runtime)
-            },
-        );
-        let s = shared.clone();
-        r.add_method(
-            "set_shape",
-            move |_, this, (name, weight): (String, Option<f64>)| {
-                s.need_running("entity:set_shape")?;
-                let weight = weight.map(|w| finite("weight", w)).transpose()?;
-                if s.is_replay() {
-                    return Ok(());
-                }
-                let everyone = s.is_for_everyone();
-                s.host(|host| host.set_shape(this.0, &name, weight, everyone))?
-                    .map_err(Error::runtime)
-            },
-        );
-        let s = shared.clone();
-        r.add_method("shapes", move |_, this, ()| {
-            s.host(|host| host.shapes(this.0))?.map_err(Error::runtime)
-        });
-        let s = shared.clone();
-        r.add_method("animation_state", move |_, this, machine: String| {
-            s.host(|host| host.graph_state(this.0, &machine))?
+            };
+            animate(&s, this.0, &name, value)
+        },
+    );
+    let s = shared.clone();
+    r.add_method(
+        "set_shape",
+        move |_, this, (name, weight): (String, Option<f64>)| {
+            s.need_running("entity:set_shape")?;
+            let weight = weight.map(|w| finite("weight", w)).transpose()?;
+            if s.is_replay() {
+                return Ok(());
+            }
+            let everyone = s.is_for_everyone();
+            s.host(|host| host.set_shape(this.0, &name, weight, everyone))?
                 .map_err(Error::runtime)
-        });
-        let s = shared.clone();
-        r.add_method(
-            "warp",
-            move |_, this, (name, place, facing): (String, Option<Vector>, Option<f64>)| {
-                s.need_running("entity:warp")?;
-                let place = place.map(|place| vec3("the place", place)).transpose()?;
-                let facing = facing.map(|facing| finite("facing", facing)).transpose()?;
-                if place.is_none() && facing.is_some() {
-                    return fail("entity:warp needs a place to face from");
-                }
-                if s.is_replay() {
-                    return Ok(());
-                }
-                let to = place.map(|place| WarpTo { place, facing });
-                s.host(|host| host.warp(this.0, &name, to))?
-                    .map_err(Error::runtime)
-            },
-        );
-        let s = shared.clone();
-        r.add_method("animation_motion", move |_, this, ()| {
-            let motion = s.host(|host| host.graph_motion(this.0))?;
-            let GraphMotion { velocity, turn } = motion.ok_or_else(|| {
-                Error::runtime("the entity has no animation graph, so nothing moves it")
-            })?;
-            Ok((vector(velocity), turn.to_degrees()))
-        });
+        },
+    );
+    let s = shared.clone();
+    r.add_method("shapes", move |_, this, ()| {
+        s.host(|host| host.shapes(this.0))?.map_err(Error::runtime)
+    });
+    let s = shared.clone();
+    r.add_method("animation_state", move |_, this, machine: String| {
+        s.host(|host| host.graph_state(this.0, &machine))?
+            .map_err(Error::runtime)
+    });
+    let s = shared.clone();
+    r.add_method(
+        "warp",
+        move |_, this, (name, place, facing): (String, Option<Vector>, Option<f64>)| {
+            s.need_running("entity:warp")?;
+            let place = place.map(|place| vec3("the place", place)).transpose()?;
+            let facing = facing.map(|facing| finite("facing", facing)).transpose()?;
+            if place.is_none() && facing.is_some() {
+                return fail("entity:warp needs a place to face from");
+            }
+            if s.is_replay() {
+                return Ok(());
+            }
+            let to = place.map(|place| WarpTo { place, facing });
+            s.host(|host| host.warp(this.0, &name, to))?
+                .map_err(Error::runtime)
+        },
+    );
+    let s = shared.clone();
+    r.add_method("animation_motion", move |_, this, ()| {
+        let motion = s.host(|host| host.graph_motion(this.0))?;
+        let GraphMotion { velocity, turn } = motion.ok_or_else(|| {
+            Error::runtime("the entity has no animation graph, so nothing moves it")
+        })?;
+        Ok((vector(velocity), turn.to_degrees()))
+    });
 
-        r.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
-            Ok(other.borrow::<EntityRef>().is_ok_and(|other| other.0 == this.0))
-        });
-        let s = shared.clone();
-        r.add_meta_method(MetaMethod::ToString, move |_, this, ()| {
-            let name = s.host(|host| host.name(this.0))?;
-            Ok(format!("Entity({}, {})", this.0, name.as_deref().unwrap_or("gone")))
-        });
-        // Reached only for names that no field or method above has.
-        r.add_meta_method(MetaMethod::Index, |_, _, key: Value| {
-            let key = show(&key)?;
-            fail::<Value>(format_args!(
-                "an entity has no `{key}`; properties are read with entity:get(\"{key}\")"
-            ))
-        });
-        r.add_meta_method(MetaMethod::NewIndex, |_, _, (key, _): (Value, Value)| {
-            let key = show(&key)?;
-            fail::<()>(format_args!(
-                "`{key}` of an entity cannot be set; properties are set with entity:set(\"{key}\", value)"
-            ))
-        });
+    let s = shared.clone();
+    made.install(shared, move |_, this| {
+        let name = s.host(|host| host.name(this.0))?;
+        Ok(format!(
+            "Entity({}, {})",
+            this.0,
+            name.as_deref().unwrap_or("gone")
+        ))
     })
 }
 
@@ -676,6 +678,23 @@ impl<'a> Library<'a> {
             .create_function(move |lua, args: A| function(lua, &shared, args))?;
         self.table.raw_set(name, function)
     }
+
+    /// One that scripts call all the time, see [`quick`].
+    fn add_quick<A, R>(
+        &self,
+        name: &str,
+        usual: ffi::lua_CFunction,
+        function: impl Fn(&Lua, &Rc<Shared>, A) -> Result<R> + 'static,
+    ) -> Result<()>
+    where
+        A: mlua::FromLuaMulti,
+        R: mlua::IntoLuaMulti,
+    {
+        self.add(name, function)?;
+        let whole = self.table.raw_get(name)?;
+        let quick = quick::function(self.lua, self.shared, usual, whole)?;
+        self.table.raw_set(name, quick)
+    }
 }
 
 pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
@@ -707,8 +726,8 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
 }
 
 fn world(lib: &Library<'_>) -> Result<()> {
-    lib.add("time", |_, s, ()| Ok(s.time.get()))?;
-    lib.add("find", |lua, s, name: String| {
+    lib.add_quick("time", quick::time, |_, s, ()| Ok(s.time.get()))?;
+    lib.add_quick("find", quick::find, |lua, s, name: String| {
         entity_or_nil(lua, s.host(|host| host.find_by_name(&name))?)
     })?;
     lib.add("find_all", |lua, s, tag: String| {
@@ -762,7 +781,9 @@ fn world(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add(
         "raycast",
-        |lua, s, (origin, direction, distance, ignore): (Vector, Vector, f64, Option<AnyUserData>)| {
+        |lua,
+         s,
+         (origin, direction, distance, ignore): (Vector, Vector, f64, Option<EntityRef>)| {
             let ray = ray(lua, s, origin, direction, distance, ignore)?;
             raycast(lua, s, |host| host.raycast(ray))
         },
@@ -774,12 +795,14 @@ fn world(lib: &Library<'_>) -> Result<()> {
     })?;
     lib.add(
         "load_around",
-        |_, s, (name, center, reach): (String, Value, Option<f64>)| {
+        |lua, s, (name, center, reach): (String, Value, Option<f64>)| {
             s.need_step("world.load_around")?;
             let at = match &center {
                 Value::Nil => None,
                 Value::Vector(at) => Some(LoadCenter::Place(vec3("the place", *at)?)),
-                Value::UserData(it) => Some(LoadCenter::Entity(entity_id(it)?)),
+                Value::UserData(_) => Some(LoadCenter::Entity(
+                    EntityRef::from_lua(center.clone(), lua)?.0,
+                )),
                 other => {
                     return fail(format_args!(
                         "world.load_around needs an entity, a vector or nil, not a {}",
@@ -828,7 +851,7 @@ pub(crate) fn ray(
     origin: Vector,
     direction: Vector,
     distance: f64,
-    ignore: Option<AnyUserData>,
+    ignore: Option<EntityRef>,
 ) -> Result<Ray> {
     shared.charge(lua, 50)?;
     Ok(Ray {
@@ -837,7 +860,7 @@ pub(crate) fn ray(
             .try_normalize_scaled()
             .ok_or_else(|| Error::runtime("the direction must not be zero"))?,
         max_distance: finite("the distance", distance)?.max(0.0),
-        ignore: ignore.as_ref().map(entity_id).transpose()?,
+        ignore: ignore.map(|ignore| ignore.0),
     })
 }
 
@@ -856,6 +879,25 @@ pub(crate) fn raycast(
     table.raw_set("distance", hit.distance)?;
     set_material(lua, shared, &table, hit.point, hit.entity)?;
     Ok(Some(table))
+}
+
+/// The table that tells a script of a touch. Where much falls and rolls these are by far the most
+/// common tables that the engine makes, so it is filled in one go.
+pub(crate) fn touch(lua: &Lua, point: Vec3, normal: Vec3, impulse: f32) -> Result<Table> {
+    // SAFETY: The closure makes one table on a stack that was checked for it and for one value
+    // more, and the names end with a zero. Nothing in it unwinds or needs dropping.
+    unsafe {
+        lua.exec_raw((), |state| {
+            ffi::luaL_checkstack(state, 2, std::ptr::null());
+            ffi::lua_createtable(state, 0, 4);
+            for (name, v) in [(c"point", point), (c"normal", normal)] {
+                ffi::lua_pushvector(state, v.x, v.y, v.z);
+                ffi::lua_rawsetfield(state, -2, name.as_ptr());
+            }
+            ffi::lua_pushnumber(state, f64::from(impulse));
+            ffi::lua_rawsetfield(state, -2, c"impulse".as_ptr());
+        })
+    }
 }
 
 /// Says in the table of a touch what the ground is like there, if it was the ground.
@@ -940,11 +982,7 @@ fn play_or_post(s: &Shared, sound: String, options: Option<Table>, what: &str) -
         options,
         &["at", "on", "volume", "pitch", "loop", "params", "state"],
     )?;
-    let on = options
-        .get::<AnyUserData>("on")?
-        .as_ref()
-        .map(entity_id)
-        .transpose()?;
+    let on = options.get::<EntityRef>("on")?.map(|on| on.0);
     let request = SoundRequest {
         sound,
         at: options.get("at")?.map(|at| vec3("at", at)).transpose()?,
@@ -1141,7 +1179,7 @@ fn effects(lib: &Library<'_>) -> Result<()> {
                     "opacity",
                 ],
             )?;
-            let entity = options.get::<AnyUserData>("on")?;
+            let entity = options.get::<EntityRef>("on")?;
             let tint = match options.get("tint")? {
                 Some(tint) => vec3("tint", tint)?.max(Vec3::ZERO),
                 None => Vec3::ONE,
@@ -1149,7 +1187,7 @@ fn effects(lib: &Library<'_>) -> Result<()> {
             let opacity = options.number("opacity", 1.0)?.clamp(0.0, 1.0);
             let request = EffectRequest {
                 effect,
-                entity: entity.as_ref().map(entity_id).transpose()?,
+                entity: entity.map(|entity| entity.0),
                 at: match options.get("at")? {
                     Some(at) => vec3("at", at)?,
                     None if entity.is_some() => Vec3::ZERO,
@@ -1495,21 +1533,38 @@ pub(crate) fn basics(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 _ => return fail("math.random needs whole numbers"),
             };
         }
-        let mut rng = s.rng.borrow_mut();
-        let (low, high) = match args.len() {
-            0 => return Ok(rng.next_f64_unit()),
-            1 => (1, bounds[0]),
-            2 => (bounds[0], bounds[1]),
+        let bounds = match args.len() {
+            0 => None,
+            1 => Some((1, bounds[0])),
+            2 => Some((bounds[0], bounds[1])),
             _ => return fail("math.random takes at most two numbers"),
         };
-        if low > high {
+        if let Some((low, high)) = bounds
+            && low > high
+        {
             return fail(format_args!("math.random: {low} to {high} is empty"));
         }
-        // Both bounds are below 2^53, so the span fits and the remainder's bias is negligible.
-        let span = (high - low) as u64 + 1;
-        Ok((low + (rng.next_u64() % span) as i64) as f64)
+        Ok(quick::draw(&mut s.rng.borrow_mut(), bounds))
     })?;
-    math.raw_set("random", random)
+    math.raw_set(
+        "random",
+        quick::function(lua, shared, quick::random, random)?,
+    )
+}
+
+pub(crate) fn animate(
+    shared: &Shared,
+    entity: EntityId,
+    name: &str,
+    value: GraphValue,
+) -> Result<()> {
+    shared.need_running("entity:animate")?;
+    if shared.is_replay() {
+        return Ok(());
+    }
+    let everyone = shared.is_for_everyone();
+    let set = shared.host(|host| host.set_graph_value(entity, name, value, everyone))?;
+    set.map_err(Error::runtime)
 }
 
 fn only_while_loading(shared: &Shared, what: &str) -> Result<()> {
@@ -1575,9 +1630,17 @@ mod tests {
         let lua = Lua::new();
         let shared = Rc::new(Shared::new(ScriptLimits::default()));
         register_entity(&lua, &shared).unwrap();
-        let meta = entity(&lua, 1).unwrap().metatable().unwrap();
-        let read = names(&lua, meta.get("__index").unwrap());
-        let written = names(&lua, meta.get("__newindex").unwrap());
+        let held = entity(&lua, 1).unwrap();
+        // SAFETY: an entity has a metatable, which takes its place on the stack.
+        let meta: Table = unsafe {
+            lua.exec_raw(held, |state| {
+                ffi::lua_getmetatable(state, 1);
+                ffi::lua_remove(state, 1);
+            })
+        }
+        .unwrap();
+        let read = names(&lua, meta.raw_get("__index").unwrap());
+        let written = names(&lua, meta.raw_get("__newindex").unwrap());
         // One field, one method and one that can be set, so the lists are what they should be.
         assert!(
             read.contains("valid") && read.contains("walk_to"),

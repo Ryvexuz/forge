@@ -9,6 +9,8 @@ description = "Shows live in Tracy where the time of a frame goes. Without the f
 [features]
 # Off for everybody else: the program then listens for the profiler on this computer.
 tracy = ["dep:tracy-client"]
+# Adds up what each zone takes, for `measure` in a rehearsal. Needs nothing else.
+sums = []
 
 [dependencies]
 # 0.19.1 speaks the protocol of Tracy 0.15.0, and no other version of it. It records only while the

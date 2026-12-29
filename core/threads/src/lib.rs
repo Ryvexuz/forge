@@ -17,9 +17,11 @@
 //! `FORGE_THREADS=4` sets the size of the shared pool, for measuring.
 
 mod graph;
+mod later;
 mod pool;
 
 pub use graph::{GraphBuildError, TaskGraph, TaskId, TaskOutcome};
+pub use later::Later;
 pub use pool::{Pool, Scope, each, for_frames, is_beside, scope, spawn_beside};
 /// Parallel iterators, for inside of [`Pool::run`].
 pub use rayon::prelude;

@@ -13,6 +13,8 @@ const THICK: f32 = 0.25;
 const THICKER: f32 = 0.6;
 const TOPS: f32 = 0.3;
 const SLICES: i32 = 2;
+// Whether pictures add up. Then each looks along one of the slices, and the next two along the other.
+override adds_up: bool = false;
 const STEPS: i32 = 6;       // to each side
 const WAY_STEPS: i32 = 14;
 const PI: f32 = 3.14159265;
@@ -82,7 +84,11 @@ fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: 
     let each = 2.0 * wide / vec2<f32>(last + 1);
     let corner = 0.5 * each - wide;
     var open = 0.0;
-    for (var i = 0; i < SLICES; i = i + 1) {
+    // Half of the pixels take the one and half the other. The light nearby keeps every second pixel for a picture, so a
+    // pixel changes after two.
+    let first = (pixel.x + pixel.y + i32(g.shift.z / 11.176476)) & 1;
+    for (var k = 0; k < select(SLICES, 1, adds_up); k = k + 1) {
+        let i = select(k, first, adds_up);
         let angle = (f32(i) + turn.x) * PI / f32(SLICES);
         let across = vec3<f32>(cos(angle), sin(angle), 0.0);
         let way = across - eye * dot(across, eye);
@@ -101,8 +107,8 @@ fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: 
             let lowest = -side * normal.y;
             // Rounded to the next 32nd. Steps seldom meet the very top of a thing, so its front goes a little further.
             let start = low * whole + 0.5 - vec2<f32>(side * TOPS, 0.0);
-            for (var k = 0; k < STEPS; k = k + 1) {
-                let r = (f32(k) + turn.y) / f32(STEPS);
+            for (var s = 0; s < STEPS; s = s + 1) {
+                let r = (f32(s) + turn.y) / f32(STEPS);
                 let off = vec2<f32>(across.x, -across.y) * (side * (r * r * reach + 1.0));
                 let at = clamp(pixel + vec2<i32>(round(off)), vec2<i32>(0), last);
                 let z = textureLoad(distances, at, 0).r;
@@ -134,7 +140,8 @@ fn openness(pixel: vec2<i32>, p: vec3<f32>, n: vec3<f32>, eye: vec3<f32>, turn: 
         }
         open = open + size * all * (1.0 - f32(countOneBits(shut)) / 32.0);
     }
-    return clamp(open / f32(SLICES), 0.0, 1.0);
+    // A slice alone can be worth more than one. The blur takes them together.
+    return select(clamp(open / f32(SLICES), 0.0, 1.0), max(open, 0.0), adds_up);
 }
 
 // How much of the light from a direction gets past what the picture shows within `long` metres.

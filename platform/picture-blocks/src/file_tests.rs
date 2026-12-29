@@ -285,3 +285,56 @@ fn broken_files_are_refused_without_harm() {
         assert!(open(&bytes).is_err(), "{value} at {at}");
     }
 }
+
+#[test]
+fn parallel_uastc_and_bc7_bytes_of_match_reference() {
+    let sample = open(UASTC).unwrap();
+    let held = &UASTC[sample.levels[0].clone()];
+    let raw_32 = sample.plain(held, 0).unwrap();
+    // Tile 32x32 (64 blocks) into 256x256 (4096 blocks) to exercise parallel chunks.
+    let mut raw_256 = Vec::with_capacity(4096 * 16);
+    for _ in 0..64 {
+        raw_256.extend_from_slice(&raw_32);
+    }
+    let bc7 = transcode_uastc_level_bc7(&raw_256).unwrap();
+    let mut seq_bc7 = vec![0_u8; raw_256.len()];
+    for (s, d) in raw_256
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(seq_bc7.as_chunks_mut::<16>().0)
+    {
+        *d = basisu::uastc::bc7::transcode_uastc_to_bc7(s).unwrap();
+    }
+    assert_eq!(bc7, seq_bc7);
+
+    let rgba = unpack_uastc_level_rgba(&raw_256, 256, 256).unwrap();
+    let mut seq_rgba = vec![0_u8; 256 * 256 * 4];
+    basisu::dispatch::transcode_uastc(
+        &raw_256,
+        true,
+        64,
+        64,
+        256,
+        256,
+        basisu::dispatch::target::RGBA32,
+        0,
+        &mut seq_rgba,
+    )
+    .unwrap();
+    assert_eq!(rgba, seq_rgba);
+
+    // Direct u8 BC7 bytes_of must match Stored::rows float-roundtrip bit-for-bit.
+    let fast_bytes = bytes_of(&bc7, Layout::Blocks(Blocks::Bc7), (256, 256)).unwrap();
+    let mut ref_bytes = Vec::with_capacity(256 * 256 * 4);
+    Stored {
+        size: [256, 256],
+        layout: Layout::Blocks(Blocks::Bc7),
+        at: 0..bc7.len(),
+    }
+    .rows(&bc7, |row| {
+        ref_bytes.extend(row.as_flattened().iter().map(|v| (v * 255.0 + 0.5) as u8));
+    })
+    .unwrap();
+    assert_eq!(fast_bytes, ref_bytes);
+}

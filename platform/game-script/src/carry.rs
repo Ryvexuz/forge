@@ -5,12 +5,11 @@ use std::rc::Rc;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use mlua::{
-    Error, IntoLuaMulti as _, Table, UserDataFields, UserDataMethods, UserDataRef,
-    UserDataRegistry, Vector,
-};
+use mlua::{Error, IntoLuaMulti as _, Table, Vector};
 
-use crate::api::{EntityRef, Options, entity_or_nil, from_degrees, to_degrees, vec3, vector};
+use crate::api::{
+    EntityRef, EntityType, Options, entity_or_nil, from_degrees, to_degrees, vec3, vector,
+};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -41,11 +40,11 @@ pub trait CarryHost {
     fn joint_place(&self, entity: EntityId, joint: &str) -> Result<Transform, String>;
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method(
         "attach_to",
-        move |lua, this, (to, options): (UserDataRef<EntityRef>, Option<Table>)| {
+        move |lua, this, (to, options): (EntityRef, Option<Table>)| {
             s.need_step("entity:attach_to")?;
             s.charge(lua, JOINT_WORK)?;
             let options = Options::new(options, &["joint", "position", "rotation", "keep", "seconds"])?;
@@ -101,7 +100,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("carrier", move |lua, this| {
         let carrier = s.host(|host| host.carrying().and_then(|host| host.carrier(this.0)))?;

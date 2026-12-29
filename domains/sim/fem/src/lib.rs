@@ -18,8 +18,9 @@ pub mod voxel_mesh;
 
 pub use config::{ConfigError, FemConfig};
 pub use elasticity::{
-    ElasticMaterial, TetElasticProblem, TetElasticSolution, ThermalStrainLoad, TractionFace,
-    solve_cantilever_beam, solve_tet3d_elasticity, solve_tet3d_elasticity_general, von_mises,
+    ElasticMaterial, PreparedTetElastic, TetElasticProblem, TetElasticSolution, ThermalStrainLoad,
+    TractionFace, solve_cantilever_beam, solve_tet3d_elasticity, solve_tet3d_elasticity_general,
+    von_mises,
 };
 pub use elasticity::{PressureLoadError, pressure_traction_faces};
 pub use mesh::{tet_det6, MeshError, TetMesh, Vec3};
@@ -41,7 +42,7 @@ pub use solid_modal::{
     SolidModalOptions, SolidModalResult, SolidModalSystem, assemble_solid_tet10,
     modal_3d_lowest_modes_sparse, solve_solid_modal_system, to_numerics_csr,
 };
-pub use solver::{solve_dense, CsrBuilder, CsrMatrix, DirectFactor, SolverError};
+pub use solver::{solve_dense, CsrBuilder, CsrMatrix, DirectFactor, DirichletFactor, SolverError};
 pub use stress_analysis::{
     FailureCriterion, PrincipalStresses, SafetyFactorReport, StressAnalysisError,
     equivalent_stress, evaluate_field_safety, evaluate_von_mises_scalar_safety,

@@ -1,6 +1,8 @@
 //! Straight-sided, ten-node tetrahedra for small-strain isotropic elasticity.
 
-use crate::{CsrBuilder, FemConfig, SolverError, TetMesh, Vec3, tet_det6};
+use crate::solid_modal::compute_tet10_stiffnesses_parallel;
+use crate::solver::{Block3CsrAssembler, DirichletFactor};
+use crate::{FemConfig, SolverError, TetMesh, Vec3, tet_det6};
 use std::collections::{BTreeMap, BTreeSet};
 
 const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
@@ -192,7 +194,8 @@ impl Tet10Mesh {
         let mu = youngs / (2.0 * (1.0 + nu));
         let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu);
         let n = 3 * self.nodes.len();
-        let mut builder = CsrBuilder::new(n, cfg.max_dofs)?;
+        let mut assembler =
+            Block3CsrAssembler::from_elements(self.nodes.len(), &self.elements, cfg.max_dofs)?;
         let mut rhs = vec![0.; n];
         for &(node, f) in forces {
             if node >= self.nodes.len() || !f.is_finite() {
@@ -202,41 +205,14 @@ impl Tet10Mesh {
                 rhs[3 * node + i] += v;
             }
         }
-        for ids in &self.elements {
-            let (volume, grad) = self.vertex_gradients(ids);
-            let mut stiffness = [0.; 900];
-            // Shape gradients are affine. The exact integral of their outer
-            // product uses int(L_i L_j) = volume * (1 + delta_ij) / 20.
-            let sum = std::array::from_fn::<_, 10, _>(|i| {
-                grad[0][i] + grad[1][i] + grad[2][i] + grad[3][i]
-            });
-            for g in grad.iter().chain([&sum]) {
-                let g = g.map(Vec3::to_array);
-                for r in 0..30 {
-                    let a = g[r / 3];
-                    let i = r % 3;
-                    for c in 0..=r {
-                        let b = g[c / 3];
-                        let j = c % 3;
-                        // Isotropic block K_ij = lambda a_i b_j + mu a_j b_i + mu delta_ij a.b
-                        let mut v = lambda * a[i] * b[j] + mu * a[j] * b[i];
-                        if i == j {
-                            v += mu * (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]);
-                        }
-                        stiffness[30 * r + c] += v;
-                    }
-                }
-            }
-            for r in 0..30 {
-                for c in 0..=r {
-                    stiffness[30 * r + c] *= volume / 20.0;
-                    stiffness[30 * c + r] = stiffness[30 * r + c];
-                }
-            }
-            let dofs = std::array::from_fn::<_, 30, _>(|i| 3 * ids[i / 3] + i % 3);
-            builder.add_local_matrix(&dofs, &stiffness);
+        let elem_stiffnesses =
+            compute_tet10_stiffnesses_parallel(&self.nodes, &self.elements, lambda, mu)?;
+        for (ids, (_, stiffness)) in self.elements.iter().zip(elem_stiffnesses) {
+            assembler.add_element_block(ids, &stiffness);
         }
-        let (u, reactions_n) = builder.solve_with_reactions(rhs, bcs)?;
+        let mat = assembler.finish();
+        let factor = DirichletFactor::from_csr(&mat, bcs)?;
+        let (u, reactions_n) = factor.solve_with_reactions(&rhs)?;
         if u.iter().any(|x| !x.is_finite()) {
             return Err(SolverError::InvalidInput("non-finite displacement"));
         }

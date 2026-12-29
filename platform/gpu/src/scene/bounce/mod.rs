@@ -21,6 +21,8 @@ use super::lamps::{PackedLight, pack};
 use super::light::View;
 use super::mirrors::seen_from;
 use super::pipelines::{HDR, Hunter, OCCLUSION, Sampling, layout, module, ray_module};
+use super::plants::rank;
+use super::quick::{Quick, QuickSet};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
@@ -115,7 +117,7 @@ pub(super) struct Placed<'a> {
 pub(super) struct Setting<'a> {
     pub eye: Vec3,
     /// Whether any of a ball is in the picture.
-    pub seen: &'a dyn Fn(Vec3, f32) -> bool,
+    pub seen: &'a (dyn Fn(Vec3, f32) -> bool + Sync),
     pub environment: &'a Environment,
     /// Which parts of a photographed sky are bright.
     pub sky: Option<&'a wgpu::TextureView>,
@@ -213,6 +215,23 @@ fn weight(rounds: u16, haste: bool) -> f32 {
     }
 }
 
+/// How many things a thread looks at in one go.
+const SHARE: usize = 512;
+
+/// The probes of a grid, counted from its lowest, that blend at places in a box.
+fn within(grid: usize, lowest: [i32; 3], [low, high]: Span) -> Option<[[i32; 3]; 2]> {
+    // Places ask from a little off their surface.
+    let from: [i32; 3] = std::array::from_fn(|k| {
+        let at = (low[k] / SPACING[grid] - 0.9).floor();
+        (at.clamp(-2e6, 2e6) as i32 - lowest[k]).max(0)
+    });
+    let to: [i32; 3] = std::array::from_fn(|k| {
+        let at = (high[k] / SPACING[grid] - 0.1).ceil();
+        (at.clamp(-2e6, 2e6) as i32 - lowest[k]).min(CELLS[k] - 1)
+    });
+    (0..3).all(|k| from[k] <= to[k]).then_some([from, to])
+}
+
 impl Grids {
     fn new() -> Self {
         Self {
@@ -239,33 +258,33 @@ impl Grids {
         self.marks = [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS];
     }
 
-    /// The probes of a grid, counted from its lowest, that blend at places in a box.
-    fn within(&self, grid: usize, [low, high]: Span) -> Option<[[i32; 3]; 2]> {
-        // Places ask from a little off their surface.
-        let from: [i32; 3] = std::array::from_fn(|k| {
-            let at = (low[k] / SPACING[grid] - 0.9).floor();
-            (at.clamp(-2e6, 2e6) as i32 - self.lowest[grid][k]).max(0)
-        });
-        let to: [i32; 3] = std::array::from_fn(|k| {
-            let at = (high[k] / SPACING[grid] - 0.1).ceil();
-            (at.clamp(-2e6, 2e6) as i32 - self.lowest[grid][k]).min(CELLS[k] - 1)
-        });
-        (0..3).all(|k| from[k] <= to[k]).then_some([from, to])
-    }
-
-    fn mark(&mut self, span: Span) {
-        self.outlooks.mark(span);
-        for grid in 0..GRIDS {
-            let Some([from, to]) = self.within(grid, span) else {
-                continue;
-            };
-            let row = (2_u32 << to[0]) - (1 << from[0]);
-            for z in from[2]..=to[2] {
-                for y in from[1]..=to[1] {
-                    self.marks[grid][(z * CELLS[1] + y) as usize] |= row as u16;
-                }
+    /// Marks what is near any of these boxes. Each thread has a grid of its own.
+    fn mark(&mut self, spans: &[Span]) {
+        let Self {
+            lowest,
+            marks,
+            outlooks,
+            ..
+        } = self;
+        threads::Pool::shared().scope(|scope| {
+            for (grid, marks) in marks.iter_mut().enumerate() {
+                let lowest = lowest[grid];
+                scope.spawn(move || {
+                    for span in spans {
+                        let Some([from, to]) = within(grid, lowest, *span) else {
+                            continue;
+                        };
+                        let row = (2_u32 << to[0]) - (1 << from[0]);
+                        for z in from[2]..=to[2] {
+                            for y in from[1]..=to[1] {
+                                marks[(z * CELLS[1] + y) as usize] |= row as u16;
+                            }
+                        }
+                    }
+                });
             }
-        }
+            scope.spawn(|| spans.iter().for_each(|span| outlooks.mark(*span)));
+        });
     }
 
     /// Makes probes in a box learn faster again.
@@ -286,7 +305,7 @@ impl Grids {
     }
 
     fn unsettle_in(&mut self, grid: usize, span: Span, rounds: u16) {
-        let Some([from, to]) = self.within(grid, span) else {
+        let Some([from, to]) = within(grid, self.lowest[grid], span) else {
             return;
         };
         let lowest = self.lowest[grid];
@@ -329,7 +348,11 @@ impl Grids {
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
     /// as enough probes have much to learn. `seen` says whether the eye sees any of a ball.
-    fn turns(&mut self, most: usize, seen: &dyn Fn(Vec3, f32) -> bool) -> (Vec<Turn>, usize) {
+    fn turns(
+        &mut self,
+        most: usize,
+        seen: &(dyn Fn(Vec3, f32) -> bool + Sync),
+    ) -> (Vec<Turn>, usize) {
         // Those that learn, those that something keeps from being calm, and those that are.
         let mut wanted: [Vec<(u64, u32, [i32; 3])>; 3] = Default::default();
         let mut stale: Vec<(usize, [i32; 3])> = Vec::new();
@@ -657,7 +680,7 @@ impl Before {
         }
         self.left_out = left_out;
         if self.things != things {
-            let names = |list: &[([u32; 20], Span)]| -> HashSet<[u32; 20]> {
+            let names = |list: &[([u32; 20], Span)]| -> QuickSet<[u32; 20]> {
                 list.iter().map(|(name, _)| *name).collect()
             };
             let (old, new) = (names(&self.things), names(&things));
@@ -729,7 +752,7 @@ struct Pool {
     swatches: Swatches,
     /// Taken of each of the first two. The third goes with the second.
     used: [u64; 2],
-    kept: BTreeMap<usize, Kept>,
+    kept: Quick<usize, Kept>,
     limit: u64,
     /// With these the boxes are not for the card.
     units: Option<Units>,
@@ -773,7 +796,7 @@ impl Pool {
             skins: storage(device, "skins of triangles", 0),
             swatches: Swatches::new(device),
             used: [0; 2],
-            kept: BTreeMap::new(),
+            kept: Quick::default(),
             limit: ctx
                 .limits
                 .max_storage_buffer_binding_size
@@ -916,8 +939,13 @@ fn back(rows: &Rows) -> Option<Rows> {
 struct Pipelines {
     trace: wgpu::ComputePipeline,
     keep: wgpu::ComputePipeline,
+}
+
+/// What finds the light on what the picture shows.
+struct Seen {
     nearby: wgpu::ComputePipeline,
-    again: wgpu::ComputePipeline,
+    half: wgpu::ComputePipeline,
+    late: wgpu::ComputePipeline,
 }
 
 /// What the frames share. Made when light bounces for the first time.
@@ -930,8 +958,15 @@ struct Works {
     trace_layout: wgpu::BindGroupLayout,
     keep_layout: wgpu::BindGroupLayout,
     near_layout: wgpu::BindGroupLayout,
+    late_layouts: [wgpu::BindGroupLayout; 2],
     pipelines: Option<Pipelines>,
     making: Option<JoinHandle<Pipelines>>,
+    /// For pictures that stand alone, and for those that add up.
+    seen: [Option<Seen>; 2],
+    /// One of them on its way, and which.
+    seeing: Option<(usize, JoinHandle<Seen>)>,
+    /// Which of them this frame needs.
+    adds: bool,
     hunt: wgpu::Buffer,
     top: wgpu::Buffer,
     things: wgpu::Buffer,
@@ -956,6 +991,9 @@ struct Works {
     held: Vec<(usize, u32)>,
 }
 
+/// What the card reads to go through a list with nothing in it: groups, one, one, and for some how many there are.
+const NOBODY: [u32; 4] = [0, 1, 1, 0];
+
 /// What the scene pass reads of the light on what it shows.
 pub(super) struct Nearby {
     /// The light, where it comes from and what of it the sky gives. Then for each channel what arrives of the light of the lamp that leads
@@ -963,6 +1001,10 @@ pub(super) struct Nearby {
     /// light itself. There are two of each, and frames take turns.
     pub views: [[wgpu::TextureView; 6]; 2],
     from: [wgpu::BindGroup; 2],
+    /// The pixels that found nothing to keep: how many there are and which, and then how many groups that makes.
+    late: [wgpu::Buffer; 2],
+    /// Both for those that make the list. What goes through it may not bind the second, from which it is started.
+    lists: [wgpu::BindGroup; 2],
     size: [u32; 2],
     numbers: wgpu::Buffer,
     turn: u32,
@@ -978,8 +1020,7 @@ pub(super) struct Nearby {
 struct Past {
     before: [f32; 16],
     turn: u32,
-    every: u32,
-    pad: [u32; 2],
+    pad: [u32; 3],
     names: [u8; 256],
 }
 
@@ -1040,8 +1081,7 @@ impl Nearby {
         let past = Past {
             before,
             turn: self.turn,
-            every: if self.whole { 1 } else { 2 },
-            pad: [0; 2],
+            pad: [0; 3],
             names,
         };
         ctx.queue.write_buffer(&self.numbers, 0, bytes_of(&past));
@@ -1102,13 +1142,12 @@ impl Bounce {
     }
 
     /// Makes what light needs to bounce, and to be seen in smooth surfaces if they are `mirrored`. True when there
-    /// is something new to bind.
+    /// is something new to bind. Where pictures `add` up each looks for less. `waits` for shaders that are not ready.
     pub(super) fn begin(
         &mut self,
         ctx: &Arc<GpuContext>,
         frame: &wgpu::BindGroupLayout,
-        mirrored: bool,
-        units: bool,
+        [mirrored, units, adds, waits]: [bool; 4],
     ) -> bool {
         if self
             .works
@@ -1125,6 +1164,7 @@ impl Bounce {
         let works = self
             .works
             .get_or_insert_with(|| Works::new(ctx, frame, units));
+        works.see(ctx, frame, adds, waits);
         let mirrored = mirrored && outlook::Pictures::fit(ctx);
         if mirrored == self.outlooks.is_whole {
             return is_new;
@@ -1186,7 +1226,8 @@ impl Bounce {
         [distance, open]: [&wgpu::TextureView; 2],
         figures: &wgpu::Buffer,
     ) -> Option<Nearby> {
-        let layout = &self.works.as_ref()?.near_layout;
+        let works = self.works.as_ref()?;
+        let layout = &works.near_layout;
         let kinds = [
             ("light nearby", HDR),
             ("lean nearby", HDR),
@@ -1223,8 +1264,31 @@ impl Bounce {
             all.extend([numbers.as_entire_binding(), shade, old_shade]);
             bind(device, "light nearby", layout, &all)
         });
+        // Half of all pixels, as many as look for something to keep.
+        let pixels = u64::from(size.width.div_ceil(2)) * u64::from(size.height);
+        let pixels = storage(device, "pixels that found nothing", 4 + 4 * pixels);
+        let order = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("order of those"),
+            size: size_of_val(&NOBODY) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let late = [pixels, order];
+        let lists = [0, 1].map(|i: usize| {
+            let bound = [&late[0], &late[1]].map(wgpu::Buffer::as_entire_binding);
+            bind(
+                device,
+                "late pixels",
+                &works.late_layouts[i],
+                &bound[..2 - i],
+            )
+        });
         Some(Nearby {
             from,
+            late,
+            lists,
             size: [size.width, size.height],
             views,
             numbers,
@@ -1267,15 +1331,21 @@ impl Bounce {
     /// Fills that. The distances must be there, and how open places are to the light around if anybody asks.
     pub(super) fn gather(
         &self,
+        ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::BindGroup,
         nearby: &Nearby,
         stamps: Stamps,
     ) {
         let works = self.works.as_ref();
-        let Some(pipelines) = works.and_then(|works| works.pipelines.as_ref()) else {
+        let Some(pipelines) = works.and_then(Works::seen) else {
             return;
         };
+        if !nearby.whole {
+            let [pixels, order] = &nearby.late;
+            ctx.queue.write_buffer(pixels, 0, bytes_of(&NOBODY[0]));
+            ctx.queue.write_buffer(order, 0, bytes_of(&NOBODY));
+        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("bounced light nearby"),
             timestamp_writes: stamps.compute(Part::Bounced),
@@ -1284,15 +1354,17 @@ impl Bounce {
         pass.set_bind_group(1, &nearby.from[(nearby.turn & 1) as usize], &[]);
         let [width, height] = nearby.size;
         let down = height.div_ceil(8);
-        pass.set_pipeline(&pipelines.nearby);
         if nearby.whole {
+            pass.set_pipeline(&pipelines.nearby);
             pass.dispatch_workgroups(width.div_ceil(8), down, 1);
             return;
         }
-        let across = width.div_ceil(16);
-        pass.dispatch_workgroups(across, down, 1);
-        pass.set_pipeline(&pipelines.again);
-        pass.dispatch_workgroups(across, down, 1);
+        pass.set_pipeline(&pipelines.half);
+        pass.set_bind_group(2, &nearby.lists[0], &[]);
+        pass.dispatch_workgroups(width.div_ceil(16), down, 1);
+        pass.set_pipeline(&pipelines.late);
+        pass.set_bind_group(2, &nearby.lists[1], &[]);
+        pass.dispatch_workgroups_indirect(&nearby.late[1], 0);
     }
 }
 
@@ -1347,10 +1419,10 @@ impl Works {
             plain, uniform, flat, plain,
         ];
         let near_layout = layout(device, "light nearby", compute, &near);
+        let late_layouts = [2, 1].map(|n| layout(device, "late pixels", compute, &[write; 2][..n]));
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
-            let near_layout = near_layout.clone();
             let work = move || {
                 let device = &ctx.device;
                 let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
@@ -1361,8 +1433,6 @@ impl Works {
                 Pipelines {
                     trace: self::pipeline(device, &trace, "cs_trace", &[&frame, &trace_layout]),
                     keep: pipeline("keep", "cs_keep", &[&keep_layout]),
-                    nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
-                    again: pipeline("nearby", "cs_again", &[&frame, &near_layout]),
                 }
             };
             threads::spawn_beside("bounced light", work).expect("a thread for shaders")
@@ -1380,8 +1450,12 @@ impl Works {
             trace_layout,
             keep_layout,
             near_layout,
+            late_layouts,
             pipelines: None,
             making: Some(making),
+            seen: [None, None],
+            seeing: None,
+            adds: false,
             hunt: uniform_of(ctx, &[0; 4]),
             top: storage(device, "tree of things", 0),
             things: storage(device, "things", 0),
@@ -1429,6 +1503,60 @@ impl Works {
         self.pipelines.is_some()
     }
 
+    /// Makes ready what finds the light on what the picture shows. Until that is there the other kind will do, which shows
+    /// the same in more looks or with some noise.
+    fn see(
+        &mut self,
+        ctx: &Arc<GpuContext>,
+        frame: &wgpu::BindGroupLayout,
+        adds: bool,
+        waits: bool,
+    ) {
+        self.adds = adds;
+        let wanted = usize::from(adds);
+        loop {
+            if let Some((kind, making)) = self
+                .seeing
+                .take_if(|(_, making)| waits || making.is_finished())
+            {
+                // A panic in there is a mistake in a shader, which the device has reported already.
+                self.seen[kind] = making.join().ok();
+                if kind == wanted {
+                    break;
+                }
+            }
+            if self.seen[wanted].is_some() || self.seeing.is_some() {
+                break;
+            }
+            let (ctx, frame) = (ctx.clone(), frame.clone());
+            let (near, late) = (self.near_layout.clone(), self.late_layouts.clone());
+            let work = move || {
+                let module = module(&ctx.device, Sampling::Four, "nearby");
+                let pipeline = |entry, groups: &[&wgpu::BindGroupLayout]| {
+                    let switches = [("adds_up", wanted as f64)];
+                    pipeline_with(&ctx.device, &module, entry, groups, &switches)
+                };
+                Seen {
+                    nearby: pipeline("cs_nearby", &[&frame, &near]),
+                    half: pipeline("cs_half", &[&frame, &near, &late[0]]),
+                    late: pipeline("cs_late", &[&frame, &near, &late[1]]),
+                }
+            };
+            let making = threads::spawn_beside("light nearby", work).expect("a thread for shaders");
+            self.seeing = Some((wanted, making));
+            if !waits {
+                break;
+            }
+        }
+    }
+
+    fn seen(&self) -> Option<&Seen> {
+        let wanted = usize::from(self.adds);
+        self.seen[wanted]
+            .as_ref()
+            .or(self.seen[1 - wanted].as_ref())
+    }
+
     fn prepare(
         &mut self,
         ctx: &GpuContext,
@@ -1437,7 +1565,7 @@ impl Works {
         (views, outlooks): (&[wgpu::TextureView; 4], &outlook::Pictures),
     ) -> Rule {
         self.now = [0; 2];
-        if !self.is_ready(waits) {
+        if !self.is_ready(waits) || self.seen().is_none() {
             return Rule::default();
         }
         let Setting {
@@ -1455,27 +1583,35 @@ impl Works {
         let grids = &mut self.grids;
         grids.follow(eye);
 
+        let part = profiler::open!("bounce: what is near");
         // What rays may meet, from the nearest on.
         let far = SPACING[GRIDS - 1] * CELLS[0] as f32;
         let is_met = |away: f32, span: &Span| {
             let size = sub(span[1], span[0]);
             away < far || (away < SKY && dot(size, size) > (WIDE * away).powi(2))
         };
-        let mut near: Vec<(f32, Span, Placed)> = things
-            .into_iter()
-            .map(|thing| {
+        // How far away each is, and below that which it is.
+        let look = |(first, things): (usize, &[Placed])| -> Vec<(u64, Span)> {
+            let all = (first as u64..).zip(things).filter_map(|(at, thing)| {
                 let span = thing.shape.span(&thing.transform);
                 let gap: Vec3 = std::array::from_fn(|k| {
                     (span[0][k] - eye[k]).max(eye[k] - span[1][k]).max(0.0)
                 });
-                (dot(gap, gap).sqrt(), span, thing)
-            })
-            .filter(|(away, span, _)| is_met(*away, span))
-            .collect();
-        near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+                let away = dot(gap, gap).sqrt();
+                is_met(away, &span).then_some((rank(away) | at, span))
+            });
+            all.collect()
+        };
+        let shares = things.chunks(SHARE).enumerate();
+        let shares = shares.map(|(i, some)| (i * SHARE, some)).collect();
+        let mut near = threads::Pool::shared().map(shares, look).concat();
+        near.sort_unstable_by_key(|(key, _)| *key);
         let mut unmet = near.len().saturating_sub(THINGS);
         near.truncate(THINGS);
-        let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
+        let placed: Vec<Placed> = near
+            .iter()
+            .map(|(key, _)| things[*key as u32 as usize])
+            .collect();
         self.pool.tidy();
         // Before there are new ones, which the card builds later in this frame.
         let mut renewed = self.pool.shrink(&ctx.queue);
@@ -1484,7 +1620,7 @@ impl Works {
         let mut solid = Vec::with_capacity(near.len());
         let mut rows = Vec::with_capacity(near.len());
         let mut trees = Vec::with_capacity(near.len());
-        for (_, span, thing) in &near {
+        for ((_, span), thing) in near.iter().zip(&placed) {
             let kept = self.pool.kept.get(&name_of(thing.shape));
             unmet += usize::from(kept.is_none());
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
@@ -1516,6 +1652,8 @@ impl Works {
             .zip(solid.iter().map(|(.., span)| *span))
             .collect();
 
+        part.end();
+        let part = profiler::open!("bounce: lamps");
         // Lamps whose light gets to the grids, those first that give the most of it near the eye. A swarm of
         // sparks must not take the place of what lights a room.
         let gap = |light: &PointLight| {
@@ -1535,7 +1673,7 @@ impl Works {
             let shining =
                 |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
             lamps.extend(some.iter().filter(shining));
-            lamps[first..].sort_by(|a, b| gives(b).total_cmp(&gives(a)));
+            lamps[first..].sort_by_cached_key(|lamp| std::cmp::Reverse(rank(gives(lamp))));
             no_room.extend(lamps.drain(LAMPS.min(lamps.len())..));
         }
         // Rays do not look whether something is in the way of what glows on all sides. There are many such
@@ -1548,23 +1686,51 @@ impl Works {
             .map(|l| pack(l, l.shadow.then_some((0, 0.0))))
             .collect();
 
-        for (center, half) in boxes {
-            grids.mark([
+        part.end();
+        let around = |(center, half): (Vec3, Vec3)| {
+            [
                 sub(center, half),
                 std::array::from_fn(|k| center[k] + half[k]),
-            ]);
-        }
+            ]
+        };
         let same = self.before.things == names;
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
-        self.before.compare(grids, environment, lamps, names);
-        let (turns, sending) = match grids.fades.take() {
-            // Rays would bring back what is left of the light before.
-            Some(part) => (grids.faded(part), 0),
-            None => grids.turns(most, seen),
+        let before = &mut self.before;
+        let probes = || {
+            let part = profiler::open!("bounce: marks");
+            grids.mark(&boxes.into_iter().map(around).collect::<Vec<_>>());
+            part.end();
+            let part = profiler::open!("bounce: changes");
+            before.compare(grids, environment, lamps, names);
+            part.end();
+            profiler::zone!("bounce: turns");
+            match grids.fades.take() {
+                // Rays would bring back what is left of the light before.
+                Some(part) => (grids.faded(part), 0),
+                None => grids.turns(most, seen),
+            }
         };
+        // The units of the card know each thing as one. Then the tree is only for the few rays of the processor,
+        // which are quicker in whole things than all their branches are found.
+        let more = if self.pool.units.is_some() {
+            0
+        } else {
+            BRANCHES
+        };
+        let tree = || {
+            profiler::zone!("bounce: tree");
+            (!same || renewed).then(|| {
+                let all = branches(&solid, more);
+                let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
+                let (quads, order) = grow(&spans, 1, DEEPEST[1]);
+                (all, quads, order)
+            })
+        };
+        let ((turns, sending), grown) = threads::Pool::shared().join(probes, tree);
         self.now = [sending as u32, turns.len() as u32];
 
+        let part = profiler::open!("bounce: to the card");
         let device = &ctx.device;
         let write = |buffer: &mut wgpu::Buffer, label, bytes: &[u8]| {
             let grown = buffer.size() < bytes.len() as u64;
@@ -1574,18 +1740,8 @@ impl Works {
             ctx.queue.write_buffer(buffer, 0, bytes);
             grown
         };
-        if !same || renewed {
-            // The units of the card know each thing as one. Then the tree is only for the few rays of the processor,
-            // which are quicker in whole things than all their branches are found.
-            let more = if self.pool.units.is_some() {
-                0
-            } else {
-                BRANCHES
-            };
-            let all = branches(&solid, more);
+        if let Some((all, quads, order)) = grown {
             self.held.clear();
-            let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
-            let (quads, order) = grow(&spans, 1, DEEPEST[1]);
             let held = order.iter().map(|i| {
                 let (thing, inside, _) = all[*i as usize];
                 (thing, inside)
@@ -1667,6 +1823,8 @@ impl Works {
                 ],
             ));
         }
+        part.end();
+        profiler::zone!("bounce: outlooks");
         // They take the rays that probes leave, and always some.
         let left = (most.saturating_sub(sending) as u32).max(least);
         let seen = least > 0
@@ -1748,6 +1906,9 @@ impl Drop for Works {
         if let Some(making) = self.making.take() {
             let _ = making.join();
         }
+        if let Some((_, making)) = self.seeing.take() {
+            let _ = making.join();
+        }
     }
 }
 
@@ -1756,6 +1917,16 @@ fn pipeline(
     module: &wgpu::ShaderModule,
     entry: &str,
     groups: &[&wgpu::BindGroupLayout],
+) -> wgpu::ComputePipeline {
+    pipeline_with(device, module, entry, groups, &[])
+}
+
+fn pipeline_with(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    groups: &[&wgpu::BindGroupLayout],
+    switches: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
     let groups: Vec<_> = groups.iter().copied().map(Some).collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1771,7 +1942,7 @@ fn pipeline(
         // They write what they read of it, and to clear it takes time.
         compilation_options: wgpu::PipelineCompilationOptions {
             zero_initialize_workgroup_memory: false,
-            ..Default::default()
+            constants: switches,
         },
         cache: None,
     })
@@ -1834,7 +2005,7 @@ mod tests {
         (0..frames)
             .map(|_| {
                 grids.follow(eye);
-                grids.mark(ROOM);
+                grids.mark(&[ROOM]);
                 grids.turns(100, &|_, _| true)
             })
             .collect()
@@ -2088,7 +2259,7 @@ mod tests {
         let mut grids = Grids::new();
         for _ in 0..60 {
             grids.follow([0.0, 1.5, 0.0]);
-            grids.mark([[-9.0, 0.0, -9.0], [9.0, 3.0, 9.0]]);
+            grids.mark(&[[[-9.0, 0.0, -9.0], [9.0, 3.0, 9.0]]]);
             grids.turns(100, &|at, _| at[0] > 0.0);
         }
         let rounds = |ahead: bool| {

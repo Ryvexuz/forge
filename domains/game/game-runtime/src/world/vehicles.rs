@@ -222,9 +222,8 @@ impl World {
                     self.move_wheel(*wheel, new);
                 }
                 car.rolled[i] = now;
-                if let Some(part) = self.entities.get_mut(*wheel) {
-                    part.roll = Some((start.conjugate().rotate_vec(AXLE), [before, now]));
-                }
+                let axis = start.conjugate().rotate_vec(AXLE);
+                self.entities.roll(*wheel, axis, [before, now]);
             }
         }
         self.bodies.vehicles.all = all;

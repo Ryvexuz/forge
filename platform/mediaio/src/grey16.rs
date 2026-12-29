@@ -82,9 +82,12 @@ pub fn write_png(
     let mut writer = encoder.write_header().map_err(shown)?;
     let mut stream = writer.stream_writer().map_err(shown)?;
     let mut row = vec![0; width];
+    let mut bytes = vec![0_u8; width * 2];
     for index in 0..height {
         fill(index, &mut row)?;
-        let bytes: Vec<u8> = row.iter().flat_map(|value| value.to_be_bytes()).collect();
+        for (&value, dst) in row.iter().zip(bytes.as_chunks_mut::<2>().0) {
+            *dst = value.to_be_bytes();
+        }
         stream.write_all(&bytes).map_err(|e| e.to_string())?;
     }
     stream.finish().map_err(shown)

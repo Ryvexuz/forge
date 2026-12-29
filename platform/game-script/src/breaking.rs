@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{Error, Lua, Table, UserDataMethods, UserDataRegistry, Vector};
+use mlua::{Error, Lua, Table, Vector};
 
-use crate::api::{EntityRef, Library, fail, finite, vec3, vector};
+use crate::api::{EntityType, Library, fail, finite, vec3, vector};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -96,7 +96,7 @@ fn amount(what: &str, value: f64) -> mlua::Result<f32> {
     }
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method(
         "strike",
@@ -117,8 +117,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
-    use mlua::UserDataFields;
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("broken", move |_, this| {
         s.host(|host| host.breaking().and_then(|host| host.broken(this.0)))

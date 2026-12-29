@@ -327,7 +327,7 @@ Light dots in the firs on the far ridge, which are pixels lighter than all aroun
 What it is not good at:
 
 - A wire a third of a pixel wide looks dotted in places while the camera moves, and what moves is softer than with
-  samples: it keeps about 85 % of the finest contrast, and samples 105 %, as they add steps of their own.
+  samples: it keeps about 90 % of the finest contrast, and samples 105 %, as they add steps of their own.
 - A balcony or a roof line that is seen sharply with samples is a little further off while one walks past it.
 - After a cut the first picture has a single sample. It is as close as four samples from the second picture on.
 - Light in the air that follows a torch comes a little late both ways.
@@ -349,7 +349,7 @@ both in turns, 40 pictures of the same moment each:
 | **All of it** | **41.9** | **31.8** | **23.5** | **24.6** | **37.1** | **33.8** |
 
 With four samples a pixel at an edge is shaded once for each surface in it, and leaves are all edges. A scene with few
-of them saves less than the new steps cost. Temporal takes 18 to 26 MB more on the card.
+of them saves less than the new steps cost. Temporal takes 7 to 15 MB more on the card.
 
 Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
 There temporal costs more than samples, as its last steps work on all pixels of the screen.
@@ -436,6 +436,10 @@ what was found takes longer than that saves.
 The yard of the Foundry at night has more than a hundred of them. The 32 that matter most cost 1.1 ms at
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
 11 ms.
+
+Half of the pixels keep that light for a picture. Those that find nothing to keep go into a list and are found side by
+side afterwards, as a few of them among the others would hold those up. In the Bistro at night all light on what is
+seen takes 7.5 ms that way, and took 9.5.
 
 ## What a surface costs
 
@@ -544,7 +548,8 @@ distance. The view is cut into 128 × 72 columns and 64 slices, thin near the ey
 compute pass finds for each cell what it scatters, of the sun, of all lamps and what glows, and of the light
 around that probes know. A second one adds that up along the view, and everything that is drawn looks up
 one place in the result (Wronski 2014, "Volumetric fog and lighting"). Half of the cells get a look in each frame, at
-another place within them each time, and go on with what the frames before have found.
+another place within them each time, and go on with what the frames before have found. One with a look and its neighbour
+without are done one after the other, so that no cell waits for others.
 
 - Even light, a lamp and the sun are within 1.5 % of adding the light up along the ray.
 - What an eye that walks by at 1.8 m/s sees is within 4 % of what it sees when it stands.
@@ -574,6 +579,10 @@ models with `Placed::still` count as still.
   takes less time to draw all of it. Plants near the eye are drawn in each frame, as one sees them sway. Still
   models are drawn with more detail from close by, so while the eye moves on, a sixteenth of the map is drawn again
   in each frame.
+- While the sun moves the maps follow it in turns, at 60 pictures a second one at a time if a day takes a quarter of an
+  hour or more. They are behind by a 64th of its width, which is how soft edges are, and by no more than a 16th if it is
+  fast. Once it rests all of them are exactly where it is. In the ferry level, whose evening takes two minutes, that is
+  3.3 instead of 8.6 ms of 58 in the median.
 - Without light of the sun, as when it is off or below the horizon, there are no maps at all. Those that are kept
   stay for when it comes back. In [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at night they
   took 5.1 of 39.2 ms.
@@ -750,14 +759,15 @@ get rays of their own, for one pixel in four (`src/scene/bounce/glance.rs`):
 3. The pixels in the list send a ray through the triangles of the [bounced light](#light-that-bounces). These have
    what they look like from near as well: pictures of 128 texels a side, smooth edges, and holes where the picture has
    some. If the last picture shows the place, its light comes from there. Otherwise the sun, all lamps and the probes
-   light it, with shadows of the sun and the two lamps that give the most.
+   light it, with shadows of the sun and the two lamps that give the most. Those of the sun come from its two finer
+   shadow maps, and take a second ray only where these do not reach.
 4. The scene pass takes what the four nearest pixels have found that lie as it does.
 
 `tests/scene/glances.rs` has a polished pane with a painted wall and a ball behind the eye. What it shows is 7 % off
 from a picture of the same things on the other side of the pane, and 31 % with outlooks alone. It also draws that with
 [units for rays](#light-that-bounces) and with shaders, which differ by less than 0.1 %.
 
-By day in the Bistro 2.5 % of the picture gets such rays, windows for the most part, which takes 2.3 ms on a Radeon 740M
+By day in the Bistro 2.5 % of the picture gets such rays, windows for the most part, which takes 1.8 ms on a Radeon 740M
 at 1920 × 1080.
 
 - Edges of what a surface with a roughness of 0.1 to 0.3 mirrors are sharper than they should be, as there is one ray.
