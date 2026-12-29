@@ -41,6 +41,7 @@ use super::pipelines::{
     Sampling, Stage, source, without,
 };
 use super::plants;
+use super::quick::Mixed;
 use super::shutter::{Moving, Shutter, smeared};
 use super::sizes::Gaze;
 use super::sky::Atmosphere;
@@ -60,9 +61,10 @@ use foundation::file_bytes::FileBytes;
 use materials::Compiled;
 use picture_blocks::Store;
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
+use threads::Later;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
 /// The widest has a pixel for 128 by 128, so glare fades over a third of the picture.
@@ -2078,8 +2080,8 @@ impl SceneRenderer {
             let maps = lamp_shadows.maps(own).iter().enumerate();
             let shown = maps.map(|(m, map)| {
                 let mut shading = Vec::new();
-                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut DefaultHasher)| {
-                    let mut hash = DefaultHasher::new();
+                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut Mixed)| {
+                    let mut hash = Mixed::default();
                     say(&mut hash);
                     let name = hash.finish();
                     shading.push(Shading { name, ball });
@@ -2653,8 +2655,16 @@ impl SceneRenderer {
         };
         let mut encoder = next();
         // To translate all that for the driver takes longer than anything else here, so several
-        // threads do it, each a part.
+        // threads do it, each a part, and begin while the rest is still recorded.
         let mut parts_done = Vec::new();
+        let translate = |part: wgpu::CommandEncoder| {
+            threads::Pool::shared().later(move || {
+                let zone = profiler::open!("driver: a part");
+                let done = part.finish();
+                zone.end();
+                done
+            })
+        };
         if let Some(timer) = &mut self.timer {
             timer.begin(&ctx, self.bounce.groups());
         }
@@ -2680,11 +2690,11 @@ impl SceneRenderer {
         let cut_at = std::cell::Cell::new(0_u32);
         // What costs as much to hand over as so many draws, but is none.
         let besides = std::cell::Cell::new(0_u32);
-        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<wgpu::CommandEncoder>| {
+        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<Later<_>>| {
             let all = draws.get() + besides.get();
             if all - cut_at.get() >= WORTH_A_THREAD {
                 cut_at.set(all);
-                done.push(std::mem::replace(encoder, next()));
+                done.push(translate(std::mem::replace(encoder, next())));
             }
         };
         let supply = |revealed| {
@@ -3412,15 +3422,12 @@ impl SceneRenderer {
         }
         record.end();
         let hand_over = profiler::open!("hand over");
-        let translate = profiler::open!("for the driver");
-        parts_done.push(encoder);
-        let commands = threads::Pool::shared().map(parts_done, |part: wgpu::CommandEncoder| {
-            let zone = profiler::open!("driver: a part");
-            let done = part.finish();
-            zone.end();
-            done
-        });
-        translate.end();
+        let waits = profiler::open!("for the driver");
+        let last = encoder.finish();
+        // What no thread has begun yet is done here.
+        let mut commands: Vec<_> = parts_done.into_iter().map(Later::wait).collect();
+        commands.push(last);
+        waits.end();
         crate::submit(queue, commands);
         hand_over.end();
         if let Some(timer) = &mut self.timer {

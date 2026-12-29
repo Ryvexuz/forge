@@ -22,6 +22,7 @@ use super::light::View;
 use super::mirrors::seen_from;
 use super::pipelines::{HDR, Hunter, OCCLUSION, Sampling, layout, module, ray_module};
 use super::plants::rank;
+use super::quick::{Quick, QuickSet};
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
@@ -347,7 +348,11 @@ impl Grids {
     /// Hands out turns: first those that send rays, and then those of probes that only forget what
     /// they knew at another place. With them comes how many of the first there are. That is `most` as long
     /// as enough probes have much to learn. `seen` says whether the eye sees any of a ball.
-    fn turns(&mut self, most: usize, seen: &dyn Fn(Vec3, f32) -> bool) -> (Vec<Turn>, usize) {
+    fn turns(
+        &mut self,
+        most: usize,
+        seen: &(dyn Fn(Vec3, f32) -> bool + Sync),
+    ) -> (Vec<Turn>, usize) {
         // Those that learn, those that something keeps from being calm, and those that are.
         let mut wanted: [Vec<(u64, u32, [i32; 3])>; 3] = Default::default();
         let mut stale: Vec<(usize, [i32; 3])> = Vec::new();
@@ -675,7 +680,7 @@ impl Before {
         }
         self.left_out = left_out;
         if self.things != things {
-            let names = |list: &[([u32; 20], Span)]| -> HashSet<[u32; 20]> {
+            let names = |list: &[([u32; 20], Span)]| -> QuickSet<[u32; 20]> {
                 list.iter().map(|(name, _)| *name).collect()
             };
             let (old, new) = (names(&self.things), names(&things));
@@ -747,7 +752,7 @@ struct Pool {
     swatches: Swatches,
     /// Taken of each of the first two. The third goes with the second.
     used: [u64; 2],
-    kept: BTreeMap<usize, Kept>,
+    kept: Quick<usize, Kept>,
     limit: u64,
     /// With these the boxes are not for the card.
     units: Option<Units>,
@@ -791,7 +796,7 @@ impl Pool {
             skins: storage(device, "skins of triangles", 0),
             swatches: Swatches::new(device),
             used: [0; 2],
-            kept: BTreeMap::new(),
+            kept: Quick::default(),
             limit: ctx
                 .limits
                 .max_storage_buffer_binding_size
@@ -1686,31 +1691,50 @@ impl Works {
             .collect();
 
         part.end();
-        let part = profiler::open!("bounce: marks");
         let around = |(center, half): (Vec3, Vec3)| {
             [
                 sub(center, half),
                 std::array::from_fn(|k| center[k] + half[k]),
             ]
         };
-        grids.mark(&boxes.into_iter().map(around).collect::<Vec<_>>());
-        part.end();
-        let part = profiler::open!("bounce: changes");
         let same = self.before.things == names;
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
-        self.before.compare(grids, environment, lamps, names);
-        part.end();
-        let part = profiler::open!("bounce: turns");
-        let (turns, sending) = match grids.fades.take() {
-            // Rays would bring back what is left of the light before.
-            Some(part) => (grids.faded(part), 0),
-            None => grids.turns(most, seen),
+        let before = &mut self.before;
+        let probes = || {
+            let part = profiler::open!("bounce: marks");
+            grids.mark(&boxes.into_iter().map(around).collect::<Vec<_>>());
+            part.end();
+            let part = profiler::open!("bounce: changes");
+            before.compare(grids, environment, lamps, names);
+            part.end();
+            profiler::zone!("bounce: turns");
+            match grids.fades.take() {
+                // Rays would bring back what is left of the light before.
+                Some(part) => (grids.faded(part), 0),
+                None => grids.turns(most, seen),
+            }
         };
+        // The units of the card know each thing as one. Then the tree is only for the few rays of the processor,
+        // which are quicker in whole things than all their branches are found.
+        let more = if self.pool.units.is_some() {
+            0
+        } else {
+            BRANCHES
+        };
+        let tree = || {
+            profiler::zone!("bounce: tree");
+            (!same || renewed).then(|| {
+                let all = branches(&solid, more);
+                let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
+                let (quads, order) = grow(&spans, 1, DEEPEST[1]);
+                (all, quads, order)
+            })
+        };
+        let ((turns, sending), grown) = threads::Pool::shared().join(probes, tree);
         self.now = [sending as u32, turns.len() as u32];
 
-        part.end();
-        let part = profiler::open!("bounce: tree");
+        let part = profiler::open!("bounce: to the card");
         let device = &ctx.device;
         let write = |buffer: &mut wgpu::Buffer, label, bytes: &[u8]| {
             let grown = buffer.size() < bytes.len() as u64;
@@ -1720,18 +1744,8 @@ impl Works {
             ctx.queue.write_buffer(buffer, 0, bytes);
             grown
         };
-        if !same || renewed {
-            // The units of the card know each thing as one. Then the tree is only for the few rays of the processor,
-            // which are quicker in whole things than all their branches are found.
-            let more = if self.pool.units.is_some() {
-                0
-            } else {
-                BRANCHES
-            };
-            let all = branches(&solid, more);
+        if let Some((all, quads, order)) = grown {
             self.held.clear();
-            let spans: Vec<Span> = all.iter().map(|(.., span)| *span).collect();
-            let (quads, order) = grow(&spans, 1, DEEPEST[1]);
             let held = order.iter().map(|i| {
                 let (thing, inside, _) = all[*i as usize];
                 (thing, inside)

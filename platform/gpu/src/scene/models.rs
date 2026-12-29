@@ -10,6 +10,7 @@ use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
 use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task};
 use super::plants::Stand;
+use super::quick::Quick;
 use super::renderer::bind;
 use super::sizes::{self, Gaze, Laid, Lie, Rates};
 use super::texture::half;
@@ -19,7 +20,6 @@ use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use materials::{Average, Sides};
 use scene::gltf::{GlbAlphaMode, GlbMaterial};
-use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -255,6 +255,7 @@ impl Shelved {
             fine: false,
             key: worn.map_or_else(|| key_of(look, part, mirrors(&transform)), |worn| worn.key),
             dress: worn.map(|worn| worn.place),
+            kind: 0,
             stamp: worn.map_or(0, |worn| worn.stamp),
             moved: was.map(|was| Moved {
                 transform: after(&was.transform, &part.transform),
@@ -402,6 +403,8 @@ pub(super) struct Drawn {
     key: ModelKey,
     /// What [`Graphs::set`] needs, if it is made of nodes.
     dress: Option<(u32, u32)>,
+    /// The same for all in a picture that one draw can have together, and ordered like [`What`].
+    kind: u32,
     /// What else its shadow depends on, or zero.
     pub stamp: u64,
     /// When it is not where it was in the last picture, or in another pose.
@@ -462,6 +465,16 @@ impl Order {
     }
 }
 
+/// A whole number that is less where `f32::total_cmp` says less.
+const fn ordered(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits >> 31 == 0 {
+        bits | 1 << 31
+    } else {
+        !bits
+    }
+}
+
 pub(super) struct ModelBatch {
     drawn: u32,
     /// Those that are drawn with it, in order.
@@ -513,7 +526,7 @@ pub(super) struct Models {
     tailor: Tailor,
     pub graphs: Graphs,
     /// What the last picture showed, by [`Placed::key`], when pictures add up.
-    known: Option<BTreeMap<u64, Known>>,
+    known: Option<Quick<u64, Known>>,
     pieces: Pieces,
     /// Frames since somebody last looked at which sizes of pictures are needed.
     turns: u32,
@@ -624,7 +637,40 @@ impl ModelBatch {
     }
 }
 
+/// What parts have in common that are drawn at once.
+type What = (
+    ModelKey,
+    (u32, u32, u32, u32),
+    Option<u32>,
+    Option<(u32, u32)>,
+);
+
+/// Numbers what there is among some of the parts, in the order it turns up.
+#[derive(Default)]
+struct Kinds {
+    known: Quick<What, u32>,
+    all: Vec<What>,
+}
+
+impl Kinds {
+    fn number(&mut self, some: &mut [Drawn]) {
+        for d in some {
+            let next = self.all.len() as u32;
+            let what = d.what();
+            d.kind = *self.known.entry(what).or_insert(next);
+            if d.kind == next {
+                self.all.push(what);
+            }
+        }
+    }
+}
+
 impl Drawn {
+    const fn what(&self) -> What {
+        let triangles = (self.slot, self.part, self.first_index, self.indices);
+        (self.key, triangles, self.posed, self.dress)
+    }
+
     pub(super) fn triangles(&self) -> u64 {
         u64::from(self.indices / 3)
     }
@@ -701,6 +747,9 @@ struct Stance {
 /// How many threads share the placed models at most, and fewer than how many are not worth another.
 const SHARES: usize = 8;
 const SHARE: usize = 128;
+
+/// What one of them makes: every part, what hides things, and the kinds of both.
+type Share = (Vec<Drawn>, Vec<Drawn>, Vec<What>);
 
 fn model_of(slots: &[Slot], id: ModelId) -> Option<&Shelved> {
     let slot = slots.get(id.slot as usize)?;
@@ -1123,7 +1172,10 @@ impl Models {
             posed.idle < 8
         });
         let mut looks = Vec::with_capacity(placed.len());
-        let mut known = BTreeMap::new();
+        let mut known = Quick::default();
+        if self.known.is_some() {
+            known.reserve(placed.len());
+        }
         for (of, p) in (0..).zip(placed).filter(|(_, p)| p.visible) {
             let posed = self.pose(ctx, p);
             let version = posed.map_or(0, |i| self.posed[i as usize].version);
@@ -1151,21 +1203,35 @@ impl Models {
         self.graphs.end(ctx, &self.loader);
         // A few threads share the rest, each some that lie side by side.
         let slots = &self.slots[..];
-        let look = |some: &[(u32, &Placed, Stance)]| {
+        let look = |some: &[(u32, &Placed, Stance)]| -> Share {
             let (mut parts, mut solids) = (Vec::new(), Vec::new());
             for (of, p, how) in some {
                 let into = (Fineness::Seen(sight), &mut parts, &mut solids);
                 shape(slots, (*of, p), how, into);
             }
-            (parts, solids)
+            let mut kinds = Kinds::default();
+            kinds.number(&mut parts);
+            kinds.number(&mut solids);
+            (parts, solids, kinds.all)
         };
         let share = looks.len().div_ceil(SHARES).max(SHARE);
         let shares = looks.chunks(share).collect();
-        let mut all = threads::Pool::shared().map(shares, look).into_iter();
-        let (mut parts, mut solids) = all.next().unwrap_or_default();
-        for (more, solid) in all {
-            parts.extend(more);
-            solids.extend(solid);
+        let all = threads::Pool::shared().map(shares, look);
+        let mut kinds: Vec<What> = all.iter().flat_map(|share| &share.2).copied().collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let count = |of: fn(&Share) -> usize| all.iter().map(of).sum();
+        let mut parts = Vec::with_capacity(count(|share| share.0.len()));
+        let mut solids = Vec::with_capacity(count(|share| share.1.len()));
+        for (some, solid, own) in all {
+            let place = |what| kinds.partition_point(|kind| kind < what) as u32;
+            let places: Vec<u32> = own.iter().map(place).collect();
+            let known = |d: Drawn| Drawn {
+                kind: places[d.kind as usize],
+                ..d
+            };
+            parts.extend(some.into_iter().map(known));
+            solids.extend(solid.into_iter().map(known));
         }
         (parts, solids)
     }
@@ -1359,7 +1425,8 @@ impl Models {
         }
     }
 
-    /// Groups equal parts into instanced draws of `stage`, appending where they are to `stream`.
+    /// Groups equal parts into instanced draws of `stage`, appending where they are to `stream`. `all`
+    /// has to come from [`Models::gather`], which says what is equal.
     /// With `ordered` only neighbours are merged. What has a list of its triangles for `view` is drawn
     /// from that, by itself.
     pub(super) fn batch(
@@ -1371,18 +1438,20 @@ impl Models {
         order: Order,
         stream: &mut Vec<Placement>,
     ) -> Vec<ModelBatch> {
-        let same = |d: &Drawn| {
-            let what = (d.slot, d.part, d.first_index, d.indices);
-            (d.key, what, d.posed, d.dress)
-        };
         let mut chosen: Vec<u32> = chosen.collect();
         let grouped = !matches!(order, Order::AsGiven);
         if grouped {
-            chosen.sort_by(|&a, &b| {
-                let (a, b) = (&all[a as usize], &all[b as usize]);
-                let nearer = || order.rank(a).total_cmp(&order.rank(b));
-                same(a).cmp(&same(b)).then_with(nearer)
-            });
+            let place = |i: u32| {
+                let d = &all[i as usize];
+                (
+                    (u64::from(d.kind) << 32) | u64::from(ordered(order.rank(d))),
+                    i,
+                )
+            };
+            let mut places: Vec<(u64, u32)> = chosen.iter().map(|i| place(*i)).collect();
+            places.sort_by_key(|(place, _)| *place);
+            chosen.clear();
+            chosen.extend(places.iter().map(|(_, i)| *i));
         }
         let mut out: Vec<ModelBatch> = Vec::new();
         for i in chosen {
@@ -1394,7 +1463,7 @@ impl Models {
                 Some(last)
                     if list.is_none()
                         && last.list.is_none()
-                        && same(&all[last.drawn as usize]) == same(drawn) =>
+                        && all[last.drawn as usize].kind == drawn.kind =>
                 {
                     last.instances.end = at + 1;
                     last.others.push(i);
@@ -1902,6 +1971,23 @@ mod tests {
         assert_eq!(join(a, ([0.5, 0.0, 0.0], 0.2)), a);
         let large = ([1.0, 0.0, 0.0], 5.0);
         assert_eq!(join(a, large), large);
+    }
+
+    #[test]
+    fn ordered_numbers_are_in_the_order_of_what_they_stand_for() {
+        let all = [
+            f32::NEG_INFINITY,
+            -8.5,
+            -1e-40,
+            -0.0,
+            0.0,
+            1e-40,
+            0.5,
+            7.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        assert!(all.is_sorted_by(|a, b| ordered(*a) < ordered(*b) && a.total_cmp(b).is_lt()));
     }
 
     #[test]
