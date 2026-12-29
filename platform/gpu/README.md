@@ -577,9 +577,9 @@ models with `Placed::still` count as still.
   models are drawn with more detail from close by, so while the eye moves on, a sixteenth of the map is drawn again
   in each frame.
 - While the sun moves the maps follow it in turns, at 60 pictures a second one at a time if a day takes a quarter of an
-  hour or more, and none of them is behind by more than a 32nd of its width, which is how soft edges are. Once it rests
-  all of them are exactly where it is. In the ferry level, whose evening takes two minutes, that is 3.3 instead of 8.6
-  ms of 58 in the median.
+  hour or more. They are behind by a 64th of its width, which is how soft edges are, and by no more than a 16th if it is
+  fast. Once it rests all of them are exactly where it is. In the ferry level, whose evening takes two minutes, that is
+  3.3 instead of 8.6 ms of 58 in the median.
 - Without light of the sun, as when it is off or below the horizon, there are no maps at all. Those that are kept
   stay for when it comes back. In [Bistro](https://developer.nvidia.com/orca/amazon-lumberyard-bistro) at night they
   took 5.1 of 39.2 ms.
