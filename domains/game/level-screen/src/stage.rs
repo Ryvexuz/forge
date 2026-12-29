@@ -5,6 +5,7 @@ use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use game_editor::session::Session;
 use game_runtime::world::{Cover, CoverScreen, Overlay, Show, View as GameView, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
@@ -273,7 +274,8 @@ impl Stage {
             let seen = screen.staging().seen();
             let eye = seen.map_or_else(|| view.eye().into(), |seen| seen.eye);
             self.coming = (self.show).follow_ground(eye, &mut self.renderer)
-                | self.show.wardrobe().waits(&self.renderer);
+                | self.show.wardrobe().waits(&self.renderer)
+                | self.show.waits_for_models();
             if self.coming || self.renderer.has_better_pictures() {
                 self.drawn = None;
             }
@@ -361,6 +363,18 @@ impl Stage {
         self.tried = Some((changes, names));
     }
 
+    /// Give the renderer the models. A window goes on without those that are not ready yet, and
+    /// whoever has the patience gets them all at once.
+    fn models(&mut self, session: &Session) {
+        if self.limit.is_some() {
+            return self.show.bring_models(session.models(), &mut self.renderer);
+        }
+        let failed = self.show.set_models(session.models(), &mut self.renderer);
+        let failed = failed.into_iter();
+        self.problems
+            .extend(failed.map(|(name, error)| format!("Model “{name}”: {error}")));
+    }
+
     /// Give the renderer what changed in the level since the last picture.
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
@@ -373,6 +387,9 @@ impl Stage {
             && (level.changes, level.revision) == (changes, revision)
             && (level.pictured, level.hanging, level.wearing) == (pictured, hanging, wearing)
         {
+            if self.show.waits_for_models() {
+                self.models(session);
+            }
             return;
         }
         let (_, pictures) = screen.burning().pictures();
@@ -386,11 +403,7 @@ impl Stage {
         let failed = failed.into_iter();
         self.problems
             .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
-        let failed = self.show.set_models(session.models(), &mut self.renderer);
-        let failed = failed
-            .into_iter()
-            .map(|(name, error)| format!("Model “{name}”: {error}"));
-        self.problems.extend(failed);
+        self.models(session);
         let old = self.level.take();
 
         let terrain = session.editor.shown_ground();

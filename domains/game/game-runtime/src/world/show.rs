@@ -48,6 +48,8 @@ const SETTLED: u8 = 60;
 /// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
 /// fraction of a millisecond for the slowest cards and 240 MB per second.
 const UPLOADS: u64 = 4 << 20;
+/// The same for a window in which nobody plays: a level should be whole soon.
+const BROUGHT: u64 = 32 << 20;
 /// Metres per second that the renderer calls a wind of 1, and the most of that which it is told.
 const BREEZE: f32 = 4.0;
 const STORM: f32 = 3.0;
@@ -71,6 +73,10 @@ impl Look {
             Self::Ready(id) => Some(*id),
             _ => None,
         }
+    }
+
+    fn waits(&self) -> bool {
+        matches!(self, Self::Coming(_) | Self::Landing(_))
     }
 
     /// Goes on with one that is on its way, as far as `budget` bytes allow.
@@ -102,6 +108,8 @@ type Tried = (
 pub struct Show {
     level: Option<Rc<LoadedLevel>>,
     models: BTreeMap<String, (Arc<Model>, Look)>,
+    /// Makes models ready for [`Self::bring_models`].
+    crew: Crew,
     floor: Floor,
     greenery: Greenery,
     /// Where the last picture was seen from.
@@ -142,7 +150,7 @@ impl Show {
         let world = game.world();
         if level.document.world.parts.is_some() && world.stream.is_smooth() {
             let models = world.assets.models().chain(world.far.models());
-            self.follow_models(models, &world.crew, renderer);
+            self.follow_models(models, &world.crew, UPLOADS, renderer);
         } else {
             let failed = self.set_models(world.assets.models(), renderer);
             if let Some((name, error)) = failed.first() {
@@ -351,6 +359,8 @@ impl Show {
         renderer: &mut SceneRenderer,
     ) -> Vec<(String, String)> {
         self.level = None;
+        // Those that are on their way are made ready here and now.
+        self.models.retain(|_, (_, look)| !look.waits());
         let known = self.models.iter().map(|(name, (model, _))| (name, model));
         if models.clone().count() == known.len()
             && (models.clone().zip(known))
@@ -380,6 +390,40 @@ impl Show {
         failed
     }
 
+    /// The same as [`Self::set_models`] without waiting for it: a window with a large level would
+    /// stand still for seconds. Call it again until [`Self::waits_for_models`] is `false`. What
+    /// cannot be drawn is in [`Self::take_notes`].
+    pub fn bring_models<'a>(
+        &mut self,
+        models: impl Iterator<Item = (&'a str, &'a Arc<Model>)> + Clone,
+        renderer: &mut SceneRenderer,
+    ) {
+        // One that shows and is another way now would be gone for a moment.
+        for (name, model) in models.clone() {
+            if let Some((has, look @ Look::Ready(_))) = self.models.get_mut(name)
+                && !Arc::ptr_eq(has, model)
+            {
+                let new = gpu::scene::Model::from_document(&model.document);
+                let new = add_model(new, renderer).unwrap_or_else(|error| {
+                    self.notes.push(format!("model `{name}`: {error}"));
+                    Look::Missing
+                });
+                *has = model.clone();
+                if let Some(old) = std::mem::replace(look, new).id() {
+                    renderer.remove_model(old);
+                }
+            }
+        }
+        let crew = std::mem::take(&mut self.crew);
+        self.follow_models(models, &crew, BROUGHT, renderer);
+        self.crew = crew;
+    }
+
+    /// Whether models are on their way to the graphics card.
+    pub fn waits_for_models(&self) -> bool {
+        self.models.values().any(|(_, look)| look.waits())
+    }
+
     /// The same for a world that is loaded in parts, where models come and go all the time. They
     /// are made ready beside the game and copied to the graphics card a little in each frame.
     /// Pictures leave them out until then, and those for good that cannot be drawn.
@@ -387,11 +431,11 @@ impl Show {
         &mut self,
         models: impl Iterator<Item = (&'a str, &'a Arc<Model>)>,
         crew: &Crew,
+        mut budget: u64,
         renderer: &mut SceneRenderer,
     ) {
         self.level = None;
         let mut old = std::mem::take(&mut self.models);
-        let mut budget = UPLOADS;
         for (name, model) in models {
             let known = old.remove(name);
             let (known, other) = match known {
