@@ -13,6 +13,7 @@ use mlua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, LuaOptions, StdLib,
 
 use crate::api;
 use crate::host::EntityId;
+use crate::safepoint;
 use crate::shared::Shared;
 
 /// Everything `require` can find, by path.
@@ -142,8 +143,7 @@ pub(crate) fn interpreter(shared: &Rc<Shared>) -> mlua::Result<Lua> {
         // have breakpoints.
         lua.set_compiler(Compiler::new().set_optimization_level(1).set_debug_level(2));
     }
-    let watch = shared.clone();
-    lua.set_interrupt(move |lua| watch.safepoint(lua));
+    safepoint::watch(&lua, shared);
 
     let globals = lua.globals();
     // Each file gets a `require` of ours in place of the one that comes with the interpreter.

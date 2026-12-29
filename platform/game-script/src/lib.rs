@@ -31,6 +31,7 @@ mod net;
 mod paths;
 mod plants;
 mod runtime;
+mod safepoint;
 mod sequence;
 mod shared;
 mod sight;
