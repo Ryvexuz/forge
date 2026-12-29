@@ -48,7 +48,7 @@ The trees are scans from Poly Haven under the same licence, all of 1K:
 
 `take_trees.py` finds the few twigs that each scan repeats hundreds of times, draws them into one picture with their
 directions, and puts such pictures where the twigs were. A fir of four million triangles keeps its outline, colours and
-how much it hides with 36,000. It needs the glTF downloads with the picture of the holes (`…_alpha.png`) beside them.
+how much it hides with 36,000, and has three simpler versions for the distance in its file. It needs the glTF downloads with the picture of the holes (`…_alpha.png`) beside them.
 
 `take_models.py` picks single ones out of each scan, puts a few together and packs the numbers. It needs the glTF
 downloads.

@@ -6,7 +6,7 @@ Needs numpy and Pillow, and 3 GB of memory for the largest.
 A scan has every needle as triangles, millions of them, but only a few twigs that it repeats. This finds the twigs and
 where each copy stands, draws each twig from the front and each of its shoots from the side, and puts such pictures
 where the copies were: one that is bent as the twig is, and two that stand on it, along each shoot and across. Trunk and branches
-stay what they are. A simpler version of each tree, for the distance, comes along in the same file.
+stay what they are. Three simpler versions of each tree, for the distance, come along in the same file.
 """
 
 import io
@@ -44,11 +44,18 @@ BRIGHTER = {"fir_tree_01": (1.35, 1.5, 1.3), "fir_sapling_medium": (1.35, 1.5, 1
 # Flat pictures of thin needles hide less behind them than the needles do. So needles are wider by so many metres on
 # either side, and the twigs of the simpler version, which has fewer pictures, are larger by the second number. Measured
 # beside the scans: then both cover as much of what is behind.
-WIDER = {"fir_tree_01": (0.0028, 1.04), "fir_sapling_medium": (0.0028, 1.04), "pine_tree_01": (0.0, 1.04), "tree_small_02": (0.0, 1.0)}
+WIDER = {"fir_tree_01": (0.0028, 1.07), "fir_sapling_medium": (0.0028, 1.07), "pine_tree_01": (0.0, 1.04), "tree_small_02": (0.0, 1.0)}
 # Pixels along the picture of all twigs of a scan, and each of its pixels is drawn as so many by so many.
 ATLAS = {"leaves": 1024}
 LARGE = 2048
 FINE = 3
+# How far the branches of each version may be from where they are in the scan, in metres.
+STRAYS = (0.003, 0.01, 0.03, 0.07)
+# In the simpler ones a pixel is wider than many branches. Of those that are thinner than the first number, in metres,
+# one in so many stays, and is as much thicker.
+THIN = ((0, 1), (0.012, 2), (0.025, 2), (0.05, 3))
+# The part of its twigs that a tree has there, and how much larger they are.
+FAR = {"fir_tree_01": (0.4, 1.5), "fir_sapling_medium": (0.4, 1.5), "pine_tree_01": (0.4, 1.5), "tree_small_02": (0.4, 1.5)}
 UP = np.array([0.0, 1.0, 0.0])
 
 
@@ -307,7 +314,7 @@ class Twig:
             crossing.append(((inside[few] - base) @ view.T, facing[few] @ view.T, uv[index][few], light[few], view, base, 4))
         self.jobs += crossing
         self.leaf = leaf
-        self.cards = []
+        self.cards, self.plain = [], []
 
     def shapes(self):
         """The polygon of each card, in metres."""
@@ -391,6 +398,11 @@ def atlas(twigs, side, wider):
         inside = np.column_stack([points, z]) @ view + base
         twig.cards.append(dict(at=inside @ twig.axes + twig.middle, uv=to_uv(points), fine=np.array(fine),
                                coarse=np.array(coarse), across=view[0] @ twig.axes, face=view[2] @ twig.axes))
+        if corners > 4:
+            (x0, y0), (x1, y1) = shape.min(0), shape.max(0)
+            points = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+            inside = np.column_stack([points, np.clip(terms(*points.T) @ bend, -most, most)]) @ view + base
+        twig.plain.append(dict(at=inside @ twig.axes + twig.middle, uv=to_uv(points), plain=np.array([[0, 1, 2], [0, 2, 3]])))
     print(f"  {len(shapes)} pictures of twigs, {per_metre:.0f} pixels a metre")
     return spread(color, normal)
 
@@ -426,26 +438,28 @@ class Shade:
         return sum_ / len(self.ways)
 
 
-def crown(found, twigs, version, larger, shade, middle, half, rng):
+def crown(found, twigs, version, larger, share, shade, middle, half, rng):
     """All copies of all twigs as triangles: places, directions, coordinates, light and corners."""
     out, start = [], 0
     for one in found:
-        twig, (size, turn, at) = twigs[one["name"]], one["places"]
+        twig, places = twigs[one["name"]], one["places"]
+        some = np.floor(np.arange(1, len(places[0]) + 1) * share) > np.floor(np.arange(len(places[0])) * share)
+        size, turn, at = copies = tuple(v[some] for v in places)
         count = len(size)
         face = np.einsum("i,kij->kj", twig.axes[2], turn)
         face *= np.where(face[:, 1:2] < 0, -1, 1)
         own_light = rng.uniform(0.86, 1.1, count)
-        cards = twig.cards if version == 0 else twig.cards[:2]
+        cards = (twig.cards, twig.cards[:2], twig.plain[:2])[version]
         for card in cards:
             shape = card["at"]
             if version:
                 shape = shape.mean(0) + (shape - shape.mean(0)) * larger
-            places = put(shape, one["places"]).reshape(-1, 3)
+            places = put(shape, copies).reshape(-1, 3)
             n = len(card["at"])
             outward = unit((places - middle) / half)
             direction = unit(0.8 * np.repeat(face, n, 0) + 0.8 * outward + 0.25 * UP)
             light = np.repeat(own_light, n) * (0.4 + 0.6 * np.clip(shade.at(places) / 0.7, 0, 1))
-            index = card["fine" if version == 0 else "coarse"]
+            index = card[("fine", "coarse", "plain")[version]]
             index = np.concatenate([index, index[:, ::-1]])
             index = (index[None] + np.arange(count)[:, None, None] * n + start).reshape(-1, 3)
             out.append((places, direction, np.tile(card["uv"], (count, 1)), light, index))
@@ -562,6 +576,156 @@ def grown(parts, way, high, stem):
     return out
 
 
+def slimmer(part, stray, thin, every):
+    """Branches with fewer triangles. Each is a tube of rings, and most of them lie where its neighbours would have it
+    anyway. Those go that are nowhere further from there than `stray`. Of tubes thinner than `thin` one in `every` stays,
+    and is as much thicker. What is no tube stays what it is."""
+    *before, at, normal, uv, light, index = part
+    ends = loose(index, len(at))
+    piece = np.searchsorted(ends, index[:, 0], side="right") - 1
+    order = np.argsort(piece, kind="stable")
+    starts = np.searchsorted(piece[order], np.arange(len(ends)))
+    keep, out, slim = np.zeros(len(at), bool), [], 0
+    at = at.copy()
+    for i, first in enumerate(ends[:-1]):
+        own = index[order[starts[i]:starts[i + 1]]] - first
+        count, wide = ends[i + 1] - first, int(own[0].max()) - 1
+        span = own[own.max(1) < 2 * wide]
+        rings = count // max(wide, 1)
+        spans = (rings - 1) * len(span)
+        whole = (span[None] + (np.arange(rings - 1) * wide)[:, None, None]).reshape(-1, 3) if wide > 2 and rings > 2 else own[:0]
+        if not len(whole) or len(own) < spans or not np.array_equal(np.unique(whole, axis=0), np.unique(own[:spans], axis=0)):
+            keep[first:first + count] = True
+            out.append(own + first)
+            continue
+        places = at[first:first + rings * wide].reshape(rings, wide, 3)
+        middles = places.mean(1, keepdims=True)
+        if 2 * np.linalg.norm(places - middles, axis=2).mean() < thin:
+            slim += 1
+            if slim % every:
+                continue
+            at[first:first + rings * wide] = (middles + (places - middles) * every).reshape(-1, 3)
+        places = at[first:first + rings * wide].reshape(rings, -1)
+        stay, open_ = {0, rings - 1}, [(0, rings - 1)]
+        while open_:
+            a, b = open_.pop()
+            if b - a < 2:
+                continue
+            middle = places[a + 1:b]
+            along = places[b] - places[a]
+            # Each corner of a ring moves along its own line between the rings that stay.
+            share = np.clip((middle - places[a]) @ along / max(along @ along, 1e-12), 0, 1)
+            off = (middle - places[a] - share[:, None] * along).reshape(len(middle), wide, 3)
+            off = np.linalg.norm(off, axis=2).max(1)
+            if off.max() > stray:
+                worst = a + 1 + int(off.argmax())
+                stay.add(worst)
+                open_ += [(a, worst), (worst, b)]
+        stay = np.array(sorted(stay)) * wide + first
+        keep[(stay[:, None] + np.arange(wide)).ravel()] = True
+        keep[first + rings * wide:first + count] = True
+        low, high = stay[:-1, None, None], stay[1:, None, None]
+        out.append(np.where(span[None] < wide, span[None] + low, span[None] - wide + high).reshape(-1, 3))
+        # And its tip.
+        out.append(own[spans:] + first)
+    index = (np.cumsum(keep) - 1)[np.concatenate(out)]
+    return (*before, at[keep], normal[keep], uv[keep], light[keep], index)
+
+
+def coarser(part, stray):
+    """The same surface with fewer triangles, nowhere further than about `stray` from where it was. Bumps of the bark go
+    that would be smaller than a pixel. Corners move onto their neighbours, those first for which that changes least
+    (Garland and Heckbert 1997), and many at a time that have nothing to do with each other."""
+    *before, at, normal, uv, light, index = part
+    # Along a seam of the picture two vertices are at one place.
+    places, place = np.unique(np.round(at / 1e-5).astype(np.int64), axis=0, return_inverse=True)
+    places, place = places * 1e-5, place.ravel()
+    count = len(places)
+    index = index[np.ptp(np.sort(place[index], 1), 1) > 0]
+
+    def across(corners):
+        return np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+
+    faces = across(places[place[index]])
+    areas = np.linalg.norm(faces, axis=1)
+    planes = np.column_stack([unit(faces), -(unit(faces) * places[place[index[:, 0]]]).sum(1)])
+    errors, weights = np.zeros((count, 4, 4)), np.zeros(count)
+    for k in range(3):
+        np.add.at(errors, place[index[:, k]], areas[:, None, None] * planes[:, :, None] * planes[:, None])
+        np.add.at(weights, place[index[:, k]], areas)
+    while True:
+        corners = place[index]
+        index = index[(corners != np.roll(corners, 1, 1)).all(1)]
+        corners = place[index]
+        ways = np.concatenate([index[:, [a, b]] for a, b in ((0, 1), (1, 0), (1, 2), (2, 1), (2, 0), (0, 2))])
+        ends = place[ways]
+        # The rim of a hole stays.
+        _, first, often = np.unique(np.sort(ends, 1) @ [count, 1], return_index=True, return_counts=True)
+        rim = np.zeros(count, bool)
+        rim[ends[first[often < 4]]] = True
+        # Every vertex at a place needs one of its own to go to at the other.
+        ways = np.unique(ways, axis=0)
+        ends = place[ways]
+        known, which, arrive = np.unique(ends @ [count, 1], return_index=True, return_counts=True)
+        a, b = ends[which].T
+        leave = np.bincount(place[np.unique(index)], minlength=count)
+        single = np.unique(np.column_stack([ways[:, 0], ends[:, 1]]), axis=0)
+        single = np.bincount(np.searchsorted(known, place[single[:, 0]] * count + single[:, 1]), minlength=len(known))
+        where = np.column_stack([places[b], np.ones(len(b))])
+        cost = np.einsum("ni,nij,nj->n", where, errors[a] + errors[b], where) / (weights[a] + weights[b])
+        may = ~rim[a] & (arrive == leave[a]) & (single == leave[a]) & (cost < stray**2)
+        a, b, cost = a[may], b[may], cost[may]
+        best = np.lexsort([cost, a])
+        best = best[np.unique(a[best], return_index=True)[1]]
+        a, b, cost = a[best], b[best], cost[best]
+        goal, order = np.arange(count), np.full(count, np.inf)
+        goal[a] = b
+        # None may turn a triangle over.
+        old = across(places[corners])
+        for k in range(3):
+            moved = corners.copy()
+            moved[:, k] = goal[corners[:, k]]
+            stays = (moved != np.roll(moved, 1, 1)).all(1)
+            new = across(places[moved])
+            turned = (new * old).sum(1) < 0.3 * np.linalg.norm(new, axis=1) * np.linalg.norm(old, axis=1)
+            goal[corners[stays & turned, k]] = corners[stays & turned, k]
+        some = goal[a] != a
+        order[a[some]] = np.argsort(np.argsort(cost[some]))
+        least = np.full(count, np.inf)
+        around = order[corners].min(1)
+        for k in range(3):
+            np.minimum.at(least, corners[:, k], around)
+        goes = np.isfinite(order) & (order == least)
+        if not goes.any():
+            break
+        errors_, weights_ = errors[goes], weights[goes]
+        np.add.at(errors, goal[goes], errors_)
+        np.add.at(weights, goal[goes], weights_)
+        to = np.arange(len(at))
+        some = goes[ends[:, 0]] & (goal[ends[:, 0]] == ends[:, 1])
+        to[ways[some, 0]] = ways[some, 1]
+        index = to[index]
+    keep = np.zeros(len(at), bool)
+    keep[index] = True
+    return (*before, at[keep], normal[keep], uv[keep], light[keep], (np.cumsum(keep) - 1)[index])
+
+
+def surface(part):
+    corners = part[1][part[5]]
+    return np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1).sum()
+
+
+def fewer(part, stray, thin, every):
+    """What stands for some of the wood of a tree in one of its versions."""
+    out = slimmer(part, stray, thin, every)
+    if len(out[5]) == len(part[5]):
+        # A trunk with its limbs. Somebody may stand right before the finest. And what is thin must not vanish.
+        stray = stray if every > 1 else stray / 3
+        while surface(out := coarser(part, stray)) < 0.85 * surface(part):
+            stray *= 0.7
+    return out
+
+
 def tree(name, family, mesh, material, size, thin, way):
     scan, rng = family.scan, np.random.default_rng(mesh + 1)
     found = family.found[mesh]
@@ -575,7 +739,8 @@ def tree(name, family, mesh, material, size, thin, way):
         if not scan.file["materials"][number]["name"].endswith("_" + material):
             light = 0.45 + 0.55 * np.clip(shade.at(at.astype(float)) / 0.7, 0, 1)
             wood.append((number, at.astype(float), normal.astype(float), uv, light, index.reshape(-1, 3)))
-    leaves = [crown(found, family.twigs, version, WIDER[family.name][1], shade, middle, half, np.random.default_rng(mesh)) for version in (0, 1)]
+    leaves = [crown(found, family.twigs, version, larger, share, shade, middle, half, np.random.default_rng(mesh))
+              for version, (share, larger) in enumerate(((1, 1), (1, WIDER[family.name][1]), FAR[family.name]))]
     if way != AS_IT_IS:
         [trunk] = [part[1] for part in wood if scan.file["materials"][part[0]]["name"].endswith("_trunk")]
         rows = np.linspace(0.05, trunk[:, 1].max() * 0.8, 12)
@@ -585,14 +750,26 @@ def tree(name, family, mesh, material, size, thin, way):
         stem -= [stem[0, 0], 0, stem[0, 2]]
         top = high[1]
         wood, leaves = grown(wood, way, top, stem), grown(leaves, way, top, stem)
+    # The first two that are simpler have the same leaves.
+    leaves.insert(1, leaves[1])
+    woods = [wood]
+    for stray, (most, every) in zip(STRAYS, THIN):
+        some = [fewer(part, stray / size, most / size, every) for part in wood]
+        woods.append([min(new, old, key=lambda part: len(part[5])) for new, old in zip(some, woods[-1])])
+    del woods[0]
     out, images, materials, meshes, triangles = File(), [], [], [], []
     everything = np.concatenate([part[1] for part in wood] + [leaves[0][0]])
     low, high = everything.min(0), everything.max(0)
     span = float((high - low).max())
 
+    places = {}
+
     def image(data, mime):
-        images.append(dict(bufferView=out.view(data), mimeType=mime))
-        return len(images) - 1
+        # Bark and dead branches have the same ones.
+        if data not in places:
+            places[data] = len(images)
+            images.append(dict(bufferView=out.view(data), mimeType=mime))
+        return places[data]
 
     def picture(info, quality):
         return dict(index=image(*scan.picture(info, quality)), **{k: v for k, v in info.items() if k in ("extensions", "texCoord")})
@@ -621,19 +798,28 @@ def tree(name, family, mesh, material, size, thin, way):
             TEXCOORD_0=out.accessor(np.round(uv * 65535) if whole else uv, np.uint16 if whole else np.float32, whole),
             COLOR_0=out.accessor(light, np.uint8, True, 1)))
 
-    trunk = [primitive(k, *part[1:]) for k, part in enumerate(wood)]
-    for version in (0, 1):
-        meshes.append(dict(name=f"{name}_{version}", primitives=[*trunk, primitive(len(wood), *leaves[version])]))
+    known, crowns = {}, [primitive(len(wood), *part) for part in (leaves[0], leaves[1], leaves[3])]
+    crowns.insert(1, crowns[1])
+    for version in range(4):
+        primitives = []
+        for k, part in enumerate(woods[version]):
+            # What stays the same is in the file once.
+            same = (k, len(part[5]))
+            if same not in known:
+                known[same] = primitive(k, *part[1:])
+            primitives.append(known[same])
+        meshes.append(dict(name=f"{name}_{version}", primitives=[*primitives, crowns[version]]))
         triangles.append(len(leaves[version][4]) // 2)
     place = dict(translation=(low * size).tolist(), scale=[span * size] * 3)
     out.save(HERE / "models" / f"{name}.glb", dict(
         extensionsUsed=["KHR_mesh_quantization", "KHR_materials_diffuse_transmission", "KHR_texture_transform", "MSFT_lod"],
         extensionsRequired=["KHR_mesh_quantization"], scene=0, scenes=[dict(nodes=[0])],
-        nodes=[dict(name=name, mesh=0, **place, extensions=dict(MSFT_lod=dict(ids=[1]))), dict(name=f"{name}_far", mesh=1, **place)],
+        nodes=[dict(name=name, mesh=0, **place, extensions=dict(MSFT_lod=dict(ids=[1, 2, 3]))),
+               *(dict(name=f"{name}_far_{version}", mesh=version, **place) for version in (1, 2, 3))],
         meshes=meshes, materials=materials, images=images,
         textures=[dict(source=i, sampler=0) for i in range(len(images))], samplers=[dict(magFilter=9729, minFilter=9987)]))
     long = (HERE / "models" / f"{name}.glb").stat().st_size
-    print(f"{name}: {sum(len(p[5]) for p in wood)} triangles of wood, {triangles} of leaves, {long / 1e6:.1f} MB, "
+    print(f"{name}: {[sum(len(p[5]) for p in some) for some in woods]} of {sum(len(p[5]) for p in wood)} triangles of wood, {triangles} of leaves, {long / 1e6:.1f} MB, "
           f"{np.round((high - low) * size, 1).tolist()} m")
 
 

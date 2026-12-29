@@ -359,8 +359,8 @@ asset dust_stone effect "materials/effects/dust_stone.bsfx"
   bytes 540
 
 asset fir model "models/fir.glb"
-  sha256 23a764f51706c137084ba4b335250c98f815e8014d7929186503a7c3453e09b9
-  bytes 5775056
+  sha256 8f822675bbd4acbf0edc809433f1c8ec5d142160f8ba9ebb6327cc7b95e16d95
+  bytes 5319344
 
 asset firewood model "models/firewood.glb"
   sha256 edfb53cb11fe24d8e2625669be039780b52e4999703b00ea0edff6d0a40e2b44
