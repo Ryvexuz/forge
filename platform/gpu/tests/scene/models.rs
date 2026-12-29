@@ -696,7 +696,14 @@ fn leaves_with_a_triangle_for_either_side_are_drawn_once() {
         };
         let ((one, few), (two, many)) = (look(&once), look(&twice));
         assert!(few > 0 && few * 2 == many, "{few} and {many}");
-        assert!(centre(&one)[1] > 20.0);
+        // The side that is turned away gets little light, so ask what is there without the leaf.
+        let bare = shot(&mut scene, front(4.0), &lamp([0.3, 0.5, 0.8]), &[]);
+        let middle = (60..68).flat_map(|y| (60..68).map(move |x| (y * 128 + x) * 4 + 1));
+        let least = middle
+            .map(|i| i32::from(one.rgba[i]) - i32::from(bare.rgba[i]))
+            .min();
+        let wanted = if behind { 5 } else { 160 };
+        assert!(least > Some(wanted), "{least:?}");
         let off = one.rgba.iter().zip(&two.rgba);
         let off = off.map(|(a, b)| a.abs_diff(*b)).max();
         assert!(off <= Some(1), "{off:?}");
