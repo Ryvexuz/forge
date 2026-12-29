@@ -10,7 +10,7 @@ use foundation::vec::DVec3;
 use game_editor::level_edit::Viewport;
 use game_editor::session::Session;
 use live_link::level_document::LevelDocument;
-use viewport_tools::Side;
+use viewport_tools::{Change, Side};
 
 struct Counted;
 
@@ -96,5 +96,18 @@ fn a_large_level_at_rest_costs_nothing() {
         surface < 50,
         "the place under the mouse takes {surface} allocations"
     );
+
+    // One that is dragged leaves all the others where they are.
+    session.editor.select([first]);
+    assert!(session.editor.begin_drag());
+    let mut far = 0.0;
+    let drag = least(|| {
+        far += 0.1;
+        session.editor.drag_to(&Change::Move(DVec3::X * far));
+        session.update();
+        session.surface(&viewport, [400.0, 300.0]).unwrap();
+        assert_eq!(session.editor.roll().all().len(), OBJECTS);
+    });
+    assert!(drag < 100, "a step of a drag allocates {drag} times");
     std::fs::remove_dir_all(&folder).unwrap();
 }

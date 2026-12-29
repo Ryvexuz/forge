@@ -711,6 +711,20 @@ impl Show {
         }
     }
 
+    /// Takes over where some of the models of [`Self::keep_models`] are now, in ascending order.
+    pub fn move_kept(&mut self, places: &[(u64, Rows)]) {
+        for (entity, place) in places {
+            let at = self.kept.partition_point(|one| one.entity < *entity);
+            let own = self.kept[at..].iter_mut();
+            for one in own.take_while(|one| one.entity == *entity) {
+                if one.place != *place {
+                    one.place = *place;
+                    one.images = 0;
+                }
+            }
+        }
+    }
+
     /// [`Self::frame`] with the models of [`Self::keep_models`]. Those of the picture do not count.
     pub fn frame_kept<R>(
         &mut self,

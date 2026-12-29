@@ -33,11 +33,10 @@ struct Drawn {
     seen: Option<GameView>,
     /// What it puts over the picture.
     cover: Option<Cover>,
-    /// What a cutscene has another way than the level.
-    act: u64,
+    /// The level, with what is dragged and what a cutscene has another way.
+    state: State,
     size: [u32; 2],
     changes: u64,
-    revision: u64,
     /// Particles that moved.
     burning: u64,
     hanging: u64,
@@ -291,10 +290,9 @@ impl Stage {
                 view,
                 seen,
                 cover: screen.staging().cover().cloned(),
-                act: editor.act_changes(),
+                state: editor.state(),
                 size,
                 changes: screen.changes(),
-                revision: editor.revision(),
                 burning: screen.burning().changes(),
                 hanging: screen.hanging().changes(),
                 wearing: screen.wearing().changes(),
@@ -308,7 +306,19 @@ impl Stage {
                 // Everything in the level is gone through for this, so only when it changed. What
                 // is still coming can be there now.
                 let of = (editor.state(), now.changes, now.wearing);
-                if came || self.coming || self.kept != Some(of) {
+                let moved = self
+                    .kept
+                    .filter(|_| !came && !self.coming)
+                    .and_then(|kept| {
+                        let same = (kept.1, kept.2) == (of.1, of.2);
+                        same.then(|| editor.moved_since(kept.0)).flatten()
+                    });
+                if let Some(moved) = moved {
+                    if !moved.is_empty() {
+                        self.show.move_kept(&editor.shown_places(&moved));
+                    }
+                    self.kept = Some(of);
+                } else {
                     let mut models = editor.shown_models();
                     screen.wearing().dress(screen.session(), &mut models);
                     self.show.keep_models(&models);

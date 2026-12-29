@@ -182,7 +182,10 @@ impl Wearing {
         self.files.update();
         self.pictures.update();
         let of = (session.editor.state(), plays);
-        if self.of.replace(of) != Some(of) {
+        let before = self.of.replace(of);
+        // Nothing wears anything else because it was moved.
+        let same = |(state, played)| played == plays && session.editor.moved_since(state).is_some();
+        if before != Some(of) && !before.is_some_and(same) {
             self.paths = worn(&session.editor, plays);
         }
         let paths = std::mem::take(&mut self.paths);

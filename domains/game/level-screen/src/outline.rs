@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use game_editor::commands::{Step, changes};
-use game_editor::level_edit::{EditError, Icon as Mark, LevelEditor};
+use game_editor::level_edit::{EditError, Icon as Mark, LevelEditor, State};
 use game_editor::session::Session;
 use live_link::level_document::MAX_AUTHORED_ENTITY_ID;
 use reflect::command::Loose;
@@ -38,13 +38,21 @@ pub fn icon(mark: Mark) -> Icon {
 struct Nodes {
     /// The level these were made from.
     revision: Option<u64>,
+    state: Option<State>,
     version: u64,
     children: HashMap<Option<u64>, Vec<u64>>,
 }
 
 impl Nodes {
     fn update(&mut self, editor: &LevelEditor) {
-        if self.revision.replace(editor.revision()) == Some(editor.revision()) {
+        let known = self.revision.replace(editor.revision());
+        let before = self.state.replace(editor.state());
+        if known == Some(editor.revision()) {
+            return;
+        }
+        // What was only moved stays below the same.
+        let moved = before.and_then(|before| editor.moved_since(before));
+        if known.is_some() && moved.is_some() {
             return;
         }
         self.version += 1;
