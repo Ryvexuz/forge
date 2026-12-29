@@ -46,16 +46,25 @@ pub const LIMITER_ROUNDING_HEADROOM: f64 = 1e-6;
 
 const MAX_TIME_MS: f64 = 60_000.0;
 
+const LN_10_OVER_20: f64 = core::f64::consts::LN_10 / 20.0;
+const TWENTY_OVER_LN_10: f64 = 20.0 / core::f64::consts::LN_10;
+const TEN_OVER_LN_10: f64 = 10.0 / core::f64::consts::LN_10;
+
 fn level_db(peak: f64) -> f64 {
     if peak > 0.0 {
-        (20.0 * peak.log10()).max(LEVEL_FLOOR_DB)
+        (TWENTY_OVER_LN_10 * peak.ln()).max(LEVEL_FLOOR_DB)
     } else {
         LEVEL_FLOOR_DB
     }
 }
 
+#[inline]
 fn db_to_lin(db: f64) -> f64 {
-    10f64.powf(db / 20.0)
+    if db == 0.0 {
+        1.0
+    } else {
+        (db * LN_10_OVER_20).exp()
+    }
 }
 
 /// One-pole smoothing coefficient for a time constant of `ms` at `sr` Hz.
@@ -249,6 +258,12 @@ pub struct Compressor {
     alpha_release: f64,
     alpha_rms: f64,
     makeup_lin: f64,
+    knee_lo_db: f64,
+    knee_hi_db: f64,
+    knee_low_lin: f64,
+    knee_low_ms: f64,
+    slope: f64,
+    knee_coeff: f64,
     mean_square: Vec<f64>,
     gr_db: f64,
     delay: Vec<f32>,
@@ -280,6 +295,12 @@ impl Compressor {
             alpha_release: 0.0,
             alpha_rms: 0.0,
             makeup_lin: 1.0,
+            knee_lo_db: 0.0,
+            knee_hi_db: 0.0,
+            knee_low_lin: 0.0,
+            knee_low_ms: 0.0,
+            slope: 0.0,
+            knee_coeff: 0.0,
             mean_square: Vec::new(),
             gr_db: 0.0,
             delay: Vec::new(),
@@ -330,6 +351,29 @@ impl Compressor {
             Detector::Rms { window_ms } => one_pole(window_ms, sr),
         };
         self.makeup_lin = db_to_lin(self.params.makeup_db);
+        let half_w = self.params.knee_db * 0.5;
+        self.knee_lo_db = self.params.threshold_db - half_w;
+        self.knee_hi_db = self.params.threshold_db + half_w;
+        self.knee_low_lin = db_to_lin(self.knee_lo_db);
+        self.knee_low_ms = self.knee_low_lin * self.knee_low_lin;
+        self.slope = 1.0 - 1.0 / self.params.ratio;
+        self.knee_coeff = if self.params.knee_db > 0.0 {
+            self.slope / (2.0 * self.params.knee_db)
+        } else {
+            0.0
+        };
+    }
+
+    #[inline(always)]
+    fn target_gr_from_db(&self, in_db: f64) -> f64 {
+        if in_db <= self.knee_lo_db {
+            0.0
+        } else if in_db < self.knee_hi_db {
+            let k = in_db - self.knee_lo_db;
+            (k * k * self.knee_coeff).max(0.0)
+        } else {
+            ((in_db - self.params.threshold_db) * self.slope).max(0.0)
+        }
     }
 }
 
@@ -363,39 +407,218 @@ impl Processor for Compressor {
         )?;
         let channels = self.channels;
         let lookahead = self.params.lookahead_samples;
-        let params = self.params;
         let (aa, ar, am) = (self.alpha_attack, self.alpha_release, self.alpha_rms);
-        for frame in block.samples_mut().chunks_exact_mut(channels) {
-            let in_db = match self.detector {
-                Detector::Peak => {
-                    let peak = frame.iter().fold(0.0f64, |m, &s| m.max((s as f64).abs()));
-                    level_db(peak)
+        let one_minus_aa = 1.0 - aa;
+        let one_minus_ar = 1.0 - ar;
+        let one_minus_am = 1.0 - am;
+        let makeup_lin = self.makeup_lin;
+        let knee_low_lin = self.knee_low_lin;
+        let knee_low_ms = self.knee_low_ms;
+        let knee_lo_db = self.knee_lo_db;
+        let knee_hi_db = self.knee_hi_db;
+        let thresh_db = self.params.threshold_db;
+        let slope = self.slope;
+        let knee_coeff = self.knee_coeff;
+        let is_peak = matches!(self.detector, Detector::Peak);
+
+        let mut gr_db = self.gr_db;
+        let mut delay_pos = self.delay_pos;
+
+        #[inline(always)]
+        fn eval_gr(
+            in_db: f64,
+            knee_lo_db: f64,
+            knee_hi_db: f64,
+            thresh_db: f64,
+            slope: f64,
+            knee_coeff: f64,
+        ) -> f64 {
+            if in_db <= knee_lo_db {
+                0.0
+            } else if in_db < knee_hi_db {
+                let k = in_db - knee_lo_db;
+                (k * k * knee_coeff).max(0.0)
+            } else {
+                ((in_db - thresh_db) * slope).max(0.0)
+            }
+        }
+
+        if channels == 2 {
+            let (frames, _) = block.samples_mut().as_chunks_mut::<2>();
+            let mut ms0 = self.mean_square[0];
+            let mut ms1 = self.mean_square[1];
+            let delay = &mut self.delay;
+            if lookahead == 0 {
+                if is_peak {
+                    for frame in frames {
+                        let x0 = frame[0] as f64;
+                        let x1 = frame[1] as f64;
+                        let peak = x0.abs().max(x1.abs());
+                        let target = if peak <= knee_low_lin {
+                            0.0
+                        } else {
+                            let in_db = TWENTY_OVER_LN_10 * peak.ln();
+                            eval_gr(in_db, knee_lo_db, knee_hi_db, thresh_db, slope, knee_coeff)
+                        };
+                        gr_db = if target > gr_db {
+                            aa * gr_db + one_minus_aa * target
+                        } else {
+                            ar * gr_db + one_minus_ar * target
+                        };
+                        let gain = if gr_db == 0.0 {
+                            makeup_lin
+                        } else {
+                            makeup_lin * (-gr_db * LN_10_OVER_20).exp()
+                        };
+                        frame[0] = (x0 * gain) as f32;
+                        frame[1] = (x1 * gain) as f32;
+                    }
+                } else {
+                    for frame in frames {
+                        let x0 = frame[0] as f64;
+                        let x1 = frame[1] as f64;
+                        ms0 = am * ms0 + one_minus_am * x0 * x0;
+                        ms1 = am * ms1 + one_minus_am * x1 * x1;
+                        let max_ms = ms0.max(ms1);
+                        let target = if max_ms <= knee_low_ms {
+                            0.0
+                        } else {
+                            let in_db = TEN_OVER_LN_10 * max_ms.ln();
+                            eval_gr(in_db, knee_lo_db, knee_hi_db, thresh_db, slope, knee_coeff)
+                        };
+                        gr_db = if target > gr_db {
+                            aa * gr_db + one_minus_aa * target
+                        } else {
+                            ar * gr_db + one_minus_ar * target
+                        };
+                        let gain = if gr_db == 0.0 {
+                            makeup_lin
+                        } else {
+                            makeup_lin * (-gr_db * LN_10_OVER_20).exp()
+                        };
+                        frame[0] = (x0 * gain) as f32;
+                        frame[1] = (x1 * gain) as f32;
+                    }
                 }
-                Detector::Rms { .. } => {
-                    let mut max_ms = 0.0f64;
-                    for (ms, &s) in self.mean_square.iter_mut().zip(frame.iter()) {
-                        let x = s as f64;
-                        *ms = am * *ms + (1.0 - am) * x * x;
-                        max_ms = max_ms.max(*ms);
+            } else {
+                let (d_frames, _) = delay.as_chunks_mut::<2>();
+                if is_peak {
+                    for frame in frames {
+                        let x0 = frame[0] as f64;
+                        let x1 = frame[1] as f64;
+                        let peak = x0.abs().max(x1.abs());
+                        let target = if peak <= knee_low_lin {
+                            0.0
+                        } else {
+                            let in_db = TWENTY_OVER_LN_10 * peak.ln();
+                            eval_gr(in_db, knee_lo_db, knee_hi_db, thresh_db, slope, knee_coeff)
+                        };
+                        gr_db = if target > gr_db {
+                            aa * gr_db + one_minus_aa * target
+                        } else {
+                            ar * gr_db + one_minus_ar * target
+                        };
+                        let gain = if gr_db == 0.0 {
+                            makeup_lin
+                        } else {
+                            makeup_lin * (-gr_db * LN_10_OVER_20).exp()
+                        };
+                        let d = &mut d_frames[delay_pos];
+                        let d0 = d[0];
+                        let d1 = d[1];
+                        d[0] = frame[0];
+                        d[1] = frame[1];
+                        frame[0] = (d0 as f64 * gain) as f32;
+                        frame[1] = (d1 as f64 * gain) as f32;
+                        delay_pos += 1;
+                        if delay_pos == lookahead {
+                            delay_pos = 0;
+                        }
                     }
-                    if max_ms > 0.0 {
-                        (10.0 * max_ms.log10()).max(LEVEL_FLOOR_DB)
-                    } else {
-                        LEVEL_FLOOR_DB
+                } else {
+                    for frame in frames {
+                        let x0 = frame[0] as f64;
+                        let x1 = frame[1] as f64;
+                        ms0 = am * ms0 + one_minus_am * x0 * x0;
+                        ms1 = am * ms1 + one_minus_am * x1 * x1;
+                        let max_ms = ms0.max(ms1);
+                        let target = if max_ms <= knee_low_ms {
+                            0.0
+                        } else {
+                            let in_db = TEN_OVER_LN_10 * max_ms.ln();
+                            eval_gr(in_db, knee_lo_db, knee_hi_db, thresh_db, slope, knee_coeff)
+                        };
+                        gr_db = if target > gr_db {
+                            aa * gr_db + one_minus_aa * target
+                        } else {
+                            ar * gr_db + one_minus_ar * target
+                        };
+                        let gain = if gr_db == 0.0 {
+                            makeup_lin
+                        } else {
+                            makeup_lin * (-gr_db * LN_10_OVER_20).exp()
+                        };
+                        let d = &mut d_frames[delay_pos];
+                        let d0 = d[0];
+                        let d1 = d[1];
+                        d[0] = frame[0];
+                        d[1] = frame[1];
+                        frame[0] = (d0 as f64 * gain) as f32;
+                        frame[1] = (d1 as f64 * gain) as f32;
+                        delay_pos += 1;
+                        if delay_pos == lookahead {
+                            delay_pos = 0;
+                        }
                     }
+                }
+            }
+            self.mean_square[0] = ms0;
+            self.mean_square[1] = ms1;
+            self.gr_db = gr_db;
+            self.delay_pos = delay_pos;
+            return Ok(());
+        }
+
+        for frame in block.samples_mut().chunks_exact_mut(channels) {
+            let target = if is_peak {
+                let peak = frame.iter().fold(0.0f64, |m, &s| m.max((s as f64).abs()));
+                if peak <= knee_low_lin {
+                    0.0
+                } else {
+                    let in_db = TWENTY_OVER_LN_10 * peak.ln();
+                    self.target_gr_from_db(in_db)
+                }
+            } else {
+                let mut max_ms = 0.0f64;
+                for (ms, &s) in self.mean_square.iter_mut().zip(frame.iter()) {
+                    let x = s as f64;
+                    *ms = am * *ms + one_minus_am * x * x;
+                    max_ms = max_ms.max(*ms);
+                }
+                if max_ms <= knee_low_ms {
+                    0.0
+                } else {
+                    let in_db = TEN_OVER_LN_10 * max_ms.ln();
+                    self.target_gr_from_db(in_db)
                 }
             };
-            let target = params.gain_reduction_for_db(in_db);
-            let a = if target > self.gr_db { aa } else { ar };
-            self.gr_db = a * self.gr_db + (1.0 - a) * target;
-            let gain = self.makeup_lin * db_to_lin(-self.gr_db);
+            gr_db = if target > gr_db {
+                aa * gr_db + one_minus_aa * target
+            } else {
+                ar * gr_db + one_minus_ar * target
+            };
+            let gain = if gr_db == 0.0 {
+                makeup_lin
+            } else {
+                makeup_lin * (-gr_db * LN_10_OVER_20).exp()
+            };
 
             if lookahead == 0 {
                 for s in frame.iter_mut() {
                     *s = (*s as f64 * gain) as f32;
                 }
             } else {
-                let base = self.delay_pos * channels;
+                let base = delay_pos * channels;
                 for (s, d) in frame
                     .iter_mut()
                     .zip(self.delay[base..base + channels].iter_mut())
@@ -404,12 +627,14 @@ impl Processor for Compressor {
                     *d = *s;
                     *s = (delayed as f64 * gain) as f32;
                 }
-                self.delay_pos += 1;
-                if self.delay_pos == lookahead {
-                    self.delay_pos = 0;
+                delay_pos += 1;
+                if delay_pos == lookahead {
+                    delay_pos = 0;
                 }
             }
         }
+        self.gr_db = gr_db;
+        self.delay_pos = delay_pos;
         Ok(())
     }
 }
@@ -531,26 +756,43 @@ impl Limiter {
         (-level_db(self.gain)).max(0.0) as f32
     }
 
-    fn push_min(&mut self, index: u64, value: f64) {
-        let cap = self.min_ring.len();
-        // Expire entries that fall out of the window [index - lookahead, index]
-        // first, so the ring (capacity `lookahead + 1`) always has a free slot.
-        while self.min_len > 0 && self.min_ring[self.min_head].0 + cap as u64 <= index {
-            self.min_head = (self.min_head + 1) % cap;
-            self.min_len -= 1;
+    #[inline(always)]
+    fn push_min_fast(
+        min_ring: &mut [(u64, f64)],
+        min_head: &mut usize,
+        min_len: &mut usize,
+        index: u64,
+        value: f64,
+    ) {
+        let cap = min_ring.len();
+        let cap_u64 = cap as u64;
+        let mut head = *min_head;
+        let mut len = *min_len;
+        while len > 0 && min_ring[head].0 + cap_u64 <= index {
+            head += 1;
+            if head == cap {
+                head = 0;
+            }
+            len -= 1;
         }
-        // Drop entries that can no longer be the minimum.
-        while self.min_len > 0 {
-            let back = (self.min_head + self.min_len - 1) % cap;
-            if self.min_ring[back].1 >= value {
-                self.min_len -= 1;
+        while len > 0 {
+            let mut back = head + len - 1;
+            if back >= cap {
+                back -= cap;
+            }
+            if min_ring[back].1 >= value {
+                len -= 1;
             } else {
                 break;
             }
         }
-        let slot = (self.min_head + self.min_len) % cap;
-        self.min_ring[slot] = (index, value);
-        self.min_len += 1;
+        let mut slot = head + len;
+        if slot >= cap {
+            slot -= cap;
+        }
+        min_ring[slot] = (index, value);
+        *min_head = head;
+        *min_len = len + 1;
     }
 }
 
@@ -593,59 +835,134 @@ impl Processor for Limiter {
         )?;
         let channels = self.channels;
         let lookahead = self.lookahead;
-        let window = (lookahead + 1) as f64;
+        let window_u = lookahead + 1;
+        let full_box_sum = (FIXED_ONE as u64) * (window_u as u64);
+        let inv_fixed_window = 1.0 / (FIXED_ONE * window_u as f64);
         let ar = self.alpha_release;
-        for frame in block.samples_mut().chunks_exact_mut(channels) {
-            let peak = frame.iter().fold(0.0f64, |m, &s| m.max((s as f64).abs()));
-            let required = if peak > self.target_lin {
-                self.target_lin / peak
-            } else {
-                1.0
-            };
-            let n = self.frame_index;
-            self.frame_index += 1;
-            self.push_min(n, required);
-            let held = self.min_ring[self.min_head].1;
+        let one_minus_ar = 1.0 - ar;
+        let target_lin = self.target_lin;
 
-            self.release_state = if held < self.release_state {
-                held
-            } else {
-                // Convex blend of release_state (< held) and held: stays <= held.
-                (ar * self.release_state + (1.0 - ar) * held).min(held)
-            };
+        let mut frame_index = self.frame_index;
+        let mut min_head = self.min_head;
+        let mut min_len = self.min_len;
+        let mut release_state = self.release_state;
+        let mut box_pos = self.box_pos;
+        let mut box_sum = self.box_sum;
+        let mut delay_pos = self.delay_pos;
+        let mut gain = self.gain;
 
-            // Floor quantization keeps every box term <= release_state.
-            let q = (self.release_state * FIXED_ONE).floor() as u64;
-            self.box_sum = self.box_sum - self.box_ring[self.box_pos] + q;
-            self.box_ring[self.box_pos] = q;
-            self.box_pos += 1;
-            if self.box_pos > lookahead {
-                self.box_pos = 0;
+        let min_ring = &mut self.min_ring;
+        let box_ring = &mut self.box_ring;
+        let delay = &mut self.delay;
+
+        if channels == 2 && lookahead > 0 {
+            let (frames, _) = block.samples_mut().as_chunks_mut::<2>();
+            let (d_frames, _) = delay.as_chunks_mut::<2>();
+            for frame in frames {
+                let peak = (frame[0] as f64).abs().max((frame[1] as f64).abs());
+                let required = if peak > target_lin {
+                    target_lin / peak
+                } else {
+                    1.0
+                };
+                let n = frame_index;
+                frame_index += 1;
+                Self::push_min_fast(min_ring, &mut min_head, &mut min_len, n, required);
+                let held = min_ring[min_head].1;
+
+                release_state = if held < release_state {
+                    held
+                } else {
+                    (ar * release_state + one_minus_ar * held).min(held)
+                };
+
+                let q = (release_state * FIXED_ONE).floor() as u64;
+                box_sum = box_sum - box_ring[box_pos] + q;
+                box_ring[box_pos] = q;
+                box_pos += 1;
+                if box_pos > lookahead {
+                    box_pos = 0;
+                }
+                gain = if box_sum == full_box_sum {
+                    1.0
+                } else {
+                    box_sum as f64 * inv_fixed_window
+                };
+
+                let d = &mut d_frames[delay_pos];
+                let d0 = d[0];
+                let d1 = d[1];
+                d[0] = frame[0];
+                d[1] = frame[1];
+                frame[0] = (d0 as f64 * gain) as f32;
+                frame[1] = (d1 as f64 * gain) as f32;
+                delay_pos += 1;
+                if delay_pos == lookahead {
+                    delay_pos = 0;
+                }
             }
-            // box_sum <= 2^32 * 65537 < 2^53, so this conversion is exact.
-            self.gain = self.box_sum as f64 / (FIXED_ONE * window);
+        } else {
+            for frame in block.samples_mut().chunks_exact_mut(channels) {
+                let peak = frame.iter().fold(0.0f64, |m, &s| m.max((s as f64).abs()));
+                let required = if peak > target_lin {
+                    target_lin / peak
+                } else {
+                    1.0
+                };
+                let n = frame_index;
+                frame_index += 1;
+                Self::push_min_fast(min_ring, &mut min_head, &mut min_len, n, required);
+                let held = min_ring[min_head].1;
 
-            let gain = self.gain;
-            if lookahead == 0 {
-                for s in frame.iter_mut() {
-                    *s = (*s as f64 * gain) as f32;
+                release_state = if held < release_state {
+                    held
+                } else {
+                    (ar * release_state + one_minus_ar * held).min(held)
+                };
+
+                let q = (release_state * FIXED_ONE).floor() as u64;
+                box_sum = box_sum - box_ring[box_pos] + q;
+                box_ring[box_pos] = q;
+                box_pos += 1;
+                if box_pos > lookahead {
+                    box_pos = 0;
                 }
-            } else {
-                let base = self.delay_pos * channels;
-                for (s, d) in frame
-                    .iter_mut()
-                    .zip(self.delay[base..base + channels].iter_mut())
-                {
-                    let delayed = *d;
-                    *d = *s;
-                    *s = (delayed as f64 * gain) as f32;
-                }
-                self.delay_pos += 1;
-                if self.delay_pos == lookahead {
-                    self.delay_pos = 0;
+                gain = if box_sum == full_box_sum {
+                    1.0
+                } else {
+                    box_sum as f64 * inv_fixed_window
+                };
+
+                if lookahead == 0 {
+                    for s in frame.iter_mut() {
+                        *s = (*s as f64 * gain) as f32;
+                    }
+                } else {
+                    let base = delay_pos * channels;
+                    for (s, d) in frame
+                        .iter_mut()
+                        .zip(delay[base..base + channels].iter_mut())
+                    {
+                        let delayed = *d;
+                        *d = *s;
+                        *s = (delayed as f64 * gain) as f32;
+                    }
+                    delay_pos += 1;
+                    if delay_pos == lookahead {
+                        delay_pos = 0;
+                    }
                 }
             }
         }
+
+        self.frame_index = frame_index;
+        self.min_head = min_head;
+        self.min_len = min_len;
+        self.release_state = release_state;
+        self.box_pos = box_pos;
+        self.box_sum = box_sum;
+        self.delay_pos = delay_pos;
+        self.gain = gain;
         Ok(())
     }
 }
@@ -710,6 +1027,9 @@ pub struct NoiseGate {
     prepared: bool,
     alpha_attack: f64,
     alpha_release: f64,
+    open_lin: f64,
+    close_lin: f64,
+    range_lin: f64,
     hold_samples: u64,
     hold_left: u64,
     open: bool,
@@ -733,6 +1053,9 @@ impl NoiseGate {
             prepared: false,
             alpha_attack: 0.0,
             alpha_release: 0.0,
+            open_lin: 0.0,
+            close_lin: 0.0,
+            range_lin: 0.0,
             hold_samples: 0,
             hold_left: 0,
             open: false,
@@ -769,6 +1092,9 @@ impl NoiseGate {
         let sr = self.sample_rate;
         self.alpha_attack = one_pole(self.params.attack_ms, sr);
         self.alpha_release = one_pole(self.params.release_ms, sr);
+        self.open_lin = db_to_lin(self.params.threshold_db);
+        self.close_lin = db_to_lin(self.params.threshold_db - self.params.hysteresis_db);
+        self.range_lin = db_to_lin(self.params.range_db);
         self.hold_samples = (self.params.hold_ms * 1e-3 * sr).round() as u64;
     }
 }
@@ -795,33 +1121,103 @@ impl Processor for NoiseGate {
             self.channels,
             block,
         )?;
-        let open_db = self.params.threshold_db;
-        let close_db = open_db - self.params.hysteresis_db;
+        let open_lin = self.open_lin;
+        let close_lin = self.close_lin;
         let range_db = self.params.range_db;
+        let range_lin = self.range_lin;
+        let hold_samples = self.hold_samples;
         let (aa, ar) = (self.alpha_attack, self.alpha_release);
-        for frame in block.samples_mut().chunks_exact_mut(self.channels) {
-            let peak = frame.iter().fold(0.0f64, |m, &s| m.max((s as f64).abs()));
-            let lvl = level_db(peak);
-            if !self.open {
-                if lvl >= open_db {
-                    self.open = true;
-                    self.hold_left = self.hold_samples;
+        let one_minus_aa = 1.0 - aa;
+        let one_minus_ar = 1.0 - ar;
+
+        let mut open = self.open;
+        let mut hold_left = self.hold_left;
+        let mut gain_db = self.gain_db;
+        let mut last_gain_db = gain_db;
+        let mut last_gain_lin = if gain_db == 0.0 {
+            1.0
+        } else if gain_db == range_db {
+            range_lin
+        } else {
+            db_to_lin(gain_db)
+        };
+
+        if self.channels == 2 {
+            let (frames, _) = block.samples_mut().as_chunks_mut::<2>();
+            for frame in frames {
+                let x0 = frame[0] as f64;
+                let x1 = frame[1] as f64;
+                let peak = x0.abs().max(x1.abs());
+                if !open {
+                    if peak >= open_lin {
+                        open = true;
+                        hold_left = hold_samples;
+                    }
+                } else if peak >= close_lin {
+                    hold_left = hold_samples;
+                } else if hold_left > 0 {
+                    hold_left -= 1;
+                } else {
+                    open = false;
                 }
-            } else if lvl >= close_db {
-                self.hold_left = self.hold_samples;
-            } else if self.hold_left > 0 {
-                self.hold_left -= 1;
-            } else {
-                self.open = false;
+                let target = if open { 0.0 } else { range_db };
+                gain_db = if target > gain_db {
+                    aa * gain_db + one_minus_aa * target
+                } else {
+                    ar * gain_db + one_minus_ar * target
+                };
+                if gain_db != last_gain_db {
+                    last_gain_db = gain_db;
+                    last_gain_lin = if gain_db == 0.0 {
+                        1.0
+                    } else if gain_db == range_db {
+                        range_lin
+                    } else {
+                        (gain_db * LN_10_OVER_20).exp()
+                    };
+                }
+                frame[0] = (x0 * last_gain_lin) as f32;
+                frame[1] = (x1 * last_gain_lin) as f32;
             }
-            let target = if self.open { 0.0 } else { range_db };
-            let a = if target > self.gain_db { aa } else { ar };
-            self.gain_db = a * self.gain_db + (1.0 - a) * target;
-            let gain = db_to_lin(self.gain_db);
-            for s in frame.iter_mut() {
-                *s = (*s as f64 * gain) as f32;
+        } else {
+            for frame in block.samples_mut().chunks_exact_mut(self.channels) {
+                let peak = frame.iter().fold(0.0f64, |m, &s| m.max((s as f64).abs()));
+                if !open {
+                    if peak >= open_lin {
+                        open = true;
+                        hold_left = hold_samples;
+                    }
+                } else if peak >= close_lin {
+                    hold_left = hold_samples;
+                } else if hold_left > 0 {
+                    hold_left -= 1;
+                } else {
+                    open = false;
+                }
+                let target = if open { 0.0 } else { range_db };
+                gain_db = if target > gain_db {
+                    aa * gain_db + one_minus_aa * target
+                } else {
+                    ar * gain_db + one_minus_ar * target
+                };
+                if gain_db != last_gain_db {
+                    last_gain_db = gain_db;
+                    last_gain_lin = if gain_db == 0.0 {
+                        1.0
+                    } else if gain_db == range_db {
+                        range_lin
+                    } else {
+                        (gain_db * LN_10_OVER_20).exp()
+                    };
+                }
+                for s in frame.iter_mut() {
+                    *s = (*s as f64 * last_gain_lin) as f32;
+                }
             }
         }
+        self.open = open;
+        self.hold_left = hold_left;
+        self.gain_db = gain_db;
         Ok(())
     }
 }

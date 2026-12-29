@@ -201,14 +201,25 @@ impl DelayLine {
     /// Adds `src` delayed by the line length into `dst`, pushing `src` into the ring.
     fn process_add(&mut self, src: &[f32], dst: &mut [f32]) {
         let len = self.ring.len();
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d += self.ring[self.pos];
-            self.ring[self.pos] = s;
-            self.pos += 1;
-            if self.pos == len {
-                self.pos = 0;
+        let n = src.len().min(dst.len());
+        let mut offset = 0usize;
+        let mut pos = self.pos;
+        while offset < n {
+            let take = (n - offset).min(len - pos);
+            let ring_seg = &mut self.ring[pos..pos + take];
+            let dst_seg = &mut dst[offset..offset + take];
+            let src_seg = &src[offset..offset + take];
+            for (d, &r) in dst_seg.iter_mut().zip(ring_seg.iter()) {
+                *d += r;
+            }
+            ring_seg.copy_from_slice(src_seg);
+            offset += take;
+            pos += take;
+            if pos == len {
+                pos = 0;
             }
         }
+        self.pos = pos;
     }
 
     fn reset(&mut self) {
