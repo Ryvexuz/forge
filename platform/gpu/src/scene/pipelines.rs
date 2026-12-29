@@ -529,11 +529,11 @@ pub(super) struct Pipelines {
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
     pub mesh: Fitted,
-    pub glass: Later,
+    pub glass: Rare,
     /// The shape of meshes for an outline, and what is seen of it.
     pub shape: [wgpu::RenderPipeline; 2],
     /// Edges of meshes, where the graphics card can draw them.
-    pub wire: Option<Later>,
+    pub wire: Option<Rare>,
     pub blades: [wgpu::RenderPipeline; ROWS.len()],
     pub sprite: wgpu::RenderPipeline,
     pub sky: wgpu::RenderPipeline,
@@ -1292,12 +1292,12 @@ fn kept(
 }
 
 /// A pipeline that few pictures need. The first of them has it made.
-pub(super) struct Later {
+pub(super) struct Rare {
     made: Arc<OnceLock<wgpu::RenderPipeline>>,
     make: Arc<dyn Fn() -> wgpu::RenderPipeline + Send + Sync>,
 }
 
-impl Later {
+impl Rare {
     fn new(recipe: &Recipe, device: &wgpu::Device) -> Self {
         let make = kept(recipe, device);
         Self {
@@ -1741,7 +1741,7 @@ impl Pipelines {
             },
             || pool.join(|| one.then(adding), compute),
         );
-        let glass = Later::new(
+        let glass = Rare::new(
             &Recipe {
                 label: "blended meshes",
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
@@ -1749,7 +1749,7 @@ impl Pipelines {
             },
             device,
         );
-        let wire = wires(device).then(|| Later::new(&mesh.clone().wire(), device));
+        let wire = wires(device).then(|| Rare::new(&mesh.clone().wire(), device));
         let mesh = Fitted::new(&mesh, device);
         let [
             wipe,
@@ -2423,7 +2423,7 @@ impl ModelPipelines {
 pub(super) struct GroundPipelines {
     shadow: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
-    pub wire: Option<Later>,
+    pub wire: Option<Rare>,
     pub scene: Fitted,
     /// Shadow and depth of pieces with holes.
     holed: Option<[wgpu::RenderPipeline; 2]>,
@@ -2504,7 +2504,7 @@ impl GroundPipelines {
             shadow: next(),
             depth: next(),
             holed: wide.then(|| [next(), next()]),
-            wire: wires(device).then(|| Later::new(&scene.clone().wire(), device)),
+            wire: wires(device).then(|| Rare::new(&scene.clone().wire(), device)),
             scene: Fitted::new(&scene, device),
         }
     }

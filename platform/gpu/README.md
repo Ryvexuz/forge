@@ -17,7 +17,7 @@ up to two seconds each on an NVIDIA card. Three things keep that short:
   folder that Cargo builds in.
 - `Pipelines` and the shaders of materials are compiled side by side on the threads of `core/threads`.
 - A pipeline for something that no picture has shown yet, such as glass or lines instead of surfaces, is made for the
-  first picture that needs it (`Later`).
+  first picture that needs it (`Rare`).
 
 So pipelines are made with `gpu::render_pipeline` and `gpu::compute_pipeline`, which count them (`pipelines_made`),
 and not with the functions of the device.

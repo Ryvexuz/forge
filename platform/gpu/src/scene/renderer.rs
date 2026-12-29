@@ -37,7 +37,7 @@ use super::models::{Drawn, From, ModelBatch, ModelId, Models, Order, Placement, 
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pieces::Sought;
 use super::pipelines::{
-    COMPACT, DEPTH, DISTANCE, Each, HDR, Later, Layouts, ModelPipelines, OCCLUSION, Pipelines,
+    COMPACT, DEPTH, DISTANCE, Each, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, Rare,
     SHADOW, Sampling, Stage, Task, When, do_all, source, without,
 };
 use super::plants;
@@ -2047,7 +2047,7 @@ impl SceneRenderer {
         let all = placed.iter().chain(&shapes.list);
         let mut meshes = loaded.items.iter().chain(&moving);
         let glass = (p.glass.job()).filter(|_| !wire && meshes.clone().any(|item| item.glass));
-        let lines = p.wire.as_ref().filter(|_| wire).and_then(Later::job);
+        let lines = p.wire.as_ref().filter(|_| wire).and_then(Rare::job);
         let meshes = (!wire && meshes.next().is_some()).then(|| p.mesh.jobs(lacks));
         let meshes = meshes.into_iter().flatten().chain(glass).chain(lines);
         let puffs = self.particles.job(&ctx.device, &self.layouts, sampling);
@@ -2284,7 +2284,7 @@ impl SceneRenderer {
         let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
-        let lines = p.wire.as_ref().filter(|_| wire).and_then(Later::get);
+        let lines = p.wire.as_ref().filter(|_| wire).and_then(Rare::get);
         // Without meshes there may be none.
         let (scene_stage, mesh_pipeline) = if wire {
             (Stage::Wire, lines.cloned())

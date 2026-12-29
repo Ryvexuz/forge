@@ -440,19 +440,25 @@ impl Show {
         renderer: &mut SceneRenderer,
     ) {
         // One that shows and is another way now would be gone for a moment.
-        for (name, model) in models.clone() {
-            if let Some((has, look @ Look::Ready(_))) = self.models.get_mut(name)
-                && !Arc::ptr_eq(has, model)
-            {
-                let new = gpu::scene::Model::from_document(&model.document);
-                let new = add_model(new, renderer).unwrap_or_else(|error| {
+        let changed = models.clone().filter(|(name, model)| {
+            let known = self.models.get(*name);
+            known.is_some_and(|(has, look)| {
+                matches!(look, Look::Ready(_)) && !Arc::ptr_eq(has, model)
+            })
+        });
+        let changed: Vec<_> = changed.collect();
+        let new: Vec<_> = changed.iter().map(|(_, model)| *model).collect();
+        for ((name, model), made) in changed.into_iter().zip(add_models(&new, renderer)) {
+            let new = made.map_or_else(
+                |error| {
                     self.notes.push(format!("model `{name}`: {error}"));
                     Look::Missing
-                });
-                *has = model.clone();
-                if let Some(old) = std::mem::replace(look, new).id() {
-                    renderer.remove_model(old);
-                }
+                },
+                Look::Ready,
+            );
+            let old = self.models.insert(name.to_owned(), (model.clone(), new));
+            if let Some(old) = old.and_then(|(_, look)| look.id()) {
+                renderer.remove_model(old);
             }
         }
         let crew = std::mem::take(&mut self.crew);
