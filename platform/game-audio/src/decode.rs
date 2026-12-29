@@ -7,7 +7,7 @@
 //! channel count, and refuse damaged, truncated, empty, or non-finite inputs with clear errors.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -331,13 +331,17 @@ pub fn load_wav_bytes(bytes: &[u8], limits: &AudioLimits) -> Result<SoundData, A
     })
 }
 
-/// Probes a file path on disk (checking existence, regular file, size limit, and magic header).
-pub(crate) fn probe_audio_file(
+/// Probes a file path on disk (checking existence, regular file, size limit, and magic header)
+/// and returns the already-open [`File`] handle so callers avoid opening the path twice.
+pub(crate) fn probe_audio_file_open(
     path: &Path,
     limits: &AudioLimits,
-) -> Result<(AudioFileFormat, u64), AudioError> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
+) -> Result<(AudioFileFormat, u64, File), AudioError> {
+    let mut file =
+        File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
     if !meta.is_file() {
         return Err(AudioError::Io(format!(
             "{} is not a regular file",
@@ -347,25 +351,23 @@ pub(crate) fn probe_audio_file(
     let len = meta.len();
     limits.check_file_size(len)?;
 
-    let mut file =
-        File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
     let mut header = [0u8; 12];
     let n = file
         .read(&mut header)
         .map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
     let fmt = detect_format_magic(&header[..n])?;
-    Ok((fmt, len))
+    Ok((fmt, len, file))
 }
 
 /// Decodes an audio file (`WAV`, `FLAC`, `Ogg Vorbis`, `Ogg Opus`, or `MP3`) completely into memory,
 /// enforcing `limits` before and during decoding.
 pub fn load_file(path: &Path, limits: &AudioLimits) -> Result<SoundData, AudioError> {
-    let (format, file_len) = probe_audio_file(path, limits)?;
+    let (format, file_len, mut file) = probe_audio_file_open(path, limits)?;
 
     if format == AudioFileFormat::Wav {
         let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-        let file =
-            File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
+        file.rewind()
+            .map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
         // Cap read at max_file_bytes + 1 in case the file grew on disk after stat.
         file.take(limits.max_file_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -373,7 +375,7 @@ pub fn load_file(path: &Path, limits: &AudioLimits) -> Result<SoundData, AudioEr
         return load_wav_bytes(&bytes, limits);
     }
 
-    let mut reader = CompressedReader::open(path, limits)?;
+    let mut reader = CompressedReader::open_file(file, format, limits)?;
     let (sample_rate, channels) = (reader.sample_rate(), reader.channels());
     let mut samples: Vec<f32> = Vec::new();
     if format != AudioFileFormat::Mp3
