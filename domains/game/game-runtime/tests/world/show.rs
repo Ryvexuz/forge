@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use game_audio::{AudioEngine, EngineConfig};
-use game_runtime::world::{Model, Overlay, STEP, Show, SoundCommand, Speaker};
+use game_runtime::world::{Model, Overlay, Picture, STEP, Show, SoundCommand, Speaker};
 use game_script::{AnimationRequest, GameHost as _};
 use gpu::scene::SceneCapture;
 use live_link::level_document::{AssetKind, LevelDocument};
@@ -321,4 +321,42 @@ fn models_that_come_beside_the_frames_look_like_those_that_were_waited_for() {
         assert!(show.set_models(all(), capture.renderer_mut()).is_empty());
     });
     assert!(waited == hurried, "another picture");
+}
+
+/// An editor keeps the list of models while only the eye moves.
+#[test]
+fn models_that_are_kept_are_drawn_like_those_of_a_picture() {
+    let folder = key_and_door();
+    let mut game = start(&folder.join("levels/gate.bslevel"));
+    wait(&mut game, 30);
+    let mut captures = [(); 2].map(|()| (Show::default(), SceneCapture::new().unwrap()));
+    for (show, capture) in &mut captures {
+        show.sync(&game, capture.renderer_mut()).unwrap();
+    }
+    let [(each, _), (kept, _)] = &mut captures;
+    let mut seen = BTreeSet::new();
+    let mut same = |picture: &Picture<'_>, changed: bool| {
+        if changed {
+            kept.keep_models(&picture.models);
+        }
+        let wanted = each.frame(picture, 0.0, |frame| format!("{:#?}", frame.models));
+        let given = kept.frame_kept(picture, 0.0, |frame| format!("{:#?}", frame.models));
+        assert!(wanted == given, "{wanted}\n{given}");
+        seen.insert(wanted);
+    };
+    stick(&mut game, 1.0, 0.0);
+    for _ in 0..20 {
+        wait(&mut game, 1);
+        same(&game.picture(), true);
+    }
+    // Then nothing changes any more, until that counts as standing still.
+    let mut picture = game.picture();
+    picture
+        .models
+        .iter_mut()
+        .for_each(|shown| shown.pose = None);
+    for frame in 0..70 {
+        same(&picture, frame == 0);
+    }
+    assert!(seen.len() > 20, "{}", seen.len());
 }

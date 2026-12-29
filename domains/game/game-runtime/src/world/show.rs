@@ -6,6 +6,7 @@
 use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,8 +15,9 @@ use decals::On;
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use gpu::scene::{
-    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, Grade, LoadedModel,
-    Lookup, ModelId, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
+    Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Dress, Environment, Frame, Grade, GraphId,
+    GraphValue, LoadedModel, Lookup, ModelId, Paint, Placed, PointLight, Post, Quality,
+    SceneRenderer, Surrounded, Tone,
 };
 use live_link::level_document::{Curve, LightKind, Moon, Sky, Terrain};
 use picture_blocks::Store;
@@ -27,9 +29,9 @@ use super::game::Game;
 use super::greenery::Greenery;
 use super::marks::Marks;
 use super::materials::{GroundPicture, LaidMaterial, LoadedMaterial, Wardrobe};
-use super::models::{Model, Rows};
+use super::models::{Model, Rows, ShownPose};
 use super::package::PACKED_PICTURES;
-use super::picture::{Lens, Picture};
+use super::picture::{Lens, Picture, ShownModel};
 use super::pools::Pools;
 use super::project::{LoadedLevel, Project};
 use super::puffs::Puffs;
@@ -103,6 +105,26 @@ type Tried = (
     BTreeMap<String, Arc<gpu::scene::PictureFile>>,
 );
 
+/// A model of [`Show::keep_models`], as the renderer is told of it in each frame.
+struct Kept {
+    entity: EntityId,
+    id: ModelId,
+    place: Rows,
+    pose: Option<ShownPose>,
+    tint: [f32; 3],
+    glow: [f32; 3],
+    takes: u8,
+    paints: Vec<Paint>,
+    /// Those of [`Show::worn`].
+    dresses: Range<usize>,
+    chance: u32,
+    /// Pictures since it moved, as in [`Show::stood`].
+    images: u8,
+}
+
+/// What one of them wears: on which material, what, and with which values.
+type Worn = (Option<u32>, GraphId, Vec<GraphValue>);
+
 /// What the renderer has of a level, and room for what changes in every frame.
 #[derive(Default)]
 pub struct Show {
@@ -120,6 +142,9 @@ pub struct Show {
     surrounded: bool,
     /// Where each entity was last drawn, and for how many images it has been there.
     stood: BTreeMap<EntityId, (Rows, u8)>,
+    /// In ascending order.
+    kept: Vec<Kept>,
+    worn: Vec<Worn>,
     lights: Vec<PointLight>,
     puffs: Puffs,
     marks: Marks,
@@ -555,6 +580,7 @@ impl Show {
         self.lens = None;
         self.root = None;
         self.stood.clear();
+        self.kept.clear();
         self.puffs.forget();
         self.marks.forget();
         self.wardrobe.forget();
@@ -587,7 +613,7 @@ impl Show {
             dresses.extend(self.wardrobe.dresses(&shown.dresses));
             worn.push(from..dresses.len());
         }
-        let mut models: Vec<Placed> = picture
+        let models: Vec<Placed> = picture
             .models
             .iter()
             .zip(worn)
@@ -616,6 +642,94 @@ impl Show {
                 })
             })
             .collect();
+        self.frame_of(picture, models, seconds, draw)
+    }
+
+    /// Takes the models of a picture for all frames of [`Self::frame_kept`] from now on, for an
+    /// editor where the eye moves more often than the level changes. Do this again when any of them
+    /// or their materials change, and when [`Self::waits_for_models`] or the wardrobe waited.
+    pub fn keep_models(&mut self, models: &[ShownModel<'_>]) {
+        let mut before = std::mem::take(&mut self.kept).into_iter().peekable();
+        self.worn.clear();
+        for shown in models {
+            // An editor may still be reading it.
+            let Some(id) = (self.models.get(shown.model)).and_then(|(_, look)| look.id()) else {
+                continue;
+            };
+            let from = self.worn.len();
+            let dresses = self.wardrobe.dresses(&shown.dresses);
+            let worn = dresses.map(|dress| (dress.material, dress.graph, dress.values.to_vec()));
+            self.worn.extend(worn);
+            while before.next_if(|old| old.entity < shown.entity).is_some() {}
+            let old = before.next_if(|old| old.entity == shown.entity);
+            self.kept.push(Kept {
+                entity: shown.entity,
+                id,
+                place: shown.place,
+                pose: shown.pose.clone(),
+                tint: shown.tint,
+                glow: shown.glow,
+                takes: shown.takes,
+                paints: shown.paints.clone(),
+                dresses: from..self.worn.len(),
+                chance: chance_of(shown.entity, shown.model),
+                images: match old {
+                    Some(old) if old.place == shown.place => old.images,
+                    Some(_) => 0,
+                    None => SETTLED,
+                },
+            });
+        }
+    }
+
+    /// [`Self::frame`] with the models of [`Self::keep_models`]. Those of the picture do not count.
+    pub fn frame_kept<R>(
+        &mut self,
+        picture: &Picture<'_>,
+        seconds: f32,
+        draw: impl FnOnce(&Frame<'_>) -> R,
+    ) -> R {
+        let mut kept = std::mem::take(&mut self.kept);
+        let worn = std::mem::take(&mut self.worn);
+        let dresses = worn.iter().map(|(material, graph, values)| Dress {
+            material: *material,
+            graph: *graph,
+            values,
+        });
+        let dresses: Vec<Dress> = dresses.collect();
+        let models = kept.iter().map(|one| {
+            let pose = one.pose.as_ref();
+            Placed {
+                joints: pose.map_or(&[], |pose| &pose.joints),
+                weights: pose.map_or(&[], |pose| &pose.shapes),
+                still: one.images >= SETTLED && pose.is_none(),
+                tint: one.tint,
+                glow: one.glow,
+                takes: one.takes,
+                paints: &one.paints,
+                dresses: &dresses[one.dresses.clone()],
+                key: key_of(one.entity),
+                chance: one.chance,
+                ..Placed::new(one.id, one.place)
+            }
+        });
+        let done = self.frame_of(picture, models.collect(), seconds, draw);
+        for one in &mut kept {
+            one.images = one.images.saturating_add(1);
+        }
+        self.kept = kept;
+        self.worn = worn;
+        done
+    }
+
+    /// One image with these models and those that stand far away.
+    fn frame_of<R>(
+        &mut self,
+        picture: &Picture<'_>,
+        mut models: Vec<Placed<'_>>,
+        seconds: f32,
+        draw: impl FnOnce(&Frame<'_>) -> R,
+    ) -> R {
         models.extend(picture.far.iter().filter_map(|(name, place)| {
             let id = self.models.get(*name)?.1.id()?;
             Some(Placed {
