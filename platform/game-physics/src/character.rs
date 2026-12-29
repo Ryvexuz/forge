@@ -503,19 +503,26 @@ impl World {
         }
         now.retain(|pair, touch| touch.distance <= TOUCH || self.touching.contains_key(pair));
 
-        let characters = &self.characters;
-        let events = &mut self.events;
-        self.touching.retain(|&(a, b), &mut sensor| {
-            let ours = !sensor && (characters.contains_key(&a) || characters.contains_key(&b));
-            let gone = ours && !now.contains_key(&(a, b));
-            if gone {
-                events.push(ContactEvent::End { a, b, sensor });
+        for (a, b) in std::mem::take(&mut self.by_distance) {
+            // It may have ended when a body went, and its id come back as no
+            // character.
+            if now.contains_key(&(a, b))
+                || !self.of_a_character((a, b))
+                || self.touching.get(&(a, b)) != Some(&false)
+            {
+                continue;
             }
-            !gone
-        });
+            self.touching.remove(&(a, b));
+            self.events.push(ContactEvent::End {
+                a,
+                b,
+                sensor: false,
+            });
+        }
+        self.by_distance = now.keys().copied().collect();
         for (pair, touch) in now {
             if self.touching.insert(pair, false).is_none() {
-                events.push(ContactEvent::Begin {
+                self.events.push(ContactEvent::Begin {
                     a: pair.0,
                     b: pair.1,
                     sensor: false,

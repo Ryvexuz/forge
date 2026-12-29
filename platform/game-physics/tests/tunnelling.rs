@@ -314,3 +314,50 @@ fn a_body_under_the_ground_can_come_up_out_of_it() {
     let y = w.body(100).unwrap().transform.translation.y;
     assert!(y > 1.0, "it was held at {y}");
 }
+
+/// What is held back is looked for among surfaces that were found before, so
+/// ground that comes, moves or goes between two steps has to be seen.
+#[test]
+fn ground_put_moved_and_taken_between_steps_holds_as_it_is_then() {
+    let mut w = world();
+    // Two pieces two metres apart on one body that is not swept: only its
+    // middle can meet the narrow strip of ground between them.
+    let thrown = |x: f32| {
+        let piece = |z| (v(0.0, 0.0, z), Quat::IDENTITY, cube(v(0.3, 0.3, 0.3)));
+        let pair = Shape::Compound(vec![piece(-1.0), piece(1.0)]);
+        let mut spec = dynamic(pair, 5.0, v(x, 2.0, 0.0));
+        spec.velocity = v(0.0, -150.0, 0.0);
+        spec
+    };
+    let height = |w: &World, id: Id| w.body(id).unwrap().transform.translation.y;
+    let reach = |w: &mut World, id: Id| {
+        for _ in 0..20 {
+            w.step(1.0 / 60.0).unwrap();
+        }
+        height(w, id)
+    };
+    // Surfaces are looked for while there is none.
+    w.add(2, &thrown(30.0)).unwrap();
+    w.step(1.0 / 60.0).unwrap();
+    let strip = Shape::TriMesh {
+        vertices: vec![
+            v(-40.0, 0.0, -0.3),
+            v(-40.0, 0.0, 0.3),
+            v(40.0, 0.0, 0.3),
+            v(40.0, 0.0, -0.3),
+        ],
+        indices: vec![[0, 1, 2], [0, 2, 3]],
+    };
+    w.add(1, &fixed(strip, Vec3::ZERO)).unwrap();
+    w.add(3, &thrown(0.0)).unwrap();
+    let y = reach(&mut w, 3);
+    assert!((0.0..0.1).contains(&y), "added: {y}");
+    w.teleport(1, v(0.0, -10.0, 0.0), Quat::IDENTITY).unwrap();
+    w.add(4, &thrown(5.0)).unwrap();
+    let y = reach(&mut w, 4);
+    assert!((-10.0..-9.9).contains(&y), "moved: {y}");
+    w.remove(1).unwrap();
+    w.add(5, &thrown(-5.0)).unwrap();
+    let y = reach(&mut w, 5);
+    assert!(y < -20.0, "taken: {y}");
+}

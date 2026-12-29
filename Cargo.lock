@@ -1648,9 +1648,11 @@ version = "0.1.0"
 dependencies = [
  "foundation",
  "game-ui",
+ "libc",
  "live-link",
  "mlua",
  "reflect",
+ "windows-sys 0.61.2",
  "words",
 ]
 

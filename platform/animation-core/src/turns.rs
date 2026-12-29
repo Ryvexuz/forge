@@ -137,6 +137,22 @@ fn slerp(mut a: Turns, mut b: Turns, part: &Part) -> Turns {
     out
 }
 
+/// The same with four numbers in a register. It rounds in the same way.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+fn slerp_wide(a: &Turns, b: &Turns, part: &Part) -> Turns {
+    slerp(*a, *b, part)
+}
+
+fn slerp_best(a: &Turns, b: &Turns, part: &Part) -> Turns {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx") {
+        // SAFETY: The processor can do what `slerp_wide` needs, as asked right before.
+        return unsafe { slerp_wide(a, b, part) };
+    }
+    slerp(*a, *b, part)
+}
+
 /// Slerps that wait until there are enough for one go.
 struct Gather<'a> {
     part: Part,
@@ -185,7 +201,7 @@ impl<'a> Gather<'a> {
         if self.count == 0 {
             return;
         }
-        let done = slerp(self.a, self.b, &self.part);
+        let done = slerp_best(&self.a, &self.b, &self.part);
         for (lane, joint) in self.joints[..self.count].iter().enumerate() {
             let [x, y, z, w] = done;
             self.out[*joint].rotation = Quat::new(x[lane], y[lane], z[lane], w[lane]);

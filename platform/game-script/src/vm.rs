@@ -123,11 +123,15 @@ fn new_env(lua: &Lua, meta: &Table) -> mlua::Result<Table> {
     Ok(env)
 }
 
+/// `entity` is another one for each that runs the script, so what it stands for cannot be remembered
+/// with the code. Unless the compiler knows, it tries that first at every use.
+///
 /// Native code would round `lerp` once on processors that can multiply and add in one go, and twice
 /// on others. As a plain call it gives the same number everywhere.
 fn compiler() -> Compiler {
     Compiler::new()
         .set_optimization_level(1)
+        .set_mutable_globals(["entity"])
         .set_disabled_builtins(["math.lerp", "vector.lerp"])
 }
 
