@@ -717,6 +717,8 @@ pub struct SceneRenderer {
     rest: Rest,
     /// How many there were.
     frames: u64,
+    /// When the last picture began.
+    begun: Option<std::time::Instant>,
     stats: SceneStats,
     format: wgpu::TextureFormat,
     /// Format of the scene before tone mapping.
@@ -933,6 +935,7 @@ impl SceneRenderer {
             rays: Rays::default(),
             rest: Rest::default(),
             frames: 0,
+            begun: None,
             stats: SceneStats::default(),
             format,
             light,
@@ -1541,6 +1544,10 @@ impl SceneRenderer {
             self.governor.observe(times, steady);
             self.rays.observe(times, groups, &self.governor);
         }
+        let now = std::time::Instant::now();
+        let gap = (self.begun.replace(now))
+            .map_or(f64::INFINITY, |then| (now - then).as_secs_f64() * 1000.0);
+        self.rays.begin(gap, &self.governor);
         self.set_sampling(sampling);
         self.frames += 1;
         let full = std::mem::take(&mut self.rest).full;
@@ -2480,7 +2487,7 @@ impl SceneRenderer {
         if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
             && self.mist.ready()
         {
-            cells.turn(&ctx, mist, globals.view_proj, &view);
+            cells.turn(&ctx, mist, globals.view_proj, &view, self.rays.pace());
             globals.mist[0] = 1.0;
         }
         globals.finish[2] = f32::from(u8::from(self.format.is_srgb()));
@@ -2549,7 +2556,7 @@ impl SceneRenderer {
                 sky: self.atmosphere.picture(),
             };
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            self.clouds.make(&ctx, &mut encoder, given, true, None);
+            self.clouds.make(&ctx, &mut encoder, given, true, 1.0, None);
             crate::submit(queue, Some(encoder.finish()));
             self.painted_as = None;
             self.painted.forget();
@@ -2678,8 +2685,8 @@ impl SceneRenderer {
                 globals: &self.globals,
                 sky: self.atmosphere.picture(),
             };
-            self.clouds
-                .make(&ctx, &mut encoder, given, false, Some(stamps));
+            let pace = self.rays.pace();
+            (self.clouds).make(&ctx, &mut encoder, given, false, pace, Some(stamps));
         }
         self.models.choose(&mut encoder, stamps);
         self.hiding.before(&mut encoder, stamps);
@@ -2955,8 +2962,8 @@ impl SceneRenderer {
                 globals: &self.globals,
                 sky: self.atmosphere.picture(),
             };
-            self.clouds
-                .look(&ctx, enc, given, above, &view, self.stills, stamps);
+            let pace = self.rays.pace();
+            (self.clouds).look(&ctx, enc, given, above, &view, self.stills, pace, stamps);
         }
         if shades {
             let [rough, smooth] = &targets.occlusion;
