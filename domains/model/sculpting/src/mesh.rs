@@ -131,10 +131,12 @@ impl SculptMesh {
     pub fn recompute_normals(&mut self) {
         self.normals.clear();
         self.normals.resize(self.positions.len(), [0.0, 0.0, 0.0]);
+        let positions = &self.positions;
+        let normals = &mut self.normals;
         for &[a, b, c] in &self.triangles {
-            let pa = self.positions[a];
-            let pb = self.positions[b];
-            let pc = self.positions[c];
+            let pa = positions[a];
+            let pb = positions[b];
+            let pc = positions[c];
             let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
             let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
             let cr = [
@@ -142,13 +144,17 @@ impl SculptMesh {
                 e1[2] * e2[0] - e1[0] * e2[2],
                 e1[0] * e2[1] - e1[1] * e2[0],
             ];
-            for vi in [a, b, c] {
-                self.normals[vi][0] += cr[0];
-                self.normals[vi][1] += cr[1];
-                self.normals[vi][2] += cr[2];
-            }
+            normals[a][0] += cr[0];
+            normals[a][1] += cr[1];
+            normals[a][2] += cr[2];
+            normals[b][0] += cr[0];
+            normals[b][1] += cr[1];
+            normals[b][2] += cr[2];
+            normals[c][0] += cr[0];
+            normals[c][1] += cr[1];
+            normals[c][2] += cr[2];
         }
-        for n in &mut self.normals {
+        for n in normals.iter_mut() {
             let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
             if l > 1e-15 {
                 n[0] /= l;
@@ -156,6 +162,159 @@ impl SculptMesh {
                 n[2] /= l;
             } else {
                 *n = [0.0, 1.0, 0.0];
+            }
+        }
+    }
+
+    /// Recomputes normals bit-identically to [`Self::recompute_normals`] when only the
+    /// vertices in `moved_verts` changed position since normals were last computed.
+    pub fn recompute_normals_for_moved_list(&mut self, moved_verts: &[usize]) {
+        if moved_verts.is_empty() {
+            return;
+        }
+        let n = self.positions.len();
+        if self.normals.len() != n || moved_verts.len().saturating_mul(4) >= n {
+            self.recompute_normals();
+            return;
+        }
+        let positions = &self.positions;
+        let normals = &mut self.normals;
+        let triangles = &self.triangles;
+
+        // Ultra-fast path for a single moved vertex (e.g. localized coarse multires edit):
+        // avoids allocating an O(n) byte mask and skips 99%+ of triangles via a range check.
+        if moved_verts.len() == 1 {
+            let v = moved_verts[0];
+            let mut dirty = Vec::with_capacity(16);
+            dirty.push(v);
+            for &[a, b, c] in triangles {
+                if a == v || b == v || c == v {
+                    dirty.push(a);
+                    dirty.push(b);
+                    dirty.push(c);
+                }
+            }
+            dirty.sort_unstable();
+            dirty.dedup();
+            let min_v = dirty[0];
+            let span = dirty[dirty.len() - 1] - min_v;
+            for &vi in &dirty {
+                normals[vi] = [0.0, 0.0, 0.0];
+            }
+            for &[a, b, c] in triangles {
+                let in_a = a.wrapping_sub(min_v) <= span;
+                let in_b = b.wrapping_sub(min_v) <= span;
+                let in_c = c.wrapping_sub(min_v) <= span;
+                if !(in_a || in_b || in_c) {
+                    continue;
+                }
+                let ha = in_a && dirty.contains(&a);
+                let hb = in_b && dirty.contains(&b);
+                let hc = in_c && dirty.contains(&c);
+                if !(ha || hb || hc) {
+                    continue;
+                }
+                let pa = positions[a];
+                let pb = positions[b];
+                let pc = positions[c];
+                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cr = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                if ha {
+                    normals[a][0] += cr[0];
+                    normals[a][1] += cr[1];
+                    normals[a][2] += cr[2];
+                }
+                if hb {
+                    normals[b][0] += cr[0];
+                    normals[b][1] += cr[1];
+                    normals[b][2] += cr[2];
+                }
+                if hc {
+                    normals[c][0] += cr[0];
+                    normals[c][1] += cr[1];
+                    normals[c][2] += cr[2];
+                }
+            }
+            for &vi in &dirty {
+                let norm = &mut normals[vi];
+                let l = (norm[0] * norm[0] + norm[1] * norm[1] + norm[2] * norm[2]).sqrt();
+                if l > 1e-15 {
+                    norm[0] /= l;
+                    norm[1] /= l;
+                    norm[2] /= l;
+                } else {
+                    *norm = [0.0, 1.0, 0.0];
+                }
+            }
+            return;
+        }
+
+        // General sparse path: bit 1 = moved, bit 2 = needs normal recomputation.
+        let mut flags = vec![0u8; n];
+        for &v in moved_verts {
+            flags[v] = 3;
+        }
+        for &[a, b, c] in triangles {
+            if ((flags[a] | flags[b] | flags[c]) & 1) != 0 {
+                flags[a] |= 2;
+                flags[b] |= 2;
+                flags[c] |= 2;
+            }
+        }
+        let mut dirty = Vec::with_capacity(moved_verts.len() * 2);
+        for (vi, &f) in flags.iter().enumerate() {
+            if (f & 2) != 0 {
+                normals[vi] = [0.0, 0.0, 0.0];
+                dirty.push(vi);
+            }
+        }
+        for &[a, b, c] in triangles {
+            let fa = flags[a] & 2;
+            let fb = flags[b] & 2;
+            let fc = flags[c] & 2;
+            if (fa | fb | fc) == 0 {
+                continue;
+            }
+            let pa = positions[a];
+            let pb = positions[b];
+            let pc = positions[c];
+            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let cr = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            if fa != 0 {
+                normals[a][0] += cr[0];
+                normals[a][1] += cr[1];
+                normals[a][2] += cr[2];
+            }
+            if fb != 0 {
+                normals[b][0] += cr[0];
+                normals[b][1] += cr[1];
+                normals[b][2] += cr[2];
+            }
+            if fc != 0 {
+                normals[c][0] += cr[0];
+                normals[c][1] += cr[1];
+                normals[c][2] += cr[2];
+            }
+        }
+        for &vi in &dirty {
+            let norm = &mut normals[vi];
+            let l = (norm[0] * norm[0] + norm[1] * norm[1] + norm[2] * norm[2]).sqrt();
+            if l > 1e-15 {
+                norm[0] /= l;
+                norm[1] /= l;
+                norm[2] /= l;
+            } else {
+                *norm = [0.0, 1.0, 0.0];
             }
         }
     }
@@ -211,6 +370,54 @@ impl SculptMesh {
 
     /// Counts open boundary half-edges and checks manifold invariants.
     pub fn boundary_edge_count(&self) -> Result<usize, MeshError> {
+        const MAX_PACKED_VERT: usize = 1_usize << 31;
+        if self.positions.len() < MAX_PACKED_VERT
+            && self
+                .triangles
+                .iter()
+                .all(|&[a, b, c]| a < MAX_PACKED_VERT && b < MAX_PACKED_VERT && c < MAX_PACKED_VERT)
+        {
+            let mut edges = Vec::with_capacity(self.triangles.len() * 3);
+            for (ti, &[a, b, c]) in self.triangles.iter().enumerate() {
+                if a == b || b == c || a == c {
+                    return Err(MeshError::InvalidTriangle(ti));
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let (lo, hi, dir) = if u < v { (u, v, 0_u64) } else { (v, u, 1_u64) };
+                    edges.push(((lo as u64) << 33) | ((hi as u64) << 1) | dir);
+                }
+            }
+            edges.sort_unstable();
+            let mut open = 0_usize;
+            let mut i = 0_usize;
+            let len = edges.len();
+            while i < len {
+                let e = edges[i];
+                if i + 1 < len && edges[i + 1] == e {
+                    let lo = (e >> 33) as usize;
+                    let hi = ((e >> 1) & 0xffff_ffff) as usize;
+                    let (u, v) = if (e & 1) == 0 { (lo, hi) } else { (hi, lo) };
+                    return Err(MeshError::NonManifoldEdge(u, v));
+                }
+                let undir = e >> 1;
+                if i + 1 < len && (edges[i + 1] >> 1) == undir {
+                    // Paired opposite half-edges; check if a third duplicate follows.
+                    if i + 2 < len && edges[i + 2] == edges[i + 1] {
+                        let e2 = edges[i + 1];
+                        let lo = (e2 >> 33) as usize;
+                        let hi = ((e2 >> 1) & 0xffff_ffff) as usize;
+                        let (u, v) = if (e2 & 1) == 0 { (lo, hi) } else { (hi, lo) };
+                        return Err(MeshError::NonManifoldEdge(u, v));
+                    }
+                    i += 2;
+                } else {
+                    open += 1;
+                    i += 1;
+                }
+            }
+            return Ok(open);
+        }
+
         let mut dir: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for (ti, &[a, b, c]) in self.triangles.iter().enumerate() {
             if a == b || b == c || a == c {
@@ -497,6 +704,168 @@ impl ChunkGrid {
         }
 
         let spans = self.coalesced_spans_for_chunks(&normal_chunks);
+        (normal_chunks, spans)
+    }
+
+    /// Recomputes normals ONLY for vertices in `displaced_verts` and their immediate 1-ring
+    /// neighbors within `displaced_chunks` + 1-ring neighbor chunks, returning the exact same
+    /// `normal_chunks` list for undo plus tight GPU vertex spans covering only changed vertices.
+    pub(crate) fn recompute_normals_for_displaced_verts(
+        &mut self,
+        mesh: &mut SculptMesh,
+        displaced_chunks: &[usize],
+        displaced_verts: &[VertexDelta],
+    ) -> (Vec<usize>, Vec<(u32, u32)>) {
+        if displaced_chunks.is_empty() || displaced_verts.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut chunk_flags = vec![0u8; self.chunks.len()];
+        let mut normal_chunks = Vec::with_capacity(displaced_chunks.len() * 4);
+
+        for &cid in displaced_chunks {
+            chunk_flags[cid] |= 1;
+            if (chunk_flags[cid] & 2) == 0 {
+                chunk_flags[cid] |= 2;
+                normal_chunks.push(cid);
+            }
+            for &nbr in &self.chunks[cid].neighbor_chunks {
+                if (chunk_flags[nbr] & 2) == 0 {
+                    chunk_flags[nbr] |= 2;
+                    normal_chunks.push(nbr);
+                }
+            }
+        }
+
+        let mut min_v = usize::MAX;
+        let mut max_v = 0_usize;
+        for &cid in &normal_chunks {
+            let ch = &mut self.chunks[cid];
+            if (chunk_flags[cid] & 1) != 0 {
+                ch.refresh_aabb(&mesh.positions);
+            }
+            if let (Some(&(s0, _)), Some(&(s1, l1))) =
+                (ch.gpu_vert_spans.first(), ch.gpu_vert_spans.last())
+            {
+                min_v = min_v.min(s0 as usize);
+                max_v = max_v.max((s1 + l1) as usize);
+            }
+        }
+        if min_v >= max_v {
+            return (normal_chunks, Vec::new());
+        }
+        let span = max_v - min_v;
+        // Fall back to full dirty-chunk recomputation if vertex indices are widely scattered.
+        if span > 1_048_576 {
+            return self.recompute_normals_for_dirty_chunks(mesh, displaced_chunks);
+        }
+
+        // bit 1 = moved, bit 2 = needs normal recomputation & GPU upload
+        let mut flags = vec![0u8; span];
+        for vd in displaced_verts {
+            let vi = vd.index as usize;
+            if vi >= min_v && vi < max_v {
+                flags[vi - min_v] = 3;
+            }
+        }
+
+        let triangles = &mesh.triangles;
+        for &cid in displaced_chunks {
+            for &ti in &self.chunks[cid].incident_tris {
+                let [a, b, c] = triangles[ti as usize];
+                if a < min_v || a >= max_v || b < min_v || b >= max_v || c < min_v || c >= max_v {
+                    return self.recompute_normals_for_dirty_chunks(mesh, displaced_chunks);
+                }
+                let fa = flags[a - min_v];
+                let fb = flags[b - min_v];
+                let fc = flags[c - min_v];
+                if ((fa | fb | fc) & 1) != 0 {
+                    flags[a - min_v] = fa | 2;
+                    flags[b - min_v] = fb | 2;
+                    flags[c - min_v] = fc | 2;
+                }
+            }
+        }
+
+        let positions = &mesh.positions;
+        let normals = &mut mesh.normals;
+        let vert_chunk = &self.vert_chunk;
+        let mut dirty_verts: Vec<u32> = Vec::with_capacity(displaced_verts.len() + 2048);
+
+        for &cid in &normal_chunks {
+            let ch = &self.chunks[cid];
+            let start_len = dirty_verts.len();
+            for &vi in &ch.vert_indices {
+                let idx = vi as usize;
+                if (flags[idx - min_v] & 2) != 0 {
+                    normals[idx] = [0.0, 0.0, 0.0];
+                    dirty_verts.push(vi);
+                }
+            }
+            if dirty_verts.len() == start_len {
+                continue;
+            }
+            let cid_u32 = cid as u32;
+            for &ti in &ch.incident_tris {
+                let [a, b, c] = triangles[ti as usize];
+                let fa = if a >= min_v && a < max_v {
+                    flags[a - min_v] & 2
+                } else {
+                    0
+                };
+                let fb = if b >= min_v && b < max_v {
+                    flags[b - min_v] & 2
+                } else {
+                    0
+                };
+                let fc = if c >= min_v && c < max_v {
+                    flags[c - min_v] & 2
+                } else {
+                    0
+                };
+                if (fa | fb | fc) == 0 {
+                    continue;
+                }
+                let pa = positions[a];
+                let pb = positions[b];
+                let pc = positions[c];
+                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cr = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                if fa != 0 && vert_chunk[a] == cid_u32 {
+                    normals[a][0] += cr[0];
+                    normals[a][1] += cr[1];
+                    normals[a][2] += cr[2];
+                }
+                if fb != 0 && vert_chunk[b] == cid_u32 {
+                    normals[b][0] += cr[0];
+                    normals[b][1] += cr[1];
+                    normals[b][2] += cr[2];
+                }
+                if fc != 0 && vert_chunk[c] == cid_u32 {
+                    normals[c][0] += cr[0];
+                    normals[c][1] += cr[1];
+                    normals[c][2] += cr[2];
+                }
+            }
+            for &vi in &dirty_verts[start_len..] {
+                let n = &mut normals[vi as usize];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if l > 1e-15 {
+                    n[0] /= l;
+                    n[1] /= l;
+                    n[2] /= l;
+                } else {
+                    *n = [0.0, 1.0, 0.0];
+                }
+            }
+        }
+
+        dirty_verts.sort_unstable();
+        let spans = coalesce_sorted_indices(&dirty_verts);
         (normal_chunks, spans)
     }
 
