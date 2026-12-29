@@ -8,7 +8,7 @@ use effect_screen::{Pictures, read_picture};
 use game_editor::level_edit::{Has, LevelEditor, State};
 use game_editor::session::Session;
 use game_runtime::world::{
-    GroundPicture, LaidMaterial, LoadedMaterial, Picture, ShownDress, materials_named,
+    GroundPicture, LaidMaterial, LoadedMaterial, ShownDress, ShownModel, materials_named,
 };
 use live_link::level_document::AssetKind;
 use material_screen::{MaterialScreen, Materials, placed, read_material};
@@ -140,10 +140,10 @@ impl Wearing {
     }
 
     /// Puts the materials of the level onto the models of a picture of it.
-    pub fn dress<'a>(&'a self, session: &Session, picture: &mut Picture<'a>) {
+    pub fn dress<'a>(&'a self, session: &Session, models: &mut [ShownModel<'a>]) {
         let editor = &session.editor;
         let things = &editor.laid().things;
-        for shown in &mut picture.models {
+        for shown in models {
             // Roads and what stands along paths are no objects.
             let (file, materials) = match editor.model(shown.entity) {
                 Some(model) => (&model.asset, &model.materials),
