@@ -25,7 +25,8 @@ use super::lamps::{
 };
 use super::levels::Sight;
 use super::light::{
-    CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
+    CASCADES, Cascade, Followed, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range,
+    one_cascade,
 };
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
@@ -691,7 +692,9 @@ pub struct SceneRenderer {
     hiding: Hiding,
     soups: Stream,
     sprites: Stream,
-    /// What the shadow maps of the sun hold of still things.
+    /// Where the sun was for each of its shadow maps.
+    followed: Followed,
+    /// What they hold of still things.
     kept: [Kept; CASCADES],
     /// The first two without what moves, and room to move one of the maps on. They change places.
     still_layers: [wgpu::TextureView; CASCADES],
@@ -909,6 +912,7 @@ impl SceneRenderer {
             hiding: Hiding::new(device),
             soups: Stream::new("soups"),
             sprites: Stream::new("sprites"),
+            followed: Followed::default(),
             kept: Default::default(),
             still_layers,
             crossed: Default::default(),
@@ -1670,10 +1674,8 @@ impl SceneRenderer {
         let still = loaded.items.iter().filter(casts).map(sphere);
         let growing = plants::shading(frame.stands, view.eye, shadow_distance);
         let still = still.chain(steady.map(ball)).chain(growing.clone());
-        let still = depth_range(still.chain(land()), sun);
         let moved = moving.iter().filter(casts).map(sphere);
-        let moved = depth_range(moved.chain(solids.iter().map(ball)), sun);
-        let all = [still[0].min(moved[0]), still[1].max(moved[1])];
+        let moved = moved.chain(solids.iter().map(ball));
         // Shadows finer than the picture would cost time and not be seen.
         let wanted = self.quality.sun_shadows as f32 * scale;
         let map_size = (wanted / 64.0).ceil() as u32 * 64;
@@ -1688,7 +1690,28 @@ impl SceneRenderer {
             let all: Vec<_> = world.chain(models).chain(ground).chain(plants).collect();
             one_cascade(&view, sun, &all, map_size)
         } else {
-            cascades(&view, sun, shadow_distance, still, all, map_size)
+            let suns = self
+                .followed
+                .follow(sun, frame.environment.sun.size, frame.cut || !sunlit);
+            let deep = |sun: Vec3| {
+                let still = depth_range(still.clone().chain(land()), sun);
+                let moved = depth_range(moved.clone(), sun);
+                (still, [still[0].min(moved[0]), still[1].max(moved[1])])
+            };
+            let mut deeps = [deep(suns[0]); CASCADES];
+            for i in 1..CASCADES {
+                deeps[i] = if suns[i] == suns[i - 1] {
+                    deeps[i - 1]
+                } else {
+                    deep(suns[i])
+                };
+            }
+            let far = CASCADES - 1;
+            let suns = std::array::from_fn(|i| {
+                let (still, all) = deeps[i];
+                (suns[i], if i == far { still } else { all })
+            });
+            cascades(&view, suns, shadow_distance, map_size)
         };
 
         let still_grounds = self.grounds.revisions(frame.grounds);
@@ -2009,7 +2032,7 @@ impl SceneRenderer {
                 .press(&ctx, frame.camera.eye, frame.time, frame.presses);
         }
         let planted = {
-            let shades = (sun, sunlit.then_some(&maps[0]));
+            let shades = sunlit.then_some(&maps[0]);
             let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
             let trodden = &self.grass.trodden;
             shapes.seen(
@@ -2046,7 +2069,7 @@ impl SceneRenderer {
                     (Stage::Shadow, list),
                     &solids,
                     chosen,
-                    Order::Toward(sun),
+                    Order::Toward(map.sun()),
                     rows,
                 ),
                 plants,
@@ -2063,16 +2086,14 @@ impl SceneRenderer {
                 let mut places = Vec::new();
                 for place in fresh.places {
                     let part = whole.part(place, map_size);
-                    let within = (sun, &part);
                     let (plants, list) = if map == far {
-                        let within = (sun, &part, whole.reaches());
+                        let within = (&part, whole.reaches());
                         // What is far away is never in a list.
                         (shapes.far(frame.stands, &sight, within, &mut rows), None)
                     } else if map == 0 {
                         (Vec::new(), parts.next())
                     } else {
-                        let plants =
-                            shapes.middle(frame.stands, (&view, &sight), within, &mut rows);
+                        let plants = shapes.middle(frame.stands, (&view, &sight), &part, &mut rows);
                         (plants, parts.next())
                     };
                     let all = casters(models, &part, Some(true), list, plants, &mut rows);
