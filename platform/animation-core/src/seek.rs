@@ -246,8 +246,8 @@ impl Moments {
                 } else {
                     time.min(long - MOMENT).max(0.0)
                 };
-                bound.sample(from, &mut now);
-                bound.sample(from + MOMENT, &mut next);
+                bound.sample(from, None, &mut now);
+                bound.sample(from + MOMENT, None, &mut next);
                 let going = Going {
                     now: &next,
                     before: &now,
@@ -256,7 +256,7 @@ impl Moments {
                 };
                 let (mut speeds, mut still) = (Vec::new(), Vec::new());
                 out.pose(&going, |v| speeds.push(v));
-                bound.sample(time, &mut now);
+                bound.sample(time, None, &mut now);
                 let stands = Going {
                     now: &now,
                     before: &now,

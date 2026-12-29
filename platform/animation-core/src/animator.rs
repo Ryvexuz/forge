@@ -19,6 +19,7 @@ use crate::motion::{BoundClip, RootMotion};
 use crate::seek::{Going, Now, Room};
 use crate::skeleton::Pose;
 use crate::spring_damper;
+use crate::turns::{Needed, blend_each, blend_into, needs};
 use crate::warp::Warping;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -611,12 +612,6 @@ fn advance(
     }
 }
 
-fn blend_into(out: &mut [Transform], other: &[Transform], t: f64) {
-    for (a, b) in out.iter_mut().zip(other) {
-        *a = a.lerp(*b, t);
-    }
-}
-
 fn difference(pose: &mut [Transform], reference: &[Transform]) {
     let ratio = |v: f64, r: f64| if r == 0.0 { 1.0 } else { v / r };
     for (p, r) in pose.iter_mut().zip(reference) {
@@ -635,6 +630,7 @@ struct Evaluator<'a> {
     runs: &'a [Run],
     pool: &'a mut Vec<Vec<Transform>>,
     additive: Option<AdditiveReference>,
+    needed: Needed<'a>,
 }
 
 impl Evaluator<'_> {
@@ -647,7 +643,7 @@ impl Evaluator<'_> {
     fn clip(&self, clip: usize, head: &Head, out: &mut [Transform]) -> RootMotion {
         let clip = &self.graph.clips[clip];
         let to = clip.map.time(head.to);
-        clip.sample(to, out);
+        clip.sample(to, self.needed, out);
         match self.additive {
             Some(AdditiveReference::RestPose) => difference(out, &clip.rest),
             Some(AdditiveReference::ClipStart) => difference(out, &clip.start_pose),
@@ -680,7 +676,7 @@ impl Evaluator<'_> {
                         let mut other = self.scratch();
                         let delta = self.clip(clip, head, &mut other);
                         let t = w / (sum + w);
-                        blend_into(out, &other, t);
+                        blend_into(out, &other, t, self.needed);
                         root = root.lerp(delta, t);
                         self.pool.push(other);
                     }
@@ -697,7 +693,7 @@ impl Evaluator<'_> {
             let alpha = self.runs[m].entries[i].alpha;
             let mut other = self.scratch();
             let delta = self.entry(m, i, &mut other);
-            blend_into(out, &other, alpha);
+            blend_into(out, &other, alpha, self.needed);
             root = root.lerp(delta, alpha);
             self.pool.push(other);
         }
@@ -760,12 +756,15 @@ impl Inertia {
         start: &[Transform],
         now: &[Transform],
         root: RootMotion,
-        dt: f64,
-        duration: f64,
+        (dt, duration): (f64, f64),
+        needed: Needed<'_>,
     ) {
         let [last, before] = &self.previous;
         let moving = self.history >= 2 && dt > 0.0;
         for (j, decays) in self.joints.iter_mut().enumerate() {
+            if !needs(needed, j) {
+                continue;
+            }
             let offsets = [
                 last[j].translation - start[j].translation,
                 rotation_from(last[j].rotation, start[j].rotation),
@@ -800,13 +799,20 @@ impl Inertia {
         self.end = duration;
     }
 
-    fn apply(&mut self, pose: &mut [Transform], root: &mut RootMotion, dt: f64) {
+    fn apply(
+        &mut self,
+        pose: &mut [Transform],
+        root: &mut RootMotion,
+        dt: f64,
+        needed: Needed<'_>,
+    ) {
         if self.elapsed >= self.end {
             return;
         }
         self.elapsed += dt;
         let t = self.elapsed;
-        for (p, [translation, rotation, scale]) in pose.iter_mut().zip(&self.joints) {
+        let joints = pose.iter_mut().zip(&self.joints).enumerate();
+        for (_, (p, [translation, rotation, scale])) in joints.filter(|(j, _)| needs(needed, *j)) {
             let at = |d: &[Decay; 3]| Vec3::new(d[0].at(t), d[1].at(t), d[2].at(t));
             p.translation += at(translation);
             p.rotation = (exp(at(rotation)) * p.rotation).normalized();
@@ -1033,6 +1039,7 @@ impl Animator {
                 LayerMode::Override => None,
                 LayerMode::Additive(reference) => Some(reference),
             };
+            let needed = layer.needed.as_deref();
             let seen = (&run.inertia, &mut self.room);
             let machine = layer.machine;
             let request = match changes {
@@ -1047,6 +1054,7 @@ impl Animator {
                     runs: &self.runs,
                     pool: &mut self.pool,
                     additive,
+                    needed,
                 }
                 .machine(layer.machine, &mut run.start);
             }
@@ -1060,12 +1068,15 @@ impl Animator {
                 runs: &self.runs,
                 pool: &mut self.pool,
                 additive,
+                needed,
             }
             .machine(layer.machine, &mut run.pose);
             if let Some(duration) = request {
-                run.inertia.begin(&run.start, &run.pose, root, dt, duration);
+                let times = (dt, duration);
+                run.inertia
+                    .begin(&run.start, &run.pose, root, times, needed);
             }
-            run.inertia.apply(&mut run.pose, &mut root, dt);
+            run.inertia.apply(&mut run.pose, &mut root, dt, needed);
             run.inertia.remember(&run.pose, root, dt);
 
             if index == 0 {
@@ -1076,24 +1087,25 @@ impl Animator {
                 self.pose.locals.copy_from_slice(&run.pose);
                 continue;
             }
+            if additive.is_none() {
+                let parts = layer.mask.iter().map(|mask| weight * mask);
+                blend_each(&mut self.pose.locals, &run.pose, parts);
+                continue;
+            }
             let joints = self.pose.locals.iter_mut().zip(&run.pose).zip(&layer.mask);
             for ((out, src), mask) in joints {
                 let w = weight * mask;
                 if w <= 0.0 {
                     continue;
                 }
-                if additive.is_none() {
-                    *out = out.lerp(*src, w);
-                } else {
-                    let d = Transform::IDENTITY.lerp(*src, w);
-                    out.translation += d.translation;
-                    out.rotation = (d.rotation * out.rotation).normalized();
-                    out.scale = Vec3::new(
-                        out.scale.x * d.scale.x,
-                        out.scale.y * d.scale.y,
-                        out.scale.z * d.scale.z,
-                    );
-                }
+                let d = Transform::IDENTITY.lerp(*src, w);
+                out.translation += d.translation;
+                out.rotation = (d.rotation * out.rotation).normalized();
+                out.scale = Vec3::new(
+                    out.scale.x * d.scale.x,
+                    out.scale.y * d.scale.y,
+                    out.scale.z * d.scale.z,
+                );
             }
         }
         for (i, consumed) in self.params.consumed.iter().enumerate() {
