@@ -7,6 +7,7 @@ use crate::math::{Quat, Transform, Vec3};
 use crate::mirror::Mirror;
 use crate::recording::Recording;
 use crate::skeleton::Skeleton;
+use crate::turns::{self, Needed, needs};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -300,7 +301,7 @@ impl Takes {
         (at, (time - from) / (to - from))
     }
 
-    fn sample(&self, time: f64, out: &mut [Transform]) {
+    fn sample(&self, time: f64, needed: Needed<'_>, out: &mut [Transform]) {
         let (at, part) = self.between(time);
         let width = self.width();
         let next = (at + 1).min(self.times.len() - 1);
@@ -310,19 +311,13 @@ impl Takes {
         let (next_places, next_turns) = row(next);
         let both = places.as_chunks::<3>().0.iter();
         let both = both.zip(next_places.as_chunks::<3>().0);
-        for (joint, (a, b)) in self.places.iter().zip(both) {
+        let both = self.places.iter().zip(both);
+        for (joint, (a, b)) in both.filter(|(joint, _)| needs(needed, **joint)) {
             let [a, b] = [a, b].map(|v| Vec3::from_array(v.map(f64::from)));
             out[*joint].translation = a.lerp(b, part);
         }
-        let both = turns.as_chunks::<4>().0.iter();
-        let both = both.zip(next_turns.as_chunks::<4>().0);
-        for (joint, (a, b)) in self.turns.iter().zip(both) {
-            let [a, b] = [a, b].map(|q| {
-                let [x, y, z, w] = q.map(f64::from);
-                Quat::new(x, y, z, w)
-            });
-            out[*joint].rotation = Quat::slerp(a, b, part);
-        }
+        let both = [turns, next_turns].map(|row| row.as_chunks::<4>().0);
+        turns::between_rows(&self.turns, both, part, needed, out);
     }
 }
 
@@ -522,7 +517,7 @@ impl BoundClip {
             clip.bind_root(joint, def.vertical, def.rotation);
         }
         let mut start_pose = clip.rest.clone();
-        clip.sample(0.0, &mut start_pose);
+        clip.sample(0.0, None, &mut start_pose);
         clip.start_pose = start_pose;
         Ok(clip)
     }
@@ -577,6 +572,11 @@ impl BoundClip {
             Some(mirror) => mirror.joint(joint, local),
             None => local,
         }
+    }
+
+    /// The joint that moves like another one in this clip.
+    pub fn other_side(&self, joint: usize) -> usize {
+        (self.mirror.as_ref()).map_or(joint, |mirror| mirror.other(joint))
     }
 
     /// The part of the root joint that moves the character, at a clip time in
@@ -636,8 +636,9 @@ impl BoundClip {
             .then(at(r1))
     }
 
-    /// Writes the pose at an unwrapped clip time, with root motion removed.
-    pub fn sample(&self, time: f64, out: &mut [Transform]) {
+    /// Writes the pose at an unwrapped clip time, with root motion removed. Joints that are not
+    /// needed may have anything, if the other side of each needed one is needed, too.
+    pub fn sample(&self, time: f64, needed: Needed<'_>, out: &mut [Transform]) {
         let d = self.map.duration;
         let t = if self.map.looping {
             time.rem_euclid(d)
@@ -649,10 +650,12 @@ impl BoundClip {
             recording.sample(t, out);
         }
         for takes in &self.keys.takes {
-            takes.sample(t, out);
+            takes.sample(t, needed, out);
         }
         for (joint, c) in &self.keys.channels {
-            apply(c, t, &mut out[*joint]);
+            if needs(needed, *joint) {
+                apply(c, t, &mut out[*joint]);
+            }
         }
         if let Some(mirror) = &self.mirror {
             mirror.pose(out);

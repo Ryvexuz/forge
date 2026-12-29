@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use mlua::{AnyUserData, Error, Function, Lua, Table, Value, Variadic, Vector};
+use mlua::{Error, Function, Lua, Table, Value, Variadic, Vector};
 
-use crate::api::{Library, Options, entity, entity_id, fail, from_lua_or_nil, ray, raycast};
+use crate::api::{EntityRef, Library, Options, entity, fail, from_lua_or_nil, ray, raycast};
 use crate::host::EntityId;
 use crate::shared::{Phase, Shared};
 use crate::value::ScriptValue;
@@ -448,12 +448,10 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
         Ok(s.host(|host| host.player(player))?
             .map_or(0.0, |player| player.ping))
     })?;
-    lib.add("owner", |_, s, of: AnyUserData| {
-        let id = entity_id(&of)?;
+    lib.add("owner", |_, s, EntityRef(id): EntityRef| {
         s.host(|host| host.owner(id))
     })?;
-    lib.add("is_mine", |_, s, of: AnyUserData| {
-        let id = entity_id(&of)?;
+    lib.add("is_mine", |_, s, EntityRef(id): EntityRef| {
         s.host(|host| {
             host.owner(id)
                 .is_some_and(|owner| host.local_player() == Some(owner))
@@ -461,40 +459,36 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
     })?;
     lib.add(
         "set_owner",
-        |_, s, (of, player): (AnyUserData, Option<PlayerId>)| {
+        |_, s, (EntityRef(id), player): (EntityRef, Option<PlayerId>)| {
             s.need_step("net.set_owner")?;
-            let id = entity_id(&of)?;
             s.host(|host| host.set_owner(id, player))?
                 .map_err(Error::runtime)
         },
     )?;
-    lib.add("set_rules", |_, s, (of, rules): (AnyUserData, Table)| {
-        s.need_step("net.set_rules")?;
-        let id = entity_id(&of)?;
-        let rules = Options::new(Some(rules), &["distance", "priority", "visible_to"])?;
-        let distance: Option<f64> = rules.get("distance")?;
-        if distance.is_some_and(|d| d.is_nan() || d < 0.0) {
-            return fail("option `distance` must not be negative");
-        }
-        let visible_to: Option<Vec<PlayerId>> = rules.get("visible_to")?;
-        let rules = NetRules {
-            distance: distance.map(|d| d as f32),
-            priority: rules.number("priority", 1.0)?.clamp(0.01, 100.0),
-            visible_to: visible_to.map(|players| players.into_iter().collect()),
-        };
-        s.host(|host| host.set_net_rules(id, rules))?
-            .map_err(Error::runtime)
-    })?;
+    lib.add(
+        "set_rules",
+        |_, s, (EntityRef(id), rules): (EntityRef, Table)| {
+            s.need_step("net.set_rules")?;
+            let rules = Options::new(Some(rules), &["distance", "priority", "visible_to"])?;
+            let distance: Option<f64> = rules.get("distance")?;
+            if distance.is_some_and(|d| d.is_nan() || d < 0.0) {
+                return fail("option `distance` must not be negative");
+            }
+            let visible_to: Option<Vec<PlayerId>> = rules.get("visible_to")?;
+            let rules = NetRules {
+                distance: distance.map(|d| d as f32),
+                priority: rules.number("priority", 1.0)?.clamp(0.01, 100.0),
+                visible_to: visible_to.map(|players| players.into_iter().collect()),
+            };
+            s.host(|host| host.set_net_rules(id, rules))?
+                .map_err(Error::runtime)
+        },
+    )?;
     lib.add(
         "raycast",
         |lua,
          s,
-         (origin, direction, distance, ignore): (
-            Vector,
-            Vector,
-            f64,
-            Option<AnyUserData>,
-        )| {
+         (origin, direction, distance, ignore): (Vector, Vector, f64, Option<EntityRef>)| {
             // Whoever is being served: the player who called, or the owner of what is controlled.
             let (viewer, late) = match s.caller.get() {
                 Some((player, late)) => (Some(player), late),

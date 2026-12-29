@@ -11,7 +11,7 @@ foundation = { path = "../../core/foundation" }
 game-ui = { path = "../game-ui" }
 live-link = { path = "../../core/live-link" }
 reflect = { path = "../../core/reflect" }
-mlua = { version = "0.12.3", default-features = false, features = ["luau"] }
+mlua = { version = "0.12.3", default-features = false, features = ["luau-jit"] }
 words = { path = "../words" }
 
 [features]

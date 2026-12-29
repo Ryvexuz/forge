@@ -11,6 +11,7 @@ use crate::curve::{Table, mix};
 use crate::def::*;
 use crate::noise::Flow;
 use crate::random::three;
+use crate::wide::{Flight, fly};
 
 /// Rays that an effect may cast in one step. Particles that have to wait keep the surface they
 /// know of.
@@ -744,27 +745,17 @@ impl Group {
                 let per = t.size.recip();
                 // The flow repeats after 4 swirls, so this stays small and exact.
                 let rise = (time * f64::from(t.drift * per)).rem_euclid(4.0) as f32;
-                let [px, py, pz] = at;
-                let [vx, vy, vz] = speed;
-                let places = px.iter_mut().zip(py).zip(pz);
-                let speeds = vx.iter_mut().zip(vy).zip(vz);
-                for (((x, y), z), ((u, v), w)) in places.zip(speeds) {
-                    let [fx, fy, fz] = flow.at(*x * per, *y * per - rise, *z * per);
-                    let to = [
-                        wind.x + fx * t.speed,
-                        wind.y + fy * t.speed,
-                        wind.z + fz * t.speed,
-                    ];
-                    let new = [
-                        to[0] + (*u - to[0]) * keep + push.x,
-                        to[1] + (*v - to[1]) * keep + push.y,
-                        to[2] + (*w - to[2]) * keep + push.z,
-                    ];
-                    *x += (*u + new[0]) * (0.5 * seconds);
-                    *y += (*v + new[1]) * (0.5 * seconds);
-                    *z += (*w + new[2]) * (0.5 * seconds);
-                    [*u, *v, *w] = new;
-                }
+                let how = Flight {
+                    wind: wind.to_array(),
+                    push: push.to_array(),
+                    keep,
+                    seconds,
+                    flow,
+                    strength: t.speed,
+                    per,
+                    rise,
+                };
+                fly(at, speed, &how);
             }
             None => {
                 let sides = [(wind.x, push.x), (wind.y, push.y), (wind.z, push.z)];

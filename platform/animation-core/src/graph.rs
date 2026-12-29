@@ -154,6 +154,8 @@ pub(crate) struct Layer {
     pub weight: f64,
     pub weight_param: Option<usize>,
     pub mask: Vec<f64>,
+    /// The joints whose movement in this layer shows. `None` if all do.
+    pub needed: Option<Vec<bool>>,
 }
 
 /// A validated animation graph for one skeleton.
@@ -290,7 +292,11 @@ impl AnimGraph {
         let searches = compile_searches(def, skeleton, &clips, &float)?;
         let warps = compile_warps(def, skeleton, &clips)?;
         let machines = compile_machines(def, &clips, &spaces, &float)?;
-        let layers = compile_layers(def, skeleton, &float)?;
+        let mut layers = compile_layers(def, skeleton, &float)?;
+        // A search looks at the whole pose.
+        for layer in layers.iter_mut().filter(|_| searches.is_empty()) {
+            layer.needed = needed(&layer.mask, &clips);
+        }
         check_tree(&machines, &layers)?;
         Ok(Arc::new(Self {
             joints,
@@ -971,9 +977,27 @@ fn compile_layers(
                 .map(|p| float(p, &path))
                 .transpose()?,
             mask,
+            needed: None,
         });
     }
     Ok(out)
+}
+
+/// The joints that count for a layer with a mask: those that it moves, and what these move like in
+/// mirrored clips.
+fn needed(mask: &[f64], clips: &[BoundClip]) -> Option<Vec<bool>> {
+    if mask.iter().all(|weight| *weight > 0.0) {
+        return None;
+    }
+    let mut out: Vec<bool> = mask.iter().map(|weight| *weight > 0.0).collect();
+    for (joint, weight) in mask.iter().enumerate() {
+        if *weight > 0.0 {
+            clips
+                .iter()
+                .for_each(|clip| out[clip.other_side(joint)] = true);
+        }
+    }
+    Some(out)
 }
 
 /// Every machine belongs to exactly one layer or state, which also rules out

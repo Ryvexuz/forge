@@ -56,10 +56,15 @@ fn main() {
             black_box(&out);
             draws.push(start.elapsed().as_secs_f64() * 1e3);
         }
+        // The same for every build that gives the same particles.
+        let bits = out.iter().flatten().map(|v| u64::from(v.to_bits()));
+        let sum = bits.fold(0, |sum: u64, v| {
+            sum.rotate_left(5) ^ v.wrapping_mul(0x9e37_79b9)
+        });
         steps.sort_by(f64::total_cmp);
         draws.sort_by(f64::total_cmp);
         println!(
-            "{name}: {} particles, step {:.2} ms, list for the renderer {:.2} ms (medians)",
+            "{name}: {} particles, step {:.2} ms, list for the renderer {:.2} ms (medians), sum {sum:016x}",
             running.count(),
             steps[60],
             draws[60]

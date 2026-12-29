@@ -5,12 +5,9 @@ use std::rc::Rc;
 
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use mlua::{
-    Error, FromLua, Lua, Result, Table, UserDataMethods, UserDataRef, UserDataRegistry, Value,
-    Vector,
-};
+use mlua::{Error, FromLua, Lua, Result, Table, Value, Vector};
 
-use crate::api::{EntityRef, Options, fail, finite, from_degrees, vec3};
+use crate::api::{EntityRef, EntityType, Options, fail, finite, from_degrees, vec3};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -123,7 +120,7 @@ fn mark_of(lua: &Lua, options: &Options, target: Value) -> Result<Option<(Mark, 
         }
         other => {
             let kind = other.type_name();
-            let Ok(entity) = UserDataRef::<EntityRef>::from_lua(other, lua) else {
+            let Ok(entity) = EntityRef::from_lua(other, lua) else {
                 return fail(format_args!(
                     "the target is an entity, a place or nil, not a {kind}"
                 ));
@@ -168,7 +165,7 @@ impl Shared {
     }
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     type Aimed = (Value, Value, Option<Table>);
     r.add_method("aim", move |lua, this, (joints, target, options): Aimed| {
