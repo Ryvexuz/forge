@@ -115,7 +115,7 @@ pub use picture::{
 pub use pools::ShownWater;
 pub use project::{LoadedLevel, Project, is_level};
 pub use refresh::refresh;
-pub use rehearse::{Rehearsed, rehearse};
+pub use rehearse::{Audience, Rehearsed, rehearse, rehearse_for};
 pub use run::{SmokeReport, Source, smoke};
 pub use saves::{Saves, user_folder};
 pub use screen::{Choice, Screen};

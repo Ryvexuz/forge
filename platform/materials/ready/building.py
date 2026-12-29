@@ -22,6 +22,15 @@ def bring(folder, *names):
             shutil.copy(HERE / file, to)
 
 
+def bring_touch(folder, *names):
+    """Copies sounds and dust by their names, for materials that are not from here."""
+    for name in names:
+        file = f"effects/{name}.bsfx" if name.startswith("dust") else f"sounds/{name}.wav"
+        to = Path(folder) / file
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(HERE / file, to)
+
+
 def instance(folder, name, of, **values):
     """Writes a material that is another one with some parameters of its own."""
     made = {"format": "material", "version": 1, "of": f"{of}.bsmat", "values": values}

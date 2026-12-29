@@ -40,11 +40,12 @@ fn off_line(pixel: vec2<i32>, step: vec2<i32>) -> f32 {
 }
 
 // The way to the next pixel, from the side where that lies on the same surface. With the nearer of both a step in
-// the ground far away would make its edge look steep. Past the border of the picture there is none.
+// the ground far away would make its edge look steep. Past the border of the picture there is none. Where both sides
+// are as good, as in the middle of something three pixels wide, it is always the same one: rounding would choose.
 fn way_along(pixel: vec2<i32>, p: vec3<f32>, step: vec2<i32>) -> vec3<f32> {
     let first = any(pixel - step < vec2<i32>(0));
     let last = any(pixel + step > limit());
-    if (!last && (first || off_line(pixel, step) < off_line(pixel, -step))) {
+    if (!last && (first || off_line(pixel, step) < 0.9 * off_line(pixel, -step))) {
         return position(pixel + step) - p;
     }
     return p - position(pixel - step);
@@ -250,7 +251,7 @@ fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(in.clip.xy);
     let p = position(pixel);
     if (looks_away(p.z) > 150.0) {
-        return vec4<f32>(1.0, p.z, 1.0, 1.0);
+        return halved(vec4<f32>(1.0, p.z, 1.0, 1.0));
     }
     let dx = way_along(pixel, p, vec2<i32>(1, 0));
     let dy = way_along(pixel, p, vec2<i32>(0, 1));
@@ -262,6 +263,6 @@ fn fs_occlusion(in: Quad) -> @location(0) vec4<f32> {
     let cell = pixel & vec2<i32>(3);
     let turn = f32((cell.x * 5 + cell.y * 3 + (cell.x ^ cell.y) * 6) & 15) / 16.0;
     let other = fract(turn * 7.0 + 0.5 / 16.0);
-    return vec4<f32>(openness(pixel, p, n, eye, vec2<f32>(turn, other)), p.z, sun_open(p, n, other),
-        lamps_open(p, n, vec2<f32>(other, turn)));
+    return halved(vec4<f32>(openness(pixel, p, n, eye, vec2<f32>(turn, other)), p.z, sun_open(p, n, other),
+        lamps_open(p, n, vec2<f32>(other, turn))));
 }

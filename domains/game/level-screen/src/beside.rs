@@ -1,9 +1,9 @@
 //! Files with an editor of their own that are open beside the level, each in a
 //! panel: animation graphs, sound banks, particle effects, decals, materials, minds, menus, texts,
-//! scripts and cutscenes.
+//! scripts, cutscenes and the settings of the game.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use decal_screen::DecalScreen;
@@ -31,6 +31,7 @@ use words_screen::{FOLDER, WordsScreen};
 use crate::cutscene::{LevelStage, Staging};
 use crate::graphs;
 use crate::inspector::Files;
+use crate::settings::{self, InputFormat, NetworkFormat, SettingsScreen};
 use crate::thinking::Thinking;
 use crate::wearing::Wearing;
 
@@ -49,6 +50,9 @@ pub enum Editor {
     Words(Box<WordsScreen>),
     Script(Box<ScriptScreen>),
     Sequence(Box<SequenceScreen>),
+    /// Which controls drive which action.
+    Input(Box<SettingsScreen<InputFormat>>),
+    Network(Box<SettingsScreen<NetworkFormat>>),
 }
 
 /// The level behind the open files, for those that show themselves in it.
@@ -90,6 +94,8 @@ macro_rules! each {
             Editor::Words($screen) => $call,
             Editor::Script($screen) => $call,
             Editor::Sequence($screen) => $call,
+            Editor::Input($screen) => $call,
+            Editor::Network($screen) => $call,
         }
     };
 }
@@ -99,6 +105,15 @@ impl Editor {
         if path == FOLDER {
             let screen = WordsScreen::open(session.root(), session.path())?;
             return Ok(Self::Words(Box::new(screen)));
+        }
+        let [input, network] = settings::paths(session);
+        if path == input {
+            let screen = SettingsScreen::open(session.root(), path)?;
+            return Ok(Self::Input(Box::new(screen)));
+        }
+        if path == network {
+            let screen = SettingsScreen::open(session.root(), path)?;
+            return Ok(Self::Network(Box::new(screen)));
         }
         Ok(match kind_of(path) {
             Some(AssetKind::Animation) => {
@@ -174,7 +189,9 @@ impl Editor {
             | Self::Mind(_)
             | Self::Words(_)
             | Self::Script(_)
-            | Self::Sequence(_) => None,
+            | Self::Sequence(_)
+            | Self::Input(_)
+            | Self::Network(_) => None,
             Self::Effect(effect) => effect.trial().scene(),
             Self::Decal(decal) => decal.trial().scene(),
             Self::Material(material) => material.trial().scene(),
@@ -221,6 +238,9 @@ pub fn icon_of(path: &str) -> Icon {
     if path == FOLDER {
         return Icon::Letter;
     }
+    if path.ends_with(".toml") {
+        return Icon::Settings;
+    }
     kind_of(path).map_or(Icon::File, crate::inspector::file_icon)
 }
 
@@ -250,6 +270,10 @@ pub struct Beside {
     under_way: usize,
     /// The files that those have changed, as they were.
     changed: BTreeMap<String, Changed>,
+    /// The files on the disk that those have made or replaced, with what was there before.
+    written: Vec<(String, PathBuf, Option<Vec<u8>>)>,
+    /// The steps in files that the last command has made. See [`Contents::last_step`].
+    pub made_steps: Vec<u64>,
     /// What files said before somebody changed them, while that is written down.
     noted: Option<Noted>,
 }
@@ -346,6 +370,8 @@ impl Beside {
         self.under_way += 1;
         if self.under_way == 1 {
             self.changed.clear();
+            self.written.clear();
+            self.made_steps.clear();
         }
     }
 
@@ -355,10 +381,38 @@ impl Beside {
             return;
         }
         for (path, changed) in std::mem::take(&mut self.changed) {
-            if failed && let Some(editor) = self.open.get_mut(&path) {
-                editor.contents().back_to(changed.mark);
+            let Some(editor) = self.open.get_mut(&path) else {
+                continue;
+            };
+            let contents = editor.contents();
+            if failed {
+                contents.back_to(changed.mark);
+            }
+            let last = contents.last_step();
+            (self.made_steps).extend(last.filter(|step| *step > changed.mark));
+        }
+        for (path, file, before) in std::mem::take(&mut self.written).into_iter().rev() {
+            if !failed {
+                continue;
+            }
+            // If the disk refuses, there is still only one reason to tell: that of the failure.
+            match before {
+                Some(before) => _ = studio_ui::document::write(&file, &before),
+                None => {
+                    self.open.remove(&path);
+                    if let Some(noted) = &mut self.noted {
+                        noted.made.retain(|(_, made)| *made != path);
+                    }
+                    _ = std::fs::remove_file(&file);
+                }
             }
         }
+    }
+
+    /// A command is about to write `file`, or has just made it. If the outermost command fails,
+    /// the file is again as it was `before`, or not there.
+    pub fn writes(&mut self, path: &str, file: PathBuf, before: Option<Vec<u8>>) {
+        self.written.push((path.to_owned(), file, before));
     }
 
     /// Whether nothing would notice if files without a panel were closed.
@@ -381,7 +435,8 @@ impl Beside {
     }
 
     /// A new file, which is of the kind that `file.create` calls so.
-    pub fn made(&mut self, kind: &str, path: &str) {
+    pub fn made(&mut self, session: &Session, kind: &str, path: &str) {
+        self.writes(path, session.root().join(path), None);
         if let Some(noted) = &mut self.noted {
             noted.made.push((kind.to_owned(), path.to_owned()));
         }
@@ -539,6 +594,8 @@ impl Beside {
             Editor::Words(words) => words.show(ui, of(AssetKind::Font)),
             Editor::Effect(effect) => effect.show(ui, of(AssetKind::Texture), picture),
             Editor::Script(script) => script.show(ui, level.scripts),
+            Editor::Input(input) => input.show(ui),
+            Editor::Network(network) => network.show(ui),
             Editor::Decal(decal) => decal.show(ui, of(AssetKind::Texture), picture),
             Editor::Material(material) => {
                 let files = material_screen::Files {

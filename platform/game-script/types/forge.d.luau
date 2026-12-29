@@ -191,7 +191,7 @@ declare extern type Entity with
 	-- How much there is of each shape of the model now.
 	function shapes(self): { [string]: number }
 	-- Whether it is seen, with all that hangs on it: models, lights and effects. It still collides,
-	-- and its scripts go on.
+	-- and its scripts go on. One that is `hidden` in the level begins with false.
 	visible: boolean
 	-- Changes its light. What is left out stays, and without a table it is as the level has it.
 	-- `color` is linear, `range` in metres.
@@ -292,6 +292,7 @@ export type Wheel = {
 export type RayHit = {
 	entity: Entity,
 	point: vector,
+	-- Of length 1. For a ray that starts within the thing it points back along the ray.
 	normal: vector,
 	distance: number,
 	-- Of the ground, if it hit that.
@@ -402,6 +403,35 @@ declare world: {
 	screen_ray: (x: number, y: number) -> (vector, vector),
 	-- Where a point of the level is in the picture, which may be outside of it. Nil behind the camera.
 	on_screen: (point: vector) -> (number?, number?),
+	-- The sun, the sky and the air, within some seconds, so that a day can go by. What is left out is
+	-- as in the level, and without anything all is. A new level starts with its own.
+	daylight: (
+		light: {
+			-- The way to the sun. In a sky with air the colours of the sky and the light follow from
+			-- how high it stands, and it is night when it is well below the horizon.
+			from: vector?,
+			color: vector?,
+			-- Leave it alone in a sky with air, where a weaker sun makes the evening black.
+			strength: number?,
+			-- The light that the sky itself gives, as `ambient` in the level.
+			sky: number?,
+			-- These three only show in a sky with air: how much of it is behind clouds, how much has thin
+			-- clouds of ice far above them, and how bright the stars are.
+			clouds: number?,
+			ice: number?,
+			stars: number?,
+			-- How dense the mist is, in a level that has some.
+			mist: number?,
+			-- The moon of a sky with air: its day of the month, from 0 for a new one over 14.8 for a full
+			-- one to 29.5, and how strong it shines, 0 for none. By itself it is full and comes up when
+			-- the sun sets.
+			moon: number?,
+			moonlight: number?,
+			-- The way to it, instead of the place that follows from its day and the sun.
+			moon_from: vector?,
+		}?,
+		seconds: number?
+	) -> (),
 	-- How the picture is finished, within some seconds. What is left out is as usual, and without
 	-- anything all is. The usual values are 1, 1, 1, 0.05 and 0. A new level starts with them.
 	picture: (

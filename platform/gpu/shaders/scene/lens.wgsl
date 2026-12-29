@@ -35,3 +35,9 @@ fn looks_away(dist: f32) -> f32 {
 fn widened(dist: f32) -> f32 {
     return select(dist, 1.0, is_parallel());
 }
+
+// The number of 16 bits that is closest. Some cards cut off what a texture of half floats cannot hold and others
+// round it. Where they cut, the last bit of a distance of 20 metres moves what is stored by 1.6 centimetres.
+fn halved(v: vec4<f32>) -> vec4<f32> {
+    return bitcast<vec4<f32>>((bitcast<vec4<u32>>(v) + 0x1000u) & vec4<u32>(0xffffe000u));
+}

@@ -22,7 +22,7 @@ use reflect::macros::Field;
 use reflect::value::Value;
 
 pub use levels::prefab_name;
-pub use scripts::definitions;
+pub use scripts::{Script, definitions};
 
 use crate::level_edit::{EditError, LevelEditor, Shapes};
 use crate::session::{Session, kind_of};
@@ -353,7 +353,12 @@ impl fields::Files for Table<'_> {
         let level = self.0.editor.level();
         let known = level.assets.iter().find(|(_, asset)| asset.path == path);
         if let Some((name, _)) = known {
-            return Ok(name.clone());
+            let name = name.clone();
+            // It may have been made again just now.
+            if found == Some(AssetKind::Model) && self.0.unseen() {
+                self.0.read_all();
+            }
+            return Ok(name);
         }
         let name = self.0.use_file(path, "Use File", 0).map_err(shown)?;
         if found == Some(AssetKind::Model) {
@@ -385,9 +390,10 @@ impl Session {
         let start = Instant::now();
         loop {
             if self.patient {
-                self.update();
+                self.read_on();
             }
-            if self.loading() == 0 && !self.laying() {
+            let changed = self.patient && self.unseen();
+            if self.loading() == 0 && !self.laying() && !changed {
                 return true;
             }
             if !self.patient || start.elapsed() > PATIENCE {
@@ -458,7 +464,7 @@ fn with_chosen<R>(
 }
 
 /// Turns in degrees around x, then y, then z.
-fn turned(degrees: [f64; 3]) -> Quat {
+pub fn turned(degrees: [f64; 3]) -> Quat {
     // Angles that are short enough are the ones that people write, and mean what they mean in the
     // file of a level.
     if degrees.iter().all(|&angle| tidy(angle as f32) == angle) {
@@ -473,24 +479,9 @@ fn turned(degrees: [f64; 3]) -> Quat {
 /// Around x, then y, then z: the shortest angles that are the same turn again.
 pub fn degrees(turn: Quat) -> [f64; 3] {
     let wide = DQuat::new(turn.w.into(), turn.x.into(), turn.y.into(), turn.z.into());
-    let (x, y, z) = wide.to_euler_xyz();
-    let one = [x, y, z].map(f64::to_degrees);
-    // The same turn in other words. People mean the one with less turning.
-    let around = |angle: f64| {
-        if angle > 0.0 {
-            angle - 180.0
-        } else {
-            angle + 180.0
-        }
-    };
-    let half = if one[1] < 0.0 { -180.0 } else { 180.0 };
-    let other = [around(one[0]), half - one[1], around(one[2])];
-    let much = |angles: [f64; 3]| angles.iter().map(|angle| angle.abs()).sum::<f64>();
-    let least = if much(other) < much(one) - 1e-4 {
-        other
-    } else {
-        one
-    };
+    // People mean the way with less turning.
+    let (x, y, z) = wide.to_least_euler_xyz();
+    let least = [x, y, z].map(f64::to_degrees);
     let same = |angles: &[f64; 3]| {
         let again = turned(*angles);
         again == turn || -again == turn
@@ -500,6 +491,19 @@ pub fn degrees(turn: Quat) -> [f64; 3] {
         // Adding zero makes 0 of -0.
         least.map(|angle| (angle * whole).round() / whole + 0.0)
     });
+    // Very close to a quarter turn around y, x and z are about the same axis. People turn around only one of them.
+    if (least[1].abs() - 90.0).abs() < 0.1 {
+        let mut x = 2.0 * wide.x.atan2(wide.w).to_degrees();
+        x -= (x / 360.0).round() * 360.0;
+        let plain = [
+            (x * 1e3).round() / 1e3 + 0.0,
+            90.0_f64.copysign(least[1]),
+            0.0,
+        ];
+        if same(&plain) {
+            return plain;
+        }
+    }
     // A quaternion that is a little longer or shorter than 1 is no turn exactly.
     let nearly = least.map(|angle| (angle * 1e5).round() / 1e5 + 0.0);
     shorter.find(same).unwrap_or(nearly)

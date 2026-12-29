@@ -33,7 +33,8 @@ until 10 closed cards
 wait 5
 
 go me 0 4.8 by camera
-wait 5
+# Scrap that lies close by comes to them first, or it would hide what mending takes.
+wait 120
 # How much is lost hangs on how the machines jostle each other. There has to be room for all that
 # mending gives.
 expect Rules iron < 88

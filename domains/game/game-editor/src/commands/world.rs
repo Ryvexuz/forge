@@ -1,8 +1,8 @@
 //! The world of a level and its ground, described like the parts of objects.
 
 use live_link::level_document::{
-    Air, AssetKind, Curve, Fog, GroundLayer, Look, MIN_CELL, MIN_NAV_CELL, Mist, NavSize, Parts,
-    Plant, Sky, Sun, Trunk, Value, WorldSettings,
+    Air, AssetKind, Curve, Fog, GroundLayer, Look, MIN_CELL, MIN_NAV_CELL, Mist, Moon, NavSize,
+    Parts, Plant, Sky, Sun, Trunk, Value, WorldSettings,
 };
 use reflect::desc::Kind;
 
@@ -195,6 +195,9 @@ fn sky(f: &mut Fields<'_>, sky: &mut Sky) {
                 high("clouds_high", "From there to their top."),
                 &mut air.clouds_high,
             );
+            let help = "How much of the sky has thin clouds of ice, far above the others: 0.2 are single \
+                        threads, 1 is a veil.";
+            f.number(of("ice", help).range(0.0, 1.0), &mut air.ice);
             let help = "From the sea to the height zero of the level.";
             f.number(
                 of("above", help).unit("m").range(0.0, 50_000.0),
@@ -206,12 +209,42 @@ fn sky(f: &mut Fields<'_>, sky: &mut Sky) {
             );
             let help = "How much of each colour the land around sends back.";
             f.numbers(of("land", help).unit(COLOR).range(0.0, 1.0), &mut air.land);
+            let help = "It shines at night. By itself it is a full one across from the sun.";
+            f.group(of("moon", help), "Moon", &mut air.moon, moon);
         },
     );
     let help = "How much light surfaces pass on to others.";
     f.number(of("bounce", help).range(0.0, 1.0), &mut sky.bounce);
     let help = "How much of what stands around smooth surfaces mirror.";
     f.number(of("mirrors", help).range(0.0, 1.0), &mut sky.mirrors);
+}
+
+fn moon(f: &mut Fields<'_>, moon: &mut Moon) {
+    let help = "Of the month: 0 is a new moon, 7.4 a half one that stands high at sunset, 14.8 a full \
+                one that rises then, and 22.1 a half one that rises at midnight.";
+    f.number(
+        of("day", help).range(0.0, Moon::MONTH.into()),
+        &mut moon.day,
+    );
+    let help = "How strong its light is. There is no moon at 0.";
+    f.number(
+        of("light", help).range(0.0, Moon::MOST_LIGHT.into()),
+        &mut moon.light,
+    );
+    let help = "The way to it, instead of the one that follows from the day and the sun.";
+    f.maybe_numbers(of("from", help), &mut moon.from);
+    f.numbers(
+        of("color", "Of its light.").unit(COLOR).least(0.0),
+        &mut moon.color,
+    );
+    let [least, most] = Moon::SIZES.map(f64::from);
+    let help = "How wide it is in the sky. The real one has 0.53.";
+    f.number(
+        of("size", help).unit("degrees").range(least, most),
+        &mut moon.size,
+    );
+    let help = "It is full wherever it stands.";
+    f.flag(of("full", help), &mut moon.full);
 }
 
 fn look(f: &mut Fields<'_>, look: &mut Look) {
@@ -305,8 +338,15 @@ pub fn layer_kind() -> Kind {
 
 /// What grows on the ground. Its name is the business of the command.
 pub fn plant(f: &mut Fields<'_>, plant: &mut Plant) {
-    let help = "Without one these are blades of grass.";
+    let help = "Without one these are blades of grass. It wears the materials in its own file.";
     f.maybe_file(of("model", help), AssetKind::Model, &mut plant.model);
+    // Things have this word, so one tries it.
+    let mut material = None;
+    let help = "Not for plants, which wear the materials in the file of their model.";
+    f.maybe_text(of("material", help), &mut material);
+    if material.is_some() {
+        f.fail(Plant::NO_MATERIAL);
+    }
     f.maybe_text(
         of("on", "The layer of the ground it grows on."),
         &mut plant.on,

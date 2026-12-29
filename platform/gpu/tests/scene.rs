@@ -39,6 +39,8 @@ mod ground;
 mod hiding;
 #[path = "scene/kept.rs"]
 mod kept;
+#[path = "scene/lakes.rs"]
+mod lakes;
 #[path = "scene/levels.rs"]
 mod levels;
 #[path = "scene/lights.rs"]

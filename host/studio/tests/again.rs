@@ -18,7 +18,8 @@ use reflect::command::{Call, Loose};
 use studio::headless::Headless;
 
 /// Kinds of files that somebody makes in the editor, by their endings, as `file.create` calls them.
-const MADE: [(&str, &str); 10] = [
+/// Saving makes those without a name.
+const MADE: [(&str, &str); 11] = [
     ("bsseq", "cutscene"),
     ("bsmat", "material"),
     ("bsfx", "effect"),
@@ -28,6 +29,7 @@ const MADE: [(&str, &str); 10] = [
     ("bsbank", "sound_bank"),
     ("bsdecal", "decal"),
     ("luau", "script"),
+    ("toml", ""),
     ("bslevel", ""),
 ];
 
@@ -189,8 +191,10 @@ fn made_again(example: &str) {
     let mut script = String::new();
     for path in &contained {
         let kind = kind_of(Path::new(path)).unwrap();
-        let inputs = [("kind", kind.into()), ("path", path.as_str().into())];
-        writeln!(script, "{}", Call::new("file.create", inputs)).unwrap();
+        if !kind.is_empty() {
+            let inputs = [("kind", kind.into()), ("path", path.as_str().into())];
+            writeln!(script, "{}", Call::new("file.create", inputs)).unwrap();
+        }
         let inputs = [
             ("path", path.as_str().into()),
             ("value", contents(&mut original, path)),
@@ -263,6 +267,11 @@ fn made_again(example: &str) {
 #[test]
 fn scripts_make_night_watch_again() {
     made_again("night_watch");
+}
+
+#[test]
+fn scripts_make_the_ferry_again() {
+    made_again("ferry");
 }
 
 #[test]

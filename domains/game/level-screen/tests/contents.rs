@@ -331,3 +331,72 @@ fn what_somebody_does_in_files_is_in_the_script_that_is_recorded() {
     );
     assert_eq!(*again.session().editor.level(), level);
 }
+
+#[test]
+fn the_controls_and_the_network_of_a_game_are_files_like_the_others() {
+    let folder = Folder::new("contents-settings");
+    let mut screen = open(&folder);
+    let path = "levels/input.toml";
+    let about = done(
+        &mut screen,
+        "content.describe",
+        &format!(r#"{{ "path": "{path}" }}"#),
+    );
+    let about = about.get("text").and_then(Loose::text).unwrap();
+    assert!(about.contains("menu_accept = ["), "{about}");
+    let before = read(&mut screen, path, "actions");
+    assert!(before.get("language").is_some(), "{before}");
+    // A new action, other controls for an old one, and mistakes.
+    let change = |to: &str| format!(r#"{{ "path": "{path}", "at": "actions", "to": {to} }}"#);
+    let to = change(r#"{ "whistle": ["q", "pad:north"], "language": [] }"#);
+    done(&mut screen, "content.change", &to);
+    for (wrong, word) in [
+        (r#"{ "jump": ["no_such_key"] }"#, "no_such_key"),
+        (r#"{ "jump": ["a\"]\nrun = [\"b"] }"#, "jump"),
+        (r#"{ "Jump high": ["a"] }"#, "Jump high"),
+        (r#"{ "jump": "space" }"#, "jump"),
+    ] {
+        let why = call(&mut screen, "content.change", &change(wrong)).unwrap_err();
+        assert!(why.to_string().contains(word), "{wrong}: {why}");
+    }
+    assert_eq!(screen.unsaved(), [path]);
+    done(&mut screen, "file.save", "{}");
+    let text = fs::read_to_string(folder.0.join(path)).unwrap();
+    assert!(
+        text.contains("whistle = [\"q\", \"pad:north\"]\n"),
+        "{text}"
+    );
+    assert!(text.contains("language = []\n"), "{text}");
+    let gone = format!(r#"{{ "path": "{path}", "at": "actions.whistle" }}"#);
+    done(&mut screen, "content.remove", &gone);
+    done(
+        &mut screen,
+        "content.remove",
+        &gone.replace("whistle", "language"),
+    );
+    let mut without = before.clone();
+    if let Loose::Map(map) = &mut without {
+        map.remove("language");
+    }
+    assert_eq!(read(&mut screen, path, "actions"), without);
+
+    // This game has no file for the network. Asking does not make one, and saving does.
+    let path = "levels/network.toml";
+    assert_eq!(
+        read(&mut screen, path, "max_players"),
+        json("16"),
+        "as usual"
+    );
+    assert!(!folder.0.join(path).exists());
+    let to = format!(r#"{{ "path": "{path}", "to": {{ "max_players": 4, "distance": 80.5 }} }}"#);
+    done(&mut screen, "content.change", &to);
+    let wrong = format!(r#"{{ "path": "{path}", "to": {{ "snapshots_per_second": 25 }} }}"#);
+    assert!(call(&mut screen, "content.change", &wrong).is_err());
+    done(&mut screen, "file.save", "{}");
+    let project = game_runtime::world::Project::open(&folder.level()).unwrap();
+    assert_eq!(project.network.max_players, 4);
+    assert_eq!(project.network.distance, 80.5);
+    // Only those beside the levels are settings.
+    let far = r#"{ "path": "scripts/input.toml" }"#;
+    assert!(call(&mut screen, "content.read", far).is_err());
+}

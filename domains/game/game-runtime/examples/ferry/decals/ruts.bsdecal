@@ -1,0 +1,18 @@
+{
+  "angle_fade": [
+    40,
+    60
+  ],
+  "color": "ruts.png",
+  "depth": 0.6,
+  "format": "decal",
+  "on": [
+    "world"
+  ],
+  "roughness": 0.95,
+  "size": [
+    2.9,
+    5.2
+  ],
+  "version": 1
+}

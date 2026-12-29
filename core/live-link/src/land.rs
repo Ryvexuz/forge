@@ -368,6 +368,82 @@ impl Land {
             .sum()
     }
 
+    /// What another program has to know to have the same land, if it has `known` already: the tiles
+    /// that differ, or all of them if this is another file or has other layers. `None` if nothing
+    /// differs. See [`Self::from_told`].
+    #[must_use]
+    pub fn tell(&self, known: Option<&Self>) -> Option<Result<Vec<u8>, String>> {
+        let (this, known) = (self.without_roads(), known.map(Self::without_roads));
+        let known = known.filter(|known| {
+            let same_file = match (&this.file, &known.file) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            same_file && (this.tiles, this.layers) == (known.tiles, known.layers)
+        });
+        if known.as_ref() == Some(&this) {
+            return None;
+        }
+        // What `known` has beside its first file was saved since, so the file on the disk has it.
+        // It may have been undone here.
+        let ids: BTreeSet<TileId> = match &known {
+            Some(known) => (this.changed.keys())
+                .chain(known.changed.keys())
+                .copied()
+                .collect(),
+            None => this.all_tiles().collect(),
+        };
+        let mut out = vec![u8::from(known.is_some()), this.layers as u8];
+        out.extend((this.tiles as u32).to_le_bytes());
+        for id in ids {
+            let tile = match this.plain_tile(id) {
+                Ok(tile) => encode(&tile, this.layers),
+                Err(problem) => return Some(Err(problem)),
+            };
+            for number in [id.level, id.column, id.row, tile.len()] {
+                out.extend((number as u32).to_le_bytes());
+            }
+            out.extend(tile);
+        }
+        Some(Ok(out))
+    }
+
+    /// The land that [`Self::tell`] told of. `file` opens the one on the disk, if it is needed.
+    pub fn from_told(
+        told: &[u8],
+        file: impl FnOnce() -> Result<Self, String>,
+    ) -> Result<Self, String> {
+        let wrong = || "that is no land".to_owned();
+        let number = |rest: &mut &[u8]| {
+            let (number, after) = rest.split_first_chunk::<4>()?;
+            *rest = after;
+            Some(u32::from_le_bytes(*number) as usize)
+        };
+        let (&[changes, layers], mut rest) = told.split_first_chunk::<2>().ok_or_else(wrong)?;
+        let layers = usize::from(layers);
+        let tiles = number(&mut rest).ok_or_else(wrong)?;
+        check_size(tiles, layers)?;
+        let mut land = match changes {
+            0 => Self::flat(tiles, layers)?,
+            _ => file()?,
+        };
+        if (land.tiles, land.layers) != (tiles, layers) {
+            return Err("the file of the land is another one".to_owned());
+        }
+        let mut changed = BTreeMap::new();
+        while !rest.is_empty() {
+            let mut next = || number(&mut rest).ok_or_else(wrong);
+            let [level, column, row, bytes] = [next()?, next()?, next()?, next()?];
+            let (tile, after) = rest.split_at_checked(bytes).ok_or_else(wrong)?;
+            rest = after;
+            let id = TileId { level, column, row };
+            let tile = decode(tile, layers).filter(|_| land.holds(id));
+            changed.insert(id, Arc::new(tile.ok_or_else(wrong)?));
+        }
+        land.changed = Arc::new(changed);
+        Ok(land)
+    }
+
     fn all_tiles(&self) -> impl Iterator<Item = TileId> + use<> {
         let tiles = self.tiles;
         (0..levels(tiles)).flat_map(move |level| {
@@ -1425,6 +1501,58 @@ mod tests {
             before.height([256.0, 128.0]).unwrap(),
             f64::from(hill(256, 128))
         );
+    }
+
+    #[test]
+    fn another_program_is_told_what_differs() {
+        let folder = Folder::new("told");
+        let path = folder.file("told.land");
+        let first = Land::build(&path, 3, 3, fill).unwrap();
+        assert!(first.tell(Some(&first)).is_none());
+        let dig = |land: &Land, at: usize, depth: f32| {
+            let mut land = land.clone();
+            let rect = Rect {
+                columns: at..=at + 4,
+                rows: 10..=14,
+            };
+            let mut patch = land.patch(rect).unwrap();
+            patch.heights.iter_mut().for_each(|height| *height -= depth);
+            land.put(&patch).unwrap();
+            land
+        };
+        let same = |a: &Land, b: &Land| {
+            assert_eq!((a.tiles(), a.layers()), (b.tiles(), b.layers()));
+            for id in a.all_tiles() {
+                assert_eq!(a.tile(id).unwrap(), b.tile(id).unwrap(), "{id:?}");
+            }
+        };
+        let again = |told: Vec<u8>| Land::from_told(&told, || Land::open(&path)).unwrap();
+        let second = dig(&first, 20, 1.0);
+        let told = second.tell(Some(&first)).unwrap().unwrap();
+        assert!(told.len() < 100_000, "{}", told.len());
+        same(&again(told.clone()), &second);
+
+        // It is saved, and undone after that: the file has a hole that the land has not.
+        let part = folder.file("part.land");
+        second.save(&part).unwrap();
+        std::fs::rename(&part, &path).unwrap();
+        same(&again(first.tell(Some(&second)).unwrap().unwrap()), &first);
+        let third = dig(&first, 200, 2.0);
+        same(&again(third.tell(Some(&second)).unwrap().unwrap()), &third);
+
+        // Another file, or none, is told as a whole.
+        same(&again(third.tell(None).unwrap().unwrap()), &third);
+
+        for cut in [0, 1, 5, 6, 9, 30, told.len() - 1] {
+            assert_eq!(
+                Land::from_told(&told[..cut], || Land::open(&path)).is_ok(),
+                cut == 6,
+                "{cut}: only the head alone is a land without changes"
+            );
+        }
+        let mut far = told;
+        far[10] = 200;
+        assert!(Land::from_told(&far, || Land::open(&path)).is_err());
     }
 
     #[test]

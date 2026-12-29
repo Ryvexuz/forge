@@ -7,6 +7,7 @@ Run it again after any file of the project has changed, because levels hold size
 """
 
 import math
+import random
 import sys
 
 from levelfile import HERE, Level, nums
@@ -39,7 +40,7 @@ def looks(level, night, evening=False):
                         "sun -0.45 -0.75 0.50 color 0.62 0.74 1 intensity 0.4 shadows", "mist 0.008 height 15",
                         "look natural adapt 0.25 even 0.1 0.15"]
     elif evening:
-        level.world += ["sky-ambient 0.3", "sky-air 3 land 0.12 0.1 0.09", "sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows",
+        level.world += ["sky-ambient 0.3", "sky-air 3 ice 0.25 land 0.12 0.1 0.09", "sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows",
                         "mist 0.006 height 15", "look natural adapt 0.4 even 0.1 0.15"]
     else:
         level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",
@@ -124,6 +125,41 @@ def scenery(level):
         e("Tank", (x, 0, z), 0, "model @models/tank.glb")
     e("Tower", (-4, 0, -34), 0, 'model @models/tower.glb animation "work"')
     e("Tower", (38, 0, 22), 0, 'model @models/tower.glb animation "work"')
+    left_behind(level)
+
+
+# What people leave where they work: the prop, its place, how it is turned, and the box around it where it is in the way.
+PROPS = [
+    # A bench in the corner of the hall.
+    ("workbench", (-12, 0, 11.42), 180, (1.33, 0.83, 0.58)), ("bench_vice", (-12.45, 0.83, 11.36), 180, None), ("hammer", (-11.95, 0.845, 11.25), (90, 70, 0), None),
+    ("oil_can", (-11.55, 0.83, 11.5), 150, None), ("wooden_stool", (-11.1, 0, 10.75), 20, None), ("metal_toolbox", (-12.9, 0, 10.75), 100, None),
+    ("wooden_broom", (-10.75, 0, 11.38), (12, 0, 0), None),
+    # A stove to warm the hands.
+    ("barrel_stove", (12.9, 0, 10.9), 215, (0.59, 0.86, 0.59)), ("wooden_stool", (12.1, 0, 11.2), 70, None), ("can_rusted", (12.35, 0, 10.6), 0, None),
+    ("wooden_bucket", (13.2, 0, 10.1), 30, None),
+    ("wooden_ladder", (12.6, 0, -10.9), 30, (0.8, 1.33, 0.6)), ("sledgehammer", (13.3, 0, -10.9), (17, 90, 0), None), ("pipe_wrench", (12.9, 0.03, -10.0), (90, 40, 0), None),
+    # In the yard, along the high wall.
+    ("wooden_crate", (-26.1, 0, -20.2), 86, (0.41, 0.35, 0.83)), ("wooden_crate", (-26.0, 0.35, -20.3), 97, None), ("wooden_crate", (-26.1, 0, -19.1), 80, (0.41, 0.35, 0.83)),
+    ("wooden_bucket", (-25.4, 0, -21.3), 10, None), ("wooden_broom", (-26.95, 0, -18.1), (-13, 90, 0), None), ("can_rusted", (-25.6, 0, -19.6), 0, None),
+    ("workbench", (26.4, 0, 9.4), 270, (1.33, 0.83, 0.58)), ("metal_toolbox", (26.4, 0.83, 9.1), 265, None), ("pipe_wrench", (26.3, 0.845, 9.75), (90, 200, 0), None),
+    ("wooden_stool", (25.7, 0, 9.9), 0, None), ("oil_can", (26.5, 0, 8.4), 40, None),
+    ("wooden_ladder", (-10.2, 0, -22.4), 8, (0.96, 1.33, 0.5)), ("sledgehammer", (-11.4, 0, -23.1), (-15, 0, 0), None),
+    ("wooden_bucket", (-17.7, 0, 0.9), 110, None), ("wooden_crate", (12.6, 0, 22.5), 4, (0.83, 0.35, 0.41)), ("can_rusted", (13.3, 0, 22.3), 0, None),
+]
+
+
+def left_behind(level):
+    e = level.entity
+    for prop, at, turn, box in PROPS:
+        e(prop.replace("_", " ").capitalize(), at, turn, f"model @props/{prop}.glb", *([solid(*box)] if box else []))
+    # Broken bits at the foot of the walls, where nobody sweeps.
+    dice = random.Random(5)
+    walls = [(x, side * (HALF_Z - 0.3), 180 if side > 0 else 0) for x in (-12, -4, 4, 12) for side in (-1, 1)]
+    walls += [(x, side * (HALF_Z + 0.3), 0 if side > 0 else 180) for x in (-12, -4, 4, 12) for side in (-1, 1)]
+    walls += [(side * (YARD_X - 1.0), z, 90 if side < 0 else -90) for z in (-20, -4, 4, 12) for side in (-1, 1)]
+    walls += [(x, side * (YARD_Z - 1.0), 180 if side > 0 else 0) for x in (-24, -16, -8, 8, 16, 24) for side in (-1, 1)]
+    for x, z, turn in walls:
+        e("Rubble", (x + dice.uniform(-0.8, 0.8) * (turn % 180 == 0), 0, z + dice.uniform(-0.8, 0.8) * (turn % 180 != 0)), turn, "model @models/rubble.glb")
 
 
 # Walls of brick that break: the middle of each and the way that it stands.

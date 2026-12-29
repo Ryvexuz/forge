@@ -1,0 +1,110 @@
+{
+  "format": "mind",
+  "root": {
+    "children": [
+      {
+        "children": [
+          {
+            "do": "go",
+            "near": 0.4,
+            "speed": 1.05,
+            "to": "at_jetty"
+          },
+          {
+            "do": "face",
+            "speed": 160,
+            "to": [
+              0,
+              2,
+              -26
+            ]
+          },
+          {
+            "do": "wait",
+            "seconds": 60
+          }
+        ],
+        "do": "all",
+        "name": "Meet the Ferry",
+        "when": [
+          "ferry_comes"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "face",
+            "speed": 200,
+            "to": "target"
+          },
+          {
+            "do": "task",
+            "task": "advise"
+          },
+          {
+            "do": "wait",
+            "seconds": 4
+          }
+        ],
+        "cooldown": 9,
+        "do": "all",
+        "name": "Give Advice",
+        "when": [
+          "target_seen",
+          "distance target < 3.6"
+        ]
+      },
+      {
+        "children": [
+          {
+            "do": "go",
+            "near": 0.4,
+            "speed": 0.72,
+            "to": "by_board"
+          },
+          {
+            "do": "wait",
+            "seconds": 5,
+            "spread": 2
+          },
+          {
+            "do": "go",
+            "near": 0.4,
+            "speed": 0.72,
+            "to": "at_shore"
+          },
+          {
+            "do": "face",
+            "speed": 120,
+            "to": [
+              0,
+              2,
+              -60
+            ]
+          },
+          {
+            "do": "wait",
+            "seconds": 9,
+            "spread": 3
+          },
+          {
+            "do": "go",
+            "near": 0.4,
+            "speed": 0.72,
+            "to": "at_door"
+          },
+          {
+            "do": "wait",
+            "seconds": 4,
+            "spread": 2
+          }
+        ],
+        "do": "all",
+        "name": "Evening Round"
+      }
+    ],
+    "do": "first",
+    "name": "Keeper"
+  },
+  "version": 1
+}

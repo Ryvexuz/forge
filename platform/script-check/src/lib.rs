@@ -5,12 +5,14 @@
 //! [`Service`] does that on a thread of its own, for editors.
 
 mod docs;
+mod once;
 mod raw;
 mod service;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+pub use once::check_once;
 pub use raw::Token;
 use raw::{Question, Raw, Reader};
 pub use service::{Answer, Ask, Asked, News, Service};

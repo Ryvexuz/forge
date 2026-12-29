@@ -6,7 +6,7 @@ use foundation::mat::DMat4;
 use foundation::vec::DVec3;
 use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{
-    Button, EditError, Keys, MarkOptions, PathMarkKind, Role, Shapes, Viewport,
+    Button, EditError, Keys, MarkOptions, Marks, PathMarkKind, Role, Shapes, Viewport,
 };
 use game_editor::session::{Session, kind_of};
 use reflect::command::Loose;
@@ -38,6 +38,10 @@ const LONGEST: f64 = 0.1;
 pub struct ViewPanel {
     pub grid: bool,
     pub all_colliders: bool,
+    /// Icons of what has no look of its own, and lines around it.
+    pub marks: bool,
+    /// What can be taken hold of with the mouse.
+    pub handles: bool,
     pub navigation: Overlay,
     pub cuts: breaking::Overlay,
     /// Flying, in metres a second.
@@ -46,6 +50,8 @@ pub struct ViewPanel {
     speed_changed: f64,
     /// Buttons that went down in the view and are still held.
     held: Option<PointerButton>,
+    /// Only the camera moves, because a script works on the level.
+    pub locked: bool,
     pub id: Option<Id>,
     /// Pixels the picture should have.
     pub pixels: [u32; 2],
@@ -56,11 +62,14 @@ impl Default for ViewPanel {
         Self {
             grid: true,
             all_colliders: false,
+            marks: true,
+            handles: true,
             navigation: Overlay::default(),
             cuts: breaking::Overlay::default(),
             speed: SPEED,
             speed_changed: f64::NEG_INFINITY,
             held: None,
+            locked: false,
             id: None,
             pixels: [1, 1],
         }
@@ -144,7 +153,7 @@ impl ViewPanel {
         seen.picked = context_menu(&response, commands, &commands::on_objects());
 
         let held = drag::over(ui, &response, |carried| placeable(carried).is_some());
-        let dropped = held.as_ref().filter(|held| held.dropped);
+        let dropped = held.as_ref().filter(|held| held.dropped && !self.locked);
         let pointer = ui.input(|input| input.pointer.latest_pos());
         let over = pointer.filter(|_| response.contains_pointer() || dropped.is_some());
         seen.under = over.and_then(|at| session.surface(viewport, inside(rect, at)));
@@ -227,6 +236,9 @@ impl ViewPanel {
                     let Some(pressed) = button(which) else {
                         continue;
                     };
+                    if self.locked && pressed == Button::Primary && !modifiers.alt {
+                        continue;
+                    }
                     ui.memory_mut(|memory| memory.request_focus(id));
                     self.held = Some(which);
                     let at = inside(rect, pos);
@@ -354,7 +366,10 @@ impl ViewPanel {
             all_colliders: self.all_colliders,
             ..MarkOptions::default()
         };
-        let marks = session.editor.marks(session.shapes(), options);
+        let marks = match self.marks {
+            true => session.editor.marks(session.shapes(), options),
+            false => Marks::default(),
+        };
         for mark in &marks.lines {
             let color = match mark.role {
                 Role::Selection => p.warning,
@@ -387,9 +402,11 @@ impl ViewPanel {
             pen.lines(&lines, Stroke::new(3.0, Color32::from_black_alpha(140)));
             pen.lines(&lines, Stroke::new(1.5, p.warning));
         }
-        self.handles(&pen, session, viewport, p);
-        navigation::end_handle(ui, painter, rect, viewport, &session.editor);
-        pen.path(session, viewport, p);
+        if self.handles {
+            self.handles(&pen, session, viewport, p);
+            navigation::end_handle(ui, painter, rect, viewport, &session.editor);
+            pen.path(session, viewport, p);
+        }
         if let Some(region) = viewport.rectangle() {
             let [least, most] = region.ends().map(|at| outside(rect, at));
             let area = Rect::from_min_max(least, most);

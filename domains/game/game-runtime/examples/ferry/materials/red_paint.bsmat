@@ -1,0 +1,17 @@
+{
+  "format": "material",
+  "of": "metal.bsmat",
+  "values": {
+    "dirt": 0.15,
+    "each_place": 0,
+    "moves": 1,
+    "tint": [
+      0.27,
+      0.05,
+      0.03,
+      1
+    ],
+    "wear": 0.15
+  },
+  "version": 1
+}

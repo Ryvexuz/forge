@@ -618,6 +618,8 @@ fn object(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             parts.tags = tags.map(str::to_owned).collect::<BTreeSet<_>>();
         },
     );
+    // The view still shows it, or nobody could place it.
+    work.toggle(rows, "Hidden at Start", |parts| Some(&mut parts.hidden));
 }
 
 fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, (Quat, [f64; 3])>) {

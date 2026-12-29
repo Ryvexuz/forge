@@ -75,6 +75,13 @@ reflect! {
     pub struct Change {
         #[reflect(unit = "object", help = THESE)]
         ids: Option<Vec<u64>>,
+        name: Option<String>,
+        #[reflect(unit = "m", help = OF_PARENT)]
+        at: Option<[f64; 3]>,
+        #[reflect(unit = "degrees", help = TURN)]
+        turn: Option<[f64; 3]>,
+        #[reflect(help = "Along the axes of the object.")]
+        scale: Option<[f64; 3]>,
         #[reflect(help = "The layer of the world that it belongs to.")]
         layer: Option<Option<String>>,
         #[reflect(help = ALWAYS)]
@@ -334,7 +341,7 @@ pub(super) fn needs_navigation(editor: &mut LevelEditor, parts: &Components) -> 
 }
 
 fn change<D: Desk>(desk: &mut D, new: With<Change, ObjectParts>) -> Result<ManyMade, String> {
-    let ids = meant(&desk.session().editor, new.head.ids)?;
+    let ids = meant(&desk.session().editor, new.head.ids.clone())?;
     let mut wanted = Vec::with_capacity(ids.len());
     for &id in &ids {
         let now = desk.session().editor.components(id);
@@ -354,14 +361,29 @@ fn change<D: Desk>(desk: &mut D, new: With<Change, ObjectParts>) -> Result<ManyM
         }
     });
     done.map_err(shown)?;
-    if new.head.layer.is_some() || new.head.always.is_some() {
+    let head = new.head;
+    if head.at.is_some() || head.turn.is_some() || head.scale.is_some() {
+        let to = Place {
+            ids: Some(ids.clone()),
+            at: head.at,
+            by: None,
+            turn: head.turn,
+            scale: head.scale,
+        };
+        place(desk, to)?;
+    }
+    let editor = &mut desk.session_mut().editor;
+    if head.name.is_some() || head.layer.is_some() || head.always.is_some() {
         let done = editor.edit("Change", |tx| {
             for &id in &ids {
                 let entity = tx.entity(id)?;
-                if let Some(layer) = &new.head.layer {
+                if let Some(name) = &head.name {
+                    entity.name.clone_from(name);
+                }
+                if let Some(layer) = &head.layer {
                     entity.layer.clone_from(layer);
                 }
-                entity.always = new.head.always.unwrap_or(entity.always);
+                entity.always = head.always.unwrap_or(entity.always);
             }
             Ok(())
         });
@@ -556,6 +578,7 @@ fn has(c: &Components, kind: ComponentKind) -> bool {
         ComponentKind::Mind => c.mind.is_some(),
         ComponentKind::Senses => c.senses.is_some(),
         ComponentKind::Script => c.script.is_some(),
+        ComponentKind::Hidden => c.hidden,
         ComponentKind::Tags => !c.tags.is_empty(),
         ComponentKind::Properties => !c.properties.is_empty(),
     }
@@ -651,8 +674,10 @@ pub(super) fn only_there(all: Value) -> Value {
     };
     let nothing = Value::Option(Some(Box::new(Value::Option(None))));
     let empty = Value::Option(Some(Box::new(Value::List(Vec::new()))));
+    // Only `hidden` is a yes or no by itself.
+    let off = Value::Option(Some(Box::new(Value::Bool(false))));
     for value in &mut values {
-        if *value == nothing || *value == empty {
+        if *value == nothing || *value == empty || *value == off {
             *value = Value::Option(None);
         }
     }

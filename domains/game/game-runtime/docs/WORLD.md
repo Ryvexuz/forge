@@ -410,11 +410,11 @@ game runs. Levels do not list them, so players of one game can have different la
 old one in one go. A damaged file, or one from another version, is refused with its path and left as
 it is.
 
-A level with `remember` goes on where it was: what moves, colours on their way to other ones, marks and
+A level with `remember` goes on where it was: what moves, the sun and the sky of `world.daylight`, colours on their way to other ones, marks and
 how far they have faded, animation graphs with the states that they are in and the marks that their clips
 end at, how far a clip has come, blows that somebody has not got over and those who are about to lose
 their balance. States that were fading into each other are over that at once. A saved game does not have
-sounds, particles, tracks, the way grass was trodden, or hair and cloth, which begin at rest.
+sounds, particles, tracks, what `world.picture` changed, the way grass was trodden, or hair and cloth, which begin at rest.
 Waves begin anew with the time of the level.
 
 ## Drawing and sound
@@ -591,7 +591,7 @@ step is 1/60 s.
 | `picture gate.png navigation` | The same with the walking surface drawn over it, its links and the ways of the walkers, as the editor shows them. The name of a navigation size may follow |
 | `show Player` | Prints where an entity is, and its properties. If there are several of that name, all of them |
 | `measure 600` | Plays 600 steps and prints what one costs: the parts of the engine, the hooks of each script, and what the longest steps spent their time on |
-| `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it, without menus |
+| `measure 300 drawn` | Draws a picture after each step, too, and prints what the GPU takes for it and the processor to prepare it, without menus |
 | `measure 100 still` | Draws the same moment again and again, to compare one quality or place with another |
 
 A game that is changed a little takes a little longer or shorter, and then a fixed list of instructions

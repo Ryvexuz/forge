@@ -290,16 +290,23 @@ end
         other => panic!("{other:?}"),
     };
     let mut steps = 0;
+    let facing = |game: &Game| {
+        let turn = game.world().transform(1).unwrap().rotation;
+        let ahead = turn.rotate_vec(Vec3::Z);
+        ahead.x.atan2(ahead.z).to_degrees()
+    };
     while away(&game) > 0.0005 {
+        let before = facing(&game);
         step(&mut game);
+        // It turns all the time, and never back or by a jump.
+        let turned = facing(&game) - before;
+        assert!((-0.01..4.0).contains(&turned), "{turned} from {before}");
         steps += 1;
         assert!(steps < 90, "{:?}", position(&game, "Hero"));
     }
     // It leaves after 30 steps and arrives after 0.6 s, or a step later if a step does not end there.
     assert!((66..=68).contains(&steps), "{steps}");
-    let turn = game.world().transform(1).unwrap().rotation;
-    let ahead = turn.rotate_vec(Vec3::Z);
-    let facing = ahead.x.atan2(ahead.z).to_degrees();
+    let facing = facing(&game);
     assert!((facing - 120.0).abs() < 0.05, "{facing}");
 
     let wrong = "function start() entity:warp(\"door\", vector.zero) end";

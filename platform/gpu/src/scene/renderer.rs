@@ -1,6 +1,6 @@
 //! Device resources and the frame graph.
 use super::bounce::{self, Bounce};
-use super::clouds::{Clouds, Given, Weather};
+use super::clouds::{Above, Clouds, Given, Weather};
 use super::cover::Cover;
 use super::decals::{CELL_WORDS, DECAL_BYTES, DecalPicture, DecalPictureId, Decals};
 use super::decoded::PictureFile;
@@ -79,6 +79,7 @@ type Near<'a> = (
     Option<&'a Mirrors>,
     Option<&'a mist::Cells>,
     Option<&'a bounce::Glances>,
+    Option<&'a Above>,
 );
 
 /// Uniforms, in the order globals.wgsl declares them.
@@ -387,6 +388,8 @@ struct Shown {
     glances: bool,
     /// Cells of the air across the picture, or none.
     columns: u32,
+    /// Whether there are clouds with depth to be seen.
+    clouded: bool,
 }
 
 /// Leads to a last picture at full size where a budget lowered the scale.
@@ -429,6 +432,8 @@ struct Targets {
     /// What smooth surfaces mirror, while they do.
     mirrors: Option<Mirrors>,
     mist: Option<mist::Cells>,
+    /// Clouds with depth as this picture shows them.
+    above: Option<Above>,
     /// What rays find for them, and as `before` with what they mirror of the picture itself.
     glances: Option<bounce::Glances>,
     glancing: wgpu::BindGroup,
@@ -1570,6 +1575,7 @@ impl SceneRenderer {
             mirrored,
             glances: bounces && mirrored && self.quality.outlooks > 0 && self.quality.glances,
             columns,
+            clouded: weather.is_some() && frame.camera.parallel.is_none(),
         };
         if self.targets.as_ref().is_none_or(|t| t.shown != wanted) {
             // Free the previous set first. Two at once would double the peak.
@@ -2360,6 +2366,7 @@ impl SceneRenderer {
             compute_sky(&mut globals, &air, &asked, &suns);
         }
         globals.clouds = self.clouds.numbers();
+        globals.clouds[4][2] = f32::from(u8::from(targets.above.is_some()));
         globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
         globals.air[3] = map_size as f32 / MAP_SIZE as f32;
         globals.sun_dir[3] = f32::from(u8::from(self.quality.depth));
@@ -2773,8 +2780,17 @@ impl SceneRenderer {
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
-        if shades || gathers.is_some() || mirrored || wet || globals.mist[0] > 0.0 {
+        let clouded = targets.shown.clouded;
+        if shades || gathers.is_some() || mirrored || wet || globals.mist[0] > 0.0 || clouded {
             measure(enc, part);
+        }
+        if let Some(above) = &mut targets.above {
+            let given = Given {
+                globals: &self.globals,
+                sky: self.atmosphere.picture(),
+            };
+            self.clouds
+                .look(&ctx, enc, given, above, &view, self.stills, stamps);
         }
         if shades {
             let [rough, smooth] = &targets.occlusion;
@@ -3289,6 +3305,7 @@ impl SceneRenderer {
             mirrored,
             glances,
             columns,
+            clouded,
         } = shown;
         let device = &self.ctx.device;
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -3389,13 +3406,16 @@ impl SceneRenderer {
         let nothing = &self.nothing;
         let mist = (columns > 0).then(|| self.mist.cells(&self.ctx, columns, &distance));
         let glances = glances.then(|| self.bounce.glances(device, half)).flatten();
+        let above = clouded.then(|| Above::new(device, half, &distance));
         let near = (
             nearby.as_ref(),
             mirrors.as_ref(),
             mist.as_ref(),
             glances.as_ref(),
+            above.as_ref(),
         );
-        let sees = (None, mirrors.as_ref(), None, None);
+        let sees = (None, mirrors.as_ref(), None, None, None);
+        let none = (None, None, None, None, None);
         Targets {
             shown,
             turns: adds.then(|| Turns::new(device, inner)),
@@ -3407,13 +3427,14 @@ impl SceneRenderer {
             mask: None,
             layers: [None, None],
             frame: self.frame_groups(&occlusion[1], nothing, near, surrounded),
-            before: self.frame_group(nothing, nothing, (None, None, None, None), 0, surrounded),
+            before: self.frame_group(nothing, nothing, none, 0, surrounded),
             now: 0,
             glancing: self.frame_group(nothing, nothing, sees, 0, surrounded),
             glances,
             nearby,
             mirrors,
             mist,
+            above,
             occlusion_from: bind(
                 device,
                 "occlusion",
@@ -3562,7 +3583,7 @@ impl SceneRenderer {
         &self,
         occlusion: &wgpu::TextureView,
         behind: &wgpu::TextureView,
-        (nearby, mirrors, mist, glances): Near<'_>,
+        (nearby, mirrors, mist, glances, above): Near<'_>,
         now: usize,
         surrounded: bool,
     ) -> wgpu::BindGroup {
@@ -3617,6 +3638,7 @@ impl SceneRenderer {
                 TextureView(names),
                 TextureView(glances.map_or(&self.no_numbers, |all| &all.wishes)),
                 TextureView(glances.map_or(nothing, |all| &all.light)),
+                TextureView(above.map_or(nothing, |above| &above.view)),
             ],
         )
     }
@@ -3650,6 +3672,7 @@ impl SceneRenderer {
             targets.mirrors.as_ref(),
             targets.mist.as_ref(),
             targets.glances.as_ref(),
+            targets.above.as_ref(),
         );
         let groups = self.frame_groups(
             &targets.occlusion[1],
@@ -4313,7 +4336,7 @@ fn weather(frame: &Frame, suns: &Suns) -> Option<Weather> {
     let sky = &frame.environment.sky;
     let (air, clouds) = (sky.air?, sky.clouds?);
     let layer = clouds.layer?;
-    if sky.panorama.is_some() || clouds.cover <= 0.0 {
+    if sky.panorama.is_some() || clouds.cover.max(layer.ice) <= 0.0 {
         return None;
     }
     let middle = air.height + layer.from + 0.5 * layer.high;

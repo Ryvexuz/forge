@@ -435,8 +435,10 @@ impl Looks {
         dye.copied().unwrap_or_default()
     }
 
-    pub fn is_hidden(&self, entity: EntityId) -> bool {
-        self.get(entity).is_some_and(|worn| !worn.is_on(VISIBLE))
+    /// What was said about whether it is seen. Without that it is as the level has it.
+    fn is_visible(&self, entity: EntityId) -> Option<bool> {
+        let seen = self.get(entity)?.0[VISIBLE];
+        seen.map(|seen| seen != 0.0)
     }
 }
 
@@ -546,15 +548,17 @@ impl World {
 
     /// Whether the entity or something that it hangs on is not to be seen.
     pub(super) fn is_hidden(&self, entity: EntityId) -> bool {
-        if self.looks.worn.is_empty() && self.looks.scenes.is_empty() {
+        if self.looks.worn.is_empty() && self.looks.scenes.is_empty() && !self.entities.hides() {
             return false;
         }
         let mut next = Some(entity);
         while let Some(id) = next {
-            if self.looks.is_hidden(id) {
+            let known = self.entities.get(id);
+            let hidden = known.is_some_and(|known| known.components.hidden);
+            if !self.looks.is_visible(id).unwrap_or(!hidden) {
                 return true;
             }
-            next = self.entities.get(id).and_then(Entity::base);
+            next = known.and_then(Entity::base);
         }
         false
     }
@@ -746,8 +750,8 @@ impl LookHost for World {
         let mut changes = Vec::new();
         match look {
             Look::Visible(visible) => {
-                // As the level has it.
-                changes.push((VISIBLE, on(visible).filter(|_| !visible)));
+                // Nothing to say where it is as the level has it.
+                changes.push((VISIBLE, on(visible).filter(|_| visible == parts.hidden)));
             }
             Look::Light(light) => {
                 let kind = parts.light.as_ref().ok_or_else(|| lacks("light"))?.kind;
@@ -809,8 +813,8 @@ impl LookHost for World {
     }
 
     fn is_visible(&self, entity: EntityId) -> Result<bool, String> {
-        self.known(entity)?;
-        Ok(!self.looks.is_hidden(entity))
+        let hidden = self.known(entity)?.components.hidden;
+        Ok(self.looks.is_visible(entity).unwrap_or(!hidden))
     }
 
     fn light(&self, entity: EntityId) -> Result<Option<LightNow>, String> {

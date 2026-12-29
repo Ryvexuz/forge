@@ -121,6 +121,17 @@ macro_rules! impl_quat {
                 (within(rx), ry, within(rz))
             }
 
+            /// Of the two ways to say a turn in angles around X, Y and Z the one with less turning. What stands upright
+            /// and faces backwards is turned around Y alone, where [`Self::to_euler_xyz`] turns it over twice.
+            pub fn to_least_euler_xyz(self) -> ($scalar, $scalar, $scalar) {
+                let half = 2.0 * $pi_half;
+                let one = self.to_euler_xyz();
+                let around = |angle: $scalar| if angle > 0.0 { angle - half } else { angle + half };
+                let other = (around(one.0), half.copysign(one.1) - one.1, around(one.2));
+                let much = |(x, y, z): ($scalar, $scalar, $scalar)| x.abs() + y.abs() + z.abs();
+                if much(other) < much(one) - 1e-6 { other } else { one }
+            }
+
             pub fn from_mat3(m: $mat3) -> Self {
                 let m00 = m.cols[0].x;
                 let m10 = m.cols[0].y;

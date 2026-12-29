@@ -16,7 +16,7 @@ use game_runtime::world::{Cover, Cuts, Game, View};
 use game_script::debug::Go;
 use game_script::{LogLevel, TOOL_FOLDER, is_tool};
 use live_link::level_document::{AssetKind, Components, MAX_AUTHORED_ENTITY_ID, Script};
-use reflect::command::Loose;
+use reflect::command::{Loose, Refusal};
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
@@ -50,14 +50,18 @@ mod messages;
 mod navigation;
 mod outline;
 mod playing;
+mod project;
+mod settings;
 mod stage;
 mod stepping;
 mod texts;
 mod thinking;
 mod view;
 mod wearing;
+pub mod working;
 
 pub use doing::table;
+pub use project::Outside;
 pub use stage::Stage;
 
 pub use beside::Editor;
@@ -120,6 +124,8 @@ pub enum Request {
     /// where to write one, for [`LevelScreen::heights_to`].
     HeightsFrom,
     HeightsTo,
+    /// Ask the person for a folder, and give it to [`LevelScreen::export_to`].
+    ExportTo,
     /// Close the screen. Everything here is saved or given up.
     Close,
     /// End the application. Everything here is saved or given up.
@@ -193,6 +199,7 @@ pub struct LevelScreen {
     inspector: Inspector,
     ground: Ground,
     heights: Option<heights::Work>,
+    exporting: Option<project::Exporting>,
     files: ProjectScreen,
     told_files: files::Told,
     question: Option<Question>,
@@ -233,8 +240,13 @@ pub struct LevelScreen {
     live: bool,
     /// Whether what runs now was asked for by somebody outside of this window.
     guest: bool,
+    told_ground: guests::Told,
+    /// A script that has more to do.
+    working: Option<working::Working>,
     /// How often the level was read again, which gives its steps other numbers.
     readings: u64,
+    /// What commands may read and write outside of the project.
+    pub outside: Outside,
     /// Whether agents and scripts outside of this window may work on the level in it.
     pub shares: bool,
     /// Those that do now.
@@ -243,6 +255,8 @@ pub struct LevelScreen {
 
 /// The panels, with what they show and change.
 struct Panels<'a> {
+    /// A script works on the level, so the person can only look.
+    locked: bool,
     session: &'a mut Session,
     viewport: &'a mut Viewport,
     wearing: &'a Wearing,
@@ -355,6 +369,9 @@ impl DockContent for Panels<'_> {
             self.seen = Some(seen);
             return;
         }
+        if self.locked && panel != MESSAGES {
+            ui.disable();
+        }
         if let Some(path) = beside::path_of(panel) {
             let files = self.files.by_kind();
             let mut level = Level {
@@ -459,6 +476,7 @@ impl LevelScreen {
             inspector: Inspector::default(),
             ground: Ground::default(),
             heights: None,
+            exporting: None,
             files: ProjectScreen::default(),
             told_files: files::Told::default(),
             question: None,
@@ -472,7 +490,10 @@ impl LevelScreen {
             messages: Messages::default(),
             view_only: false,
             guest: false,
+            told_ground: None,
+            working: None,
             readings: 0,
+            outside: Outside::default(),
             shares: true,
             guests: 0,
             arguments: String::new(),
@@ -712,6 +733,12 @@ impl LevelScreen {
         self.next(Next::Leave(request));
     }
 
+    /// Whether icons stand for what has no look of its own, and what is chosen has handles.
+    pub fn show_marks(&mut self, on: bool) {
+        self.view.marks = on;
+        self.view.handles = on;
+    }
+
     /// Bring files and folders from anywhere on the disk into the folder that
     /// shows among the files.
     pub fn bring_in(&mut self, paths: Vec<PathBuf>) {
@@ -723,6 +750,7 @@ impl LevelScreen {
     pub fn show(&mut self, ui: &mut Ui, picture: Option<TextureId>) -> ScreenOutput {
         let ctx = ui.ctx().clone();
         self.ctx = ctx.clone();
+        self.go_on_with_own_script();
         self.watch(&ctx);
         self.texts.update(&ctx, self.beside.words());
         self.choose_cutscene();
@@ -733,9 +761,12 @@ impl LevelScreen {
         let p = Palette::of(ui);
         if !self.view_only {
             picked.extend(self.bars(ui));
+            self.script_bar(ui);
         }
         let active = self.active_file().map(str::to_owned);
+        self.view.locked = self.working.is_some();
         let mut panels = Panels {
+            locked: self.working.is_some(),
             session: &mut self.session,
             wearing: &self.wearing,
             viewport: &mut self.viewport,
@@ -904,6 +935,7 @@ impl LevelScreen {
             self.request = Some(wish);
         }
         self.follow_heights(&ctx);
+        self.follow_export(&ctx);
         if let Some(file) = file {
             self.pick(file, &ctx);
         }
@@ -1007,7 +1039,11 @@ impl LevelScreen {
             self.burning.refresh();
             self.hanging.refresh();
             self.wearing.refresh();
-            if !self.told && self.question.is_none() && self.session.changed_outside() {
+            if !self.told
+                && self.question.is_none()
+                && self.working.is_none()
+                && self.session.changed_outside()
+            {
                 self.told = true;
                 self.question = Some(Question::Changed);
             }
@@ -1115,6 +1151,7 @@ impl LevelScreen {
             ("snap", Some(viewport.snapping)),
             ("flat", Some(viewport.camera.orthographic)),
             ("grid", Some(view.grid)),
+            ("marks", Some(view.marks)),
             ("colliders", Some(view.all_colliders)),
             ("effects", Some(burning.moves)),
             ("navigation", Some(view.navigation.on)),
@@ -1282,6 +1319,7 @@ impl LevelScreen {
         if let Some(path) = file.map(str::to_owned)
             && let Some(file) = self.beside.get_mut(&path)
             && file.takes(id)
+            && self.working.is_none()
         {
             if id == "save" {
                 self.save_file(&path);
@@ -1758,7 +1796,15 @@ impl LevelScreen {
         let inputs = [("path", path.into()), ("arguments", Loose::List(words))];
         let name = path.rsplit('/').next().unwrap_or(path);
         let step = format!("Run {}", name.trim_end_matches(".luau"));
-        match self.act("script.run", inputs, Step::once(&step)) {
+        let owner = working::Owner::Person(path.to_owned());
+        if let Err(problem) = self.start_script(&inputs.into(), &step, owner) {
+            self.tool_is_over(path, Err(problem));
+        }
+    }
+
+    fn tool_is_over(&mut self, path: &str, done: Result<Loose, Refusal>) {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        match done {
             Ok(answer) => {
                 let printed = answer.get("printed").and_then(Loose::list);
                 let returned = answer.get("returned");
