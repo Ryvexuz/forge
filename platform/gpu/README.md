@@ -572,7 +572,7 @@ models with `Placed::still` count as still.
   takes less time to draw all of it. Plants near the eye are drawn in each frame, as one sees them sway. Still
   models are drawn with more detail from close by, so while the eye moves on, a sixteenth of the map is drawn again
   in each frame.
-- While the sun moves the maps follow it in turns, no more than one for a picture as long as a day takes a quarter of an
+- While the sun moves the maps follow it in turns, at 60 pictures a second one at a time if a day takes a quarter of an
   hour or more, and none of them is behind by more than a 32nd of its width, which is how soft edges are. Once it rests
   all of them are exactly where it is. In the ferry level, whose evening takes two minutes, that is 3.3 instead of 8.6
   ms of 58 in the median.
@@ -752,14 +752,15 @@ get rays of their own, for one pixel in four (`src/scene/bounce/glance.rs`):
 3. The pixels in the list send a ray through the triangles of the [bounced light](#light-that-bounces). These have
    what they look like from near as well: pictures of 128 texels a side, smooth edges, and holes where the picture has
    some. If the last picture shows the place, its light comes from there. Otherwise the sun, all lamps and the probes
-   light it, with shadows of the sun and the two lamps that give the most.
+   light it, with shadows of the sun and the two lamps that give the most. Those of the sun come from its two finer
+   shadow maps, and take a second ray only where these do not reach.
 4. The scene pass takes what the four nearest pixels have found that lie as it does.
 
 `tests/scene/glances.rs` has a polished pane with a painted wall and a ball behind the eye. What it shows is 7 % off
 from a picture of the same things on the other side of the pane, and 31 % with outlooks alone. It also draws that with
 [units for rays](#light-that-bounces) and with shaders, which differ by less than 0.1 %.
 
-By day in the Bistro 2.5 % of the picture gets such rays, windows for the most part, which takes 2.3 ms on a Radeon 740M
+By day in the Bistro 2.5 % of the picture gets such rays, windows for the most part, which takes 1.8 ms on a Radeon 740M
 at 1920 × 1080.
 
 - Edges of what a surface with a roughness of 0.1 to 0.3 mirrors are sharper than they should be, as there is one ray.
