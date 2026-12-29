@@ -19,5 +19,5 @@ fn fs_blur(in: Quad) -> @location(0) vec4<f32> {
         }
     }
     sum = sum / total;
-    return vec4<f32>(sum.x, here, sum.y, sum.z);
+    return vec4<f32>(min(sum.x, 1.0), here, sum.y, sum.z);
 }
