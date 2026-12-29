@@ -916,8 +916,13 @@ fn back(rows: &Rows) -> Option<Rows> {
 struct Pipelines {
     trace: wgpu::ComputePipeline,
     keep: wgpu::ComputePipeline,
+}
+
+/// What finds the light on what the picture shows.
+struct Seen {
     nearby: wgpu::ComputePipeline,
     again: wgpu::ComputePipeline,
+    late: wgpu::ComputePipeline,
 }
 
 /// What the frames share. Made when light bounces for the first time.
@@ -930,8 +935,15 @@ struct Works {
     trace_layout: wgpu::BindGroupLayout,
     keep_layout: wgpu::BindGroupLayout,
     near_layout: wgpu::BindGroupLayout,
+    late_layouts: [wgpu::BindGroupLayout; 2],
     pipelines: Option<Pipelines>,
     making: Option<JoinHandle<Pipelines>>,
+    /// For pictures that stand alone, and for those that add up.
+    seen: [Option<Seen>; 2],
+    /// One of them on its way, and which.
+    seeing: Option<(usize, JoinHandle<Seen>)>,
+    /// Which of them this frame needs.
+    adds: bool,
     hunt: wgpu::Buffer,
     top: wgpu::Buffer,
     things: wgpu::Buffer,
@@ -956,6 +968,9 @@ struct Works {
     held: Vec<(usize, u32)>,
 }
 
+/// What the card reads to go through a list with nothing in it: groups, one, one, and for some how many there are.
+const NOBODY: [u32; 4] = [0, 1, 1, 0];
+
 /// What the scene pass reads of the light on what it shows.
 pub(super) struct Nearby {
     /// The light, where it comes from and what of it the sky gives. Then for each channel what arrives of the light of the lamp that leads
@@ -963,6 +978,10 @@ pub(super) struct Nearby {
     /// light itself. There are two of each, and frames take turns.
     pub views: [[wgpu::TextureView; 6]; 2],
     from: [wgpu::BindGroup; 2],
+    /// The pixels that found nothing to keep: how many there are and which, and then how many groups that makes.
+    late: [wgpu::Buffer; 2],
+    /// Both for those that make the list. What goes through it may not bind the second, from which it is started.
+    lists: [wgpu::BindGroup; 2],
     size: [u32; 2],
     numbers: wgpu::Buffer,
     turn: u32,
@@ -1102,13 +1121,12 @@ impl Bounce {
     }
 
     /// Makes what light needs to bounce, and to be seen in smooth surfaces if they are `mirrored`. True when there
-    /// is something new to bind.
+    /// is something new to bind. Where pictures `add` up each looks for less. `waits` for shaders that are not ready.
     pub(super) fn begin(
         &mut self,
         ctx: &Arc<GpuContext>,
         frame: &wgpu::BindGroupLayout,
-        mirrored: bool,
-        units: bool,
+        [mirrored, units, adds, waits]: [bool; 4],
     ) -> bool {
         if self
             .works
@@ -1125,6 +1143,7 @@ impl Bounce {
         let works = self
             .works
             .get_or_insert_with(|| Works::new(ctx, frame, units));
+        works.see(ctx, frame, adds, waits);
         let mirrored = mirrored && outlook::Pictures::fit(ctx);
         if mirrored == self.outlooks.is_whole {
             return is_new;
@@ -1186,7 +1205,8 @@ impl Bounce {
         [distance, open]: [&wgpu::TextureView; 2],
         figures: &wgpu::Buffer,
     ) -> Option<Nearby> {
-        let layout = &self.works.as_ref()?.near_layout;
+        let works = self.works.as_ref()?;
+        let layout = &works.near_layout;
         let kinds = [
             ("light nearby", HDR),
             ("lean nearby", HDR),
@@ -1223,8 +1243,31 @@ impl Bounce {
             all.extend([numbers.as_entire_binding(), shade, old_shade]);
             bind(device, "light nearby", layout, &all)
         });
+        // Half of all pixels, as many as look for something to keep.
+        let pixels = u64::from(size.width.div_ceil(2)) * u64::from(size.height);
+        let pixels = storage(device, "pixels that found nothing", 4 + 4 * pixels);
+        let order = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("order of those"),
+            size: size_of_val(&NOBODY) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let late = [pixels, order];
+        let lists = [0, 1].map(|i: usize| {
+            let bound = [&late[0], &late[1]].map(wgpu::Buffer::as_entire_binding);
+            bind(
+                device,
+                "late pixels",
+                &works.late_layouts[i],
+                &bound[..2 - i],
+            )
+        });
         Some(Nearby {
             from,
+            late,
+            lists,
             size: [size.width, size.height],
             views,
             numbers,
@@ -1267,15 +1310,21 @@ impl Bounce {
     /// Fills that. The distances must be there, and how open places are to the light around if anybody asks.
     pub(super) fn gather(
         &self,
+        ctx: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         frame: &wgpu::BindGroup,
         nearby: &Nearby,
         stamps: Stamps,
     ) {
         let works = self.works.as_ref();
-        let Some(pipelines) = works.and_then(|works| works.pipelines.as_ref()) else {
+        let Some(pipelines) = works.and_then(Works::seen) else {
             return;
         };
+        if !nearby.whole {
+            let [pixels, order] = &nearby.late;
+            ctx.queue.write_buffer(pixels, 0, bytes_of(&NOBODY[0]));
+            ctx.queue.write_buffer(order, 0, bytes_of(&NOBODY));
+        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("bounced light nearby"),
             timestamp_writes: stamps.compute(Part::Bounced),
@@ -1292,7 +1341,11 @@ impl Bounce {
         let across = width.div_ceil(16);
         pass.dispatch_workgroups(across, down, 1);
         pass.set_pipeline(&pipelines.again);
+        pass.set_bind_group(2, &nearby.lists[0], &[]);
         pass.dispatch_workgroups(across, down, 1);
+        pass.set_pipeline(&pipelines.late);
+        pass.set_bind_group(2, &nearby.lists[1], &[]);
+        pass.dispatch_workgroups_indirect(&nearby.late[1], 0);
     }
 }
 
@@ -1347,10 +1400,10 @@ impl Works {
             plain, uniform, flat, plain,
         ];
         let near_layout = layout(device, "light nearby", compute, &near);
+        let late_layouts = [2, 1].map(|n| layout(device, "late pixels", compute, &[write; 2][..n]));
         let making = {
             let (ctx, frame) = (ctx.clone(), frame.clone());
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
-            let near_layout = near_layout.clone();
             let work = move || {
                 let device = &ctx.device;
                 let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
@@ -1361,8 +1414,6 @@ impl Works {
                 Pipelines {
                     trace: self::pipeline(device, &trace, "cs_trace", &[&frame, &trace_layout]),
                     keep: pipeline("keep", "cs_keep", &[&keep_layout]),
-                    nearby: pipeline("nearby", "cs_nearby", &[&frame, &near_layout]),
-                    again: pipeline("nearby", "cs_again", &[&frame, &near_layout]),
                 }
             };
             threads::spawn_beside("bounced light", work).expect("a thread for shaders")
@@ -1380,8 +1431,12 @@ impl Works {
             trace_layout,
             keep_layout,
             near_layout,
+            late_layouts,
             pipelines: None,
             making: Some(making),
+            seen: [None, None],
+            seeing: None,
+            adds: false,
             hunt: uniform_of(ctx, &[0; 4]),
             top: storage(device, "tree of things", 0),
             things: storage(device, "things", 0),
@@ -1429,6 +1484,60 @@ impl Works {
         self.pipelines.is_some()
     }
 
+    /// Makes ready what finds the light on what the picture shows. Until that is there the other kind will do, which shows
+    /// the same in more looks or with some noise.
+    fn see(
+        &mut self,
+        ctx: &Arc<GpuContext>,
+        frame: &wgpu::BindGroupLayout,
+        adds: bool,
+        waits: bool,
+    ) {
+        self.adds = adds;
+        let wanted = usize::from(adds);
+        loop {
+            if let Some((kind, making)) = self
+                .seeing
+                .take_if(|(_, making)| waits || making.is_finished())
+            {
+                // A panic in there is a mistake in a shader, which the device has reported already.
+                self.seen[kind] = making.join().ok();
+                if kind == wanted {
+                    break;
+                }
+            }
+            if self.seen[wanted].is_some() || self.seeing.is_some() {
+                break;
+            }
+            let (ctx, frame) = (ctx.clone(), frame.clone());
+            let (near, late) = (self.near_layout.clone(), self.late_layouts.clone());
+            let work = move || {
+                let module = module(&ctx.device, Sampling::Four, "nearby");
+                let pipeline = |entry, groups: &[&wgpu::BindGroupLayout]| {
+                    let switches = [("adds_up", wanted as f64)];
+                    pipeline_with(&ctx.device, &module, entry, groups, &switches)
+                };
+                Seen {
+                    nearby: pipeline("cs_nearby", &[&frame, &near]),
+                    again: pipeline("cs_again", &[&frame, &near, &late[0]]),
+                    late: pipeline("cs_late", &[&frame, &near, &late[1]]),
+                }
+            };
+            let making = threads::spawn_beside("light nearby", work).expect("a thread for shaders");
+            self.seeing = Some((wanted, making));
+            if !waits {
+                break;
+            }
+        }
+    }
+
+    fn seen(&self) -> Option<&Seen> {
+        let wanted = usize::from(self.adds);
+        self.seen[wanted]
+            .as_ref()
+            .or(self.seen[1 - wanted].as_ref())
+    }
+
     fn prepare(
         &mut self,
         ctx: &GpuContext,
@@ -1437,7 +1546,7 @@ impl Works {
         (views, outlooks): (&[wgpu::TextureView; 4], &outlook::Pictures),
     ) -> Rule {
         self.now = [0; 2];
-        if !self.is_ready(waits) {
+        if !self.is_ready(waits) || self.seen().is_none() {
             return Rule::default();
         }
         let Setting {
@@ -1748,6 +1857,9 @@ impl Drop for Works {
         if let Some(making) = self.making.take() {
             let _ = making.join();
         }
+        if let Some((_, making)) = self.seeing.take() {
+            let _ = making.join();
+        }
     }
 }
 
@@ -1756,6 +1868,16 @@ fn pipeline(
     module: &wgpu::ShaderModule,
     entry: &str,
     groups: &[&wgpu::BindGroupLayout],
+) -> wgpu::ComputePipeline {
+    pipeline_with(device, module, entry, groups, &[])
+}
+
+fn pipeline_with(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    groups: &[&wgpu::BindGroupLayout],
+    switches: &[(&str, f64)],
 ) -> wgpu::ComputePipeline {
     let groups: Vec<_> = groups.iter().copied().map(Some).collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1771,6 +1893,7 @@ fn pipeline(
         // They write what they read of it, and to clear it takes time.
         compilation_options: wgpu::PipelineCompilationOptions {
             zero_initialize_workgroup_memory: false,
+            constants: switches,
             ..Default::default()
         },
         cache: None,

@@ -435,6 +435,10 @@ The yard of the Foundry at night has more than a hundred of them. The 32 that ma
 1920 × 1080 on a Radeon 740M, and 0.7 ms more for their shadow maps. As ordinary lamps in the scene pass they took
 11 ms.
 
+Half of the pixels keep that light for a picture. Those that find nothing to keep go into a list and are found side by
+side afterwards, as a few of them among the others would hold those up. In the Bistro at night all light on what is
+seen takes 7.5 ms that way, and took 9.5.
+
 ## What a surface costs
 
 All lighting of a surface happens in one pixel shader, in `model.wgsl` for models and in `shaded.wgsl` for ground
