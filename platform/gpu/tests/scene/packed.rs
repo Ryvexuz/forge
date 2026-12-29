@@ -25,9 +25,11 @@ impl Folder {
         Self(path)
     }
 
-    /// Has the scene keep its pictures here.
+    /// Has the scene keep its pictures here. Nothing is compressed before `finish`, however long the first
+    /// image takes.
     pub(super) fn hold(&self, scene: &mut SceneCapture) -> Arc<Store> {
         let store = Arc::new(Store::new([self.0.clone()]));
+        store.hold(true);
         let renderer = scene.renderer_mut();
         renderer.compress_pictures(Some(store.clone()));
         store

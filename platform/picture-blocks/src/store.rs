@@ -105,6 +105,8 @@ struct Queue {
     asked: Option<Instant>,
     /// Somebody waits for the end, so there is no point in waiting for a quiet moment.
     hurry: bool,
+    /// Somebody wants to see things as they are first.
+    held: bool,
 }
 
 /// A folder with compressed pictures. It never grows beyond 2 GB: what was not used for the longest
@@ -309,16 +311,22 @@ impl Store {
     }
 
     /// The next job, once it is quiet.
-    fn next(&self) -> Option<Waiting> {
+    fn next(self: &Arc<Self>) -> Option<Waiting> {
         let mut later = lock(&self.later);
         let since = Instant::now();
-        while !later.hurry && !later.waiting.is_empty() && since.elapsed() < PATIENCE {
+        let patient = |later: &Queue| later.held || since.elapsed() < PATIENCE;
+        while !later.hurry && !later.waiting.is_empty() && patient(&later) {
+            // Nobody is left who could let go.
+            later.held &= Arc::strong_count(self) > 1;
             // What is finished must not pile up until there is no room for more.
-            if later.bytes > self.most / 2 && later.waiting.iter().any(|it| it.job.is_done()) {
+            if !later.held
+                && later.bytes > self.most / 2
+                && later.waiting.iter().any(|it| it.job.is_done())
+            {
                 break;
             }
             let quiet = later.asked.map_or(CALM, |at| at.elapsed());
-            let rest = CALM.saturating_sub(quiet);
+            let rest = CALM.saturating_sub(if later.held { Duration::ZERO } else { quiet });
             if rest.is_zero() {
                 break;
             }
@@ -336,7 +344,7 @@ impl Store {
         next
     }
 
-    fn go_through(&self) {
+    fn go_through(self: &Arc<Self>) {
         let mut made = false;
         while let Some(Waiting { job, bytes }) = self.next() {
             match job {
@@ -372,6 +380,13 @@ impl Store {
     #[must_use]
     pub fn is_busy(&self) -> bool {
         lock(&self.later).runs
+    }
+
+    /// Has nothing done in the background until this is called with `false`, or [`Self::finish`]. What
+    /// is asked for waits, as far as there is room.
+    pub fn hold(&self, holds: bool) {
+        lock(&self.later).held = holds;
+        self.changed.notify_all();
     }
 
     /// Has everything in the background done at once, and waits for it.
