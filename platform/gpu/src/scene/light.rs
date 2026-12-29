@@ -482,8 +482,8 @@ pub(super) fn one_cascade(
 }
 
 /// How far behind the sun a map may be, as a share of half its width. The edge of a shadow is as soft as the sun is
-/// wide, and off by no more than a 32nd of that.
-const BEHIND: f32 = 1.0 / 16.0;
+/// wide, and off by no more than a 16th of that.
+const BEHIND: f32 = 1.0 / 8.0;
 
 /// Where the sun was when each map was drawn. While it moves they follow in turns, as to draw all of them again for
 /// each picture takes long and shows nothing.
