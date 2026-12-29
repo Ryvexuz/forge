@@ -2,13 +2,13 @@
 //! gives the renderer, too.
 
 use foundation::mat::DMat4;
-use foundation::transform::{DTransform, Transform};
+use foundation::transform::DTransform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView, finish_at};
 use live_link::level_document::{Finish, Light, WorldSettings};
 use viewport_tools::{Lens, View};
 
-use super::{LevelEditor, narrow, wide};
+use super::{Has, LevelEditor, wide};
 
 /// Metres. Nearer than a player's camera, because editors look at small things
 /// from close up.
@@ -35,18 +35,18 @@ impl LevelEditor {
         let mut models = Vec::new();
         let mut lights = Vec::new();
         let mut zones = Vec::new();
-        for entity in self.objects() {
-            if let Some(zone) = self.finish_zone(entity).filter(|_| !self.is_unseen(entity)) {
-                let at = self.world(entity);
-                let at =
-                    Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into());
-                zones.push((entity, zone, at));
-            }
-            let (model, light) = (self.model(entity), self.light(entity));
-            if (model.is_none() && light.is_none()) || self.is_unseen(entity) {
+        for one in self.roll().with(Has::MODEL | Has::LIGHT | Has::FINISH) {
+            let entity = one.id;
+            let has = |kind| one.has.any(kind);
+            if self.is_unseen(entity) {
                 continue;
             }
-            let at = self.world(entity);
+            if let Some(zone) = has(Has::FINISH).then(|| self.finish_zone(entity)).flatten() {
+                zones.push((entity, zone, one.stands()));
+            }
+            let model = has(Has::MODEL).then(|| self.model(entity)).flatten();
+            let light = has(Has::LIGHT).then(|| self.light(entity)).flatten();
+            let at = one.world;
             let look = self.look(entity);
             if let Some(model) = model {
                 let posed = self.acted(entity).and_then(|acted| acted.pose.as_ref());

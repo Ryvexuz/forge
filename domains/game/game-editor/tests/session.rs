@@ -10,7 +10,7 @@ use foundation::rng::Rng;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::heights::{self, UNREAL};
-use game_editor::level_edit::{Shapes as _, Viewport};
+use game_editor::level_edit::{Has, Shapes as _, Viewport};
 use game_editor::session::Session;
 use game_runtime::world::{GameOptions, Picture, STEP};
 use game_script::GameHost as _;
@@ -848,4 +848,83 @@ fn a_script_brings_the_modules_it_requires() {
     session.play(GameOptions::default()).unwrap();
     session.save(false).unwrap();
     assert!(paths(&session).contains(&"scripts/lib/more.luau".to_owned()));
+}
+
+/// [`Session::surface`] leaves out what the ray goes past, and has to notice everything that moves.
+#[test]
+fn the_place_under_the_mouse_is_that_of_a_search_through_all_objects() {
+    let folder = Folder::new("near");
+    let path = folder.0.join("levels/third.bslevel");
+    let mut session = Session::create(&path, LevelDocument::new("third")).unwrap();
+    let mut rng = Rng::from_seed(5);
+    let mut ids: Vec<u64> = Vec::new();
+    // Towers of stretched, mirrored and turned objects on each other.
+    for i in 0..60 {
+        let model = ["models/key.glb", "models/wall.glb"][i % 2];
+        let id = session.place(model, DVec3::ZERO).unwrap();
+        let above = (i % 4 != 0).then(|| ids[ids.len() - 1]);
+        let mut some =
+            |low: f32, high: f32| Vec3::from_array([(); 3].map(|()| rng.range_f32(low, high)));
+        let (at, axis, scale) = (some(-9.0, 9.0), some(0.1, 1.0), some(-2.0, 2.0));
+        session
+            .editor
+            .edit("stack", |tx| {
+                let entity = tx.entity(id)?;
+                entity.parent = above;
+                entity.transform = Transform::new(
+                    at,
+                    Quat::from_axis_angle(axis.normalize(), at.x),
+                    Vec3::from_array(scale.to_array().map(|v| v + 0.3_f32.copysign(v))),
+                );
+                Ok(())
+            })
+            .unwrap();
+        ids.push(id);
+    }
+    let mut viewport = Viewport::default();
+    viewport.resize([800.0, 600.0]);
+    viewport.camera.stand(Side::Top);
+    viewport.frame(&session.editor, session.shapes());
+    let mut check = |session: &Session, when: &str| {
+        let editor = &session.editor;
+        let roll = editor.roll();
+        assert!(roll.all().iter().map(|one| one.id).eq(editor.objects()));
+        for one in roll.all() {
+            assert_eq!(one.world_matrix(), editor.world_matrix(one.id), "{when}");
+            assert_eq!(one.stands(), editor.stands(one.id), "{when}");
+            assert_eq!(one.parent, editor.parent(one.id));
+            assert_eq!(one.has.any(Has::MODEL), editor.model(one.id).is_some());
+            assert_eq!(one.has.any(Has::LIGHT), editor.light(one.id).is_some());
+        }
+        let mut on_objects = 0;
+        for _ in 0..200 {
+            let cursor = [rng.range_f64(0.0, 800.0), rng.range_f64(0.0, 600.0)];
+            let near = session.surface(&viewport, cursor);
+            let all = viewport.surface(&session.editor, session.shapes(), cursor);
+            assert_eq!(near, all, "{when}, {cursor:?}");
+            on_objects += usize::from(all.is_some_and(|at| at.y.abs() > 1e-6));
+        }
+        assert!(on_objects > 10, "{when}: {on_objects}");
+    };
+    check(&session, "before the models are read");
+    until(&mut session, "the models", |s| {
+        s.loading() == 0 && s.model("wall").is_some() && s.model("key").is_some()
+    });
+    check(&session, "with the models");
+    session.editor.select(ids.iter().copied().step_by(4));
+    assert!(session.editor.begin_drag());
+    for step in 1..4 {
+        session
+            .editor
+            .drag_to(&viewport_tools::Change::Move(DVec3::new(
+                0.0,
+                0.0,
+                f64::from(step),
+            )));
+        check(&session, "in the middle of a drag");
+    }
+    session.editor.finish_drag("Move").unwrap();
+    check(&session, "after a drag");
+    assert!(session.editor.undo());
+    check(&session, "after undo");
 }

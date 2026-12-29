@@ -175,8 +175,9 @@ impl Asset {
         Ok(())
     }
 
-    /// Measures and hashes a file of the project, for an editor that adds it to the table.
-    pub fn from_file(root: &Path, kind: AssetKind, path: &str) -> Result<Self, LevelError> {
+    /// A file of the project that nobody has read yet, without its hash. Refuses what a level cannot
+    /// have.
+    fn unread(root: &Path, kind: AssetKind, path: &str) -> Result<(Self, File), LevelError> {
         let mut asset = Self {
             kind,
             path: path.to_owned(),
@@ -184,9 +185,16 @@ impl Asset {
             bytes: 0,
         };
         asset.check().map_err(refuse)?;
-        let (mut file, len) = open(root, path)?;
+        let (file, len) = open(root, path)?;
         asset.bytes = len;
         asset.check().map_err(refuse)?;
+        Ok((asset, file))
+    }
+
+    /// Measures and hashes a file of the project, for an editor that adds it to the table.
+    pub fn from_file(root: &Path, kind: AssetKind, path: &str) -> Result<Self, LevelError> {
+        let (mut asset, mut file) = Self::unread(root, kind, path)?;
+        let len = asset.bytes;
         let (read, sha256) = sha256_reader(&mut (&mut file).take(len + 1))
             .map_err(|e| LevelError::Io(format!("{path}: {e}")))?;
         if read != len {
@@ -194,6 +202,20 @@ impl Asset {
         }
         asset.sha256 = sha256;
         Ok(asset)
+    }
+
+    /// What is in a file of the project now, for an editor that looks for what it names. Whoever puts
+    /// it into the table needs [`Self::from_file`].
+    pub fn contents(root: &Path, kind: AssetKind, path: &str) -> Result<Vec<u8>, LevelError> {
+        let (Self { bytes: len, .. }, file) = Self::unread(root, kind, path)?;
+        let mut data = Vec::with_capacity(len as usize);
+        file.take(len + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| LevelError::Io(format!("{path}: {e}")))?;
+        if data.len() as u64 != len {
+            return Err(refuse(format!("`{path}` changed while it was being read")));
+        }
+        Ok(data)
     }
 
     /// The same as [`Self::read`] for somebody who may need the file again later: where it is, and what

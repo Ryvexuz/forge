@@ -9,7 +9,7 @@ use foundation::bvh::DBvh;
 use foundation::intersect::{DRay, DTriangle, dray_aabb};
 use foundation::vec::{DVec3, Vec3};
 
-use super::{LevelEditor, Shapes};
+use super::{Has, LevelEditor, Shapes, State};
 
 /// The triangles of one model, ready to be clicked. Making one takes a moment
 /// for a large model, so do it away from the window's thread.
@@ -79,6 +79,72 @@ pub(super) fn without_cracks(ray: DRay, hit: impl Fn(DRay) -> Option<f64>) -> Op
 /// clicked as they stand at rest.
 #[derive(Clone, Default)]
 pub struct ModelShapes(pub BTreeMap<String, Arc<ModelShape>>);
+
+/// Boxes around everything that a ray can hit, in the level's space.
+#[derive(Default)]
+pub(crate) struct Reach {
+    /// The level that they are of.
+    of: Option<State>,
+    boxes: Vec<(u64, DAabb3)>,
+}
+
+impl Reach {
+    /// Goes through the whole level if anything in it is another way now.
+    pub(crate) fn update(&mut self, editor: &LevelEditor, shapes: &ModelShapes) {
+        if self.of.replace(editor.state()) == Some(editor.state()) {
+            return;
+        }
+        let roll = editor.roll();
+        let boxes = roll.with(Has::MODEL).filter_map(|one| {
+            let bounds = shapes.bounds(editor, one.id)?;
+            Some((one.id, bounds.transform(one.world_matrix())))
+        });
+        self.boxes = boxes.collect();
+    }
+}
+
+/// The shapes of a level's models, with a guess of what a ray hits.
+pub(crate) struct Near<'a> {
+    pub shapes: &'a ModelShapes,
+    pub reach: &'a Reach,
+}
+
+impl Shapes for Near<'_> {
+    fn bounds(&self, editor: &LevelEditor, id: u64) -> Option<DAabb3> {
+        self.shapes.bounds(editor, id)
+    }
+
+    fn along(&self, _: &LevelEditor, ray: DRay) -> Vec<u64> {
+        let near = |bounds: DAabb3| {
+            // The exact test is in the space of the object. What the two round in another way is far
+            // less than this.
+            let far = (ray.origin - bounds.center()).length() + bounds.size().length();
+            let wider = bounds.expand(far * 1e-6);
+            !wider.is_finite() || dray_aabb(ray, wider, f64::INFINITY).is_some()
+        };
+        let boxes = self.reach.boxes.iter();
+        boxes
+            .filter(|(_, bounds)| near(*bounds))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn model_bounds(&self, asset: &str) -> Option<DAabb3> {
+        self.shapes.model_bounds(asset)
+    }
+
+    fn limbs(&self, asset: &str) -> &[Limb] {
+        self.shapes.limbs(asset)
+    }
+
+    fn model_hit(&self, asset: &str, ray: DRay) -> Option<f64> {
+        self.shapes.model_hit(asset, ray)
+    }
+
+    fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
+        self.shapes.hit(editor, id, ray)
+    }
+}
 
 /// What a model shows as while it is loading or if its file is unusable: a
 /// box of one metre, so that it can still be found, moved and removed.
