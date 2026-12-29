@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -682,7 +683,7 @@ impl Entity {
             transform: Transform::IDENTITY,
             always: false,
             layer: None,
-            content: Content::Own(Box::new(components)),
+            content: Content::Own(Arc::new(components)),
         }
     }
 
@@ -696,7 +697,8 @@ impl Entity {
 /// An entity either carries its own components or is a placed copy of a prefab.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
-    Own(Box<Components>),
+    /// The entities of a running game share them.
+    Own(Arc<Components>),
     Instance(PrefabInstance),
 }
 
@@ -712,7 +714,8 @@ pub struct PrefabNode {
     pub name: String,
     pub parent: Option<u32>,
     pub transform: Transform,
-    pub components: Components,
+    /// Shared with the copies that change nothing about them.
+    pub components: Arc<Components>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

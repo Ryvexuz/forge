@@ -911,7 +911,7 @@ impl LevelDocument {
                 continue;
             }
             let mut transform = node.transform;
-            let mut components = node.components.clone();
+            let mut components = (*node.components).clone();
             if let Some(change) = change {
                 change.apply(&mut transform, &mut components);
             }

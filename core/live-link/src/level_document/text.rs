@@ -1,8 +1,9 @@
 //! The text form: one fact per line, blocks and names in a fixed order, shortest exact numbers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use foundation::json::{parse_json, write_escaped_str};
 use foundation::quat::Quat;
@@ -924,6 +925,10 @@ struct Reader {
     block: Block,
     /// Lines of the current block that may appear only once.
     seen: BTreeSet<String>,
+    /// The lines of the current entity that say what it is made of.
+    said: String,
+    /// What entities are made of, by those lines. Many are the same, and share it.
+    alike: HashMap<String, Arc<Components>>,
     named: bool,
     has_world: bool,
 }
@@ -1403,7 +1408,8 @@ pub(super) fn asset_line(line: &mut Line<'_>) -> Read<(String, Asset)> {
 }
 
 impl Reader {
-    fn line(&mut self, mut line: Line<'_>) -> Read<()> {
+    fn line(&mut self, number: usize, raw: &str) -> Read<()> {
+        let mut line = Line::new(number, raw)?;
         if line.tokens.peek().is_none() {
             return Ok(());
         }
@@ -1444,19 +1450,27 @@ impl Reader {
                     true
                 }
                 "param" => {
-                    param(&mut line, &mut node.components.script)?;
+                    let components = Arc::make_mut(&mut node.components);
+                    param(&mut line, &mut components.script)?;
                     true
                 }
                 "role" => {
-                    role(&mut line, &mut node.components.sequence)?;
+                    let components = Arc::make_mut(&mut node.components);
+                    role(&mut line, &mut components.sequence)?;
                     true
                 }
                 _ => {
                     placement(key, &mut line, &mut node.transform)?
-                        || component(key, &mut line, &mut node.components)?
+                        || component(key, &mut line, Arc::make_mut(&mut node.components))?
                 }
             },
-            Block::Entity(_, entity) => entity_line(key, &mut line, entity, &mut self.seen)?,
+            Block::Entity(_, entity) => {
+                if !of_its_own(key) {
+                    self.said.push_str(raw);
+                    self.said.push('\n');
+                }
+                entity_line(key, &mut line, entity, &mut self.seen)?
+            }
         };
         if !known {
             return Err(line.error(format!("`{}` is not known here", key.escape_debug())));
@@ -1510,7 +1524,7 @@ impl Reader {
                     name: line.text("the node name")?,
                     parent: None,
                     transform: Transform::IDENTITY,
-                    components: Components::default(),
+                    components: Arc::default(),
                 };
                 Block::Node(prefab, id, Box::new(node))
             }
@@ -1578,7 +1592,12 @@ impl Reader {
                     return twice(format!("prefab node {id}"));
                 }
             }
-            Block::Entity(id, entity) => {
+            Block::Entity(id, mut entity) => {
+                let said = std::mem::take(&mut self.said);
+                if let Content::Own(components) = &mut entity.content {
+                    let alike = self.alike.entry(said);
+                    *components = alike.or_insert_with(|| components.clone()).clone();
+                }
                 if self.doc.entities.insert(id, *entity).is_some() {
                     return twice(format!("entity {id}"));
                 }
@@ -1962,6 +1981,14 @@ fn ground_line(
     Ok(true)
 }
 
+/// Whether a line of an entity is about itself and not about what it is made of.
+fn of_its_own(key: &str) -> bool {
+    matches!(
+        once_key(key),
+        "parent" | "always" | "layer" | "position" | "scale" | "rotation"
+    )
+}
+
 fn entity_line(
     key: &str,
     line: &mut Line<'_>,
@@ -1984,7 +2011,7 @@ fn entity_line(
             return Ok(true);
         }
         "copy-of" => {
-            if entity.content != Content::Own(Box::default()) {
+            if entity.content != Content::Own(Arc::default()) {
                 return Err(line.error("`copy-of` must come before every component"));
             }
             entity.content = Content::Instance(PrefabInstance {
@@ -2000,14 +2027,14 @@ fn entity_line(
     }
     match &mut entity.content {
         Content::Own(components) if key == "param" => {
-            param(line, &mut components.script)?;
+            param(line, &mut Arc::make_mut(components).script)?;
             Ok(true)
         }
         Content::Own(components) if key == "role" => {
-            role(line, &mut components.sequence)?;
+            role(line, &mut Arc::make_mut(components).sequence)?;
             Ok(true)
         }
-        Content::Own(components) => component(key, line, components),
+        Content::Own(components) => component(key, line, Arc::make_mut(components)),
         Content::Instance(instance) if key == "override" => {
             let node: u32 = line.parse("a node id")?;
             let inner = line.word("what to override")?;
@@ -2121,11 +2148,13 @@ impl LevelDocument {
             doc: Self::new("untitled"),
             block: Block::None,
             seen: BTreeSet::new(),
+            said: String::new(),
+            alike: HashMap::new(),
             named: false,
             has_world: false,
         };
         for (index, raw) in lines.enumerate() {
-            reader.line(Line::new(index + 2, raw)?)?;
+            reader.line(index + 2, raw)?;
         }
         reader.close_block()?;
         if !reader.named {

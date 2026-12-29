@@ -224,7 +224,7 @@ fn whatever_a_level_has_can_be_read_and_written_again() {
             .prefabs
             .values()
             .flat_map(|prefab| prefab.nodes.values());
-        for before in own.chain(inside.map(|node| &node.components)) {
+        for before in own.chain(inside.map(|node| &*node.components)) {
             let change =
                 fields::compare(&Components::default(), before, &Paths(&level), parts::parts);
             let change = through_a_script(&parts::kind(), change);

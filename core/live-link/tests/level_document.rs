@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use foundation::quat::Quat;
 use foundation::rng::Rng;
@@ -396,6 +397,7 @@ fn prefabs_unfold_with_overrides_for_one_copy_only() {
         let Content::Own(c) = &mut doc.entities.get_mut(&9).unwrap().content else {
             unreachable!()
         };
+        let c = std::sync::Arc::make_mut(c);
         c.properties.insert("opens".into(), Value::Entity(id));
     };
     rock(&mut doc, plain_child);
@@ -1420,7 +1422,7 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             name: "Root".into(),
             parent: None,
             transform: Transform::IDENTITY,
-            components: original.clone(),
+            components: original.clone().into(),
         };
         let prefab = Prefab {
             nodes: [(1, root)].into(),
@@ -1436,6 +1438,45 @@ fn a_copy_of_a_prefab_can_have_every_kind_of_part_or_lose_it() {
             ..Entity::new("Copy", Components::default())
         };
         level.entities.insert(1, copy);
-        assert_eq!(level.resolve().unwrap()[0].components, wanted);
+        assert_eq!(*level.resolve().unwrap()[0].components, wanted);
     }
+}
+
+#[test]
+fn what_is_the_same_is_there_once() {
+    let text = "BSLEVEL 2\nlevel \"Street\"\nworld\n\
+        prefab pair\n\
+        node 1 \"Foot\"\n  light point 4 intensity 2\n\
+        node 2 \"Head\"\n  parent 1\n  property foot entity 1\n\
+        entity 1 \"A\"\n  position 1 0 0\n  tags old\n\
+        entity 2 \"B\"\n  position 2 0 0\n  tags old\n\
+        entity 3 \"C\"\n  tags new\n\
+        entity 4 \"D\"\n  copy-of pair\n\
+        entity 5 \"E\"\n  copy-of pair\n  override 1 tags lit\n";
+    let mut level = LevelDocument::from_text(text).unwrap();
+    let parts = |level: &LevelDocument, id| {
+        let all = level.resolve().unwrap();
+        let found = all.into_iter().find(|entity| entity.id == id);
+        found.unwrap().components
+    };
+    let [a, b, c] = [1, 2, 3].map(|id| parts(&level, id));
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_ne!(a, c);
+    let foot = &level.prefabs["pair"].nodes[&1].components;
+    assert!(Arc::ptr_eq(foot, &parts(&level, 4)));
+    // One that is changed, or that names something of its own copy, is another one.
+    assert!(!Arc::ptr_eq(foot, &parts(&level, 5)));
+    let target = |copy| {
+        let head = parts(&level, prefab_child_id(copy, 2));
+        head.properties["foot"].clone()
+    };
+    assert_eq!(target(4), Value::Entity(4));
+    assert_eq!(target(5), Value::Entity(5));
+    // Changing one leaves the other as it is.
+    let Content::Own(own) = &mut level.entities.get_mut(&1).unwrap().content else {
+        unreachable!()
+    };
+    Arc::make_mut(own).tags.clear();
+    assert!(parts(&level, 1).tags.is_empty());
+    assert_eq!(parts(&level, 2), b);
 }

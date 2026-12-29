@@ -315,6 +315,7 @@ impl Tx<'_> {
     fn values_mut(entity: &mut Entity) -> Vec<&mut BTreeMap<String, Value>> {
         match &mut entity.content {
             Content::Own(components) => {
+                let components = Arc::make_mut(components);
                 let mut maps = vec![&mut components.properties];
                 maps.extend(components.script.as_mut().map(|script| &mut script.params));
                 maps

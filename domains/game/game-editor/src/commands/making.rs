@@ -401,7 +401,7 @@ impl Work<'_> {
                 continue;
             }
             let nodes = prefab.nodes.iter().map(|(&node, part)| {
-                let pair = (&Components::default(), &part.components);
+                let pair = (&Components::default(), &*part.components);
                 let mut inputs = different(pair, after, kind, parts::parts);
                 placed(part.transform, &mut inputs);
                 inputs.insert("node".into(), id_of(node.into()));

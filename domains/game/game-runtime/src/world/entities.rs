@@ -119,7 +119,8 @@ pub struct Entity {
     roll: Option<(Vec3, [f32; 2])>,
     /// Whether [`Seen::still`] has its place.
     rests: bool,
-    pub components: Components,
+    /// Shared with the level until they change.
+    pub components: Arc<Components>,
     pub properties: BTreeMap<String, ScriptValue>,
 }
 
@@ -345,7 +346,10 @@ impl Entities {
         let Some(entity) = self.all.get_mut(id) else {
             return;
         };
-        let tags = &mut entity.components.tags;
+        if on == entity.components.tags.contains(tag) {
+            return;
+        }
+        let tags = &mut Arc::make_mut(&mut entity.components).tags;
         if on {
             tags.insert(tag.to_owned());
             self.tags.entry(tag.to_owned()).or_default().insert(id);
@@ -519,7 +523,7 @@ impl Entities {
             slide: [Slide::NONE; 2],
             roll: None,
             rests: false,
-            components: Components::default(),
+            components: Arc::default(),
             properties: BTreeMap::new(),
         })
     }
@@ -1026,7 +1030,7 @@ mod tests {
             name: format!("e{id}"),
             parent,
             transform: Transform::new(Vec3::from_array(position), Quat::IDENTITY, Vec3::ONE),
-            components,
+            components: Arc::new(components),
             prefab: None,
         }
     }
@@ -1107,7 +1111,8 @@ mod tests {
         let mut all = Entities::default();
         let shown = |id, parent, x| {
             let mut entity = entity(id, parent, [x, 0.0, 0.0]);
-            entity.components.model = Some(live_link::level_document::Model::new("box"));
+            Arc::make_mut(&mut entity.components).model =
+                Some(live_link::level_document::Model::new("box"));
             entity
         };
         all.add(vec![shown(1, None, 1.0), shown(2, Some(1), 1.0)]);

@@ -114,7 +114,7 @@ pub(super) fn add(
                 name,
                 parent: path,
                 transform,
-                components: *components,
+                components,
             };
             nodes.insert(first, node);
         }

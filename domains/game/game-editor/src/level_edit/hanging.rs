@@ -23,7 +23,7 @@ struct Base {
 /// Lets go of the joint that an entity hangs on.
 pub(super) fn let_go(entity: &mut Entity) {
     match &mut entity.content {
-        Content::Own(components) => components.parent_joint = None,
+        Content::Own(components) => Arc::make_mut(components).parent_joint = None,
         Content::Instance(instance) => {
             for change in instance.overrides.values_mut() {
                 change.set.parent_joint = None;

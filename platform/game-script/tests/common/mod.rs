@@ -74,6 +74,7 @@ impl Builder {
         let live_link::level_document::Content::Own(components) = &mut entity.content else {
             panic!("entity {id} is a prefab");
         };
+        let components = std::sync::Arc::make_mut(components);
         let script = components.script.as_mut().unwrap();
         script.params.insert(key.to_owned(), value);
         self
@@ -86,7 +87,7 @@ impl Builder {
                 name: format!("{name} {id}"),
                 parent: (id > 1).then_some(1),
                 transform: foundation::transform::Transform::IDENTITY,
-                components,
+                components: components.into(),
             };
             (id, node)
         });

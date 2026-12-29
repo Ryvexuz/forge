@@ -1,6 +1,7 @@
 //! Version 1 levels as version 2 documents.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -77,7 +78,7 @@ impl LevelDocument {
                     ),
                     always: false,
                     layer: None,
-                    content: Content::Own(Box::new(components)),
+                    content: Content::Own(Arc::new(components)),
                 },
             );
         }

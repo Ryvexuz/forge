@@ -140,7 +140,7 @@ fn prefab_copies_show_their_own_models() {
         name: "part".to_owned(),
         parent,
         transform: Transform::IDENTITY,
-        components: model(asset),
+        components: model(asset).into(),
     };
     level.prefabs.insert(
         "door".to_owned(),

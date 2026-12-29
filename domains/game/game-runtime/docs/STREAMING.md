@@ -288,9 +288,9 @@ quarter with triangles to collide with. Somebody crosses them at 50 m/s. `parts 
 | | 10 by 10 km, in parts | 3.2 by 3.2 km, in parts | 10 by 10 km, as a whole |
 |---|---|---|---|
 | Entities in the world, most | 922 | 9,278 | 99,903 |
-| Memory, most | 199 MiB | 218 MiB | 850 MiB |
-| From opening to the first step | 0.64 s | 0.57 s | 9.5 s |
-| All around the start is there | 0.7 s | 1.4 to 2.7 s | 9.5 s |
+| Memory, most | 112 MiB | 143 MiB | 596 MiB |
+| From opening to the first step | 0.72 s | 1.0 s | 2.5 s |
+| All around the start is there | 0.8 s | 1.5 s | 2.5 s |
 | Frame without drawing, median | 0.09 ms | 1.1 ms | 5.4 ms |
 | 99 % of the frames | 4.3 ms | 6.9 ms | 15.7 ms |
 | Longest frame | 6.5 ms | 13.3 ms | 20.5 ms |
@@ -299,8 +299,13 @@ quarter with triangles to collide with. Somebody crosses them at 50 m/s. `parts 
 
 The first two columns are without waiting between frames, which leaves less time for reading than a
 game that is played. With real time the longest frame of the dense world was 9.2 ms. Hills of 1,025 by
-1,025 points cost 16 MiB and no time worth mentioning. Of the memory, about 100 MiB are the level file
-itself: 1 KiB for each entity.
+1,025 points cost 16 MiB and no time worth mentioning. Memory and start were measured again on
+29 December, on a machine that was busier than before.
+
+What an entity is made of takes 1.6 KiB. It is there once for all entities whose lines in the file are
+the same, for the copies of a prefab that change nothing about it, and for the level and the running
+game. An entity gets its own when a script changes its tags. Before, everybody had their own, and the
+world as a whole took 1,042 MiB instead of 568 after loading, in parts 238 instead of 80.
 
 With pictures of 1280 by 720 on the Radeon 740M in the processor:
 

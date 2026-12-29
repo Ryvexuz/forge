@@ -3,6 +3,7 @@
 //! that copy changes.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use foundation::transform::Transform;
 use live_link::level_document::{
@@ -66,7 +67,7 @@ impl LevelEditor {
         let mut ids = |node| prefab_child_id(copy, node);
         let all = (self.level).instantiate(instance, copy, &mut ids, Transform::IDENTITY);
         let part: ResolvedEntity = all.ok()?.into_iter().find(|part| part.id == id)?;
-        Some(part.components)
+        Some(Arc::unwrap_or_clone(part.components))
     }
 
     /// Change the parts of several objects as one step. Steps with the same
@@ -110,7 +111,7 @@ impl LevelEditor {
                             instance.overrides.remove(&node);
                         }
                     }
-                    (Content::Own(components), _) => **components = wanted,
+                    (Content::Own(components), _) => *components = Arc::new(wanted),
                     _ => return refused(format!("object {id} cannot be changed")),
                 }
             }

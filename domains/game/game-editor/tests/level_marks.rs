@@ -99,7 +99,7 @@ fn collision_shapes_are_drawn_where_the_game_has_them() {
                 if let live_link::level_document::Content::Own(parts) = &mut entity.content {
                     let mut collider = Collider::new(shape.clone(), body);
                     collider.offset = [0.2, 0.5, -0.3];
-                    parts.collider = Some(collider);
+                    std::sync::Arc::make_mut(parts).collider = Some(collider);
                 }
                 id += 1;
                 level.entities.insert(id, entity);

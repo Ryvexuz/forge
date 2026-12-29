@@ -117,7 +117,7 @@ fn any_change_to_any_object_gives_exactly_what_was_asked() {
             // The game sees the same.
             let all = editor.level().resolve().unwrap();
             let seen = all.iter().find(|entity| entity.id == id).unwrap();
-            assert_eq!(seen.components, wanted);
+            assert_eq!(*seen.components, wanted);
             if *editor.level() != before {
                 assert_ne!(editor.revision(), revision);
                 let after = editor.level().clone();

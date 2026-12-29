@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use foundation::aabb::DAabb3;
 use foundation::transform::{DTransform, Transform};
@@ -26,7 +27,7 @@ const RADIUS: f64 = 0.0875;
 /// Every joint that can point at entities of the level.
 pub(super) fn joints_mut(entity: &mut Entity) -> Vec<&mut Option<Joint>> {
     match &mut entity.content {
-        Content::Own(components) => vec![&mut components.joint],
+        Content::Own(components) => vec![&mut Arc::make_mut(components).joint],
         Content::Instance(instance) => (instance.overrides.values_mut())
             .map(|change| &mut change.set.joint)
             .collect(),
@@ -36,7 +37,7 @@ pub(super) fn joints_mut(entity: &mut Entity) -> Vec<&mut Option<Joint>> {
 /// Every ride along the path of another entity of the level.
 pub(super) fn rides_mut(entity: &mut Entity) -> Vec<&mut Option<Rides>> {
     match &mut entity.content {
-        Content::Own(components) => vec![&mut components.rides],
+        Content::Own(components) => vec![&mut Arc::make_mut(components).rides],
         Content::Instance(instance) => (instance.overrides.values_mut())
             .map(|change| &mut change.set.rides)
             .collect(),
@@ -58,7 +59,7 @@ pub(super) fn detach_ride(rides: &mut Option<Rides>, nodes: &BTreeMap<u64, u32>)
 /// Every cutscene whose roles can point at entities of the level.
 pub(super) fn sequences_mut(entity: &mut Entity) -> Vec<&mut Sequence> {
     match &mut entity.content {
-        Content::Own(components) => components.sequence.iter_mut().collect(),
+        Content::Own(components) => (Arc::make_mut(components).sequence.iter_mut()).collect(),
         Content::Instance(instance) => (instance.overrides.values_mut())
             .filter_map(|change| change.set.sequence.as_mut())
             .collect(),
@@ -211,6 +212,7 @@ impl LevelEditor {
                 let Content::Own(parts) = &mut entity.content else {
                     continue;
                 };
+                let parts = Arc::make_mut(parts);
                 parts.vehicle.get_or_insert_default();
                 make_fall(parts, CAR, shapes);
                 let place = parts.collider.as_ref().and_then(|collider| {
@@ -229,7 +231,7 @@ impl LevelEditor {
                     for (entity, along) in new_wheels(id, place, scale) {
                         let id = tx.new_id()?;
                         let mut entity = entity;
-                        entity.content = Content::Own(Box::new(rolls(along, None)));
+                        entity.content = Content::Own(Arc::new(rolls(along, None)));
                         tx.put_entity(id, Some(entity));
                     }
                     continue;
@@ -238,6 +240,7 @@ impl LevelEditor {
                 let middle = found.iter().map(|(_, along, _)| along).sum::<f64>() / count;
                 for (wheel, along, radius) in found {
                     if let Content::Own(parts) = &mut tx.entity(wheel)?.content {
+                        let parts = Arc::make_mut(parts);
                         let radius = Some(radius).filter(|radius| *radius > 0.0);
                         parts.wheel = rolls(along - middle, radius).wheel;
                         // It finds the ground by itself.

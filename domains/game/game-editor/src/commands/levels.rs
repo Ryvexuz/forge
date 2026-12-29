@@ -1,6 +1,7 @@
 //! Commands for the level as a whole: its world, its files and prefabs, its steps, and saving it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
@@ -489,7 +490,7 @@ fn read_prefab<D: Desk>(desk: &mut D, what: Named) -> Result<Nodes, String> {
         };
         With::new(
             head,
-            only_there(read(&part.components, &files, parts::parts)),
+            only_there(read(&*part.components, &files, parts::parts)),
         )
     });
     let objects = objects.collect();
@@ -515,7 +516,7 @@ fn write_prefab<D: Desk>(desk: &mut D, what: Nodes) -> Result<Named, String> {
             name: head.name,
             parent: (head.parent).map(|parent| u32::try_from(parent).unwrap_or(u32::MAX)),
             transform,
-            components,
+            components: Arc::new(components),
         };
         if nodes.insert(head.node as u32, node).is_some() {
             return Err(format!("two objects have the number {}", head.node));

@@ -454,7 +454,7 @@ fn roads_and_rows_show_and_a_click_on_them_takes_the_path() {
         name: "Lamp".to_owned(),
         parent: None,
         transform: Transform::IDENTITY,
-        components: lamp,
+        components: lamp.into(),
     };
     let lamp = Prefab {
         nodes: [(1, node)].into(),

@@ -275,7 +275,7 @@ fn a_bent_row_has_no_gaps() {
     }
     // They are not entities of their own.
     let path = document.resolve_one(1).unwrap().remove(0);
-    let rows = path.components.path.unwrap().rows;
+    let rows = path.components.path.clone().unwrap().rows;
     assert_eq!(rows[1].what, InRow::Model("cube".to_owned()));
     let count = document.entities.len();
     let straight = (length / 5.0) as usize + 1;
@@ -636,6 +636,6 @@ fn a_long_road_on_large_ground_comes_in_parts() {
     // 1.8 km are 57 pieces.
     assert!((8..24).contains(&most), "{most}");
     let path = loaded(&path).document.resolve_one(3).unwrap().remove(0);
-    let road = path.components.path.unwrap().road.unwrap();
+    let road = path.components.path.clone().unwrap().road.unwrap();
     assert_eq!(road.lies, Lies::Shape(8.0));
 }

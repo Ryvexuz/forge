@@ -803,8 +803,8 @@ impl LoadedLevel {
     fn make_graphs(&mut self, all: bool, problems: &mut Vec<String>) {
         let prefabs = self.document.prefabs.values().filter(|_| all);
         let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
-        let parts = self.entities.iter().map(|entity| &entity.components);
-        let parts = parts.chain(nodes.map(|node| &node.components));
+        let parts = self.entities.iter().map(|entity| &*entity.components);
+        let parts = parts.chain(nodes.map(|node| &*node.components));
         for (graph, model) in parts.filter_map(graph_of).collect::<BTreeSet<_>>() {
             // What is not there has been said already.
             let (Some(def), Some(on)) = (self.graph_files.get(graph), self.models.get(model))
@@ -871,8 +871,8 @@ impl LoadedLevel {
     fn check_worn(&self, all: bool, problems: &mut Vec<String>) {
         let prefabs = self.document.prefabs.values().filter(|_| all);
         let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
-        let parts = self.entities.iter().map(|entity| &entity.components);
-        let parts = parts.chain(nodes.map(|node| &node.components));
+        let parts = self.entities.iter().map(|entity| &*entity.components);
+        let parts = parts.chain(nodes.map(|node| &*node.components));
         let mut worn = BTreeSet::new();
         for model in parts.filter_map(|parts| parts.model.as_ref()) {
             let named = model.materials.keys().filter(|part| !part.is_empty());
@@ -955,8 +955,8 @@ fn heard(
 ) -> BTreeSet<(String, Option<String>)> {
     let prefabs = document.prefabs.values();
     let nodes = prefabs.flat_map(|prefab| prefab.nodes.values());
-    let parts = entities.iter().map(|entity| &entity.components);
-    let parts = parts.chain(nodes.map(|node| &node.components));
+    let parts = entities.iter().map(|entity| &*entity.components);
+    let parts = parts.chain(nodes.map(|node| &*node.components));
     let sounds = parts.flat_map(|parts| {
         let own = parts.sound.iter();
         let own = own.map(|sound| (sound.asset.clone(), sound.event.clone()));

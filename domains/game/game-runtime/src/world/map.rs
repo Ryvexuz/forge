@@ -348,7 +348,7 @@ mod tests {
                 name: format!("n{id}"),
                 parent,
                 transform: Transform::IDENTITY,
-                components: Components::default(),
+                components: Default::default(),
             };
             (id, node)
         });
@@ -376,7 +376,8 @@ mod tests {
         );
         let mut wall = plain(0.0, 0.0);
         if let Content::Own(components) = &mut wall.content {
-            components.collider = Some(Collider::new(Shape::Box([300.0, 1.0, 1.0]), Body::Static));
+            std::sync::Arc::make_mut(components).collider =
+                Some(Collider::new(Shape::Box([300.0, 1.0, 1.0]), Body::Static));
         }
         level.entities.insert(4, wall);
         // Its child is far away, so the group is wide.
