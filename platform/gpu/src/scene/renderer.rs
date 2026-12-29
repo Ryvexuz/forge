@@ -41,6 +41,7 @@ use super::pipelines::{
     SHADOW, Sampling, Stage, Task, When, do_all, source, without,
 };
 use super::plants;
+use super::quick::Mixed;
 use super::shutter::{Moving, Shutter, smeared};
 use super::sizes::Gaze;
 use super::sky::Atmosphere;
@@ -60,9 +61,10 @@ use foundation::file_bytes::FileBytes;
 use materials::Compiled;
 use picture_blocks::Store;
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
+use threads::Later;
 use wgpu::util::{DeviceExt, TextureDataOrder};
 
 /// The widest has a pixel for 128 by 128, so glare fades over a third of the picture.
@@ -717,6 +719,8 @@ pub struct SceneRenderer {
     rest: Rest,
     /// How many there were.
     frames: u64,
+    /// When the last picture began.
+    begun: Option<std::time::Instant>,
     stats: SceneStats,
     format: wgpu::TextureFormat,
     /// Format of the scene before tone mapping.
@@ -933,6 +937,7 @@ impl SceneRenderer {
             rays: Rays::default(),
             rest: Rest::default(),
             frames: 0,
+            begun: None,
             stats: SceneStats::default(),
             format,
             light,
@@ -1541,6 +1546,10 @@ impl SceneRenderer {
             self.governor.observe(times, steady);
             self.rays.observe(times, groups, &self.governor);
         }
+        let now = std::time::Instant::now();
+        let gap = (self.begun.replace(now))
+            .map_or(f64::INFINITY, |then| (now - then).as_secs_f64() * 1000.0);
+        self.rays.begin(gap, &self.governor);
         self.set_sampling(sampling);
         self.frames += 1;
         let full = std::mem::take(&mut self.rest).full;
@@ -2085,8 +2094,8 @@ impl SceneRenderer {
             let maps = lamp_shadows.maps(own).iter().enumerate();
             let shown = maps.map(|(m, map)| {
                 let mut shading = Vec::new();
-                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut DefaultHasher)| {
-                    let mut hash = DefaultHasher::new();
+                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut Mixed)| {
+                    let mut hash = Mixed::default();
                     say(&mut hash);
                     let name = hash.finish();
                     shading.push(Shading { name, ball });
@@ -2488,7 +2497,7 @@ impl SceneRenderer {
         if let (Some(cells), Some(mist)) = (&mut targets.mist, &mist)
             && self.mist.ready()
         {
-            cells.turn(&ctx, mist, globals.view_proj, &view);
+            cells.turn(&ctx, mist, globals.view_proj, &view, self.rays.pace());
             globals.mist[0] = 1.0;
         }
         globals.finish[2] = f32::from(u8::from(self.format.is_srgb()));
@@ -2557,7 +2566,7 @@ impl SceneRenderer {
                 sky: self.atmosphere.picture(),
             };
             let mut encoder = ctx.device.create_command_encoder(&Default::default());
-            self.clouds.make(&ctx, &mut encoder, given, true, None);
+            self.clouds.make(&ctx, &mut encoder, given, true, 1.0, None);
             crate::submit(queue, Some(encoder.finish()));
             self.painted_as = None;
             self.painted.forget();
@@ -2663,8 +2672,16 @@ impl SceneRenderer {
         };
         let mut encoder = next();
         // To translate all that for the driver takes longer than anything else here, so several
-        // threads do it, each a part.
+        // threads do it, each a part, and begin while the rest is still recorded.
         let mut parts_done = Vec::new();
+        let translate = |part: wgpu::CommandEncoder| {
+            threads::Pool::shared().later(move || {
+                let zone = profiler::open!("driver: a part");
+                let done = part.finish();
+                zone.end();
+                done
+            })
+        };
         if let Some(timer) = &mut self.timer {
             timer.begin(&ctx, self.bounce.groups());
         }
@@ -2678,8 +2695,8 @@ impl SceneRenderer {
                 globals: &self.globals,
                 sky: self.atmosphere.picture(),
             };
-            self.clouds
-                .make(&ctx, &mut encoder, given, false, Some(stamps));
+            let pace = self.rays.pace();
+            (self.clouds).make(&ctx, &mut encoder, given, false, pace, Some(stamps));
         }
         self.models.choose(&mut encoder, stamps);
         self.hiding.before(&mut encoder, stamps);
@@ -2690,11 +2707,11 @@ impl SceneRenderer {
         let cut_at = std::cell::Cell::new(0_u32);
         // What costs as much to hand over as so many draws, but is none.
         let besides = std::cell::Cell::new(0_u32);
-        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<wgpu::CommandEncoder>| {
+        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<Later<_>>| {
             let all = draws.get() + besides.get();
             if all - cut_at.get() >= WORTH_A_THREAD {
                 cut_at.set(all);
-                done.push(std::mem::replace(encoder, next()));
+                done.push(translate(std::mem::replace(encoder, next())));
             }
         };
         let supply = |revealed| {
@@ -2955,8 +2972,8 @@ impl SceneRenderer {
                 globals: &self.globals,
                 sky: self.atmosphere.picture(),
             };
-            self.clouds
-                .look(&ctx, enc, given, above, &view, self.stills, stamps);
+            let pace = self.rays.pace();
+            (self.clouds).look(&ctx, enc, given, above, &view, self.stills, pace, stamps);
         }
         if shades {
             let [rough, smooth] = &targets.occlusion;
@@ -3064,7 +3081,7 @@ impl SceneRenderer {
             }
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
-                self.grass.draw(&mut pass, &p.blades);
+                self.grass.draw(&mut pass, &p.blades, f32::INFINITY);
             }
             if let Some(pipeline) = mesh_pipeline {
                 pass.set_pipeline(pipeline);
@@ -3258,7 +3275,7 @@ impl SceneRenderer {
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
                 if grass.iter().any(|patch| patch.away < sways) {
-                    self.grass.draw(&mut pass, &adding.blades);
+                    self.grass.draw(&mut pass, &adding.blades, sways);
                 }
                 let kind = (sampling, lacks);
                 let count = self.waters.draw_moved(gpu, &mut pass, &basin, kind);
@@ -3425,15 +3442,12 @@ impl SceneRenderer {
         }
         record.end();
         let hand_over = profiler::open!("hand over");
-        let translate = profiler::open!("for the driver");
-        parts_done.push(encoder);
-        let commands = threads::Pool::shared().map(parts_done, |part: wgpu::CommandEncoder| {
-            let zone = profiler::open!("driver: a part");
-            let done = part.finish();
-            zone.end();
-            done
-        });
-        translate.end();
+        let waits = profiler::open!("for the driver");
+        let last = encoder.finish();
+        // What no thread has begun yet is done here.
+        let mut commands: Vec<_> = parts_done.into_iter().map(Later::wait).collect();
+        commands.push(last);
+        waits.end();
         crate::submit(queue, commands);
         hand_over.end();
         if let Some(timer) = &mut self.timer {

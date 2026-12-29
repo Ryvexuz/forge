@@ -2,24 +2,57 @@
 // the meadow has one root, further away fewer and wider ones. Light falls on a root once and not on each vertex.
 // After "Procedural Grass in Ghost of Tsushima" (Wohllaib 2021).
 
-struct Job {
-    count: u32,             // roots of this patch
-    most: f32,              // blades that grow from a root at most
-    spread: f32,            // how far they are from it in metres
+// Roots that grew close together.
+struct Plot {
+    first: u32,             // where they begin
+    before: u32,            // groups of 64 that those before it take
+    count: u32,
+    spread: f32,            // how far blades are from their root in metres
     tallest: f32,
+    pad_a: u32,
+    pad_b: u32,
+    pad_c: u32,
+};
+
+struct Lawn {
+    plots: u32,
+    groups: u32,            // of 64 roots
+    most: f32,              // blades that grow from a root at most
+    pad: f32,
     first: array<vec4<u32>, 2>,     // where the blades of each ring begin
     room: array<vec4<u32>, 2>,      // and how many of them there is room for
 };
 
+struct Finds {
+    count: atomic<u32>,
+    pad: u32,
+    list: array<vec2<u32>>,     // where a root begins in `roots`, and its plot
+};
+
+struct Found {
+    count: u32,
+    pad: u32,
+    list: array<vec2<u32>>,
+};
+
 @group(2) @binding(0) var<storage, read> roots: array<u32>;
+@group(2) @binding(1) var<storage, read> plots: array<Plot>;
+@group(2) @binding(2) var<uniform> field: Lawn;
+// First all roots are looked through for those that show something. Few do, and those that follow each other lie all
+// over a plot, so a card would work out light for all of them if this were one step.
+@group(3) @binding(0) var<storage, read_write> finds: Finds;
+@group(3) @binding(1) var<storage, read_write> ask: array<u32, 4>;
+// And then their blades.
 @group(3) @binding(0) var<storage, read_write> blades: array<array<u32, 8>>;
 // For each ring around the eye what an indirect draw takes: vertices, blades, and two zeros. The nearest is
 // drawn first: what that hides costs next to nothing.
 @group(3) @binding(1) var<storage, read_write> draws: array<atomic<u32>, 32>;
-@group(3) @binding(2) var<uniform> job: Job;
 // From trodden.rs: which way grass lies and how far down, how high what lies on it was, and when.
-@group(3) @binding(3) var trodden: texture_2d<f32>;
+@group(3) @binding(2) var trodden: texture_2d<f32>;
+@group(3) @binding(3) var<storage, read> found: Found;
 
+// Groups along the first side of a dispatch, which cannot be as long as there may be of them.
+const ACROSS: u32 = 32768u;
 // Half the width of a blade at a distance, in pixels: there are as many as that leaves room for.
 const WIDE: f32 = 1.1;
 // Blades that a root has at most, at full quality.
@@ -88,21 +121,77 @@ fn lying_at(root: vec3<f32>, tall: f32) -> vec2<f32> {
     return found.xy * (down * (1.0 - clamp(gap / max(tall, 0.01), 0.0, 1.0)));
 }
 
+// Numbers of its own for each blade of the root at `at`.
+fn more_of(at: u32, i: u32) -> vec3<f32> {
+    return dice(vec3<u32>(roots[at + 2u], i, roots[at]));
+}
+
+// How much of the blade is there. More come up as one gets nearer, together as much of them as there should be.
+fn blade_there(more: vec3<f32>, i: u32, many: f32) -> f32 {
+    return smoothstep(0.0, 0.4, many - f32(i) - more.x + 0.2);
+}
+
+// How many blades stand for a root of this height where a pixel is so large.
+fn blades_of(tall: f32, pixel: f32) -> f32 {
+    return clamp(ALL * (0.0024 + 0.009 * tall) / (WIDE * pixel), 0.05, field.most);
+}
+
 @compute @workgroup_size(64)
-fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= job.count) {
+fn cs_find(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) local: u32) {
+    let own = group.x + group.y * ACROSS;
+    if (own >= field.groups) {
         return;
     }
-    let at = id.x * 6u;
+    var low = 0u;
+    var high = field.plots;
+    while (high - low > 1u) {
+        let middle = (low + high) / 2u;
+        if (plots[middle].before <= own) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let index = (own - plots[low].before) * 64u + local;
+    if (index >= plots[low].count) {
+        return;
+    }
+    let at = (plots[low].first + index) * 6u;
     let root = bitcast<vec3<f32>>(vec3<u32>(roots[at], roots[at + 1u], roots[at + 2u]));
-    let shape = unpack4x8unorm(roots[at + 3u]);
+    let luck = unpack4x8unorm(roots[at + 3u]).w;
     let size = unpack2x16float(roots[at + 5u]);     // reach and height
     let dist = looks_away(distance(g.eye.xyz, root));
     // Every blade has its own reach, so a meadow thins with distance instead of ending.
-    let reach = size.x * (0.38 + 0.62 * shape.w);
-    if (dist > reach || !in_view(root + vec3<f32>(0.0, 0.5 * size.y, 0.0), 1.3 * size.y + job.spread)) {
+    if (dist > size.x * (0.38 + 0.62 * luck)
+        || !in_view(root + vec3<f32>(0.0, 0.5 * size.y, 0.0), 1.3 * size.y + plots[low].spread)) {
         return;
     }
+    // Beyond where one is left, only some of the roots have it.
+    let many = blades_of(size.y, widened(dist) * g.right.w);
+    if (many <= 0.8 && blade_there(more_of(at, 0u), 0u, many) <= 0.0) {
+        return;
+    }
+    finds.list[atomicAdd(&finds.count, 1u)] = vec2<u32>(at, low);
+}
+
+@compute @workgroup_size(1)
+fn cs_ask() {
+    ask = array<u32, 4>(min((atomicLoad(&finds.count) + 63u) / 64u, 65535u), 1u, 1u, 0u);
+}
+
+@compute @workgroup_size(64)
+fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= found.count) {
+        return;
+    }
+    let at = found.list[id.x].x;
+    let tallest = plots[found.list[id.x].y].tallest;
+    let spread = plots[found.list[id.x].y].spread;
+    let root = bitcast<vec3<f32>>(vec3<u32>(roots[at], roots[at + 1u], roots[at + 2u]));
+    let shape = unpack4x8unorm(roots[at + 3u]);
+    let size = unpack2x16float(roots[at + 5u]);
+    let dist = looks_away(distance(g.eye.xyz, root));
+    let reach = size.x * (0.38 + 0.62 * shape.w);
     let grow = smoothstep(reach, reach * 0.72, dist);
     let tuft = tuft_of(root.xz);
     let tall = size.y * grow * (0.72 + 0.5 * tuft.z);
@@ -131,12 +220,11 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // How large a pixel is there decides how many blades stand for it, and how simple they are.
     let pixel = widened(dist) * g.right.w;
-    // Beyond where one is left, only some of the roots have it.
     let thin = 0.0024 + 0.009 * size.y;
-    let many = clamp(ALL * thin / (WIDE * pixel), 0.05, job.most);
+    let many = blades_of(size.y, pixel);
     var ring = 0u;
     for (var i = 0u; i < 7u; i = i + 1u) {
-        ring = ring + u32(job.tallest < RINGS[i] * pixel);
+        ring = ring + u32(tallest < RINGS[i] * pixel);
     }
     // Together they cover as much as all of them would. All but the first are 0.85 times as tall on average.
     var half_width = thin * (0.15 + 0.85 * ALL) / min(many, 0.15 + 0.85 * many);
@@ -148,16 +236,15 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
     let pushed = length(lying);
     // How much the ground rises along x and z.
     let slope = vec2<f32>(vec2<u32>(roots[at + 4u] >> 24u, roots[at + 4u] >> 28u) & vec2<u32>(15u)) / 7.0 - 1.0;
-    for (var i = 0u; f32(i) < min(many + 0.2, job.most); i = i + 1u) {
+    for (var i = 0u; f32(i) < min(many + 0.2, field.most); i = i + 1u) {
         let luck = dice(vec3<u32>(roots[at], roots[at + 2u], i));
-        let more = dice(vec3<u32>(roots[at + 2u], i, roots[at]));
-        // More come up as one gets nearer, together as much of them as there should be.
-        let there = smoothstep(0.0, 0.4, many - f32(i) - more.x + 0.2);
+        let more = more_of(at, i);
+        let there = blade_there(more, i, many);
         if (there <= 0.0) {
             continue;
         }
         let turn = luck.x * 6.2832;
-        let off = vec2<f32>(cos(turn), sin(turn)) * (job.spread * sqrt(luck.y) * select(1.0, 0.0, i == 0u));
+        let off = vec2<f32>(cos(turn), sin(turn)) * (spread * sqrt(luck.y) * select(1.0, 0.0, i == 0u));
         // The ground may go down there.
         let deep = 0.4 * length(off);
         let height = tall * there * select(0.6 + 0.5 * luck.z, 1.0, i == 0u) + deep;
@@ -176,12 +263,12 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
         let shade = 0.86 + 0.24 * luck.z;
 
         let place = atomicAdd(&draws[ring * 4u + 1u], 1u);
-        if (place >= job.room[ring / 4u][ring % 4u]) {
+        if (place >= field.room[ring / 4u][ring % 4u]) {
             continue;
         }
         let foot = root + vec3<f32>(off.x, -deep, off.y);
         let foot_bits = bitcast<vec3<u32>>(foot);
-        blades[job.first[ring / 4u][ring % 4u] + place] = array<u32, 8>(
+        blades[field.first[ring / 4u][ring % 4u] + place] = array<u32, 8>(
             foot_bits.x, foot_bits.y, foot_bits.z,
             pack4x8unorm(vec4<f32>(fract(yaw / 6.2832 + 1.0), bends, 0.5 * leans, sun)),
             pack4x8unorm(vec4<f32>(tint.rgb * sqrt(dry * shade), 1.0)),
@@ -194,6 +281,6 @@ fn cs_grass(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(1)
 fn cs_end() {
     for (var ring = 0u; ring < 8u; ring = ring + 1u) {
-        atomicMin(&draws[ring * 4u + 1u], job.room[ring / 4u][ring % 4u]);
+        atomicMin(&draws[ring * 4u + 1u], field.room[ring / 4u][ring % 4u]);
     }
 }

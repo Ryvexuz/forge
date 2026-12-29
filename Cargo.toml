@@ -100,3 +100,44 @@ opt-level = 2
 # Compressing one 2K picture takes 0.2 s at opt-level = 2 and several seconds at 0, and games and
 # their tests do that for every picture they load for the first time.
 opt-level = 2
+
+# What games and their tests spend their time in: 72 tests of worlds take 189 s of processor time with
+# these at opt-level = 1, and 463 s at 0. Assertions and overflow checks stay on.
+[profile.dev.package.numerics]
+opt-level = 1
+[profile.dev.package.foundation]
+opt-level = 1
+[profile.dev.package.scene]
+opt-level = 1
+[profile.dev.package.mesh-kernel]
+opt-level = 1
+[profile.dev.package.adaptive-geom]
+opt-level = 1
+[profile.dev.package.navigation]
+opt-level = 1
+[profile.dev.package.game-physics]
+opt-level = 1
+[profile.dev.package.animation-core]
+opt-level = 1
+[profile.dev.package.destruction-kit]
+opt-level = 1
+[profile.dev.package.minds]
+opt-level = 1
+[profile.dev.package.vfx]
+opt-level = 1
+[profile.dev.package.game-audio]
+opt-level = 1
+[profile.dev.package.text]
+opt-level = 1
+[profile.dev.package.words]
+opt-level = 1
+[profile.dev.package.materials]
+opt-level = 1
+[profile.dev.package.decals]
+opt-level = 1
+[profile.dev.package.threads]
+opt-level = 1
+[profile.dev.package.game-net]
+opt-level = 1
+[profile.dev.package.clip-pack]
+opt-level = 1

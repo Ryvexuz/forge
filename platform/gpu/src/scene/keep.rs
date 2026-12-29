@@ -2,8 +2,8 @@
 //! and only the strips that come into them are drawn, along with places where something has changed.
 use super::light::Cascade;
 use super::models::{Drawn, ModelId, join};
+use super::quick::Quick;
 use super::{GroundId, Placed, Rows, Vec3};
-use std::collections::HashMap;
 use std::hash::Hash;
 
 /// Plants sway, so what the middle map has of them is drawn again in turns, one of so many parts in each
@@ -273,7 +273,7 @@ impl Kept {
 
 /// The names of the still models of a frame. What a material made of nodes does to a shadow is in them.
 pub(super) fn named(placed: &[Placed], solids: &[Drawn]) -> Vec<Name> {
-    let mut stamps: HashMap<u32, u64> = HashMap::new();
+    let mut stamps: Quick<u32, u64> = Quick::default();
     for part in solids.iter().filter(|part| part.still && part.stamp != 0) {
         let all = stamps.entry(part.of).or_default();
         // In whichever order they come.
@@ -287,15 +287,16 @@ pub(super) fn named(placed: &[Placed], solids: &[Drawn]) -> Vec<Name> {
 
 /// Balls around the still models of a frame. Those of which nothing casts a shadow have none.
 pub(super) fn around(placed: &[Placed], solids: &[Drawn]) -> Vec<Ball> {
-    let mut found: HashMap<u32, Ball> = HashMap::new();
+    let mut found: Vec<Option<Ball>> = vec![None; placed.len()];
     for part in solids.iter().filter(|part| part.still) {
         let own = (part.center, part.radius);
-        let ball = found.entry(part.of).or_insert(own);
-        *ball = join(*ball, own);
+        let ball = &mut found[part.of as usize];
+        *ball = Some(ball.map_or(own, |ball| join(ball, own)));
     }
-    let still = (0..).zip(placed).filter(|(_, p)| p.still && p.visible);
+    let still = found.into_iter().zip(placed);
     still
-        .map(|(at, _)| found.get(&at).copied().unwrap_or(([0.0; 3], -1.0)))
+        .filter(|(_, p)| p.still && p.visible)
+        .map(|(ball, _)| ball.unwrap_or(([0.0; 3], -1.0)))
         .collect()
 }
 
@@ -304,7 +305,7 @@ fn changed<K: Hash + Eq>(
     old: impl Iterator<Item = (K, Ball)>,
     new: impl Iterator<Item = (K, Ball)>,
 ) -> Vec<Ball> {
-    let mut left: HashMap<K, Vec<Ball>> = HashMap::new();
+    let mut left: Quick<K, Vec<Ball>> = Quick::default();
     for (name, ball) in old {
         left.entry(name).or_default().push(ball);
     }

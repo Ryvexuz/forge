@@ -20,6 +20,7 @@ use live_link::level_document::ZoneShape;
 
 use super::bank::{LevelSoundBanks, MusicSegmentDef, MusicStart};
 use super::crew::Task;
+use super::entities::Kind;
 use super::game::Game;
 use super::picture::View;
 use super::project::LoadedLevel;
@@ -886,7 +887,7 @@ impl Player {
             ..ReverbParams::default()
         });
         let mut has_zones = false;
-        for (id, entity) in world.entities().iter() {
+        for (id, entity) in world.entities().of_kind(Kind::Reverb) {
             let Some(ref rev) = entity.components.reverb else {
                 continue;
             };

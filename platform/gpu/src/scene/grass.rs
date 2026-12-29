@@ -11,7 +11,7 @@ use super::trodden::Trodden;
 use super::{Vec3, dot, sub};
 use crate::GpuContext;
 use std::collections::BTreeMap;
-use wgpu::util::DeviceExt;
+use std::ops::{Range, RangeInclusive};
 
 /// Side of a patch in metres.
 const PATCH_M: f32 = 12.0;
@@ -266,18 +266,36 @@ const ROOM: u32 = 1 << 20;
 /// As in grass.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Job {
+struct Plot {
+    first: u32,
+    before: u32,
     count: u32,
-    most: f32,
     spread: f32,
     tallest: f32,
+    pad: [u32; 3],
+}
+
+/// As in grass.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Lawn {
+    plots: u32,
+    groups: u32,
+    most: f32,
+    pad: f32,
     first: [u32; 8],
     room: [u32; 8],
 }
 
+/// Roots that one step of the first shader looks at together, and how many such groups lie side by side. As in
+/// grass.wgsl.
+const GROUP: u32 = 64;
+const ACROSS: u32 = 32_768;
+
 /// A patch in view.
 pub(super) struct Patch {
-    roots: wgpu::BindGroup,
+    /// Where its roots begin in the pool.
+    first: u32,
     pub count: u32,
     /// How far away the nearest blade is at least.
     pub away: f32,
@@ -287,7 +305,154 @@ pub(super) struct Patch {
     tallest: f32,
 }
 
+/// The ring that a blade is in where a pixel shows so many metres, by the tallest of its patch.
+fn ring_of(tallest: f32, pixel: f32) -> usize {
+    RINGS.iter().filter(|r| tallest < **r * pixel).count()
+}
+
+/// The rings that blades can be in which are at least `away` metres off, and at most `deep` more. `pixel` is how many
+/// metres one shows at a distance.
+fn rings_between(
+    tallest: f32,
+    (away, deep): (f32, f32),
+    pixel: impl Fn(f32) -> f32,
+) -> RangeInclusive<usize> {
+    let [near, far] = [away, away + deep].map(|d| ring_of(tallest, pixel(d).max(1e-6)));
+    near..=far
+}
+
+/// How far away the blades of each ring are at least.
+fn begins(tallest: f32, reach: (f32, f32), pixel: impl Fn(f32) -> f32) -> [f32; 8] {
+    let (rings, away) = (rings_between(tallest, reach, &pixel), reach.0);
+    std::array::from_fn(|ring| match ring {
+        _ if !rings.contains(&ring) => f32::INFINITY,
+        _ if ring == *rings.start() => away,
+        _ => away.max(0.999 * tallest / (RINGS[ring - 1] * pixel(1.0))),
+    })
+}
+
+/// The parts of a row that nobody uses, from the first on. No two of them touch.
+#[derive(Debug, Default)]
+struct Gaps(Vec<Range<u32>>);
+
+impl Gaps {
+    /// The first place with so much room.
+    fn take(&mut self, count: u32) -> Option<u32> {
+        let fits = |gap: &Range<u32>| gap.end - gap.start >= count;
+        let at = self.0.iter().position(fits)?;
+        let first = self.0[at].start;
+        self.0[at].start += count;
+        if self.0[at].is_empty() {
+            self.0.remove(at);
+        }
+        Some(first)
+    }
+
+    fn give_back(&mut self, mut free: Range<u32>) {
+        let at = self.0.partition_point(|gap| gap.start < free.start);
+        if self.0.get(at).is_some_and(|next| next.start == free.end) {
+            free.end = self.0.remove(at).end;
+        }
+        match at.checked_sub(1).map(|before| &mut self.0[before]) {
+            Some(before) if before.end == free.start => before.end = free.end,
+            _ => self.0.insert(at, free),
+        }
+    }
+
+    fn room(&self) -> u32 {
+        self.0.iter().map(|gap| gap.end - gap.start).sum()
+    }
+}
+
+/// The roots of all patches that are or were in view.
+struct Pool {
+    buffer: wgpu::Buffer,
+    /// How many there is room for.
+    size: u32,
+    gaps: Gaps,
+    /// Where those of each patch are, and for how many frames nobody has seen it.
+    held: BTreeMap<u64, (Range<u32>, u32)>,
+}
+
+impl Pool {
+    fn buffer(device: &wgpu::Device, size: u32) -> wgpu::Buffer {
+        use wgpu::BufferUsages as Usage;
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("roots of grass"),
+            size: u64::from(size) * size_of::<PackedBlade>() as u64,
+            usage: Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: Self::buffer(device, 1),
+            size: 0,
+            gaps: Gaps::default(),
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// Makes room for so many more. Returns whether the card can have that.
+    fn grow(&mut self, ctx: &GpuContext, more: u32) -> bool {
+        let limits = &ctx.limits;
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let most = (most / size_of::<PackedBlade>() as u64).min(u64::from(u32::MAX / 6)) as u32;
+        // A little at a time would copy everything again and again.
+        let size =
+            (u64::from(self.size) + u64::from(more.max(self.size / 4))).min(u64::from(most)) as u32;
+        if size - self.size < more {
+            return false;
+        }
+        let buffer = Self::buffer(&ctx.device, size);
+        if self.size > 0 {
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(&self.buffer, 0, &buffer, 0, self.buffer.size());
+            ctx.queue.submit([encoder.finish()]);
+        }
+        self.gaps.give_back(self.size..size);
+        (self.buffer, self.size) = (buffer, size);
+        true
+    }
+
+    /// Forgets those that nobody has seen for long.
+    fn rest(&mut self) {
+        let gaps = &mut self.gaps;
+        self.held.retain(|_, (place, idle)| {
+            *idle += 1;
+            if *idle >= IDLE {
+                gaps.give_back(place.clone());
+            }
+            *idle < IDLE
+        });
+    }
+
+    /// Where the roots of a meadow are, which it brings if they are not there. `None` if the card has no room.
+    fn bring(&mut self, ctx: &GpuContext, meadow: &Meadow) -> Option<u32> {
+        if let Some((place, idle)) = self.held.get_mut(&meadow.id) {
+            *idle = 0;
+            return Some(place.start);
+        }
+        let count = meadow.blades.len() as u32;
+        let first = match self.gaps.take(count) {
+            Some(first) => first,
+            None if self.grow(ctx, count) => self.gaps.take(count)?,
+            None => return None,
+        };
+        let to = u64::from(first) * size_of::<PackedBlade>() as u64;
+        ctx.queue
+            .write_buffer(&self.buffer, to, bytemuck::cast_slice(&meadow.blades));
+        self.held.insert(meadow.id, (first..first + count, 0));
+        Some(first)
+    }
+}
+
 struct Works {
+    find: wgpu::ComputePipeline,
+    ask: wgpu::ComputePipeline,
     grow: wgpu::ComputePipeline,
     end: wgpu::ComputePipeline,
 }
@@ -296,32 +461,41 @@ struct Works {
 struct Room {
     blades: wgpu::Buffer,
     draws: wgpu::Buffer,
-    jobs: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    plots: wgpu::Buffer,
+    field: wgpu::Buffer,
+    found: wgpu::Buffer,
+    ask: wgpu::Buffer,
+    /// What to look through, what for, and what becomes of it.
+    groups: [wgpu::BindGroup; 3],
     many: u32,
     patches: u32,
+    roots: u32,
+    /// How large the pool was.
+    pool: u32,
 }
 
 /// The grass that is on the card.
 pub(super) struct Grass {
-    roots: BTreeMap<u64, (wgpu::BindGroup, u32)>,
-    layouts: [wgpu::BindGroupLayout; 2],
+    roots: Pool,
+    layouts: [wgpu::BindGroupLayout; 3],
     works: Option<Works>,
     room: Option<Room>,
     /// Where each ring begins.
     first: [u32; 9],
+    /// How far away its blades are at least.
+    begins: [f32; 8],
     pub(super) trodden: Trodden,
 }
 
 impl Grass {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let buffer = |ty, has_dynamic_offset| wgpu::BindingType::Buffer {
+        let buffer = |ty| wgpu::BindingType::Buffer {
             ty,
-            has_dynamic_offset,
+            has_dynamic_offset: false,
             min_binding_size: None,
         };
-        let storage = |read_only| buffer(wgpu::BufferBindingType::Storage { read_only }, false);
-        let numbers = buffer(wgpu::BufferBindingType::Uniform, true);
+        let storage = |read_only| buffer(wgpu::BufferBindingType::Storage { read_only });
+        let numbers = buffer(wgpu::BufferBindingType::Uniform);
         let compute = wgpu::ShaderStages::COMPUTE;
         let exact = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -329,19 +503,23 @@ impl Grass {
             multisampled: false,
         };
         Self {
-            roots: BTreeMap::new(),
+            roots: Pool::new(device),
             layouts: [
-                layout(device, "roots of grass", compute, &[storage(true)]),
-                layout(
-                    device,
-                    "blades of grass",
-                    compute,
-                    &[storage(false), storage(false), numbers, exact],
+                (
+                    "roots of grass",
+                    vec![storage(true), storage(true), numbers],
                 ),
-            ],
+                ("roots in view", vec![storage(false), storage(false)]),
+                (
+                    "blades of grass",
+                    vec![storage(false), storage(false), exact, storage(true)],
+                ),
+            ]
+            .map(|(label, types)| layout(device, label, compute, &types)),
             works: None,
             room: None,
             first: [0; 9],
+            begins: [f32::INFINITY; 8],
             trodden: Trodden::new(device),
         }
     }
@@ -360,36 +538,34 @@ impl Grass {
         percent: u32,
         all: impl Iterator<Item = &'a Meadow>,
     ) -> Vec<Patch> {
-        self.roots.retain(|_, (_, idle)| {
-            *idle += 1;
-            *idle < IDLE
-        });
-        let mut out = Vec::new();
+        self.roots.rest();
+        let mut seen = Vec::new();
         for meadow in all {
             // The ones that go first are spread evenly, as with distance.
             let most = meadow.len() as u64 * u64::from(percent) / 100;
             let count = u64::from(meadow.seen_by(view)).min(most) as u32;
-            if count == 0 {
-                continue;
+            if count > 0 {
+                seen.push((meadow, count));
             }
-            let (roots, idle) = self.roots.entry(meadow.id).or_insert_with(|| {
-                let buffer = ctx
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("roots of grass"),
-                        contents: bytemuck::cast_slice(&meadow.blades),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
-                let given = [buffer.as_entire_binding()];
-                (
-                    bind(&ctx.device, "roots of grass", &self.layouts[0], &given),
-                    0,
-                )
-            });
-            *idle = 0;
+        }
+        // All at once if many are new.
+        let new = seen
+            .iter()
+            .filter(|(m, _)| !self.roots.held.contains_key(&m.id));
+        let new: u64 = new.map(|(m, _)| m.len() as u64).sum();
+        let room = u64::from(self.roots.gaps.room());
+        if new > room {
+            self.roots
+                .grow(ctx, (new - room).min(u64::from(u32::MAX)) as u32);
+        }
+        let mut out = Vec::new();
+        for (meadow, count) in seen {
+            let Some(first) = self.roots.bring(ctx, meadow) else {
+                continue;
+            };
             let away = view.looks_away(meadow.center);
             out.push(Patch {
-                roots: roots.clone(),
+                first,
                 count,
                 away: (away - meadow.radius).max(0.0),
                 deep: 2.0 * meadow.radius,
@@ -426,13 +602,16 @@ impl Grass {
         let most = (MOST * percent as f32 / 100.0).clamp(1.0, MOST);
         // No more than this can come out of the shader.
         let mut room = [0_u64; 8];
+        self.begins = [f32::INFINITY; 8];
         for patch in patches {
-            let [near, far] = [patch.away, patch.away + patch.deep].map(|d| pixel(d).max(1e-6));
             let thin = half_width(patch.tallest);
-            let many = (MOST * thin / (WIDE * near) + 0.2).min(most).ceil() as u64;
-            let ring = |pixel: f32| RINGS.iter().filter(|r| patch.tallest < **r * pixel).count();
-            for room in &mut room[ring(near)..=ring(far)] {
-                *room += u64::from(patch.count) * many;
+            let reach = (patch.away, patch.deep);
+            let nearest = begins(patch.tallest, reach, &pixel);
+            for ring in rings_between(patch.tallest, reach, &pixel) {
+                let near = pixel(nearest[ring]).max(1e-6);
+                let many = (MOST * thin / (WIDE * near) + 0.2).min(most).ceil() as u64;
+                room[ring] += u64::from(patch.count) * many;
+                self.begins[ring] = self.begins[ring].min(nearest[ring]);
             }
         }
         let room = room.map(|room| room.min(u64::from(ROOM)) as u32);
@@ -440,13 +619,33 @@ impl Grass {
             self.first[ring + 1] = self.first[ring] + room;
         }
         let [first @ .., all] = self.first;
-        let step = (size_of::<Job>() as u32)
-            .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment);
+        let mut before = 0;
+        let plots = patches.iter().map(|patch| {
+            let plot = Plot {
+                first: patch.first,
+                before,
+                count: patch.count,
+                spread: patch.spread,
+                tallest: patch.tallest,
+                pad: [0; 3],
+            };
+            before += patch.count.div_ceil(GROUP);
+            plot
+        });
+        let plots: Vec<Plot> = plots.collect();
+        let groups = before;
         let count = patches.len() as u32;
+        let roots = groups * GROUP;
         let had = self.room.take();
-        let made = had.filter(|had| had.many >= all && had.patches >= count);
+        let made = had.filter(|had| {
+            let holds = had.many >= all && had.patches >= count && had.roots >= roots;
+            holds && had.pool == self.roots.size
+        });
         let made = self.room.insert(made.unwrap_or_else(|| {
-            let (many, patches) = (all.next_power_of_two(), count.next_power_of_two());
+            // Some more, so that it lasts for a while when somebody walks on.
+            let more = |count: u32, step: u32| (count + count / 8).next_multiple_of(step);
+            let (many, roots) = (more(all, 1 << 14), more(roots, 1 << 14));
+            let patches = more(count, 16);
             let buffer = |label, size: u64, usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
@@ -460,71 +659,88 @@ impl Grass {
             let blades = buffer("blades of grass", blades, Usage::STORAGE | Usage::VERTEX);
             let draws = Usage::STORAGE | Usage::INDIRECT | Usage::COPY_DST;
             let draws = buffer("draws of grass", 128, draws);
-            let jobs = u64::from(patches) * u64::from(step);
-            let jobs = buffer("patches of grass", jobs, Usage::UNIFORM | Usage::COPY_DST);
-            let job = wgpu::BufferBinding {
-                buffer: &jobs,
-                offset: 0,
-                size: std::num::NonZeroU64::new(size_of::<Job>() as u64),
-            };
+            let plots = u64::from(patches) * size_of::<Plot>() as u64;
+            let plots = buffer("patches of grass", plots, Usage::STORAGE | Usage::COPY_DST);
+            let field = size_of::<Lawn>() as u64;
+            let field = buffer("grass", field, Usage::UNIFORM | Usage::COPY_DST);
+            let found = 8 + 8 * u64::from(roots);
+            let found = buffer("roots in view", found, Usage::STORAGE | Usage::COPY_DST);
+            let ask = buffer("work for grass", 16, Usage::STORAGE | Usage::INDIRECT);
             let given = [
-                blades.as_entire_binding(),
-                draws.as_entire_binding(),
-                wgpu::BindingResource::Buffer(job),
-                wgpu::BindingResource::TextureView(&self.trodden.view),
+                vec![
+                    self.roots.buffer.as_entire_binding(),
+                    plots.as_entire_binding(),
+                    field.as_entire_binding(),
+                ],
+                vec![found.as_entire_binding(), ask.as_entire_binding()],
+                vec![
+                    blades.as_entire_binding(),
+                    draws.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&self.trodden.view),
+                    found.as_entire_binding(),
+                ],
             ];
+            let bound = |k: usize| bind(device, "grass", &self.layouts[k], &given[k]);
             Room {
-                group: bind(device, "blades of grass", &self.layouts[1], &given),
+                groups: std::array::from_fn(bound),
                 blades,
                 draws,
-                jobs,
+                plots,
+                field,
+                found,
+                ask,
                 many,
                 patches,
+                roots,
+                pool: self.roots.size,
             }
         }));
-        let mut jobs = vec![0_u8; patches.len() * step as usize];
-        for (patch, to) in patches.iter().zip(jobs.chunks_mut(step as usize)) {
-            let job = Job {
-                count: patch.count,
-                most,
-                spread: patch.spread,
-                tallest: patch.tallest,
-                first,
-                room,
-            };
-            to[..size_of::<Job>()].copy_from_slice(bytemuck::bytes_of(&job));
-        }
-        ctx.queue.write_buffer(&made.jobs, 0, &jobs);
+        let field = Lawn {
+            plots: count,
+            groups,
+            most,
+            pad: 0.0,
+            first,
+            room,
+        };
         let draws = FORMS.map(|form| [2 * ROWS[form] + 1, 0, 0, 0]);
-        ctx.queue
-            .write_buffer(&made.draws, 0, bytemuck::cast_slice(&draws));
+        let queue = &ctx.queue;
+        queue.write_buffer(&made.plots, 0, bytemuck::cast_slice(&plots));
+        queue.write_buffer(&made.field, 0, bytemuck::bytes_of(&field));
+        queue.write_buffer(&made.found, 0, &[0; 8]);
+        queue.write_buffer(&made.draws, 0, bytemuck::cast_slice(&draws));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("grass"),
             timestamp_writes: stamps.compute(Part::Grass),
         });
-        pass.set_pipeline(&works.grow);
+        let [roots, find, grow] = &made.groups;
         pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, world, &[]);
-        for (i, patch) in (0..).zip(patches) {
-            pass.set_bind_group(2, &patch.roots, &[]);
-            pass.set_bind_group(3, &made.group, &[i * step]);
-            pass.dispatch_workgroups(patch.count.div_ceil(64), 1, 1);
-        }
+        pass.set_bind_group(2, roots, &[]);
+        pass.set_bind_group(3, find, &[]);
+        pass.set_pipeline(&works.find);
+        pass.dispatch_workgroups(groups.min(ACROSS), groups.div_ceil(ACROSS), 1);
+        pass.set_pipeline(&works.ask);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_bind_group(3, grow, &[]);
+        pass.set_pipeline(&works.grow);
+        pass.dispatch_workgroups_indirect(&made.ask, 0);
         pass.set_pipeline(&works.end);
         pass.dispatch_workgroups(1, 1, 1);
     }
 
-    /// Draws what [`Grass::grow`] has found.
+    /// Draws what [`Grass::grow`] has found, in rings that begin nearer than `within` metres.
     pub(super) fn draw(
         &self,
         pass: &mut wgpu::RenderPass,
         forms: &[wgpu::RenderPipeline; ROWS.len()],
+        within: f32,
     ) {
         let Some(room) = &self.room else { return };
         let size = size_of::<DrawnBlade>() as u64;
         for (ring, form) in FORMS.into_iter().enumerate() {
             let [from, to] = [ring, ring + 1].map(|at| u64::from(self.first[at]) * size);
-            if from < to {
+            if from < to && self.begins[ring] < within {
                 pass.set_pipeline(&forms[form]);
                 pass.set_vertex_buffer(0, room.blades.slice(from..to));
                 pass.draw_indirect(&room.draws, ring as u64 * 16);
@@ -536,7 +752,7 @@ impl Grass {
 fn works(
     device: &wgpu::Device,
     layouts: &Layouts,
-    [roots, blades]: &[wgpu::BindGroupLayout; 2],
+    [roots, find, grow]: &[wgpu::BindGroupLayout; 3],
 ) -> Works {
     let module = super::pipelines::trusted(
         device,
@@ -545,18 +761,20 @@ fn works(
             source: wgpu::ShaderSource::Wgsl(source(Sampling::One, "grass").into()),
         },
     );
-    let groups = [&layouts.frame, &layouts.world, roots, blades].map(Some);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("grass"),
-        bind_group_layouts: &groups,
-        immediate_size: 0,
-    });
-    let pipeline = |entry| {
+    let layout = |last| {
+        let groups = [&layouts.frame, &layouts.world, roots, last].map(Some);
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("grass"),
+            bind_group_layouts: &groups,
+            immediate_size: 0,
+        })
+    };
+    let pipeline = |entry, layout: &wgpu::PipelineLayout| {
         crate::compute_pipeline(
             device,
             &wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&layout),
+                layout: Some(layout),
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -564,9 +782,12 @@ fn works(
             },
         )
     };
+    let (first, second) = (layout(find), layout(grow));
     Works {
-        grow: pipeline("cs_grass"),
-        end: pipeline("cs_end"),
+        find: pipeline("cs_find", &first),
+        ask: pipeline("cs_ask", &first),
+        grow: pipeline("cs_grass", &second),
+        end: pipeline("cs_end", &second),
     }
 }
 
@@ -622,6 +843,42 @@ mod tests {
         assert_eq!(slopes(&all), [10 | 2 << 4; 900]);
         // One alone says nothing about it.
         assert_eq!(slopes(&all[..1]), [7 | 7 << 4]);
+    }
+
+    #[test]
+    fn places_that_are_free_again_grow_together() {
+        let mut gaps = Gaps::default();
+        gaps.give_back(0..100);
+        let all: Vec<u32> = (0..4).map(|_| gaps.take(25).unwrap()).collect();
+        assert_eq!(
+            (all, gaps.take(1), gaps.room()),
+            (vec![0, 25, 50, 75], None, 0)
+        );
+        gaps.give_back(50..75);
+        gaps.give_back(0..25);
+        assert_eq!((gaps.0.clone(), gaps.take(26)), (vec![0..25, 50..75], None));
+        gaps.give_back(25..50);
+        gaps.give_back(75..100);
+        let first = gaps.0[0].clone();
+        assert_eq!((gaps.0.len(), first, gaps.take(100)), (1, 0..100, Some(0)));
+    }
+
+    #[test]
+    fn rings_say_how_near_their_blades_are() {
+        let pixel = |away: f32| 0.0012 * away;
+        for away in [0.0_f32, 3.0, 11.0, 30.0] {
+            let (tallest, deep) = (0.4, 15.0);
+            let rings = rings_between(tallest, (away, deep), pixel);
+            let begins = begins(tallest, (away, deep), pixel);
+            for step in 0..=1000 {
+                let there = away + deep * step as f32 / 1000.0;
+                let ring = ring_of(tallest, pixel(there).max(1e-6));
+                assert!(rings.contains(&ring) && begins[ring] <= there);
+            }
+            let far = |ring: &usize| !rings.contains(ring);
+            assert!((0..8).filter(far).all(|ring| begins[ring] == f32::INFINITY));
+            assert!(rings.clone().skip(1).all(|ring| begins[ring] > away));
+        }
     }
 
     #[test]

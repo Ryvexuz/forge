@@ -17,8 +17,8 @@ use mlua::{
     Table, Value, Variadic,
 };
 
-use crate::api::{fail, set_field, set_property, show, to_degrees};
-use crate::host::EntityId;
+use crate::api::{animate, fail, set_field, set_property, show, to_degrees};
+use crate::host::{EntityId, GraphValue};
 use crate::shared::Shared;
 use crate::value::ScriptValue;
 
@@ -65,7 +65,7 @@ impl Often {
 
 /// Methods that scripts call all the time. The interpreter keeps the place of a name in
 /// [`Often::ALL`] and after that in here with each text.
-const METHODS: [&str; 3] = ["get", "set", "has_tag"];
+const METHODS: [&str; 4] = ["get", "set", "has_tag", "animate"];
 
 unsafe extern "C-unwind" fn number_of(
     _: *mut lua_State,
@@ -88,7 +88,7 @@ pub(crate) fn entity(lua: &Lua, id: EntityId) -> Result<AnyUserData> {
 }
 
 /// Puts an entity on the stack. Raises an error of the interpreter if there is no memory for it.
-unsafe fn push(state: *mut lua_State, id: EntityId) {
+pub(crate) unsafe fn push(state: *mut lua_State, id: EntityId) {
     // SAFETY: `install` gave the tag its metatable, and the place is as large as asked for and
     // aligned for everything.
     unsafe {
@@ -332,13 +332,13 @@ impl<'a> EntityType<'a> {
 // ------------------------------------------------------- called by the interpreter
 
 /// Places of what belongs to the functions below.
-const FIRST: c_int = ffi::lua_upvalueindex(1);
+pub(crate) const FIRST: c_int = ffi::lua_upvalueindex(1);
 const SHARED: c_int = ffi::lua_upvalueindex(2);
 const SECOND: c_int = ffi::lua_upvalueindex(3);
 const THIRD: c_int = ffi::lua_upvalueindex(4);
 
 /// What `install` gave to a function, if the script may do `work` more without a look at its limits.
-unsafe fn free<'a>(state: *mut lua_State, work: u32) -> Option<&'a Shared> {
+pub(crate) unsafe fn free<'a>(state: *mut lua_State, work: u32) -> Option<&'a Shared> {
     // SAFETY: `SHARED` of each function is the place of what is shared, and the
     // interpreter holds on to that. The count of bytes can be read at any time.
     unsafe {
@@ -350,7 +350,7 @@ unsafe fn free<'a>(state: *mut lua_State, work: u32) -> Option<&'a Shared> {
 }
 
 /// The text at a place of the stack. Numbers are none.
-unsafe fn text<'a>(state: *mut lua_State, index: c_int) -> Option<&'a str> {
+pub(crate) unsafe fn text<'a>(state: *mut lua_State, index: c_int) -> Option<&'a str> {
     // SAFETY: The caller lets the value stay on the stack as long as it uses the text.
     unsafe {
         if ffi::lua_type(state, index) != ffi::LUA_TSTRING {
@@ -501,7 +501,7 @@ unsafe fn plain(state: *mut lua_State, index: c_int) -> Option<ScriptValue> {
     }
 }
 
-/// Does what [`METHODS`] has at `method` if it can go wrong in no way. Returns how much it gives
+/// Does what [`METHODS`] has at `method` if nothing is wrong with it. Otherwise it changes nothing. Returns how much it gives
 /// back.
 unsafe fn call_often(
     state: *mut lua_State,
@@ -537,6 +537,15 @@ unsafe fn call_often(
                 shared.need_control("entity:set", id).ok()?;
                 set_property(shared, id, name, Some(value)).ok()?;
                 shared.work.update(|work| work + 1);
+                Some(0)
+            }
+            ("animate", 3) => {
+                let value = match ffi::lua_type(state, 3) {
+                    ffi::LUA_TNUMBER => GraphValue::Number(ffi::lua_tonumber(state, 3)),
+                    ffi::LUA_TBOOLEAN => GraphValue::Switch(ffi::lua_toboolean(state, 3) != 0),
+                    _ => return None,
+                };
+                animate(shared, id, name, value).ok()?;
                 Some(0)
             }
             _ => None,

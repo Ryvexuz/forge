@@ -12,7 +12,7 @@ use preview_stage::{PreviewStage, SheetStage};
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::picture::Picture;
-use viewport_tools::View;
+use viewport_tools::{Lens, View};
 
 use crate::LevelScreen;
 use crate::inspector::asset_path;
@@ -266,20 +266,17 @@ impl Stage {
                 self.drawn = None;
             }
             let editor = &screen.session().editor;
-            let Some(mut picture) = editor.picture(&view) else {
+            if !matches!(view.lens(), Lens::Perspective { .. }) {
+                // The renderer has no such pictures.
                 return Ok(before.is_some());
-            };
+            }
             let seen = screen.staging().seen();
-            picture.view = seen.unwrap_or(picture.view);
-            self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer)
+            let eye = seen.map_or_else(|| view.eye().into(), |seen| seen.eye);
+            self.coming = (self.show).follow_ground(eye, &mut self.renderer)
                 | self.show.wardrobe().waits(&self.renderer);
             if self.coming || self.renderer.has_better_pictures() {
                 self.drawn = None;
             }
-            picture.effects = screen.burning().shown();
-            picture.decals = screen.hanging().shown();
-            screen.wearing().dress(screen.session(), &mut picture);
-            picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
                 seen,
@@ -295,6 +292,15 @@ impl Stage {
             if self.drawn.as_ref() == Some(&now) && !self.renderer.stays() {
                 Ok(true)
             } else {
+                // Everything in the level is gone through for this, so only when it is drawn.
+                let Some(mut picture) = editor.picture(&view) else {
+                    return Ok(before.is_some());
+                };
+                picture.view = seen.unwrap_or(picture.view);
+                picture.effects = screen.burning().shown();
+                picture.decals = screen.hanging().shown();
+                screen.wearing().dress(screen.session(), &mut picture);
+                picture.lights.extend(lamps_of(&picture.effects));
                 let view = self.target.view(output, size, "3D view");
                 let renderer = &mut self.renderer;
                 let done = self.show.frame(&picture, 0.0, |frame| {

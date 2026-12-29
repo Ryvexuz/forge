@@ -63,7 +63,8 @@ impl LevelScreen {
         self.exporting = None;
     }
 
-    fn all_saved(&self) -> Result<(), String> {
+    fn all_saved(&mut self) -> Result<(), String> {
+        self.session.finish_saving();
         if self.session.editor.is_dirty() {
             return Err("the level is not saved yet, and only what is saved is exported".into());
         }

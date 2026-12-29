@@ -8,6 +8,7 @@ use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use live_link::level_document::{GroundLayer, is_identifier};
+use mlua::ffi;
 use mlua::{Error, FromLua as _, Function, Lua, MultiValue, Table, Value, Variadic, Vector};
 
 use crate::entity::Often;
@@ -19,6 +20,7 @@ use crate::host::{
 };
 use crate::interface;
 use crate::net;
+use crate::quick;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
 use crate::value::{MAX_DEPTH, ScriptValue};
@@ -547,7 +549,6 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     r.add_method(
         "animate",
         move |_, this, (name, value): (String, Option<Value>)| {
-            s.need_running("entity:animate")?;
             let value = match value {
                 None | Some(Value::Nil) => GraphValue::Trigger,
                 Some(Value::Boolean(value)) => GraphValue::Switch(value),
@@ -560,12 +561,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                     )));
                 }
             };
-            if s.is_replay() {
-                return Ok(());
-            }
-            let everyone = s.is_for_everyone();
-            s.host(|host| host.set_graph_value(this.0, &name, value, everyone))?
-                .map_err(Error::runtime)
+            animate(&s, this.0, &name, value)
         },
     );
     let s = shared.clone();
@@ -682,6 +678,23 @@ impl<'a> Library<'a> {
             .create_function(move |lua, args: A| function(lua, &shared, args))?;
         self.table.raw_set(name, function)
     }
+
+    /// One that scripts call all the time, see [`quick`].
+    fn add_quick<A, R>(
+        &self,
+        name: &str,
+        usual: ffi::lua_CFunction,
+        function: impl Fn(&Lua, &Rc<Shared>, A) -> Result<R> + 'static,
+    ) -> Result<()>
+    where
+        A: mlua::FromLuaMulti,
+        R: mlua::IntoLuaMulti,
+    {
+        self.add(name, function)?;
+        let whole = self.table.raw_get(name)?;
+        let quick = quick::function(self.lua, self.shared, usual, whole)?;
+        self.table.raw_set(name, quick)
+    }
 }
 
 pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
@@ -713,8 +726,8 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
 }
 
 fn world(lib: &Library<'_>) -> Result<()> {
-    lib.add("time", |_, s, ()| Ok(s.time.get()))?;
-    lib.add("find", |lua, s, name: String| {
+    lib.add_quick("time", quick::time, |_, s, ()| Ok(s.time.get()))?;
+    lib.add_quick("find", quick::find, |lua, s, name: String| {
         entity_or_nil(lua, s.host(|host| host.find_by_name(&name))?)
     })?;
     lib.add("find_all", |lua, s, tag: String| {
@@ -866,6 +879,25 @@ pub(crate) fn raycast(
     table.raw_set("distance", hit.distance)?;
     set_material(lua, shared, &table, hit.point, hit.entity)?;
     Ok(Some(table))
+}
+
+/// The table that tells a script of a touch. Where much falls and rolls these are by far the most
+/// common tables that the engine makes, so it is filled in one go.
+pub(crate) fn touch(lua: &Lua, point: Vec3, normal: Vec3, impulse: f32) -> Result<Table> {
+    // SAFETY: The closure makes one table on a stack that was checked for it and for one value
+    // more, and the names end with a zero. Nothing in it unwinds or needs dropping.
+    unsafe {
+        lua.exec_raw((), |state| {
+            ffi::luaL_checkstack(state, 2, std::ptr::null());
+            ffi::lua_createtable(state, 0, 4);
+            for (name, v) in [(c"point", point), (c"normal", normal)] {
+                ffi::lua_pushvector(state, v.x, v.y, v.z);
+                ffi::lua_rawsetfield(state, -2, name.as_ptr());
+            }
+            ffi::lua_pushnumber(state, f64::from(impulse));
+            ffi::lua_rawsetfield(state, -2, c"impulse".as_ptr());
+        })
+    }
 }
 
 /// Says in the table of a touch what the ground is like there, if it was the ground.
@@ -1501,21 +1533,38 @@ pub(crate) fn basics(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 _ => return fail("math.random needs whole numbers"),
             };
         }
-        let mut rng = s.rng.borrow_mut();
-        let (low, high) = match args.len() {
-            0 => return Ok(rng.next_f64_unit()),
-            1 => (1, bounds[0]),
-            2 => (bounds[0], bounds[1]),
+        let bounds = match args.len() {
+            0 => None,
+            1 => Some((1, bounds[0])),
+            2 => Some((bounds[0], bounds[1])),
             _ => return fail("math.random takes at most two numbers"),
         };
-        if low > high {
+        if let Some((low, high)) = bounds
+            && low > high
+        {
             return fail(format_args!("math.random: {low} to {high} is empty"));
         }
-        // Both bounds are below 2^53, so the span fits and the remainder's bias is negligible.
-        let span = (high - low) as u64 + 1;
-        Ok((low + (rng.next_u64() % span) as i64) as f64)
+        Ok(quick::draw(&mut s.rng.borrow_mut(), bounds))
     })?;
-    math.raw_set("random", random)
+    math.raw_set(
+        "random",
+        quick::function(lua, shared, quick::random, random)?,
+    )
+}
+
+pub(crate) fn animate(
+    shared: &Shared,
+    entity: EntityId,
+    name: &str,
+    value: GraphValue,
+) -> Result<()> {
+    shared.need_running("entity:animate")?;
+    if shared.is_replay() {
+        return Ok(());
+    }
+    let everyone = shared.is_for_everyone();
+    let set = shared.host(|host| host.set_graph_value(entity, name, value, everyone))?;
+    set.map_err(Error::runtime)
 }
 
 fn only_while_loading(shared: &Shared, what: &str) -> Result<()> {

@@ -362,3 +362,58 @@ fn other_things_are_kept_with_the_pictures() {
     fs::remove_dir_all(&given.0).unwrap();
     assert_eq!(fresh().find(sum), None);
 }
+
+#[test]
+fn work_that_is_held_begins_once_it_is_let_go() {
+    let folder = Folder::new("held");
+    let store = store(&folder);
+    let sums = [1, 2].map(|seed| Sum::of(64, 64, Kind::Color, &picture(seed)));
+    let (tell, told) = std::sync::mpsc::channel();
+    for (sum, ends) in sums.into_iter().zip([false, true]) {
+        store.hold(true);
+        let tell = tell.clone();
+        store.later(sum, 1, move || (tell.send(()), None).1, drop);
+        assert!(told.recv_timeout(CALM + CALM / 4).is_err(), "it waits");
+        if ends {
+            store.finish();
+            assert_eq!(told.try_recv(), Ok(()));
+        } else {
+            store.hold(false);
+            assert_eq!(told.recv(), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn memory_goes_back_once_much_was_loaded() {
+    let folder = Folder::new("goes-back");
+    let rgba = picture(80);
+    let sum = Sum::of(64, 64, Kind::Color, &rgba);
+    let store = store(&folder);
+    let packed = pack(64, 64, &rgba, Kind::Color, Care::Good);
+    store.put(sum, &packed).unwrap();
+    let waits = || {
+        lock(&store.later)
+            .waiting
+            .iter()
+            .map(|it| matches!(it.job, Job::LetGo))
+            .collect::<Vec<_>>()
+    };
+
+    assert!(store.get(sum).is_some());
+    assert_eq!(
+        (waits(), store.is_busy()),
+        (vec![], false),
+        "it is not worth it yet"
+    );
+    lock(&store.later).handed = MUCH - 1;
+    assert!(store.get(sum).is_some());
+    assert_eq!((waits(), store.is_busy()), (vec![true], true));
+    // A level that is larger still is loaded before anything is given back, and that once.
+    lock(&store.later).handed = MUCH - 1;
+    assert!(store.part(sum, |_, _| 0).is_some());
+    assert_eq!(waits(), [true]);
+    store.finish();
+    assert_eq!((waits(), store.is_busy()), (vec![], false));
+    assert_eq!(lock(&store.later).handed, 0);
+}

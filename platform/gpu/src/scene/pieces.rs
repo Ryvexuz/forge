@@ -6,11 +6,11 @@ use super::levels::{Cut, CutPart, Sight};
 use super::model::stretch;
 use super::models::Drawn;
 use super::pipelines::layout;
+use super::quick::Quick;
 use super::renderer::{Stream, bind};
 use super::timing::{Part, Stamps};
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable, cast_slice};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -146,7 +146,7 @@ pub(super) struct Pieces {
     /// And how many it would have had from them but for what stands before them.
     pub hidden: u64,
     /// Which list has a part of a placed model, in one of the views.
-    lists: HashMap<(usize, u32, u32), u32>,
+    lists: Quick<(usize, u32, u32), u32>,
     /// What there is to do for this picture: the model, and how many groups of threads that takes.
     todo: Vec<(u32, u32)>,
     /// What the last picture hides waits for this one.
@@ -216,7 +216,7 @@ impl Pieces {
             },
             triangles: 0,
             hidden: 0,
-            lists: HashMap::new(),
+            lists: Quick::default(),
             todo: Vec::new(),
             hides: false,
             groups: None,
@@ -263,7 +263,9 @@ impl Pieces {
     /// Which list to draw for one of the views, if this is drawn from one.
     pub(super) fn list(&self, view: usize, drawn: &Drawn) -> Option<u32> {
         let key = (view, drawn.of, drawn.part());
-        self.lists.get(&key).copied().filter(|_| drawn.fine)
+        (drawn.fine)
+            .then(|| self.lists.get(&key).copied())
+            .flatten()
     }
 
     /// Starts anew. `parts` are those of the placed models, and `views` the planes around what each of

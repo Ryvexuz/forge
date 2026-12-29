@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 
 /// Slices into the distance, see `mist_metres` in light.wgsl.
 const SLICES: u32 = 64;
-/// Share of a new look in what is known after it. A cell gets one in every other frame, at another place
-/// in it each time.
+/// Share of a new look in what is known after it. A cell gets one in every other frame, or as often in a second where
+/// there are more than 30 of them, at another place in it each time.
 const NEW: f32 = 0.2;
 /// Metres and cosine of the turn from one picture to the next. After more than that all is found anew.
 const JUMP_M: f32 = 2.0;
@@ -27,6 +27,7 @@ struct Numbers {
     much: [f32; 4],
     color: [f32; 4],
     shift: [f32; 4],
+    turn: [u32; 4],
 }
 
 struct Works {
@@ -54,6 +55,8 @@ pub(super) struct Cells {
     add: [wgpu::BindGroup; 2],
     pub sum: wgpu::TextureView,
     turn: u32,
+    /// One cell of how many has a look in a frame, a power of two.
+    every: u32,
     then: Option<([f32; 16], Vec3, Vec3)>,
 }
 
@@ -187,6 +190,7 @@ impl Air {
             numbers,
             sum,
             turn: 0,
+            every: 2,
             then: None,
         }
     }
@@ -214,7 +218,11 @@ impl Air {
         pass.set_bind_group(0, frame, &[]);
         pass.set_pipeline(&works.scatter);
         pass.set_bind_group(1, &cells.scatter[odd], &[]);
-        pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(4), deep.div_ceil(4));
+        pass.dispatch_workgroups(
+            across.div_ceil(4 * cells.every),
+            down.div_ceil(4),
+            deep.div_ceil(4),
+        );
         pass.set_pipeline(&works.add);
         pass.set_bind_group(1, &cells.add[odd], &[]);
         pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(8), 1);
@@ -262,19 +270,25 @@ fn make(
     }
 }
 
+/// One cell of how many has a look when a frame does that part of its work: the nearest power of two.
+fn every(pace: f64) -> u32 {
+    2 << (-pace.log2()).round().clamp(0.0, 2.0) as u32
+}
+
 impl Cells {
     /// What is known is of no use.
     pub(super) fn forget(&mut self) {
         self.then = None;
     }
 
-    /// Goes on to the next frame.
+    /// Goes on to the next frame. `pace` is which part of its work that does, see [`super::governor::Rays::pace`].
     pub(super) fn turn(
         &mut self,
         ctx: &GpuContext,
         mist: &Mist,
         view_proj: [f32; 16],
         view: &View,
+        pace: f64,
     ) {
         let then = self.then.replace((view_proj, view.eye, view.forward));
         let before = then.and_then(|(before, eye, forward)| {
@@ -283,8 +297,9 @@ impl Cells {
             near.then_some(before)
         });
         self.turn = self.turn.wrapping_add(1);
+        self.every = every(pace);
         // Each cell takes the next point when it has its turn. After that many they begin again.
-        let at = self.turn / 2 % 1024 + 1;
+        let at = self.turn / self.every % 1024 + 1;
         let [r, g, b] = mist.color;
         let numbers = Numbers {
             before: before.unwrap_or_default(),
@@ -295,13 +310,30 @@ impl Cells {
                 mist.forward.clamp(-0.95, 0.95),
             ],
             color: [r, g, b, if before.is_some() { NEW } else { 1.0 }],
-            shift: [
-                spread(at, 2),
-                spread(at, 3),
-                spread(at, 5),
-                (self.turn & 1) as f32,
-            ],
+            shift: [spread(at, 2), spread(at, 3), spread(at, 5), 0.0],
+            turn: [self.turn, self.every, 0, 0],
         };
         ctx.queue.write_buffer(&self.numbers, 0, bytes_of(&numbers));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cells_have_a_look_as_often_in_a_second_with_more_pictures() {
+        for (pictures, every) in [
+            (20.0, 2),
+            (30.0, 2),
+            (40.0, 2),
+            (56.0, 4),
+            (60.0, 4),
+            (120.0, 8),
+        ] {
+            assert_eq!(
+                super::every(f64::min(30.0 / pictures, 1.0)),
+                every,
+                "{pictures}"
+            );
+        }
     }
 }

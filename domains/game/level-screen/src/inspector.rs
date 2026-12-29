@@ -149,6 +149,8 @@ struct Seen {
     revision: u64,
     ids: Vec<u64>,
     parts: Vec<Components>,
+    /// The same once more, for [`Work::read`].
+    lent: Vec<Components>,
 }
 
 impl Seen {
@@ -164,6 +166,7 @@ impl Seen {
             let all = editor.selection().iter();
             let all = all.filter_map(|&id| Some((id, editor.components(id)?.into_owned())));
             (self.ids, self.parts) = all.unzip();
+            self.lent.clone_from(&self.parts);
         }
     }
 }
@@ -176,6 +179,7 @@ struct Work<'a> {
     steps: &'a mut Steps,
     ids: &'a [u64],
     parts: &'a [Components],
+    lent: &'a mut [Components],
     files: &'a Files,
     events: &'a mut BankEvents,
     casts: &'a mut Casts,
@@ -367,16 +371,17 @@ impl Work<'_> {
         });
     }
 
+    /// One accessor serves reading and writing. For reading it gets objects of which there are two,
+    /// for a copy of each selected one for each row takes most of a frame.
     fn read<F, T>(
-        &self,
+        &mut self,
         field: &mut impl FnMut(&mut Components) -> Option<&mut F>,
         get: impl Fn(&F) -> T,
     ) -> Vec<T> {
         let mut all = Vec::with_capacity(self.parts.len());
-        for parts in self.parts {
-            // One accessor serves reading and writing, so reading needs a copy.
-            let mut parts = parts.clone();
-            all.extend(field(&mut parts).map(|value| get(value)));
+        for (lent, parts) in self.lent.iter_mut().zip(self.parts) {
+            all.extend(field(lent).map(|value| get(value)));
+            debug_assert!(lent == parts, "an accessor changes nothing");
         }
         all
     }
@@ -521,6 +526,7 @@ impl Inspector {
             steps,
             ids: &seen.ids,
             parts: &seen.parts,
+            lent: &mut seen.lent,
             files,
             events,
             casts,

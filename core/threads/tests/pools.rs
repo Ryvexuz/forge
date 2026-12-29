@@ -195,3 +195,35 @@ fn a_panic_comes_back_to_whoever_asked() {
         assert_eq!(pool.each(3, |i| i), [0, 1, 2], "{pool:?}");
     }
 }
+
+#[test]
+fn work_that_nobody_waits_for_yet_goes_on_beside() {
+    for pool in all_pools() {
+        let all: Vec<_> = (0..200)
+            .map(|i| pool.later(move || (i, mixed(i))))
+            .collect();
+        for (i, later) in all.into_iter().enumerate() {
+            assert_eq!(later.wait(), (i, mixed(i)), "{pool:?}");
+        }
+        // A thread of the pool may wait for what another one has to do.
+        let own = pool.clone();
+        let inner = pool.run(move || own.later(|| mixed(3)).wait());
+        assert_eq!(inner, mixed(3), "{pool:?}");
+    }
+    // It begins without anybody asking.
+    let (tell, told) = std::sync::mpsc::channel();
+    let later = Pool::new(1).later(move || tell.send(name()).unwrap());
+    let done_by = told.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_ne!(done_by, name());
+    later.wait();
+}
+
+#[test]
+fn a_panic_reaches_whoever_waits() {
+    for pool in all_pools() {
+        let later = pool.later(|| panic!("no"));
+        let asked = catch_unwind(AssertUnwindSafe(|| -> () { later.wait() }));
+        assert!(asked.is_err(), "{pool:?}");
+        assert_eq!(pool.each(3, |i| i), [0, 1, 2], "{pool:?}");
+    }
+}

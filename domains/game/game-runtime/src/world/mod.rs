@@ -71,6 +71,7 @@ mod sound;
 mod speaker;
 mod state;
 mod stream;
+mod table;
 mod touch;
 mod translating;
 mod vehicles;

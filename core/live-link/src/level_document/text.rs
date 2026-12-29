@@ -27,16 +27,29 @@ use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, Terrain
 
 /// The shortest text that reads back as the same number.
 pub(super) fn number(value: impl std::fmt::Debug) -> String {
-    let text = format!("{value:?}");
-    match text.strip_suffix(".0") {
-        Some(whole) => whole.to_owned(),
-        None => text,
+    let mut out = String::new();
+    push_number(value, &mut out);
+    out
+}
+
+fn push_number(value: impl std::fmt::Debug, out: &mut String) {
+    // Writing to a text does not fail.
+    let _ = write!(out, "{value:?}");
+    if out.ends_with(".0") {
+        out.truncate(out.len() - 2);
     }
 }
 
 pub(super) fn numbers(values: &[f32]) -> String {
-    let all: Vec<_> = values.iter().map(number).collect();
-    all.join(" ")
+    // Room for numbers as long as they usually are.
+    let mut out = String::with_capacity(values.len() * 12);
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        push_number(value, &mut out);
+    }
+    out
 }
 
 pub(super) fn quoted(text: &str) -> String {

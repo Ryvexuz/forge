@@ -1330,7 +1330,7 @@ impl Rehearsal<'_> {
             let way = way * (1.0 / left);
             let ahead = match by_camera {
                 true => {
-                    let ahead = self.game().picture().view.forward;
+                    let ahead = self.game().view().forward;
                     let flat = Vec3::new(ahead.x, 0.0, ahead.z).try_normalize_scaled();
                     flat.ok_or("the camera looks straight down, so it has no way ahead")?
                 }
@@ -1362,7 +1362,7 @@ impl Rehearsal<'_> {
         };
         let angles = |game: &Game| -> Result<[f32; 2], String> {
             let at = place(game)?;
-            let view = game.picture().view;
+            let view = game.view();
             let to = (at - view.eye).normalize();
             let turned = view.forward.x.atan2(-view.forward.z);
             let wanted = to.x.atan2(-to.z);
@@ -1373,7 +1373,7 @@ impl Rehearsal<'_> {
         // Pixels for a radian: around to the right, and up.
         let mut gain = [300.0_f32, -300.0];
         let mut before = angles(self.game())?;
-        let turned = |game: &Game| game.picture().view.forward;
+        let turned = |game: &Game| game.view().forward;
         let between = |a: Vec3, b: Vec3| (a - b).length();
         let (mut most_turned, mut most_back) = (0.0_f32, 0.0_f32);
         for tries in 0..AIM_TRIES {
@@ -1575,7 +1575,7 @@ impl Rehearsal<'_> {
         }
         if let Some(mut image) = image {
             if let Some(drawing) = &drawing {
-                let view = self.game().picture().view;
+                let view = self.game().view();
                 let (width, height) = (image.width, image.height);
                 nav_picture::draw(&mut image.rgba, width, height, view, drawing);
             }
