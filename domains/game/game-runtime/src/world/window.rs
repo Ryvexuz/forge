@@ -128,7 +128,7 @@ fn turn(
             return Ok(());
         }
         display.window.hold_mouse(game.holds_mouse());
-        let view = game.picture().view;
+        let view = game.view();
         for problem in speaker.play(game, &view) {
             eprintln!("warning: {problem}");
         }

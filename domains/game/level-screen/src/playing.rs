@@ -464,7 +464,7 @@ impl Playing {
             return Ok(true);
         };
         if let Some(speaker) = &mut self.speaker {
-            let view = game.picture().view;
+            let view = game.view();
             for problem in speaker.play(game, &view) {
                 messages.add(LogLevel::Warning, problem);
             }
