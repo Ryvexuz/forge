@@ -2248,24 +2248,27 @@ fn face_divergence_integral(
             for &(ua, ub) in &u_spans {
                 let umid = 0.5 * (ua + ub);
                 let uhalf = 0.5 * (ub - ua);
+                let mut u_nodes = [0.0; 16];
+                let mut u_weights = [0.0; 16];
+                for iu in 0..16 {
+                    u_nodes[iu] = umid + uhalf * GL16_NODES[iu];
+                    u_weights[iu] = uhalf * GL16_WEIGHTS[iu];
+                }
                 for &(va, vb) in &v_spans {
                     let vmid = 0.5 * (va + vb);
                     let vhalf = 0.5 * (vb - va);
-                    for iu in 0..16 {
-                        let u = umid + uhalf * GL16_NODES[iu];
-                        let wu = uhalf * GL16_WEIGHTS[iu];
-                        for iv in 0..16 {
-                            let v = vmid + vhalf * GL16_NODES[iv];
-                            let wv = vhalf * GL16_WEIGHTS[iv];
-                            let w = wu * wv;
-                            let (pt, raw_cross) = surf.point_and_cross(u, v)?;
-                            let c = scale3(raw_cross, s);
-                            area += w * norm3(c);
-                            vol_3x += w * dot3(pt, c);
-                            for k in 0..3 {
-                                moment_2x[k] += w * pt[k] * pt[k] * c[k];
-                            }
-                        }
+                    let mut v_nodes = [0.0; 16];
+                    let mut v_weights = [0.0; 16];
+                    for iv in 0..16 {
+                        v_nodes[iv] = vmid + vhalf * GL16_NODES[iv];
+                        v_weights[iv] = vhalf * GL16_WEIGHTS[iv];
+                    }
+                    let (sa, sv, sm) =
+                        surf.integrate_gl16_span(&u_nodes, &u_weights, &v_nodes, &v_weights, s)?;
+                    area += sa;
+                    vol_3x += sv;
+                    for k in 0..3 {
+                        moment_2x[k] += sm[k];
                     }
                 }
             }
