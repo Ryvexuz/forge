@@ -394,53 +394,63 @@ pub fn polyfit(x: &[f64], y: &[f64], degree: usize) -> Result<Poly, PolyError> {
         (center, half_span)
     };
 
-    // Build Vandermonde matrix V (m x n_cols) in highest-degree-first order.
-    let mut a = vec![0.0_f64; m * n_cols];
-    for (i, &xi) in x.iter().enumerate() {
+    // Build Vandermonde matrix V (m x n_cols) in column-major layout (col * m + row)
+    // in highest-degree-first order so column scaling and Householder QR stream contiguously.
+    let mut a = vec![0.0_f64; n_cols * m];
+    let mut u_vals = Vec::with_capacity(m);
+    for &xi in x {
         let u = (xi - mu) / h;
         if !u.is_finite() {
             return Err(PolyError::NonFiniteValue);
         }
-        let row = i * n_cols;
-        let mut pow = 1.0_f64;
-        for col in (0..n_cols).rev() {
-            a[row + col] = pow;
-            if col > 0 {
-                pow *= u;
-                if !pow.is_finite() {
-                    return Err(PolyError::NonFiniteValue);
-                }
+        u_vals.push(u);
+    }
+    // Last column (degree 0) is all 1.0; build leftward by multiplying by u.
+    let last_col = (n_cols - 1) * m;
+    a[last_col..last_col + m].fill(1.0);
+    for col in (0..n_cols - 1).rev() {
+        let (left, right) = a.split_at_mut((col + 1) * m);
+        let dst = &mut left[col * m..];
+        let src = &right[..m];
+        for ((d, &s), &u) in dst.iter_mut().zip(src).zip(&u_vals) {
+            let p = s * u;
+            if !p.is_finite() {
+                return Err(PolyError::NonFiniteValue);
             }
+            *d = p;
         }
     }
 
     // Column-scale the Vandermonde matrix to unit 2-norm per column.
     let mut col_norms = vec![0.0_f64; n_cols];
-    for col in 0..n_cols {
+    for (col, cn) in col_norms.iter_mut().enumerate() {
+        let col_slice = &mut a[col * m..(col + 1) * m];
         let mut max_abs = 0.0_f64;
-        for row in 0..m {
-            max_abs = max_abs.max(a[row * n_cols + col].abs());
+        for &v in col_slice.iter() {
+            max_abs = max_abs.max(v.abs());
         }
         if max_abs == 0.0 || !max_abs.is_finite() {
             return Err(PolyError::RankDeficient);
         }
+        let inv_max = 1.0 / max_abs;
         let mut sum_sq = 0.0_f64;
-        for row in 0..m {
-            let s = a[row * n_cols + col] / max_abs;
+        for &v in col_slice.iter() {
+            let s = v * inv_max;
             sum_sq += s * s;
         }
         let norm = max_abs * sum_sq.sqrt();
         if norm == 0.0 || !norm.is_finite() {
             return Err(PolyError::RankDeficient);
         }
-        col_norms[col] = norm;
-        for row in 0..m {
-            a[row * n_cols + col] /= norm;
+        *cn = norm;
+        let inv_norm = 1.0 / norm;
+        for v in col_slice.iter_mut() {
+            *v *= inv_norm;
         }
     }
 
     let mut rhs = y.to_vec();
-    let scaled_sol = householder_qr_solve(&mut a, &mut rhs, m, n_cols)?;
+    let scaled_sol = householder_qr_solve_col_major(&mut a, &mut rhs, m, n_cols)?;
 
     let mut coeffs_u = Vec::with_capacity(n_cols);
     for (z, &cn) in scaled_sol.into_iter().zip(&col_norms) {
@@ -481,9 +491,9 @@ pub fn polyfit(x: &[f64], y: &[f64], degree: usize) -> Result<Poly, PolyError> {
     Poly::new(coeffs_x)
 }
 
-/// Solves `min_x ||A x - b||_2` for `A` (`m x n_cols`, `m >= n_cols`) via
-/// Householder QR factorization and back-substitution.
-fn householder_qr_solve(
+/// Solves `min_x ||A x - b||_2` for column-major `A` (`m x n_cols`, `m >= n_cols`)
+/// via Householder QR factorization and back-substitution.
+fn householder_qr_solve_col_major(
     a: &mut [f64],
     b: &mut [f64],
     m: usize,
@@ -492,65 +502,83 @@ fn householder_qr_solve(
     let mut u = vec![0.0_f64; m];
 
     for k in 0..n_cols {
+        let (col_k, rest) = a[k * m..].split_at_mut(m);
+        let tail_k = &mut col_k[k..m];
         let mut scale = 0.0_f64;
-        for i in k..m {
-            scale = scale.max(a[i * n_cols + k].abs());
+        for &v in tail_k.iter() {
+            scale = scale.max(v.abs());
         }
         if scale == 0.0 || !scale.is_finite() {
             return Err(PolyError::RankDeficient);
         }
 
+        let inv_scale = 1.0 / scale;
+        let u_tail = &mut u[k..m];
         let mut norm_sq = 0.0_f64;
-        for i in k..m {
-            let s = a[i * n_cols + k] / scale;
-            u[i] = s;
+        for (ui, &ai) in u_tail.iter_mut().zip(tail_k.iter()) {
+            let s = ai * inv_scale;
+            *ui = s;
             norm_sq += s * s;
         }
         let norm = norm_sq.sqrt();
-        let sigma = if u[k] >= 0.0 { norm } else { -norm };
-        let v0 = u[k] + sigma;
+        let sigma = if u_tail[0] >= 0.0 { norm } else { -norm };
+        let v0 = u_tail[0] + sigma;
         let tau = v0 / sigma;
-        u[k] = 1.0;
-        for val in u.iter_mut().take(m).skip(k + 1) {
-            *val /= v0;
+        let inv_v0 = 1.0 / v0;
+        u_tail[0] = 1.0;
+        for val in &mut u_tail[1..] {
+            *val *= inv_v0;
         }
 
-        a[k * n_cols + k] = -sigma * scale;
-        for i in (k + 1)..m {
-            a[i * n_cols + k] = 0.0;
-        }
+        tail_k[0] = -sigma * scale;
+        tail_k[1..].fill(0.0);
 
-        for j in (k + 1)..n_cols {
-            let mut dot = 0.0_f64;
-            for i in k..m {
-                dot += u[i] * a[i * n_cols + j];
+        let u_ro: &[f64] = &u[k..m];
+        for j_rel in 0..(n_cols - 1 - k) {
+            let col_j = &mut rest[j_rel * m + k..(j_rel + 1) * m];
+            let mut dot0 = 0.0_f64;
+            let mut dot1 = 0.0_f64;
+            let mut dot2 = 0.0_f64;
+            let mut dot3 = 0.0_f64;
+            let (u4, u_rem) = u_ro.as_chunks::<4>();
+            let (c4, c_rem) = col_j.as_chunks::<4>();
+            for (uc, cc) in u4.iter().zip(c4.iter()) {
+                dot0 += uc[0] * cc[0];
+                dot1 += uc[1] * cc[1];
+                dot2 += uc[2] * cc[2];
+                dot3 += uc[3] * cc[3];
+            }
+            let mut dot = (dot0 + dot1) + (dot2 + dot3);
+            for (&ui, &ci) in u_rem.iter().zip(c_rem.iter()) {
+                dot += ui * ci;
             }
             let factor = tau * dot;
-            for i in k..m {
-                a[i * n_cols + j] -= factor * u[i];
+            for (ci, &ui) in col_j.iter_mut().zip(u_ro.iter()) {
+                *ci -= factor * ui;
             }
         }
 
+        let b_tail = &mut b[k..m];
         let mut dot_b = 0.0_f64;
-        for i in k..m {
-            dot_b += u[i] * b[i];
+        for (&ui, &bi) in u_ro.iter().zip(b_tail.iter()) {
+            dot_b += ui * bi;
         }
         let factor_b = tau * dot_b;
-        for i in k..m {
-            b[i] -= factor_b * u[i];
+        for (bi, &ui) in b_tail.iter_mut().zip(u_ro.iter()) {
+            *bi -= factor_b * ui;
         }
     }
 
     let mut max_diag = 0.0_f64;
     for k in 0..n_cols {
-        max_diag = max_diag.max(a[k * n_cols + k].abs());
+        max_diag = max_diag.max(a[k * m + k].abs());
     }
     if max_diag == 0.0 || !max_diag.is_finite() {
         return Err(PolyError::RankDeficient);
     }
     let diag_tol = max_diag * 1e-15;
     for k in 0..n_cols {
-        if a[k * n_cols + k].abs() <= diag_tol {
+        if a[k * m + k].abs() <= diag_tol {
             return Err(PolyError::RankDeficient);
         }
     }
@@ -559,9 +587,9 @@ fn householder_qr_solve(
     for k in (0..n_cols).rev() {
         let mut sum = b[k];
         for j in (k + 1)..n_cols {
-            sum -= a[k * n_cols + j] * sol[j];
+            sum -= a[j * m + k] * sol[j];
         }
-        let val = sum / a[k * n_cols + k];
+        let val = sum / a[k * m + k];
         if !val.is_finite() {
             return Err(PolyError::RankDeficient);
         }

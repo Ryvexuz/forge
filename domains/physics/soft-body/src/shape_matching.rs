@@ -467,6 +467,9 @@ pub struct ShapeMatchBody {
     rest: Vec<V3>,
     masses: Vec<f64>,
     rest_com: V3,
+    rest_q: Vec<V3>,
+    inv_total_mass: f64,
+    max_q: f64,
     aqq_inv: Option<M3>,
 }
 
@@ -478,14 +481,27 @@ impl ShapeMatchBody {
     /// [`ShapeMatchError::InvalidMass`] or [`ShapeMatchError::NonFinite`].
     pub fn new(rest: Vec<V3>, masses: Vec<f64>) -> Result<Self, ShapeMatchError> {
         let rest_com = center_of_mass(&rest, &masses)?;
+        let total_mass: f64 = masses.iter().sum();
+        let inv_total_mass = 1.0 / total_mass;
+        let mut rest_q = Vec::with_capacity(rest.len());
+        let mut max_q = 0.0_f64;
         let mut aqq = [[0.0; 3]; 3];
-        for (x0, m) in rest.iter().zip(&masses) {
+        for (x0, &m) in rest.iter().zip(&masses) {
             let q = sub_v(x0, &rest_com);
-            for (r, row) in aqq.iter_mut().enumerate() {
-                for (c, e) in row.iter_mut().enumerate() {
-                    *e += m * q[r] * q[c];
-                }
-            }
+            rest_q.push(q);
+            max_q = max_q.max(q[0].abs()).max(q[1].abs()).max(q[2].abs());
+            let mq0 = m * q[0];
+            let mq1 = m * q[1];
+            let mq2 = m * q[2];
+            aqq[0][0] += mq0 * q[0];
+            aqq[0][1] += mq0 * q[1];
+            aqq[0][2] += mq0 * q[2];
+            aqq[1][0] += mq1 * q[0];
+            aqq[1][1] += mq1 * q[1];
+            aqq[1][2] += mq1 * q[2];
+            aqq[2][0] += mq2 * q[0];
+            aqq[2][1] += mq2 * q[1];
+            aqq[2][2] += mq2 * q[2];
         }
         if !m_is_finite(&aqq) {
             return Err(ShapeMatchError::NonFinite {
@@ -496,6 +512,9 @@ impl ShapeMatchBody {
             rest,
             masses,
             rest_com,
+            rest_q,
+            inv_total_mass,
+            max_q,
             aqq_inv: inverse(&aqq),
         })
     }
@@ -525,16 +544,12 @@ impl ShapeMatchBody {
         self.rest.is_empty()
     }
 
-    /// Goal positions `gᵢ = T·(x⁰ᵢ − c⁰) + c` for the current configuration.
-    ///
-    /// # Errors
-    /// [`ShapeMatchError::LengthMismatch`], [`ShapeMatchError::NonFinite`],
-    /// [`ShapeMatchError::InvalidParameter`] (β outside `[0, 1]`) and
-    /// [`ShapeMatchError::Degenerate`] (rigid mode on collinear points, linear
-    /// mode on coplanar points or a singular best-fit linear map).
-    pub fn goals(&self, current: &[V3], mode: Mode) -> Result<Vec<V3>, ShapeMatchError> {
+    fn compute_transform(
+        &self,
+        current: &[V3],
+        mode: Mode,
+    ) -> Result<(V3, M3, f64), ShapeMatchError> {
         check_len(self.rest.len(), current.len())?;
-        validate_points(current, "current positions")?;
         if let Mode::Linear { beta } = mode
             && !(0.0..=1.0).contains(&beta)
         {
@@ -543,16 +558,38 @@ impl ShapeMatchBody {
                 value: beta,
             });
         }
-        let c = com_unchecked(current, &self.masses);
-        let mut apq = [[0.0; 3]; 3];
-        for ((x, x0), m) in current.iter().zip(&self.rest).zip(&self.masses) {
-            let p = sub_v(x, &c);
-            let q = sub_v(x0, &self.rest_com);
-            for (r, row) in apq.iter_mut().enumerate() {
-                for (col, e) in row.iter_mut().enumerate() {
-                    *e += m * p[r] * q[col];
-                }
+        // Single pass: validate finiteness, compute centre of mass, and track max |x|.
+        let mut acc = [0.0_f64; 3];
+        let mut max_x = 0.0_f64;
+        for (p, &m) in current.iter().zip(&self.masses) {
+            let (px, py, pz) = (p[0], p[1], p[2]);
+            if !(px.is_finite() & py.is_finite() & pz.is_finite()) {
+                return Err(ShapeMatchError::NonFinite {
+                    what: "current positions",
+                });
             }
+            max_x = max_x.max(px.abs()).max(py.abs()).max(pz.abs());
+            acc[0] += m * px;
+            acc[1] += m * py;
+            acc[2] += m * pz;
+        }
+        let inv_m = self.inv_total_mass;
+        let c = [acc[0] * inv_m, acc[1] * inv_m, acc[2] * inv_m];
+        let mut apq = [[0.0; 3]; 3];
+        for ((x, q), &m) in current.iter().zip(&self.rest_q).zip(&self.masses) {
+            let mp0 = m * (x[0] - c[0]);
+            let mp1 = m * (x[1] - c[1]);
+            let mp2 = m * (x[2] - c[2]);
+            let (q0, q1, q2) = (q[0], q[1], q[2]);
+            apq[0][0] += mp0 * q0;
+            apq[0][1] += mp0 * q1;
+            apq[0][2] += mp0 * q2;
+            apq[1][0] += mp1 * q0;
+            apq[1][1] += mp1 * q1;
+            apq[1][2] += mp1 * q2;
+            apq[2][0] += mp2 * q0;
+            apq[2][1] += mp2 * q1;
+            apq[2][2] += mp2 * q2;
         }
         if !m_is_finite(&apq) || !v_is_finite(&c) {
             return Err(ShapeMatchError::NonFinite {
@@ -572,19 +609,31 @@ impl ShapeMatchBody {
                 add_scaled(&scale(&rot, 1.0 - beta), &linear, beta)
             }
         };
-        let goals: Vec<V3> = self
-            .rest
-            .iter()
-            .map(|x0| {
-                let g = mul_v(&t, &sub_v(x0, &self.rest_com));
-                [g[0] + c[0], g[1] + c[1], g[2] + c[2]]
-            })
-            .collect();
-        if goals.iter().all(v_is_finite) {
-            Ok(goals)
-        } else {
-            Err(ShapeMatchError::NonFinite { what: "goals" })
+        Ok((c, t, max_x))
+    }
+
+    /// Goal positions `gᵢ = T·(x⁰ᵢ − c⁰) + c` for the current configuration.
+    ///
+    /// # Errors
+    /// [`ShapeMatchError::LengthMismatch`], [`ShapeMatchError::NonFinite`],
+    /// [`ShapeMatchError::InvalidParameter`] (β outside `[0, 1]`) and
+    /// [`ShapeMatchError::Degenerate`] (rigid mode on collinear points, linear
+    /// mode on coplanar points or a singular best-fit linear map).
+    pub fn goals(&self, current: &[V3], mode: Mode) -> Result<Vec<V3>, ShapeMatchError> {
+        let (c, t, _) = self.compute_transform(current, mode)?;
+        let mut goals = Vec::with_capacity(self.rest_q.len());
+        for q in &self.rest_q {
+            let g = [
+                t[0][0] * q[0] + t[0][1] * q[1] + t[0][2] * q[2] + c[0],
+                t[1][0] * q[0] + t[1][1] * q[1] + t[1][2] * q[2] + c[1],
+                t[2][0] * q[0] + t[2][1] * q[1] + t[2][2] * q[2] + c[2],
+            ];
+            if !v_is_finite(&g) {
+                return Err(ShapeMatchError::NonFinite { what: "goals" });
+            }
+            goals.push(g);
         }
+        Ok(goals)
     }
 
     /// One explicit Müller 2005 step: `v += α(g − x)/dt + dt·a_ext`, then
@@ -622,15 +671,64 @@ impl ShapeMatchBody {
         }
         check_len(self.rest.len(), x.len())?;
         check_len(self.rest.len(), v.len())?;
-        validate_points(v, "velocities")?;
-        let goals = self.goals(x, mode)?;
+        let mut max_v = 0.0_f64;
+        for vi in v.iter() {
+            if !(vi[0].is_finite() & vi[1].is_finite() & vi[2].is_finite()) {
+                return Err(ShapeMatchError::NonFinite { what: "velocities" });
+            }
+            max_v = max_v.max(vi[0].abs()).max(vi[1].abs()).max(vi[2].abs());
+        }
+        let (c, t, max_x) = self.compute_transform(x, mode)?;
+
+        let dt_a = [
+            dt * external_accel[0],
+            dt * external_accel[1],
+            dt * external_accel[2],
+        ];
+        let t_max = t.iter().flatten().fold(0.0_f64, |acc, &e| acc.max(e.abs()));
+        let c_max = c[0].abs().max(c[1].abs()).max(c[2].abs());
+        let a_max = dt_a[0].abs().max(dt_a[1].abs()).max(dt_a[2].abs());
+        let g_bound = 3.0 * t_max * self.max_q + c_max;
+        let alpha_over_dt = alpha / dt;
+        let nv_bound = max_v + alpha_over_dt * (g_bound + max_x) + a_max;
+        let nx_bound = max_x + dt * nv_bound;
+
+        // Fast zero-allocation in-place pass when overflow to non-finite is provably impossible.
+        if g_bound < 1e100 && nv_bound < 1e100 && nx_bound < 1e100 {
+            let (t00, t01, t02) = (t[0][0], t[0][1], t[0][2]);
+            let (t10, t11, t12) = (t[1][0], t[1][1], t[1][2]);
+            let (t20, t21, t22) = (t[2][0], t[2][1], t[2][2]);
+            let (cx, cy, cz) = (c[0], c[1], c[2]);
+            for ((xi, vi), q) in x.iter_mut().zip(v.iter_mut()).zip(&self.rest_q) {
+                let g0 = t00 * q[0] + t01 * q[1] + t02 * q[2] + cx;
+                let g1 = t10 * q[0] + t11 * q[1] + t12 * q[2] + cy;
+                let g2 = t20 * q[0] + t21 * q[1] + t22 * q[2] + cz;
+                let nv0 = vi[0] + alpha * (g0 - xi[0]) / dt + dt_a[0];
+                let nv1 = vi[1] + alpha * (g1 - xi[1]) / dt + dt_a[1];
+                let nv2 = vi[2] + alpha * (g2 - xi[2]) / dt + dt_a[2];
+                vi[0] = nv0;
+                vi[1] = nv1;
+                vi[2] = nv2;
+                xi[0] += dt * nv0;
+                xi[1] += dt * nv1;
+                xi[2] += dt * nv2;
+            }
+            return Ok(());
+        }
+
+        // Fallback staging path for extreme magnitudes so x and v remain untouched on overflow.
         let mut new_x = Vec::with_capacity(x.len());
         let mut new_v = Vec::with_capacity(v.len());
-        for ((xi, vi), gi) in x.iter().zip(v.iter()).zip(&goals) {
+        for ((xi, vi), q) in x.iter().zip(v.iter()).zip(&self.rest_q) {
+            let g = mul_v(&t, q);
+            let gi = [g[0] + c[0], g[1] + c[1], g[2] + c[2]];
+            if !v_is_finite(&gi) {
+                return Err(ShapeMatchError::NonFinite { what: "goals" });
+            }
             let mut nv = *vi;
             let mut nx = *xi;
             for k in 0..3 {
-                nv[k] += alpha * (gi[k] - xi[k]) / dt + dt * external_accel[k];
+                nv[k] += alpha * (gi[k] - xi[k]) / dt + dt_a[k];
                 nx[k] += dt * nv[k];
             }
             if !v_is_finite(&nv) || !v_is_finite(&nx) {

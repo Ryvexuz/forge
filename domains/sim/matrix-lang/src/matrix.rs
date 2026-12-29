@@ -310,15 +310,37 @@ impl Index {
 impl Matrix {
     #[must_use]
     pub fn transpose(&self) -> Self {
-        let mut data = Vec::with_capacity(self.data.len());
-        for c in 0..self.cols {
-            for r in 0..self.rows {
-                data.push(self.data[r * self.cols + c]);
+        let rows = self.rows;
+        let cols = self.cols;
+        let len = self.data.len();
+        if rows <= 1 || cols <= 1 {
+            return Self {
+                rows: cols,
+                cols: rows,
+                data: self.data.clone(),
+            };
+        }
+        let mut data = vec![0.0_f64; len];
+        const TILE: usize = 32;
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let r_end = (r0 + TILE).min(rows);
+            let mut c0 = 0usize;
+            while c0 < cols {
+                let c_end = (c0 + TILE).min(cols);
+                for r in r0..r_end {
+                    let src_row = &self.data[r * cols..];
+                    for c in c0..c_end {
+                        data[c * rows + r] = src_row[c];
+                    }
+                }
+                c0 += TILE;
             }
+            r0 += TILE;
         }
         Self {
-            rows: self.cols,
-            cols: self.rows,
+            rows: cols,
+            cols: rows,
             data,
         }
     }
@@ -652,23 +674,35 @@ impl Matrix {
         let s = &sigma.data;
         let s_max = s.iter().copied().fold(0.0_f64, f64::max);
         let cutoff = self.sv_cutoff(tol, s_max)?;
-        let mut data = vec![0.0; n * m];
-        for (r, &sv) in s.iter().enumerate() {
-            if sv <= cutoff {
-                continue;
-            }
-            let inv = 1.0 / sv;
+        let active: Vec<(usize, f64)> = s
+            .iter()
+            .enumerate()
+            .filter_map(|(r, &sv)| (sv > cutoff).then_some((r, 1.0 / sv)))
+            .collect();
+        if active.is_empty() {
+            return Self::zeros(n, m, max_elements);
+        }
+        let k_act = active.len();
+        // Build V_scaled (n x k_act) and U_t (k_act x m), then multiply via faer DGEMM.
+        let mut v_scaled = vec![0.0_f64; n * k_act];
+        for (a_idx, &(r, inv)) in active.iter().enumerate() {
+            let vt_row = &vt.data[r * n..(r + 1) * n];
             for j in 0..n {
-                let v = vt[(r, j)] * inv;
-                if v == 0.0 {
-                    continue;
-                }
-                for i in 0..m {
-                    data[j * m + i] += v * u[(i, r)];
-                }
+                v_scaled[j * k_act + a_idx] = vt_row[j] * inv;
             }
         }
-        Self::from_vec(n, m, data, max_elements)
+        let mut u_t = vec![0.0_f64; k_act * m];
+        let u_cols = u.cols;
+        for i in 0..m {
+            let u_row = &u.data[i * u_cols..(i + 1) * u_cols];
+            for (a_idx, &(r, _)) in active.iter().enumerate() {
+                u_t[a_idx * m + i] = u_row[r];
+            }
+        }
+        let lhs = DMatrix::from_row_major(n, k_act, v_scaled).map_err(|_| MatrixError::ShapeMismatch)?;
+        let rhs = DMatrix::from_row_major(k_act, m, u_t).map_err(|_| MatrixError::ShapeMismatch)?;
+        let prod = lhs.matmul(&rhs).map_err(|_| MatrixError::ShapeMismatch)?;
+        Self::from_vec(n, m, prod.data, max_elements)
     }
 }
 

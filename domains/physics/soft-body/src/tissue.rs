@@ -3,10 +3,94 @@ use std::collections::BTreeMap;
 use rigid_body::{Quat, Vec3};
 use scene::character::{ColliderPrimitive, SubMesh};
 
-use crate::collision::resolve_point_primitives;
 use crate::config::SoftBodyConfig;
 use crate::math::{v3_from_f32, v3_from_f64};
 use crate::spatial_hash::PointSpatialHash;
+
+#[derive(Debug, Clone, Copy)]
+enum WorldCollider {
+    Capsule {
+        wa: Vec3,
+        ab: Vec3,
+        inv_ab2: f64,
+        r_a: f64,
+        dr: f64,
+    },
+    Ellipsoid {
+        wc: Vec3,
+        ax0: Vec3,
+        ax1: Vec3,
+        ax2: Vec3,
+        rx: f64,
+        ry: f64,
+        rz: f64,
+        inv_rx: f64,
+        inv_ry: f64,
+        inv_rz: f64,
+    },
+}
+
+#[inline]
+fn resolve_point_world_colliders(p: &mut Vec3, colliders: &[WorldCollider]) {
+    for col in colliders {
+        match *col {
+            WorldCollider::Capsule {
+                wa,
+                ab,
+                inv_ab2,
+                r_a,
+                dr,
+            } => {
+                let t = if inv_ab2 > 0.0 {
+                    ((*p - wa).dot(ab) * inv_ab2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let c = wa + ab * t;
+                let r = r_a + t * dr;
+                let diff = *p - c;
+                let d2 = diff.norm_sq();
+                if d2 < r * r {
+                    let d = d2.sqrt();
+                    let dir = if d > 1e-12 {
+                        diff * (1.0 / d)
+                    } else {
+                        Vec3::Z
+                    };
+                    *p = c + dir * r;
+                }
+            }
+            WorldCollider::Ellipsoid {
+                wc,
+                ax0,
+                ax1,
+                ax2,
+                rx,
+                ry,
+                rz,
+                inv_rx,
+                inv_ry,
+                inv_rz,
+            } => {
+                let d = *p - wc;
+                let qx = d.dot(ax0) * inv_rx;
+                let qy = d.dot(ax1) * inv_ry;
+                let qz = d.dot(ax2) * inv_rz;
+                let q2 = qx * qx + qy * qy + qz * qz;
+                if q2 < 1.0 {
+                    let qn = q2.sqrt();
+                    let (ux, uy, uz) = if qn > 1e-12 {
+                        let inv_qn = 1.0 / qn;
+                        (qx * inv_qn, qy * inv_qn, qz * inv_qn)
+                    } else {
+                        (0.0, 0.0, 1.0)
+                    };
+                    *p = wc + ax0 * (ux * rx) + ax1 * (uy * ry) + ax2 * (uz * rz);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SoftTissueMesh {
@@ -22,6 +106,10 @@ pub struct SoftTissueMesh {
     pub neighbor_sets: Vec<Vec<usize>>,
     pub self_contact_dist: f64,
     pub active_colliders: Option<Vec<bool>>,
+    pinned_verts: Vec<usize>,
+    self_contact_hash: PointSpatialHash,
+    candidates_scratch: Vec<u32>,
+    world_colliders_scratch: Vec<WorldCollider>,
 }
 
 #[inline]
@@ -175,6 +263,10 @@ impl SoftTissueMesh {
             two_ring[i] = set;
         }
 
+        let pinned_verts: Vec<usize> = (0..n)
+            .filter(|&i| inv_masses[i] > 0.0 && f64::from(sub.pin_weights[i]) > 1e-6)
+            .collect();
+
         Self {
             submesh_index,
             positions: initial_skinned.to_vec(),
@@ -188,6 +280,10 @@ impl SoftTissueMesh {
             neighbor_sets: two_ring,
             self_contact_dist,
             active_colliders: None,
+            pinned_verts,
+            self_contact_hash: PointSpatialHash::build(&[], self_contact_dist * 1.5),
+            candidates_scratch: Vec::with_capacity(32),
+            world_colliders_scratch: Vec::new(),
         }
     }
 
@@ -223,25 +319,25 @@ impl SoftTissueMesh {
         let inv_dt2 = 1.0 / (dt_sub * dt_sub);
         let alpha_edge = cfg.tissue_stretch_compliance * inv_dt2;
         let alpha_vol = cfg.tissue_volume_compliance * inv_dt2;
+        const MAX_TET_D: f64 = 0.006;
+        const MAX_TET_D2: f64 = MAX_TET_D * MAX_TET_D;
 
         // 2. XPBD distance + tet volume + pin-tether iterations
         for _ in 0..3 {
             // Pin tethers for partially pinned vertices (0 < pin < 0.999)
-            for i in 0..n {
+            for &i in &self.pinned_verts {
                 let w_i = self.inv_masses[i];
                 if w_i == 0.0 {
                     continue;
                 }
                 let pin = f64::from(self.pin_weights[i]);
-                if pin > 1e-6 {
-                    let k = cfg.tissue_pin_stiffness * (pin / (1.0 - pin).max(1e-3));
-                    let alpha_pin = 1.0 / (k.max(1e-6) * dt_sub * dt_sub);
-                    let diff = self.positions[i] - self.skinned_targets[i];
-                    let dist = diff.norm();
-                    if dist > 1e-12 {
-                        let dl = -dist / (w_i + alpha_pin);
-                        self.positions[i] += diff * (dl * w_i / dist);
-                    }
+                let k = cfg.tissue_pin_stiffness * (pin / (1.0 - pin).max(1e-3));
+                let alpha_pin = inv_dt2 / k.max(1e-6);
+                let diff = self.positions[i] - self.skinned_targets[i];
+                let dist2 = diff.norm_sq();
+                if dist2 > 1e-24 {
+                    let dl_over_dist = -1.0 / (w_i + alpha_pin);
+                    self.positions[i] += diff * (dl_over_dist * w_i);
                 }
             }
 
@@ -283,12 +379,15 @@ impl SoftTissueMesh {
                 let p2 = self.positions[i2];
                 let p3 = self.positions[i3];
 
-                let g1 = (p2 - p0).cross(p3 - p0) / 6.0;
-                let g2 = (p3 - p0).cross(p1 - p0) / 6.0;
-                let g3 = (p1 - p0).cross(p2 - p0) / 6.0;
+                let e1 = p1 - p0;
+                let e2 = p2 - p0;
+                let e3 = p3 - p0;
+                let g1 = e2.cross(e3) * (1.0 / 6.0);
+                let g2 = e3.cross(e1) * (1.0 / 6.0);
+                let g3 = e1.cross(e2) * (1.0 / 6.0);
                 let g0 = -(g1 + g2 + g3);
 
-                let vol = signed_tet_volume(p0, p1, p2, p3);
+                let vol = e1.dot(g1);
                 let min_vol = 0.25 * rest_vol.abs();
                 let is_inverting = vol * rest_vol.signum() < min_vol;
                 let alpha_use = if is_inverting { 0.0 } else { alpha_vol };
@@ -310,8 +409,16 @@ impl SoftTissueMesh {
                 let d1 = g1 * (dl * w1);
                 let d2 = g2 * (dl * w2);
                 let d3 = g3 * (dl * w3);
-                let max_d = d0.norm().max(d1.norm()).max(d2.norm()).max(d3.norm());
-                let scale = if max_d > 0.006 { 0.006 / max_d } else { 1.0 };
+                let max_d2 = d0
+                    .norm_sq()
+                    .max(d1.norm_sq())
+                    .max(d2.norm_sq())
+                    .max(d3.norm_sq());
+                let scale = if max_d2 > MAX_TET_D2 {
+                    MAX_TET_D / max_d2.sqrt()
+                } else {
+                    1.0
+                };
 
                 if w0 > 0.0 {
                     self.positions[i0] += d0 * scale;
@@ -363,17 +470,70 @@ impl SoftTissueMesh {
         if let Some(active) = &self.active_colliders
             && !bone_poses.is_empty()
         {
-            for i in 0..n {
-                if self.inv_masses[i] > 0.0 {
-                    for (ci, col) in colliders.iter().enumerate() {
-                        if active.get(ci).copied().unwrap_or(false) {
-                            resolve_point_primitives(
-                                &mut self.positions[i],
-                                std::slice::from_ref(col),
-                                bone_poses,
-                                cfg.skin_margin_m,
-                            );
-                        }
+            // Pre-transform active bone colliders into world space once per substep.
+            let margin = cfg.skin_margin_m;
+            self.world_colliders_scratch.clear();
+            for (ci, col) in colliders.iter().enumerate() {
+                if !active.get(ci).copied().unwrap_or(false) {
+                    continue;
+                }
+                match col {
+                    ColliderPrimitive::Capsule {
+                        bone,
+                        a,
+                        b,
+                        radius_a,
+                        radius_b,
+                    } => {
+                        let (bp, br) = bone_poses[*bone];
+                        let wa = bp + br.rotate_vec3(v3_from_f64(*a));
+                        let wb = bp + br.rotate_vec3(v3_from_f64(*b));
+                        let ab = wb - wa;
+                        let ab2 = ab.norm_sq();
+                        self.world_colliders_scratch.push(WorldCollider::Capsule {
+                            wa,
+                            ab,
+                            inv_ab2: if ab2 > 1e-16 { 1.0 / ab2 } else { 0.0 },
+                            r_a: radius_a + margin,
+                            dr: radius_b - radius_a,
+                        });
+                    }
+                    ColliderPrimitive::Ellipsoid {
+                        bone,
+                        center,
+                        axes,
+                        radii,
+                    } => {
+                        let (bp, br) = bone_poses[*bone];
+                        let wc = bp + br.rotate_vec3(v3_from_f64(*center));
+                        let ax0 = br.rotate_vec3(v3_from_f64(axes[0])).normalized_or_zero();
+                        let ax1 = br.rotate_vec3(v3_from_f64(axes[1])).normalized_or_zero();
+                        let ax2 = br.rotate_vec3(v3_from_f64(axes[2])).normalized_or_zero();
+                        let rx = radii[0] + margin;
+                        let ry = radii[1] + margin;
+                        let rz = radii[2] + margin;
+                        self.world_colliders_scratch.push(WorldCollider::Ellipsoid {
+                            wc,
+                            ax0,
+                            ax1,
+                            ax2,
+                            rx,
+                            ry,
+                            rz,
+                            inv_rx: 1.0 / rx,
+                            inv_ry: 1.0 / ry,
+                            inv_rz: 1.0 / rz,
+                        });
+                    }
+                }
+            }
+            if !self.world_colliders_scratch.is_empty() {
+                for i in 0..n {
+                    if self.inv_masses[i] > 0.0 {
+                        resolve_point_world_colliders(
+                            &mut self.positions[i],
+                            &self.world_colliders_scratch,
+                        );
                     }
                 }
             }
@@ -381,8 +541,9 @@ impl SoftTissueMesh {
 
         // 4. Soft-tissue cleavage / self-contact repulsion between non-adjacent surface vertices
         if self.self_contact_dist > 1e-5 {
-            let hash = PointSpatialHash::build(&self.positions, self.self_contact_dist * 1.5);
-            let mut candidates = Vec::with_capacity(32);
+            self.self_contact_hash
+                .rebuild(&self.positions, self.self_contact_dist * 1.5);
+            let mut candidates = std::mem::take(&mut self.candidates_scratch);
             let min_d = self.self_contact_dist;
             let min_d2 = min_d * min_d;
 
@@ -391,7 +552,8 @@ impl SoftTissueMesh {
                 if wi == 0.0 {
                     continue;
                 }
-                hash.query_radius(self.positions[i], min_d, &mut candidates);
+                self.self_contact_hash
+                    .query_radius(self.positions[i], min_d, &mut candidates);
                 for &j_u32 in &candidates {
                     let j = j_u32 as usize;
                     if j <= i {
@@ -401,20 +563,22 @@ impl SoftTissueMesh {
                     if wj == 0.0 {
                         continue;
                     }
+                    let diff = self.positions[j] - self.positions[i];
+                    let d2 = diff.norm_sq();
+                    if d2 >= min_d2 || d2 <= 1e-16 {
+                        continue;
+                    }
                     if self.neighbor_sets[i].binary_search(&j).is_ok() {
                         continue;
                     }
-                    let diff = self.positions[j] - self.positions[i];
-                    let d2 = diff.norm_sq();
-                    if d2 < min_d2 && d2 > 1e-16 {
-                        let d = d2.sqrt();
-                        let corr = diff * (0.5 * (min_d - d) / d);
-                        let w_sum = wi + wj;
-                        self.positions[i] -= corr * (2.0 * wi / w_sum);
-                        self.positions[j] += corr * (2.0 * wj / w_sum);
-                    }
+                    let d = d2.sqrt();
+                    let corr = diff * (0.5 * (min_d - d) / d);
+                    let w_sum = wi + wj;
+                    self.positions[i] -= corr * (2.0 * wi / w_sum);
+                    self.positions[j] += corr * (2.0 * wj / w_sum);
                 }
             }
+            self.candidates_scratch = candidates;
         }
 
         // Strict positive-volume tet recovery + safe bounds (<= 1.8 cm from skinned target)
@@ -431,12 +595,15 @@ impl SoftTissueMesh {
             let p1 = self.positions[i1];
             let p2 = self.positions[i2];
             let p3 = self.positions[i3];
-            let vol = signed_tet_volume(p0, p1, p2, p3);
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let e3 = p3 - p0;
+            let g1 = e2.cross(e3) * (1.0 / 6.0);
+            let vol = e1.dot(g1);
             let min_vol = 0.20 * rest_vol.abs();
             if vol * rest_vol.signum() < min_vol {
-                let g1 = (p2 - p0).cross(p3 - p0) / 6.0;
-                let g2 = (p3 - p0).cross(p1 - p0) / 6.0;
-                let g3 = (p1 - p0).cross(p2 - p0) / 6.0;
+                let g2 = e3.cross(e1) * (1.0 / 6.0);
+                let g3 = e1.cross(e2) * (1.0 / 6.0);
                 let g0 = -(g1 + g2 + g3);
                 let denom = w0 * g0.norm_sq()
                     + w1 * g1.norm_sq()
@@ -459,17 +626,21 @@ impl SoftTissueMesh {
                 }
             }
         }
+        const MAX_SUB_D: f64 = 0.010;
+        const MAX_SUB_D2: f64 = MAX_SUB_D * MAX_SUB_D;
+        const MAX_TGT_D: f64 = 0.018;
+        const MAX_TGT_D2: f64 = MAX_TGT_D * MAX_TGT_D;
         for i in 0..n {
             if self.inv_masses[i] > 0.0 {
                 let d_sub = self.positions[i] - self.prev_positions[i];
-                let d_sub_n = d_sub.norm();
-                if d_sub_n > 0.010 {
-                    self.positions[i] = self.prev_positions[i] + d_sub * (0.010 / d_sub_n);
+                let d_sub2 = d_sub.norm_sq();
+                if d_sub2 > MAX_SUB_D2 {
+                    self.positions[i] = self.prev_positions[i] + d_sub * (MAX_SUB_D / d_sub2.sqrt());
                 }
                 let d_tgt = self.positions[i] - self.skinned_targets[i];
-                let d_tgt_n = d_tgt.norm();
-                if d_tgt_n > 0.018 {
-                    self.positions[i] = self.skinned_targets[i] + d_tgt * (0.018 / d_tgt_n);
+                let d_tgt2 = d_tgt.norm_sq();
+                if d_tgt2 > MAX_TGT_D2 {
+                    self.positions[i] = self.skinned_targets[i] + d_tgt * (MAX_TGT_D / d_tgt2.sqrt());
                 }
             }
         }
@@ -477,14 +648,15 @@ impl SoftTissueMesh {
         // 5. Velocity update + viscous damping (clamped)
         let inv_dt = 1.0 / dt_sub;
         let sub_damp = cfg.velocity_damping.powf(1.0 / (cfg.substeps as f64));
+        let vel_scale = inv_dt * sub_damp;
         for i in 0..n {
             if self.inv_masses[i] == 0.0 {
                 self.velocities[i] = Vec3::ZERO;
             } else {
-                let mut v = (self.positions[i] - self.prev_positions[i]) * inv_dt * sub_damp;
-                let spd = v.norm();
-                if spd > 8.0 {
-                    v *= 8.0 / spd;
+                let mut v = (self.positions[i] - self.prev_positions[i]) * vel_scale;
+                let spd2 = v.norm_sq();
+                if spd2 > 64.0 {
+                    v *= 8.0 / spd2.sqrt();
                 }
                 self.velocities[i] = v;
             }
