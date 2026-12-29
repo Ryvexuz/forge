@@ -163,7 +163,9 @@ impl Paint {
                 {
                     return Err(PaintError::NonFiniteValue);
                 }
-                transform.invert().map_err(|_| PaintError::SingularTransform)?;
+                transform
+                    .invert()
+                    .map_err(|_| PaintError::SingularTransform)?;
                 validate_stops(stops)
             }
             Self::RadialGradient {
@@ -188,7 +190,9 @@ impl Paint {
                 if *r < 0.0 {
                     return Err(PaintError::NegativeRadius);
                 }
-                transform.invert().map_err(|_| PaintError::SingularTransform)?;
+                transform
+                    .invert()
+                    .map_err(|_| PaintError::SingularTransform)?;
                 validate_stops(stops)
             }
         }
@@ -285,6 +289,165 @@ impl Paint {
                 let u = (-b + disc.sqrt()) / (2.0 * a);
                 let t = if u <= 1e-12 { 1.0 } else { 1.0 / u };
                 sample_stops(stops, apply_spread(t as f32, *spread))
+            }
+        }
+    }
+}
+
+/// Paint with per-draw invariants (inverse transform, gradient vector/focal terms) precomputed
+/// once per command instead of on every shaded pixel.
+pub(crate) enum PreparedPaint<'a> {
+    Solid(Color),
+    Linear {
+        inv: Matrix,
+        x1: f64,
+        y1: f64,
+        dx: f64,
+        dy: f64,
+        len_sq: f64,
+        spread: SpreadMode,
+        stops: &'a [GradientStop],
+    },
+    Radial {
+        inv: Matrix,
+        fx_clamped: f64,
+        fy_clamped: f64,
+        fdx: f64,
+        fdy: f64,
+        c: f64,
+        spread: SpreadMode,
+        stops: &'a [GradientStop],
+    },
+}
+
+impl<'a> PreparedPaint<'a> {
+    pub(crate) fn prepare(paint: &'a Paint) -> Self {
+        match paint {
+            Paint::Solid(c) => Self::Solid(*c),
+            Paint::LinearGradient {
+                x1,
+                y1,
+                x2,
+                y2,
+                spread,
+                stops,
+                transform,
+            } => {
+                if stops.is_empty() {
+                    return Self::Solid(Color::TRANSPARENT);
+                }
+                let Ok(inv) = transform.invert() else {
+                    return Self::Solid(stops.last().expect("non-empty").color);
+                };
+                let x1 = *x1 as f64;
+                let y1 = *y1 as f64;
+                let dx = (*x2 as f64) - x1;
+                let dy = (*y2 as f64) - y1;
+                let len_sq = dx * dx + dy * dy;
+                if len_sq <= 1e-18 {
+                    return Self::Solid(stops.last().expect("non-empty").color);
+                }
+                Self::Linear {
+                    inv,
+                    x1,
+                    y1,
+                    dx,
+                    dy,
+                    len_sq,
+                    spread: *spread,
+                    stops,
+                }
+            }
+            Paint::RadialGradient {
+                cx,
+                cy,
+                r,
+                fx,
+                fy,
+                spread,
+                stops,
+                transform,
+            } => {
+                if stops.is_empty() {
+                    return Self::Solid(Color::TRANSPARENT);
+                }
+                if *r <= 1e-12 {
+                    return Self::Solid(stops.last().expect("non-empty").color);
+                }
+                let Ok(inv) = transform.invert() else {
+                    return Self::Solid(stops.last().expect("non-empty").color);
+                };
+                let cx = *cx as f64;
+                let cy = *cy as f64;
+                let r = *r as f64;
+                let mut fdx = (*fx as f64) - cx;
+                let mut fdy = (*fy as f64) - cy;
+                let f_dist = (fdx * fdx + fdy * fdy).sqrt();
+                if f_dist >= r {
+                    let scale = (r * 0.999) / f_dist;
+                    fdx *= scale;
+                    fdy *= scale;
+                }
+                let fx_clamped = cx + fdx;
+                let fy_clamped = cy + fdy;
+                let c = fdx * fdx + fdy * fdy - r * r;
+                Self::Radial {
+                    inv,
+                    fx_clamped,
+                    fy_clamped,
+                    fdx,
+                    fdy,
+                    c,
+                    spread: *spread,
+                    stops,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sample_pixel(&self, px: u32, py: u32) -> Color {
+        let pt = Point::new(px as f32 + 0.5, py as f32 + 0.5);
+        match *self {
+            Self::Solid(c) => c,
+            Self::Linear {
+                inv,
+                x1,
+                y1,
+                dx,
+                dy,
+                len_sq,
+                spread,
+                stops,
+            } => {
+                let p = inv.apply(pt);
+                let t = (((p.x as f64) - x1) * dx + ((p.y as f64) - y1) * dy) / len_sq;
+                sample_stops(stops, apply_spread(t as f32, spread))
+            }
+            Self::Radial {
+                inv,
+                fx_clamped,
+                fy_clamped,
+                fdx,
+                fdy,
+                c,
+                spread,
+                stops,
+            } => {
+                let p = inv.apply(pt);
+                let px = p.x as f64;
+                let py = p.y as f64;
+                let dx = px - fx_clamped;
+                let dy = py - fy_clamped;
+                if dx.abs() <= 1e-12 && dy.abs() <= 1e-12 {
+                    return sample_stops(stops, apply_spread(0.0, spread));
+                }
+                let a = dx * dx + dy * dy;
+                let b = 2.0 * (fdx * dx + fdy * dy);
+                let disc = (b * b - 4.0 * a * c).max(0.0);
+                let u = (-b + disc.sqrt()) / (2.0 * a);
+                let t = if u <= 1e-12 { 1.0 } else { 1.0 / u };
+                sample_stops(stops, apply_spread(t as f32, spread))
             }
         }
     }

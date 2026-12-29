@@ -26,9 +26,9 @@ use crate::clip::apply_clip;
 use crate::flatten::flatten;
 use crate::geom::Matrix;
 use crate::image::{Mask, Rgba8Image};
-use crate::paint::{Color, Paint};
+use crate::paint::{Color, Paint, PreparedPaint};
 use crate::path::{FillRule, PathError};
-use crate::raster::fill;
+use crate::raster::{fill, fill_rows};
 use crate::scene::{DrawCmd, PaintRef, Scene};
 use crate::stroke::{StrokeError, stroke};
 
@@ -73,35 +73,108 @@ impl From<StrokeError> for RenderError {
     }
 }
 
-fn blend_layer(
-    dst: &mut [[f32; 4]],
-    mask: &Mask,
-    paint: &Paint,
+#[allow(clippy::too_many_arguments)]
+fn blend_row(
+    dst_row: &mut [[f32; 4]],
+    y: u32,
+    x_start: usize,
+    cov_slice: &[f32],
+    clip_row: Option<&[f32]>,
+    paint: &PreparedPaint<'_>,
     opacity: f32,
-    width: u32,
-    height: u32,
 ) {
-    let w = width as usize;
-    let h = height as usize;
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            let cov = (mask.coverage[row_off + x] * opacity).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
+    if opacity <= 0.0 {
+        return;
+    }
+    match *paint {
+        PreparedPaint::Solid(src) => {
+            if src.a <= 0.0 {
+                return;
             }
-            let src = paint.sample_pixel(x as u32, y as u32);
-            let alpha = (src.a * cov).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
+            match clip_row {
+                Some(cr) => {
+                    for (i, &raw_cov) in cov_slice.iter().enumerate() {
+                        let x = x_start + i;
+                        let base_cov = (raw_cov * cr[x]).clamp(0.0, 1.0);
+                        let cov = (base_cov * opacity).clamp(0.0, 1.0);
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        let alpha = (src.a * cov).clamp(0.0, 1.0);
+                        if alpha <= 0.0 {
+                            continue;
+                        }
+                        let inv = 1.0 - alpha;
+                        let d = &mut dst_row[x];
+                        d[0] = src.r * alpha + d[0] * inv;
+                        d[1] = src.g * alpha + d[1] * inv;
+                        d[2] = src.b * alpha + d[2] * inv;
+                        d[3] = alpha + d[3] * inv;
+                    }
+                }
+                None => {
+                    for (i, &raw_cov) in cov_slice.iter().enumerate() {
+                        let cov = (raw_cov * opacity).clamp(0.0, 1.0);
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        let alpha = (src.a * cov).clamp(0.0, 1.0);
+                        if alpha <= 0.0 {
+                            continue;
+                        }
+                        let inv = 1.0 - alpha;
+                        let d = &mut dst_row[x_start + i];
+                        d[0] = src.r * alpha + d[0] * inv;
+                        d[1] = src.g * alpha + d[1] * inv;
+                        d[2] = src.b * alpha + d[2] * inv;
+                        d[3] = alpha + d[3] * inv;
+                    }
+                }
             }
-            let inv = 1.0 - alpha;
-            let d = &mut dst[row_off + x];
-            d[0] = src.r * alpha + d[0] * inv;
-            d[1] = src.g * alpha + d[1] * inv;
-            d[2] = src.b * alpha + d[2] * inv;
-            d[3] = alpha + d[3] * inv;
         }
+        _ => match clip_row {
+            Some(cr) => {
+                for (i, &raw_cov) in cov_slice.iter().enumerate() {
+                    let x = x_start + i;
+                    let base_cov = (raw_cov * cr[x]).clamp(0.0, 1.0);
+                    let cov = (base_cov * opacity).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let src = paint.sample_pixel(x as u32, y);
+                    let alpha = (src.a * cov).clamp(0.0, 1.0);
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let inv = 1.0 - alpha;
+                    let d = &mut dst_row[x];
+                    d[0] = src.r * alpha + d[0] * inv;
+                    d[1] = src.g * alpha + d[1] * inv;
+                    d[2] = src.b * alpha + d[2] * inv;
+                    d[3] = alpha + d[3] * inv;
+                }
+            }
+            None => {
+                for (i, &raw_cov) in cov_slice.iter().enumerate() {
+                    let cov = (raw_cov * opacity).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let x = x_start + i;
+                    let src = paint.sample_pixel(x as u32, y);
+                    let alpha = (src.a * cov).clamp(0.0, 1.0);
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let inv = 1.0 - alpha;
+                    let d = &mut dst_row[x];
+                    d[0] = src.r * alpha + d[0] * inv;
+                    d[1] = src.g * alpha + d[1] * inv;
+                    d[2] = src.b * alpha + d[2] * inv;
+                    d[3] = alpha + d[3] * inv;
+                }
+            }
+        },
     }
 }
 
@@ -226,6 +299,7 @@ pub fn render(scene: &Scene, width: u32, height: u32) -> Result<Rgba8Image, Rend
     ];
     let mut fb = vec![init_px; (width as usize) * (height as usize)];
 
+    let w_usize = width as usize;
     for cmd in &scene.commands {
         match cmd {
             DrawCmd::Fill {
@@ -242,16 +316,33 @@ pub fn render(scene: &Scene, width: u32, height: u32) -> Result<Rgba8Image, Rend
                     scene_scale.multiply(*transform),
                     DEFAULT_FLATTEN_TOLERANCE,
                 )?;
-                let mut mask = fill(&polys, *fill_rule, width, height);
-                if let Some(cid) = clip {
-                    let cmask = clip_masks
-                        .get(cid.as_str())
-                        .ok_or_else(|| RenderError::UnknownClip(cid.clone()))?;
-                    mask = apply_clip(&mask, cmask);
-                }
+                let cmask = match clip {
+                    Some(cid) => Some(
+                        clip_masks
+                            .get(cid.as_str())
+                            .ok_or_else(|| RenderError::UnknownClip(cid.clone()))?,
+                    ),
+                    None => None,
+                };
                 let mut holder = None;
                 let resolved = resolve_paint(paint, &gradients, &mut holder)?;
-                blend_layer(&mut fb, &mask, resolved, *opacity, width, height);
+                let prepared = PreparedPaint::prepare(resolved);
+                if *opacity <= 0.0 || matches!(prepared, PreparedPaint::Solid(c) if c.a <= 0.0) {
+                    continue;
+                }
+                fill_rows(&polys, *fill_rule, width, height, |py, x_start, row_cov| {
+                    let row_off = py * w_usize;
+                    let clip_row = cmask.map(|m| &m.coverage[row_off..row_off + w_usize]);
+                    blend_row(
+                        &mut fb[row_off..row_off + w_usize],
+                        py as u32,
+                        x_start,
+                        row_cov,
+                        clip_row,
+                        &prepared,
+                        *opacity,
+                    );
+                });
             }
             DrawCmd::Stroke {
                 paint,
@@ -274,16 +365,39 @@ pub fn render(scene: &Scene, width: u32, height: u32) -> Result<Rgba8Image, Rend
                         *pt = total_xform.apply(*pt);
                     }
                 }
-                let mut mask = fill(&stroke_polys, FillRule::NonZero, width, height);
-                if let Some(cid) = clip {
-                    let cmask = clip_masks
-                        .get(cid.as_str())
-                        .ok_or_else(|| RenderError::UnknownClip(cid.clone()))?;
-                    mask = apply_clip(&mask, cmask);
-                }
+                let cmask = match clip {
+                    Some(cid) => Some(
+                        clip_masks
+                            .get(cid.as_str())
+                            .ok_or_else(|| RenderError::UnknownClip(cid.clone()))?,
+                    ),
+                    None => None,
+                };
                 let mut holder = None;
                 let resolved = resolve_paint(paint, &gradients, &mut holder)?;
-                blend_layer(&mut fb, &mask, resolved, *opacity, width, height);
+                let prepared = PreparedPaint::prepare(resolved);
+                if *opacity <= 0.0 || matches!(prepared, PreparedPaint::Solid(c) if c.a <= 0.0) {
+                    continue;
+                }
+                fill_rows(
+                    &stroke_polys,
+                    FillRule::NonZero,
+                    width,
+                    height,
+                    |py, x_start, row_cov| {
+                        let row_off = py * w_usize;
+                        let clip_row = cmask.map(|m| &m.coverage[row_off..row_off + w_usize]);
+                        blend_row(
+                            &mut fb[row_off..row_off + w_usize],
+                            py as u32,
+                            x_start,
+                            row_cov,
+                            clip_row,
+                            &prepared,
+                            *opacity,
+                        );
+                    },
+                );
             }
         }
     }

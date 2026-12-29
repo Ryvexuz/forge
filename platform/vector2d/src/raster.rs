@@ -55,14 +55,26 @@ fn coverage_from_winding(w: f32, fill_rule: FillRule) -> f32 {
     }
 }
 
-/// Rasterizes `polylines` into an analytic `[0.0, 1.0]` pixel coverage [`Mask`].
-#[must_use]
-pub fn fill(polylines: &[Polyline], fill_rule: FillRule, width: u32, height: u32) -> Mask {
-    let mut mask = Mask::new(width, height);
+/// Streams analytic `[0.0, 1.0]` pixel coverage row-by-row for `polylines` into `on_row`.
+///
+/// Only rows intersecting the vertical extent of `polylines` are visited; each callback
+/// receives `(py, x_start, row_cov)` where `row_cov[i]` is the coverage at column `x_start + i`
+/// and all columns outside `[x_start, x_start + row_cov.len())` have exact coverage `0.0`.
+pub(crate) fn fill_rows<F>(
+    polylines: &[Polyline],
+    fill_rule: FillRule,
+    width: u32,
+    height: u32,
+    mut on_row: F,
+) where
+    F: FnMut(usize, usize, &[f32]),
+{
     if width == 0 || height == 0 || polylines.is_empty() {
-        return mask;
+        return;
     }
 
+    let w_usize = width as usize;
+    let h_usize = height as usize;
     let w_f = width as f32;
     let h_f = height as f32;
 
@@ -83,21 +95,71 @@ pub fn fill(polylines: &[Polyline], fill_rule: FillRule, width: u32, height: u32
     }
 
     if edges.is_empty() {
-        return mask;
+        return;
     }
 
-    let w_usize = width as usize;
+    // Build CSR y-buckets by first scanline each edge enters, preserving original edge order.
+    let mut min_py = h_usize;
+    let mut max_py = 0_usize;
+    let mut counts = vec![0_u32; h_usize];
+    for e in &edges {
+        let y_start = (e.y_min.max(0.0).floor() as usize).min(h_usize - 1);
+        let y_end = ((e.y_max.min(h_f).ceil() as usize).saturating_sub(1)).min(h_usize - 1);
+        counts[y_start] += 1;
+        min_py = min_py.min(y_start);
+        max_py = max_py.max(y_end);
+    }
+
+    let span_rows = max_py - min_py + 1;
+    let mut offsets = vec![0_u32; span_rows + 1];
+    let mut acc_off = 0_u32;
+    for r in 0..span_rows {
+        offsets[r] = acc_off;
+        acc_off += counts[min_py + r];
+    }
+    offsets[span_rows] = acc_off;
+
+    let mut write_pos = offsets[..span_rows].to_vec();
+    let mut bucket_edges = vec![0_u32; edges.len()];
+    for (idx, e) in edges.iter().enumerate() {
+        let y_start = (e.y_min.max(0.0).floor() as usize).min(h_usize - 1);
+        let slot = y_start - min_py;
+        bucket_edges[write_pos[slot] as usize] = idx as u32;
+        write_pos[slot] += 1;
+    }
+
+    let mut active: Vec<u32> = Vec::new();
     let mut area = vec![0.0_f32; w_usize];
     let mut after = vec![0.0_f32; w_usize];
+    let mut row_cov = vec![0.0_f32; w_usize];
 
-    for py in 0..height {
+    for py in min_py..=max_py {
         let y_top = py as f32;
         let y_bot = (py + 1) as f32;
-        area.fill(0.0);
-        after.fill(0.0);
-        let mut acc_start = 0.0_f32;
 
-        for &e in &edges {
+        // Retire edges ending at or above y_top, then insert edges starting on this scanline.
+        // Keep active sorted by original edge index so f32 accumulation is bit-identical.
+        active.retain(|&idx| edges[idx as usize].y_max > y_top);
+        let slot = py - min_py;
+        let b_start = offsets[slot] as usize;
+        let b_end = offsets[slot + 1] as usize;
+        if b_start < b_end {
+            let need_sort = !active.is_empty();
+            active.extend_from_slice(&bucket_edges[b_start..b_end]);
+            if need_sort {
+                active.sort_unstable();
+            }
+        }
+        if active.is_empty() {
+            continue;
+        }
+
+        let mut acc_start = 0.0_f32;
+        let mut col_min = w_usize;
+        let mut col_max = 0_usize;
+
+        for &idx in &active {
+            let e = edges[idx as usize];
             if e.y_max <= y_top || e.y_min >= y_bot {
                 continue;
             }
@@ -149,6 +211,8 @@ pub fn fill(polylines: &[Polyline], fill_rule: FillRule, width: u32, height: u32
                 let x_local = px_f - (col as f32);
                 area[col] += sdy * (1.0 - x_local);
                 after[col] += sdy;
+                col_min = col_min.min(col);
+                col_max = col_max.max(col);
                 continue;
             }
 
@@ -178,6 +242,8 @@ pub fn fill(polylines: &[Polyline], fill_rule: FillRule, width: u32, height: u32
 
             let col_start = (x_start.floor() as usize).min(w_usize - 1);
             let col_end = ((x_end - 1e-6).max(x_start).floor() as usize).min(w_usize - 1);
+            col_min = col_min.min(col_start);
+            col_max = col_max.max(col_end);
 
             for col in col_start..=col_end {
                 let c_left = col as f32;
@@ -194,14 +260,45 @@ pub fn fill(polylines: &[Polyline], fill_rule: FillRule, width: u32, height: u32
             }
         }
 
-        let row_off = (py as usize) * w_usize;
-        let mut acc = acc_start;
-        for col in 0..w_usize {
-            let w = acc + area[col];
-            mask.coverage[row_off + col] = coverage_from_winding(w, fill_rule);
-            acc += after[col];
+        if col_min > col_max {
+            // No edges crossed [0, width) on this row; winding is constant acc_start.
+            let cov = coverage_from_winding(acc_start, fill_rule);
+            if cov > 0.0 {
+                row_cov.fill(cov);
+                on_row(py, 0, &row_cov);
+            }
+            continue;
         }
-    }
 
+        let span_start = if acc_start == 0.0 { col_min } else { 0 };
+        let mut acc = acc_start;
+        for col in span_start..=col_max {
+            let w = acc + area[col];
+            row_cov[col] = coverage_from_winding(w, fill_rule);
+            acc += after[col];
+            area[col] = 0.0;
+            after[col] = 0.0;
+        }
+
+        let tail_cov = coverage_from_winding(acc, fill_rule);
+        let span_end = if tail_cov == 0.0 {
+            col_max + 1
+        } else {
+            row_cov[col_max + 1..w_usize].fill(tail_cov);
+            w_usize
+        };
+        on_row(py, span_start, &row_cov[span_start..span_end]);
+    }
+}
+
+/// Rasterizes `polylines` into an analytic `[0.0, 1.0]` pixel coverage [`Mask`].
+#[must_use]
+pub fn fill(polylines: &[Polyline], fill_rule: FillRule, width: u32, height: u32) -> Mask {
+    let mut mask = Mask::new(width, height);
+    let w_usize = width as usize;
+    fill_rows(polylines, fill_rule, width, height, |py, x_start, row| {
+        let dst_off = py * w_usize + x_start;
+        mask.coverage[dst_off..dst_off + row.len()].copy_from_slice(row);
+    });
     mask
 }
