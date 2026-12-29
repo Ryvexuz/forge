@@ -83,12 +83,14 @@ impl Ready {
     /// Says how large copies are that each version is drawn for, of a model with so many triangles.
     fn share_out(&mut self, triangles: u32) {
         let last = self.levels.len() - 1;
+        // Each has half the size of the one before at least, so with more of them the first takes over earlier.
+        let full = FULL.max(LIGHTER * (1 << last.min(4)) as f32);
         for (i, level) in self.levels.iter_mut().enumerate() {
             let along = i as f32 / last.max(1) as f32;
             let from = if last == 0 {
                 LIGHTER
             } else {
-                FULL * (LIGHTER / FULL).powf(along)
+                full * (LIGHTER / full).powf(along)
             };
             level.from = worth(from, triangles);
         }
