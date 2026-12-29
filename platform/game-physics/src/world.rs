@@ -168,6 +168,9 @@ pub struct World {
     /// Those of `touching` that characters found by their distance in the last
     /// step, so as not to look through all for them.
     pub(crate) by_distance: Vec<(Id, Id)>,
+    /// Removed since the last step. What they touched is still in `touching`
+    /// and `recheck`, which are looked through once for all of them.
+    pub(crate) gone: BTreeSet<Id>,
     /// Bodies with a force on them, until the next step is over.
     pub(crate) forced: BTreeSet<Id>,
     /// Of what has been in water.
@@ -235,6 +238,7 @@ impl World {
             touching: BTreeMap::new(),
             recheck: BTreeMap::new(),
             by_distance: Vec::new(),
+            gone: BTreeSet::new(),
             forced: BTreeSet::new(),
             volumes: BTreeMap::new(),
             removed: Vec::new(),
@@ -640,44 +644,8 @@ impl World {
     /// Removes a body, character or vehicle with its joints. Contacts it was in
     /// end at the next step.
     pub fn remove(&mut self, id: Id) -> Result<(), Error> {
-        self.remove_all(&[id])
-    }
-
-    /// The same for several at once, which looks through the pairs that touch
-    /// only once. At an id that is unknown it stops, with those before it
-    /// removed.
-    pub fn remove_all(&mut self, ids: &[Id]) -> Result<(), Error> {
-        let mut gone = BTreeSet::new();
-        let done = ids.iter().try_for_each(|&id| {
-            self.take(id)?;
-            gone.insert(id);
-            Ok(())
-        });
-        self.end_pairs(&gone);
-        done
-    }
-
-    /// Ends what those that are gone were touching.
-    fn end_pairs(&mut self, gone: &BTreeSet<Id>) {
-        // Breaking asks at every update, mostly for none.
-        if gone.is_empty() {
-            return;
-        }
-        let removed = &mut self.removed;
-        for pairs in [&mut self.recheck, &mut self.touching] {
-            pairs.retain(|&(a, b), &mut sensor| {
-                let involved = gone.contains(&a) || gone.contains(&b);
-                if involved {
-                    removed.push(ContactEvent::End { a, b, sensor });
-                }
-                !involved
-            });
-        }
-    }
-
-    /// Takes one out of everything but the pairs that touch.
-    fn take(&mut self, id: Id) -> Result<(), Error> {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
+        self.gone.insert(id);
         self.part(id);
         let tiles = self.grounds.remove(&id).unwrap_or_default();
         let mut colliders: Vec<ColliderHandle> = tiles.into_values().flatten().flatten().collect();
@@ -705,6 +673,24 @@ impl World {
         self.vehicles.remove(&id);
         self.volumes.remove(&id);
         Ok(())
+    }
+
+    /// Ends what those that are gone were touching.
+    fn end_gone(&mut self) {
+        if self.gone.is_empty() {
+            return;
+        }
+        let gone = std::mem::take(&mut self.gone);
+        let removed = &mut self.removed;
+        for pairs in [&mut self.recheck, &mut self.touching] {
+            pairs.retain(|&(a, b), &mut sensor| {
+                let involved = gone.contains(&a) || gone.contains(&b);
+                if involved {
+                    removed.push(ContactEvent::End { a, b, sensor });
+                }
+                !involved
+            });
+        }
     }
 
     fn entity(&self, id: Id) -> Result<&Entity, Error> {
@@ -1069,6 +1055,7 @@ impl World {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(Error::Invalid("time step"));
         }
+        self.end_gone();
         self.events = std::mem::take(&mut self.removed);
         self.rapier.integration_parameters.dt = dt;
         self.move_kinematics(dt);
