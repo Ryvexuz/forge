@@ -2,23 +2,25 @@
 //! buffer every substep (task t-20261120-193454-2). A counting global allocator (std only) counts
 //! the allocations made inside `integrate`. The solver here is a no-op that does not allocate, so
 //! only `Sim`'s own allocations are counted (the real `SymplecticEuler` allocates its own force
-//! Vec in src/solver.rs, which is outside this task). This file holds one test, so no other
-//! thread allocates while it counts.
+//! Vec in src/solver.rs, which is outside this task). Each thread counts for itself, because the
+//! one that waits for the test may still allocate while the test runs; `integrate` starts none.
 
 use crash_sim::format::parse;
 use crash_sim::solver::{Solver, State};
 use crash_sim::{Config, Sim};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct Counting;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: every call is forwarded unchanged to the system allocator; only a counter is added.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        ALLOCS.set(ALLOCS.get() + 1);
         // SAFETY: Caller upholds `GlobalAlloc::alloc` contract on `layout`.
         unsafe { System.alloc(layout) }
     }
@@ -27,7 +29,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        ALLOCS.set(ALLOCS.get() + 1);
         // SAFETY: Caller upholds `GlobalAlloc::realloc` contract on `ptr`, `layout`, and `new_size`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -37,7 +39,7 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 fn allocs() -> usize {
-    ALLOCS.load(Ordering::SeqCst)
+    ALLOCS.get()
 }
 
 /// Does nothing and allocates nothing: the default `step_with_forces` then only loops.

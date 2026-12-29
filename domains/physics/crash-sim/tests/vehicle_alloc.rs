@@ -1,21 +1,24 @@
 //! `Car::pre_step` and `Car::post_step` do not allocate once the car has run one substep
 //! (task t-20261120-193454). A counting global allocator (std only) counts the allocations made
-//! inside each call. This file holds one test, so no other thread allocates while it counts.
+//! inside each call. Each thread counts for itself, because the one that waits for the test may
+//! still allocate while the test runs; a car starts none.
 
 use crash_sim::format::parse;
 use crash_sim::vec3::Vec3;
 use crash_sim::{vehicle, Config, Sim};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 struct Counting;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: every call is forwarded unchanged to the system allocator; only a counter is added.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        ALLOCS.set(ALLOCS.get() + 1);
         // SAFETY: Caller upholds `GlobalAlloc::alloc` contract on `layout`.
         unsafe { System.alloc(layout) }
     }
@@ -24,7 +27,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
+        ALLOCS.set(ALLOCS.get() + 1);
         // SAFETY: Caller upholds `GlobalAlloc::realloc` contract on `ptr`, `layout`, and `new_size`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -34,7 +37,7 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 fn allocs() -> usize {
-    ALLOCS.load(Ordering::SeqCst)
+    ALLOCS.get()
 }
 
 #[test]
