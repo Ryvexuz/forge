@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use foundation::vec::Vec3;
 
 use crate::random::three;
+use crate::wide::WIDE;
 
 /// Points along each side of the grid.
 pub const SIDE: usize = 32;
@@ -77,41 +78,53 @@ impl Flow {
         Self(grid().try_into().expect("the grid has this size"))
     }
 
-    /// The flow at a place, in units of its usual strength. Swirls are about one unit wide.
-    #[inline]
-    pub fn at(self, x: f32, y: f32, z: f32) -> [f32; 3] {
+    /// The flow at some places, in units of its usual strength. Swirls are about one unit wide.
+    #[inline(always)]
+    pub fn at(self, places: &[[f32; WIDE]; 3]) -> [[f32; WIDE]; 3] {
         const SCALE: f32 = SIDE as f32 / SWIRLS;
-        const MASK: usize = SIDE - 1;
-        let split = |v: f32| {
-            let v = v * SCALE;
-            let whole = v.floor();
-            // Only the lowest bits count, so wrapping around is right.
-            ((whole as i64 as usize) & MASK, v - whole)
-        };
-        let ((x0, fx), (y0, fy), (z0, fz)) = (split(x), split(y), split(z));
-        let (x1, y1, z1) = ((x0 + 1) & MASK, (y0 + 1) & MASK, (z0 + 1) & MASK);
-        let point = |x: usize, y: usize, z: usize| {
-            self.0[((z * SIDE + y) * SIDE + x) & (SIDE * SIDE * SIDE - 1)]
-        };
-        let mix = |a: [f32; 4], b: [f32; 4], t: f32| {
-            let mut r = [0.0; 4];
-            for i in 0..4 {
-                r[i] = a[i] + (b[i] - a[i]) * t;
+        const MASK: i32 = SIDE as i32 - 1;
+        let mut cells = [[0i32; WIDE]; 3];
+        let mut parts = [[0.0f32; WIDE]; 3];
+        for side in 0..3 {
+            for i in 0..WIDE {
+                let v = places[side][i] * SCALE;
+                let whole = v.floor();
+                // Only the lowest bits count, so wrapping around is right.
+                cells[side][i] = whole as i32 & MASK;
+                parts[side][i] = v - whole;
             }
-            r
-        };
-        let near = mix(
-            mix(point(x0, y0, z0), point(x1, y0, z0), fx),
-            mix(point(x0, y1, z0), point(x1, y1, z0), fx),
-            fy,
-        );
-        let far = mix(
-            mix(point(x0, y0, z1), point(x1, y0, z1), fx),
-            mix(point(x0, y1, z1), point(x1, y1, z1), fx),
-            fy,
-        );
-        let [x, y, z, _] = mix(near, far, fz);
-        [x, y, z]
+        }
+        let mut out = [[0.0; WIDE]; 3];
+        for i in 0..WIDE {
+            let [x0, y0, z0] = [cells[0][i], cells[1][i], cells[2][i]];
+            let [x1, y1, z1] = [(x0 + 1) & MASK, (y0 + 1) & MASK, (z0 + 1) & MASK];
+            let [fx, fy, fz] = [parts[0][i], parts[1][i], parts[2][i]];
+            // Two points beside each other along the depth.
+            let points = |x: i32, y: i32| {
+                let point = |z: i32| {
+                    let at = (z as usize * SIDE + y as usize) * SIDE + x as usize;
+                    self.0[at & (SIDE.pow(3) - 1)]
+                };
+                let ([a, b, c, d], [e, f, g, h]) = (point(z0), point(z1));
+                [a, b, c, d, e, f, g, h]
+            };
+            let mix = |a: [f32; 8], b: [f32; 8], t: f32| {
+                let mut r = [0.0; 8];
+                for n in 0..8 {
+                    r[n] = a[n] + (b[n] - a[n]) * t;
+                }
+                r
+            };
+            let both = mix(
+                mix(points(x0, y0), points(x1, y0), fx),
+                mix(points(x0, y1), points(x1, y1), fx),
+                fy,
+            );
+            for side in 0..3 {
+                out[side][i] = both[side] + (both[side + 4] - both[side]) * fz;
+            }
+        }
+        out
     }
 }
 
@@ -122,7 +135,8 @@ mod tests {
     #[test]
     fn the_flow_repeats_without_seams_and_does_not_gather() {
         let flow = Flow::get();
-        let there = |x: f32, y: f32, z: f32| flow.at(x, y, z);
+        let there =
+            |x: f32, y: f32, z: f32| flow.at(&[x, y, z].map(|v| [v; WIDE])).map(|side| side[0]);
         let near =
             |a: [f32; 3], b: [f32; 3], by: f32| a.iter().zip(b).all(|(a, b)| (a - b).abs() < by);
         assert!(near(there(0.3, -1.2, 2.0), there(4.3, 2.8, -2.0), 1e-3));
