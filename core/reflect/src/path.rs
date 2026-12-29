@@ -37,27 +37,13 @@ impl fmt::Display for Path {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathError {
-    TooLong {
-        len: usize,
-        max: usize,
-    },
+    TooLong { len: usize, max: usize },
     Empty,
-    EmptySegment {
-        at: usize,
-    },
-    BadName {
-        at: usize,
-    },
-    BadChar {
-        at: usize,
-    },
-    UnclosedIndex {
-        at: usize,
-    },
-    BadIndex {
-        at: usize,
-        text: String,
-    },
+    EmptySegment { at: usize },
+    BadName { at: usize },
+    BadChar { at: usize },
+    UnclosedIndex { at: usize },
+    BadIndex { at: usize, text: String },
 }
 
 impl fmt::Display for PathError {
@@ -104,7 +90,9 @@ pub fn parse_path(text: &str, limits: &Limits) -> Result<Path, PathError> {
             at += 1;
         }
         // Name boundaries are ASCII; index boundaries are ASCII brackets.
-        let name = text.get(start..at).ok_or(PathError::BadName { at: start })?;
+        let name = text
+            .get(start..at)
+            .ok_or(PathError::BadName { at: start })?;
         segments.push(Segment::Field(name.into()));
         loop {
             match bytes.get(at) {
@@ -123,7 +111,9 @@ pub fn parse_path(text: &str, limits: &Limits) -> Result<Path, PathError> {
                     if bytes.get(at).is_none() {
                         return Err(PathError::UnclosedIndex { at: open });
                     }
-                    let raw = text.get(start..at).ok_or(PathError::BadChar { at: start })?;
+                    let raw = text
+                        .get(start..at)
+                        .ok_or(PathError::BadChar { at: start })?;
                     let bad = || PathError::BadIndex {
                         at: start,
                         text: raw.into(),
@@ -230,16 +220,33 @@ fn root_field<'a>(desc: &'a TypeDesc, path: &Path) -> Result<(usize, &'a FieldDe
         Some(Segment::Field(name)) => name,
         _ => return Err(no_field(&path.to_string(), "")),
     };
-    let missing = || no_field(&path.to_string(), name);
-    let index = desc.field_index(name).ok_or_else(missing)?;
-    Ok((index, desc.field(index).ok_or_else(missing)?))
+    let index = desc
+        .field_index(name)
+        .ok_or_else(|| no_field(&path.to_string(), name))?;
+    Ok((
+        index,
+        desc.field(index)
+            .ok_or_else(|| no_field(&path.to_string(), name))?,
+    ))
 }
 
-fn extended(path: &str, segment: &Segment) -> String {
-    match segment {
-        Segment::Field(name) => format!("{path}.{name}"),
-        Segment::Index(index) => format!("{path}[{index}]"),
+fn format_prefix(segments: &[Segment]) -> String {
+    let mut out = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        match seg {
+            Segment::Field(name) => {
+                if i != 0 {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            Segment::Index(idx) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "[{idx}]");
+            }
+        }
     }
+    out
 }
 
 // Both accessors walk an owned snapshot, never mutable object state.
@@ -249,58 +256,67 @@ fn walk<'a>(
     path: &Path,
     writing: bool,
 ) -> Result<(&'a mut Value, &'a Kind, Option<&'a FieldDesc>), AccessError> {
-    let text = path.to_string();
-    let mut prefix = field.name.clone();
+    if path.segments.len() == 1 {
+        if writing && field.readonly {
+            return Err(AccessError::ReadOnly {
+                path: field.name.clone(),
+            });
+        }
+        return Ok((value, &field.kind, Some(field)));
+    }
     let mut target = Some(field);
     let mut kind = &field.kind;
-    let mut first_readonly: Option<String> = None;
-    if writing && field.readonly {
-        first_readonly = Some(prefix.clone());
-    }
-    for segment in path.segments.iter().skip(1) {
-        prefix = extended(&prefix, segment);
+    let mut first_readonly_len: Option<usize> = if writing && field.readonly {
+        Some(1)
+    } else {
+        None
+    };
+    for (seg_idx, segment) in path.segments.iter().enumerate().skip(1) {
         let (index, next, next_field) = match (segment, kind) {
             (Segment::Field(name), Kind::Struct(desc)) => {
-                let missing = || no_field(&text, name);
-                let i = desc.field_index(name).ok_or_else(missing)?;
-                let f = desc.field(i).ok_or_else(missing)?;
-                if writing && f.readonly && first_readonly.is_none() {
-                    first_readonly = Some(prefix.clone());
+                let i = desc
+                    .field_index(name)
+                    .ok_or_else(|| no_field(&path.to_string(), name))?;
+                let f = desc
+                    .field(i)
+                    .ok_or_else(|| no_field(&path.to_string(), name))?;
+                if writing && f.readonly && first_readonly_len.is_none() {
+                    first_readonly_len = Some(seg_idx + 1);
                 }
                 (i, &f.kind, Some(f))
             }
             (Segment::Index(i), Kind::List(k) | Kind::Array(k, _)) => (*i, k.as_ref(), None),
             (Segment::Field(_), _) => {
                 return Err(AccessError::NotAStruct {
-                    path: text,
+                    path: path.to_string(),
                     kind: kind.name(),
                 });
             }
             (Segment::Index(_), _) => {
                 return Err(AccessError::NotIndexable {
-                    path: text,
+                    path: path.to_string(),
                     kind: kind.name(),
                 });
             }
         };
         let got = value.kind_name();
         value = match (segment, value) {
-            (Segment::Field(name), Value::Struct(items)) => {
-                items.get_mut(index).ok_or_else(|| no_field(&text, name))?
-            }
+            (Segment::Field(name), Value::Struct(items)) => items
+                .get_mut(index)
+                .ok_or_else(|| no_field(&path.to_string(), name))?,
             (Segment::Index(_), Value::List(items)) => {
                 let len = items.len();
                 items
                     .get_mut(index)
                     .ok_or_else(|| AccessError::IndexOutOfRange {
-                        path: text.clone(),
+                        path: path.to_string(),
                         index,
                         len,
                     })?
             }
             _ => {
                 return Err(AccessError::WrongKind {
-                    path: text,
+                    path: path.to_string(),
                     expected: kind.name(),
                     got,
                 });
@@ -309,25 +325,48 @@ fn walk<'a>(
         kind = next;
         target = next_field;
     }
-    if let Some(path) = first_readonly {
-        return Err(AccessError::ReadOnly { path });
+    if let Some(ro_len) = first_readonly_len {
+        return Err(AccessError::ReadOnly {
+            path: format_prefix(&path.segments[..ro_len]),
+        });
     }
     Ok((value, kind, target))
 }
 
 pub fn get_path(root: &dyn Reflect, path: &Path) -> Result<Value, AccessError> {
-    let desc = root.dyn_desc();
-    let (index, field) = root_field(&desc, path)?;
+    let owned_desc;
+    let desc = match root.dyn_desc_ref() {
+        Some(d) => d,
+        None => {
+            owned_desc = root.dyn_desc();
+            &owned_desc
+        }
+    };
+    let (index, field) = root_field(desc, path)?;
     let mut top = root
         .get(index)
         .ok_or_else(|| no_field(&path.to_string(), &field.name))?;
+    if path.segments.len() == 1 {
+        return Ok(top);
+    }
     let (value, _, _) = walk(&mut top, field, path, false)?;
     Ok(value.clone())
 }
 
 // Separate passes preserve non-finite-before-length error precedence.
+#[inline]
 fn values_valid(value: &Value, max: Option<usize>) -> bool {
-    let mut pending = vec![value];
+    match value {
+        Value::Bool(_) | Value::I64(_) | Value::U64(_) | Value::Text(_) | Value::Enum(_) => true,
+        Value::F64(n) => max.is_some() || n.is_finite(),
+        Value::Option(None) => true,
+        Value::Option(Some(inner)) => values_valid(inner, max),
+        Value::List(_) | Value::Struct(_) => values_valid_iter(value, max),
+    }
+}
+
+fn values_valid_iter(root: &Value, max: Option<usize>) -> bool {
+    let mut pending = vec![root];
     while let Some(value) = pending.pop() {
         match value {
             Value::F64(n) if max.is_none() && !n.is_finite() => return false,
@@ -340,11 +379,44 @@ fn values_valid(value: &Value, max: Option<usize>) -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+enum RangePath<'a> {
+    Root(&'a Path),
+    Field(&'a RangePath<'a>, &'a str),
+    Index(&'a RangePath<'a>, usize),
+}
+
+impl RangePath<'_> {
+    fn format_into(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        match self {
+            Self::Root(path) => {
+                let _ = write!(out, "{path}");
+            }
+            Self::Field(parent, name) => {
+                parent.format_into(out);
+                out.push('.');
+                out.push_str(name);
+            }
+            Self::Index(parent, i) => {
+                parent.format_into(out);
+                let _ = write!(out, "[{i}]");
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut s = String::new();
+        self.format_into(&mut s);
+        s
+    }
+}
+
 fn ranges(
     kind: &Kind,
     value: &Value,
     field: Option<&FieldDesc>,
-    path: &str,
+    path: RangePath<'_>,
 ) -> Result<(), AccessError> {
     if let Some(field) = field {
         let inside = match value {
@@ -356,7 +428,9 @@ fn ranges(
             _ => true,
         };
         if !inside {
-            return Err(AccessError::OutOfRange { path: path.into() });
+            return Err(AccessError::OutOfRange {
+                path: path.into_string(),
+            });
         }
     }
     match (kind, value) {
@@ -366,13 +440,13 @@ fn ranges(
                     &field.kind,
                     item,
                     Some(field),
-                    &format!("{path}.{}", field.name),
+                    RangePath::Field(&path, &field.name),
                 )?;
             }
         }
         (Kind::List(k) | Kind::Array(k, _), Value::List(items)) => {
             for (i, item) in items.iter().enumerate() {
-                ranges(k, item, field, &format!("{path}[{i}]"))?;
+                ranges(k, item, field, RangePath::Index(&path, i))?;
             }
         }
         (Kind::Option(k), Value::Option(Some(item))) => ranges(k, item, field, path)?,
@@ -386,12 +460,10 @@ fn integer_range(n: i128, field: &FieldDesc) -> bool {
         && field.max.is_none_or(|max| n <= max.floor() as i128)
 }
 
+#[inline]
 fn holds_readonly(kind: &Kind) -> bool {
     match kind {
-        Kind::Struct(desc) => desc
-            .fields()
-            .iter()
-            .any(|f| f.readonly || holds_readonly(&f.kind)),
+        Kind::Struct(desc) => desc.has_readonly_tree(),
         Kind::List(k) | Kind::Array(k, _) | Kind::Option(k) => holds_readonly(k),
         _ => false,
     }
@@ -404,38 +476,102 @@ pub fn set_path(
     limits: &Limits,
     sink: &mut dyn ChangeSink,
 ) -> Result<(), AccessError> {
-    let text = path.to_string();
-    let desc = root.dyn_desc();
-    let (index, field) = root_field(&desc, path)?;
-    let mut top = root.get(index).ok_or_else(|| no_field(&text, &field.name))?;
+    let owned_desc;
+    let desc = match root.dyn_desc_ref() {
+        Some(d) => d,
+        None => {
+            owned_desc = root.dyn_desc();
+            &owned_desc
+        }
+    };
+    let (index, field) = root_field(desc, path)?;
+    if path.segments.len() == 1 {
+        let old = root
+            .get(index)
+            .ok_or_else(|| no_field(&field.name, &field.name))?;
+        if field.readonly {
+            return Err(AccessError::ReadOnly {
+                path: field.name.clone(),
+            });
+        }
+        let kind = &field.kind;
+        if !kind.accepts(&value) {
+            return Err(AccessError::WrongKind {
+                path: field.name.clone(),
+                expected: kind.name(),
+                got: value.kind_name(),
+            });
+        }
+        if !values_valid(&value, None) {
+            return Err(AccessError::NonFinite {
+                path: field.name.clone(),
+            });
+        }
+        if !values_valid(&value, Some(limits.max_list_length)) {
+            return Err(AccessError::TooLong {
+                path: field.name.clone(),
+                max: limits.max_list_length,
+            });
+        }
+        ranges(kind, &value, Some(field), RangePath::Root(path))?;
+        if holds_readonly(kind) && old != value {
+            return Err(AccessError::ReadOnly {
+                path: field.name.clone(),
+            });
+        }
+        let change = Change::new(desc.name(), &field.name, old, value).map_err(|error| {
+            AccessError::Change {
+                path: field.name.clone(),
+                error,
+            }
+        })?;
+        root.set(index, change.new_value().clone())
+            .map_err(|error| AccessError::Set {
+                path: change.path().to_owned(),
+                error,
+            })?;
+        sink.changed(&change);
+        return Ok(());
+    }
+
+    let mut top = root
+        .get(index)
+        .ok_or_else(|| no_field(&path.to_string(), &field.name))?;
     let (target, kind, target_field) = walk(&mut top, field, path, true)?;
     if !kind.accepts(&value) {
         return Err(AccessError::WrongKind {
-            path: text,
+            path: path.to_string(),
             expected: kind.name(),
             got: value.kind_name(),
         });
     }
     if !values_valid(&value, None) {
-        return Err(AccessError::NonFinite { path: text });
+        return Err(AccessError::NonFinite {
+            path: path.to_string(),
+        });
     }
     if !values_valid(&value, Some(limits.max_list_length)) {
         return Err(AccessError::TooLong {
-            path: text,
+            path: path.to_string(),
             max: limits.max_list_length,
         });
     }
-    ranges(kind, &value, target_field, &text)?;
-    if *target != value && holds_readonly(kind) {
-        return Err(AccessError::ReadOnly { path: text });
+    ranges(kind, &value, target_field, RangePath::Root(path))?;
+    if holds_readonly(kind) && *target != value {
+        return Err(AccessError::ReadOnly {
+            path: path.to_string(),
+        });
     }
     let old = target.clone();
     *target = value.clone();
-    let change = Change::new(desc.name(), &text, old, value).map_err(|error| AccessError::Change {
-        path: text.clone(),
-        error,
-    })?;
-    root.set(index, top).map_err(|error| AccessError::Set { path: text, error })?;
+    let text = path.to_string();
+    let change =
+        Change::new(desc.name(), &text, old, value).map_err(|error| AccessError::Change {
+            path: text.clone(),
+            error,
+        })?;
+    root.set(index, top)
+        .map_err(|error| AccessError::Set { path: text, error })?;
     sink.changed(&change);
     Ok(())
 }

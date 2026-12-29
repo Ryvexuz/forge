@@ -79,6 +79,28 @@ impl Smoother {
         self.current
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn step(&self) -> f32 {
+        self.step
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn remaining(&self) -> u32 {
+        self.remaining
+    }
+
+    /// Commits `steps` pre-snap linear advances (`steps < self.remaining` when ramping).
+    #[inline]
+    pub(crate) fn commit_linear(&mut self, current: f32, steps: u32) {
+        if self.remaining > 0 {
+            debug_assert!(steps < self.remaining);
+            self.current = current;
+            self.remaining -= steps;
+        }
+    }
+
     /// Advances by `count` samples without inspecting intermediate values.
     #[inline]
     pub fn skip(&mut self, count: u32) {
@@ -320,6 +342,39 @@ impl BusStrip {
         let lpf_active =
             self.lpf_enabled || self.lpf_mix.current() > 1e-6 || self.lpf_mix.is_ramping();
 
+        if !lpf_active
+            && !self.volume.is_ramping()
+            && !self.mute_gain.is_ramping()
+            && !self.reverb_send.is_ramping()
+        {
+            let gain = self.volume.current() * self.mute_gain.current();
+            let send = self.reverb_send.current();
+            let total = frames * channels;
+            if (gain - 1.0).abs() > 1e-7 {
+                for s in &mut buf[..total] {
+                    *s *= gain;
+                }
+            }
+            if let Some(rev) = reverb_bus.as_deref_mut()
+                && send > 1e-6
+            {
+                if channels == 2 {
+                    for frame in 0..frames {
+                        rev[frame * 2] += buf[frame * 2] * send;
+                        rev[frame * 2 + 1] += buf[frame * 2 + 1] * send;
+                    }
+                } else {
+                    for frame in 0..frames {
+                        let base = frame * channels;
+                        let (l, r) = stereo_tap(&buf[base..base + channels]);
+                        rev[frame * 2] += l * send;
+                        rev[frame * 2 + 1] += r * send;
+                    }
+                }
+            }
+            return;
+        }
+
         for frame in 0..frames {
             let vol = self.volume.next_value();
             let mute = self.mute_gain.next_value();
@@ -418,6 +473,8 @@ pub struct SidechainDucker {
     sample_rate: f32,
     env: f32,
     gain: f32,
+    det_attack_coeff: f32,
+    det_release_coeff: f32,
     attack_coeff: f32,
     release_coeff: f32,
     threshold_lin: f32,
@@ -427,11 +484,14 @@ pub struct SidechainDucker {
 impl SidechainDucker {
     #[must_use]
     pub fn new(sample_rate: u32, config: DuckingConfig) -> Self {
+        let sr = sample_rate.max(1) as f32;
         let mut s = Self {
             config,
-            sample_rate: sample_rate.max(1) as f32,
+            sample_rate: sr,
             env: 0.0,
             gain: 1.0,
+            det_attack_coeff: one_pole_coeff(2.0, sr),
+            det_release_coeff: one_pole_coeff(30.0, sr),
             attack_coeff: 0.0,
             release_coeff: 0.0,
             threshold_lin: 0.0,
@@ -462,40 +522,56 @@ impl SidechainDucker {
         channels: usize,
         frames: usize,
     ) {
-        for frame in 0..frames {
-            let base = frame * channels;
-            let mut peak = 0.0_f32;
-            for &s in &sidechain[base..base + channels] {
-                peak = peak.max(s.abs());
+        if !self.config.enabled && (self.gain - 1.0).abs() <= 1e-7 && self.env == 0.0 {
+            return;
+        }
+        let det_att = self.det_attack_coeff;
+        let det_rel = self.det_release_coeff;
+        let att = self.attack_coeff;
+        let rel = self.release_coeff;
+        let thresh = self.threshold_lin;
+        let duck_g = self.duck_gain_lin;
+        let enabled = self.config.enabled;
+        let mut env = self.env;
+        let mut gain = self.gain;
+
+        if channels == 2 {
+            for frame in 0..frames {
+                let base = frame * 2;
+                let peak = sidechain[base].abs().max(sidechain[base + 1].abs());
+                let det_coeff = if peak > env { det_att } else { det_rel };
+                env = peak + det_coeff * (env - peak);
+                if env < REVERB_DENORMAL_FLUSH {
+                    env = 0.0;
+                }
+                let desired_gain = if enabled && env > thresh { duck_g } else { 1.0 };
+                let coeff = if desired_gain < gain { att } else { rel };
+                gain = desired_gain + coeff * (gain - desired_gain);
+                target[base] *= gain;
+                target[base + 1] *= gain;
             }
-            // Fast peak-detect envelope on the voice signal (2 ms attack, 30 ms hold/release).
-            let det_coeff = if peak > self.env {
-                one_pole_coeff(2.0, self.sample_rate)
-            } else {
-                one_pole_coeff(30.0, self.sample_rate)
-            };
-            self.env = peak + det_coeff * (self.env - peak);
-            if self.env < REVERB_DENORMAL_FLUSH {
-                self.env = 0.0;
-            }
-
-            let desired_gain = if self.config.enabled && self.env > self.threshold_lin {
-                self.duck_gain_lin
-            } else {
-                1.0
-            };
-
-            let coeff = if desired_gain < self.gain {
-                self.attack_coeff
-            } else {
-                self.release_coeff
-            };
-            self.gain = desired_gain + coeff * (self.gain - desired_gain);
-
-            for dst in &mut target[base..base + channels] {
-                *dst *= self.gain;
+        } else {
+            for frame in 0..frames {
+                let base = frame * channels;
+                let mut peak = 0.0_f32;
+                for &s in &sidechain[base..base + channels] {
+                    peak = peak.max(s.abs());
+                }
+                let det_coeff = if peak > env { det_att } else { det_rel };
+                env = peak + det_coeff * (env - peak);
+                if env < REVERB_DENORMAL_FLUSH {
+                    env = 0.0;
+                }
+                let desired_gain = if enabled && env > thresh { duck_g } else { 1.0 };
+                let coeff = if desired_gain < gain { att } else { rel };
+                gain = desired_gain + coeff * (gain - desired_gain);
+                for dst in &mut target[base..base + channels] {
+                    *dst *= gain;
+                }
             }
         }
+        self.env = env;
+        self.gain = gain;
     }
 }
 
@@ -886,91 +962,168 @@ impl LookaheadLimiter {
         let delay = self.delay_frames;
         let ring_len = self.max_delay_frames + 1;
         let dq_mask = self.deque_cap - 1;
+        let att = self.attack_coeff;
+        let rel = self.release_coeff;
 
-        for frame in 0..frames {
-            let base = frame * ch;
-            let mut in_peak = 0.0_f32;
-            for c in 0..ch {
-                let s = buf[base + c];
-                let clean = if s.is_finite() { s } else { 0.0 };
-                buf[base + c] = clean;
-                in_peak = in_peak.max(clean.abs());
-            }
+        let mut write_pos = self.write_pos;
+        let mut read_pos = if write_pos >= delay {
+            write_pos - delay
+        } else {
+            write_pos + ring_len - delay
+        };
+        let mut dq_head = self.deque_head;
+        let mut dq_tail = self.deque_tail;
+        let mut sample_clock = self.sample_clock;
+        let mut gain = self.gain;
 
-            // Push `(sample_clock, in_peak)` into the O(1) monotonic-max deque.
-            let now = self.sample_clock;
-            self.sample_clock = now.wrapping_add(1);
-            let window_start = now.saturating_sub(delay as u64);
+        if ch == 2 {
+            for frame in 0..frames {
+                let base = frame * 2;
+                let s0 = buf[base];
+                let s1 = buf[base + 1];
+                let c0 = if s0.is_finite() { s0 } else { 0.0 };
+                let c1 = if s1.is_finite() { s1 } else { 0.0 };
+                let in_peak = c0.abs().max(c1.abs());
 
-            while self.deque_head != self.deque_tail {
-                let oldest = self.deque_idx[self.deque_head & dq_mask];
-                if oldest < window_start {
-                    self.deque_head = self.deque_head.wrapping_add(1);
+                let now = sample_clock;
+                sample_clock = now.wrapping_add(1);
+                let window_start = now.saturating_sub(delay as u64);
+
+                while dq_head != dq_tail && self.deque_idx[dq_head & dq_mask] < window_start {
+                    dq_head = dq_head.wrapping_add(1);
+                }
+                while dq_head != dq_tail
+                    && self.deque_val[dq_tail.wrapping_sub(1) & dq_mask] <= in_peak
+                {
+                    dq_tail = dq_tail.wrapping_sub(1);
+                }
+                self.deque_idx[dq_tail & dq_mask] = now;
+                self.deque_val[dq_tail & dq_mask] = in_peak;
+                dq_tail = dq_tail.wrapping_add(1);
+
+                let window_peak = self.deque_val[dq_head & dq_mask];
+
+                let (d0, d1) = if delay == 0 {
+                    (c0, c1)
                 } else {
-                    break;
-                }
-            }
-            while self.deque_head != self.deque_tail {
-                let back = self.deque_tail.wrapping_sub(1) & dq_mask;
-                if self.deque_val[back] <= in_peak {
-                    self.deque_tail = self.deque_tail.wrapping_sub(1);
+                    let w_off = write_pos * 2;
+                    self.delay_buf[w_off] = c0;
+                    self.delay_buf[w_off + 1] = c1;
+                    let r_off = read_pos * 2;
+                    let out_pair = (self.delay_buf[r_off], self.delay_buf[r_off + 1]);
+                    write_pos += 1;
+                    if write_pos == ring_len {
+                        write_pos = 0;
+                    }
+                    read_pos += 1;
+                    if read_pos == ring_len {
+                        read_pos = 0;
+                    }
+                    out_pair
+                };
+                let delayed_peak = d0.abs().max(d1.abs());
+
+                let target_gain = if window_peak > safe_ceil {
+                    safe_ceil / window_peak
                 } else {
-                    break;
+                    1.0
+                };
+                let coeff = if target_gain < gain { att } else { rel };
+                gain = target_gain + coeff * (gain - target_gain);
+
+                if delayed_peak > safe_ceil {
+                    let strict_max_gain = safe_ceil / delayed_peak;
+                    if gain > strict_max_gain {
+                        gain = strict_max_gain;
+                    }
                 }
+
+                buf[base] = (d0 * gain).clamp(-ceil, ceil);
+                buf[base + 1] = (d1 * gain).clamp(-ceil, ceil);
             }
-            self.deque_idx[self.deque_tail & dq_mask] = now;
-            self.deque_val[self.deque_tail & dq_mask] = in_peak;
-            self.deque_tail = self.deque_tail.wrapping_add(1);
-
-            let window_peak = self.deque_val[self.deque_head & dq_mask];
-
-            // Write incoming frame into lookahead delay line and read delayed frame.
-            let mut delayed = [0.0_f32; MAX_OUTPUT_CHANNELS];
-            let mut delayed_peak = 0.0_f32;
-            if delay == 0 {
+        } else {
+            for frame in 0..frames {
+                let base = frame * ch;
+                let mut in_peak = 0.0_f32;
                 for c in 0..ch {
-                    delayed[c] = buf[base + c];
-                    delayed_peak = delayed_peak.max(delayed[c].abs());
+                    let s = buf[base + c];
+                    let clean = if s.is_finite() { s } else { 0.0 };
+                    buf[base + c] = clean;
+                    in_peak = in_peak.max(clean.abs());
                 }
-            } else {
-                let w_off = self.write_pos * ch;
+
+                let now = sample_clock;
+                sample_clock = now.wrapping_add(1);
+                let window_start = now.saturating_sub(delay as u64);
+
+                while dq_head != dq_tail && self.deque_idx[dq_head & dq_mask] < window_start {
+                    dq_head = dq_head.wrapping_add(1);
+                }
+                while dq_head != dq_tail
+                    && self.deque_val[dq_tail.wrapping_sub(1) & dq_mask] <= in_peak
+                {
+                    dq_tail = dq_tail.wrapping_sub(1);
+                }
+                self.deque_idx[dq_tail & dq_mask] = now;
+                self.deque_val[dq_tail & dq_mask] = in_peak;
+                dq_tail = dq_tail.wrapping_add(1);
+
+                let window_peak = self.deque_val[dq_head & dq_mask];
+
+                let mut delayed = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                let mut delayed_peak = 0.0_f32;
+                if delay == 0 {
+                    for c in 0..ch {
+                        delayed[c] = buf[base + c];
+                        delayed_peak = delayed_peak.max(delayed[c].abs());
+                    }
+                } else {
+                    let w_off = write_pos * ch;
+                    for c in 0..ch {
+                        self.delay_buf[w_off + c] = buf[base + c];
+                    }
+                    let r_off = read_pos * ch;
+                    for c in 0..ch {
+                        delayed[c] = self.delay_buf[r_off + c];
+                        delayed_peak = delayed_peak.max(delayed[c].abs());
+                    }
+                    write_pos += 1;
+                    if write_pos == ring_len {
+                        write_pos = 0;
+                    }
+                    read_pos += 1;
+                    if read_pos == ring_len {
+                        read_pos = 0;
+                    }
+                }
+
+                let target_gain = if window_peak > safe_ceil {
+                    safe_ceil / window_peak
+                } else {
+                    1.0
+                };
+
+                let coeff = if target_gain < gain { att } else { rel };
+                gain = target_gain + coeff * (gain - target_gain);
+
+                if delayed_peak > safe_ceil {
+                    let strict_max_gain = safe_ceil / delayed_peak;
+                    if gain > strict_max_gain {
+                        gain = strict_max_gain;
+                    }
+                }
+
                 for c in 0..ch {
-                    self.delay_buf[w_off + c] = buf[base + c];
+                    buf[base + c] = (delayed[c] * gain).clamp(-ceil, ceil);
                 }
-                let r_pos = (self.write_pos + ring_len - delay) % ring_len;
-                let r_off = r_pos * ch;
-                for c in 0..ch {
-                    delayed[c] = self.delay_buf[r_off + c];
-                    delayed_peak = delayed_peak.max(delayed[c].abs());
-                }
-                self.write_pos = (self.write_pos + 1) % ring_len;
-            }
-
-            let target_gain = if window_peak > safe_ceil {
-                safe_ceil / window_peak
-            } else {
-                1.0
-            };
-
-            let coeff = if target_gain < self.gain {
-                self.attack_coeff
-            } else {
-                self.release_coeff
-            };
-            self.gain = target_gain + coeff * (self.gain - target_gain);
-
-            // Hard brick-wall guarantee: gain applied to the exiting frame never lets it cross ceil.
-            if delayed_peak > safe_ceil {
-                let strict_max_gain = safe_ceil / delayed_peak;
-                if self.gain > strict_max_gain {
-                    self.gain = strict_max_gain;
-                }
-            }
-
-            for c in 0..ch {
-                buf[base + c] = (delayed[c] * self.gain).clamp(-ceil, ceil);
             }
         }
+
+        self.write_pos = write_pos;
+        self.deque_head = dq_head;
+        self.deque_tail = dq_tail;
+        self.sample_clock = sample_clock;
+        self.gain = gain;
     }
 }
 

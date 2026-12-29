@@ -4,12 +4,10 @@ use std::rc::Rc;
 
 use foundation::vec::Vec3;
 use live_link::level_document::{BallLimits, Drive, Guide, Joint, JointKind};
-use mlua::{
-    AnyUserData, Error, Lua, Table, UserDataFields, UserDataMethods, UserDataRegistry, Vector,
-};
+use mlua::{Error, Lua, Table, Vector};
 
 use crate::api::{
-    EntityRef, Options, entity, entity_id, entity_or_nil, fail, finite, set_material, vec3, vector,
+    EntityRef, EntityType, Options, entity, entity_or_nil, fail, finite, set_material, vec3, vector,
 };
 use crate::host::EntityId;
 use crate::shared::Shared;
@@ -167,8 +165,8 @@ fn read(table: Table) -> mlua::Result<Joint> {
         Ok::<_, Error>(value.map(Vec3::to_array))
     };
     let link = |key: &str| {
-        let other = options.get::<AnyUserData>(key)?;
-        other.as_ref().map(entity_id).transpose()
+        let other = options.get::<EntityRef>(key)?;
+        Ok::<_, Error>(other.map(|other| other.0))
     };
     let axis = place("axis")?;
     let guide = || {
@@ -235,7 +233,7 @@ fn read(table: Table) -> mlua::Result<Joint> {
     Ok(joint)
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method("join", move |lua, this, table: Table| {
         s.need_step("entity:join")?;
@@ -347,7 +345,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("joint_position", move |_, this| {
         let joint = joints(&s, None, |host| host.joint(this.0))?;

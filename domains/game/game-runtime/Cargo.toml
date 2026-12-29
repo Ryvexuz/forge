@@ -11,6 +11,8 @@ description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta sn
 debugger = ["game-script/debugger"]
 # Shows live in Tracy where the time goes: core/profiler/docs/PROFILING.md. Not for players.
 tracy = ["profiler/tracy"]
+# `measure` says what each zone took and how much memory it asked for. Not for players.
+sums = ["profiler/sums"]
 
 [dependencies]
 adaptive-geom = { path = "../../../core/adaptive-geom" }

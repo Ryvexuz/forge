@@ -389,8 +389,10 @@ impl Figure {
     /// For each joint of each skin, the matrix that takes the mesh at rest to where `pose` has it.
     pub fn skin_matrices(&self, pose: &Pose) -> Result<Vec<Mat4>, AnimError> {
         let world = self.skeleton.compute_world_transforms(pose)?;
-        let place =
-            |&(joint, bind): &(usize, Mat4)| self.above[joint].mul_mat(world[joint]).mul_mat(bind);
+        let place = |&(joint, bind): &(usize, Mat4)| {
+            let world = self.above[joint].mul_affine(&world[joint]);
+            world.mul_affine(&bind)
+        };
         Ok(self.skins.iter().map(place).collect())
     }
 }

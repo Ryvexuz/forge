@@ -10,10 +10,14 @@
 use std::fs::File;
 use std::io::Seek;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(test)]
 use std::path::Path;
 
 use rusty_opus::OpusDecoder;
 use rusty_opus::multistream::{ChannelLayout, OpusMSDecoder};
+use symphonia::core::audio::conv::FromSample;
+use symphonia::core::audio::sample::Sample;
+use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS,
 };
@@ -23,9 +27,9 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::packet::Packet;
 use symphonia::core::units::Timestamp;
 
+use crate::decode::AudioFileFormat;
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
 
@@ -57,12 +61,17 @@ enum Decoder {
 
 /// A compressed sound file being read.
 pub(crate) struct CompressedReader {
-    file: File,
+    /// Kept only for FLAC so `seek` can reopen a fresh `FormatReader` when needed.
+    file: Option<File>,
     format: Box<dyn FormatReader>,
     track: u32,
     decoder: Decoder,
     /// Whether the file says how long it is in a way that can be relied on.
     exact: bool,
+    /// Whether `format` has read or sought past its initial state.
+    format_read: bool,
+    /// Whether `decoder` has decoded any packet since creation or last reset.
+    decoder_dirty: bool,
     sample_rate: u32,
     channels: u16,
     gain: f32,
@@ -81,8 +90,9 @@ pub(crate) struct CompressedReader {
     jumped: bool,
     /// Whether the last jump was to the end.
     ended: bool,
-    block: Vec<f32>,
-    speakers: Vec<f32>,
+    /// Pre-allocated fixed-size scratch buffer for Opus/Surround decode (never truncated),
+    /// or fallback staging buffer for exotic channel counts.
+    scratch: Vec<f32>,
 }
 
 fn damaged(e: ReadError) -> AudioError {
@@ -110,19 +120,191 @@ fn guarded<T>(work: impl FnOnce() -> Result<T, AudioError>) -> Result<T, AudioEr
     })
 }
 
-/// Reads the head of a file from its beginning.
-fn begin(file: &File) -> Result<Box<dyn FormatReader>, AudioError> {
+fn hint_for(fmt: Option<AudioFileFormat>) -> Hint {
+    let mut hint = Hint::new();
+    match fmt {
+        Some(AudioFileFormat::Flac) => {
+            hint.with_extension("flac");
+        }
+        Some(AudioFileFormat::Ogg) => {
+            hint.with_extension("ogg");
+        }
+        Some(AudioFileFormat::Mp3) => {
+            hint.with_extension("mp3");
+        }
+        Some(AudioFileFormat::Wav) | None => {}
+    }
+    hint
+}
+
+/// Reads the head of a file from its beginning, taking ownership of `file`.
+fn begin_owned(
+    mut file: File,
+    fmt: Option<AudioFileFormat>,
+) -> Result<Box<dyn FormatReader>, AudioError> {
     let gone = |e: std::io::Error| AudioError::Io(e.to_string());
-    let mut file = file.try_clone().map_err(gone)?;
     file.rewind().map_err(gone)?;
+    let hint = hint_for(fmt);
     symphonia::default::get_probe()
         .probe(
-            &Hint::new(),
+            &hint,
             MediaSourceStream::new(Box::new(file), Default::default()),
             FormatOptions::default(),
             MetadataOptions::default(),
         )
         .map_err(damaged)
+}
+
+/// Clones `file` and reads its head from its beginning (used for FLAC seek resets).
+fn begin_cloned(
+    file: &File,
+    fmt: Option<AudioFileFormat>,
+) -> Result<Box<dyn FormatReader>, AudioError> {
+    let gone = |e: std::io::Error| AudioError::Io(e.to_string());
+    let cloned = file.try_clone().map_err(gone)?;
+    begin_owned(cloned, fmt)
+}
+
+/// Interleaves frames `early..frames` of a planar integer `AudioBuffer` directly into `out`.
+/// Integer samples converted to `f32` are always finite.
+fn append_int_planar<S: Sample>(
+    buf: &AudioBuffer<S>,
+    early: usize,
+    channels: usize,
+    out: &mut Vec<f32>,
+) where
+    f32: FromSample<S>,
+{
+    let frames = buf.frames();
+    let keep = frames - early;
+    if keep == 0 {
+        return;
+    }
+    out.reserve(keep * channels);
+    match channels {
+        1 => {
+            let p0 = &buf.plane(0).unwrap()[early..frames];
+            out.extend(p0.iter().map(|&s| f32::from_sample(s)));
+        }
+        2 => {
+            let (p0, p1) = buf.plane_pair(0, 1).unwrap();
+            for (&l, &r) in p0[early..frames].iter().zip(&p1[early..frames]) {
+                out.push(f32::from_sample(l));
+                out.push(f32::from_sample(r));
+            }
+        }
+        _ => {
+            for f in early..frames {
+                for c in 0..channels {
+                    out.push(f32::from_sample(buf.plane(c).unwrap()[f]));
+                }
+            }
+        }
+    }
+}
+
+/// Interleaves frames `early..frames` of a planar `f32` `AudioBuffer` directly into `out`,
+/// rejecting any non-finite sample without leaving partial samples appended.
+fn append_f32_planar(
+    buf: &AudioBuffer<f32>,
+    early: usize,
+    channels: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), AudioError> {
+    let frames = buf.frames();
+    let keep = frames - early;
+    if keep == 0 {
+        return Ok(());
+    }
+    let old_len = out.len();
+    out.reserve(keep * channels);
+    match channels {
+        1 => {
+            let p0 = &buf.plane(0).unwrap()[early..frames];
+            if p0.iter().any(|s| !s.is_finite()) {
+                return Err(AudioError::DamagedFile("a sample is not a number".into()));
+            }
+            out.extend_from_slice(p0);
+        }
+        2 => {
+            let (p0, p1) = buf.plane_pair(0, 1).unwrap();
+            let s0 = &p0[early..frames];
+            let s1 = &p1[early..frames];
+            let mut bad = false;
+            for (&l, &r) in s0.iter().zip(s1) {
+                if !(l.is_finite() && r.is_finite()) {
+                    bad = true;
+                    break;
+                }
+                out.push(l);
+                out.push(r);
+            }
+            if bad {
+                out.truncate(old_len);
+                return Err(AudioError::DamagedFile("a sample is not a number".into()));
+            }
+        }
+        6 => {
+            let p0 = &buf.plane(0).unwrap()[early..frames];
+            let p1 = &buf.plane(1).unwrap()[early..frames];
+            let p2 = &buf.plane(2).unwrap()[early..frames];
+            let p3 = &buf.plane(3).unwrap()[early..frames];
+            let p4 = &buf.plane(4).unwrap()[early..frames];
+            let p5 = &buf.plane(5).unwrap()[early..frames];
+            let mut bad = false;
+            for i in 0..keep {
+                let s = [p0[i], p1[i], p2[i], p3[i], p4[i], p5[i]];
+                if !s.iter().all(|v| v.is_finite()) {
+                    bad = true;
+                    break;
+                }
+                out.extend_from_slice(&s);
+            }
+            if bad {
+                out.truncate(old_len);
+                return Err(AudioError::DamagedFile("a sample is not a number".into()));
+            }
+        }
+        _ => {
+            for f in early..frames {
+                for c in 0..channels {
+                    let v = buf.plane(c).unwrap()[f];
+                    if !v.is_finite() {
+                        out.truncate(old_len);
+                        return Err(AudioError::DamagedFile("a sample is not a number".into()));
+                    }
+                    out.push(v);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_f64_planar(
+    buf: &AudioBuffer<f64>,
+    early: usize,
+    channels: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), AudioError> {
+    let frames = buf.frames();
+    let keep = frames - early;
+    if keep == 0 {
+        return Ok(());
+    }
+    let old_len = out.len();
+    out.reserve(keep * channels);
+    for f in early..frames {
+        for c in 0..channels {
+            let v = f32::from_sample(buf.plane(c).unwrap()[f]);
+            if !v.is_finite() {
+                out.truncate(old_len);
+                return Err(AudioError::DamagedFile("a sample is not a number".into()));
+            }
+            out.push(v);
+        }
+    }
+    Ok(())
 }
 
 fn refused(e: rusty_opus::Error) -> AudioError {
@@ -140,14 +322,38 @@ fn surround(layout: ChannelLayout) -> Result<Decoder, AudioError> {
 }
 
 impl CompressedReader {
+    #[cfg(test)]
     pub(crate) fn open(path: &Path, limits: &AudioLimits) -> Result<Self, AudioError> {
-        guarded(|| Self::begin(path, limits))
+        guarded(|| {
+            let file =
+                File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
+            Self::begin(file, None, limits)
+        })
     }
 
-    fn begin(path: &Path, limits: &AudioLimits) -> Result<Self, AudioError> {
-        let file =
-            File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
-        let format = begin(&file)?;
+    pub(crate) fn open_file(
+        file: File,
+        fmt: AudioFileFormat,
+        limits: &AudioLimits,
+    ) -> Result<Self, AudioError> {
+        guarded(|| Self::begin(file, Some(fmt), limits))
+    }
+
+    fn begin(
+        file: File,
+        fmt: Option<AudioFileFormat>,
+        limits: &AudioLimits,
+    ) -> Result<Self, AudioError> {
+        // Only FLAC ever needs to recreate the FormatReader on seek.
+        let backup = if matches!(fmt, None | Some(AudioFileFormat::Flac)) {
+            Some(
+                file.try_clone()
+                    .map_err(|e| AudioError::Io(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let format = begin_owned(file, fmt)?;
         let track = format
             .default_track(TrackType::Audio)
             .ok_or_else(|| AudioError::DamagedFile("no sound in the file".into()))?;
@@ -168,6 +374,7 @@ impl CompressedReader {
         let mut length = track.num_frames;
         let mut gain = 1.0;
         let lead;
+        let mut scratch = Vec::new();
         let decoder = match kind.codec {
             CODEC_ID_OPUS => {
                 let head = kind
@@ -184,10 +391,22 @@ impl CompressedReader {
                 // RFC 7845 asks for 80 ms, after which it sounds right. After 400 ms it is the
                 // same as without the jump, so a loop cannot be heard.
                 lead = 19_200;
+                // Allocate the Opus decode scratch once and never truncate it, avoiding
+                // per-packet 46–138 KB zeroing.
+                scratch = vec![0.0_f32; OPUS_PACKET * usize::from(channels)];
                 if head[18] == 0 {
                     opus(channels)?
                 } else {
-                    surround(ChannelLayout::from_opus_head(head).map_err(refused)?)?
+                    let mut layout = ChannelLayout::from_opus_head(head).map_err(refused)?;
+                    let order = SPEAKERS
+                        .get(usize::from(channels) - 1)
+                        .ok_or_else(|| AudioError::UnsupportedFormat("too many speakers".into()))?;
+                    if layout.mapping.len() == order.len() {
+                        // Remap output channel order once at open time so OpusMSDecoder writes
+                        // directly in WAV speaker order with zero post-decode reordering.
+                        layout.mapping = order.iter().map(|&s| layout.mapping[s]).collect();
+                    }
+                    surround(layout)?
                 }
             }
             id @ (CODEC_ID_FLAC | CODEC_ID_VORBIS | CODEC_ID_MP3) => {
@@ -214,11 +433,13 @@ impl CompressedReader {
         let exact = kind.codec == CODEC_ID_FLAC;
         let track = track.id;
         Ok(Self {
-            file,
+            file: if exact { backup } else { None },
             format,
             track,
             decoder,
             exact,
+            format_read: false,
+            decoder_dirty: false,
             sample_rate,
             channels,
             gain,
@@ -230,8 +451,7 @@ impl CompressedReader {
             from: 0,
             jumped: true,
             ended: false,
-            block: Vec::new(),
-            speakers: Vec::new(),
+            scratch,
         })
     }
 
@@ -264,6 +484,7 @@ impl CompressedReader {
             return Ok(0);
         }
         loop {
+            self.format_read = true;
             let Some(packet) = self.format.next_packet().map_err(damaged)? else {
                 if self.exact && self.length.is_some_and(|n| self.at < n) && !self.jumped {
                     return Err(AudioError::DamagedFile(
@@ -275,43 +496,124 @@ impl CompressedReader {
             if packet.track_id != self.track {
                 continue;
             }
-            self.decode(&packet)?;
-            let frames = self.block.len() / channels;
+            self.decoder_dirty = true;
             let begins = packet
                 .pts
                 .get()
                 .saturating_add(i64::try_from(packet.trim_start.get()).unwrap_or(i64::MAX))
                 .saturating_sub(self.origin);
-            let early = i64::try_from(self.from)
+            let early_raw = i64::try_from(self.from)
                 .unwrap_or(i64::MAX)
                 .saturating_sub(begins);
-            let early = usize::try_from(early.max(0))
-                .unwrap_or(usize::MAX)
-                .min(frames);
-            if early == frames {
-                continue;
+
+            match &mut self.decoder {
+                Decoder::Plain(decoder) => {
+                    let sound = decoder.decode(&packet).map_err(damaged)?;
+                    if sound.spec().rate() != self.sample_rate || sound.num_planes() != channels {
+                        return Err(AudioError::UnsupportedFormat(
+                            "the sound changes its rate or channels on the way".into(),
+                        ));
+                    }
+                    let frames = sound.frames();
+                    let early = usize::try_from(early_raw.max(0))
+                        .unwrap_or(usize::MAX)
+                        .min(frames);
+                    if early == frames {
+                        continue;
+                    }
+                    match sound {
+                        GenericAudioBufferRef::F32(buf) => {
+                            append_f32_planar(buf, early, channels, out)?;
+                        }
+                        GenericAudioBufferRef::S16(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::S24(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::S32(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::S8(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::U8(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::U16(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::U24(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::U32(buf) => {
+                            append_int_planar(buf, early, channels, out);
+                        }
+                        GenericAudioBufferRef::F64(buf) => {
+                            append_f64_planar(buf, early, channels, out)?;
+                        }
+                    }
+                    if self.jumped {
+                        self.at = self.from.max(u64::try_from(begins).unwrap_or(0));
+                        self.jumped = false;
+                    }
+                    self.at += (frames - early) as u64;
+                    return Ok(frames - early);
+                }
+                Decoder::Opus(_) | Decoder::Surround(_) => {
+                    let decoded_frames = match &mut self.decoder {
+                        Decoder::Opus(decoder) => decoder
+                            .decode(&packet.data, OPUS_PACKET, &mut self.scratch)
+                            .map_err(refused)?,
+                        Decoder::Surround(decoder) => decoder
+                            .decode(&packet.data, OPUS_PACKET, &mut self.scratch)
+                            .map_err(refused)?,
+                        Decoder::Plain(_) => unreachable!(),
+                    };
+                    let left_out =
+                        |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(decoded_frames);
+                    let end = decoded_frames - left_out(packet.trim_end.get());
+                    let start = left_out(packet.trim_start.get()).min(end);
+                    let frames = end - start;
+                    let early = usize::try_from(early_raw.max(0))
+                        .unwrap_or(usize::MAX)
+                        .min(frames);
+                    if early == frames {
+                        continue;
+                    }
+                    let heard = &self.scratch[(start + early) * channels..end * channels];
+                    if heard.iter().any(|s| !s.is_finite()) {
+                        return Err(AudioError::DamagedFile("a sample is not a number".into()));
+                    }
+                    if self.gain != 1.0 {
+                        let g = self.gain;
+                        out.reserve(heard.len());
+                        out.extend(heard.iter().map(|&s| s * g));
+                    } else {
+                        out.extend_from_slice(heard);
+                    }
+                    if self.jumped {
+                        self.at = self.from.max(u64::try_from(begins).unwrap_or(0));
+                        self.jumped = false;
+                    }
+                    self.at += (frames - early) as u64;
+                    return Ok(frames - early);
+                }
             }
-            if self.jumped {
-                self.at = self.from.max(u64::try_from(begins).unwrap_or(0));
-                self.jumped = false;
-            }
-            let heard = &self.block[early * channels..];
-            if heard.iter().any(|s| !s.is_finite()) {
-                return Err(AudioError::DamagedFile("a sample is not a number".into()));
-            }
-            out.extend_from_slice(heard);
-            self.at += (frames - early) as u64;
-            return Ok(frames - early);
         }
     }
 
     /// Goes to a packet at or before `ts`, which is in the file's own count.
     fn go(&mut self, ts: i64) -> Result<(), AudioError> {
         // The reader of FLAC files keeps what it had read ahead when a jump ends exactly where a
-        // packet begins, as at the start of the file, so it is made anew.
-        if self.exact {
-            self.format = begin(&self.file)?;
+        // packet begins, as at the start of the file, so it is made anew once it has read.
+        if self.exact
+            && self.format_read
+            && let Some(ref file) = self.file
+        {
+            self.format = begin_cloned(file, Some(AudioFileFormat::Flac))?;
         }
+        self.format_read = true;
         let to = SeekTo::Timestamp {
             ts: Timestamp::from(ts),
             track_id: self.track,
@@ -320,54 +622,6 @@ impl CompressedReader {
             .seek(SeekMode::Accurate, to)
             .map(|_| ())
             .map_err(damaged)
-    }
-
-    /// Decodes one packet into `block`, without what is to be left out of it.
-    fn decode(&mut self, packet: &Packet) -> Result<(), AudioError> {
-        let channels = usize::from(self.channels);
-        let frames = match &mut self.decoder {
-            Decoder::Plain(decoder) => {
-                let sound = decoder.decode(packet).map_err(damaged)?;
-                if sound.spec().rate() != self.sample_rate || sound.num_planes() != channels {
-                    return Err(AudioError::UnsupportedFormat(
-                        "the sound changes its rate or channels on the way".into(),
-                    ));
-                }
-                sound.copy_to_vec_interleaved(&mut self.block);
-                return Ok(());
-            }
-            Decoder::Opus(decoder) => {
-                self.block.resize(OPUS_PACKET * channels, 0.0);
-                decoder
-                    .decode(&packet.data, OPUS_PACKET, &mut self.block)
-                    .map_err(refused)?
-            }
-            Decoder::Surround(decoder) => {
-                self.speakers.resize(OPUS_PACKET * channels, 0.0);
-                let frames = decoder
-                    .decode(&packet.data, OPUS_PACKET, &mut self.speakers)
-                    .map_err(refused)?;
-                let order = SPEAKERS
-                    .get(channels - 1)
-                    .ok_or_else(|| AudioError::UnsupportedFormat("too many speakers".into()))?;
-                self.block.clear();
-                for frame in self.speakers[..frames * channels].chunks_exact(channels) {
-                    self.block.extend(order.iter().map(|&s| frame[s]));
-                }
-                frames
-            }
-        };
-        let left_out = |n: u64| usize::try_from(n).unwrap_or(usize::MAX).min(frames);
-        let end = frames - left_out(packet.trim_end.get());
-        let start = left_out(packet.trim_start.get()).min(end);
-        self.block.truncate(end * channels);
-        self.block.drain(..start * channels);
-        if self.gain != 1.0 {
-            for s in &mut self.block {
-                *s *= self.gain;
-            }
-        }
-        Ok(())
     }
 
     /// Goes to a frame, so that the next [`Self::read`] begins there.
@@ -390,13 +644,16 @@ impl CompressedReader {
                 self.go(self.first)?;
             }
         }
-        match &mut self.decoder {
-            Decoder::Plain(d) => d.reset(),
-            Decoder::Opus(_) => self.decoder = opus(self.channels)?,
-            Decoder::Surround(d) => {
-                let layout = d.layout().clone();
-                self.decoder = surround(layout)?;
+        if self.decoder_dirty {
+            match &mut self.decoder {
+                Decoder::Plain(d) => d.reset(),
+                Decoder::Opus(_) => self.decoder = opus(self.channels)?,
+                Decoder::Surround(d) => {
+                    let layout = d.layout().clone();
+                    self.decoder = surround(layout)?;
+                }
             }
+            self.decoder_dirty = false;
         }
         self.at = frame;
         self.from = frame;

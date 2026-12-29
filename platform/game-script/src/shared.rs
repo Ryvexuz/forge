@@ -426,6 +426,20 @@ impl Shared {
         Ok(VmState::Continue)
     }
 
+    /// Whether so many units can be counted without anything else that [`Self::safepoint`] does.
+    /// `bytes` is what the interpreter uses, without the room between its blocks.
+    pub fn is_free(&self, units: u32, bytes: usize) -> bool {
+        let work = self.work.get();
+        let Some(after) = work.checked_add(units) else {
+            return false;
+        };
+        // The clock, whoever wants to rest, and the exact use of memory have their turn at round
+        // numbers. Memory also has it at once when the use is anywhere near the limit.
+        after <= self.limits.work_per_step
+            && after / CLOCK_INTERVAL == work / CLOCK_INTERVAL
+            && bytes < self.limits.memory_per_script / 2
+    }
+
     /// Counts work and stops the script once it has done too much.
     pub fn charge(&self, lua: &Lua, units: u32) -> mlua::Result<()> {
         let before = self.work.get();

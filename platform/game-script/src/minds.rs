@@ -4,9 +4,9 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{Error, Table, UserDataMethods, UserDataRef, UserDataRegistry, Vector};
+use mlua::{Error, Table, Vector};
 
-use crate::api::{EntityRef, Library, entity, entity_id, fail, vec3, vector};
+use crate::api::{EntityRef, EntityType, Library, entity, fail, vec3, vector};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -71,7 +71,7 @@ fn loud(value: f64) -> mlua::Result<f32> {
     }
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method("make_noise", move |lua, this, metres: f64| {
         s.need_step("entity:make_noise")?;
@@ -86,7 +86,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         })
     });
     let s = shared.clone();
-    r.add_method("notice", move |_, this, other: UserDataRef<EntityRef>| {
+    r.add_method("notice", move |_, this, other: EntityRef| {
         s.need_step("entity:notice")?;
         minds(&s, (), |minds| minds.notice(this.0, other.0))
     });
@@ -126,8 +126,7 @@ pub(crate) fn world(lib: &Library<'_>) -> mlua::Result<()> {
             let at = vec3("the place", at)?;
             let metres = loud(metres)?;
             let options = crate::api::Options::new(options, &["by"])?;
-            let by = options.get::<mlua::AnyUserData>("by")?;
-            let by = by.map(|by| entity_id(&by)).transpose()?;
+            let by = options.get::<EntityRef>("by")?.map(|by| by.0);
             minds(s, (), |minds| minds.make_noise(at, metres, by))
         },
     )

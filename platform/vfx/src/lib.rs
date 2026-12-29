@@ -14,6 +14,7 @@ mod file;
 mod noise;
 mod random;
 mod run;
+mod wide;
 
 pub use curve::{Curve, Gradient};
 pub use def::{

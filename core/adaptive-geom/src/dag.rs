@@ -1,13 +1,11 @@
 //! Bottom-up multi-level Cluster DAG, boundary-locked simplification, and continuous screen-space cut selection.
 
-use std::collections::HashMap;
-
 use crate::cluster::{
     Cluster, ClusterGroup, MAX_CLUSTER_TRIS, MAX_CLUSTER_VERTS, SourceMesh, clusterize_mesh,
     clusterize_mesh_chunked, debug_assert_cluster_valid, morton_code_3d,
 };
 use crate::quant::{
-    add3, compute_aabb, compute_scale_inv, cross3, dot3, is_cone_backfacing, len3,
+    FxHashMap, add3, compute_aabb, compute_scale_inv, cross3, dot3, is_cone_backfacing, len3,
     merge_bounding_spheres, normalize3_or, scale3, sub3,
 };
 use crate::voxel::VoxelBrickLod;
@@ -162,36 +160,49 @@ impl ClusterDag {
         let mut levels: Vec<DagLevel> = Vec::new();
 
         // Populate level 0 leaves and their exact decoded geometry + voxel bricks.
-        let mut level_0_ids = Vec::with_capacity(leaf_clusters.len());
-        for c in leaf_clusters.drain(..) {
-            let cid = clusters.len();
+        let decode_leaf = |i: usize| {
+            let c = &leaf_clusters[i];
             let n = c.verts_q.len();
             let mut pos = Vec::with_capacity(n);
             let mut norm = Vec::with_capacity(n);
-            for i in 0..n {
-                pos.push(c.decode_vertex_pos(i));
-                norm.push(c.decode_vertex_normal(i));
+            for vi in 0..n {
+                pos.push(c.decode_vertex_pos(vi));
+                norm.push(c.decode_vertex_normal(vi));
             }
-            let colors = c.colors.clone();
-            let tris = c.tris.clone();
+            let brick = VoxelBrickLod::from_triangles_u8(
+                &pos,
+                &norm,
+                &c.colors,
+                &c.tris,
+                c.is_foliage,
+            );
+            let exact = ExactClusterData {
+                positions: pos,
+                normals: norm,
+                colors: c.colors.clone(),
+                tris: c.tris.clone(),
+            };
+            (exact, brick)
+        };
+        let leaf_built = if leaf_clusters.len() >= 16 {
+            threads::each(leaf_clusters.len(), decode_leaf)
+        } else {
+            (0..leaf_clusters.len()).map(decode_leaf).collect()
+        };
 
-            let mut cluster = c;
+        let mut level_0_ids = Vec::with_capacity(leaf_clusters.len());
+        for (mut cluster, (exact, brick)) in leaf_clusters.drain(..).zip(leaf_built) {
+            let cid = clusters.len();
             cluster.id = cid;
             cluster.level = 0;
             cluster.child_error = 0.0;
-            let brick = VoxelBrickLod::from_cluster(&cluster);
             let brick_idx = voxels.len();
             voxels.push(brick);
             cluster.voxel_brick_idx = Some(brick_idx);
             debug_assert_cluster_valid(&cluster);
 
             clusters.push(cluster);
-            exact_data.push(ExactClusterData {
-                positions: pos,
-                normals: norm,
-                colors,
-                tris,
-            });
+            exact_data.push(exact);
             level_0_ids.push(cid);
         }
 
@@ -262,7 +273,13 @@ impl ClusterDag {
             }
 
             // Build global vertex key -> owner group map at this level to lock shared boundaries.
-            let mut key_owner: HashMap<[i64; 3], usize> = HashMap::new();
+            let est_verts: usize = planned_groups
+                .iter()
+                .flat_map(|(cids, _)| cids.iter())
+                .map(|&cid| exact_data[cid].positions.len())
+                .sum();
+            let mut key_owner: FxHashMap<[i64; 3], usize> =
+                FxHashMap::with_capacity_and_hasher(est_verts, Default::default());
             const SHARED_BOUNDARY: usize = usize::MAX;
             for (local_gi, (child_ids, _)) in planned_groups.iter().enumerate() {
                 for &cid in child_ids {
@@ -291,18 +308,19 @@ impl ClusterDag {
                 }
             }
 
-            // Simplify each group and emit level `cur_level + 1` parent cluster(s).
-            let mut any_tri_reduction = false;
-            for (local_gi, (child_ids, is_foliage)) in planned_groups.into_iter().enumerate() {
-                let gid = groups.len();
-                let child_spheres: Vec<([f32; 3], f32)> = child_ids
-                    .iter()
-                    .map(|&cid| (clusters[cid].sphere_center, clusters[cid].sphere_radius))
-                    .collect();
+            // Simplify each group in parallel and assemble level `cur_level + 1` deterministically.
+            let base_gid = groups.len();
+            let build_group = |local_gi: usize| {
+                let (ref child_ids, is_foliage) = planned_groups[local_gi];
+                let gid = base_gid + local_gi;
+                let mut child_spheres = Vec::with_capacity(child_ids.len());
+                for &cid in child_ids {
+                    child_spheres.push((clusters[cid].sphere_center, clusters[cid].sphere_radius));
+                }
                 let (group_center, group_radius) = merge_bounding_spheres(&child_spheres);
 
                 let (simp, geometric_step) = simplify_group_interior(
-                    &child_ids,
+                    child_ids,
                     &exact_data,
                     &key_owner,
                     local_gi,
@@ -313,9 +331,7 @@ impl ClusterDag {
                 );
 
                 let orig_tris: usize = child_ids.iter().map(|&cid| clusters[cid].tris.len()).sum();
-                if simp.tris.len() < orig_tris || child_ids.len() > 1 {
-                    any_tri_reduction = true;
-                }
+                let reduced = simp.tris.len() < orig_tris || child_ids.len() > 1;
 
                 let max_child_err = child_ids
                     .iter()
@@ -323,6 +339,54 @@ impl ClusterDag {
                     .fold(0.0_f32, f32::max);
                 let step = geometric_step.max(1e-4 * group_radius.max(1e-3));
                 let group_parent_error = max_child_err + step;
+
+                let parent_parts = partition_simplified_into_clusters(
+                    &simp,
+                    cur_level + 1,
+                    is_foliage,
+                    group_parent_error,
+                    gid,
+                );
+
+                let mut built_parts = Vec::with_capacity(parent_parts.len());
+                for (mut pcluster, pexact) in parent_parts {
+                    if let Some((origin, extent)) = grid {
+                        pcluster.refit_in_frame(&pexact.positions, &pexact.normals, origin, extent);
+                    }
+                    let (merged_c, merged_r) = merge_bounding_spheres(&[
+                        (pcluster.sphere_center, pcluster.sphere_radius),
+                        (group_center, group_radius),
+                    ]);
+                    pcluster.sphere_center = merged_c;
+                    pcluster.sphere_radius = merged_r;
+                    let brick = VoxelBrickLod::from_cluster(&pcluster);
+                    built_parts.push((pcluster, pexact, brick));
+                }
+                (
+                    gid,
+                    group_center,
+                    group_radius,
+                    group_parent_error,
+                    reduced,
+                    built_parts,
+                )
+            };
+
+            let built_groups = if planned_groups.len() >= 4 {
+                threads::each(planned_groups.len(), build_group)
+            } else {
+                (0..planned_groups.len()).map(build_group).collect()
+            };
+
+            let mut any_tri_reduction = false;
+            for (
+                (child_ids, is_foliage),
+                (gid, group_center, group_radius, group_parent_error, reduced, built_parts),
+            ) in planned_groups.into_iter().zip(built_groups)
+            {
+                if reduced {
+                    any_tri_reduction = true;
+                }
                 if group_parent_error > level_max_err {
                     level_max_err = group_parent_error;
                 }
@@ -333,31 +397,10 @@ impl ClusterDag {
                     clusters[cid].parent_group = Some(gid);
                 }
 
-                // Partition simplified triangles into 1..=2 valid parent clusters.
-                let parent_parts = partition_simplified_into_clusters(
-                    &simp,
-                    cur_level + 1,
-                    is_foliage,
-                    group_parent_error,
-                    gid,
-                );
-
-                let mut parent_cluster_ids = Vec::with_capacity(parent_parts.len());
-                for (mut pcluster, pexact) in parent_parts {
-                    if let Some((origin, extent)) = grid {
-                        pcluster.refit_in_frame(&pexact.positions, &pexact.normals, origin, extent);
-                    }
+                let mut parent_cluster_ids = Vec::with_capacity(built_parts.len());
+                for (mut pcluster, pexact, brick) in built_parts {
                     let pid = clusters.len();
                     pcluster.id = pid;
-                    // Guarantee parent cluster sphere encloses the merged child group sphere.
-                    let (merged_c, merged_r) = merge_bounding_spheres(&[
-                        (pcluster.sphere_center, pcluster.sphere_radius),
-                        (group_center, group_radius),
-                    ]);
-                    pcluster.sphere_center = merged_c;
-                    pcluster.sphere_radius = merged_r;
-
-                    let brick = VoxelBrickLod::from_cluster(&pcluster);
                     let brick_idx = voxels.len();
                     voxels.push(brick);
                     pcluster.voxel_brick_idx = Some(brick_idx);
@@ -698,7 +741,7 @@ struct SimplifiedGroupMesh {
 fn simplify_group_interior(
     child_ids: &[usize],
     exact_data: &[ExactClusterData],
-    key_owner: &HashMap<[i64; 3], usize>,
+    key_owner: &FxHashMap<[i64; 3], usize>,
     local_gi: usize,
     global_min: [f32; 3],
     key_scale: f32,
@@ -706,12 +749,14 @@ fn simplify_group_interior(
     is_foliage: bool,
 ) -> (SimplifiedGroupMesh, f32) {
     // Weld vertices across child clusters by quantized position key.
-    let mut key_to_v: HashMap<[i64; 3], usize> = HashMap::new();
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut colors: Vec<[f32; 3]> = Vec::new();
-    let mut counts: Vec<f32> = Vec::new();
-    let mut is_locked: Vec<bool> = Vec::new();
+    let est_verts: usize = child_ids.iter().map(|&cid| exact_data[cid].positions.len()).sum();
+    let mut key_to_v: FxHashMap<[i64; 3], usize> =
+        FxHashMap::with_capacity_and_hasher(est_verts, Default::default());
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut counts: Vec<f32> = Vec::with_capacity(est_verts);
+    let mut is_locked: Vec<bool> = Vec::with_capacity(est_verts);
     let mut tris: Vec<[usize; 3]> = Vec::new();
 
     for &cid in child_ids {
@@ -720,19 +765,27 @@ fn simplify_group_interior(
         for i in 0..d.positions.len() {
             let p = d.positions[i];
             let k = quant_key(p, global_min, key_scale);
-            let mut locked = false;
-            let mut found_mv = None;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        let nk = [k[0] + dx, k[1] + dy, k[2] + dz];
-                        if key_owner.get(&nk).copied().is_some_and(|o| o != local_gi) {
-                            locked = true;
-                        }
-                        if found_mv.is_none()
-                            && let Some(&mv) = key_to_v.get(&nk)
-                        {
-                            found_mv = Some(mv);
+            let mut locked = key_owner.get(&k).copied().is_some_and(|o| o != local_gi);
+            let mut found_mv = key_to_v.get(&k).copied();
+            if !locked || found_mv.is_none() {
+                'neighbors: for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 {
+                                continue;
+                            }
+                            let nk = [k[0] + dx, k[1] + dy, k[2] + dz];
+                            if !locked && key_owner.get(&nk).copied().is_some_and(|o| o != local_gi) {
+                                locked = true;
+                            }
+                            if found_mv.is_none()
+                                && let Some(&mv) = key_to_v.get(&nk)
+                            {
+                                found_mv = Some(mv);
+                            }
+                            if locked && found_mv.is_some() {
+                                break 'neighbors;
+                            }
                         }
                     }
                 }

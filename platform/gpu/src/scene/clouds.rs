@@ -247,10 +247,13 @@ fn room(
 
 fn works(ctx: &GpuContext, source: &str) -> Works {
     let device = &ctx.device;
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("clouds"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let module = super::pipelines::trusted(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some("clouds"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        },
+    );
     let pipeline = |entry| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),

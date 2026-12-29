@@ -483,9 +483,14 @@ pub(super) fn gather(things: &mut [Placed], own: &[PointLight]) -> Vec<PointLigh
                 .map(|p| p.lamp(thing.lamps.as_ref().unwrap_or(&thing.transform), shade))
                 .collect()
         };
-        out.extend(lamps(&thing.shape.glows, [1.0; 3]));
+        if !thing.shape.glows.is_empty() {
+            out.extend(lamps(&thing.shape.glows, [1.0; 3]));
+        }
+        if brightness(thing.glow) <= 0.0 {
+            continue;
+        }
         let [low, high] = thing.shape.span(&thing.transform);
-        if brightness(thing.glow) <= 0.0 || (0..3).all(|k| high[k] - low[k] > THICK) {
+        if (0..3).all(|k| high[k] - low[k] > THICK) {
             continue;
         }
         let whole = lamps(thing.shape.evenly(), thing.glow);

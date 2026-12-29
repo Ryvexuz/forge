@@ -139,6 +139,12 @@ fn entry_map(mat: &CsrMatrix) -> HashMap<(usize, usize), f64> {
 }
 
 fn check_symmetric(mat: &CsrMatrix, msg: &'static str) -> Result<(), NumericsError> {
+    if mat.is_strictly_sorted_finite()? {
+        let (csc, _) = mat.to_faer_csc()?;
+        return mat
+            .check_symmetry_sorted_csc(&csc)
+            .map_err(|_| NumericsError::InvalidInput(msg));
+    }
     let map = entry_map(mat);
     for (&(r, c), &v) in &map {
         if r != c {
@@ -163,6 +169,71 @@ fn identity_csr(n: usize) -> CsrMatrix {
 
 /// `A - σ M` as a CSR matrix.
 fn shifted(a: &CsrMatrix, m: &CsrMatrix, sigma: f64) -> Result<CsrMatrix, NumericsError> {
+    if sigma == 0.0 && a.is_strictly_sorted_finite()? {
+        return Ok(a.clone());
+    }
+    if a.is_strictly_sorted_finite()? && m.is_strictly_sorted_finite()? {
+        let rows = a.rows;
+        let mut row_ptr = Vec::with_capacity(rows + 1);
+        let mut col_idx = Vec::with_capacity(a.values.len().max(m.values.len()));
+        let mut values = Vec::with_capacity(a.values.len().max(m.values.len()));
+        row_ptr.push(0);
+        for r in 0..rows {
+            let mut pa = a.row_ptr[r];
+            let pa_end = a.row_ptr[r + 1];
+            let mut pm = m.row_ptr[r];
+            let pm_end = m.row_ptr[r + 1];
+            while pa < pa_end && pm < pm_end {
+                let ca = a.col_idx[pa];
+                let cm = m.col_idx[pm];
+                let (c, v) = if ca == cm {
+                    let v = a.values[pa] - sigma * m.values[pm];
+                    pa += 1;
+                    pm += 1;
+                    (ca, v)
+                } else if ca < cm {
+                    let v = a.values[pa];
+                    pa += 1;
+                    (ca, v)
+                } else {
+                    let v = -sigma * m.values[pm];
+                    pm += 1;
+                    (cm, v)
+                };
+                if !v.is_finite() {
+                    return Err(NumericsError::InvalidInput(
+                        "shifted matrix entry overflowed",
+                    ));
+                }
+                col_idx.push(c);
+                values.push(v);
+            }
+            while pa < pa_end {
+                col_idx.push(a.col_idx[pa]);
+                values.push(a.values[pa]);
+                pa += 1;
+            }
+            while pm < pm_end {
+                let v = -sigma * m.values[pm];
+                if !v.is_finite() {
+                    return Err(NumericsError::InvalidInput(
+                        "shifted matrix entry overflowed",
+                    ));
+                }
+                col_idx.push(m.col_idx[pm]);
+                values.push(v);
+                pm += 1;
+            }
+            row_ptr.push(col_idx.len());
+        }
+        return Ok(CsrMatrix {
+            rows,
+            cols: a.cols,
+            row_ptr,
+            col_idx,
+            values,
+        });
+    }
     let mut triplets = Vec::with_capacity(a.values.len() + m.values.len());
     for r in 0..a.rows {
         for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
@@ -212,7 +283,11 @@ impl Metric<'_> {
     fn apply(&self, x: &[f64]) -> Result<Vec<f64>, NumericsError> {
         match self.m {
             None => Ok(x.to_vec()),
-            Some(m) => Ok(m.mul_vec(&DVector::from_vec(x.to_vec()))?.data),
+            Some(m) => {
+                let mut out = vec![0.0; x.len()];
+                m.spmv_unchecked_into(x, &mut out)?;
+                Ok(out)
+            }
         }
     }
 }
@@ -364,15 +439,17 @@ fn lanczos_cycle(
 
     let mut next = None;
     let mut j = basis.len() - 1;
+    let mut w = vec![0.0; basis[0].len()];
     loop {
-        let mut w = factor.solve(&DVector::from_vec(m_basis[j].clone()))?.data;
+        w.copy_from_slice(&m_basis[j]);
+        factor.solve_in_place_slice(&mut w)?;
         let (locked_coeffs, coeffs) =
             m_orthogonalize(&mut w, (locked, m_locked), (&basis, &m_basis));
         for (i, &c) in coeffs.iter().enumerate() {
             t[(i, j)] = c;
             t[(j, i)] = c;
         }
-        let mw = metric.apply(&w)?;
+        let mut mw = metric.apply(&w)?;
         let b = dot(&w, &mw).max(0.0).sqrt();
         // `M`-norm of `w` before orthogonalization (the bases are
         // M-orthonormal), so the test is invariant to the scale of `M`.
@@ -383,13 +460,13 @@ fn lanczos_cycle(
         }
         let inv = 1.0 / b;
         let q: Vec<f64> = w.iter().map(|v| v * inv).collect();
-        let mq: Vec<f64> = mw.iter().map(|v| v * inv).collect();
         if j + 1 == steps {
             next = Some(q);
             break;
         }
+        mw.iter_mut().for_each(|v| *v *= inv);
         basis.push(q);
-        m_basis.push(mq);
+        m_basis.push(mw);
         j += 1;
     }
     finish(&basis, &t, next).map(Some)
@@ -461,7 +538,8 @@ fn evaluate(
     }
     let x: Vec<f64> = y.iter().map(|v| v / mnorm).collect();
     let mx = metric.apply(&x)?;
-    let ax = a.mul_vec(&DVector::from_vec(x.clone()))?.data;
+    let mut ax = vec![0.0; x.len()];
+    a.spmv_unchecked_into(&x, &mut ax)?;
     let lambda = dot(&x, &ax) / dot(&x, &mx);
     let r: Vec<f64> = ax.iter().zip(&mx).map(|(p, q)| p - lambda * q).collect();
     let r_norm = norm(&r);

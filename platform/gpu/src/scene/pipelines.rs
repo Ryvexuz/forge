@@ -1061,11 +1061,28 @@ const SAMPLED: [&str; 10] = [
     "resolve",
 ];
 
+/// A module of ours, without the counters that would end a loop which has no end: they cost time in every loop. Text that a game brings along goes through `create_shader_module`.
+pub(super) fn trusted(
+    device: &wgpu::Device,
+    text: wgpu::ShaderModuleDescriptor,
+) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        force_loop_bounding: false,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    };
+    // SAFETY: the shaders are ours, and all of their loops count to a limit, go through the bits of a number, which get
+    // fewer, or go up through levels to the last. All other checks stay.
+    unsafe { device.create_shader_module_trusted(text, checks) }
+}
+
 pub(super) fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(name),
-        source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
-    })
+    trusted(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
+        },
+    )
 }
 
 /// What finds the triangles that rays meet.

@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{UserDataFields, UserDataRegistry, Vector};
+use mlua::Vector;
 
-use crate::api::{EntityRef, Library, entity, vec3, vector};
+use crate::api::{EntityType, Library, entity, vec3, vector};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -62,7 +62,7 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
     })
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let know = |s: &Shared, id: EntityId| s.host(|host| host.water()?.in_water(id));
     let s = shared.clone();
     r.add_field_method_get("swimming", move |_, this| {

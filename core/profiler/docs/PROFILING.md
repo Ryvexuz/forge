@@ -30,6 +30,16 @@ hours before. Do not give a build with `tracy` to players.
   up load things. A `walkable tile` on one of them is ground that is made walkable.
 - **Memory** of the program itself, and how many `entities` there are.
 
+## Without Tracy
+
+With the feature `sums` the program adds up what each zone took and how much memory it asked for, and
+`measure` in a rehearsal prints that for each picture (or each step, when nothing is drawn):
+
+    cargo build --release -p game-runtime --features sums --bin broadsword-game
+
+Zones within others stand below them, further to the right. Opening a zone costs about a tenth of a
+microsecond more than nothing here, so tiny ones look larger than they are.
+
 ## More zones
 
     fn step_doors(&mut self) {

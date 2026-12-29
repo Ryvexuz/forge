@@ -1,9 +1,9 @@
 //! Fewer triangles for the same surface, over the vertices that it already has.
+use crate::quant::FxHashMap;
 use meshopt::{
     SimplifyOptions, VertexDataAdapter, optimize_vertex_cache_in_place,
     simplify_with_attributes_and_locks, typed_to_bytes,
 };
-use std::collections::HashMap;
 
 /// Triangles and what is known of their vertices.
 #[derive(Clone, Copy, Debug)]
@@ -29,29 +29,52 @@ pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
     if near <= 0.0 || !near.is_finite() {
         return positions.to_vec();
     }
-    let cell = |p: &[f32; 3], off: f32| p.map(|v| (v / near + off).floor() as i64);
-    let mut kept: HashMap<[i64; 3], [f32; 3]> = HashMap::with_capacity(positions.len());
-    let one = |p: &[f32; 3]| {
-        // What is closer than half a cell is in this one or one of those towards that side.
-        let (low, high) = (cell(p, -0.5), cell(p, 0.5));
+    let inv_near = 1.0 / near;
+    let half_near = 0.5 * near;
+    let mut kept: FxHashMap<[i64; 3], [f32; 3]> =
+        FxHashMap::with_capacity_and_hasher(positions.len(), Default::default());
+    let mut out = Vec::with_capacity(positions.len());
+    for &p in positions {
+        let sx = p[0] * inv_near;
+        let sy = p[1] * inv_near;
+        let sz = p[2] * inv_near;
+        let low = [
+            (sx - 0.5).floor() as i64,
+            (sy - 0.5).floor() as i64,
+            (sz - 0.5).floor() as i64,
+        ];
+        let high = [
+            (sx + 0.5).floor() as i64,
+            (sy + 0.5).floor() as i64,
+            (sz + 0.5).floor() as i64,
+        ];
+        let mut found = None;
         for corner in 0..8 {
-            let at = std::array::from_fn(|k| {
-                if corner >> k & 1 == 0 {
-                    low[k]
-                } else {
-                    high[k]
-                }
-            });
-            if let Some(there) = kept.get(&at)
-                && (0..3).all(|k| (there[k] - p[k]).abs() <= 0.5 * near)
+            let at = [
+                if corner & 1 == 0 { low[0] } else { high[0] },
+                if corner & 2 == 0 { low[1] } else { high[1] },
+                if corner & 4 == 0 { low[2] } else { high[2] },
+            ];
+            if let Some(&there) = kept.get(&at)
+                && (there[0] - p[0]).abs() <= half_near
+                && (there[1] - p[1]).abs() <= half_near
+                && (there[2] - p[2]).abs() <= half_near
             {
-                return *there;
+                found = Some(there);
+                break;
             }
         }
-        kept.insert(cell(p, 0.0), *p);
-        *p
-    };
-    positions.iter().map(one).collect()
+        if let Some(there) = found {
+            out.push(there);
+        } else {
+            kept.insert(
+                [sx.floor() as i64, sy.floor() as i64, sz.floor() as i64],
+                p,
+            );
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// How much it counts when normals turn. The simplifier takes the difference between two for a distance and
