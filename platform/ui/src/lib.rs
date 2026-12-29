@@ -23,11 +23,13 @@ pub mod gpu_screens;
 pub mod harness;
 pub mod icons;
 pub mod input;
+pub mod lines;
 pub mod loading;
 pub mod output;
 pub mod picture;
 pub mod software;
 pub mod software_screens;
+pub mod stamps;
 pub mod theme;
 pub mod units;
 
