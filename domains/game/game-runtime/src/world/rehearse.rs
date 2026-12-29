@@ -853,6 +853,8 @@ struct Rehearsal<'a> {
     rounds: Vec<Round>,
     steps: u64,
     pictures: usize,
+    /// How long the level took to load, and the first picture to be there.
+    took: [Duration; 2],
 }
 
 /// Whoever wants to know what happens in a rehearsal.
@@ -893,6 +895,7 @@ pub fn rehearse_for(
     instructions: &str,
     audience: &mut dyn Audience,
 ) -> Result<Rehearsed, String> {
+    let began = Instant::now();
     let acts = read(instructions)?;
     let (project, _) = source.open(true)?;
     let several = |act: &Act| matches!(act, Act::Serve | Act::Join(_) | Act::Computer(_));
@@ -928,6 +931,7 @@ pub fn rehearse_for(
         rounds: Vec::new(),
         steps: 0,
         pictures: 0,
+        took: [began.elapsed(), Duration::ZERO],
     };
     match rehearsal.play(&acts) {
         Ok(()) | Err(Stop::Over(_)) => {}
@@ -1636,6 +1640,7 @@ impl Rehearsal<'_> {
 
     fn draw(&mut self) -> Result<CapturedImage, String> {
         let wrong = |e: gpu::GpuError| format!("the picture: {e}");
+        let start = Instant::now();
         let seconds = self.steps as f32 * STEP as f32;
         let seat = &mut self.seats[self.at];
         let stage = match &mut seat.stage {
@@ -1669,7 +1674,11 @@ impl Rehearsal<'_> {
         for note in notes.chain(stage.overlay.take_notes()) {
             self.audience.hear(LogLevel::Warning, &note);
         }
-        drawn.map_err(wrong)
+        let drawn = drawn.map_err(wrong)?;
+        if self.took[1].is_zero() {
+            self.took[1] = start.elapsed();
+        }
+        Ok(drawn)
     }
 
     /// Draws without menus and without waiting for the pixels, so that the GPU is as busy as in a
@@ -1774,6 +1783,11 @@ impl Rehearsal<'_> {
             at(0.5),
             at(0.95),
             at(1.0)
+        ));
+        let [level, first] = self.took.map(|took| took.as_secs_f64());
+        lines.push(format!(
+            "  {:.2} s to the first one: {level:.2} s for the level, {first:.2} s for the picture",
+            level + first
         ));
         if let Some(bytes) = stage.capture.renderer().context().memory() {
             lines.push(format!(

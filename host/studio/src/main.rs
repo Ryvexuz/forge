@@ -36,6 +36,7 @@ profiler::follow_memory!();
 fn main() -> ExitCode {
     // Levels are edited and played in here.
     threads::for_frames();
+    game_runtime::world::keep_pipelines("studio");
     let mut arguments = std::env::args_os().skip(1).peekable();
     match arguments.peek().and_then(|first| first.to_str()) {
         Some("--script") => return without_window(script(arguments.skip(1).collect())),

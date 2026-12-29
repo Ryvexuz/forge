@@ -120,7 +120,7 @@ pub use run::{SmokeReport, Source, smoke};
 pub use saves::{Saves, user_folder};
 pub use screen::{Choice, Screen};
 pub use sequences::{Cover, Rest, degrees, has_place, next_to};
-pub use show::Show;
+pub use show::{Show, keep_pipelines};
 pub use solid::GroundAround;
 pub use sound::{SCRIPT_RANGE, SoundCommand, Voice};
 pub use speaker::Speaker;
