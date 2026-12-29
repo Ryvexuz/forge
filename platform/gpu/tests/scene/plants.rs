@@ -271,8 +271,8 @@ fn needles_are_thinned_and_do_not_vanish() {
     };
     let full = twig(true);
     let light = full.lighter().expect("it has much to leave out");
-    // The two ends of the twig are as small as needles.
-    assert_eq!((full.triangles(), light.triangles()), (1212, 410));
+    // The twig itself is one piece and stays whole, with every third needle.
+    assert_eq!((full.triangles(), light.triangles()), (1212, 412));
     let [full, light] = [&full, &light].map(&mut cover);
     println!("{bare} without needles, {light} with some of {full}");
     assert!(full > bare * 3.0);
