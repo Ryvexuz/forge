@@ -1929,7 +1929,6 @@ fn pipeline_with(
         compilation_options: wgpu::PipelineCompilationOptions {
             zero_initialize_workgroup_memory: false,
             constants: switches,
-            ..Default::default()
         },
         cache: None,
     })
