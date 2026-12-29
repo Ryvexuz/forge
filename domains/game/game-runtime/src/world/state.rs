@@ -584,8 +584,10 @@ impl World {
 
     /// Whether physics and scripts of this computer decide where an entity goes.
     pub(super) fn moves_here(&self, id: EntityId) -> bool {
-        let ahead = self.party.predicted.contains(&id) || self.party.pushed.contains(&id);
-        self.party.side.server || self.is_local(id) || ahead
+        self.party.side.server
+            || self.is_local(id)
+            || self.party.predicted.contains(&id)
+            || self.party.pushed.contains(&id)
     }
 
     /// Whether an entity falls by itself wherever it is calculated.
@@ -869,8 +871,9 @@ impl World {
         self.float()?;
         let contacts = self.bodies.step(STEP as f32)?;
         let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
-        for (id, at) in self.bodies.moved() {
-            let Some(entity) = self.entities.get(id).filter(|_| self.moves_here(id)) else {
+        // Most of what a player's computer has goes where the server says.
+        for (id, at) in self.bodies.moved(|id| self.moves_here(id)) {
+            let Some(entity) = self.entities.get(id) else {
                 continue;
             };
             let old = entity.world();

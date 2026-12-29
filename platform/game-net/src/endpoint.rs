@@ -3,13 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use quinn_proto::congestion::{Controller, ControllerFactory, NewReno, NewRenoConfig};
 use quinn_proto::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, IdleTimeout, Incoming, ReadError,
-    ReadableError, StreamEvent, StreamId, TransportConfig, TransportErrorCode, VarInt, WriteError,
+    ReadableError, StreamEvent, StreamId, TimeSource, TransportConfig, TransportErrorCode, VarInt,
+    WriteError,
 };
 
 use crate::key::{PublicKey, ServerKey, client_config, server_config};
@@ -219,8 +221,33 @@ pub struct Endpoint<L> {
     zero: Instant,
     /// When the last update was.
     now: Duration,
+    /// The same for the tokens of those who want to come in.
+    clock: Arc<Clock>,
     events: Vec<Event>,
     buffer: Vec<u8>,
+}
+
+/// The time of the caller. Without it, tokens would grow old by the clock of the computer, which
+/// goes on while a game halts, and nobody who came just before that would get in.
+struct Clock {
+    zero: SystemTime,
+    /// Nanoseconds since then.
+    now: AtomicU64,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            zero: SystemTime::now(),
+            now: AtomicU64::new(0),
+        }
+    }
+}
+
+impl TimeSource for Clock {
+    fn now(&self) -> SystemTime {
+        self.zero + Duration::from_nanos(self.now.load(Ordering::Relaxed))
+    }
 }
 
 impl<L: Link> std::fmt::Debug for Endpoint<L> {
@@ -242,7 +269,11 @@ impl<L: Link> Endpoint<L> {
         server.max_incoming(256);
         server.incoming_buffer_size(16 * 1024);
         server.incoming_buffer_size_total(1024 * 1024);
-        Ok(Self::new(link, config, transport, Some(Arc::new(server))))
+        let clock = Arc::new(Clock::default());
+        server.time_source(clock.clone());
+        let mut endpoint = Self::new(link, config, transport, Some(Arc::new(server)));
+        endpoint.clock = clock;
+        Ok(endpoint)
     }
 
     /// A client, which nobody can connect to.
@@ -275,6 +306,7 @@ impl<L: Link> Endpoint<L> {
             next: 1,
             zero: Instant::now(),
             now: Duration::ZERO,
+            clock: Arc::default(),
             events: Vec::new(),
             buffer: Vec::with_capacity(PACKET),
         }
@@ -327,6 +359,8 @@ impl<L: Link> Endpoint<L> {
     /// Reads what has arrived by `now` and lists what happened, in order.
     pub fn update(&mut self, now: Duration) -> Vec<Event> {
         self.now = now;
+        let nanos = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        self.clock.now.store(nanos, Ordering::Relaxed);
         let at = self.zero + now;
         let mut packet = [0; PACKET];
         for _ in 0..READ_AT_ONCE {
@@ -913,6 +947,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// How long somebody at the door may take goes by the clock of the caller, like all else. By that
+    /// of the computer, nobody would get in who comes just before a long halt.
+    #[test]
+    fn the_door_goes_by_the_clock_of_the_caller() {
+        for (seconds, gets_in) in [(14, true), (16, false)] {
+            let net = SimNet::new(1, Conditions::default());
+            let key = ServerKey::generate().unwrap();
+            let config = Config {
+                timeout: Duration::from_secs(60),
+                ..Config::default()
+            };
+            let mut server = Endpoint::listen(net.link(1), &key, config).unwrap();
+            let mut client = Endpoint::dial(net.link(2), config).unwrap();
+            client
+                .connect(Duration::ZERO, server.address(), None)
+                .unwrap();
+            client.flush(Duration::ZERO);
+            // The server answers with a token, and the client sends it back this much later.
+            assert_eq!(server.update(Duration::ZERO), []);
+            server.flush(Duration::ZERO);
+            let mut events = Vec::new();
+            for step in 0..20 {
+                let now = Duration::from_secs(seconds) + Duration::from_millis(10) * step;
+                events.extend(client.update(now));
+                client.flush(now);
+                server.update(now);
+                server.flush(now);
+            }
+            let connected = matches!(events[..], [Event::Connected { .. }]);
+            assert_eq!(connected, gets_in, "after {seconds} s: {events:?}");
+        }
     }
 
     #[test]
