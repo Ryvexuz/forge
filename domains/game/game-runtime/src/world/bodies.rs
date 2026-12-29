@@ -849,11 +849,14 @@ impl Bodies {
         Ok(out)
     }
 
-    /// Where physics took the things it moves, in ascending id order. [`Limps`] knows about limp
-    /// ones.
-    pub fn moved(&self) -> impl Iterator<Item = (EntityId, Transform)> {
-        self.movable.keys().filter_map(|id| {
-            if self.limps.is_limp(*id) {
+    /// Where physics took the things it moves, in ascending id order, of those that are `wanted`.
+    /// [`Limps`] knows about limp ones.
+    pub fn moved(
+        &self,
+        wanted: impl Fn(EntityId) -> bool,
+    ) -> impl Iterator<Item = (EntityId, Transform)> {
+        self.movable.keys().filter_map(move |id| {
+            if !wanted(*id) || self.limps.is_limp(*id) {
                 return None;
             }
             let state = self.physics.body(self.breaking.body(*id)?)?;
