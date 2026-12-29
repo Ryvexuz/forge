@@ -11,8 +11,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use game_script::EntityId;
 
 /// Spreads numbers that are often close to each other.
-#[derive(Default)]
-struct Spread(u64);
+#[derive(Clone, Default)]
+pub struct Spread(u64);
 
 impl Hasher for Spread {
     fn write(&mut self, bytes: &[u8]) {
@@ -31,10 +31,15 @@ impl Hasher for Spread {
     }
 }
 
+pub type Scatter = BuildHasherDefault<Spread>;
+
+/// The same without any order.
+pub type Loosely<T> = HashMap<EntityId, T, Scatter>;
+
 #[derive(Debug)]
 pub struct Table<T> {
     /// Where in `slots` each is.
-    places: HashMap<EntityId, u32, BuildHasherDefault<Spread>>,
+    places: Loosely<u32>,
     /// The same in order.
     order: BTreeMap<EntityId, u32>,
     /// Boxed, so that growing moves only pointers.
