@@ -5,13 +5,17 @@
 //! anything else ask for more memory than its picture needs.
 
 use crate::pack::{Kind, smaller};
-use crate::read::{Blocks, Layout, Stored, ktx2_layout};
+#[cfg(test)]
+use crate::read::Stored;
+use crate::read::{Blocks, Layout, ktx2_layout};
 use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
 use foundation::file_bytes::FileBytes;
 use std::borrow::Cow;
 use std::io::Read;
 use std::ops::Range;
 use std::sync::Arc;
+use threads::Pool;
+use threads::prelude::*;
 
 const MARK: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
 /// The longest side, and the most pixels, that a picture may have.
@@ -227,6 +231,10 @@ impl File {
         let mut from = ruzstd::decoding::StreamingDecoder::new(held).map_err(|_| DAMAGED)?;
         let mut out = vec![0; length];
         from.read_exact(&mut out).map_err(damaged)?;
+        let mut extra = [0_u8; 1];
+        if from.read(&mut extra).map_err(damaged)? != 0 {
+            return Err(DAMAGED.to_owned());
+        }
         Ok(Cow::Owned(out))
     }
 
@@ -267,25 +275,70 @@ impl File {
             Inside::Ready(Layout::Blocks(blocks)) => blocks,
             Inside::Ready(_) => return Ok(None),
         };
-        let levels = if let Inside::Ready(_) = self.inside {
-            // They lie beside each other, and the largest ones are not among them.
-            let ranges = &self.levels[first as usize..];
-            let from = ranges.iter().map(|range| range.start).min().unwrap_or(0);
-            let to = ranges.iter().map(|range| range.end).max().unwrap_or(0);
-            let bytes = self.bytes.read_part(from..to).map_err(unread)?;
-            let all = (first..).zip(ranges).map(|(level, range)| {
-                let held = &bytes[range.start - from..range.end - from];
-                Ok(self.plain(held, level)?.into_owned())
-            });
-            all.collect::<Result<_, String>>()?
-        } else {
-            let bytes = held(&self.bytes)?;
-            let from = self.transcoder(&bytes)?;
-            let all = (first..self.count()).map(|level| {
-                let made = from.transcode(level, TargetFormat::Bc7Rgba, DecodeFlags::NONE);
-                made.map_err(|e| format!("{DAMAGED}: {e:?}"))
-            });
-            all.collect::<Result<_, String>>()?
+        let levels = match self.inside {
+            Inside::Ready(_) => {
+                // They lie beside each other, and the largest ones are not among them.
+                let ranges = &self.levels[first as usize..];
+                let from = ranges.iter().map(|range| range.start).min().unwrap_or(0);
+                let to = ranges.iter().map(|range| range.end).max().unwrap_or(0);
+                let bytes = self.bytes.read_part(from..to).map_err(unread)?;
+                if self.zstd
+                    && ranges.len() > 1
+                    && u64::from(width) * u64::from(height) >= 128 * 128
+                {
+                    let jobs: Vec<(u32, &[u8])> = (first..)
+                        .zip(ranges)
+                        .map(|(level, range)| (level, &bytes[range.start - from..range.end - from]))
+                        .collect();
+                    Pool::shared().run(|| {
+                        jobs.into_par_iter()
+                            .map(|(level, held)| Ok(self.plain(held, level)?.into_owned()))
+                            .collect::<Result<Vec<_>, String>>()
+                    })?
+                } else {
+                    let all = (first..).zip(ranges).map(|(level, range)| {
+                        let held = &bytes[range.start - from..range.end - from];
+                        Ok(self.plain(held, level)?.into_owned())
+                    });
+                    all.collect::<Result<_, String>>()?
+                }
+            }
+            Inside::Uastc => {
+                // Read only the levels we need and transcode UASTC blocks to BC7 in parallel.
+                let ranges = &self.levels[first as usize..];
+                let from = ranges.iter().map(|range| range.start).min().unwrap_or(0);
+                let to = ranges.iter().map(|range| range.end).max().unwrap_or(0);
+                let bytes = self.bytes.read_part(from..to).map_err(unread)?;
+                let mut out = Vec::with_capacity(ranges.len());
+                for (level, range) in (first..).zip(ranges) {
+                    let held = &bytes[range.start - from..range.end - from];
+                    let raw = self.plain(held, level)?;
+                    out.push(transcode_uastc_level_bc7(&raw)?);
+                }
+                out
+            }
+            Inside::Etc1s => {
+                let bytes = held(&self.bytes)?;
+                let from = self.transcoder(&bytes)?;
+                let count = self.count();
+                if count - first > 1 && u64::from(width) * u64::from(height) >= 256 * 256 {
+                    Pool::shared().run(|| {
+                        (first..count)
+                            .into_par_iter()
+                            .map(|level| {
+                                from.transcode(level, TargetFormat::Bc7Rgba, DecodeFlags::NONE)
+                                    .map_err(|e| format!("{DAMAGED}: {e:?}"))
+                            })
+                            .collect::<Result<Vec<_>, String>>()
+                    })?
+                } else {
+                    let all = (first..count).map(|level| {
+                        let made = from.transcode(level, TargetFormat::Bc7Rgba, DecodeFlags::NONE);
+                        made.map_err(|e| format!("{DAMAGED}: {e:?}"))
+                    });
+                    all.collect::<Result<_, String>>()?
+                }
+            }
         };
         Ok(Some(Ready {
             blocks,
@@ -301,7 +354,13 @@ impl File {
         let level = self.first(most);
         let (width, height) = self.size_of(level);
         let rgba = match self.inside {
-            Inside::Uastc | Inside::Etc1s => {
+            Inside::Uastc => {
+                let range = self.levels[level as usize].clone();
+                let held = self.bytes.read_part(range).map_err(unread)?;
+                let raw = self.plain(&held, level)?;
+                unpack_uastc_level_rgba(&raw, width, height)?
+            }
+            Inside::Etc1s => {
                 let bytes = held(&self.bytes)?;
                 let from = self.transcoder(&bytes)?;
                 let made = from.transcode(level, TargetFormat::Rgba32, DecodeFlags::NONE);
@@ -320,6 +379,94 @@ impl File {
     }
 }
 
+/// Transcodes a raw UASTC level (16 bytes per 4x4 block) to BC7, using the shared thread pool for
+/// larger levels.
+fn transcode_uastc_level_bc7(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if !raw.len().is_multiple_of(16) {
+        return Err(DAMAGED.to_owned());
+    }
+    let blocks = raw.len() / 16;
+    let mut out = vec![0_u8; raw.len()];
+    let transcode_chunk = |(src, dst): (&[u8], &mut [u8])| -> Result<(), String> {
+        for (s, d) in src
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<16>().0)
+        {
+            let bc7 =
+                basisu::uastc::bc7::transcode_uastc_to_bc7(s).ok_or_else(|| DAMAGED.to_owned())?;
+            *d = bc7;
+        }
+        Ok(())
+    };
+    if blocks >= 256 {
+        const CHUNK_BYTES: usize = 64 * 16;
+        Pool::shared().run(|| {
+            raw.par_chunks(CHUNK_BYTES)
+                .zip(out.par_chunks_mut(CHUNK_BYTES))
+                .try_for_each(transcode_chunk)
+        })?;
+    } else {
+        transcode_chunk((raw, &mut out))?;
+    }
+    Ok(out)
+}
+
+/// Unpacks a raw UASTC level directly to tightly packed RGBA8 pixels, using the shared thread pool
+/// for larger levels.
+fn unpack_uastc_level_rgba(raw: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let w = width as usize;
+    let h = height as usize;
+    let bx = w.div_ceil(4);
+    let by = h.div_ceil(4);
+    if raw.len() != bx * by * 16 {
+        return Err(DAMAGED.to_owned());
+    }
+    let mut out = vec![0_u8; w * h * 4];
+    let row_bytes = w * 4;
+    let block_row_bytes = bx * 16;
+    let unpack_block_row =
+        |(by_idx, (src_row, dst_rows)): (usize, (&[u8], &mut [u8]))| -> Result<(), String> {
+            let max_y = (h - by_idx * 4).min(4);
+            for (bx_idx, block) in src_row.as_chunks::<16>().0.iter().enumerate() {
+                let px = basisu::uastc::unpack::unpack_uastc(block, false)
+                    .ok_or_else(|| DAMAGED.to_owned())?;
+                let x0 = bx_idx * 4;
+                let max_x = (w - x0).min(4);
+                for y in 0..max_y {
+                    let dst =
+                        &mut dst_rows[y * row_bytes + x0 * 4..y * row_bytes + (x0 + max_x) * 4];
+                    for x in 0..max_x {
+                        let c = px[y * 4 + x];
+                        dst[x * 4] = c.r();
+                        dst[x * 4 + 1] = c.g();
+                        dst[x * 4 + 2] = c.b();
+                        dst[x * 4 + 3] = c.a();
+                    }
+                }
+            }
+            Ok(())
+        };
+    if w * h >= 16_384 && by >= 8 {
+        Pool::shared().run(|| {
+            raw.par_chunks_exact(block_row_bytes)
+                .zip(out.par_chunks_mut(row_bytes * 4))
+                .enumerate()
+                .try_for_each(unpack_block_row)
+        })?;
+    } else {
+        for item in raw
+            .chunks_exact(block_row_bytes)
+            .zip(out.chunks_mut(row_bytes * 4))
+            .enumerate()
+        {
+            unpack_block_row(item)?;
+        }
+    }
+    Ok(out)
+}
+
 impl Ready {
     /// Its pixels where no side is longer than `most`, four bytes for each. `None` if it has no size
     /// that small, or is not whole.
@@ -336,13 +483,95 @@ impl Ready {
 
 /// Pixels with four bytes for each.
 fn bytes_of(data: &[u8], layout: Layout, (width, height): (u32, u32)) -> Result<Vec<u8>, String> {
-    let size = [width, height].map(|side| side as usize);
-    let at = 0..layout.bytes(size[0], size[1]);
-    let mut out = Vec::with_capacity(size[0] * size[1] * 4);
-    Stored { size, layout, at }.rows(data, |row| {
-        out.extend(row.as_flattened().iter().map(|v| (v * 255.0 + 0.5) as u8));
-    })?;
-    Ok(out)
+    let [w, h] = [width as usize, height as usize];
+    let needed = layout.bytes(w, h);
+    let data = data.get(..needed).ok_or_else(|| DAMAGED.to_owned())?;
+    match layout {
+        Layout::Bytes(4) => Ok(data.to_vec()),
+        Layout::Bytes(3) => {
+            let mut out = vec![0_u8; w * h * 4];
+            for (src, dst) in data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[0], src[1], src[2], 255];
+            }
+            Ok(out)
+        }
+        Layout::Bytes(1) => {
+            let mut out = vec![0_u8; w * h * 4];
+            for (&g, dst) in data.iter().zip(out.as_chunks_mut::<4>().0) {
+                *dst = [g, g, g, 255];
+            }
+            Ok(out)
+        }
+        Layout::Bytes(channels) => {
+            let mut out = vec![0_u8; w * h * 4];
+            for (src, dst) in data.chunks_exact(channels).zip(out.as_chunks_mut::<4>().0) {
+                let mut px = [0_u8, 0, 0, 255];
+                for (d, &s) in px.iter_mut().zip(src) {
+                    *d = s;
+                }
+                *dst = px;
+            }
+            Ok(out)
+        }
+        Layout::Turned => {
+            let mut out = vec![0_u8; w * h * 4];
+            for (src, dst) in data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0], src[3]];
+            }
+            Ok(out)
+        }
+        Layout::Blocks(blocks) => {
+            let across = w.div_ceil(4);
+            let by = h.div_ceil(4);
+            let block_bytes = blocks.bytes();
+            let block_row_bytes = across * block_bytes;
+            let row_bytes = w * 4;
+            let mut out = vec![0_u8; w * h * 4];
+            let decode_row = |(by_idx, (line, dst_rows)): (usize, (&[u8], &mut [u8]))| {
+                let max_y = (h - by_idx * 4).min(4);
+                for (x, block) in line.chunks_exact(block_bytes).enumerate() {
+                    let pixels = blocks.read_rgba8(block);
+                    let x0 = x * 4;
+                    let max_x = (w - x0).min(4);
+                    for y in 0..max_y {
+                        let dst =
+                            &mut dst_rows[y * row_bytes + x0 * 4..y * row_bytes + (x0 + max_x) * 4];
+                        let src = &pixels[y * 4..y * 4 + max_x];
+                        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                            *d = *s;
+                        }
+                    }
+                }
+            };
+            if w * h >= 16_384 && by >= 8 {
+                Pool::shared().run(|| {
+                    data.par_chunks_exact(block_row_bytes)
+                        .zip(out.par_chunks_mut(row_bytes * 4))
+                        .enumerate()
+                        .for_each(decode_row);
+                });
+            } else {
+                for item in data
+                    .chunks_exact(block_row_bytes)
+                    .zip(out.chunks_mut(row_bytes * 4))
+                    .enumerate()
+                {
+                    decode_row(item);
+                }
+            }
+            Ok(out)
+        }
+    }
 }
 
 #[cfg(test)]

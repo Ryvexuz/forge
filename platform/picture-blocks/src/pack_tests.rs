@@ -217,3 +217,55 @@ fn only_sizes_that_cards_take_fit() {
         assert!(!fits(width, height), "{width} {height}");
     }
 }
+
+#[test]
+fn fast_halved_and_straightened_match_scalar_reference() {
+    // Odd-multiple width (e.g. 26 -> 13) exercises both AVX2 vector body and scalar tail.
+    let rgba = surface(26, 18);
+    let mut scalar_lin = vec![0_u8; 13 * 9 * 4];
+    for y in 0..9 {
+        let r0 = &rgba[(2 * y) * 26 * 4..(2 * y + 1) * 26 * 4];
+        let r1 = &rgba[(2 * y + 1) * 26 * 4..(2 * y + 2) * 26 * 4];
+        halved_2x2_linear_row_scalar(r0, r1, &mut scalar_lin[y * 13 * 4..(y + 1) * 13 * 4]);
+    }
+    assert_eq!(
+        halved_on(&rgba, [26, 18], [13, 9], Kind::Numbers, false),
+        scalar_lin
+    );
+    assert_eq!(
+        halved_on(&rgba, [26, 18], [13, 9], Kind::Numbers, true),
+        scalar_lin
+    );
+
+    // Large size exercises parallel band splitting for both sRGB and linear paths.
+    let big = surface(256, 256);
+    assert_eq!(
+        halved_on(&big, [256, 256], [128, 128], Kind::Numbers, true),
+        halved_on(&big, [256, 256], [128, 128], Kind::Numbers, false)
+    );
+    assert_eq!(
+        halved_on(&big, [256, 256], [128, 128], Kind::Color, true),
+        halved_on(&big, [256, 256], [128, 128], Kind::Color, false)
+    );
+
+    // Straightened normals: mix z == 0, z == 128, z == 255 and non-multiple-of-8 length (37 px).
+    let mut norm = vec![0_u8; 37 * 4];
+    for (i, px) in norm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = ((i * 37) % 256) as u8;
+        px[1] = ((i * 73 + 19) % 256) as u8;
+        px[2] = match i % 4 {
+            0 => 0,
+            1 => 128,
+            2 => 200,
+            _ => 255,
+        };
+        px[3] = (i * 11) as u8;
+    }
+    let mut scalar_norm = vec![0_u8; norm.len()];
+    straightened_slice_scalar(&norm, &mut scalar_norm);
+    assert_eq!(straightened_on(&norm, false), scalar_norm);
+
+    let mut big_scalar = vec![0_u8; big.len()];
+    straightened_slice_scalar(&big, &mut big_scalar);
+    assert_eq!(straightened_on(&big, true), big_scalar);
+}
