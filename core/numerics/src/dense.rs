@@ -5,8 +5,105 @@
 //! implementations preserved alongside for parity checks and benchmarking.
 
 use crate::NumericsError;
+use faer::linalg::matmul::matmul as faer_matmul;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
-use faer::{Mat, MatRef, Side};
+use faer::{Accum, MatMut, MatRef, Par, Side};
+
+/// Fast dot product using runtime-dispatched AVX2+FMA on x86_64 with safe 4-way
+/// unrolled scalar fallback. Every element is multiplied so non-finite inputs
+/// always propagate into the sum.
+#[inline]
+fn dot_slice_f64(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if a.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA support was just verified at runtime.
+            return unsafe { dot_slice_f64_avx2(a, b) };
+        }
+    }
+    dot_slice_f64_scalar(a, b)
+}
+
+#[inline]
+fn dot_slice_f64_scalar(a: &[f64], b: &[f64]) -> f64 {
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_slice_f64_avx2(a: &[f64], b: &[f64]) -> f64 {
+    use core::arch::x86_64::*;
+    let len = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut acc2 = _mm256_setzero_pd();
+    let mut acc3 = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`, so all 16 f64 elements at `pa.add(i)` and `pb.add(i)` are in bounds.
+        unsafe {
+            let a0 = _mm256_loadu_pd(pa.add(i));
+            let b0 = _mm256_loadu_pd(pb.add(i));
+            acc0 = _mm256_fmadd_pd(a0, b0, acc0);
+
+            let a1 = _mm256_loadu_pd(pa.add(i + 4));
+            let b1 = _mm256_loadu_pd(pb.add(i + 4));
+            acc1 = _mm256_fmadd_pd(a1, b1, acc1);
+
+            let a2 = _mm256_loadu_pd(pa.add(i + 8));
+            let b2 = _mm256_loadu_pd(pb.add(i + 8));
+            acc2 = _mm256_fmadd_pd(a2, b2, acc2);
+
+            let a3 = _mm256_loadu_pd(pa.add(i + 12));
+            let b3 = _mm256_loadu_pd(pb.add(i + 12));
+            acc3 = _mm256_fmadd_pd(a3, b3, acc3);
+        }
+        i += 16;
+    }
+    acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    while i + 4 <= len {
+        // SAFETY: `i + 4 <= len`, so 4 f64 elements at `pa.add(i)` and `pb.add(i)` are in bounds.
+        unsafe {
+            let av = _mm256_loadu_pd(pa.add(i));
+            let bv = _mm256_loadu_pd(pb.add(i));
+            acc0 = _mm256_fmadd_pd(av, bv, acc0);
+        }
+        i += 4;
+    }
+    let lo = _mm256_castpd256_pd128(acc0);
+    let hi = _mm256_extractf128_pd(acc0, 1);
+    let sum2 = _mm_add_pd(lo, hi);
+    let shuf = _mm_unpackhi_pd(sum2, sum2);
+    let mut sum = _mm_cvtsd_f64(_mm_add_sd(sum2, shuf));
+    while i < len {
+        // SAFETY: `i < len`, so both reads are in bounds.
+        sum += unsafe { *pa.add(i) * *pb.add(i) };
+        i += 1;
+    }
+    sum
+}
 
 // A few rounding operations in assembly may differ between mirrored entries.
 // No absolute floor: a missing mirror must not pass just because the units are small.
@@ -46,11 +143,11 @@ impl DVector {
                 got: format!("{}", rhs.len()),
             });
         }
-        Ok(self.data.iter().zip(&rhs.data).map(|(a, b)| a * b).sum())
+        Ok(dot_slice_f64(&self.data, &rhs.data))
     }
 
     pub fn norm_l2(&self) -> f64 {
-        self.data.iter().map(|x| x * x).sum::<f64>().sqrt()
+        dot_slice_f64(&self.data, &self.data).sqrt()
     }
 
     pub fn axpy(&mut self, alpha: f64, x: &Self) -> Result<(), NumericsError> {
@@ -114,9 +211,17 @@ impl DMatrix {
 
     pub fn transpose(&self) -> Self {
         let mut out = Self::zeros(self.cols, self.rows);
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                out[(c, r)] = self[(r, c)];
+        const TILE: usize = 32;
+        for r0 in (0..self.rows).step_by(TILE) {
+            let r_end = (r0 + TILE).min(self.rows);
+            for c0 in (0..self.cols).step_by(TILE) {
+                let c_end = (c0 + TILE).min(self.cols);
+                for r in r0..r_end {
+                    let src_row = r * self.cols;
+                    for c in c0..c_end {
+                        out.data[c * self.rows + r] = self.data[src_row + c];
+                    }
+                }
             }
         }
         out
@@ -133,9 +238,18 @@ impl DMatrix {
                 got: format!("{}x{}", rhs.rows, rhs.cols),
             });
         }
-        let a = self.to_faer();
-        let b = rhs.to_faer();
-        Ok(Self::from_faer((&a * &b).as_ref()))
+        let mut data = vec![0.0_f64; self.rows * rhs.cols];
+        if self.rows > 0 && rhs.cols > 0 && self.cols > 0 {
+            let a = self.as_faer_ref();
+            let b = rhs.as_faer_ref();
+            let c = MatMut::from_row_major_slice_mut(&mut data, self.rows, rhs.cols);
+            faer_matmul(c, Accum::Replace, a, b, 1.0, Par::Seq);
+        }
+        Ok(Self {
+            rows: self.rows,
+            cols: rhs.cols,
+            data,
+        })
     }
 
     pub fn matmul_std(&self, rhs: &Self) -> Result<Self, NumericsError> {
@@ -161,18 +275,25 @@ impl DMatrix {
     }
 
     #[inline]
-    pub(crate) fn to_faer(&self) -> Mat<f64> {
-        Mat::from_fn(self.rows, self.cols, |r, c| self[(r, c)])
+    pub(crate) fn as_faer_ref(&self) -> MatRef<'_, f64> {
+        MatRef::from_row_major_slice(&self.data, self.rows, self.cols)
     }
 
     #[inline]
     pub(crate) fn from_faer(mat: MatRef<'_, f64>) -> Self {
         let rows = mat.nrows();
         let cols = mat.ncols();
-        let mut data = Vec::with_capacity(rows * cols);
-        for r in 0..rows {
-            for c in 0..cols {
-                data.push(mat[(r, c)]);
+        let mut data = vec![0.0_f64; rows * cols];
+        const TILE: usize = 32;
+        for c0 in (0..cols).step_by(TILE) {
+            let c_end = (c0 + TILE).min(cols);
+            for r0 in (0..rows).step_by(TILE) {
+                let r_end = (r0 + TILE).min(rows);
+                for c in c0..c_end {
+                    for r in r0..r_end {
+                        data[r * cols + c] = mat[(r, c)];
+                    }
+                }
             }
         }
         Self { rows, cols, data }
@@ -185,23 +306,32 @@ impl DMatrix {
                 got: format!("{}", v.len()),
             });
         }
-        if self.data.iter().any(|x| !x.is_finite()) || v.data.iter().any(|x| !x.is_finite()) {
+        if v.data.iter().any(|x| !x.is_finite()) {
             return Err(NumericsError::InvalidInput(
                 "matrix or vector contains non-finite values",
             ));
         }
-        let mut out = DVector::zeros(self.rows);
-        for r in 0..self.rows {
-            let mut sum = 0.0;
-            for c in 0..self.cols {
-                sum += self[(r, c)] * v.data[c];
+        let cols = self.cols;
+        let mut out = vec![0.0_f64; self.rows];
+        if cols > 0 {
+            let vx = &v.data;
+            for (r, y_slot) in out.iter_mut().enumerate() {
+                let row = &self.data[r * cols..(r + 1) * cols];
+                let sum = dot_slice_f64(row, vx);
+                if !sum.is_finite() {
+                    if self.data.iter().any(|x| !x.is_finite()) {
+                        return Err(NumericsError::InvalidInput(
+                            "matrix or vector contains non-finite values",
+                        ));
+                    }
+                    return Err(NumericsError::InvalidInput(
+                        "mul_vec produced non-finite output",
+                    ));
+                }
+                *y_slot = sum;
             }
-            if !sum.is_finite() {
-                return Err(NumericsError::InvalidInput("mul_vec produced non-finite output"));
-            }
-            out.data[r] = sum;
         }
-        Ok(out)
+        Ok(DVector::from_vec(out))
     }
 
     /// LU decomposition with partial pivoting (`faer`-backed): `P * A = L * U`.
@@ -215,15 +345,22 @@ impl DMatrix {
             return Err(NumericsError::NotSquare);
         }
         let n = self.rows;
-        if self.data.iter().any(|x| !x.is_finite()) {
-            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        let mut max_abs = 0.0_f64;
+        for &x in &self.data {
+            if !x.is_finite() {
+                return Err(NumericsError::InvalidInput(
+                    "matrix contains non-finite values",
+                ));
+            }
+            let ax = x.abs();
+            if ax > max_abs {
+                max_abs = ax;
+            }
         }
-        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
         if n > 0 && max_abs == 0.0 {
             return Err(NumericsError::SingularMatrix);
         }
-        let mat = self.to_faer();
-        let inner = mat.partial_piv_lu();
+        let inner = self.as_faer_ref().partial_piv_lu();
         let u = inner.U();
         let pivot_tol = 1e-14 * max_abs;
         let mut diag_prod = 1.0_f64;
@@ -384,8 +521,8 @@ impl DMatrix {
         if n == 0 {
             return Ok(Self::zeros(0, 0));
         }
-        let mat = self.to_faer();
-        let llt = mat
+        let llt = self
+            .as_faer_ref()
             .llt(Side::Lower)
             .map_err(|_| NumericsError::NotPositiveDefinite)?;
         let l_ref = llt.L();
@@ -452,17 +589,16 @@ impl DMatrix {
         if self.rows == 0 {
             return Ok(DVector::zeros(0));
         }
-        let mat = self.to_faer();
-        let llt = mat
+        let llt = self
+            .as_faer_ref()
             .llt(Side::Lower)
             .map_err(|_| NumericsError::NotPositiveDefinite)?;
-        let rhs = vec_to_faer_col(b);
-        let x = llt.solve(rhs.as_ref());
-        let out = faer_col_to_vec(x.as_ref());
-        if out.data.iter().any(|v| !v.is_finite()) {
+        let mut out = b.data.clone();
+        llt.solve_in_place(MatMut::from_column_major_slice_mut(&mut out, self.rows, 1));
+        if out.iter().any(|v| !v.is_finite()) {
             return Err(NumericsError::NotPositiveDefinite);
         }
-        Ok(out)
+        Ok(DVector::from_vec(out))
     }
 
     pub fn solve_cholesky_std(&self, b: &DVector) -> Result<DVector, NumericsError> {
@@ -518,18 +654,30 @@ impl DMatrix {
                 got: format!("{}", b.len()),
             });
         }
-        if self.data.iter().any(|x| !x.is_finite()) || b.data.iter().any(|x| !x.is_finite()) {
-            return Err(NumericsError::InvalidInput("matrix or rhs contains non-finite values"));
+        if b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput(
+                "matrix or rhs contains non-finite values",
+            ));
         }
-        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+        let mut max_abs = 0.0_f64;
+        for &x in &self.data {
+            if !x.is_finite() {
+                return Err(NumericsError::InvalidInput(
+                    "matrix or rhs contains non-finite values",
+                ));
+            }
+            let ax = x.abs();
+            if ax > max_abs {
+                max_abs = ax;
+            }
+        }
         if self.cols == 0 {
             return Ok(DVector::zeros(0));
         }
         if max_abs == 0.0 {
             return Err(NumericsError::SingularMatrix);
         }
-        let mat = self.to_faer();
-        let qr = mat.qr();
+        let qr = self.as_faer_ref().qr();
         let r = qr.R();
         let tol = 1e-14 * max_abs;
         for i in 0..self.cols {
@@ -538,8 +686,8 @@ impl DMatrix {
                 return Err(NumericsError::SingularMatrix);
             }
         }
-        let rhs = vec_to_faer_col(b);
-        let sol = qr.solve_lstsq(rhs.as_ref());
+        let rhs = MatRef::from_column_major_slice(&b.data, self.rows, 1);
+        let sol = qr.solve_lstsq(rhs);
         let mut x = Vec::with_capacity(self.cols);
         for i in 0..self.cols {
             let v = sol[(i, 0)];
@@ -632,8 +780,8 @@ impl DMatrix {
         if n == 0 {
             return Ok((DVector::zeros(0), Self::zeros(0, 0)));
         }
-        let mat = self.to_faer();
-        let evd = mat
+        let evd = self
+            .as_faer_ref()
             .self_adjoint_eigen(Side::Lower)
             .map_err(|_| NumericsError::DidNotConverge { iterations: 0 })?;
         let s = evd.S().column_vector();
@@ -746,8 +894,8 @@ impl DMatrix {
         if m == 0 || n == 0 {
             return Ok((Self::zeros(m, 0), DVector::zeros(0), Self::zeros(0, n)));
         }
-        let mat = self.to_faer();
-        let svd = mat
+        let svd = self
+            .as_faer_ref()
             .thin_svd()
             .map_err(|_| NumericsError::DidNotConverge { iterations: 60 })?;
         let k = m.min(n);
@@ -979,16 +1127,6 @@ impl core::ops::IndexMut<(usize, usize)> for DMatrix {
     }
 }
 
-#[inline]
-fn vec_to_faer_col(v: &DVector) -> Mat<f64> {
-    Mat::from_fn(v.len(), 1, |r, _| v.data[r])
-}
-
-#[inline]
-fn faer_col_to_vec(col: MatRef<'_, f64>) -> DVector {
-    DVector::from_vec((0..col.nrows()).map(|r| col[(r, 0)]).collect())
-}
-
 fn perm_sign(perm: &[usize]) -> f64 {
     let n = perm.len();
     let mut visited = vec![false; n];
@@ -1036,13 +1174,13 @@ impl LuDecomposition {
         if self.n == 0 {
             return Ok(DVector::zeros(0));
         }
-        let rhs = vec_to_faer_col(b);
-        let sol = self.inner.solve(rhs.as_ref());
-        let out = faer_col_to_vec(sol.as_ref());
-        if out.data.iter().any(|v| !v.is_finite()) {
+        let mut out = b.data.clone();
+        self.inner
+            .solve_in_place(MatMut::from_column_major_slice_mut(&mut out, self.n, 1));
+        if out.iter().any(|v| !v.is_finite()) {
             return Err(NumericsError::SingularMatrix);
         }
-        Ok(out)
+        Ok(DVector::from_vec(out))
     }
 }
 
