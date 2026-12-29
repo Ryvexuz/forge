@@ -359,6 +359,7 @@ fn merge(mut things: Vec<(Shared, Transform)>, smallest: f32) -> Option<Model> {
             mesh: Some(0),
             skin: None,
             morph_weights: None,
+            simpler: Vec::new(),
             place: GlbPlace {
                 translation: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],

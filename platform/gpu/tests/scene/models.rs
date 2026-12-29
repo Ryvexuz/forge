@@ -652,6 +652,57 @@ fn backs_of_leaves_keep_a_normal_that_faces_the_eye() {
     );
 }
 
+/// A leaf that a file has once for each side is drawn once, and looks the same.
+#[test]
+fn leaves_with_a_triangle_for_either_side_are_drawn_once() {
+    let _gpu = serial();
+    let mut scene = capture(&World::default());
+    let paint = r#"{"alphaMode":"MASK","pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1},
+        "extensions":{"KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.4}}}"#;
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let corners = corners.map(|[x, y]| Vertex::new([x, y, 0.0], unit([0.2, 0.9, 0.3])));
+    let sheet = [0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0];
+    let once = Mesh {
+        vertices: corners.to_vec(),
+        indices: sheet.to_vec(),
+    };
+    // Nothing says that these are the same corners.
+    let twice = Mesh {
+        vertices: [corners, corners].concat(),
+        indices: (0..12)
+            .map(|i| sheet[i] + if i < 6 { 0 } else { 4 })
+            .collect(),
+    };
+    for behind in [false, true] {
+        let mut look = |mesh: &Mesh| {
+            let id = scene
+                .renderer_mut()
+                .add_model(&File::new(mesh, paint).read());
+            let id = id.unwrap();
+            let turned: Rows = if behind {
+                [
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, -1.0, 0.0],
+                ]
+            } else {
+                HERE
+            };
+            let env = lamp([0.3, 0.5, 0.8]);
+            let image = shot(&mut scene, front(4.0), &env, &[Placed::new(id, turned)]);
+            let triangles = scene.renderer().stats().triangles;
+            scene.renderer_mut().remove_model(id);
+            (image, triangles)
+        };
+        let ((one, few), (two, many)) = (look(&once), look(&twice));
+        assert!(few > 0 && few * 2 == many, "{few} and {many}");
+        assert!(centre(&one)[1] > 20.0);
+        let off = one.rgba.iter().zip(&two.rgba);
+        let off = off.map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(1), "{off:?}");
+    }
+}
+
 #[test]
 fn rough_surfaces_reflect_what_a_sum_over_all_directions_says() {
     let _gpu = serial();

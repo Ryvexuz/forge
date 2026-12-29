@@ -184,7 +184,7 @@ def ground():
         lines.append(f"mix-row {row} " + "".join(line))
     # Trees stand on the banks, which are higher than the town and all around it.
     trees = f"slope 0 45 heights {TOWN[1] + 0.2} 20 groups 26 0.3 sink 0.15"
-    lines += [f"plant pine model @models/pine.glb every 13 size 0.7 1.1 {trees} color 0.5 0.46 0.5 varied 0.2 sway 0.6 reach 200 no-shadows"]
+    lines += [f"plant fir model @models/fir.glb every 13 size 1.2 1.9 {trees} color 0.5 0.46 0.5 varied 0.2 sway 0.6 reach 200 no-shadows"]
     lines.append("plant grass on Moss every 0.07 size 0.05 0.17 groups 0.7 0.5 color 0.15 0.20 0.07 reach 25")
     # What the wind brings and boots leave.
     lines += ["plant pebbles model @models/pebbles.glb on Gravel every 1.4 size 0.7 1.5 groups 4 0.35 leans 1 varied 0.25 reach 16 no-shadows",

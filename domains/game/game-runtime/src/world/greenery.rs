@@ -30,7 +30,8 @@ const LIGHTER: f32 = 130.0;
 /// Triangles of a model that is worth making simpler, and of a version that is worth making simpler again.
 const HEAVY: f32 = 2_000.0;
 const STILL_HEAVY: u32 = 12_000;
-/// So many simpler versions at most. Each has two thirds of the leaves' surface of the one before.
+/// So many simpler versions at most, unless the file of the model has more. Each has two thirds of the leaves' surface
+/// of the one before.
 const VERSIONS: usize = 2;
 
 type Cell = [i32; 2];
@@ -82,12 +83,14 @@ impl Ready {
     /// Says how large copies are that each version is drawn for, of a model with so many triangles.
     fn share_out(&mut self, triangles: u32) {
         let last = self.levels.len() - 1;
+        // Each has half the size of the one before at least, so with more of them the first takes over earlier.
+        let full = FULL.max(LIGHTER * (1 << last.min(4)) as f32);
         for (i, level) in self.levels.iter_mut().enumerate() {
             let along = i as f32 / last.max(1) as f32;
             let from = if last == 0 {
                 LIGHTER
             } else {
-                FULL * (LIGHTER / FULL).powf(along)
+                full * (LIGHTER / full).powf(along)
             };
             level.from = worth(from, triangles);
         }
@@ -135,6 +138,30 @@ fn worth(pixels: f32, triangles: u32) -> f32 {
     pixels * (triangles as f32 / HEAVY).sqrt().clamp(0.2, 1.0)
 }
 
+/// What stands for a model from farther and farther away: the versions that its file has, and then ones with fewer
+/// leaves while that is worth it.
+fn versions(
+    document: &scene::gltf::GlbDocument,
+    whole: &gpu::scene::Model,
+) -> Result<Vec<gpu::scene::Model>, String> {
+    // Who made the model knows best what it looks like from there.
+    let mut all = gpu::scene::Model::simpler_from_document(document)?;
+    while all.len() < VERSIONS {
+        let last = all.last().unwrap_or(whole);
+        let most = if all.is_empty() {
+            HEAVY as u32
+        } else {
+            STILL_HEAVY
+        };
+        let heavy = last.triangles() > most;
+        let Some(next) = heavy.then(|| last.lighter()).flatten() else {
+            break;
+        };
+        all.push(next);
+    }
+    Ok(all)
+}
+
 /// With `waits` the next picture is not drawn before they are there.
 fn simplify(
     model: &Model,
@@ -150,18 +177,11 @@ fn simplify(
         };
         loaded.map_err(|e| e.to_string())
     };
-    let heavy = whole.triangles() as f32 > HEAVY;
-    let first = heavy.then(|| whole.lighter()).flatten();
-    let next = |model: &gpu::scene::Model| {
-        let heavy = model.triangles() > STILL_HEAVY;
-        heavy.then(|| model.lighter()).flatten()
-    };
-    let lighter = std::iter::successors(first, next).take(VERSIONS);
     Ok(Simpler {
         bounds: whole.bounds(),
         triangles: whole.triangles(),
-        lighter: lighter
-            .map(|model| load(&model))
+        lighter: (versions(&model.document, &whole)?.iter())
+            .map(load)
             .collect::<Result<_, _>>()?,
         flat: load(&whole.impostor())?,
     })
@@ -625,6 +645,50 @@ fn take(done: Result<Result<Crop, String>, String>, kind: &Kind, notes: &mut Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plant_from_far_away_is_what_its_file_says() {
+        let text = |versions: &str| {
+            format!(
+                r#"{{ "asset": {{ "version": "2.0" }}, "scenes": [{{ "nodes": [0] }}],
+                "nodes": [{{ "mesh": 0 {versions} }}, {{ "mesh": 1 }}, {{ "mesh": 2 }}, {{ "mesh": 2 }}],
+                "buffers": [{{ "uri": "all.bin", "byteLength": 48 }}],
+                "bufferViews": [{{ "buffer": 0, "byteLength": 48 }}],
+                "accessors": [
+                    {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" }},
+                    {{ "bufferView": 0, "byteOffset": 36, "componentType": 5121, "count": 9, "type": "SCALAR" }},
+                    {{ "bufferView": 0, "byteOffset": 36, "componentType": 5121, "count": 6, "type": "SCALAR" }},
+                    {{ "bufferView": 0, "byteOffset": 36, "componentType": 5121, "count": 3, "type": "SCALAR" }}],
+                "meshes": [
+                    {{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 1 }}] }},
+                    {{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 2 }}] }},
+                    {{ "primitives": [{{ "attributes": {{ "POSITION": 0 }}, "indices": 3 }}] }}] }}"#
+            )
+        };
+        let read = |_: &str| {
+            let places = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let mut bytes: Vec<u8> = places.iter().flat_map(|v| v.to_le_bytes()).collect();
+            bytes.extend([0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 0]);
+            Ok(bytes)
+        };
+        let triangles = |versions_of: &str| -> Vec<u32> {
+            let text = text(versions_of);
+            let document = scene::gltf::import_gltf_file(text.as_bytes(), read).unwrap();
+            let whole = gpu::scene::Model::from_document(&document).unwrap();
+            assert_eq!(whole.triangles(), 3);
+            let all = versions(&document, &whole).unwrap();
+            all.iter().map(gpu::scene::Model::triangles).collect()
+        };
+        let own = |ids: &str| {
+            triangles(&format!(
+                r#", "extensions": {{ "MSFT_lod": {{ "ids": {ids} }} }}"#
+            ))
+        };
+        assert_eq!(own("[1]"), [2]);
+        assert_eq!(own("[1, 2, 3]"), [2, 1, 1]);
+        // So simple a plant needs none.
+        assert!(triangles("").is_empty());
+    }
 
     #[test]
     fn a_plant_stands_upright_on_its_ground_whichever_way_it_is_turned() {

@@ -109,10 +109,18 @@ PROPS = [("stone_fire_pit", 0, 0, -0.05, 0), ("wooden_stool", 1.35, 0.7, 0, 40),
 
 
 PLANTS = """
-plant oak model @models/oak.glb on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.12 color 0.72 0.76 0.6 varied 0.2 sway 1 reach 900 solid 0.36 4
-plant birch model @models/birch.glb every 10 size 0.7 1.25 slope 0 34 groups 45 0.6 sink 0.1 color 0.72 0.76 0.6 varied 0.15 sway 1.2 reach 900 solid 0.2 5
-plant pine model @models/pine.glb on Litter every 6.5 size 0.7 1.3 slope 0 38 groups 80 0.25 sink 0.12 color 0.62 0.56 0.56 varied 0.2 sway 0.8 reach 900 solid 0.24 6
-plant bush model @models/bush.glb on Turf every 5 size 0.7 1.5 slope 0 35 groups 14 0.6 sink 0.05 color 0.72 0.76 0.6 varied 0.25 sway 0.8 reach 200
+plant ash_a model @models/ash_a.glb on Turf every 11 size 0.8 1.35 slope 0 32 groups 60 0.35 sink 0.3 varied 0.2 sway 1 reach 900 solid 0.16 4
+plant ash_b model @models/ash_b.glb on Turf every 12 size 0.8 1.35 slope 0 32 groups 45 0.45 sink 0.3 varied 0.2 sway 1 reach 900 solid 0.17 4
+plant ash_c model @models/ash_c.glb on Turf every 14 size 0.75 1.3 slope 0 34 groups 50 0.45 sink 0.3 varied 0.2 sway 1 reach 900 solid 0.15 4
+plant fir_a model @models/fir_a.glb on Litter every 10 size 0.8 1.25 slope 0 38 groups 80 0.25 sink 0.1 varied 0.2 sway 0.6 reach 900 solid 0.2 6
+plant fir_b model @models/fir_b.glb on Litter every 11 size 0.75 1.2 slope 0 38 groups 60 0.3 sink 0.1 varied 0.2 sway 0.6 reach 900 solid 0.2 6
+plant fir_c model @models/fir_c.glb on Litter every 14 size 0.7 1.2 slope 0 38 groups 40 0.3 sink 0.1 varied 0.2 sway 0.7 reach 900 solid 0.2 6
+plant pine_a model @models/pine_a.glb on Litter every 15 size 0.8 1.2 slope 0 38 groups 70 0.45 sink 0.1 varied 0.2 sway 0.7 reach 900 solid 0.2 6
+plant pine_c model @models/pine_c.glb every 28 size 0.8 1.2 slope 0 38 groups 50 0.4 sink 0.1 varied 0.2 sway 0.7 reach 900 solid 0.2 6
+plant fir_small_a model @models/fir_small_a.glb on Litter every 8 size 0.2 0.95 slope 0 38 groups 25 0.5 sink 0.05 varied 0.2 sway 0.6 reach 500 solid 0.08 3
+plant fir_small_b model @models/fir_small_b.glb every 13 size 0.3 0.9 slope 0 38 groups 22 0.55 sink 0.05 varied 0.2 sway 0.6 reach 500 solid 0.08 3
+plant shrub_a model @models/shrub_a.glb on Turf every 4.5 size 0.8 1.6 slope 0 35 groups 14 0.65 sink 0.05 color 1.3 1.45 1.1 varied 0.25 sway 0.6 reach 220
+plant shrub_b model @models/shrub_b.glb on Turf every 5 size 0.7 1.5 slope 0 35 groups 17 0.65 sink 0.05 color 1.3 1.45 1.1 varied 0.25 sway 0.6 reach 200
 plant fern model @models/fern_wide.glb on Litter every 2 size 0.7 1.4 slope 0 40 groups 9 0.5 leans 0.7 varied 0.25 sway 0.5 reach 90
 plant fern_low model @models/fern_low.glb on Litter every 1.6 size 0.6 1.2 slope 0 40 groups 7 0.6 leans 0.8 varied 0.25 sway 0.4 reach 60
 plant nettles model @models/nettles.glb on Turf every 4 size 0.8 1.5 slope 0 34 groups 10 0.75 leans 0.3 varied 0.2 sway 0.7 reach 90
@@ -120,8 +128,6 @@ plant flower model @models/flower.glb on Turf every 0.7 size 0.8 1.4 slope 0 30 
 plant stone_low model @models/stone_low.glb every 27 size 0.35 1.3 slope 0 50 leans 0.8 varied 0.2 reach 400 solid 0.8 0.7
 plant stone_high model @models/stone_high.glb every 34 size 0.3 1.2 slope 0 50 leans 0.6 varied 0.2 reach 400 solid 0.8 1
 plant stone_small model @models/stone_small.glb every 11 size 0.4 1.5 slope 0 50 groups 18 0.4 leans 0.8 varied 0.2 reach 120
-plant pebble model @models/stone_small.glb on Litter every 1.7 size 0.07 0.28 slope 0 50 groups 7 0.5 leans 0.8 varied 0.3 reach 40
-plant fir_young model @models/fir_young.glb on Litter every 4.5 size 0.5 2 slope 0 38 groups 12 0.55 varied 0.2 sway 0.4 reach 160
 plant stump model @models/stump.glb on Litter every 19 size 0.7 1.2 slope 0 32 leans 0.8 varied 0.2 reach 200 solid 0.4 0.4
 plant trunk model @models/trunk.glb on Litter every 21 size 0.9 2.2 slope 0 28 leans 1 varied 0.25 reach 200
 plant roots model @models/roots.glb on Litter every 6 size 0.7 1.4 slope 0 38 leans 1 varied 0.2 reach 70
@@ -136,6 +142,12 @@ plant path_sticks model @models/sticks.glb on Path every 2.2 size 0.5 1 slope 0 
 plant turf_stones model @models/stone_small.glb on Turf every 3 size 0.1 0.4 slope 0 50 groups 9 0.6 leans 0.8 varied 0.3 reach 30 no-shadows
 plant grass on Turf every 0.1 size 0.12 0.42 slope 0 45 color 0.2 0.3 0.07 varied 0.45 sway 1 reach 90
 """
+
+
+# How thick, how tall and how heavy what lies there is.
+FELLED = [("ash_a", 0.17, 7, 400), ("ash_b", 0.17, 9, 500), ("ash_c", 0.16, 6.5, 400), ("fir_a", 0.14, 14, 700), ("fir_b", 0.14, 11, 500),
+          ("fir_c", 0.13, 11, 400), ("pine_a", 0.14, 15, 800), ("pine_c", 0.13, 13, 600),
+          ("fir_small_a", 0.05, 6, 60), ("fir_small_b", 0.05, 5, 50)]
 
 
 def level():
@@ -161,8 +173,8 @@ def level():
     level.terrain = ground
 
     # What a felled tree is until it lies there.
-    for name, thick, tall, mass in (("oak", 0.3, 7, 900), ("birch", 0.16, 9, 300), ("pine", 0.2, 12, 500)):
-        level.prefab(f"felled_{name}", (name.capitalize(), [
+    for name, thick, tall, mass in FELLED:
+        level.prefab(f"felled_{name}", (name.split("_")[0].capitalize(), [
             f"model @models/{name}.glb", f"collider capsule {thick} {tall} dynamic {mass} offset 0 {tall / 2 + 0.1} 0"]))
 
     begin = 60.0

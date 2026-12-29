@@ -389,6 +389,9 @@ impl Version {
         if part.geometry.tangents && features & feature::RELIEF != 0 {
             features |= feature::TANGENTS;
         }
+        if part.geometry.twins {
+            features |= feature::TWINS;
+        }
         let clear = look.blended || look.features & feature::THROUGH != 0;
         let (cut, blended) = match of.blend {
             Blend::Solid => (false, false),
@@ -407,11 +410,12 @@ impl Version {
             without: 0,
             cut,
             faces: Faces {
-                both: match of.sides {
-                    Sides::Own => look.both_sides,
-                    Sides::Front => false,
-                    Sides::Both => true,
-                },
+                both: part.geometry.twins
+                    || match of.sides {
+                        Sides::Own => look.both_sides,
+                        Sides::Front => false,
+                        Sides::Both => true,
+                    },
                 mirrored,
             },
             graph: GraphKey {

@@ -1882,6 +1882,7 @@ const BLENDED: u32 = 4;
 const THROUGH: u32 = 256;
 const UNLIT: u32 = 8;
 const RELIEF: u32 = 1;
+const TWINS: u32 = 262_144;
 const TANGENTS: u32 = 2;
 const GRAPH: u32 = 2048;
 const COAT: u32 = 16;
@@ -2092,9 +2093,9 @@ impl ModelPipelines {
             // Edges show what moves points.
             Stage::Wire => key.features & GRAPH,
             Stage::Moved => 0,
-            Stage::Glance => key.features & (RELIEF | TANGENTS | COAT | METAL_ROUGH),
+            Stage::Glance => key.features & (RELIEF | TANGENTS | COAT | METAL_ROUGH | TWINS),
             // Holes may come from the way a relief bends.
-            _ if key.graph.shapes && key.cut => key.features & (RELIEF | TANGENTS),
+            _ if key.graph.shapes && key.cut => key.features & (RELIEF | TANGENTS | TWINS),
             _ => 0,
         };
         let without = match stage {

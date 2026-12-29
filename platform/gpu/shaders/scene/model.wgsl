@@ -20,6 +20,8 @@ const EMISSIVE: u32 = 16384u;
 const SPECULAR: u32 = 32768u;
 const SPECULAR_COLOR: u32 = 65536u;
 const SMOOTH: u32 = 131072u;    // so much so that it has rays of its own for what it mirrors, see glance.wgsl
+// Both sides of a triangle are its front.
+const TWINS: u32 = 262144u;
 
 fn has(feature: u32) -> bool {
     return (features & feature) != 0u;
@@ -262,7 +264,8 @@ fn relief_of(in: ModelOut, smooth_normal: vec3<f32>, side: f32, uv: vec2<f32>, t
 
 // Tells what a smooth surface wants to mirror, for one pixel in four.
 @fragment
-fn fs_glance(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<u32> {
+fn fs_glance(in: ModelOut, @builtin(front_facing) fore: bool) -> @location(0) vec4<u32> {
+    let front = fore || has(TWINS);
     let base = finish.base * in.color
         * textureSampleBias(base_map, base_way, map_at(finish.maps[0], in.uv), g.shift.w);
     let side = on_this_side(in.normal, toward_eye(in.world), front);
@@ -329,7 +332,8 @@ fn shown_on(clip: vec4<f32>, pos: vec3<f32>, face: vec3<f32>, normal: vec3<f32>,
 }
 
 @fragment
-fn fs_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_model(in: ModelOut, @builtin(front_facing) fore: bool) -> @location(0) vec4<f32> {
+    let front = fore || has(TWINS);
     let side = on_this_side(in.normal, toward_eye(in.world), front);
     var glow = in.glow;
     var base = finish.base * in.color

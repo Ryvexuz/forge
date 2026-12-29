@@ -215,7 +215,8 @@ come and go as somebody walks, on ground of any size, and nothing about them is 
 or on the line. The part of them that is in the way is there for physics and for ways wherever the ground is.
 Models are drawn as they are up close, with a third of their leaves or needles farther off, with a ninth if that is
 still much, and as flat pictures from the direction they are seen from beyond that. The game makes all of them by
-itself, beside the game. Stones and trunks also use the [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models)
+itself, beside the game. If the file of a model has versions of its own (`MSFT_lod`), those come first and share the
+distances with what the game makes, which is up to two in all or as many as the file has. Stones and trunks also use the [simpler versions](../../../../platform/gpu/README.md#simpler-versions-of-models)
 that every model has. Changing the ground in the editor grows only the squares under the brush again.
 
 Compared with the documentation of Unreal 5.9, Unity 6.7 and Godot 4.8, read in December 2026:

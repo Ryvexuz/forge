@@ -891,6 +891,8 @@ pub struct GlbNode {
     pub skin: Option<usize>,
     /// Replaces the mesh's own [`GlbMesh::morph_weights`].
     pub morph_weights: Option<Vec<f32>>,
+    /// `MSFT_lod`: the nodes that stand for this one where it is small in the picture, each simpler than the one before.
+    pub simpler: Vec<usize>,
     /// The parts of [`Self::local_matrix`], which animations replace one by one.
     pub place: GlbPlace,
     pub local_matrix: [[f64; 4]; 4],
@@ -993,6 +995,33 @@ impl GlbDocument {
                 (at, target, weight.unwrap_or(0.0))
             })
         })
+    }
+
+    /// Which nodes to show where the model is small in the picture, from the finest to the simplest: as [`Self::shown`],
+    /// but with other nodes for those that have simpler ones. Empty when no shown node has any.
+    pub fn simpler(&self) -> Vec<Vec<bool>> {
+        let roots = || {
+            let nodes = self.nodes.iter().enumerate();
+            nodes.filter(|(at, node)| self.shown[*at] && !node.simpler.is_empty())
+        };
+        let most = roots().map(|(_, node)| node.simpler.len()).max().unwrap_or(0);
+        (0..most)
+            .map(|version| {
+                let mut stands = vec![None; self.nodes.len()];
+                for (at, node) in roots() {
+                    stands[at] = Some(node.simpler[version.min(node.simpler.len() - 1)]);
+                }
+                let below = |start: usize, of: &dyn Fn(usize) -> bool| {
+                    std::iter::successors(Some(start), |&n| self.nodes[n].parent).any(of)
+                };
+                (0..self.nodes.len())
+                    .map(|at| {
+                        let stays = self.shown[at] && !below(at, &|n| stands[n].is_some());
+                        stays || below(at, &|n| stands.contains(&Some(n)))
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// For each node, whether an animation or a skin may move it, or something above it.
@@ -2399,6 +2428,17 @@ fn import_glb_parts(
                 return Err(invalid(&format!("nodes[{child}] has two parents")));
             }
         }
+        let mut simpler = Vec::new();
+        if let Some(versions) = glb_extension(nv, "MSFT_lod") {
+            let p = member(&np, "extensions.MSFT_lod.ids");
+            for version in array(glb_field(versions, "ids"), &p)? {
+                let version = glb_usize(Some(version), &p)?.ok_or_else(|| invalid(&p))?;
+                if version >= raw_nodes.len() {
+                    return Err(GltfError::BadIndex { kind: "node", index: version });
+                }
+                simpler.push(version);
+            }
+        }
         let (place, local_matrix) = if let Some(m) = glb_f32_array::<16>(glb_field(nv, "matrix"), &member(&np, "matrix"))? {
             let rows = [
                 [f64::from(m[0]), f64::from(m[4]), f64::from(m[8]), f64::from(m[12])],
@@ -2422,6 +2462,7 @@ fn import_glb_parts(
             mesh,
             skin,
             morph_weights: glb_weights(glb_field(nv, "weights"), &member(&np, "weights"))?,
+            simpler,
             place,
             local_matrix,
             world_matrix: local_matrix,

@@ -7,7 +7,9 @@ use mediaio::jpeg::{decode_jpeg, jpeg_size};
 use mediaio::limits::DecodeLimits;
 use mediaio::png::{decode_png, png_size};
 use picture_blocks::{File, Kind};
-use scene::gltf::{GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo};
+use scene::gltf::{
+    GlbAlphaMode, GlbDocument, GlbMaterial, GlbPrimitive, GlbSampler, GlbTextureInfo,
+};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -213,6 +215,8 @@ pub(super) struct Geometry {
     /// Joints with the sphere of vertices that hang on each.
     pub joints: Vec<(u32, Vec3, f32)>,
     pub tangents: bool,
+    /// Each triangle shows from both sides as if the eye were before it: the file had one for either side.
+    pub twins: bool,
     /// There is no second set of texture coordinates, but where flat sides end, see edges.rs.
     pub ends: bool,
 }
@@ -332,6 +336,19 @@ impl Model {
 
     /// Takes the nodes that [`GlbDocument::shown`] marks.
     pub fn from_document(document: &GlbDocument) -> Result<Self, String> {
+        Self::from_nodes(document, &document.shown)
+    }
+
+    /// The simpler versions of a model that come along in its file (`MSFT_lod`), from the finest to the simplest.
+    pub fn simpler_from_document(document: &GlbDocument) -> Result<Vec<Self>, String> {
+        let versions = document.simpler();
+        let versions = versions.iter();
+        versions
+            .map(|shown| Self::from_nodes(document, shown))
+            .collect()
+    }
+
+    fn from_nodes(document: &GlbDocument, shown: &[bool]) -> Result<Self, String> {
         let mut model = Self {
             positions: Vec::new(),
             frames: Vec::new(),
@@ -366,8 +383,13 @@ impl Model {
                 first_weight[node] = at;
             }
         }
+        // Of those with holes many have a triangle for either side.
+        let leafy = |material: usize| {
+            let m = &document.materials[material];
+            m.alpha_mode == GlbAlphaMode::Mask && !m.double_sided
+        };
         let mut known = BTreeMap::new();
-        let nodes = document.nodes.iter().zip(&document.shown);
+        let nodes = document.nodes.iter().zip(shown);
         for (at_node, (node, _)) in nodes.enumerate().filter(|(_, (_, shown))| **shown) {
             let Some(index) = node.mesh else { continue };
             let mesh = &document.meshes[index];
@@ -385,7 +407,7 @@ impl Model {
                     None => {
                         let joints = skin.map(|s| (first_joint[s], document.skins[s].joints.len()));
                         let added = model
-                            .add_geometry(primitive, joints)
+                            .add_geometry(primitive, joints, primitive.material.is_some_and(leafy))
                             .map_err(|e| format!("{}: {e}", place()))?;
                         known.insert((index, at, skin, own), added.clone());
                         added
@@ -462,6 +484,7 @@ impl Model {
         &mut self,
         primitive: &GlbPrimitive,
         joints: Option<(usize, usize)>,
+        leafy: bool,
     ) -> Result<Geometry, String> {
         let flat;
         let primitive = if primitive.normals.is_empty() {
@@ -507,8 +530,12 @@ impl Model {
         }
         let first_index = self.indices.len() as u32;
         // Counted from the start of the model, so that one draw can take in several parts.
-        let indices = primitive.indices.iter();
-        self.indices.extend(indices.map(|i| i + first_vertex));
+        let once = leafy.then(|| one_side(&primitive.indices)).flatten();
+        let twins = once.is_some();
+        let indices = once.as_ref().unwrap_or(&primitive.indices);
+        let drawn = indices.len() as u32;
+        self.indices
+            .extend(indices.iter().map(|i| i + first_vertex));
 
         let mut around: BTreeMap<u32, Vec<Vec3>> = BTreeMap::new();
         if let Some((first, held)) = joints {
@@ -564,7 +591,7 @@ impl Model {
         let (center, radius) = sphere(used.clone());
         Ok(Geometry {
             first_index,
-            indices: primitive.indices.len() as u32,
+            indices: drawn,
             first_vertex,
             vertices: count as u32,
             targets: primitive.morph_targets.len() as u32,
@@ -581,6 +608,7 @@ impl Model {
                 })
                 .collect(),
             tangents,
+            twins,
             ends: primitive.texcoords_1.is_empty(),
         })
     }
@@ -712,6 +740,36 @@ pub(super) const KINDS: [Kind; 19] = {
 
 /// A copy in which every triangle has corners and a normal of its own, as glTF asks for when a
 /// file has no normals.
+/// One of each two triangles that have the same corners and look opposite ways, if all have such a twin.
+fn one_side(indices: &[u32]) -> Option<Vec<u32>> {
+    let all = indices.as_chunks::<3>().0;
+    // The same one the other way round begins with the same corner then.
+    let named = |[a, b, c]: [u32; 3]| match a.min(b).min(c) {
+        least if least == a => [a, b, c],
+        least if least == b => [b, c, a],
+        _ => [c, a, b],
+    };
+    let mut pairs: Vec<([u32; 3], bool, usize)> = Vec::with_capacity(all.len());
+    for (at, corners) in all.iter().enumerate() {
+        let [a, b, c] = named(*corners);
+        pairs.push(([a, b.min(c), b.max(c)], b > c, at));
+    }
+    pairs.sort_unstable();
+    let mut keep = vec![false; all.len()];
+    let pairs = pairs.as_chunks::<2>();
+    if all.is_empty() || !pairs.1.is_empty() {
+        return None;
+    }
+    for [one, other] in pairs.0 {
+        if one.0 != other.0 || one.1 == other.1 {
+            return None;
+        }
+        keep[one.2.min(other.2)] = true;
+    }
+    let kept = all.iter().zip(keep).filter(|(_, keep)| *keep);
+    Some(kept.flat_map(|(corners, _)| *corners).collect())
+}
+
 fn faceted(from: &GlbPrimitive) -> GlbPrimitive {
     fn pick<T: Copy>(set: &[T], order: &[u32]) -> Vec<T> {
         if set.is_empty() {
@@ -807,4 +865,24 @@ pub(super) fn decode_picture(bytes: &[u8]) -> Result<Picture, String> {
         height,
         rgba,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_side;
+
+    #[test]
+    fn one_of_two_triangles_that_look_opposite_ways_is_enough() {
+        let sheet = [0, 1, 2, 2, 1, 3];
+        let turned = |all: &[u32]| all.iter().rev().copied().collect::<Vec<u32>>();
+        let both = [&sheet[..], &turned(&sheet)].concat();
+        assert_eq!(one_side(&both), Some(sheet.to_vec()));
+        // Whichever corner each begins with.
+        assert_eq!(one_side(&[4, 5, 6, 6, 5, 4]), Some(vec![4, 5, 6]));
+        assert_eq!(one_side(&[4, 5, 6, 5, 4, 6]), Some(vec![4, 5, 6]));
+        // One that is there twice from the same side is no pair, nor is one that is alone.
+        assert_eq!(one_side(&[4, 5, 6, 5, 6, 4]), None);
+        assert_eq!(one_side(&[&both[..], &[7, 8, 9]].concat()), None);
+        assert_eq!((one_side(&sheet), one_side(&[])), (None, None));
+    }
 }

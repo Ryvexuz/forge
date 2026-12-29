@@ -179,10 +179,10 @@ struct Plants {
 fn plants(scene: &mut SceneCapture, folder: &Path) -> Result<Vec<Plants>, Box<dyn Error>> {
     // Which, how many, where they start, how far apart, and how much they sway.
     let kinds = [
-        ("birch", 5, [-5.0, -7.0], [4.1, 0.6], 1.2),
-        ("pine", 6, [-14.0, -26.0], [6.0, 1.0], 0.8),
+        ("ash_c", 5, [-5.0, -7.0], [4.1, 0.6], 1.2),
+        ("fir_small_a", 6, [-14.0, -26.0], [6.0, 1.0], 0.8),
         ("fern_low", 9, [-3.6, -2.6], [0.9, 0.25], 0.6),
-        ("bush", 3, [3.4, -6.0], [2.2, 0.5], 0.8),
+        ("shrub_a", 3, [3.4, -6.0], [2.2, 0.5], 0.8),
     ];
     let mut out = Vec::new();
     for (seed, (name, count, from, step, sway)) in (1..).zip(kinds) {

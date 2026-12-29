@@ -63,6 +63,7 @@ pub(super) mod feature {
     pub const SPECULAR: u32 = 32768;
     pub const SPECULAR_COLOR: u32 = 65536;
     pub const SMOOTH: u32 = 131_072;
+    pub const TWINS: u32 = 262_144;
 }
 
 /// Models further away than so many times their radius are as fine everywhere, and so are those with
@@ -169,7 +170,7 @@ pub(super) fn solids(parts: &[Part], materials: &[Option<Look>]) -> Vec<Range<us
             let (a, b) = (&before.geometry, &part.geometry);
             let same = look(before).is_some_and(|l| {
                 let alike = l.both_sides == own.both_sides && l.glows == own.glows;
-                alike && !l.cut && !own.cut && !clear(l)
+                alike && a.twins == b.twins && !l.cut && !own.cut && !clear(l)
             });
             same && a.first_index + a.indices == b.first_index
                 && before.skinned == part.skinned
@@ -675,6 +676,11 @@ impl Kinds {
 }
 
 impl Drawn {
+    /// Whether it has holes.
+    pub(super) const fn is_cut(&self) -> bool {
+        self.key.cut
+    }
+
     const fn what(&self) -> What {
         let triangles = (self.slot, self.part, self.first_index, self.indices);
         (self.key, triangles, self.posed, self.dress)
@@ -718,7 +724,7 @@ impl Drawn {
     fn bare(&self) -> Self {
         let mut out = *self;
         if self.key.graph.shapes {
-            out.key.features &= feature::RELIEF | feature::TANGENTS;
+            out.key.features &= feature::RELIEF | feature::TANGENTS | feature::TWINS;
         } else {
             out.key.features = 0;
             out.key.graph = GraphKey::default();
@@ -1920,12 +1926,17 @@ pub(super) fn key_of(look: &Look, part: &Part, mirrored: bool) -> ModelKey {
     } else {
         0
     };
+    let twins = if part.geometry.twins {
+        feature::TWINS
+    } else {
+        0
+    };
     ModelKey {
-        features: look.features | tangents,
+        features: look.features | tangents | twins,
         without: 0,
         cut: look.cut,
         faces: Faces {
-            both: look.both_sides,
+            both: look.both_sides || part.geometry.twins,
             mirrored,
         },
         graph: GraphKey::default(),

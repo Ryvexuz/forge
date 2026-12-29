@@ -484,9 +484,16 @@ impl Shapes {
     }
 
     /// Lines up what is in a heap, and says how to draw it: for the lit pass, for the others, and the
-    /// part of that which wind visibly moves because it is nearer than `sways`.
-    fn batch(&self, heap: &Heap, sways: f32, rows: &mut Vec<Placement>) -> [Vec<ModelBatch>; 3] {
-        let mut out = [const { Vec::new() }; 3];
+    /// part of that which wind visibly moves because it is nearer than `sways`. The others get what has no holes first,
+    /// and then the rest band by band from the near ones on, as far away as `bands` says: what is hidden there costs no
+    /// look at its holes.
+    fn batch(
+        &self,
+        heap: &Heap,
+        (sways, bands): (f32, &[f32]),
+        rows: &mut Vec<Placement>,
+    ) -> [Vec<ModelBatch>; 3] {
+        let (mut lit, mut deep, mut swaying) = (Vec::new(), Vec::new(), Vec::new());
         for (groups, copies) in self.slots.iter().zip(&heap.slots) {
             if copies.is_empty() {
                 continue;
@@ -500,24 +507,48 @@ impl Shapes {
                     }
                 }
                 let last = rows.len() as u32;
-                let near = copies.partition_point(|key| *key < rank(sways));
+                let nearer = |than: f32| copies.partition_point(|key| *key < rank(than)) as u32;
                 let near = if heap.at(copies[0]).bends() {
-                    near as u32
+                    nearer(sways)
                 } else {
                     0
                 };
-                let ends = [last, last, first + near];
-                let lists = [&group.parts, &group.solids, &group.solids];
-                for ((out, parts), end) in out.iter_mut().zip(lists).zip(ends) {
-                    if end > first {
-                        out.extend(parts.iter().map(|&at| ModelBatch::new(at, first..end)));
+                lit.extend((group.parts.iter()).map(|&at| ModelBatch::new(at, first..last)));
+                if near > 0 {
+                    let near = first..first + near;
+                    let some = group.solids.iter();
+                    swaying.extend(some.map(|&at| ModelBatch::new(at, near.clone())));
+                }
+                let (holed, whole): (Vec<u32>, Vec<u32>) =
+                    (group.solids.iter()).partition(|&&at| self.list[at as usize].is_cut());
+                deep.extend((whole.iter()).map(|&at| (0, ModelBatch::new(at, first..last))));
+                if holed.is_empty() {
+                    continue;
+                }
+                let mut from = first;
+                let ends = bands.iter().map(|far| first + nearer(*far));
+                for (band, end) in ends.chain([last]).enumerate() {
+                    if end > from {
+                        let some = holed.iter();
+                        deep.extend(some.map(|&at| (band + 1, ModelBatch::new(at, from..end))));
+                        from = end;
                     }
                 }
             }
         }
-        out
+        deep.sort_by_key(|(band, _)| *band);
+        [
+            lit,
+            deep.into_iter().map(|(_, batch)| batch).collect(),
+            swaying,
+        ]
     }
 }
+
+/// How far away the bands begin in which plants with holes are drawn, in metres from the eye, and those of their
+/// shadows from its height above the ground of the sun.
+const BANDS: [f32; 4] = [5.0, 10.0, 20.0, 40.0];
+const SUNWARD: [f32; 4] = [-12.0, -4.0, 4.0, 12.0];
 
 /// What is drawn of the stands of one frame.
 #[derive(Default)]
@@ -723,14 +754,19 @@ impl Shapes {
             dark.join(more_dark);
             copies += more;
         }
-        let line_up = |heap: &mut Heap, sways| {
+        let line_up = |heap: &mut Heap, bands| {
             profiler::zone!("plants: in line");
             heap.sort();
             let mut rows = Vec::new();
-            (self.batch(heap, sways, &mut rows), rows)
+            (self.batch(heap, bands, &mut rows), rows)
         };
-        let (([lit, deep, swaying], mut rows), ([_, mut near, _], more)) =
-            threads::Pool::shared().join(|| line_up(&mut lit, sways), || line_up(&mut dark, 0.0));
+        let bands = near.map(|map| SUNWARD.map(|v| v - dot(view.eye, map.sun())));
+        let bands = bands.as_ref().map_or(&[][..], |all| all);
+        let (([lit, deep, swaying], mut rows), ([_, mut near, _], more)) = threads::Pool::shared()
+            .join(
+                || line_up(&mut lit, (sways, &BANDS[..])),
+                || line_up(&mut dark, (0.0, bands)),
+            );
         shift(&mut near, rows.len() as u32);
         rows.extend_from_slice(&more);
         let batches = Planted {
@@ -782,7 +818,7 @@ impl Shapes {
         }
         heap.sort();
         let mut rows = Vec::new();
-        let [_, batches, _] = self.batch(&heap, 0.0, &mut rows);
+        let [_, batches, _] = self.batch(&heap, (0.0, &[]), &mut rows);
         Crop { rows, batches }
     }
 
@@ -811,7 +847,7 @@ impl Shapes {
             }
         }
         let mut rows = Vec::new();
-        let [_, batches, _] = self.batch(&heap, 0.0, &mut rows);
+        let [_, batches, _] = self.batch(&heap, (0.0, &[]), &mut rows);
         Crop { rows, batches }
     }
 
@@ -833,7 +869,7 @@ impl Shapes {
             }
         }
         let mut rows = Vec::new();
-        let [_, batches, _] = self.batch(&heap, 0.0, &mut rows);
+        let [_, batches, _] = self.batch(&heap, (0.0, &[]), &mut rows);
         Crop { rows, batches }
     }
 }
