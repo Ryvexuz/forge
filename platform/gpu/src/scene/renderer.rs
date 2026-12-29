@@ -2894,7 +2894,7 @@ impl SceneRenderer {
             }
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
-                self.grass.draw(&mut pass, &p.blades);
+                self.grass.draw(&mut pass, &p.blades, f32::INFINITY);
             }
             pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
@@ -3085,7 +3085,7 @@ impl SceneRenderer {
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
                 if grass.iter().any(|patch| patch.away < sways) {
-                    self.grass.draw(&mut pass, &adding.blades);
+                    self.grass.draw(&mut pass, &adding.blades, sways);
                 }
                 let kind = (sampling, lacks);
                 let count = self.waters.draw_moved(gpu, &mut pass, &basin, kind);
