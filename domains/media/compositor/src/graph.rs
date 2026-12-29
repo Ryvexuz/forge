@@ -161,11 +161,17 @@ impl CompOp {
     }
 }
 
+enum CacheEntry {
+    /// `CompOp::Source` already owns the image inside `nodes`; avoid duplicating it in `cache`.
+    Source,
+    Computed(ImageRgba),
+}
+
 pub struct CompGraph {
     max_nodes: usize,
     next_id: NodeId,
     nodes: BTreeMap<NodeId, CompOp>,
-    cache: BTreeMap<NodeId, ImageRgba>,
+    cache: BTreeMap<NodeId, CacheEntry>,
     pipeline_cache: BTreeMap<NodeId, ColorPipeline>,
     eval_count: usize,
 }
@@ -232,10 +238,8 @@ impl CompGraph {
             return Err(GraphError::MissingNode(id));
         }
         op.validate()?;
-        let mut temp = self.nodes.clone();
-        temp.insert(id, op.clone());
         let mut vis = BTreeMap::new();
-        check_cycle(id, &temp, &mut vis)?;
+        check_cycle_with_override(id, &self.nodes, Some((id, &op)), &mut vis)?;
         self.nodes.insert(id, op);
         self.pipeline_cache.remove(&id);
         self.invalidate_dependents(id);
@@ -279,7 +283,8 @@ impl CompGraph {
     pub fn eval(&mut self, root: NodeId) -> Result<ImageRgba, GraphError> {
         let mut vis = BTreeMap::new();
         check_cycle(root, &self.nodes, &mut vis)?;
-        self.eval_inner(root)
+        self.ensure_evaluated(root)?;
+        Ok(self.cached_ref(root).clone())
     }
 
     /// Evaluates `root` and applies `pipeline` to the resulting linear [`ImageRgba`].
@@ -288,8 +293,10 @@ impl CompGraph {
         root: NodeId,
         pipeline: &ColorPipeline,
     ) -> Result<ImageRgba, GraphError> {
-        let linear = self.eval(root)?;
-        apply_color_pipeline(&linear, pipeline).map_err(GraphError::Image)
+        let mut vis = BTreeMap::new();
+        check_cycle(root, &self.nodes, &mut vis)?;
+        self.ensure_evaluated(root)?;
+        apply_color_pipeline(self.cached_ref(root), pipeline).map_err(GraphError::Image)
     }
 
     /// Evaluates `root` and transforms the resulting linear frame through `pipeline` to display `RGBA8`.
@@ -298,7 +305,10 @@ impl CompGraph {
         root: NodeId,
         pipeline: &ColorPipeline,
     ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
-        let linear = self.eval(root)?;
+        let mut vis = BTreeMap::new();
+        check_cycle(root, &self.nodes, &mut vis)?;
+        self.ensure_evaluated(root)?;
+        let linear = self.cached_ref(root);
         let w = u32::try_from(linear.width)
             .map_err(|_| GraphError::Image(ImageError::InvalidDimensions))?;
         let h = u32::try_from(linear.height)
@@ -309,88 +319,109 @@ impl CompGraph {
         Ok((linear.width, linear.height, rgba8))
     }
 
-    fn eval_inner(&mut self, id: NodeId) -> Result<ImageRgba, GraphError> {
-        if let Some(cached) = self.cache.get(&id) {
-            return Ok(cached.clone());
+    fn cached_ref(&self, id: NodeId) -> &ImageRgba {
+        match self.cache.get(&id).expect("node must be evaluated") {
+            CacheEntry::Source => match self.nodes.get(&id) {
+                Some(CompOp::Source(img)) => img,
+                _ => unreachable!("CacheEntry::Source only stored for CompOp::Source"),
+            },
+            CacheEntry::Computed(img) => img,
         }
-        let op = self
-            .nodes
-            .get(&id)
-            .ok_or(GraphError::MissingNode(id))?
-            .clone();
-        let img = match op {
-            CompOp::Source(img) => img,
+    }
+
+    fn ensure_evaluated(&mut self, id: NodeId) -> Result<(), GraphError> {
+        if self.cache.contains_key(&id) {
+            return Ok(());
+        }
+        // Inspect dependencies by reference so CompOp::Source (up to 2+ GiB) is never cloned.
+        let deps: [Option<NodeId>; 2] =
+            match self.nodes.get(&id).ok_or(GraphError::MissingNode(id))? {
+                CompOp::Source(_) => {
+                    self.eval_count += 1;
+                    self.cache.insert(id, CacheEntry::Source);
+                    return Ok(());
+                }
+                CompOp::RotoMask { .. } => [None, None],
+                CompOp::ChromaKey { input, .. }
+                | CompOp::ColorGrade { input, .. }
+                | CompOp::OcioTransform { input, .. }
+                | CompOp::Lut3D { input, .. }
+                | CompOp::GaussianBlur { input, .. }
+                | CompOp::PlanarWarp { input, .. } => [Some(*input), None],
+                CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
+                    [Some(*bg), Some(*fg)]
+                }
+                CompOp::ApplyMask { input, mask, .. } => [Some(*input), Some(*mask)],
+            };
+        for dep in deps.into_iter().flatten() {
+            self.ensure_evaluated(dep)?;
+        }
+
+        // Compile and cache OCIO pipeline separately so the evaluation match borrows immutably.
+        if let Some(CompOp::OcioTransform { spec, .. }) = self.nodes.get(&id)
+            && !self.pipeline_cache.contains_key(&id)
+        {
+            let compiled = spec
+                .build()
+                .map_err(|err| GraphError::Color(err.to_string()))?;
+            self.pipeline_cache.insert(id, compiled);
+        }
+
+        let img = match self.nodes.get(&id).ok_or(GraphError::MissingNode(id))? {
+            CompOp::Source(_) => unreachable!("handled above"),
             CompOp::ChromaKey { input, params } => {
-                let src = self.eval_inner(input)?;
-                apply_chroma_key(&src, &params)
+                apply_chroma_key(self.cached_ref(*input), params)
             }
             CompOp::ColorGrade { input, grade } => {
-                let src = self.eval_inner(input)?;
-                apply_color_grade(&src, &grade)
+                apply_color_grade(self.cached_ref(*input), grade)
             }
             CompOp::TransformOver { bg, fg, dx, dy } => {
-                let b = self.eval_inner(bg)?;
-                let f = self.eval_inner(fg)?;
-                b.composite_over(&f, dx, dy)?
+                self.cached_ref(*bg)
+                    .composite_over(self.cached_ref(*fg), *dx, *dy)?
             }
-            CompOp::OcioTransform { input, spec } => {
-                let src = self.eval_inner(input)?;
-                let pipeline = match self.pipeline_cache.entry(id) {
-                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => {
-                        let compiled = spec
-                            .build()
-                            .map_err(|err| GraphError::Color(err.to_string()))?;
-                        e.insert(compiled)
-                    }
-                };
-                apply_color_pipeline(&src, pipeline)?
+            CompOp::OcioTransform { input, .. } => {
+                let pipeline = self.pipeline_cache.get(&id).expect("cached above");
+                apply_color_pipeline(self.cached_ref(*input), pipeline)?
             }
             CompOp::Lut3D {
                 input,
                 lut,
                 interpolation,
-            } => {
-                let src = self.eval_inner(input)?;
-                apply_lut3d(&src, &lut, interpolation)?
-            }
+            } => apply_lut3d(self.cached_ref(*input), lut, *interpolation)?,
             CompOp::Merge { bg, fg, mode, mix } => {
-                let b = self.eval_inner(bg)?;
-                let f = self.eval_inner(fg)?;
-                b.merge_with(&f, mode, mix)?
+                self.cached_ref(*bg)
+                    .merge_with(self.cached_ref(*fg), *mode, *mix)?
             }
             CompOp::GaussianBlur {
                 input,
                 sigma_x,
                 sigma_y,
-            } => {
-                let src = self.eval_inner(input)?;
-                apply_gaussian_blur(&src, sigma_x, sigma_y)?
-            }
+            } => apply_gaussian_blur(self.cached_ref(*input), *sigma_x, *sigma_y)?,
             CompOp::PlanarWarp { input, homography } => {
-                let src = self.eval_inner(input)?;
-                apply_planar_warp(&src, &homography)?
+                apply_planar_warp(self.cached_ref(*input), homography)?
             }
             CompOp::RotoMask {
                 width,
                 height,
                 mask,
-            } => rasterize_roto_mask(width, height, &mask)?,
+            } => rasterize_roto_mask(*width, *height, mask)?,
             CompOp::ApplyMask {
                 input,
                 mask,
                 mode,
                 invert,
                 mix,
-            } => {
-                let src = self.eval_inner(input)?;
-                let m = self.eval_inner(mask)?;
-                apply_mask(&src, &m, mode, invert, mix)?
-            }
+            } => apply_mask(
+                self.cached_ref(*input),
+                self.cached_ref(*mask),
+                *mode,
+                *invert,
+                *mix,
+            )?,
         };
         self.eval_count += 1;
-        self.cache.insert(id, img.clone());
-        Ok(img)
+        self.cache.insert(id, CacheEntry::Computed(img));
+        Ok(())
     }
 
     /// Zero-intermediate Strymonas-fused 16 KB L1 stack-tile evaluation (`16x16` RGBA32F).
@@ -699,8 +730,15 @@ impl CompGraph {
     fn eval_unfused_readonly(&self, root: NodeId) -> Result<ImageRgba, GraphError> {
         let mut vis = BTreeMap::new();
         check_cycle(root, &self.nodes, &mut vis)?;
-        let mut temp = BTreeMap::new();
-        eval_readonly_rec(root, &self.nodes, &mut temp)
+        let mut temp: BTreeMap<NodeId, ImageRgba> = BTreeMap::new();
+        ensure_readonly_rec(root, &self.nodes, &mut temp)?;
+        if let Some(img) = temp.remove(&root) {
+            return Ok(img);
+        }
+        match self.nodes.get(&root) {
+            Some(CompOp::Source(img)) => Ok(img.clone()),
+            _ => Err(GraphError::MissingNode(root)),
+        }
     }
 
     #[must_use]
@@ -709,78 +747,99 @@ impl CompGraph {
     }
 }
 
-fn eval_readonly_rec(
+fn readonly_ref<'a>(
+    id: NodeId,
+    nodes: &'a BTreeMap<NodeId, CompOp>,
+    memo: &'a BTreeMap<NodeId, ImageRgba>,
+) -> &'a ImageRgba {
+    if let Some(img) = memo.get(&id) {
+        return img;
+    }
+    match nodes.get(&id) {
+        Some(CompOp::Source(img)) => img,
+        _ => unreachable!("node must be evaluated before readonly_ref"),
+    }
+}
+
+fn ensure_readonly_rec(
     id: NodeId,
     nodes: &BTreeMap<NodeId, CompOp>,
     memo: &mut BTreeMap<NodeId, ImageRgba>,
-) -> Result<ImageRgba, GraphError> {
-    if let Some(cached) = memo.get(&id) {
-        return Ok(cached.clone());
+) -> Result<(), GraphError> {
+    if memo.contains_key(&id) {
+        return Ok(());
     }
     let op = nodes.get(&id).ok_or(GraphError::MissingNode(id))?;
-    let img = match op {
-        CompOp::Source(img) => img.clone(),
-        CompOp::ChromaKey { input, params } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            apply_chroma_key(&src, params)
+    let deps: [Option<NodeId>; 2] = match op {
+        CompOp::Source(_) => return Ok(()),
+        CompOp::RotoMask { .. } => [None, None],
+        CompOp::ChromaKey { input, .. }
+        | CompOp::ColorGrade { input, .. }
+        | CompOp::OcioTransform { input, .. }
+        | CompOp::Lut3D { input, .. }
+        | CompOp::GaussianBlur { input, .. }
+        | CompOp::PlanarWarp { input, .. } => [Some(*input), None],
+        CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
+            [Some(*bg), Some(*fg)]
         }
-        CompOp::ColorGrade { input, grade } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            apply_color_grade(&src, grade)
-        }
-        CompOp::TransformOver { bg, fg, dx, dy } => {
-            let b = eval_readonly_rec(*bg, nodes, memo)?;
-            let f = eval_readonly_rec(*fg, nodes, memo)?;
-            b.composite_over(&f, *dx, *dy)?
-        }
-        CompOp::OcioTransform { input, spec } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            apply_ocio_transform(&src, spec)?
-        }
-        CompOp::Lut3D {
-            input,
-            lut,
-            interpolation,
-        } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            apply_lut3d(&src, lut, *interpolation)?
-        }
-        CompOp::Merge { bg, fg, mode, mix } => {
-            let b = eval_readonly_rec(*bg, nodes, memo)?;
-            let f = eval_readonly_rec(*fg, nodes, memo)?;
-            b.merge_with(&f, *mode, *mix)?
-        }
-        CompOp::GaussianBlur {
-            input,
-            sigma_x,
-            sigma_y,
-        } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            apply_gaussian_blur(&src, *sigma_x, *sigma_y)?
-        }
-        CompOp::PlanarWarp { input, homography } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            apply_planar_warp(&src, homography)?
-        }
-        CompOp::RotoMask {
-            width,
-            height,
-            mask,
-        } => rasterize_roto_mask(*width, *height, mask)?,
-        CompOp::ApplyMask {
-            input,
-            mask,
-            mode,
-            invert,
-            mix,
-        } => {
-            let src = eval_readonly_rec(*input, nodes, memo)?;
-            let m = eval_readonly_rec(*mask, nodes, memo)?;
-            apply_mask(&src, &m, *mode, *invert, *mix)?
-        }
+        CompOp::ApplyMask { input, mask, .. } => [Some(*input), Some(*mask)],
     };
-    memo.insert(id, img.clone());
-    Ok(img)
+    for dep in deps.into_iter().flatten() {
+        ensure_readonly_rec(dep, nodes, memo)?;
+    }
+    let img =
+        match op {
+            CompOp::Source(_) => unreachable!("handled above"),
+            CompOp::ChromaKey { input, params } => {
+                apply_chroma_key(readonly_ref(*input, nodes, memo), params)
+            }
+            CompOp::ColorGrade { input, grade } => {
+                apply_color_grade(readonly_ref(*input, nodes, memo), grade)
+            }
+            CompOp::TransformOver { bg, fg, dx, dy } => readonly_ref(*bg, nodes, memo)
+                .composite_over(readonly_ref(*fg, nodes, memo), *dx, *dy)?,
+            CompOp::OcioTransform { input, spec } => {
+                apply_ocio_transform(readonly_ref(*input, nodes, memo), spec)?
+            }
+            CompOp::Lut3D {
+                input,
+                lut,
+                interpolation,
+            } => apply_lut3d(readonly_ref(*input, nodes, memo), lut, *interpolation)?,
+            CompOp::Merge { bg, fg, mode, mix } => readonly_ref(*bg, nodes, memo).merge_with(
+                readonly_ref(*fg, nodes, memo),
+                *mode,
+                *mix,
+            )?,
+            CompOp::GaussianBlur {
+                input,
+                sigma_x,
+                sigma_y,
+            } => apply_gaussian_blur(readonly_ref(*input, nodes, memo), *sigma_x, *sigma_y)?,
+            CompOp::PlanarWarp { input, homography } => {
+                apply_planar_warp(readonly_ref(*input, nodes, memo), homography)?
+            }
+            CompOp::RotoMask {
+                width,
+                height,
+                mask,
+            } => rasterize_roto_mask(*width, *height, mask)?,
+            CompOp::ApplyMask {
+                input,
+                mask,
+                mode,
+                invert,
+                mix,
+            } => apply_mask(
+                readonly_ref(*input, nodes, memo),
+                readonly_ref(*mask, nodes, memo),
+                *mode,
+                *invert,
+                *mix,
+            )?,
+        };
+    memo.insert(id, img);
+    Ok(())
 }
 
 enum PointOp {
@@ -1347,12 +1406,24 @@ fn check_cycle(
     nodes: &BTreeMap<NodeId, CompOp>,
     state: &mut BTreeMap<NodeId, u8>,
 ) -> Result<(), GraphError> {
+    check_cycle_with_override(id, nodes, None, state)
+}
+
+fn check_cycle_with_override(
+    id: NodeId,
+    nodes: &BTreeMap<NodeId, CompOp>,
+    override_op: Option<(NodeId, &CompOp)>,
+    state: &mut BTreeMap<NodeId, u8>,
+) -> Result<(), GraphError> {
     match state.get(&id).copied() {
         Some(1) => return Err(GraphError::CycleDetected),
         Some(2) => return Ok(()),
         _ => {}
     }
-    let op = nodes.get(&id).ok_or(GraphError::MissingNode(id))?;
+    let op = match override_op {
+        Some((oid, oop)) if oid == id => oop,
+        _ => nodes.get(&id).ok_or(GraphError::MissingNode(id))?,
+    };
     state.insert(id, 1);
     match op {
         CompOp::Source(_) | CompOp::RotoMask { .. } => {}
@@ -1362,15 +1433,15 @@ fn check_cycle(
         | CompOp::Lut3D { input, .. }
         | CompOp::GaussianBlur { input, .. }
         | CompOp::PlanarWarp { input, .. } => {
-            check_cycle(*input, nodes, state)?;
+            check_cycle_with_override(*input, nodes, override_op, state)?;
         }
         CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
-            check_cycle(*bg, nodes, state)?;
-            check_cycle(*fg, nodes, state)?;
+            check_cycle_with_override(*bg, nodes, override_op, state)?;
+            check_cycle_with_override(*fg, nodes, override_op, state)?;
         }
         CompOp::ApplyMask { input, mask, .. } => {
-            check_cycle(*input, nodes, state)?;
-            check_cycle(*mask, nodes, state)?;
+            check_cycle_with_override(*input, nodes, override_op, state)?;
+            check_cycle_with_override(*mask, nodes, override_op, state)?;
         }
     }
     state.insert(id, 2);

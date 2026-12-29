@@ -732,18 +732,42 @@ pub fn apply_mask(
     invert: bool,
     mix: f32,
 ) -> Result<ImageRgba, ImageError> {
-    input.validate()?;
-    mask.validate()?;
-    if input.width != mask.width || input.height != mask.height {
+    apply_mask_slices(
+        input.width,
+        input.height,
+        &input.pixels,
+        mask.width,
+        mask.height,
+        &mask.pixels,
+        mode,
+        invert,
+        mix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_mask_slices(
+    width: usize,
+    height: usize,
+    input: &[[f32; 4]],
+    mask_w: usize,
+    mask_h: usize,
+    mask: &[[f32; 4]],
+    mode: MaskMode,
+    invert: bool,
+    mix: f32,
+) -> Result<ImageRgba, ImageError> {
+    crate::image::validate_pixels(width, height, input)?;
+    crate::image::validate_pixels(mask_w, mask_h, mask)?;
+    if width != mask_w || height != mask_h {
         return Err(ImageError::InvalidDimensions);
     }
     if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
         return Err(ImageError::InvalidValue);
     }
     let pixels = input
-        .pixels
         .iter()
-        .zip(mask.pixels.iter())
+        .zip(mask.iter())
         .map(|(&src, &msk)| {
             let raw_m = msk[3].clamp(0.0, 1.0);
             let m = if invert { 1.0 - raw_m } else { raw_m };
@@ -757,8 +781,8 @@ pub fn apply_mask(
         })
         .collect();
     Ok(ImageRgba {
-        width: input.width,
-        height: input.height,
+        width,
+        height,
         pixels,
     })
 }

@@ -397,22 +397,52 @@ pub fn apply_planar_warp(
     img: &ImageRgba,
     homography: &Homography,
 ) -> Result<ImageRgba, ImageError> {
-    img.validate()?;
+    apply_planar_warp_slice(img.width, img.height, &img.pixels, homography)
+}
+
+pub(crate) fn apply_planar_warp_slice(
+    width: usize,
+    height: usize,
+    src_pixels: &[[f32; 4]],
+    homography: &Homography,
+) -> Result<ImageRgba, ImageError> {
+    crate::image::validate_pixels(width, height, src_pixels)?;
     let inv = homography.inverse().ok_or(ImageError::InvalidValue)?;
-    let mut pixels = Vec::with_capacity(img.pixels.len());
-    for y in 0..img.height {
-        for x in 0..img.width {
-            let p = if let Some([sx, sy]) = inv.transform_point(x as f64, y as f64) {
-                img.sample_bilinear(sx, sy)
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            pixels.push(p);
+    let mut pixels = vec![[0.0_f32; 4]; src_pixels.len()];
+    if src_pixels.len() >= 16_384 {
+        use threads::Pool;
+        use threads::prelude::*;
+        Pool::shared().run(|| {
+            pixels
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(y, dst_row)| {
+                    let yf = y as f64;
+                    for (x, dst) in dst_row.iter_mut().enumerate() {
+                        *dst = if let Some([sx, sy]) = inv.transform_point(x as f64, yf) {
+                            crate::image::sample_bilinear_slice(width, height, src_pixels, sx, sy)
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                    }
+                });
+        });
+    } else {
+        for y in 0..height {
+            let row = y * width;
+            let yf = y as f64;
+            for x in 0..width {
+                pixels[row + x] = if let Some([sx, sy]) = inv.transform_point(x as f64, yf) {
+                    crate::image::sample_bilinear_slice(width, height, src_pixels, sx, sy)
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                };
+            }
         }
     }
     Ok(ImageRgba {
-        width: img.width,
-        height: img.height,
+        width,
+        height,
         pixels,
     })
 }

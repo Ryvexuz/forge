@@ -1,5 +1,8 @@
 //! Chroma keyer (screen-matte extraction + linear spill suppression).
 
+use threads::Pool;
+use threads::prelude::*;
+
 use crate::image::ImageRgba;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,13 +54,35 @@ pub fn chroma_key_pixel(p: [f32; 4], params: &ChromaKeyParams) -> [f32; 4] {
 
 #[must_use]
 pub fn apply_chroma_key(img: &ImageRgba, params: &ChromaKeyParams) -> ImageRgba {
-    let mut pixels = Vec::with_capacity(img.pixels.len());
-    for &p in &img.pixels {
-        pixels.push(chroma_key_pixel(p, params));
+    apply_chroma_key_slice(img.width, img.height, &img.pixels, params)
+}
+
+pub(crate) fn apply_chroma_key_slice(
+    width: usize,
+    height: usize,
+    src_pixels: &[[f32; 4]],
+    params: &ChromaKeyParams,
+) -> ImageRgba {
+    let mut pixels = vec![[0.0_f32; 4]; src_pixels.len()];
+    if src_pixels.len() >= 16_384 {
+        Pool::shared().run(|| {
+            pixels
+                .par_chunks_mut(4096)
+                .zip(src_pixels.par_chunks(4096))
+                .for_each(|(dst, src)| {
+                    for (d, &p) in dst.iter_mut().zip(src) {
+                        *d = chroma_key_pixel(p, params);
+                    }
+                });
+        });
+    } else {
+        for (d, &p) in pixels.iter_mut().zip(src_pixels) {
+            *d = chroma_key_pixel(p, params);
+        }
     }
     ImageRgba {
-        width: img.width,
-        height: img.height,
+        width,
+        height,
         pixels,
     }
 }

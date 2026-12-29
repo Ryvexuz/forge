@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use color::ColorPipelineSpec;
@@ -24,17 +25,20 @@ use nodegraph::subgraph::{AssetSource, SubgraphError};
 use nodegraph::value::{ImageBuf, Value, ValueType};
 
 use crate::grade::{
-    ColorWheelsGrade, Lut3DInterpolation, Lut3DSource, apply_color_grade, apply_lut3d,
-    apply_ocio_transform,
+    ColorWheelsGrade, Lut3DInterpolation, Lut3DSource, apply_color_grade_slice, apply_lut3d_slice,
+    apply_ocio_transform_slice,
 };
 use crate::graph::{CompGraph, CompOp, GraphError, NodeId};
-use crate::image::{ImageError, ImageRgba, MergeMode, apply_gaussian_blur};
-use crate::keyer::{ChromaKeyParams, apply_chroma_key};
-use crate::mask::{
-    BezierVertex, MAX_CONTOUR_VERTICES, MAX_MASK_DIM, MaskMode, RotoContour, RotoMask, apply_mask,
-    validate_mask_dims,
+use crate::image::{
+    ImageError, ImageRgba, MergeMode, apply_gaussian_blur_slice, composite_over_slices,
+    merge_slices, validate_pixels,
 };
-use crate::tracker::{Homography, apply_planar_warp};
+use crate::keyer::{ChromaKeyParams, apply_chroma_key_slice};
+use crate::mask::{
+    BezierVertex, MAX_CONTOUR_VERTICES, MAX_MASK_DIM, MaskMode, RotoContour, RotoMask,
+    apply_mask_slices, validate_mask_dims,
+};
+use crate::tracker::{Homography, apply_planar_warp_slice};
 
 pub const COMP_SOURCE: &str = "comp.source";
 pub const COMP_CHROMA_KEY: &str = "comp.chroma_key";
@@ -183,8 +187,37 @@ pub fn image_rgba_to_buf(img: &ImageRgba) -> Result<ImageBuf, ImageError> {
     })
 }
 
-/// Converts a flat RGBA32F [`nodegraph::value::ImageBuf`] back into a validated [`ImageRgba`].
-pub fn image_buf_to_rgba(buf: &ImageBuf) -> Result<ImageRgba, ImageError> {
+/// Zero-copy conversion from an owned [`ImageRgba`] into a flat [`ImageBuf`], reusing the
+/// underlying `Vec` allocation without allocating a second multi-gigabyte buffer.
+fn image_rgba_into_buf(img: ImageRgba) -> Result<ImageBuf, ImageError> {
+    img.validate()?;
+    let width = u32::try_from(img.width).map_err(|_| ImageError::InvalidDimensions)?;
+    let height = u32::try_from(img.height).map_err(|_| ImageError::InvalidDimensions)?;
+    let len = img
+        .pixels
+        .len()
+        .checked_mul(4)
+        .ok_or(ImageError::InvalidDimensions)?;
+    let cap = img
+        .pixels
+        .capacity()
+        .checked_mul(4)
+        .ok_or(ImageError::InvalidDimensions)?;
+    let mut raw = ManuallyDrop::new(img.pixels);
+    let ptr = raw.as_mut_ptr().cast::<f32>();
+    // SAFETY: `[f32; 4]` and `f32` have identical alignment (4) and `size_of::<[f32; 4]>() == 4 * size_of::<f32>()`,
+    // so `Layout::array::<[f32; 4]>(raw.capacity())` equals `Layout::array::<f32>(cap)`.
+    // `raw` is wrapped in `ManuallyDrop`, transferring sole ownership of the allocation to `pixels`.
+    let pixels = unsafe { Vec::from_raw_parts(ptr, len, cap) };
+    Ok(ImageBuf {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Validates and borrows an [`ImageBuf`]'s pixels as `&[[f32; 4]]` without copying.
+fn buf_as_rgba_slice(buf: &ImageBuf) -> Result<(usize, usize, &[[f32; 4]]), ImageError> {
     let width = buf.width as usize;
     let height = buf.height as usize;
     validate_source_dims(width, height)?;
@@ -195,8 +228,47 @@ pub fn image_buf_to_rgba(buf: &ImageBuf) -> Result<ImageRgba, ImageError> {
     if buf.pixels.len() != expected {
         return Err(ImageError::BufferMismatch);
     }
-    let pixels = buf.pixels.as_chunks::<4>().0.to_vec();
-    ImageRgba::from_pixels(width, height, MAX_SOURCE_DIM, pixels)
+    let pixels = buf.pixels.as_chunks::<4>().0;
+    validate_pixels(width, height, pixels)?;
+    Ok((width, height, pixels))
+}
+
+/// Zero-copy conversion from an owned [`ImageBuf`] into a validated [`ImageRgba`] whenever the
+/// vector's capacity is a multiple of 4 (which all RGBA32F allocations satisfy).
+fn image_buf_into_rgba(buf: ImageBuf) -> Result<ImageRgba, ImageError> {
+    let (width, height, _) = buf_as_rgba_slice(&buf)?;
+    let len = buf.pixels.len();
+    let cap = buf.pixels.capacity();
+    if cap.is_multiple_of(4) {
+        let mut raw = ManuallyDrop::new(buf.pixels);
+        let ptr = raw.as_mut_ptr().cast::<[f32; 4]>();
+        // SAFETY: `f32` and `[f32; 4]` have identical alignment (4), `len % 4 == 0` (checked by
+        // `buf_as_rgba_slice`), and `cap % 4 == 0`, so `Layout::array::<f32>(cap)` equals
+        // `Layout::array::<[f32; 4]>(cap / 4)`. `raw` is `ManuallyDrop`, transferring sole ownership.
+        let pixels = unsafe { Vec::from_raw_parts(ptr, len / 4, cap / 4) };
+        Ok(ImageRgba {
+            width,
+            height,
+            pixels,
+        })
+    } else {
+        let pixels = buf.pixels.as_chunks::<4>().0.to_vec();
+        Ok(ImageRgba {
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
+/// Converts a flat RGBA32F [`nodegraph::value::ImageBuf`] back into a validated [`ImageRgba`].
+pub fn image_buf_to_rgba(buf: &ImageBuf) -> Result<ImageRgba, ImageError> {
+    let (width, height, pixels) = buf_as_rgba_slice(buf)?;
+    Ok(ImageRgba {
+        width,
+        height,
+        pixels: pixels.to_vec(),
+    })
 }
 
 /// Registers all `comp.*` [`NodeKind`]s with inline pixel sources only.
@@ -436,9 +508,9 @@ impl NodeKind for CompNodeKind {
                 self.name
             )));
         }
-        let img_in = |idx: usize| -> Result<ImageRgba, NodeError> {
+        let img_in = |idx: usize| -> Result<(usize, usize, &[[f32; 4]]), NodeError> {
             match &inputs[idx] {
-                Value::Image(buf) => image_buf_to_rgba(buf)
+                Value::Image(buf) => buf_as_rgba_slice(buf)
                     .map_err(|e| NodeError::Evaluation(format!("{}: {e}", self.name))),
                 other => Err(NodeError::Evaluation(format!(
                     "{}: expected Image input, got {:?}",
@@ -448,7 +520,7 @@ impl NodeKind for CompNodeKind {
             }
         };
         let to_out = |img: ImageRgba| -> Result<Vec<Value>, NodeError> {
-            let buf = image_rgba_to_buf(&img)
+            let buf = image_rgba_into_buf(img)
                 .map_err(|e| NodeError::Evaluation(format!("{}: {e}", self.name)))?;
             Ok(vec![Value::Image(buf)])
         };
@@ -464,71 +536,69 @@ impl NodeKind for CompNodeKind {
                 Ok(vec![Value::Image(buf)])
             }
             CompKindTag::ChromaKey => {
-                let src = img_in(0)?;
+                let (w, h, px) = img_in(0)?;
                 let p = parse_chroma_key_params(params).map_err(NodeError::Evaluation)?;
                 validate_op_eval(&CompOp::ChromaKey {
                     input: 0,
                     params: p,
                 })?;
-                to_out(apply_chroma_key(&src, &p))
+                to_out(apply_chroma_key_slice(w, h, px, &p))
             }
             CompKindTag::ColorGrade => {
-                let src = img_in(0)?;
+                let (w, h, px) = img_in(0)?;
                 let grade = parse_color_grade_params(params).map_err(NodeError::Evaluation)?;
                 validate_op_eval(&CompOp::ColorGrade { input: 0, grade })?;
-                to_out(apply_color_grade(&src, &grade))
+                to_out(apply_color_grade_slice(w, h, px, &grade))
             }
             CompKindTag::TransformOver => {
-                let bg = img_in(0)?;
-                let fg = img_in(1)?;
+                let (bw, bh, bg) = img_in(0)?;
+                let (fw, fh, fg) = img_in(1)?;
                 let dx = param_f64(params, 0, "dx")?;
                 let dy = param_f64(params, 1, "dy")?;
-                let out = bg
-                    .composite_over(&fg, dx, dy)
+                let out = composite_over_slices(bw, bh, bg, fw, fh, fg, dx, dy)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
             CompKindTag::OcioTransform => {
-                let src = img_in(0)?;
+                let (w, h, px) = img_in(0)?;
                 let spec = decode_color_pipeline_spec(param_str(params, 0, "spec")?)
                     .map_err(NodeError::Evaluation)?;
-                let out = apply_ocio_transform(&src, &spec)
+                let out = apply_ocio_transform_slice(w, h, px, &spec)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
             CompKindTag::Lut3D => {
-                let src = img_in(0)?;
+                let (w, h, px) = img_in(0)?;
                 let interp = parse_lut_interp(param_str(params, 0, "interpolation")?)
                     .map_err(NodeError::Evaluation)?;
                 let lut = decode_lut3d_source(param_str(params, 1, "lut")?)
                     .map_err(NodeError::Evaluation)?;
-                let out = apply_lut3d(&src, &lut, interp)
+                let out = apply_lut3d_slice(w, h, px, &lut, interp)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
             CompKindTag::Merge => {
-                let bg = img_in(0)?;
-                let fg = img_in(1)?;
+                let (bw, bh, bg) = img_in(0)?;
+                let (fw, fh, fg) = img_in(1)?;
                 let mode = parse_merge_mode(param_str(params, 0, "mode")?)
                     .map_err(NodeError::Evaluation)?;
                 let mix = param_f64(params, 1, "mix")? as f32;
-                let out = bg
-                    .merge_with(&fg, mode, mix)
+                let out = merge_slices(bw, bh, bg, fw, fh, fg, mode, mix)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
             CompKindTag::GaussianBlur => {
-                let src = img_in(0)?;
+                let (w, h, px) = img_in(0)?;
                 let sigma_x = param_f64(params, 0, "sigma_x")? as f32;
                 let sigma_y = param_f64(params, 1, "sigma_y")? as f32;
-                let out = apply_gaussian_blur(&src, sigma_x, sigma_y)
+                let out = apply_gaussian_blur_slice(w, h, px, sigma_x, sigma_y)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
             CompKindTag::PlanarWarp => {
-                let src = img_in(0)?;
-                let h = parse_homography_params(params, 0).map_err(NodeError::Evaluation)?;
-                let out = apply_planar_warp(&src, &h)
+                let (w, h, px) = img_in(0)?;
+                let h_mat = parse_homography_params(params, 0).map_err(NodeError::Evaluation)?;
+                let out = apply_planar_warp_slice(w, h, px, &h_mat)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
@@ -573,13 +643,13 @@ impl NodeKind for CompNodeKind {
                 Ok(vec![Value::Image(buf), Value::F64(area)])
             }
             CompKindTag::ApplyMask => {
-                let src = img_in(0)?;
-                let mask = img_in(1)?;
+                let (w, h, src) = img_in(0)?;
+                let (mw, mh, mask) = img_in(1)?;
                 let mode = parse_mask_mode(param_str(params, 0, "mode")?)
                     .map_err(NodeError::Evaluation)?;
                 let invert = param_bool(params, 1, "invert")?;
                 let mix = param_f64(params, 2, "mix")? as f32;
-                let out = apply_mask(&src, &mask, mode, invert, mix)
+                let out = apply_mask_slices(w, h, src, mw, mh, mask, mode, invert, mix)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 to_out(out)
             }
@@ -874,7 +944,7 @@ pub fn eval_document_image(
     validate_graph_pixel_budget(doc.graph(), MAX_BRIDGE_NODES)?;
     let val = doc.evaluate(NgNodeId(node), "out")?;
     match val {
-        Value::Image(buf) => image_buf_to_rgba(&buf).map_err(|e| BridgeError::CompGraph(e.into())),
+        Value::Image(buf) => image_buf_into_rgba(buf).map_err(|e| BridgeError::CompGraph(e.into())),
         other => Err(BridgeError::BadSocket {
             node,
             port: "out".into(),
@@ -1690,22 +1760,27 @@ impl<'a> BinReader<'a> {
 }
 
 fn encode_source_image(img: &ImageRgba) -> Result<(&'static str, String), BridgeError> {
-    img.validate()?;
+    if img.pixels.is_empty() {
+        return Err(ImageError::InvalidDimensions.into());
+    }
     let first = img.pixels[0];
-    let first_bits = [
-        first[0].to_bits(),
-        first[1].to_bits(),
-        first[2].to_bits(),
-        first[3].to_bits(),
-    ];
-    let uniform = img.pixels.iter().all(|p| {
-        [
-            p[0].to_bits(),
-            p[1].to_bits(),
-            p[2].to_bits(),
-            p[3].to_bits(),
-        ] == first_bits
-    });
+    let b0 = first[0].to_bits();
+    let b1 = first[1].to_bits();
+    let b2 = first[2].to_bits();
+    let b3 = first[3].to_bits();
+    let matches_first = |p: &[f32; 4]| {
+        p[0].to_bits() == b0 && p[1].to_bits() == b1 && p[2].to_bits() == b2 && p[3].to_bits() == b3
+    };
+    let uniform = if img.pixels.len() >= 65_536 {
+        threads::Pool::shared().run(|| {
+            use threads::prelude::*;
+            img.pixels
+                .par_chunks(16_384)
+                .all(|chunk| chunk.iter().all(matches_first))
+        })
+    } else {
+        img.pixels.iter().all(matches_first)
+    };
     if uniform {
         let mut w = BinWriter::new();
         for c in first {
@@ -1755,7 +1830,7 @@ fn decode_source_to_buf(
         });
     }
     let img = decode_source_image(width, height, encoding, data, sources)?;
-    image_rgba_to_buf(&img).map_err(|e| e.to_string())
+    image_rgba_into_buf(img).map_err(|e| e.to_string())
 }
 
 fn decode_source_image(
@@ -1775,8 +1850,10 @@ fn decode_source_image(
             let mut r = BinReader::new(&bytes);
             let px = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
             r.finish()?;
-            ImageRgba::from_pixels(width, height, MAX_SOURCE_DIM, vec![px; count])
-                .map_err(|e| e.to_string())
+            if !px.iter().all(|c| c.is_finite()) || !(0.0..=1.0).contains(&px[3]) {
+                return Err(ImageError::InvalidValue.to_string());
+            }
+            ImageRgba::filled(width, height, MAX_SOURCE_DIM, px).map_err(|e| e.to_string())
         }
         "rgba32f_b64u" => {
             let bytes = b64u_decode(data)?;
