@@ -1,7 +1,7 @@
 use crate::block::Block;
 use crate::processor::{DspError, Processor};
-use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Node identifier inside a `MixerGraph`.
 pub type NodeId = usize;
@@ -62,7 +62,9 @@ impl MixerGraph {
     ) -> Result<NodeId, DspError> {
         let name = name.into();
         if name.is_empty() {
-            return Err(DspError::InvalidConfig("graph node name cannot be empty".into()));
+            return Err(DspError::InvalidConfig(
+                "graph node name cannot be empty".into(),
+            ));
         }
         if self.name_to_id.contains_key(&name) {
             return Err(DspError::DuplicateNode(name));
@@ -273,12 +275,19 @@ impl GraphRunner {
     {
         for idx in 0..self.order.len() {
             let node_id = self.order[idx];
-            if !self.incoming[node_id].is_empty() {
-                self.node_blocks[node_id].clear();
+            let incoming = &self.incoming[node_id];
+            if !incoming.is_empty() {
                 let (left, right) = self.node_blocks.split_at_mut(node_id);
                 let (dst_slice, tail) = right.split_at_mut(1);
                 let dst = dst_slice[0].samples_mut();
-                for &src_id in &self.incoming[node_id] {
+                let first_src = incoming[0];
+                let first_samples = if first_src < node_id {
+                    left[first_src].samples()
+                } else {
+                    tail[first_src - node_id - 1].samples()
+                };
+                dst.copy_from_slice(first_samples);
+                for &src_id in &incoming[1..] {
                     let src = if src_id < node_id {
                         left[src_id].samples()
                     } else {
@@ -292,10 +301,13 @@ impl GraphRunner {
             run_node(node_id, &mut self.node_blocks[node_id])?;
         }
 
-        master_out.clear();
         let dst = master_out.samples_mut();
-        for &master_id in &self.master_nodes {
-            for (d, &s) in dst.iter_mut().zip(self.node_blocks[master_id].samples().iter()) {
+        dst.copy_from_slice(self.node_blocks[self.master_nodes[0]].samples());
+        for &master_id in &self.master_nodes[1..] {
+            for (d, &s) in dst
+                .iter_mut()
+                .zip(self.node_blocks[master_id].samples().iter())
+            {
                 *d += s;
             }
         }

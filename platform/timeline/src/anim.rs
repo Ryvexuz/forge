@@ -86,12 +86,25 @@ impl TrackDriver for AnimationDriver {
             .checked_sub(self.clip.start)
             .and_then(|time| time.checked_add(self.clip.source_offset))
             .map_err(|_| DriverError::InvalidRange)?;
+        let pos_f = position.0 as f64;
+        let n = self.channels.len();
+        const STACK_CAP: usize = 32;
+        if n <= STACK_CAP {
+            let mut buf = [0.0_f64; STACK_CAP];
+            for (slot, (_, curve)) in buf[..n].iter_mut().zip(&self.channels) {
+                *slot = curve
+                    .evaluate(pos_f)
+                    .map_err(|_| DriverError::EvaluationFailed)?;
+            }
+            output[..n].copy_from_slice(&buf[..n]);
+            return Ok(());
+        }
         let values = self
             .channels
             .iter()
             .map(|(_, curve)| {
                 curve
-                    .evaluate(position.0 as f64)
+                    .evaluate(pos_f)
                     .map_err(|_| DriverError::EvaluationFailed)
             })
             .collect::<Result<Vec<_>, _>>()?;

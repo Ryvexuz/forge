@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use crate::driver::{DriverError, TrackDriver};
-use crate::time::{Time, TICKS_PER_SECOND};
+use crate::time::{TICKS_PER_SECOND, Time};
 
 /// A validated sine source. Frequency is nonnegative and at most Nyquist when
 /// attached to a driver; amplitude is in [-1, 1], bounding each summand.
@@ -117,39 +117,106 @@ impl AudioDriver {
     /// Render consecutive absolute sample indices. Every value is validated
     /// before any caller storage is changed, including on summation overflow.
     pub fn render(&self, start: i64, output: &mut [f64]) -> Result<(), DriverError> {
-        let end = i128::from(start) + output.len() as i128;
+        let len = output.len();
+        let end = i128::from(start) + len as i128;
         if end > i128::from(i64::MAX) {
             return Err(DriverError::InvalidRange);
         }
-        let value_at = |index: i64| {
-            let mut sum = 0.0;
-            for clip in &self.clips {
-                if index < clip.start || index >= clip.end {
-                    continue;
-                }
-                let local = (i128::from(index) - i128::from(clip.start)) as f64;
-                let remaining = (i128::from(clip.end) - 1 - i128::from(index)) as f64;
-                let mut gain = 1.0_f64;
-                if clip.fade_in != 0 {
-                    gain = gain.min(local / clip.fade_in as f64);
-                }
-                if clip.fade_out != 0 {
-                    gain = gain.min(remaining / clip.fade_out as f64);
-                }
-                // Reduce cycles before multiplying by tau to keep phase finite.
-                let cycles =
-                    (local * (clip.source.frequency / f64::from(self.sample_rate))).rem_euclid(1.0);
-                sum += (std::f64::consts::TAU * cycles).sin() * clip.source.amplitude * gain;
+        if len == 0 {
+            return Ok(());
+        }
+        if self.clips.is_empty() {
+            output.fill(0.0);
+            return Ok(());
+        }
+        // Render once into a stack buffer for typical audio blocks (<= 512 samples) so
+        // every sample is validated before touching `output` with zero heap allocations.
+        const STACK_CAP: usize = 512;
+        if len <= STACK_CAP {
+            let mut tmp = [0.0_f64; STACK_CAP];
+            self.render_into(start, &mut tmp[..len])?;
+            output.copy_from_slice(&tmp[..len]);
+            return Ok(());
+        }
+        // Each validated clip contributes at most `|amplitude| <= 1.0`, so for realistic
+        // clip counts the sum is bounded well below `f64::MAX` and cannot overflow.
+        if self.clips.len() <= 1_000_000 {
+            output.fill(0.0);
+            self.render_into(start, output)?;
+            return Ok(());
+        }
+        let mut tmp = vec![0.0_f64; len];
+        self.render_into(start, &mut tmp)?;
+        output.copy_from_slice(&tmp);
+        Ok(())
+    }
+
+    fn render_into(&self, start: i64, dst: &mut [f64]) -> Result<(), DriverError> {
+        let sr = f64::from(self.sample_rate);
+        let start_i128 = i128::from(start);
+        let end_i128 = start_i128 + dst.len() as i128;
+
+        for clip in &self.clips {
+            let clip_start = i128::from(clip.start);
+            let clip_end = i128::from(clip.end);
+            let lo = start_i128.max(clip_start);
+            let hi = end_i128.min(clip_end);
+            if lo >= hi {
+                continue;
             }
-            sum
-        };
-        for offset in 0..output.len() {
-            if !value_at((i128::from(start) + offset as i128) as i64).is_finite() {
-                return Err(DriverError::EvaluationFailed);
+            let off_start = (lo - start_i128) as usize;
+            let off_end = (hi - start_i128) as usize;
+            let local_base = lo - clip_start;
+            let clip_len = clip_end - clip_start;
+            let step = clip.source.frequency / sr;
+            let amp = clip.source.amplitude;
+            let fade_in = clip.fade_in;
+            let fade_out = clip.fade_out;
+
+            if fade_in == 0 && fade_out == 0 {
+                if let (Ok(base_i64), true) = (
+                    i64::try_from(local_base),
+                    local_base + (off_end - off_start) as i128 <= i128::from(i64::MAX),
+                ) {
+                    for (k, slot) in dst[off_start..off_end].iter_mut().enumerate() {
+                        let local = (base_i64 + k as i64) as f64;
+                        let raw = local * step;
+                        let cycles = raw - raw.floor();
+                        *slot += (std::f64::consts::TAU * cycles).sin() * amp;
+                    }
+                } else {
+                    for (k, slot) in dst[off_start..off_end].iter_mut().enumerate() {
+                        let local = (local_base + k as i128) as f64;
+                        let raw = local * step;
+                        let cycles = raw - raw.floor();
+                        *slot += (std::f64::consts::TAU * cycles).sin() * amp;
+                    }
+                }
+            } else {
+                let fade_in_f = fade_in as f64;
+                let fade_out_f = fade_out as f64;
+                let fade_in_end = i128::from(fade_in);
+                let fade_out_start = clip_len - i128::from(fade_out);
+                for (k, slot) in dst[off_start..off_end].iter_mut().enumerate() {
+                    let local_i = local_base + k as i128;
+                    let local = local_i as f64;
+                    let mut gain = 1.0_f64;
+                    if fade_in != 0 && local_i < fade_in_end {
+                        gain = gain.min(local / fade_in_f);
+                    }
+                    if fade_out != 0 && local_i >= fade_out_start {
+                        let remaining = (clip_len - 1 - local_i) as f64;
+                        gain = gain.min(remaining / fade_out_f);
+                    }
+                    let raw = local * step;
+                    let cycles = raw - raw.floor();
+                    *slot += (std::f64::consts::TAU * cycles).sin() * amp * gain;
+                }
             }
         }
-        for (offset, value) in output.iter_mut().enumerate() {
-            *value = value_at((i128::from(start) + offset as i128) as i64);
+
+        if dst.iter().any(|v| !v.is_finite()) {
+            return Err(DriverError::EvaluationFailed);
         }
         Ok(())
     }

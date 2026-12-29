@@ -78,10 +78,28 @@ impl std::error::Error for DiffError {}
 /// insertions. Floating-point values are compared by `f64::to_bits`, so NaN
 /// matches the same NaN bit pattern and `-0.0` differs from `+0.0`.
 pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, DiffError> {
+    enum Frame<'a> {
+        Visit(&'a Value, &'a Value, usize),
+        Enter(usize, &'a Value, &'a Value, usize),
+        PopPath,
+    }
     let mut edits = Vec::new();
-    let mut stack = vec![(old, new, Vec::new(), 0usize)];
+    let mut path = Vec::new();
+    let mut stack = vec![Frame::Visit(old, new, 0)];
 
-    while let Some((old_val, new_val, path, depth)) = stack.pop() {
+    while let Some(frame) = stack.pop() {
+        let (old_val, new_val, depth) = match frame {
+            Frame::PopPath => {
+                path.pop();
+                continue;
+            }
+            Frame::Enter(idx, o, n, d) => {
+                path.push(idx);
+                stack.push(Frame::PopPath);
+                (o, n, d)
+            }
+            Frame::Visit(o, n, d) => (o, n, d),
+        };
         if depth > max_depth {
             return Err(DiffError::DepthExceeded(max_depth));
         }
@@ -90,7 +108,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::Bool(a), Value::Bool(b)) => {
                 if a != b {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -99,7 +117,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::I64(a), Value::I64(b)) => {
                 if a != b {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -108,7 +126,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::U64(a), Value::U64(b)) => {
                 if a != b {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -117,7 +135,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::F64(a), Value::F64(b)) => {
                 if a.to_bits() != b.to_bits() {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -126,7 +144,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::Text(a), Value::Text(b)) => {
                 if a != b {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -135,7 +153,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::Enum(a), Value::Enum(b)) => {
                 if a != b {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -144,18 +162,16 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             (Value::Struct(a), Value::Struct(b)) => {
                 if a.len() != b.len() {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
                 } else {
+                    let next_depth = depth
+                        .checked_add(1)
+                        .ok_or(DiffError::DepthExceeded(max_depth))?;
                     for i in (0..a.len()).rev() {
-                        let next_depth = depth
-                            .checked_add(1)
-                            .ok_or(DiffError::DepthExceeded(max_depth))?;
-                        let mut child_path = path.clone();
-                        child_path.push(i);
-                        stack.push((&a[i], &b[i], child_path, next_depth));
+                        stack.push(Frame::Enter(i, &a[i], &b[i], next_depth));
                     }
                 }
             }
@@ -215,7 +231,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
                         .ok_or(DiffError::DepthExceeded(max_depth))?;
                     if !values_equal_bounded(lv, rv, next_depth, max_depth)? {
                         edits.push(Edit::Replace {
-                            path,
+                            path: path.clone(),
                             old: old_val.clone(),
                             new: new_val.clone(),
                         });
@@ -223,7 +239,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
                 }
                 _ => {
                     edits.push(Edit::Replace {
-                        path,
+                        path: path.clone(),
                         old: old_val.clone(),
                         new: new_val.clone(),
                     });
@@ -231,7 +247,7 @@ pub fn diff(old: &Value, new: &Value, max_depth: usize) -> Result<Vec<Edit>, Dif
             },
             _ => {
                 edits.push(Edit::Replace {
-                    path,
+                    path: path.clone(),
                     old: old_val.clone(),
                     new: new_val.clone(),
                 });

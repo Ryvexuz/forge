@@ -66,17 +66,71 @@ impl<T: Copy + Default> SpscRingInner<T> {
             self.overflows.fetch_add(1, Ordering::Relaxed);
             self.error_latched.store(true, Ordering::Release);
         }
-        let mut idx = t;
-        for &item in &items[..n] {
-            // SAFETY: Sole producer writes only unconsumed slots `[tail .. head - 1)` before `tail` Release.
-            unsafe { *self.slots[idx].get() = item };
-            idx += 1;
-            if idx == self.mask_len {
-                idx = 0;
+        if n == 0 {
+            return 0;
+        }
+        let first = n.min(self.mask_len - t);
+        let second = n - first;
+        // SAFETY: Sole producer writes only unconsumed slots `[tail .. head - 1)` before `tail` Release.
+        // `UnsafeCell<T>` is `#[repr(transparent)]`, so contiguous `[UnsafeCell<T>]` has identical
+        // layout to `[T]` and `items` does not alias `self.slots`.
+        unsafe {
+            let base = self.slots.as_ptr().cast::<T>().cast_mut();
+            std::ptr::copy_nonoverlapping(items.as_ptr(), base.add(t), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(items.as_ptr().add(first), base, second);
             }
         }
-        self.tail.store(idx, Ordering::Release);
+        let next_t = if second > 0 {
+            second
+        } else {
+            let end = t + first;
+            if end == self.mask_len { 0 } else { end }
+        };
+        self.tail.store(next_t, Ordering::Release);
         n
+    }
+
+    /// # Safety
+    /// Caller must be the sole concurrent producer (`tail` writer).
+    unsafe fn try_push_slice_unchecked(&self, items: &[T]) -> bool {
+        let h = self.head.load(Ordering::Acquire);
+        let t = self.tail.load(Ordering::Relaxed);
+        let used = if t >= h {
+            t - h
+        } else {
+            self.mask_len - (h - t)
+        };
+        let free = (self.mask_len - 1) - used;
+        let n = items.len();
+        if n > free {
+            self.overflows.fetch_add(1, Ordering::Relaxed);
+            self.error_latched.store(true, Ordering::Release);
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        let first = n.min(self.mask_len - t);
+        let second = n - first;
+        // SAFETY: Sole producer writes only unconsumed slots `[tail .. head - 1)` before `tail` Release.
+        // `UnsafeCell<T>` is `#[repr(transparent)]`, so contiguous `[UnsafeCell<T>]` has identical
+        // layout to `[T]` and `items` does not alias `self.slots`.
+        unsafe {
+            let base = self.slots.as_ptr().cast::<T>().cast_mut();
+            std::ptr::copy_nonoverlapping(items.as_ptr(), base.add(t), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(items.as_ptr().add(first), base, second);
+            }
+        }
+        let next_t = if second > 0 {
+            second
+        } else {
+            let end = t + first;
+            if end == self.mask_len { 0 } else { end }
+        };
+        self.tail.store(next_t, Ordering::Release);
+        true
     }
 
     /// # Safety
@@ -94,16 +148,28 @@ impl<T: Copy + Default> SpscRingInner<T> {
             self.underflows.fetch_add(1, Ordering::Relaxed);
             self.error_latched.store(true, Ordering::Release);
         }
-        let mut idx = h;
-        for out in &mut dst[..n] {
-            // SAFETY: Sole consumer reads only committed slots published via Release on `tail`.
-            *out = unsafe { *self.slots[idx].get() };
-            idx += 1;
-            if idx == self.mask_len {
-                idx = 0;
+        if n == 0 {
+            return 0;
+        }
+        let first = n.min(self.mask_len - h);
+        let second = n - first;
+        // SAFETY: Sole consumer reads only committed slots published via Release on `tail`.
+        // `UnsafeCell<T>` is `#[repr(transparent)]`, so contiguous `[UnsafeCell<T>]` has identical
+        // layout to `[T]` and `dst` does not alias `self.slots`.
+        unsafe {
+            let base = self.slots.as_ptr().cast::<T>();
+            std::ptr::copy_nonoverlapping(base.add(h), dst.as_mut_ptr(), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), second);
             }
         }
-        self.head.store(idx, Ordering::Release);
+        let next_h = if second > 0 {
+            second
+        } else {
+            let end = h + first;
+            if end == self.mask_len { 0 } else { end }
+        };
+        self.head.store(next_h, Ordering::Release);
         n
     }
 }
@@ -256,13 +322,8 @@ impl<T: Copy + Default> SpscProducer<T> {
 
     /// Publish a whole block or nothing, so overflow cannot split a frame.
     pub fn try_push_slice(&mut self, items: &[T]) -> bool {
-        // The sole consumer can only increase free space after this check.
-        if items.len() > self.capacity() - self.len() {
-            self.inner.overflows.fetch_add(1, Ordering::Relaxed);
-            self.latch_error();
-            return false;
-        }
-        self.push_slice(items) == items.len()
+        // SAFETY: Sole `SpscProducer` taking `&mut self` guarantees exclusive `tail` ownership.
+        unsafe { self.inner.try_push_slice_unchecked(items) }
     }
 
     /// Enqueues up to `items.len()` elements without blocking or allocating; returns pushed count.
