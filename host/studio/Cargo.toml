@@ -42,6 +42,7 @@ features = [
 ]
 
 [dev-dependencies]
+viewport-tools = { path = "../../platform/viewport-tools" }
 window-input = { path = "../../platform/window-input" }
 
 [lints]

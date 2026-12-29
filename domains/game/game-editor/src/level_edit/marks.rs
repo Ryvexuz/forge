@@ -125,12 +125,14 @@ impl LevelEditor {
             let id = one.id;
             let selected = chosen.contains(&id);
             // Most of them have nothing to show, and this is about all objects.
+            let model = one.has.any(Has::MODEL);
             let collides = options.all_colliders && one.has.any(Has::COLLIDER);
-            if one.has.any(Has::MODEL) && !selected && !collides {
+            if model && !selected && !collides {
                 continue;
             }
-            let bounds = shapes.bounds(self, id);
-            let collider = self.collider(id);
+            let bounds = model.then(|| shapes.bounds(self, id)).flatten();
+            let collider = (one.has.any(Has::COLLIDER)).then(|| self.collider(id));
+            let collider = collider.flatten();
             let shown = collider.filter(|_| selected || options.all_colliders);
             if bounds.is_some() && !selected && shown.is_none() {
                 continue;
@@ -139,7 +141,7 @@ impl LevelEditor {
             if bounds.is_none() {
                 marks.icons.push(IconMark {
                     id,
-                    icon: self.icon(id),
+                    icon: one.icon.unwrap_or_else(|| self.icon(id)),
                     at: at.translation,
                     selected,
                 });

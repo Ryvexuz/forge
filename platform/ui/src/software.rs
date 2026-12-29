@@ -1,4 +1,4 @@
-//! A plain software renderer for **tests and pictures only**.
+//! A plain software renderer for **tests and small pictures only**.
 //!
 //! It draws the same triangles a graphics card would, with the same rules
 //! (top-left fill rule, blending of premultiplied sRGB values, linear texture
@@ -14,7 +14,7 @@ use egui::{Color32, Rect, TextureId};
 
 use crate::output::{FrameData, Output};
 
-/// An opaque picture.
+/// A picture. It is as opaque as what it was drawn on.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Image {
     pub width: usize,
@@ -306,7 +306,7 @@ fn draw_triangle(
                 let value = color[i] + f32::from(below[i]) / 255.0 * (1.0 - color[3]);
                 (value * 255.0).round().clamp(0.0, 255.0) as u8
             };
-            *pixel = Color32::from_rgb(blend(0), blend(1), blend(2));
+            *pixel = Color32::from_rgba_premultiplied(blend(0), blend(1), blend(2), blend(3));
         }
     }
 }

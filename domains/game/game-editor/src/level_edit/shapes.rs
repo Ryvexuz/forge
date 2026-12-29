@@ -7,6 +7,7 @@ use animation_core::figure::limbs::{LimbShape, Placed};
 use foundation::aabb::DAabb3;
 use foundation::bvh::DBvh;
 use foundation::intersect::{DRay, DTriangle, dray_aabb};
+use foundation::mat::DMat4;
 use foundation::vec::{DVec3, Vec3};
 
 use super::{Has, LevelEditor, Shapes, State};
@@ -91,10 +92,25 @@ pub(crate) struct Reach {
 impl Reach {
     /// Goes through the whole level if anything in it is another way now.
     pub(crate) fn update(&mut self, editor: &LevelEditor, shapes: &ModelShapes) {
-        if self.of.replace(editor.state()) == Some(editor.state()) {
+        let before = self.of.replace(editor.state());
+        if before == Some(editor.state()) {
             return;
         }
         let roll = editor.roll();
+        if let Some(moved) = before.and_then(|before| editor.moved_since(before)) {
+            let places: BTreeMap<u64, DMat4> = (roll.all().iter())
+                .filter(|one| moved.contains(&one.id))
+                .map(|one| (one.id, one.world_matrix()))
+                .collect();
+            for (id, reach) in &mut self.boxes {
+                if let Some(place) = places.get(id)
+                    && let Some(bounds) = shapes.bounds(editor, *id)
+                {
+                    *reach = bounds.transform(*place);
+                }
+            }
+            return;
+        }
         let boxes = roll.with(Has::MODEL).filter_map(|one| {
             let bounds = shapes.bounds(editor, one.id)?;
             Some((one.id, bounds.transform(one.world_matrix())))

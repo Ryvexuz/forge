@@ -15,10 +15,13 @@ use reflect::command::Loose;
 use studio_ui::controls::drag::{self, Carried};
 use studio_ui::controls::menu::context_menu;
 use studio_ui::controls::property::AssetDrag;
+use studio_ui::egui::epaint::RectShape;
 use studio_ui::egui::{Event, MouseWheelUnit, Painter, Shape as Drawn};
+use studio_ui::lines;
+use studio_ui::stamps::Stamps;
 use studio_ui::{
-    Align2, Color32, CommandSet, Id, Key, Modifiers, Palette, PointerButton, Pos2, Rect, Sense,
-    Stroke, TextureId, Ui, accesskit, pos2, theme, vec2,
+    Align2, Color32, CommandSet, Icon, Id, Key, Modifiers, Palette, PointerButton, Pos2, Rect,
+    Sense, Stroke, TextureId, Ui, accesskit, pos2, theme, vec2,
 };
 use viewport_tools::{Axis, Handle, View};
 
@@ -34,6 +37,8 @@ const SPEEDS: [f64; 2] = [0.1, 1000.0];
 const HURRY: f64 = 4.0;
 /// Points of smooth scrolling that make one wheel step.
 const WHEEL: f64 = 50.0;
+/// The width and height of an icon with its back.
+const SIGN: f32 = 24.0;
 /// A slow frame should not throw the camera across the level.
 const LONGEST: f64 = 0.1;
 
@@ -48,6 +53,8 @@ pub struct ViewPanel {
     pub cuts: breaking::Overlay,
     /// The icons and lines of the level, and what they are of.
     marked: Option<(Marked, Marks)>,
+    /// The icons with their backs.
+    signs: Stamps<(Icon, Color32, Color32)>,
     /// Flying, in metres a second.
     speed: f64,
     /// When the wheel last changed the speed, to show it for a moment.
@@ -71,6 +78,7 @@ impl Default for ViewPanel {
             navigation: Overlay::default(),
             cuts: breaking::Overlay::default(),
             marked: None,
+            signs: Stamps::new(SIGN),
             speed: SPEED,
             speed_changed: f64::NEG_INFINITY,
             held: None,
@@ -395,35 +403,43 @@ impl ViewPanel {
         }
         let none = Marks::default();
         let marks = self.marked.as_ref().map_or(&none, |(_, marks)| marks);
-        for mark in &marks.lines {
-            let color = match mark.role {
-                Role::Selection => p.warning,
-                Role::Solid => p.success,
-                Role::Trigger => p.axis[3],
-                Role::Light => p.warning.gamma_multiply(0.7),
-                Role::Sound => p.accent,
-                Role::Camera | Role::Facing => p.text,
-                Role::Navigation => p.warning,
-                Role::Moving | Role::Path => p.accent,
-            };
-            pen.lines(&mark.lines, Stroke::new(1.0, color));
-        }
-        for mark in &marks.icons {
-            let Some(at) = view.project(mark.at) else {
-                continue;
-            };
-            let place = Rect::from_center_size(outside(rect, at), vec2(24.0, 24.0));
-            if !rect.intersects(place) {
-                continue;
+        let color = |role| match role {
+            Role::Selection => p.warning,
+            Role::Solid => p.success,
+            Role::Trigger => p.axis[3],
+            Role::Light => p.warning.gamma_multiply(0.7),
+            Role::Sound => p.accent,
+            Role::Camera | Role::Facing => p.text,
+            Role::Navigation => p.warning,
+            Role::Moving | Role::Path => p.accent,
+        };
+        let view = &pen.view;
+        // With a whole level chosen these are more than a hundred thousand.
+        lines::paint(painter, &marks.lines, |mark, line| {
+            let stroke = Stroke::new(1.0, color(mark.role));
+            for ends in &mark.lines {
+                if let Some(ends) = ends_in(rect, view, ends) {
+                    line(ends, stroke);
+                }
             }
-            let (back, ink) = if mark.selected {
-                (p.selection, p.on_selection)
-            } else {
-                (p.bar.gamma_multiply(0.75), p.text)
-            };
-            painter.rect_filled(place, theme::RADIUS, back);
-            outline::icon(mark.icon).paint(painter, place.shrink(4.0), ink);
-        }
+        });
+        let signs: Vec<_> = (marks.icons.iter())
+            .filter_map(|mark| {
+                let at = outside(rect, view.project(mark.at)?);
+                let place = Rect::from_center_size(at, vec2(SIGN, SIGN));
+                let (back, ink) = if mark.selected {
+                    (p.selection, p.on_selection)
+                } else {
+                    (p.bar.gamma_multiply(0.75), p.text)
+                };
+                let sign = (outline::icon(mark.icon), back, ink);
+                rect.intersects(place).then_some((sign, at))
+            })
+            .collect();
+        (self.signs).paint(painter, &signs, |(icon, back, ink), scale, place, add| {
+            add(RectShape::filled(place, theme::RADIUS, back).into());
+            icon.shapes(scale, place.shrink(4.0), ink, add);
+        });
         if let Some((_, ring)) = viewport.brush_ring(&session.editor) {
             let ends = ring.iter().zip(ring.iter().cycle().skip(1));
             let lines: Vec<_> = ends.map(|(&a, &b)| [a, b]).collect();
@@ -513,6 +529,12 @@ fn outside(rect: Rect, at: [f64; 2]) -> Pos2 {
     rect.min + vec2(at[0] as f32, at[1] as f32)
 }
 
+/// Where a line of the level is in the view, if it can be seen there.
+fn ends_in(rect: Rect, view: &View, &[a, b]: &[DVec3; 2]) -> Option<[Pos2; 2]> {
+    let ends = view.project_line(a, b)?.map(|at| outside(rect, at));
+    (rect.intersects(Rect::from_two_pos(ends[0], ends[1]))).then_some(ends)
+}
+
 /// Draws lines of the level into the view.
 struct Pen<'a> {
     painter: &'a Painter,
@@ -559,12 +581,9 @@ impl Pen<'_> {
     }
 
     fn lines(&self, lines: &[[DVec3; 2]], stroke: Stroke) {
-        for &[a, b] in lines {
-            if let Some(ends) = self.view.project_line(a, b) {
-                let ends = ends.map(|at| outside(self.rect, at));
-                if self.rect.intersects(Rect::from_two_pos(ends[0], ends[1])) {
-                    self.painter.line_segment(ends, stroke);
-                }
+        for line in lines {
+            if let Some(ends) = ends_in(self.rect, &self.view, line) {
+                self.painter.line_segment(ends, stroke);
             }
         }
     }

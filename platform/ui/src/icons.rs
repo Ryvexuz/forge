@@ -4,7 +4,7 @@
 //! they stay sharp at every screen scale, take any colour, and can never turn
 //! into an empty box because a font lacks a character.
 
-use egui::epaint::{PathShape, PathStroke};
+use egui::epaint::{CircleShape, PathShape, PathStroke, RectShape};
 use egui::{
     Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
@@ -41,7 +41,7 @@ icons! {
 
 /// Maps the 16 by 16 grid onto the screen.
 struct Pen<'a> {
-    painter: &'a Painter,
+    add: &'a mut dyn FnMut(Shape),
     origin: Pos2,
     unit: f32,
     pixel: f32,
@@ -53,10 +53,15 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    fn add(&mut self, shape: impl Into<Shape>) {
+        (self.add)(shape.into());
+    }
+
     /// Straight lines land on whole pixels.
     fn at(&self, x: f32, y: f32) -> Pos2 {
+        // Many are right between two pixels. A little more has them go the same way everywhere.
         let snap = |origin: f32, v: f32| {
-            ((origin + v * self.unit) / self.pixel).round() * self.pixel + self.offset
+            ((origin + v * self.unit) / self.pixel + 1e-3).round() * self.pixel + self.offset
         };
         pos2(snap(self.origin.x, x), snap(self.origin.y, y))
     }
@@ -70,20 +75,19 @@ impl Pen<'_> {
         Stroke::new(self.width, self.color)
     }
 
-    fn line(&self, points: &[(f32, f32)]) {
+    fn line(&mut self, points: &[(f32, f32)]) {
         let points = points.iter().map(|&(x, y)| self.at(x, y)).collect();
-        self.painter.add(PathShape::line(points, self.stroke()));
+        self.add(PathShape::line(points, self.stroke()));
     }
 
-    fn closed(&self, points: &[(f32, f32)]) {
+    fn closed(&mut self, points: &[(f32, f32)]) {
         let points = points.iter().map(|&(x, y)| self.at(x, y)).collect();
-        self.painter
-            .add(PathShape::closed_line(points, self.stroke()));
+        self.add(PathShape::closed_line(points, self.stroke()));
     }
 
-    fn filled(&self, points: &[(f32, f32)]) {
+    fn filled(&mut self, points: &[(f32, f32)]) {
         let points = points.iter().map(|&(x, y)| self.at(x, y)).collect();
-        self.painter.add(Shape::Path(PathShape {
+        self.add(Shape::Path(PathShape {
             points,
             closed: true,
             fill: self.color,
@@ -91,41 +95,46 @@ impl Pen<'_> {
         }));
     }
 
-    fn rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
         let rect = Rect::from_min_max(self.at(x, y), self.at(x + w, y + h));
-        self.painter
-            .rect_stroke(rect, radius * self.unit, self.stroke(), StrokeKind::Middle);
+        let (radius, stroke) = (radius * self.unit, self.stroke());
+        self.add(RectShape::stroke(rect, radius, stroke, StrokeKind::Middle));
     }
 
-    fn rect_filled(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    fn rect_filled(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
         let half = Vec2::splat(self.offset);
         let rect = Rect::from_min_max(self.at(x, y) - half, self.at(x + w, y + h) - half);
-        self.painter
-            .rect_filled(rect, radius * self.unit, self.color);
+        self.add(RectShape::filled(rect, radius * self.unit, self.color));
     }
 
-    fn circle(&self, x: f32, y: f32, r: f32) {
-        self.painter
-            .circle_stroke(self.at(x, y), r * self.unit, self.stroke());
+    fn circle(&mut self, x: f32, y: f32, r: f32) {
+        self.add(CircleShape::stroke(
+            self.at(x, y),
+            r * self.unit,
+            self.stroke(),
+        ));
     }
 
-    fn dot(&self, x: f32, y: f32, r: f32) {
-        self.painter
-            .circle_filled(self.at(x, y), r * self.unit, self.color);
+    fn dot(&mut self, x: f32, y: f32, r: f32) {
+        self.add(CircleShape::filled(
+            self.at(x, y),
+            r * self.unit,
+            self.color,
+        ));
     }
 
     /// Part of a circle, in degrees clockwise from the right.
-    fn arc(&self, x: f32, y: f32, r: f32, from: f32, to: f32) {
+    fn arc(&mut self, x: f32, y: f32, r: f32, from: f32, to: f32) {
         let points = (0..=24)
             .map(|i| {
                 let a = (from + (to - from) * i as f32 / 24.0).to_radians();
                 self.exact(x + r * a.cos(), y + r * a.sin())
             })
             .collect();
-        self.painter.add(PathShape::line(points, self.stroke()));
+        self.add(PathShape::line(points, self.stroke()));
     }
 
-    fn curve(&self, points: [(f32, f32); 4]) {
+    fn curve(&mut self, points: [(f32, f32); 4]) {
         let points = (0..=24)
             .map(|i| {
                 let t = i as f32 / 24.0;
@@ -137,16 +146,25 @@ impl Pen<'_> {
                 self.exact(sum(|p| p.0), sum(|p| p.1))
             })
             .collect();
-        self.painter.add(PathShape::line(points, self.stroke()));
+        self.add(PathShape::line(points, self.stroke()));
     }
 }
 
 impl Icon {
     /// Draws the icon centred in `rect`, at the size of its shorter side.
     pub fn paint(self, painter: &Painter, rect: Rect, color: Color32) {
-        let scale = painter.pixels_per_point();
+        let mut add = |shape| {
+            painter.add(shape);
+        };
+        self.shapes(painter.pixels_per_point(), rect, color, &mut add);
+    }
+
+    /// The shapes that [`Self::paint`] paints, for a window with `scale` pixels per point.
+    pub fn shapes(self, scale: f32, rect: Rect, color: Color32, add: &mut dyn FnMut(Shape)) {
         let pixel = 1.0 / scale;
-        let side = rect.width().min(rect.height());
+        // Without the last bits, which depend on where the rectangle is. They would decide how wide
+        // the lines of an icon are.
+        let side = (rect.width().min(rect.height()) * 64.0).round() / 64.0;
         let min = rect.center() - Vec2::splat(side / 2.0);
         let origin = pos2(
             (min.x * scale).round() * pixel,
@@ -154,8 +172,8 @@ impl Icon {
         );
         let unit = side / 16.0;
         let pixels = (1.25 * unit * scale).round().max(1.0);
-        let pen = Pen {
-            painter,
+        let mut pen = Pen {
+            add,
             origin,
             unit,
             pixel,
@@ -167,10 +185,10 @@ impl Icon {
             },
             color,
         };
-        self.draw(&pen);
+        self.draw(&mut pen);
     }
 
-    fn draw(self, p: &Pen<'_>) {
+    fn draw(self, p: &mut Pen<'_>) {
         match self {
             Self::ChevronRight => p.line(&[(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)]),
             Self::ChevronDown => p.line(&[(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)]),
@@ -272,14 +290,15 @@ impl Icon {
             Self::Light => {
                 p.circle(8.0, 8.0, 2.6);
                 for i in 0..8 {
+                    // Without the last bits of a sine, which are not the same at every place.
+                    let part = |of: f32| (of * 1e4).round() / 1e4;
                     let (s, c) = (i as f32 * 45.0).to_radians().sin_cos();
-                    p.painter.line_segment(
-                        [
-                            p.exact(8.0 + 4.6 * c, 8.0 + 4.6 * s),
-                            p.exact(8.0 + 6.4 * c, 8.0 + 6.4 * s),
-                        ],
-                        p.stroke(),
-                    );
+                    let (s, c) = (part(s), part(c));
+                    let ends = [
+                        p.exact(8.0 + 4.6 * c, 8.0 + 4.6 * s),
+                        p.exact(8.0 + 6.4 * c, 8.0 + 6.4 * s),
+                    ];
+                    p.add(Shape::line_segment(ends, p.stroke()));
                 }
             }
             Self::Camera => {
@@ -500,7 +519,7 @@ impl Icon {
         }
     }
 
-    fn eye(p: &Pen<'_>) {
+    fn eye(p: &mut Pen<'_>) {
         p.curve([(1.5, 8.0), (5.0, 3.0), (11.0, 3.0), (14.5, 8.0)]);
         p.curve([(1.5, 8.0), (5.0, 13.0), (11.0, 13.0), (14.5, 8.0)]);
     }

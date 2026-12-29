@@ -242,6 +242,9 @@ pub struct LevelScreen {
     changes: u64,
     /// Whether the mouse was changing the level in the last frame.
     live: bool,
+    /// The same for the mouse that drags objects, and how many frames it did.
+    dragged: bool,
+    drags: u64,
     /// Whether what runs now was asked for by somebody outside of this window.
     guest: bool,
     told_ground: guests::Told,
@@ -506,6 +509,8 @@ impl LevelScreen {
             sound: true,
             changes: 0,
             live: false,
+            dragged: false,
+            drags: 0,
         }
     }
 
@@ -891,9 +896,13 @@ impl LevelScreen {
             self.toasts.push(ToastKind::Error, line);
             self.dock.open(MESSAGES);
         }
-        let live = self.session.editor.dragging() || self.session.editor.stroking();
+        let live = self.session.editor.stroking();
         if std::mem::replace(&mut self.live, live) || live {
             self.changes += 1;
+        }
+        let dragged = self.session.editor.dragging();
+        if std::mem::replace(&mut self.dragged, dragged) || dragged {
+            self.drags += 1;
         }
         for problem in problems {
             self.complain(&problem);
@@ -912,7 +921,7 @@ impl LevelScreen {
         if let Some(seen) = seen {
             // Nobody sees them while a game runs or the view is behind others.
             if self.playing.is_none() {
-                let changes = self.changes;
+                let changes = self.changes + self.drags;
                 (self.burning).update(&ctx, &self.session, &self.beside, changes);
                 self.hanging.update(&ctx, &self.session, &self.beside);
                 let decals = self.hanging.take_problems();

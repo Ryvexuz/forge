@@ -4464,6 +4464,7 @@ dependencies = [
  "rfd",
  "studio-ui",
  "threads",
+ "viewport-tools",
  "window-input",
  "windows-sys 0.61.2",
 ]

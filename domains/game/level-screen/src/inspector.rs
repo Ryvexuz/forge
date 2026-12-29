@@ -702,13 +702,14 @@ fn place(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, turns: &mut HashMap<u64, 
 fn on_joint(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     let ids = work.ids;
     let editor = &work.session.editor;
-    let mut above = ids.iter().map(|&id| editor.joints_above(id));
+    let mut above = editor.joints_above_each(ids);
     let Some(mut names) = above.next() else {
         return;
     };
     if !above.all(|other| other == names) {
         return;
     }
+    drop(above);
     // One that the model does not have any more shows, too.
     for name in ids.iter().filter_map(|&id| editor.parent_joint(id)) {
         if !names.contains(&name) {

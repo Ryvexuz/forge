@@ -810,6 +810,16 @@ fn a_sword_hangs_in_the_hand_of_a_figure() {
         assert!(editor.undo());
     }
     assert_eq!(editor.level(), &first);
+
+    // Below something without joints they are those of the first figure other than the object.
+    let hall = editor
+        .add(Entity::new("Hall", Components::default()))
+        .unwrap();
+    editor.select([3, sword]);
+    editor.reparent_selected(None).unwrap();
+    editor.reparent_selected(Some(hall)).unwrap();
+    let each: Vec<_> = editor.joints_above_each(&[3, sword, hall]).collect();
+    assert_eq!(each.iter().map(Vec::len).collect::<Vec<_>>(), [0, 7, 0]);
 }
 
 #[test]

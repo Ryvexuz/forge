@@ -8,7 +8,7 @@ use foundation::mat::DMat4;
 use foundation::transform::{DTransform, Transform};
 use live_link::level_document::{ComponentKind, Components, Content, Override};
 
-use super::{LevelEditor, State, narrow, place, wide};
+use super::{Icon, LevelEditor, State, narrow, place, wide};
 
 /// What objects have. Put several together with `|`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,8 @@ impl Has {
     pub const WATER: Self = Self(1 << 5);
     pub const PATH: Self = Self(1 << 6);
     pub const FINISH: Self = Self(1 << 7);
+    /// A model with joints, or one in a pose.
+    pub(super) const JOINTS: Self = Self(1 << 8);
 
     /// Whether there is anything that both have.
     pub const fn any(self, of: Self) -> bool {
@@ -67,6 +69,10 @@ pub struct Listed {
     pub id: u64,
     pub has: Has,
     pub parent: Option<u64>,
+    /// Whether it follows more than what is above it, such as a joint of a figure.
+    pub(super) hangs: bool,
+    /// What it shows as if it has no model.
+    pub(super) icon: Option<Icon>,
     pub(super) world: DTransform,
 }
 
@@ -109,13 +115,24 @@ impl LevelEditor {
     pub fn roll(&self) -> Arc<Roll> {
         let of = self.state();
         let mut known = self.rolled.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*known {
-            Some(known) if known.of == of => known.clone(),
-            _ => {
-                let all = self.list();
-                known.insert(Arc::new(Roll { of, all })).clone()
+        if let Some(known) = &mut *known {
+            if known.of == of {
+                return known.clone();
+            }
+            // While something is dragged, most of thousands stay where they are.
+            if let Some(roll) = Arc::get_mut(known)
+                && let Some(moved) = self.moved_among(roll.of, &roll.all)
+                && moved.len() < roll.all.len() / 4
+            {
+                for one in roll.all.iter_mut().filter(|one| moved.contains(&one.id)) {
+                    one.world = self.world(one.id);
+                }
+                roll.of = of;
+                return known.clone();
             }
         }
+        let all = self.list();
+        known.insert(Arc::new(Roll { of, all })).clone()
     }
 
     fn list(&self) -> Vec<Listed> {
@@ -123,6 +140,15 @@ impl LevelEditor {
         let mut all = Vec::with_capacity(self.level.entities.len());
         // Many have the same one above them.
         let mut above: Option<(u64, DTransform)> = None;
+        let with_joints = |id, has: Has| {
+            let figure = has.any(Has::MODEL).then(|| self.joints(id)).flatten();
+            match figure.is_some_and(|joints| !joints.is_empty()) {
+                true => has | Has::JOINTS,
+                false => has,
+            }
+        };
+        let tied = |id| self.acted(id).is_some_and(|acted| acted.tie.is_some());
+        let icon = |id, has: Has| (!has.any(Has::MODEL)).then(|| self.icon(id));
         for &id in entities {
             let Some(entity) = self.entity(id) else {
                 continue;
@@ -134,8 +160,9 @@ impl LevelEditor {
                 ),
                 Content::Instance(_) => (self.has(id), self.parent_joint(id).is_some()),
             };
-            let tied = self.acted(id).is_some_and(|acted| acted.tie.is_some());
-            let world = if hangs || tied {
+            let hangs = hangs || tied(id);
+            let has = with_joints(id, has);
+            let world = if hangs {
                 self.world(id)
             } else {
                 let space = match (entity.parent, above) {
@@ -154,14 +181,21 @@ impl LevelEditor {
                 id,
                 has,
                 parent: entity.parent,
+                hangs,
+                icon: icon(id, has),
                 world,
             });
             if matches!(entity.content, Content::Instance(_)) {
-                all.extend(self.with_parts(id).skip(1).map(|id| Listed {
-                    id,
-                    has: self.has(id),
-                    parent: self.parent(id),
-                    world: self.world(id),
+                all.extend(self.with_parts(id).skip(1).map(|id| {
+                    let has = with_joints(id, self.has(id));
+                    Listed {
+                        id,
+                        has,
+                        parent: self.parent(id),
+                        hangs: tied(id) || self.parent_joint(id).is_some(),
+                        icon: icon(id, has),
+                        world: self.world(id),
+                    }
                 }));
             }
         }
