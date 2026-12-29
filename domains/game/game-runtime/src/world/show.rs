@@ -125,6 +125,13 @@ struct Kept {
 /// What one of them wears: on which material, what, and with which values.
 type Worn = (Option<u32>, GraphId, Vec<GraphValue>);
 
+#[derive(Clone, Copy)]
+struct Stood {
+    entity: EntityId,
+    place: Rows,
+    images: u8,
+}
+
 /// What the renderer has of a level, and room for what changes in every frame.
 #[derive(Default)]
 pub struct Show {
@@ -140,8 +147,9 @@ pub struct Show {
     lens: Option<Lens>,
     /// Whether a picture surrounds the level.
     surrounded: bool,
-    /// Where each entity was last drawn, and for how many images it has been there.
-    stood: BTreeMap<EntityId, (Rows, u8)>,
+    /// Where each entity was last drawn, and for how many images it has been there. In ascending
+    /// order, each once.
+    stood: Vec<Stood>,
     /// In ascending order.
     kept: Vec<Kept>,
     worn: Vec<Worn>,
@@ -197,7 +205,7 @@ impl Show {
         if let Some(cleared) = world.planted.cleared() {
             self.greenery.clear(cleared, &mut self.notes);
         }
-        self.follow_ground(game.picture().view.eye, renderer);
+        self.follow_ground(game.view().eye, renderer);
         self.lay_sky(level, renderer)?;
         self.sync_pictures(level, renderer);
         self.level = Some(level.clone());
@@ -606,6 +614,17 @@ impl Show {
         draw: impl FnOnce(&Frame<'_>) -> R,
     ) -> R {
         let before = std::mem::take(&mut self.stood);
+        self.stood.reserve(picture.models.len());
+        // Pictures of a game have their models in order, so the next one is almost always here.
+        let mut next = 0;
+        let mut stood_before = |entity: EntityId| {
+            if before.get(next).is_none_or(|stood| stood.entity != entity) {
+                next = before.partition_point(|stood| stood.entity < entity);
+            }
+            let stood = before.get(next).filter(|stood| stood.entity == entity);
+            next += usize::from(stood.is_some());
+            stood
+        };
         let mut dresses = Vec::new();
         let mut worn = Vec::new();
         for shown in &picture.models {
@@ -620,12 +639,16 @@ impl Show {
             .filter_map(|(shown, worn)| {
                 // An editor may still be reading it.
                 let id = self.models.get(shown.model)?.1.id()?;
-                let images = match before.get(&shown.entity) {
-                    Some((place, images)) if *place == shown.place => images.saturating_add(1),
+                let images = match stood_before(shown.entity) {
+                    Some(stood) if stood.place == shown.place => stood.images.saturating_add(1),
                     Some(_) => 0,
                     None => SETTLED,
                 };
-                self.stood.insert(shown.entity, (shown.place, images));
+                self.stood.push(Stood {
+                    entity: shown.entity,
+                    place: shown.place,
+                    images,
+                });
                 let pose = shown.pose.as_ref();
                 Some(Placed {
                     joints: pose.map_or(&[], |pose| &pose.joints),
@@ -642,6 +665,12 @@ impl Show {
                 })
             })
             .collect();
+        if !self.stood.is_sorted_by(|a, b| a.entity < b.entity) {
+            // Of an entity with several models the last one counts.
+            self.stood.reverse();
+            self.stood.sort_by_key(|stood| stood.entity);
+            self.stood.dedup_by_key(|stood| stood.entity);
+        }
         self.frame_of(picture, models, seconds, draw)
     }
 

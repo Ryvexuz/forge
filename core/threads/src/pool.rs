@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
+use crate::Later;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -215,6 +216,26 @@ impl Pool {
             return (a(), b());
         }
         self.run(|| rayon::join(a, b))
+    }
+
+    /// Begins something that nobody waits for yet. Whoever wants the result does the work by itself
+    /// if no thread has come to it by then.
+    pub fn later<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Later<T> {
+        let later = Later::new(work);
+        let job = later.job();
+        match self.here() {
+            Kind::Shared => {
+                begin_shared();
+                rayon::spawn(job);
+            }
+            Kind::Beside => match beside_pool() {
+                Some(pool) => pool.spawn(job),
+                None => rayon::spawn(job),
+            },
+            Kind::One => {}
+            Kind::Own(pool) => pool.spawn(job),
+        }
+        later
     }
 
     /// Does the same with each number below `count`. The results are in their order.

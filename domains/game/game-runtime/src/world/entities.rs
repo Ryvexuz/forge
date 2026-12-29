@@ -4,13 +4,18 @@
 //! entity also remembers where it was one step ago, which is what frames between two steps need.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::space::{place, unplace};
 use game_script::{EntityId, ScriptValue};
-use live_link::level_document::{Components, ResolvedEntity};
+use live_link::level_document::{Body, Components, ResolvedEntity};
+
+use super::models::Rows;
+use super::picture::rows;
+use super::table::Table;
 
 /// Too little to be seen, in metres and in radians.
 const SLIDE_END: f32 = 0.001;
@@ -111,7 +116,9 @@ pub struct Entity {
     slide: [Slide; 2],
     /// A wheel has rolled about this axis of its own by so many radians, after the step before and
     /// now. That is for its model only.
-    pub(super) roll: Option<(Vec3, [f32; 2])>,
+    roll: Option<(Vec3, [f32; 2])>,
+    /// Whether [`Seen::still`] has its place.
+    rests: bool,
     pub components: Components,
     pub properties: BTreeMap<String, ScriptValue>,
 }
@@ -217,12 +224,85 @@ impl Entity {
     }
 }
 
+/// What pictures need to know of something with a model, a light or a decal. An [`Entity`] is large,
+/// and most of what is in a level stands still and looks like its file: for that, this is enough.
+#[derive(Debug)]
+pub struct Seen {
+    model: Arc<str>,
+    /// Nothing but a model in its own materials, and no wheel.
+    plain: bool,
+    /// Where its model is, once it has come to rest.
+    still: Option<Rows>,
+    /// It hangs on nothing, and the level does not hide it.
+    alone: bool,
+}
+
+impl Seen {
+    /// The asset of something that is nothing but a model in its own materials. Scripts and
+    /// cutscenes still may change it.
+    pub fn plain(&self) -> Option<&str> {
+        self.plain.then_some(&*self.model)
+    }
+
+    /// Where the model of something plain is while it stands still.
+    pub const fn still(&self) -> Option<&Rows> {
+        self.still.as_ref()
+    }
+
+    pub const fn alone(&self) -> bool {
+        self.alone
+    }
+}
+
+/// Parts that few things have and that every frame asks for. Which parts something has stays the
+/// same for as long as it is there.
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    Camera,
+    Vehicle,
+    Reverb,
+    /// Wheels, and what falls or walks: what presses grass down.
+    Heavy,
+    /// Where pictures get another finish.
+    Finish,
+}
+
+impl Kind {
+    const ALL: [Self; 5] = [
+        Self::Camera,
+        Self::Vehicle,
+        Self::Reverb,
+        Self::Heavy,
+        Self::Finish,
+    ];
+
+    fn fits(self, parts: &Components) -> bool {
+        match self {
+            Self::Camera => parts.camera.is_some(),
+            Self::Vehicle => parts.vehicle.is_some(),
+            Self::Reverb => parts.reverb.is_some(),
+            Self::Finish => parts.finish.is_some(),
+            Self::Heavy => {
+                let body = parts.collider.as_ref().map(|collider| &collider.body);
+                parts.wheel.is_some()
+                    || matches!(body, Some(Body::Dynamic { .. } | Body::Character { .. }))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Entities {
-    all: BTreeMap<EntityId, Entity>,
+    all: Table<Entity>,
     names: BTreeMap<String, BTreeSet<EntityId>>,
     tags: BTreeMap<String, BTreeSet<EntityId>>,
-    cameras: BTreeSet<EntityId>,
+    /// By [`Kind`].
+    kinds: [BTreeSet<EntityId>; Kind::ALL.len()],
+    seen: BTreeMap<EntityId, Seen>,
+    /// Those of `seen` that are plain and do not rest yet.
+    stirred: Vec<EntityId>,
+    /// The names of models, each once.
+    models: BTreeSet<Arc<str>>,
     /// What the level does not show from the start.
     hidden: BTreeSet<EntityId>,
     moved: Vec<EntityId>,
@@ -233,16 +313,16 @@ pub struct Entities {
 
 impl Entities {
     pub fn get(&self, id: EntityId) -> Option<&Entity> {
-        self.all.get(&id)
+        self.all.get(id)
     }
 
     pub fn get_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
-        self.all.get_mut(&id)
+        self.all.get_mut(id)
     }
 
     /// In ascending id order.
     pub fn iter(&self) -> impl Iterator<Item = (EntityId, &Entity)> {
-        self.all.iter().map(|(id, entity)| (*id, entity))
+        self.all.iter()
     }
 
     pub fn len(&self) -> usize {
@@ -262,7 +342,7 @@ impl Entities {
     }
 
     pub fn set_tag(&mut self, id: EntityId, tag: &str, on: bool) {
-        let Some(entity) = self.all.get_mut(&id) else {
+        let Some(entity) = self.all.get_mut(id) else {
             return;
         };
         let tags = &mut entity.components.tags;
@@ -274,11 +354,70 @@ impl Entities {
         }
     }
 
+    /// Everything with a model, a light or a decal, in ascending id order.
+    pub fn seen(&self) -> impl Iterator<Item = (EntityId, &Seen)> {
+        self.seen.iter().map(|(id, seen)| (*id, seen))
+    }
+
+    /// Notes what pictures need of a new entity.
+    fn show(&mut self, id: EntityId, parts: &Components) {
+        let model = parts.model.as_ref();
+        if model.is_none() && parts.light.is_none() && parts.decal.is_none() {
+            return;
+        }
+        let name = model.map_or("", |model| &model.asset);
+        let name = self.models.get(name).cloned().unwrap_or_else(|| {
+            let name: Arc<str> = name.into();
+            self.models.insert(name.clone());
+            name
+        });
+        let plain = model.is_some_and(|model| model.materials.is_empty())
+            && parts.light.is_none()
+            && parts.decal.is_none()
+            && parts.wheel.is_none();
+        if plain {
+            self.stirred.push(id);
+        }
+        let seen = Seen {
+            model: name,
+            plain,
+            still: None,
+            alone: false,
+        };
+        self.seen.insert(id, seen);
+    }
+
+    /// What has not moved since the step before rests from now on.
+    fn come_to_rest(&mut self) {
+        let (all, seen) = (&mut self.all, &mut self.seen);
+        self.stirred.retain(|id| {
+            let (Some(entity), Some(seen)) = (all.get_mut(*id), seen.get_mut(id)) else {
+                return false;
+            };
+            let moves = entity.moved
+                || entity.shown.is_some()
+                || entity.roll.is_some()
+                || entity.slide != [Slide::NONE; 2];
+            if !moves && seen.plain && !entity.rests {
+                entity.rests = true;
+                seen.still = Some(rows(entity.world));
+                seen.alone = entity.base.is_none() && !entity.components.hidden;
+            }
+            moves
+        });
+    }
+
+    /// Those of a kind, in ascending id order.
+    pub fn of_kind(&self, kind: Kind) -> impl Iterator<Item = (EntityId, &Entity)> + Clone {
+        let ids = self.kinds[kind as usize].iter();
+        ids.filter_map(|id| Some((*id, self.all.get(*id)?)))
+    }
+
     /// The camera that is marked active, else the first one.
-    pub fn camera(&self) -> Option<&Entity> {
-        let mut all = self.cameras.iter().filter_map(|id| self.all.get(id));
+    pub fn camera(&self) -> Option<(EntityId, &Entity)> {
+        let mut all = self.of_kind(Kind::Camera);
         let first = all.clone().next();
-        let active = |entity: &&Entity| {
+        let active = |(_, entity): &(EntityId, &Entity)| {
             let camera = entity.components.camera.as_ref();
             camera.is_some_and(|camera| camera.active)
         };
@@ -305,16 +444,19 @@ impl Entities {
             for tag in &entity.components.tags {
                 self.tags.entry(tag.clone()).or_default().insert(id);
             }
-            if entity.components.camera.is_some() {
-                self.cameras.insert(id);
+            for kind in Kind::ALL {
+                if kind.fits(&entity.components) {
+                    self.kinds[kind as usize].insert(id);
+                }
             }
             if entity.components.hidden {
                 self.hidden.insert(id);
             }
+            self.show(id, &entity.components);
             let properties = entity.components.properties.iter();
             let properties = properties.map(|(k, v)| (k.clone(), v.into())).collect();
             // Children that came first have already made themselves known.
-            let early = self.all.remove(&id);
+            let early = self.all.remove(id);
             let (children, riders) = early
                 .map(|early| (early.children, early.riders))
                 .unwrap_or_default();
@@ -339,6 +481,7 @@ impl Entities {
                     leaps: 0,
                     slide: [Slide::NONE; 2],
                     roll: None,
+                    rests: false,
                     components: entity.components,
                     properties,
                 },
@@ -356,7 +499,7 @@ impl Entities {
 
     /// The entity `id`, or a placeholder until its own turn comes in [`Self::add`].
     fn early(&mut self, id: EntityId) -> &mut Entity {
-        self.all.entry(id).or_insert_with(|| Entity {
+        self.all.get_or_insert_with(id, || Entity {
             name: String::new(),
             parent: None,
             children: BTreeSet::new(),
@@ -375,6 +518,7 @@ impl Entities {
             leaps: 0,
             slide: [Slide::NONE; 2],
             roll: None,
+            rests: false,
             components: Components::default(),
             properties: BTreeMap::new(),
         })
@@ -385,9 +529,10 @@ impl Entities {
         let mut open = vec![root];
         while let Some(id) = open.pop() {
             let space = self.space_of(id);
-            if let Some(entity) = self.all.get_mut(&id) {
+            if let Some(entity) = self.all.get_mut(id) {
                 entity.world = space.map_or(entity.local, |space| place(space, entity.local));
                 entity.before = entity.world;
+                stir(id, entity, &mut self.seen, &mut self.stirred);
                 open.extend(&entity.riders);
             }
         }
@@ -395,8 +540,8 @@ impl Entities {
 
     /// The space that the own place of an entity is in, unless that is the world.
     fn space_of(&self, id: EntityId) -> Option<Transform> {
-        let entity = self.all.get(&id)?;
-        let base = self.all.get(&entity.base?)?;
+        let entity = self.all.get(id)?;
+        let base = self.all.get(entity.base?)?;
         Some(entity.space(base.world, 1))
     }
 
@@ -414,7 +559,7 @@ impl Entities {
         seat: Option<Seat>,
         tie: Option<Tie>,
     ) {
-        let Some(entity) = self.all.get_mut(&id) else {
+        let Some(entity) = self.all.get_mut(id) else {
             return;
         };
         match seat.is_some() {
@@ -425,15 +570,17 @@ impl Entities {
         entity.seat = seat;
         entity.tie = tie;
         entity.shown = None;
+        // What it hangs on has a say in whether it is seen.
+        stir(id, entity, &mut self.seen, &mut self.stirred);
         let world = entity.world;
-        if let Some(old) = old.and_then(|old| self.all.get_mut(&old)) {
+        if let Some(old) = old.and_then(|old| self.all.get_mut(old)) {
             old.riders.remove(&id);
         }
-        if let Some(base) = base.and_then(|base| self.all.get_mut(&base)) {
+        if let Some(base) = base.and_then(|base| self.all.get_mut(base)) {
             base.riders.insert(id);
         }
         let space = self.space_of(id);
-        if let Some(entity) = self.all.get_mut(&id) {
+        if let Some(entity) = self.all.get_mut(id) {
             entity.local = space.map_or(world, |space| unplace(space, world));
             entity.stepped = None;
         }
@@ -442,7 +589,7 @@ impl Entities {
     /// What is fastened to joints, what carries others first.
     pub fn seated(&self) -> Vec<(EntityId, EntityId, usize)> {
         let all = self.seated.iter().filter_map(|&id| {
-            let entity = self.all.get(&id)?;
+            let entity = self.all.get(id)?;
             Some((
                 self.depth(id),
                 id,
@@ -459,13 +606,13 @@ impl Entities {
 
     /// How many things carry an entity, one on the other.
     pub fn depth(&self, id: EntityId) -> usize {
-        let above = |id: &EntityId| self.all.get(id).and_then(|entity| entity.base);
+        let above = |id: &EntityId| self.all.get(*id).and_then(|entity| entity.base);
         std::iter::successors(above(&id), above).count()
     }
 
     /// What moves right along with an entity, in ascending order.
     pub fn carried_by(&self, id: EntityId) -> impl Iterator<Item = EntityId> + use<'_> {
-        let entity = self.all.get(&id);
+        let entity = self.all.get(id);
         entity.into_iter().flat_map(|e| e.riders.iter().copied())
     }
 
@@ -474,7 +621,7 @@ impl Entities {
         let mut found = vec![id];
         let mut next = 0;
         while let Some(at) = found.get(next).copied() {
-            found.extend(self.all.get(&at).into_iter().flat_map(|e| &e.riders));
+            found.extend(self.all.get(at).into_iter().flat_map(|e| &e.riders));
             next += 1;
         }
         found
@@ -495,7 +642,7 @@ impl Entities {
         stays: impl Fn(EntityId, &Entity) -> bool,
         changed: &mut Vec<EntityId>,
     ) {
-        let Some(entity) = self.all.get_mut(&id) else {
+        let Some(entity) = self.all.get_mut(id) else {
             return;
         };
         let (local, stepped) = (entity.local, entity.stepped);
@@ -510,7 +657,7 @@ impl Entities {
         if let Some(space) = self.space_of(id) {
             self.place(id, place(space, local), stays, changed);
             // Exactly, and not by way of the place in the world. What frames did to it stays.
-            if let Some(entity) = self.all.get_mut(&id) {
+            if let Some(entity) = self.all.get_mut(id) {
                 entity.local = local;
                 entity.stepped = stepped;
                 entity.by_frame = stepped.is_some();
@@ -521,30 +668,27 @@ impl Entities {
     /// Draws something that is fastened to a joint where this frame has the joint, in the space of
     /// the figure, and what moves along with it there, too.
     pub fn show_seat(&mut self, id: EntityId, joint: Transform, part: f32) {
-        let Some(entity) = self.all.get(&id) else {
+        let Some(entity) = self.all.get(id) else {
             return;
         };
-        let base = entity.base.and_then(|base| self.all.get(&base));
+        let base = entity.base.and_then(|base| self.all.get(base));
         let Some(base) = base.map(|base| base.drawn(part)) else {
             return;
         };
         let at = place(place(base, joint), entity.local);
-        if let Some(seat) = self
-            .all
-            .get_mut(&id)
-            .and_then(|entity| entity.seat.as_mut())
-        {
+        if let Some(seat) = self.all.get_mut(id).and_then(|entity| entity.seat.as_mut()) {
             seat.shown = Some(joint);
         }
         let mut open = vec![(id, at)];
         while let Some((id, at)) = open.pop() {
-            let Some(entity) = self.all.get_mut(&id) else {
+            let Some(entity) = self.all.get_mut(id) else {
                 continue;
             };
             let was = entity.world;
             entity.shown = Some(at);
+            stir(id, entity, &mut self.seen, &mut self.stirred);
             for rider in entity.riders.clone() {
-                let Some(rider_entity) = self.all.get(&rider) else {
+                let Some(rider_entity) = self.all.get(rider) else {
                     continue;
                 };
                 let next = unplace(was, rider_entity.world);
@@ -557,7 +701,7 @@ impl Entities {
     pub fn forget_shown(&mut self) {
         for id in self.seated.clone() {
             for id in self.riders(id) {
-                if let Some(entity) = self.all.get_mut(&id) {
+                if let Some(entity) = self.all.get_mut(id) {
                     entity.shown = None;
                 }
             }
@@ -569,7 +713,7 @@ impl Entities {
         let mut found = vec![id];
         let mut next = 0;
         while let Some(at) = found.get(next).copied() {
-            found.extend(self.all.get(&at).into_iter().flat_map(|e| &e.children));
+            found.extend(self.all.get(at).into_iter().flat_map(|e| &e.children));
             next += 1;
         }
         found.sort_unstable();
@@ -578,20 +722,23 @@ impl Entities {
 
     /// Removes an entity and everything below it, and returns their ids.
     pub fn remove(&mut self, id: EntityId) -> Vec<EntityId> {
-        if let Some(parent) = self.all.get(&id).and_then(|entity| entity.parent)
-            && let Some(parent) = self.all.get_mut(&parent)
+        if let Some(parent) = self.all.get(id).and_then(|entity| entity.parent)
+            && let Some(parent) = self.all.get_mut(parent)
         {
             parent.children.remove(&id);
         }
         let gone = self.subtree(id);
         for id in &gone {
-            let Some(entity) = self.all.remove(id) else {
+            let Some(entity) = self.all.remove(*id) else {
                 continue;
             };
-            self.cameras.remove(id);
+            for kind in &mut self.kinds {
+                kind.remove(id);
+            }
             self.hidden.remove(id);
+            self.seen.remove(id);
             self.seated.remove(id);
-            if let Some(base) = entity.base.and_then(|base| self.all.get_mut(&base)) {
+            if let Some(base) = entity.base.and_then(|base| self.all.get_mut(base)) {
                 base.riders.remove(id);
             }
             forget(&mut self.names, &entity.name, *id);
@@ -605,13 +752,13 @@ impl Entities {
     /// What a step moved so far, in no order. Things are there once.
     pub fn moved(&self) -> impl Iterator<Item = (EntityId, &Entity)> {
         let ids = self.moved.iter();
-        ids.filter_map(|id| Some((*id, self.all.get(id)?)))
+        ids.filter_map(|id| Some((*id, self.all.get(*id)?)))
     }
 
     /// Something and what hangs on it did not come here, but is here from now on.
     pub fn arrive(&mut self, id: EntityId) {
         for id in self.riders(id) {
-            if let Some(entity) = self.all.get_mut(&id) {
+            if let Some(entity) = self.all.get_mut(id) {
                 entity.before = entity.world;
                 entity.slide = [Slide::NONE; 2];
             }
@@ -622,7 +769,7 @@ impl Entities {
     pub fn leap(&mut self, id: EntityId) {
         self.arrive(id);
         for id in self.riders(id) {
-            if let Some(entity) = self.all.get_mut(&id) {
+            if let Some(entity) = self.all.get_mut(id) {
                 entity.leaps = entity.leaps.wrapping_add(1);
             }
         }
@@ -631,32 +778,43 @@ impl Entities {
     /// Goes on drawing something and what hangs on it where it was drawn until now, and with every
     /// step nearer to where it is. `kept` is the part of the way that is left after a step.
     pub fn slide(&mut self, id: EntityId, drawn: Transform, kept: f32) {
-        let Some(now) = self.all.get(&id).map(Entity::world) else {
+        let Some(now) = self.all.get(id).map(Entity::world) else {
             return;
         };
         let turn = drawn.rotation * now.rotation.conjugate();
         for id in self.riders(id) {
-            if let Some(entity) = self.all.get_mut(&id) {
+            if let Some(entity) = self.all.get_mut(id) {
                 let at = entity.world.translation;
                 let there = drawn.translation + turn.rotate_vec(at - now.translation);
                 let by = there - at;
                 entity.slide = [Slide { by, turn, kept }; 2];
+                stir(id, entity, &mut self.seen, &mut self.stirred);
                 self.sliding.insert(id);
             }
         }
     }
 
+    /// Has the model of a wheel rolled about this axis of its own by so many radians, after the step
+    /// before and now.
+    pub fn roll(&mut self, id: EntityId, axis: Vec3, rolled: [f32; 2]) {
+        if let Some(entity) = self.all.get_mut(id) {
+            entity.roll = Some((axis, rolled));
+            stir(id, entity, &mut self.seen, &mut self.stirred);
+        }
+    }
+
     /// How slowly it still [slides](Self::slide) to where it is, or 0.
     pub fn slides(&self, id: EntityId) -> f32 {
-        self.all.get(&id).map_or(0.0, |entity| entity.slide[1].kept)
+        self.all.get(id).map_or(0.0, |entity| entity.slide[1].kept)
     }
 
     /// Everything counts as having arrived where it is.
     pub fn begin_step(&mut self) {
         self.forget_shown();
+        self.come_to_rest();
         let all = &mut self.all;
         self.sliding.retain(|id| {
-            let Some(entity) = all.get_mut(id) else {
+            let Some(entity) = all.get_mut(*id) else {
                 return false;
             };
             let now = entity.slide[1];
@@ -664,7 +822,7 @@ impl Entities {
             now != Slide::NONE
         });
         for id in self.moved.drain(..) {
-            if let Some(entity) = self.all.get_mut(&id) {
+            if let Some(entity) = self.all.get_mut(id) {
                 entity.before = entity.world;
                 entity.moved = false;
             }
@@ -681,14 +839,14 @@ impl Entities {
         changed: &mut Vec<EntityId>,
     ) {
         let space = self.space_of(id);
-        let Some(entity) = self.all.get_mut(&id) else {
+        let Some(entity) = self.all.get_mut(id) else {
             return;
         };
         entity.local = space.map_or(world, |space| unplace(space, world));
         entity.stepped = None;
         let mut open = vec![(id, world)];
         while let Some((id, world)) = open.pop() {
-            let Some(entity) = self.all.get_mut(&id) else {
+            let Some(entity) = self.all.get_mut(id) else {
                 continue;
             };
             entity.world = world;
@@ -696,10 +854,11 @@ impl Entities {
             if !entity.moved {
                 entity.moved = true;
                 self.moved.push(id);
+                stir(id, entity, &mut self.seen, &mut self.stirred);
             }
             changed.push(id);
             for child in entity.riders.clone() {
-                let Some(entity) = self.all.get_mut(&child) else {
+                let Some(entity) = self.all.get_mut(child) else {
                     continue;
                 };
                 let space = entity.space(world, 1);
@@ -718,20 +877,20 @@ impl Entities {
         let world = (self.space_of(id)).map_or(local, |space| place(space, local));
         self.place(id, world, |_, _| false, changed);
         // Exactly, and not by way of the place in the world.
-        if let Some(entity) = self.all.get_mut(&id) {
+        if let Some(entity) = self.all.get_mut(id) {
             entity.local = local;
         }
     }
 
     /// What hangs right on an entity, in ascending order.
     pub fn children(&self, id: EntityId) -> impl Iterator<Item = EntityId> + use<'_> {
-        let entity = self.all.get(&id);
+        let entity = self.all.get(id);
         entity.into_iter().flat_map(|e| e.children.iter().copied())
     }
 
     /// The outermost entity that this one hangs on, or itself.
     pub fn outermost(&self, id: EntityId) -> EntityId {
-        let above = |id: &EntityId| self.all.get(id).and_then(|entity| entity.parent);
+        let above = |id: &EntityId| self.all.get(*id).and_then(|entity| entity.parent);
         std::iter::successors(Some(id), above).last().unwrap_or(id)
     }
 
@@ -742,8 +901,8 @@ impl Entities {
     /// steps put it. So whatever moves it in the steps goes on, and something turned by frames
     /// still walks.
     pub fn place_drawn(&mut self, id: EntityId, target: Transform, part: f32) {
-        let entity = self.all.get(&id);
-        let base = entity.and_then(|entity| Some((entity, self.all.get(&entity.base?)?)));
+        let entity = self.all.get(id);
+        let base = entity.and_then(|entity| Some((entity, self.all.get(entity.base?)?)));
         let ends = base.map(|(entity, base)| {
             let drawn = base.drawn(part);
             let joint = entity.seat.as_ref().and_then(|seat| seat.shown);
@@ -753,7 +912,7 @@ impl Entities {
                 joint.map_or_else(|| entity.space(drawn, 1), |joint| place(drawn, joint)),
             )
         });
-        let Some(entity) = self.all.get_mut(&id) else {
+        let Some(entity) = self.all.get_mut(id) else {
             return;
         };
         let drawn = entity.drawn(part);
@@ -772,7 +931,7 @@ impl Entities {
         }
         let mut open = vec![(id, before, world)];
         while let Some((id, before, world)) = open.pop() {
-            let Some(entity) = self.all.get_mut(&id) else {
+            let Some(entity) = self.all.get_mut(id) else {
                 continue;
             };
             let old = entity.before;
@@ -783,9 +942,10 @@ impl Entities {
             if !entity.moved {
                 entity.moved = true;
                 self.moved.push(id);
+                stir(id, entity, &mut self.seen, &mut self.stirred);
             }
             for child in entity.riders.clone() {
-                if let Some(child_entity) = self.all.get(&child) {
+                if let Some(child_entity) = self.all.get(child) {
                     let was = unplace(old, child_entity.before);
                     let now = place(child_entity.space(world, 1), child_entity.local);
                     open.push((child, place(before, was), now));
@@ -824,6 +984,23 @@ fn changed_by(at: Transform, from: Transform, to: Transform) -> Transform {
         );
     }
     out
+}
+
+/// It does not rest any more.
+fn stir(
+    id: EntityId,
+    entity: &mut Entity,
+    seen: &mut BTreeMap<EntityId, Seen>,
+    stirred: &mut Vec<EntityId>,
+) {
+    if entity.rests {
+        entity.rests = false;
+        stirred.push(id);
+        if let Some(seen) = seen.get_mut(&id) {
+            seen.still = None;
+            seen.alone = false;
+        }
+    }
 }
 
 fn forget(index: &mut BTreeMap<String, BTreeSet<EntityId>>, key: &str, id: EntityId) {
@@ -921,6 +1098,67 @@ mod tests {
         assert_eq!(at(&all, 3), [1.0, 1.0, 1.0]);
         all.place(1, Transform::IDENTITY, |_, _| false, &mut changed);
         assert_eq!(at(&all, 5), [-4.0, 1.0, 0.0]);
+    }
+
+    /// What pictures take the short way for. It has to be exactly what has come to rest, or things
+    /// stay behind in the picture.
+    #[test]
+    fn pictures_take_only_what_stands_still_from_the_list() {
+        let mut all = Entities::default();
+        let shown = |id, parent, x| {
+            let mut entity = entity(id, parent, [x, 0.0, 0.0]);
+            entity.components.model = Some(live_link::level_document::Model::new("box"));
+            entity
+        };
+        all.add(vec![shown(1, None, 1.0), shown(2, Some(1), 1.0)]);
+        all.add(vec![shown(3, None, 9.0), entity(4, None, [0.0; 3])]);
+        let still = |all: &Entities| -> Vec<(EntityId, f32)> {
+            (all.seen())
+                .filter_map(|(id, seen)| Some((id, seen.still()?[0][3])))
+                .collect()
+        };
+        assert_eq!(all.seen().count(), 3);
+        assert_eq!(still(&all), []);
+        all.begin_step();
+        assert_eq!(still(&all), [(1, 1.0), (2, 2.0), (3, 9.0)]);
+        assert!(all.stirred.is_empty());
+
+        // What hangs on something moves with it, and rests one step after the last move.
+        let mut changed = Vec::new();
+        all.place(1, moved_to(Vec3::X * 4.0), |_, _| false, &mut changed);
+        assert_eq!(still(&all), [(3, 9.0)]);
+        all.begin_step();
+        assert_eq!(still(&all), [(3, 9.0)]);
+        all.place_drawn(2, moved_to(Vec3::X * 7.0), 1.0);
+        all.begin_step();
+        assert_eq!(still(&all), [(1, 4.0), (3, 9.0)]);
+        all.begin_step();
+        assert_eq!(still(&all), [(1, 4.0), (2, 7.0), (3, 9.0)]);
+
+        // One that slides or rolls is somewhere else in the picture than in the world.
+        all.slide(3, moved_to(Vec3::X * 8.0), 0.5);
+        all.roll(1, Vec3::X, [0.0, 1.0]);
+        for _ in 0..3 {
+            all.begin_step();
+            assert_eq!(still(&all), [(2, 7.0)]);
+        }
+        while all.slides(3) > 0.0 {
+            all.begin_step();
+        }
+        for _ in 0..2 {
+            all.begin_step();
+        }
+        assert_eq!(still(&all), [(2, 7.0), (3, 9.0)]);
+
+        // Fastened to something, it can be hidden with it.
+        assert!(all.seen().all(|(id, seen)| seen.alone() == (id == 3)));
+        all.fasten(3, Some(2), None, None);
+        assert_eq!(still(&all), [(2, 7.0)]);
+        all.begin_step();
+        assert!(all.seen().all(|(_, seen)| !seen.alone()));
+        all.remove(2);
+        all.begin_step();
+        assert_eq!(still(&all), [(3, 9.0)]);
     }
 
     #[test]

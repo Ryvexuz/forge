@@ -80,6 +80,7 @@ mod particles;
 mod pieces;
 mod pipelines;
 mod plants;
+mod quick;
 mod renderer;
 mod shutter;
 mod sizes;

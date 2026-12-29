@@ -387,7 +387,7 @@ impl World {
     pub(super) fn eye(&self) -> Option<Transform> {
         let scene = self.sequences.view(1.0).and_then(|view| view.camera);
         let scene = scene.and_then(|id| self.entities.get(id));
-        let camera = scene.or_else(|| self.entities.camera());
+        let camera = scene.or_else(|| Some(self.entities.camera()?.1));
         camera.map(Entity::world)
     }
 

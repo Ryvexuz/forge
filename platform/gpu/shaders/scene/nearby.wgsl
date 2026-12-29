@@ -21,7 +21,6 @@
 struct Past {
     before: mat4x4<f32>,            // from places as seen from the eye to where they were in the picture
     turn: u32,                      // counts frames
-    every: u32,                     // 1 when each pixel has to be found, else 2
     names: array<vec4<u32>, 16>,    // for each name of a lamp the one it has now, or 0, in 8 bits each
 };
 @group(1) @binding(8) var old_light: texture_2d<f32>;
@@ -195,24 +194,22 @@ fn beyond(p: vec4<f32>) -> bool {
     return dot(gap, gap) > last * last;
 }
 
-// All pixels, or the half of them whose turn it is: like the black fields of a chessboard, and the white ones in the
-// next frame.
+// All pixels.
 @compute @workgroup_size(8, 8)
 fn cs_nearby(@builtin(global_invocation_id) id: vec3<u32>) {
-    let limit = vec2<i32>(textureDimensions(distances)) - 1;
-    let pixel = vec2<i32>(id.xy);
-    if (past.every == 1u) {
-        find(pixel, limit);
-    } else {
-        find(vec2<i32>(pixel.x * 2 + ((pixel.y + i32(past.turn)) & 1), pixel.y), limit);
-    }
+    find(vec2<i32>(id.xy), vec2<i32>(textureDimensions(distances)) - 1);
 }
 
-// The other half. They keep what the frame before has found for the same surface.
+// The half of them whose turn it is: like the black fields of a chessboard, and the white ones in the next frame. The
+// one next to each keeps what the frame before has found for the same surface. Both go together, as writing every other
+// pixel of a picture takes about as long as writing all.
 @compute @workgroup_size(8, 8)
-fn cs_again(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cs_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let limit = vec2<i32>(textureDimensions(distances)) - 1;
-    let pixel = vec2<i32>(vec2<i32>(id.xy).x * 2 + ((i32(id.y) + i32(past.turn) + 1) & 1), i32(id.y));
+    let odd = i32((id.y + past.turn) & 1u);
+    let pair = vec2<i32>(i32(id.x) * 2, i32(id.y));
+    find(pair + vec2<i32>(odd, 0), limit);
+    let pixel = pair + vec2<i32>(1 - odd, 0);
     if (any(pixel > limit) || kept(pixel, limit)) {
         return;
     }
