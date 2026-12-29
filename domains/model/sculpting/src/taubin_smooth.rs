@@ -10,8 +10,6 @@
 //! caller's positions are left unchanged. Neighbour lists are sorted, so the result does
 //! not depend on triangle order.
 
-use std::collections::BTreeMap;
-
 /// Hard upper bound on [`SmoothParams::iterations`].
 pub const MAX_ITERATIONS: u32 = 10_000;
 
@@ -94,23 +92,94 @@ fn validate_params(p: &SmoothParams) -> Result<(), SmoothError> {
     Ok(())
 }
 
+fn sorted_undirected_edges(tris: &[[u32; 3]]) -> Vec<u64> {
+    let mut edges = Vec::with_capacity(tris.len() * 3);
+    for &[a, b, c] in tris {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            edges.push(((lo as u64) << 32) | (hi as u64));
+        }
+    }
+    edges.sort_unstable();
+    edges
+}
+
+/// Builds a flat CSR sorted-deduplicated adjacency table and optional boundary flags in a single
+/// sorted edge pass, avoiding `BTreeMap` and per-vertex heap allocations.
+fn build_csr_and_boundary(
+    n_verts: usize,
+    tris: &[[u32; 3]],
+    pin_boundary: bool,
+) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
+    let edges = sorted_undirected_edges(tris);
+    let mut deg = vec![0u32; n_verts];
+    let mut fixed = vec![false; n_verts];
+    let mut unique_edges: Vec<(u32, u32)> = Vec::with_capacity(edges.len() / 2 + 16);
+
+    let mut i = 0_usize;
+    let len = edges.len();
+    while i < len {
+        let e = edges[i];
+        let mut j = i + 1;
+        while j < len && edges[j] == e {
+            j += 1;
+        }
+        let lo = (e >> 32) as u32;
+        let hi = (e & 0xffff_ffff) as u32;
+        deg[lo as usize] += 1;
+        deg[hi as usize] += 1;
+        if pin_boundary && j - i == 1 {
+            fixed[lo as usize] = true;
+            fixed[hi as usize] = true;
+        }
+        unique_edges.push((lo, hi));
+        i = j;
+    }
+
+    let mut offsets = Vec::with_capacity(n_verts + 1);
+    let mut acc = 0u32;
+    for &d in &deg {
+        offsets.push(acc);
+        acc += d;
+    }
+    offsets.push(acc);
+
+    let mut cursor = offsets[..n_verts].to_vec();
+    let mut nbrs = vec![0u32; acc as usize];
+    for &(lo, hi) in &unique_edges {
+        let pos_lo = cursor[lo as usize] as usize;
+        nbrs[pos_lo] = hi;
+        cursor[lo as usize] += 1;
+        let pos_hi = cursor[hi as usize] as usize;
+        nbrs[pos_hi] = lo;
+        cursor[hi as usize] += 1;
+    }
+    // `unique_edges` is sorted by `(lo, hi)`, so `hi` entries pushed into `lo` are already
+    // ascending, and `lo` entries pushed into `hi` are also ascending (and all `< lo` entries
+    // come before `> hi`? Wait: `lo < hi`, so for any vertex `v`, all smaller neighbors are added
+    // as `lo` in ascending order, and all larger neighbors are added as `hi` in ascending order,
+    // interleaved! So sort each row once to guarantee ascending neighbor order).
+    for v in 0..n_verts {
+        let s = offsets[v] as usize;
+        let e = offsets[v + 1] as usize;
+        if e - s > 1 {
+            nbrs[s..e].sort_unstable();
+        }
+    }
+    (offsets, nbrs, fixed)
+}
+
 /// Sorted, deduplicated vertex adjacency built from triangle edges.
 ///
 /// Vertices that no triangle uses get an empty list.
 pub fn vertex_neighbors(n_verts: usize, tris: &[[u32; 3]]) -> Result<Vec<Vec<u32>>, SmoothError> {
     validate_tris(n_verts, tris)?;
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n_verts];
-    for tri in tris {
-        for k in 0..3 {
-            let a = tri[k];
-            let b = tri[(k + 1) % 3];
-            adj[a as usize].push(b);
-            adj[b as usize].push(a);
-        }
-    }
-    for list in &mut adj {
-        list.sort_unstable();
-        list.dedup();
+    let (offsets, nbrs, _) = build_csr_and_boundary(n_verts, tris, false);
+    let mut adj = Vec::with_capacity(n_verts);
+    for v in 0..n_verts {
+        let s = offsets[v] as usize;
+        let e = offsets[v + 1] as usize;
+        adj.push(nbrs[s..e].to_vec());
     }
     Ok(adj)
 }
@@ -118,20 +187,21 @@ pub fn vertex_neighbors(n_verts: usize, tris: &[[u32; 3]]) -> Result<Vec<Vec<u32
 /// Marks vertices that lie on an edge used by exactly one triangle.
 pub fn boundary_vertices(n_verts: usize, tris: &[[u32; 3]]) -> Result<Vec<bool>, SmoothError> {
     validate_tris(n_verts, tris)?;
-    let mut edge_use: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    for tri in tris {
-        for k in 0..3 {
-            let a = tri[k];
-            let b = tri[(k + 1) % 3];
-            *edge_use.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-        }
-    }
+    let edges = sorted_undirected_edges(tris);
     let mut boundary = vec![false; n_verts];
-    for (&(a, b), &count) in &edge_use {
-        if count == 1 {
-            boundary[a as usize] = true;
-            boundary[b as usize] = true;
+    let mut i = 0_usize;
+    let len = edges.len();
+    while i < len {
+        let e = edges[i];
+        let mut j = i + 1;
+        while j < len && edges[j] == e {
+            j += 1;
         }
+        if j - i == 1 {
+            boundary[(e >> 32) as usize] = true;
+            boundary[(e & 0xffff_ffff) as usize] = true;
+        }
+        i = j;
     }
     Ok(boundary)
 }
@@ -140,28 +210,34 @@ pub fn boundary_vertices(n_verts: usize, tris: &[[u32; 3]]) -> Result<Vec<bool>,
 fn umbrella_pass(
     src: &[[f64; 3]],
     dst: &mut [[f64; 3]],
-    adj: &[Vec<u32>],
+    offsets: &[u32],
+    nbrs: &[u32],
     fixed: &[bool],
     factor: f64,
 ) {
     for (i, out) in dst.iter_mut().enumerate() {
         let p = src[i];
-        let nbrs = &adj[i];
-        if fixed[i] || nbrs.is_empty() {
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        if fixed[i] || start == end {
             *out = p;
             continue;
         }
-        let mut sum = [0.0f64; 3];
-        for &j in nbrs {
+        let mut sum0 = 0.0f64;
+        let mut sum1 = 0.0f64;
+        let mut sum2 = 0.0f64;
+        for &j in &nbrs[start..end] {
             let q = src[j as usize];
-            sum[0] += q[0];
-            sum[1] += q[1];
-            sum[2] += q[2];
+            sum0 += q[0];
+            sum1 += q[1];
+            sum2 += q[2];
         }
-        let inv = 1.0 / nbrs.len() as f64;
-        for c in 0..3 {
-            out[c] = p[c] + factor * (sum[c] * inv - p[c]);
-        }
+        let inv = 1.0 / (end - start) as f64;
+        *out = [
+            p[0] + factor * (sum0 * inv - p[0]),
+            p[1] + factor * (sum1 * inv - p[1]),
+            p[2] + factor * (sum2 * inv - p[2]),
+        ];
     }
 }
 
@@ -191,18 +267,13 @@ pub fn smooth(
         return Ok(());
     }
 
-    let adj = vertex_neighbors(n, tris)?;
-    let fixed = if p.pin_boundary {
-        boundary_vertices(n, tris)?
-    } else {
-        vec![false; n]
-    };
+    let (offsets, nbrs, fixed) = build_csr_and_boundary(n, tris, p.pin_boundary);
 
     let mut a: Vec<[f64; 3]> = positions.to_vec();
     let mut b: Vec<[f64; 3]> = vec![[0.0; 3]; n];
     for _ in 0..p.iterations {
-        umbrella_pass(&a, &mut b, &adj, &fixed, p.lambda);
-        umbrella_pass(&b, &mut a, &adj, &fixed, p.mu);
+        umbrella_pass(&a, &mut b, &offsets, &nbrs, &fixed, p.lambda);
+        umbrella_pass(&b, &mut a, &offsets, &nbrs, &fixed, p.mu);
     }
 
     if let Some(v) = a.iter().position(|q| q.iter().any(|c| !c.is_finite())) {

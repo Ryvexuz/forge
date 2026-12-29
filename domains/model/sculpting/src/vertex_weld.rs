@@ -23,9 +23,39 @@
 //! - [`compact_unused`] removes vertices not referenced by any remaining triangle, updating
 //!   both `indices` and `remap` while preserving relative vertex order.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// 3D point in double precision.
 pub type P3 = [f64; 3];
@@ -242,7 +272,8 @@ pub fn weld(positions: &[P3], tris: &[[u32; 3]], eps: f64) -> Result<WeldResult,
     let mut remap: Vec<u32> = Vec::with_capacity(n);
 
     if eps == 0.0 {
-        let mut exact_map: BTreeMap<(u64, u64, u64), u32> = BTreeMap::new();
+        let mut exact_map: FxHashMap<(u64, u64, u64), u32> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
         for &p in positions {
             let key = (
                 canonical_bits(p[0]),
@@ -266,7 +297,11 @@ pub fn weld(positions: &[P3], tris: &[[u32; 3]], eps: f64) -> Result<WeldResult,
         let normal_eps = (NORMAL_EPS_MIN..=NORMAL_EPS_MAX).contains(&eps);
         let eps_sq = if normal_eps { eps * eps } else { 0.0 };
 
-        let mut grid: BTreeMap<(i64, i64, i64), Vec<u32>> = BTreeMap::new();
+        // Map each occupied cell to `(head_rep, tail_rep)` of a flat singly-linked list
+        // stored in `next_rep` in strictly ascending `rep_id` order (zero per-cell `Vec` allocs).
+        let mut grid: FxHashMap<(i64, i64, i64), (u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut next_rep: Vec<u32> = Vec::with_capacity(n);
         // Zero-false-negative occupancy bitset pre-filtering empty neighbour cells before
         // querying `grid` (purely an acceleration structure; `grid` remains authoritative).
         let num_bits = n
@@ -312,8 +347,9 @@ pub fn weld(positions: &[P3], tris: &[[u32; 3]], eps: f64) -> Result<WeldResult,
                         if (occupied[h >> 6] & (1_u64 << (h & 63))) == 0 {
                             continue;
                         }
-                        if let Some(bucket) = grid.get(&(nx, ny, zs[iz])) {
-                            for &rep_id in bucket {
+                        if let Some(&(head, _)) = grid.get(&(nx, ny, zs[iz])) {
+                            let mut rep_id = head;
+                            while rep_id != u32::MAX {
                                 if rep_id >= best {
                                     break;
                                 }
@@ -330,6 +366,7 @@ pub fn weld(positions: &[P3], tris: &[[u32; 3]], eps: f64) -> Result<WeldResult,
                                     }
                                     break;
                                 }
+                                rep_id = next_rep[rep_id as usize];
                             }
                         }
                     }
@@ -341,9 +378,19 @@ pub fn weld(positions: &[P3], tris: &[[u32; 3]], eps: f64) -> Result<WeldResult,
             } else {
                 let id = out_positions.len() as u32;
                 out_positions.push(p);
+                next_rep.push(u32::MAX);
                 let h = ((hx[1] ^ hy[1] ^ hz[1]) >> shift) as usize;
                 occupied[h >> 6] |= 1_u64 << (h & 63);
-                grid.entry((cx, cy, cz)).or_default().push(id);
+                match grid.entry((cx, cy, cz)) {
+                    Entry::Occupied(mut entry) => {
+                        let tail = entry.get().1;
+                        next_rep[tail as usize] = id;
+                        entry.get_mut().1 = id;
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert((id, id));
+                    }
+                }
                 remap.push(id);
             }
         }

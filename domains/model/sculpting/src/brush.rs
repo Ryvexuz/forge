@@ -118,7 +118,7 @@ pub fn apply_dab(mesh: &mut SculptMesh, dab: &SculptDab, cfg: &SculptConfig) -> 
     }
     let r2 = dab.radius * dab.radius;
     let inv_r2 = 1.0 / r2;
-    let mut touched = 0_usize;
+    let mut moved = Vec::new();
     for i in 0..mesh.positions.len() {
         let p = mesh.positions[i];
         let dx = p[0] - dab.x;
@@ -135,10 +135,11 @@ pub fn apply_dab(mesh: &mut SculptMesh, dab: &SculptDab, cfg: &SculptConfig) -> 
                 return Err(BrushError::OutOfBandDab("coord_abs_max"));
             }
             mesh.positions[i] = np;
-            touched += 1;
+            moved.push(i);
         }
     }
-    mesh.recompute_normals();
+    let touched = moved.len();
+    mesh.recompute_normals_for_moved_list(&moved);
     Ok(touched)
 }
 
@@ -214,7 +215,7 @@ pub fn apply_dab_dirty_chunks(
         mesh.positions[vd.index as usize] = vd.new_pos;
     }
     let (normal_chunks, dirty_vert_spans) =
-        grid.recompute_normals_for_dirty_chunks(mesh, &displaced_chunks);
+        grid.recompute_normals_for_displaced_verts(mesh, &displaced_chunks, &pending);
     let touched_verts = pending.len();
     let delta = SculptDelta {
         verts: pending,
