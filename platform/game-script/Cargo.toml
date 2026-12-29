@@ -11,8 +11,15 @@ foundation = { path = "../../core/foundation" }
 game-ui = { path = "../game-ui" }
 live-link = { path = "../../core/live-link" }
 reflect = { path = "../../core/reflect" }
-mlua = { version = "0.12.3", default-features = false, features = ["luau"] }
+mlua = { version = "0.12.3", default-features = false, features = ["luau-jit"] }
 words = { path = "../words" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_Foundation", "Win32_System_Threading"]
 
 [features]
 # Lets an editor stop scripts. Games that are given to players are built without it.

@@ -60,6 +60,30 @@ impl Skeleton {
         self.joints.iter().position(|j| j.name == name)
     }
 
+    /// The one of [`Skeleton::compute_world_transforms`] for `joint`, without all the others.
+    pub fn world_transform(&self, pose: &Pose, joint: usize) -> Result<Mat4, AnimError> {
+        self.check_length(pose)?;
+        let mut line = vec![joint];
+        while let Some(parent) = line.last().and_then(|joint| self.joints[*joint].parent) {
+            line.push(parent);
+        }
+        let joints = line.into_iter().rev();
+        let mut locals = joints.map(|joint| pose.locals[joint].to_matrix());
+        let first = locals.next().unwrap_or(Mat4::IDENTITY);
+        Ok(locals.fold(first, |above, local| above.mul_affine(&local)))
+    }
+
+    fn check_length(&self, pose: &Pose) -> Result<(), AnimError> {
+        if pose.locals.len() == self.joints.len() {
+            return Ok(());
+        }
+        Err(AnimError::InvalidInput(format!(
+            "pose joint count {} does not match skeleton joint count {}",
+            pose.locals.len(),
+            self.joints.len()
+        )))
+    }
+
     pub fn compute_world_transforms(&self, pose: &Pose) -> Result<Vec<Mat4>, AnimError> {
         let mut world = Vec::with_capacity(self.joints.len());
         self.world_transforms_into(pose, &mut world)?;
@@ -72,18 +96,12 @@ impl Skeleton {
         pose: &Pose,
         world: &mut Vec<Mat4>,
     ) -> Result<(), AnimError> {
-        if pose.locals.len() != self.joints.len() {
-            return Err(AnimError::InvalidInput(format!(
-                "pose joint count {} does not match skeleton joint count {}",
-                pose.locals.len(),
-                self.joints.len()
-            )));
-        }
+        self.check_length(pose)?;
         world.clear();
         for (idx, joint) in self.joints.iter().enumerate() {
             let local_mat = pose.locals[idx].to_matrix();
             let world_mat = match joint.parent {
-                Some(p) => world[p] * local_mat,
+                Some(p) => world[p].mul_affine(&local_mat),
                 None => local_mat,
             };
             world.push(world_mat);

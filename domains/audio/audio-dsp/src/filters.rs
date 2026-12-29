@@ -237,7 +237,26 @@ pub fn magnitude_at(c: &BiquadCoeffs, f: f64, sr: f64) -> f64 {
 }
 
 pub(crate) fn reject_non_finite(samples: &[f32], who: &str) -> Result<(), DspError> {
-    if let Some(i) = samples.iter().position(|s| !s.is_finite()) {
+    const EXP_MASK: u32 = 0x7F80_0000;
+    let (chunks, rem) = samples.as_chunks::<8>();
+    for c in chunks {
+        let any_bad = ((c[0].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[1].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[2].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[3].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[4].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[5].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[6].to_bits() & EXP_MASK) == EXP_MASK)
+            | ((c[7].to_bits() & EXP_MASK) == EXP_MASK);
+        if any_bad {
+            let i = samples.iter().position(|s| !s.is_finite()).unwrap_or(0);
+            return Err(DspError::InvalidConfig(format!(
+                "{who}: non-finite input sample at interleaved index {i}"
+            )));
+        }
+    }
+    if let Some(rel) = rem.iter().position(|s| !s.is_finite()) {
+        let i = samples.len() - rem.len() + rel;
         return Err(DspError::InvalidConfig(format!(
             "{who}: non-finite input sample at interleaved index {i}"
         )));
@@ -357,16 +376,7 @@ impl FilterEffect {
     }
 
     fn run(&mut self, c: BiquadCoeffs, samples: &mut [f32]) {
-        let channels = self.channels;
-        for frame in samples.chunks_exact_mut(channels) {
-            for (x_ref, st) in frame.iter_mut().zip(self.states.iter_mut()) {
-                let x = *x_ref as f64;
-                let y = c.b0 * x + st[0];
-                st[0] = c.b1 * x - c.a1 * y + st[1];
-                st[1] = c.b2 * x - c.a2 * y;
-                *x_ref = y as f32;
-            }
-        }
+        crate::effect::run_biquad(c, &mut self.states[..self.channels], samples);
     }
 }
 
@@ -482,7 +492,43 @@ impl Processor for EqChain {
             *slot = Some(band.check_ready(block)?);
         }
         reject_non_finite(block.samples(), "EqChain")?;
+        let channels = block.channels();
         let samples = block.samples_mut();
+        let n = self.bands.len();
+        #[cfg(target_arch = "x86_64")]
+        if channels == 2 && n >= 4 {
+            let mut idx = 0usize;
+            while idx + 4 <= n {
+                let cs = [
+                    ready[idx].unwrap(),
+                    ready[idx + 1].unwrap(),
+                    ready[idx + 2].unwrap(),
+                    ready[idx + 3].unwrap(),
+                ];
+                let [b0, b1, b2, b3] = &mut self.bands[idx..idx + 4] else {
+                    unreachable!()
+                };
+                crate::effect::run_biquad_stereo_4bands_sse2(
+                    cs,
+                    [
+                        &mut b0.states[..2],
+                        &mut b1.states[..2],
+                        &mut b2.states[..2],
+                        &mut b3.states[..2],
+                    ],
+                    samples,
+                );
+                idx += 4;
+            }
+            for (band, c) in self.bands[idx..]
+                .iter_mut()
+                .zip(ready[idx..n].iter().flatten())
+            {
+                band.run(*c, samples);
+            }
+            return Ok(());
+        }
+        let _ = channels;
         for (band, c) in self.bands.iter_mut().zip(ready.iter().flatten()) {
             band.run(*c, samples);
         }

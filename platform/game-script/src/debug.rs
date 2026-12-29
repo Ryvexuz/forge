@@ -1343,7 +1343,8 @@ impl Stop<'_> {
 
     /// Puts the table with the fields of the userdata at the top of the desk on it, if it has some.
     ///
-    /// `mlua` finds fields in a table that the function `__index` of the metatable holds first.
+    /// Fields are in a table that the function `__index` of the metatable holds first, both in `mlua`
+    /// and in [`crate::entity`].
     ///
     /// # Safety
     /// There has to be one.

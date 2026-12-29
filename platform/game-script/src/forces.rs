@@ -3,13 +3,13 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{Error, UserDataFields, UserDataMethods, UserDataRegistry, Vector};
+use mlua::{Error, Vector};
 
-use crate::api::{EntityRef, vec3, vector};
+use crate::api::{EntityType, vec3, vector};
 use crate::host::Shove;
 use crate::shared::Shared;
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("spin", move |_, this| {
         let spin = s.host(|host| host.spin(this.0))?;

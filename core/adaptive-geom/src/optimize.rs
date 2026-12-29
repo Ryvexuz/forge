@@ -55,17 +55,6 @@ pub struct MeshletBatch {
 }
 
 #[inline]
-fn flatten_tris(indices: &[[u32; 3]]) -> Vec<u32> {
-    let mut flat = Vec::with_capacity(indices.len() * 3);
-    for &[a, b, c] in indices {
-        flat.push(a);
-        flat.push(b);
-        flat.push(c);
-    }
-    flat
-}
-
-#[inline]
 fn unflatten_tris(flat: &[u32]) -> Vec<[u32; 3]> {
     flat.as_chunks::<3>().0.to_vec()
 }
@@ -90,8 +79,8 @@ pub fn analyze_acmr(indices: &[[u32; 3]], vertex_count: usize) -> VertexCacheMet
             atvr: 0.0,
         };
     }
-    let flat = flatten_tris(indices);
-    let stats = analyze_vertex_cache(&flat, vertex_count, 16, 0, 0);
+    let flat = indices.as_flattened();
+    let stats = analyze_vertex_cache(flat, vertex_count, 16, 0, 0);
     VertexCacheMetrics {
         vertices_transformed: stats.vertices_transformed,
         warps_executed: stats.warps_executed,
@@ -109,9 +98,9 @@ pub fn analyze_mesh_overdraw(indices: &[[u32; 3]], positions: &[[f32; 3]]) -> Ov
             overdraw: 1.0,
         };
     }
-    let flat = flatten_tris(indices);
+    let flat = indices.as_flattened();
     let adapter = pos_adapter(positions);
-    let stats = analyze_overdraw(&flat, &adapter);
+    let stats = analyze_overdraw(flat, &adapter);
     OverdrawMetrics {
         pixels_covered: stats.pixels_covered,
         pixels_shaded: stats.pixels_shaded,
@@ -124,8 +113,8 @@ pub fn optimize_mesh_vertex_cache(indices: &[[u32; 3]], vertex_count: usize) -> 
     if indices.is_empty() || vertex_count == 0 {
         return Vec::new();
     }
-    let flat = flatten_tris(indices);
-    let opt = optimize_vertex_cache(&flat, vertex_count);
+    let flat = indices.as_flattened();
+    let opt = optimize_vertex_cache(flat, vertex_count);
     unflatten_tris(&opt)
 }
 
@@ -138,7 +127,7 @@ pub fn optimize_mesh_overdraw(
     if vcache_indices.is_empty() || positions.is_empty() {
         return Vec::new();
     }
-    let mut flat = flatten_tris(vcache_indices);
+    let mut flat = vcache_indices.as_flattened().to_vec();
     let adapter = pos_adapter(positions);
     optimize_overdraw_in_place(&mut flat, &adapter, threshold);
     unflatten_tris(&flat)
@@ -152,7 +141,7 @@ pub fn optimize_mesh_vertex_fetch(
     if indices.is_empty() || positions.is_empty() {
         return (positions.to_vec(), indices.to_vec());
     }
-    let mut flat = flatten_tris(indices);
+    let mut flat = indices.as_flattened().to_vec();
     let new_positions = optimize_vertex_fetch(&mut flat, positions);
     (new_positions, unflatten_tris(&flat))
 }
@@ -176,7 +165,7 @@ pub fn optimize_mesh_pipeline(
             indices.to_vec(),
         );
     }
-    let mut flat = optimize_vertex_cache(&flatten_tris(indices), positions.len());
+    let mut flat = optimize_vertex_cache(indices.as_flattened(), positions.len());
     let adapter = pos_adapter(positions);
     optimize_overdraw_in_place(&mut flat, &adapter, 1.05);
 
@@ -211,7 +200,7 @@ pub fn simplify_qem(
             relative_error: 0.0,
         };
     }
-    let flat = flatten_tris(indices);
+    let flat = indices.as_flattened();
     let adapter = pos_adapter(positions);
     let opts = if lock_border {
         SimplifyOptions::LockBorder
@@ -220,7 +209,7 @@ pub fn simplify_qem(
     };
     let mut err = 0.0_f32;
     let simplified = simplify(
-        &flat,
+        flat,
         &adapter,
         target_tris.saturating_mul(3),
         target_error,
@@ -254,7 +243,7 @@ pub fn simplify_qem_with_locks(
         positions.len(),
         "locked_vertices length must match positions length"
     );
-    let flat = flatten_tris(indices);
+    let flat = indices.as_flattened();
     let adapter = pos_adapter(positions);
     let locks: Vec<SimplifyVertex> = locked_vertices
         .iter()
@@ -275,7 +264,7 @@ pub fn simplify_qem_with_locks(
     }
     let mut err = 0.0_f32;
     let simplified = simplify_with_locks(
-        &flat,
+        flat,
         &adapter,
         &locks,
         target_tris.saturating_mul(3),
@@ -302,17 +291,29 @@ pub fn build_meshlets(
     if indices.is_empty() || positions.is_empty() {
         return MeshletBatch::default();
     }
-    let flat = flatten_tris(indices);
+    let flat = indices.as_flattened();
     let adapter = pos_adapter(positions);
     let max_v = max_vertices.clamp(3, 256);
     let max_t = (max_triangles.clamp(4, 512) / 4) * 4;
-    let built = meshopt_build_meshlets(&flat, &adapter, max_v, max_t, cone_weight);
+    let built = meshopt_build_meshlets(flat, &adapter, max_v, max_t, cone_weight);
 
-    let mut descriptors = Vec::with_capacity(built.len());
-    let mut triangle_indices = Vec::new();
-    for (idx, m) in built.meshlets.iter().enumerate() {
+    let count = built.len();
+    let all_bounds = if count >= 128 {
+        threads::each(count, |idx| {
+            let ml = built.get(idx);
+            let adapter = pos_adapter(positions);
+            compute_meshlet_bounds(ml, &adapter)
+        })
+    } else {
+        (0..count)
+            .map(|idx| compute_meshlet_bounds(built.get(idx), &adapter))
+            .collect()
+    };
+
+    let mut descriptors = Vec::with_capacity(count);
+    let mut triangle_indices = Vec::with_capacity(indices.len());
+    for (idx, (m, bounds)) in built.meshlets.iter().zip(all_bounds).enumerate() {
         let ml = built.get(idx);
-        let bounds = compute_meshlet_bounds(ml, &adapter);
         let tri_offset = triangle_indices.len() as u32;
         triangle_indices.extend_from_slice(ml.triangles.as_chunks::<3>().0);
         descriptors.push(MeshletDescriptor {

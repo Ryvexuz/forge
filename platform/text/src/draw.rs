@@ -76,6 +76,8 @@ impl GlyphCache {
                 let sg = u32::from(sg);
                 let sb = u32::from(sb);
                 let sa = u32::from(sa);
+                let solid = 0xFF00_0000 | (sr << 16) | (sg << 8) | sb;
+                let size_key = (run.font_size_px * 10.0).round().max(1.0) as u32;
 
                 for glyph in &run.glyphs {
                     let gx = (origin_x + glyph.x).round() as isize;
@@ -83,11 +85,13 @@ impl GlyphCache {
                     // The baseline and pen origin can be outside the clip while
                     // an ascender or a mark with a negative left bearing is in it.
                     // Intersect the bitmap after applying its actual offsets.
-                    let Some(bmp) =
-                        self.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
-                    else {
-                        continue;
-                    };
+                    let bmp = self.get_or_rasterize_keyed(
+                        run.font_id,
+                        glyph.glyph_id,
+                        size_key,
+                        run.font_size_px,
+                        font,
+                    );
                     if bmp.width == 0 || bmp.height == 0 {
                         continue;
                     }
@@ -100,33 +104,59 @@ impl GlyphCache {
                     if sy_start >= sy_end || sx_start >= sx_end {
                         continue;
                     }
-                    for sy in sy_start..sy_end {
-                        let py = (dy + sy as isize) as usize;
-                        let row_off = py * fb_width;
-                        let src_off = sy * bmp.width;
-                        for sx in sx_start..sx_end {
-                            let c = u32::from(bmp.cov[src_off + sx]);
-                            if c == 0 {
-                                continue;
+                    let span = sx_end - sx_start;
+                    let px_start = (dx + sx_start as isize) as usize;
+                    if sa == 255 {
+                        for sy in sy_start..sy_end {
+                            let py = (dy + sy as isize) as usize;
+                            let dst_row = &mut pixels[py * fb_width + px_start..][..span];
+                            let src_row = &bmp.cov[sy * bmp.width + sx_start..][..span];
+                            for (dst_px, &cov) in dst_row.iter_mut().zip(src_row) {
+                                if cov == 0 {
+                                    continue;
+                                }
+                                if cov == 255 {
+                                    *dst_px = solid;
+                                } else {
+                                    let alpha = u32::from(cov);
+                                    let inv = 255 - alpha;
+                                    let dst = *dst_px;
+                                    let dr = (dst >> 16) & 0xFF;
+                                    let dg = (dst >> 8) & 0xFF;
+                                    let db = dst & 0xFF;
+                                    let r = (sr * alpha + dr * inv + 127) / 255;
+                                    let g = (sg * alpha + dg * inv + 127) / 255;
+                                    let b = (sb * alpha + db * inv + 127) / 255;
+                                    *dst_px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                                }
                             }
-                            let alpha = (c * sa + 127) / 255;
-                            if alpha == 0 {
-                                continue;
-                            }
-                            let px = (dx + sx as isize) as usize;
-                            let idx = row_off + px;
-                            if alpha >= 255 {
-                                pixels[idx] = 0xFF00_0000 | (sr << 16) | (sg << 8) | sb;
-                            } else {
-                                let dst = pixels[idx];
-                                let inv = 255 - alpha;
-                                let dr = (dst >> 16) & 0xFF;
-                                let dg = (dst >> 8) & 0xFF;
-                                let db = dst & 0xFF;
-                                let r = (sr * alpha + dr * inv + 127) / 255;
-                                let g = (sg * alpha + dg * inv + 127) / 255;
-                                let b = (sb * alpha + db * inv + 127) / 255;
-                                pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        }
+                    } else {
+                        for sy in sy_start..sy_end {
+                            let py = (dy + sy as isize) as usize;
+                            let dst_row = &mut pixels[py * fb_width + px_start..][..span];
+                            let src_row = &bmp.cov[sy * bmp.width + sx_start..][..span];
+                            for (dst_px, &cov) in dst_row.iter_mut().zip(src_row) {
+                                if cov == 0 {
+                                    continue;
+                                }
+                                let alpha = (u32::from(cov) * sa + 127) / 255;
+                                if alpha == 0 {
+                                    continue;
+                                }
+                                if alpha >= 255 {
+                                    *dst_px = solid;
+                                } else {
+                                    let dst = *dst_px;
+                                    let inv = 255 - alpha;
+                                    let dr = (dst >> 16) & 0xFF;
+                                    let dg = (dst >> 8) & 0xFF;
+                                    let db = dst & 0xFF;
+                                    let r = (sr * alpha + dr * inv + 127) / 255;
+                                    let g = (sg * alpha + dg * inv + 127) / 255;
+                                    let b = (sb * alpha + db * inv + 127) / 255;
+                                    *dst_px = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                                }
                             }
                         }
                     }
@@ -143,15 +173,25 @@ impl GlyphCache {
         font: &FontFace,
     ) -> Option<&CachedGlyphBitmap> {
         let size_key = (font_size_px * 10.0).round().max(1.0) as u32;
+        Some(self.get_or_rasterize_keyed(font_id, glyph_id, size_key, font_size_px, font))
+    }
+
+    #[inline]
+    fn get_or_rasterize_keyed(
+        &mut self,
+        font_id: usize,
+        glyph_id: u16,
+        size_key: u32,
+        font_size_px: f32,
+        font: &FontFace,
+    ) -> &CachedGlyphBitmap {
         let key = (font_id, glyph_id, size_key);
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= self.capacity {
-                self.entries.clear();
-            }
-            let bmp = rasterize_font_glyph(font, glyph_id, font_size_px);
-            self.entries.insert(key, bmp);
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+            self.entries.clear();
         }
-        self.entries.get(&key)
+        self.entries
+            .entry(key)
+            .or_insert_with(|| rasterize_font_glyph(font, glyph_id, font_size_px))
     }
 }
 
@@ -281,16 +321,18 @@ pub fn render_layout_to_rgba(
                 let gy = (base_y + glyph.y).round() as isize;
                 if let Some(bmp) =
                     cache.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
-                    && bmp.width > 0 && bmp.height > 0 {
-                        img.blend_coverage(
-                            gx + bmp.x_offset,
-                            gy + bmp.y_offset,
-                            bmp.width,
-                            bmp.height,
-                            &bmp.cov,
-                            run.color,
-                        );
-                    }
+                    && bmp.width > 0
+                    && bmp.height > 0
+                {
+                    img.blend_coverage(
+                        gx + bmp.x_offset,
+                        gy + bmp.y_offset,
+                        bmp.width,
+                        bmp.height,
+                        &bmp.cov,
+                        run.color,
+                    );
+                }
             }
         }
     }
@@ -309,41 +351,48 @@ pub fn draw_layout_into_coverage(
 ) {
     let bw = buf.width;
     let bh = buf.height;
+    let bw_i = bw as isize;
+    let bh_i = bh as isize;
     for line in &layout.lines {
         let base_y = origin_y + line.baseline_y;
         for run in &line.runs {
             let Some(font) = fonts.get(run.font_id) else {
                 continue;
             };
+            let size_key = (run.font_size_px * 10.0).round().max(1.0) as u32;
             for glyph in &run.glyphs {
                 let gx = (origin_x + glyph.x).round() as isize;
                 let gy = (base_y + glyph.y).round() as isize;
-                if gx >= bw as isize || gy >= bh as isize {
+                if gx >= bw_i || gy >= bh_i {
                     continue;
                 }
-                if let Some(bmp) =
-                    cache.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
-                {
-                    let dx = gx + bmp.x_offset;
-                    let dy = gy + bmp.y_offset;
-                    for sy in 0..bmp.height {
-                        let py = dy + sy as isize;
-                        if py < 0 || py >= bh as isize {
-                            continue;
-                        }
-                        let row_off = (py as usize) * bw;
-                        let src_off = sy * bmp.width;
-                        for sx in 0..bmp.width {
-                            let px = dx + sx as isize;
-                            if px < 0 || px >= bw as isize {
-                                continue;
-                            }
-                            let c = bmp.cov[src_off + sx];
-                            if c > 0 {
-                                let dst = &mut buf.data[row_off + (px as usize)];
-                                *dst = (*dst).saturating_add(c);
-                            }
-                        }
+                let bmp = cache.get_or_rasterize_keyed(
+                    run.font_id,
+                    glyph.glyph_id,
+                    size_key,
+                    run.font_size_px,
+                    font,
+                );
+                if bmp.width == 0 || bmp.height == 0 {
+                    continue;
+                }
+                let dx = gx + bmp.x_offset;
+                let dy = gy + bmp.y_offset;
+                let sy_start = (-dy).max(0) as usize;
+                let sy_end = (bh_i - dy).clamp(0, bmp.height as isize) as usize;
+                let sx_start = (-dx).max(0) as usize;
+                let sx_end = (bw_i - dx).clamp(0, bmp.width as isize) as usize;
+                if sy_start >= sy_end || sx_start >= sx_end {
+                    continue;
+                }
+                let span = sx_end - sx_start;
+                let px_start = (dx + sx_start as isize) as usize;
+                for sy in sy_start..sy_end {
+                    let py = (dy + sy as isize) as usize;
+                    let dst_row = &mut buf.data[py * bw + px_start..][..span];
+                    let src_row = &bmp.cov[sy * bmp.width + sx_start..][..span];
+                    for (dst, &c) in dst_row.iter_mut().zip(src_row) {
+                        *dst = dst.saturating_add(c);
                     }
                 }
             }

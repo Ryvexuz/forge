@@ -8,7 +8,7 @@
 //! together: intersection retains their tags; this splitter owns the merged vertex,
 //! merges its tags by one rule, and refuses merges that would crack a shared edge.
 
-use crate::halfedge::{Mesh, MeshError};
+use crate::halfedge::{FxHashMap, FxHashSet, Mesh, MeshError};
 use crate::intersect::{Feature, Intersection, TaggedIntersection};
 use crate::predicates::orient2d;
 use crate::vec3::Vec3;
@@ -64,6 +64,11 @@ impl Point {
         Vec3::new(x, y, z)
     }
 
+    #[inline]
+    fn key(self) -> [u64; 3] {
+        [self.0[0].to_bits(), self.0[1].to_bits(), self.0[2].to_bits()]
+    }
+
     fn compare(&self, other: &Self) -> Ordering {
         self.0
             .iter()
@@ -74,11 +79,11 @@ impl Point {
     }
 }
 
-fn index(indices: &[(Point, usize)], p: Point) -> usize {
-    let i = indices
-        .binary_search_by(|(point, _)| point.compare(&p))
-        .expect("every cut point has been numbered");
-    indices[i].1
+#[inline]
+fn index(vert_map: &FxHashMap<[u64; 3], usize>, p: Point) -> usize {
+    *vert_map
+        .get(&p.key())
+        .expect("every cut point has been numbered")
 }
 
 // A non-corner cut at another component's vertex position still maps to that
@@ -183,7 +188,7 @@ fn input_triangles(mesh: &Mesh) -> Result<Vec<Triangle>, SplitError> {
     if count != mesh.halfedges.len() {
         return Err(invalid);
     }
-    let mut triangles = Vec::new();
+    let mut triangles = Vec::with_capacity(mesh.faces.len());
     for (face, &start) in mesh.faces.iter().enumerate() {
         let mut current = start;
         let mut t = [0; 3];
@@ -323,27 +328,31 @@ fn split_body(
         }
     }
     let mut vertices = mesh.vertices.clone();
-    let mut indices: Vec<_> = vertices
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| (Point::new(p), i))
-        .collect();
-    indices.sort_by(|a, b| a.0.compare(&b.0));
-    indices.dedup_by(|a, b| a.0 == b.0);
     let mut all: Vec<_> = points.iter().flatten().copied().collect();
-    all.sort_by(Point::compare);
-    all.dedup();
-    all.retain(|p| indices.binary_search_by(|(q, _)| q.compare(p)).is_err());
-    for p in all {
-        indices.push((p, vertices.len()));
-        vertices.push(p.vector());
+    let mut vert_map: FxHashMap<[u64; 3], usize> = FxHashMap::default();
+    if !all.is_empty() {
+        vert_map.reserve(vertices.len() + all.len());
+        for (i, &p) in vertices.iter().enumerate() {
+            vert_map.entry(Point::new(p).key()).or_insert(i);
+        }
+        all.sort_by(Point::compare);
+        all.dedup();
+        for p in all {
+            let k = p.key();
+            if let std::collections::hash_map::Entry::Vacant(e) = vert_map.entry(k) {
+                e.insert(vertices.len());
+                vertices.push(p.vector());
+            }
+        }
     }
-    indices.sort_by(|a, b| a.0.compare(&b.0));
     let mut own = vec![BTreeMap::new(); cuts.len()];
-    let mut tagged_points = BTreeSet::new();
+    let mut tagged_points: FxHashSet<usize> = FxHashSet::default();
     // Validate and merge every face's tags before any chart or edge-point entry.
     if let Some(lists) = tagged {
         for (face, list) in lists.iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
             let mut tags: BTreeMap<usize, Vec<Feature>> = BTreeMap::new();
             for cut in list {
                 let endpoints;
@@ -356,7 +365,7 @@ fn split_body(
                     TaggedIntersection::CoplanarOverlap(poly) => poly.as_slice(),
                 };
                 for p in points {
-                    let i = index(&indices, Point::new(p.point));
+                    let i = index(&vert_map, Point::new(p.point));
                     tags.entry(i).or_default().push(p.on[0]);
                     tagged_points.insert(i);
                 }
@@ -373,27 +382,35 @@ fn split_body(
         .iter()
         .enumerate()
         .map(|(face, set)| {
-            set.iter()
-                .map(|&p| corner_alias(input[face], index(&indices, p), &vertices))
-                .collect()
+            if set.is_empty() {
+                BTreeSet::new()
+            } else {
+                set.iter()
+                    .map(|&p| corner_alias(input[face], index(&vert_map, p), &vertices))
+                    .collect()
+            }
         })
         .collect();
     let segments: Vec<BTreeSet<Edge>> = segments
         .iter()
         .enumerate()
         .map(|(face, list)| {
-            list.iter()
-                .map(|&(a, b)| {
-                    edge(
-                        corner_alias(input[face], index(&indices, a), &vertices),
-                        corner_alias(input[face], index(&indices, b), &vertices),
-                    )
-                })
-                .collect()
+            if list.is_empty() {
+                BTreeSet::new()
+            } else {
+                list.iter()
+                    .map(|&(a, b)| {
+                        edge(
+                            corner_alias(input[face], index(&vert_map, a), &vertices),
+                            corner_alias(input[face], index(&vert_map, b), &vertices),
+                        )
+                    })
+                    .collect()
+            }
         })
         .collect();
-    let mut charts = Vec::new();
-    let mut edge_points: BTreeMap<Edge, BTreeSet<usize>> = BTreeMap::new();
+    let mut charts = Vec::with_capacity(input.len());
+    let mut edge_points: FxHashMap<Edge, BTreeSet<usize>> = FxHashMap::default();
     for (face, &t) in input.iter().enumerate() {
         let mut chart = Chart {
             vertices: &vertices,
@@ -423,9 +440,15 @@ fn split_body(
         }
         charts.push(chart);
     }
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(input.len());
     let mut seams = BTreeSet::new();
     for (face, &t) in input.iter().enumerate() {
+        let has_edge_pts = !edge_points.is_empty()
+            && triangle_edges(t).iter().any(|e| edge_points.contains_key(e));
+        if points[face].is_empty() && segments[face].is_empty() && !has_edge_pts {
+            output.push(t);
+            continue;
+        }
         let chart = &charts[face];
         let mut local_points = points[face].clone();
         let mut incidence = BTreeMap::new();

@@ -171,8 +171,10 @@ impl World {
 
     /// All pairs that touch now, without those of sensors.
     pub fn touching(&self) -> impl Iterator<Item = (Id, Id)> + '_ {
+        let here = |id| !self.gone.contains(&id);
         let pairs = self.touching.iter();
-        pairs.filter(|(_, sensor)| !**sensor).map(|(pair, _)| *pair)
+        let solid = pairs.filter(move |&(&(a, b), &sensor)| !sensor && here(a) && here(b));
+        solid.map(|(pair, _)| *pair)
     }
 
     /// Everything a shape placed here overlaps, by ascending id.

@@ -168,7 +168,40 @@ impl Aabb {
 
     #[inline]
     #[must_use]
+    pub fn surface_area(&self) -> f64 {
+        let dx = (self.max.x - self.min.x).max(0.0);
+        let dy = (self.max.y - self.min.y).max(0.0);
+        let dz = (self.max.z - self.min.z).max(0.0);
+        2.0 * (dx * dy + dy * dz + dz * dx)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn hit_finite(&self, origin: Vec3, inv_dir: Vec3, t_min: f64, t_max: f64) -> Option<f64> {
+        let tx0 = (self.min.x - origin.x) * inv_dir.x;
+        let tx1 = (self.max.x - origin.x) * inv_dir.x;
+        let t0 = t_min.max(tx0.min(tx1));
+        let t1 = t_max.min(tx0.max(tx1));
+
+        let ty0 = (self.min.y - origin.y) * inv_dir.y;
+        let ty1 = (self.max.y - origin.y) * inv_dir.y;
+        let t0 = t0.max(ty0.min(ty1));
+        let t1 = t1.min(ty0.max(ty1));
+
+        let tz0 = (self.min.z - origin.z) * inv_dir.z;
+        let tz1 = (self.max.z - origin.z) * inv_dir.z;
+        let t0 = t0.max(tz0.min(tz1));
+        let t1 = t1.min(tz0.max(tz1));
+
+        (t1 >= t0).then_some(t0)
+    }
+
+    #[inline]
+    #[must_use]
     pub fn hit(&self, origin: Vec3, inv_dir: Vec3, mut t_min: f64, mut t_max: f64) -> Option<f64> {
+        if inv_dir.x.is_finite() && inv_dir.y.is_finite() && inv_dir.z.is_finite() {
+            return self.hit_finite(origin, inv_dir, t_min, t_max);
+        }
         for axis in 0..3 {
             let o = origin.get(axis);
             let inv = inv_dir.get(axis);

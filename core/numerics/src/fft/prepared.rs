@@ -11,7 +11,6 @@ pub struct PreparedFft(Backend);
 enum Backend {
     RustFft {
         plan: FftPlan,
-        work: Vec<RustFftComplex<f64>>,
         scratch: Vec<RustFftComplex<f64>>,
     },
     Radix2 {
@@ -24,11 +23,7 @@ impl PreparedFft {
     pub fn rustfft(len: usize) -> Result<Self, NumericsError> {
         let plan = FftPlan::new(len)?;
         let scratch = vec![RustFftComplex::default(); plan.scratch_len()];
-        Ok(Self(Backend::RustFft {
-            plan,
-            work: Vec::with_capacity(len),
-            scratch,
-        }))
+        Ok(Self(Backend::RustFft { plan, scratch }))
     }
 
     /// Prepare the std-only radix-2 transform. Rejects non-powers of two and zero.
@@ -49,11 +44,7 @@ impl PreparedFft {
 
     fn process(&mut self, buf: &mut [Complex], inverse: bool) -> Result<(), NumericsError> {
         match &mut self.0 {
-            Backend::RustFft {
-                plan,
-                work,
-                scratch,
-            } => plan.process_with_buffers(buf, scratch, work, inverse),
+            Backend::RustFft { plan, scratch } => plan.process_in_place(buf, scratch, inverse),
             Backend::Radix2 { len } => {
                 check_len(*len, buf.len())?;
                 radix2_in_place(buf, inverse);

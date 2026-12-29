@@ -1,9 +1,9 @@
 //! `decals`: marks on things, such as bullet holes, and the tracks that wheels leave behind.
 
 use foundation::vec::Vec3;
-use mlua::{AnyUserData, Error, Table, Vector};
+use mlua::{Error, Table, Vector};
 
-use crate::api::{Library, Options, entity_id, vec3};
+use crate::api::{EntityRef, Library, Options, vec3};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -105,11 +105,11 @@ pub(crate) fn library(lib: &Library<'_>) -> mlua::Result<()> {
                 .ok_or_else(|| Error::runtime("the normal must not be zero"))?,
             None => Vec3::Y,
         };
-        let on = options.get::<AnyUserData>("on")?;
+        let on = options.get::<EntityRef>("on")?;
         let seconds = options.get::<f64>("seconds")?;
         let request = DecalRequest {
             decal,
-            entity: on.as_ref().map(entity_id).transpose()?,
+            entity: on.map(|on| on.0),
             at: vec3("at", at)?,
             normal,
             turn: options.number("turn", 0.0)?.to_radians(),

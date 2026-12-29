@@ -1716,6 +1716,7 @@ impl Rehearsal<'_> {
                 self.draw_unread()?;
             }
         }
+        profiler::begin();
         self.game_mut().count_costs(true);
         let from = self.steps;
         let mut play = || -> Result<(), Stop> {
@@ -1732,6 +1733,7 @@ impl Rehearsal<'_> {
             Ok(())
         };
         let played = play();
+        let summed = profiler::summed(count as usize);
         let report = self.game_mut().take_costs();
         self.game_mut().count_costs(false);
         self.add_up(false);
@@ -1743,6 +1745,9 @@ impl Rehearsal<'_> {
                 from + 1
             ));
             self.say(report.to_string());
+        }
+        if let Some(text) = summed {
+            self.say(text);
         }
         let seat = &self.seats[self.at];
         let Some(stage) = seat.stage.as_ref().filter(|_| drawn) else {

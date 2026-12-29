@@ -645,23 +645,27 @@ impl Part {
     /// Spheres that together hold the part in the space of the model, at the weights it is
     /// drawn with.
     pub(super) fn spheres(&self, joints: &[Rows]) -> Vec<(Vec3, f32)> {
-        self.spheres_at(joints, &self.weights)
+        self.spheres_at(joints, &self.weights).collect()
     }
 
-    pub(super) fn spheres_at(&self, joints: &[Rows], weights: &[f32]) -> Vec<(Vec3, f32)> {
+    pub(super) fn spheres_at(
+        &self,
+        joints: &[Rows],
+        weights: &[f32],
+    ) -> impl Iterator<Item = (Vec3, f32)> {
         let shape = &self.geometry;
         let grown = shape.reach.iter().zip(weights).map(|(r, w)| r * w.abs());
         let grown: f32 = grown.sum();
-        let place = |rows: &Rows, center, radius: f32| {
+        let count = if self.skinned { shape.joints.len() } else { 1 };
+        (0..count).map(move |i| {
+            let (rows, center, radius) = if self.skinned {
+                let (joint, center, radius) = shape.joints[i];
+                (&joints[joint as usize], center, radius)
+            } else {
+                (&self.transform, shape.center, shape.radius)
+            };
             (moved(rows, center), (radius + grown) * stretch(rows))
-        };
-        if self.skinned {
-            let held = shape.joints.iter();
-            held.map(|(joint, c, r)| place(&joints[*joint as usize], *c, *r))
-                .collect()
-        } else {
-            vec![place(&self.transform, shape.center, shape.radius)]
-        }
+        })
     }
 }
 

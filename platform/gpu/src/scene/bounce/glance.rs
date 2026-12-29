@@ -7,7 +7,7 @@
 use super::super::pipelines::{HDR, Hunter, Sampling, layout, module, ray_module};
 use super::super::renderer::{bind, depth_target, extent, texture};
 use super::super::timing::{Part, Stamps};
-use super::storage;
+use super::{NOBODY, storage};
 use crate::GpuContext;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -17,8 +17,6 @@ use wgpu::BindingResource::TextureView as Shown;
 pub(in crate::scene) const WISHES: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 /// Bytes of a pixel in the list.
 const ASKED: u64 = 16;
-/// Groups, one, one, and how many pixels there are in the list.
-const NOBODY: [u32; 4] = [0, 1, 1, 0];
 
 struct Pipelines {
     ask: wgpu::ComputePipeline,

@@ -165,10 +165,13 @@ fn moons() -> Vec<([usize; 2], usize, Vec<[u16; 4]>)> {
 impl Atmosphere {
     pub(super) fn new(ctx: &GpuContext, source: &str) -> Self {
         let device = &ctx.device;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sky"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = super::pipelines::trusted(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("sky"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            },
+        );
         let image = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2,

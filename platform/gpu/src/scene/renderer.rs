@@ -25,7 +25,8 @@ use super::lamps::{
 };
 use super::levels::Sight;
 use super::light::{
-    CASCADES, Cascade, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range, one_cascade,
+    CASCADES, Cascade, Followed, MAP_SIZE, PARALLEL_REACH_M, View, cascades, depth_range,
+    one_cascade,
 };
 use super::loading::{LoadedModel, ModelLoader};
 use super::marks::{Canvas, Marks, Mask, covered};
@@ -43,7 +44,7 @@ use super::plants;
 use super::shutter::{Moving, Shutter, smeared};
 use super::sizes::Gaze;
 use super::sky::Atmosphere;
-use super::surroundings::{Blurrer, Panorama, Surroundings};
+use super::surroundings::{Blurrer, Painted, Panorama, SkyLight, Surroundings, is_much_like};
 use super::temporal::{FINER, Temporal, Turns};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
@@ -303,6 +304,9 @@ struct Batch {
     shape: Shape,
     instances: Range<u32>,
 }
+
+/// So many draws take a thread about as long to hand to the driver as to wake it takes several times over.
+const WORTH_A_THREAD: u32 = 120;
 
 /// Groups equal shapes into instanced draws, appending their instances to `stream`.
 fn batch<'a>(
@@ -671,12 +675,16 @@ pub struct SceneRenderer {
     quality: Quality,
     waits: bool,
     blurrer: Blurrer,
-    painted: Surroundings,
+    painted: Painted,
+    /// Memory for `instances` and `placements` before they go to the card.
+    spare: (Vec<PackedInstance>, Vec<Placement>),
+    /// What the plants of the last picture were drawn with.
+    shapes: Option<plants::Shapes>,
     atmosphere: Atmosphere,
     clouds: Clouds,
     cover: Cover,
     /// The sky, the direction of the sun, and the light of that and the moon that are in `painted`.
-    painted_as: Option<(Sky, Vec3, [Vec3; 2])>,
+    painted_as: Option<SkyLight>,
     panorama: Option<Surroundings>,
     /// The table for finished colours, and whether somebody has set it.
     lookup: (wgpu::TextureView, bool),
@@ -691,7 +699,9 @@ pub struct SceneRenderer {
     hiding: Hiding,
     soups: Stream,
     sprites: Stream,
-    /// What the shadow maps of the sun hold of still things.
+    /// Where the sun was for each of its shadow maps.
+    followed: Followed,
+    /// What they hold of still things.
     kept: [Kept; CASCADES],
     /// The first two without what moves, and room to move one of the maps on. They change places.
     still_layers: [wgpu::TextureView; CASCADES],
@@ -895,6 +905,8 @@ impl SceneRenderer {
             clouds: Clouds::new(&ctx.device),
             cover: Cover::new(&ctx.device),
             painted_as: None,
+            shapes: None,
+            spare: Default::default(),
             panorama: None,
             lookup: (Lookup::plain().upload(&ctx), false),
             blurrer,
@@ -909,6 +921,7 @@ impl SceneRenderer {
             hiding: Hiding::new(device),
             soups: Stream::new("soups"),
             sprites: Stream::new("sprites"),
+            followed: Followed::default(),
             kept: Default::default(),
             still_layers,
             crossed: Default::default(),
@@ -1549,8 +1562,11 @@ impl SceneRenderer {
         let changed = if bounces {
             let outlooks = mirrored && self.quality.outlooks > 0;
             let units = self.quality.ray_units;
-            self.bounce
-                .begin(&self.ctx, &self.layouts.frame, outlooks, units)
+            self.bounce.begin(
+                &self.ctx,
+                &self.layouts.frame,
+                [outlooks, units, adds, self.waits],
+            )
         } else {
             self.bounce.end(&self.ctx.device)
         };
@@ -1584,20 +1600,25 @@ impl SceneRenderer {
                 self.temporal = None;
             } else if self.temporal.as_ref().is_none_or(|t| t.size != size) {
                 self.temporal = None;
-                self.temporal = Some(Temporal::new(&self.ctx.device, size));
+                self.temporal = Some(Temporal::new(&self.ctx.device, size, self.light));
             }
             self.targets = Some(self.create_targets(wanted));
         }
         let ctx = self.ctx.clone();
         let queue = &ctx.queue;
+        let part = profiler::open!("models: where");
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
         let sight = Sight::new(&view, size.1 as f32, self.quality.models);
         // Pictures that add up are read finer than one that stands alone.
         let finer = if adds { FINER.exp2() } else { 1.0 };
         let gaze = Gaze::new(&view, size.1 as f32 * finer);
+        let sizes = profiler::open!("sizes of pictures");
         self.models.look_at(frame.models, frame.stands, &gaze);
+        sizes.end();
         let (placed, solids) = self.models.gather(&ctx, frame.models, &sight, self.waits);
-        let shapes = plants::Shapes::new(&mut self.models, &ctx, frame.stands);
+        let shapes = plants::Shapes::new(self.shapes.take(), &mut self.models, &ctx, frame.stands);
+        part.end();
+        let part = profiler::open!("water");
         let wet = frame.display != Display::Wire && self.waters.prepare(&ctx, frame.waters, &view);
         if (wet || placed.iter().any(|d| d.through))
             && let Some(targets) = &self.targets
@@ -1608,6 +1629,7 @@ impl SceneRenderer {
                 (targets.behind, targets.frame) = made;
             }
         }
+        part.end();
         let Some(targets) = &mut self.targets else {
             return;
         };
@@ -1653,6 +1675,7 @@ impl SceneRenderer {
             soup_vertices.extend(soup.vertices.iter().map(pack_vertex));
         }
 
+        let part = profiler::open!("ground");
         let lit = frame.display == Display::Lit;
         // Without light of the sun there is nothing that maps could take away. What they still show stays
         // true, and is there when it comes back.
@@ -1663,6 +1686,8 @@ impl SceneRenderer {
         let spreads = self.grounds.gather(queue, frame.grounds, &view);
         let shadow_distance = frame.environment.sun.shadow_distance;
         let land = || self.grounds.corners(&spreads, view.eye, shadow_distance);
+        part.end();
+        let part = profiler::open!("maps of the sun: where");
         let casts = |item: &&Item| !item.glass;
         let sphere = |item: &Item| (item.center, item.radius);
         let ball = |d: &Drawn| (d.center, d.radius);
@@ -1670,10 +1695,8 @@ impl SceneRenderer {
         let still = loaded.items.iter().filter(casts).map(sphere);
         let growing = plants::shading(frame.stands, view.eye, shadow_distance);
         let still = still.chain(steady.map(ball)).chain(growing.clone());
-        let still = depth_range(still.chain(land()), sun);
         let moved = moving.iter().filter(casts).map(sphere);
-        let moved = depth_range(moved.chain(solids.iter().map(ball)), sun);
-        let all = [still[0].min(moved[0]), still[1].max(moved[1])];
+        let moved = moved.chain(solids.iter().map(ball));
         // Shadows finer than the picture would cost time and not be seen.
         let wanted = self.quality.sun_shadows as f32 * scale;
         let map_size = (wanted / 64.0).ceil() as u32 * 64;
@@ -1688,7 +1711,28 @@ impl SceneRenderer {
             let all: Vec<_> = world.chain(models).chain(ground).chain(plants).collect();
             one_cascade(&view, sun, &all, map_size)
         } else {
-            cascades(&view, sun, shadow_distance, still, all, map_size)
+            let suns = self
+                .followed
+                .follow(sun, frame.environment.sun.size, frame.cut || !sunlit);
+            let deep = |sun: Vec3| {
+                let still = depth_range(still.clone().chain(land()), sun);
+                let moved = depth_range(moved.clone(), sun);
+                (still, [still[0].min(moved[0]), still[1].max(moved[1])])
+            };
+            let mut deeps = [deep(suns[0]); CASCADES];
+            for i in 1..CASCADES {
+                deeps[i] = if suns[i] == suns[i - 1] {
+                    deeps[i - 1]
+                } else {
+                    deep(suns[i])
+                };
+            }
+            let far = CASCADES - 1;
+            let suns = std::array::from_fn(|i| {
+                let (still, all) = deeps[i];
+                (suns[i], if i == far { still } else { all })
+            });
+            cascades(&view, suns, shadow_distance, map_size)
         };
 
         let still_grounds = self.grounds.revisions(frame.grounds);
@@ -1737,6 +1781,8 @@ impl SceneRenderer {
                 );
             }
         }
+        part.end();
+        let part = profiler::open!("models: parts");
         let mut views = vec![Sought {
             planes: view.planes(),
             still: None,
@@ -1767,77 +1813,132 @@ impl SceneRenderer {
         self.models
             .plan(&ctx, &sight, &placed, &views, (known, hides));
 
-        let mut glowing = glows::Chosen::default();
-        let rule = if bounces {
+        part.end();
+        let part = profiler::open!("bounced light and plants");
+        if bounces {
             self.grounds.trace(frame.grounds);
-            let ground = self.grounds.traced(frame.grounds);
-            let ground = ground.map(|shape| bounce::Placed {
-                shape,
-                transform: [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                ],
-                lamps: None,
-                tint: [1.0; 3],
-                glow: [0.0; 3],
-                has_lamps: false,
-            });
-            let world = loaded.placed.iter().chain(frame.instances).filter_map(|i| {
-                let [tint, glow] = (*loaded.tones.get(i.material as usize)?)?;
-                Some(bounce::Placed {
-                    shape: loaded.traced[i.mesh as usize].as_ref()?,
-                    transform: i.transform,
-                    lamps: None,
-                    tint,
-                    glow,
-                    has_lamps: false,
+        }
+        if !wire {
+            self.grass
+                .press(&ctx, frame.camera.eye, frame.time, frame.presses);
+        }
+        // Those of the eye and of each part of a map that is drawn again, side by side.
+        enum Crops {
+            Eye(plants::Crop<plants::Planted>),
+            Map(plants::Crop<Vec<ModelBatch>>),
+        }
+        let mut looks = vec![None];
+        for (map, fresh) in fresh.iter().enumerate().skip(1) {
+            looks.extend(fresh.places.iter().map(|place| Some((map, *place))));
+        }
+        let plenty = self.quality.plants;
+        let trodden = &self.grass.trodden;
+        let plants = || {
+            profiler::zone!("plants");
+            threads::Pool::shared().map(looks, |place| {
+                let Some((map, place)) = place else {
+                    let shades = sunlit.then_some(&maps[0]);
+                    let fine = size.1 as f32 * plenty as f32 * 0.01;
+                    let (seen, sizes) = ((&view, &sight), (fine, sways));
+                    return Crops::Eye(shapes.seen(frame.stands, seen, sizes, shades, trodden));
+                };
+                let part = maps[map].part(place, map_size);
+                Crops::Map(if map == far {
+                    let within = (&part, maps[map].reaches());
+                    shapes.far(frame.stands, &sight, within)
+                } else {
+                    shapes.middle(frame.stands, (&view, &sight), &part)
                 })
-            });
-            let models = self.models.met(frame.models);
-            let models = models.iter().map(|p| bounce::Placed {
-                shape: &p.shape,
-                transform: p.transform,
-                lamps: p.lamps,
-                tint: p.tint,
-                glow: p.glow,
-                has_lamps: false,
-            });
-            let (plants, crowns): (Vec<_>, Vec<_>) =
-                plants::traced(frame.stands, &self.models, view.eye).unzip();
-            let boxes = loaded.items.iter().chain(&moving);
-            let boxes = boxes.map(|i| (i.center, i.half)).chain(crowns);
-            let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
-            let pieces = spreads.iter().flat_map(|s| &s.pieces);
-            let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
-            let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
-            let all = glows::gather(&mut things, frame.lights);
-            // A picture holds the names of those that can lead, and has room for 255.
-            let sharp = self.quality.sharp_glows.min(255);
-            let most = [self.quality.glows, sharp].map(|n| n as usize);
-            glowing = glows::chosen(&all, &view, most);
-            let outlooks = if mirrored { self.quality.outlooks } else { 0 };
-            let part = self.rays.part(self.quality.bounce + outlooks);
-            let some = |all: u32| (f64::from(all) * part).ceil() as u32;
-            let setting = bounce::Setting {
-                eye: view.eye,
-                seen: &|center, radius| view.sees(center, radius),
-                environment: &frame.environment,
-                sky: (self.panorama.as_ref())
-                    .filter(|_| frame.environment.sky.panorama.is_some())
-                    .map(|panorama| &panorama.parts),
-                lights: frame.lights,
-                glows: &all,
-                things,
-                boxes: boxes.collect(),
-                turns: some(self.quality.bounce) as usize,
-                outlooks: some(outlooks),
-            };
-            self.bounce.prepare(&ctx, setting, self.waits)
-        } else {
-            bounce::Rule::default()
+            })
         };
+        // These take a while, and none needs what the others find.
+        let bounced = || {
+            profiler::zone!("bounced light");
+            let mut glowing = glows::Chosen::default();
+            let rule = if bounces {
+                let ground = self.grounds.traced(frame.grounds);
+                let ground = ground.map(|shape| bounce::Placed {
+                    shape,
+                    transform: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                    lamps: None,
+                    tint: [1.0; 3],
+                    glow: [0.0; 3],
+                    has_lamps: false,
+                });
+                let world = loaded.placed.iter().chain(frame.instances).filter_map(|i| {
+                    let [tint, glow] = (*loaded.tones.get(i.material as usize)?)?;
+                    Some(bounce::Placed {
+                        shape: loaded.traced[i.mesh as usize].as_ref()?,
+                        transform: i.transform,
+                        lamps: None,
+                        tint,
+                        glow,
+                        has_lamps: false,
+                    })
+                });
+                let models = self.models.met(frame.models);
+                let models = models.iter().map(|p| bounce::Placed {
+                    shape: &p.shape,
+                    transform: p.transform,
+                    lamps: p.lamps,
+                    tint: p.tint,
+                    glow: p.glow,
+                    has_lamps: false,
+                });
+                let (plants, crowns): (Vec<_>, Vec<_>) =
+                    plants::traced(frame.stands, &self.models, view.eye).unzip();
+                let boxes = loaded.items.iter().chain(&moving);
+                let boxes = boxes.map(|i| (i.center, i.half)).chain(crowns);
+                let boxes = boxes.chain(placed.iter().map(|d| (d.center, d.half)));
+                let pieces = spreads.iter().flat_map(|s| &s.pieces);
+                let boxes = boxes.chain(pieces.map(|p| (p.center, p.half)));
+                let mut things: Vec<_> = ground.chain(world).chain(models).chain(plants).collect();
+                let all = glows::gather(&mut things, frame.lights);
+                // A picture holds the names of those that can lead, and has room for 255.
+                let sharp = self.quality.sharp_glows.min(255);
+                let most = [self.quality.glows, sharp].map(|n| n as usize);
+                glowing = glows::chosen(&all, &view, most);
+                let outlooks = if mirrored { self.quality.outlooks } else { 0 };
+                let part = self.rays.part(self.quality.bounce + outlooks);
+                let some = |all: u32| (f64::from(all) * part).ceil() as u32;
+                let setting = bounce::Setting {
+                    eye: view.eye,
+                    seen: &|center, radius| view.sees(center, radius),
+                    environment: &frame.environment,
+                    sky: (self.panorama.as_ref())
+                        .filter(|_| frame.environment.sky.panorama.is_some())
+                        .map(|panorama| &panorama.parts),
+                    lights: frame.lights,
+                    glows: &all,
+                    things,
+                    boxes: boxes.collect(),
+                    turns: some(self.quality.bounce) as usize,
+                    outlooks: some(outlooks),
+                };
+                self.bounce.prepare(&ctx, setting, self.waits)
+            } else {
+                bounce::Rule::default()
+            };
+            (rule, glowing)
+        };
+        let cover = || {
+            if wire {
+                return;
+            }
+            profiler::zone!("cover");
+            let [x, _, z] = frame.camera.eye;
+            let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
+            self.cover.show(&ctx, [x, z], plenty, meadows);
+        };
+        let pool = threads::Pool::shared();
+        let ((rule, glowing), (crops, ())) = pool.join(bounced, || pool.join(plants, cover));
 
+        part.end();
+        let part = profiler::open!("lamps");
         let mut nearest: Vec<_> = (frame.lights.iter())
             .filter(|l| lit && l.range > 0.0 && l.color.iter().any(|c| *c > 0.0))
             .filter(|l| {
@@ -1906,6 +2007,8 @@ impl SceneRenderer {
         if !self.quality.soft_shadows {
             lacks |= without::SOFT_EDGES;
         }
+        part.end();
+        let part = profiler::open!("decals");
         let listed = if wire {
             [0.0; 4]
         } else {
@@ -1923,6 +2026,8 @@ impl SceneRenderer {
         if !mirrored {
             lacks |= without::MIRRORS;
         }
+        part.end();
+        let part = profiler::open!("shaders");
         let glances = targets.glances.is_some() && self.bounce.can_glance(self.waits);
         if !glances {
             lacks |= without::GLANCES;
@@ -1937,6 +2042,8 @@ impl SceneRenderer {
                 .waters
                 .fit(gpu, self.light, (sampling, lacks), self.waits)
             || self.models.graphs.busy();
+        part.end();
+        let part = profiler::open!("lamps: cells");
         let reaches: Vec<_> = nearest.iter().map(|l| lamps::reach(l)).collect();
         let cells = Cells::new(&view, &reaches, first_glowing);
         let [all, bits, maps_of] = &self.lights;
@@ -1944,13 +2051,20 @@ impl SceneRenderer {
         queue.write_buffer(bits, 0, cast_slice(&cells.bits));
         queue.write_buffer(maps_of, 0, cast_slice(&tiles));
 
+        part.end();
+        let part = profiler::open!("lamps: what their maps show");
         // What is in each of those maps, to see which have to be drawn again.
-        let mut wanted: Vec<((usize, usize), Vec<Shading>)> = Vec::new();
+        let mut holders: Vec<(&PointLight, usize)> = Vec::new();
         for ((light, _), own) in casting.iter().zip(&shadowed) {
-            let Some(own) = *own else { continue };
-            if wanted.iter().any(|((other, _), _)| *other == own) {
-                continue;
+            if let Some(own) = *own
+                && holders.iter().all(|(_, other)| *other != own)
+            {
+                holders.push((*light, own));
             }
+        }
+        let frames = self.frames;
+        let lamp_shadows = &self.lamp_shadows;
+        let in_maps = |(light, own): (&PointLight, usize)| {
             let near = |center: Vec3, radius: f32| {
                 let gap = sub(center, light.position);
                 dot(gap, gap) < (light.range + radius).powi(2)
@@ -1961,7 +2075,8 @@ impl SceneRenderer {
                 .collect();
             let dark = |d: &&Drawn| near(d.center, d.radius) && !d.covers(light.position);
             let models: Vec<&Drawn> = solids.iter().filter(dark).collect();
-            for (m, map) in self.lamp_shadows.maps(own).iter().enumerate() {
+            let maps = lamp_shadows.maps(own).iter().enumerate();
+            let shown = maps.map(|(m, map)| {
                 let mut shading = Vec::new();
                 let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut DefaultHasher)| {
                     let mut hash = DefaultHasher::new();
@@ -1974,7 +2089,7 @@ impl SceneRenderer {
                     add((item.center, item.radius), &|hash| {
                         if let Shape::Soup { .. } = item.shape {
                             // Different in every frame.
-                            self.frames.hash(hash);
+                            frames.hash(hash);
                         }
                         item.shape.hash(hash);
                         hash.write(cast_slice(item.packed.transform.as_flattened()));
@@ -1994,33 +2109,37 @@ impl SceneRenderer {
                         add(everywhere, &|hash| still_grounds.hash(hash));
                     }
                 }
-                wanted.push(((own, m), shading));
-            }
-        }
+                ((own, m), shading)
+            });
+            shown.collect::<Vec<_>>()
+        };
+        let wanted: Vec<((usize, usize), Vec<Shading>)> =
+            (threads::Pool::shared().map(holders, in_maps).into_iter())
+                .flatten()
+                .collect();
         let renewed = self
             .lamp_shadows
             .refresh(wanted, self.quality.lamp_updates as usize);
 
-        let mut stream = Vec::new();
-        let mut rows = Vec::new();
+        part.end();
+        let part = profiler::open!("plants: rows");
+        // The memory of the last picture will do.
+        let mut stream = std::mem::take(&mut self.spare.0);
+        let mut rows = std::mem::take(&mut self.spare.1);
+        stream.clear();
+        rows.clear();
         let mut pieces = Vec::new();
-        if !wire {
-            self.grass
-                .press(&ctx, frame.camera.eye, frame.time, frame.presses);
+        let mut planted = plants::Planted::default();
+        let mut mapped = Vec::new();
+        for crop in crops {
+            match crop {
+                Crops::Eye(crop) => planted = crop.gather(&mut rows),
+                Crops::Map(crop) => mapped.push(crop),
+            }
         }
-        let planted = {
-            let shades = (sun, sunlit.then_some(&maps[0]));
-            let fine = size.1 as f32 * self.quality.plants as f32 * 0.01;
-            let trodden = &self.grass.trodden;
-            shapes.seen(
-                frame.stands,
-                (&view, &sight),
-                (fine, sways),
-                shades,
-                trodden,
-                &mut rows,
-            )
-        };
+        let mut mapped = mapped.into_iter();
+        part.end();
+        let part = profiler::open!("maps of the sun: draws");
         // All that is in a map, or of that only what stands still or does not.
         let mut casters = |models: &mut Models,
                            map: &Cascade,
@@ -2046,7 +2165,7 @@ impl SceneRenderer {
                     (Stage::Shadow, list),
                     &solids,
                     chosen,
-                    Order::Toward(sun),
+                    Order::Toward(map.sun()),
                     rows,
                 ),
                 plants,
@@ -2063,18 +2182,11 @@ impl SceneRenderer {
                 let mut places = Vec::new();
                 for place in fresh.places {
                     let part = whole.part(place, map_size);
-                    let within = (sun, &part);
-                    let (plants, list) = if map == far {
-                        let within = (sun, &part, whole.reaches());
-                        // What is far away is never in a list.
-                        (shapes.far(frame.stands, &sight, within, &mut rows), None)
-                    } else if map == 0 {
-                        (Vec::new(), parts.next())
-                    } else {
-                        let plants =
-                            shapes.middle(frame.stands, (&view, &sight), within, &mut rows);
-                        (plants, parts.next())
-                    };
+                    let plants = if map == 0 { None } else { mapped.next() };
+                    let plants = plants.map(|crop| crop.gather(&mut rows));
+                    let plants = plants.unwrap_or_default();
+                    // What is far away is never in a list.
+                    let list = if map == far { None } else { parts.next() };
                     let all = casters(models, &part, Some(true), list, plants, &mut rows);
                     places.push((place, all));
                 }
@@ -2114,6 +2226,8 @@ impl SceneRenderer {
                 });
             }
         }
+        part.end();
+        let part = profiler::open!("lamps: draws");
         let tile_draws: Vec<Casters> = renewed
             .iter()
             .map(|&(own, m, part)| {
@@ -2140,11 +2254,13 @@ impl SceneRenderer {
                         Order::From(tile.eye),
                         &mut rows,
                     ),
-                    plants: shapes.lamp(frame.stands, &sight, tile, &mut rows),
+                    plants: shapes.lamp(frame.stands, &sight, tile).gather(&mut rows),
                     ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
                 }
             })
             .collect();
+        part.end();
+        let part = profiler::open!("draws");
         let visible = |item: &&Item| view.sees(item.center, item.radius);
         let items = || loaded.items.iter().chain(&moving).filter(visible);
         let solid = batch(items().filter(casts), &mut stream);
@@ -2162,7 +2278,8 @@ impl SceneRenderer {
             (scene_stage, Some(0)),
             &placed,
             seen(upright),
-            near,
+            // The pass for depth has gone before.
+            Order::Alike,
             &mut rows,
         );
         let mut deep_models = {
@@ -2208,15 +2325,16 @@ impl SceneRenderer {
             .need(gpu, scene_stage, &shapes.list, &planted.lit);
         self.models
             .need(gpu, Stage::Depth, &shapes.list, &planted.deep);
+        part.end();
+        let part = profiler::open!("grass");
         let grass = if wire {
             Vec::new()
         } else {
             let meadows = loaded.grass.iter().chain(frame.meadows.iter().copied());
-            let [x, _, z] = frame.camera.eye;
-            self.cover
-                .show(&ctx, [x, z], self.quality.plants, meadows.clone());
             self.grass.gather(&ctx, &view, self.quality.plants, meadows)
         };
+        part.end();
+        let part = profiler::open!("particles and glass");
         let mut outlined: Vec<Option<Outlined>> = Vec::new();
         for outline in frame.outlines {
             let of = |d: &Drawn| outline.models.contains(&(d.of as usize));
@@ -2299,9 +2417,12 @@ impl SceneRenderer {
             runs
         };
 
+        part.end();
+        let part = profiler::open!("to the card");
         self.instances.write(&self.ctx, &stream);
         self.placements.write(&self.ctx, &rows);
         self.pieces.write(&self.ctx, &pieces);
+        self.spare = (stream, rows);
         self.soups.write(&self.ctx, &soup_vertices);
         let sprites: Vec<PackedSprite> = frame
             .sprites
@@ -2409,6 +2530,8 @@ impl SceneRenderer {
             let figures = self.models.figures(&view, frame.models);
             queue.write_buffer(&self.figures, 0, bytemuck::bytes_of(&figures));
         }
+        part.end();
+        let part = profiler::open!("sky");
         let sky = Sky {
             // These come in later, and what is below the horizon counts as ground.
             ground: [0.0; 3],
@@ -2427,6 +2550,7 @@ impl SceneRenderer {
             self.clouds.make(&ctx, &mut encoder, given, true, None);
             crate::submit(queue, Some(encoder.finish()));
             self.painted_as = None;
+            self.painted.forget();
         }
         // The land around is part of a computed sky, and that is lit by the sun.
         let lit_by = if sky.air.is_some() {
@@ -2434,11 +2558,23 @@ impl SceneRenderer {
         } else {
             [[0.0; 3]; 2]
         };
-        if sky.panorama.is_none() && self.painted_as != Some((sky, sun, lit_by)) {
+        let light = (sky, sun, lit_by);
+        let same = self.painted_as == Some(light);
+        if sky.panorama.is_none() && !(same && !self.painted.is_partly_old()) {
+            // While the sun creeps along, a few pictures share the work.
+            let slowly = !self.stills
+                && !frame.cut
+                && self
+                    .painted_as
+                    .is_some_and(|old| is_much_like(&old, &light));
+            if !slowly || !self.painted.is_partly_old() {
+                self.painted_as = Some(light);
+            }
             self.blurrer
-                .paint(&self.ctx, &self.clouds.views, &self.painted);
-            self.painted_as = Some((sky, sun, lit_by));
+                .paint(&self.ctx, &self.clouds.views, &mut self.painted, slowly);
         }
+        part.end();
+        let part = profiler::open!("rest");
         let matrices = maps.iter().map(|m| &m.matrix);
         let renewed_maps = || {
             let maps = renewed
@@ -2505,16 +2641,20 @@ impl SceneRenderer {
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&packed));
         }
 
+        part.end();
         choose.end();
 
         // ---- Passes ----
         let record = profiler::open!("passes");
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let next = || {
+            (ctx.device).create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("scene"),
-            });
+            })
+        };
+        let mut encoder = next();
+        // To translate all that for the driver takes longer than anything else here, so several
+        // threads do it, each a part.
+        let mut parts_done = Vec::new();
         if let Some(timer) = &mut self.timer {
             timer.begin(&ctx, self.bounce.groups());
         }
@@ -2535,7 +2675,18 @@ impl SceneRenderer {
         self.hiding.before(&mut encoder, stamps);
         self.bounce.run(&mut encoder, &targets.before, stamps);
         let models = &self.models;
-        let draws = std::cell::Cell::new(0);
+        let draws = std::cell::Cell::new(0_u32);
+        // Ends a part once there is enough in it to be worth a thread.
+        let cut_at = std::cell::Cell::new(0_u32);
+        // What costs as much to hand over as so many draws, but is none.
+        let besides = std::cell::Cell::new(0_u32);
+        let cut = |encoder: &mut wgpu::CommandEncoder, done: &mut Vec<wgpu::CommandEncoder>| {
+            let all = draws.get() + besides.get();
+            if all - cut_at.get() >= WORTH_A_THREAD {
+                cut_at.set(all);
+                done.push(std::mem::replace(encoder, next()));
+            }
+        };
         let supply = |revealed| {
             let placements = self.placements.buffer.as_ref()?;
             Some(From {
@@ -2621,6 +2772,8 @@ impl SceneRenderer {
                 draw_plants(&mut pass, Stage::Shadow, &casters.plants);
                 draw_ground(&mut pass, Stage::Shadow, &casters.ground);
             }
+            drop(pass);
+            cut(&mut encoder, &mut parts_done);
         }
         let parts = [Part::NearShadow, Part::MiddleShadow, Part::FarShadow];
         let draw_casters = |pass: &mut wgpu::RenderPass, casters: &Casters| {
@@ -2658,6 +2811,7 @@ impl SceneRenderer {
         // The far map first: it borrows the room in which the others move on.
         let mut still_layers = self.still_layers.clone();
         for (map, moved) in moved.iter().enumerate().rev() {
+            cut(&mut encoder, &mut parts_done);
             let part = parts[map];
             let live = &self.shadow_layers[map];
             if !moved.keeps {
@@ -2715,6 +2869,7 @@ impl SceneRenderer {
             }
         }
 
+        cut(&mut encoder, &mut parts_done);
         let shades = lit && globals.finish[1] > 0.0;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2777,6 +2932,7 @@ impl SceneRenderer {
                 models.draw(&mut pass, Stage::Depth, &solids, &deep_models, from);
             }
         }
+        cut(&mut encoder, &mut parts_done);
         let enc = &mut encoder;
         let gathers = (targets.nearby.as_ref()).filter(|_| globals.bounced[0] > 0.0);
         let part = Part::Occlusion;
@@ -2800,7 +2956,8 @@ impl SceneRenderer {
             full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
         if let Some(nearby) = gathers {
-            self.bounce.gather(enc, &targets.before, nearby, stamps);
+            self.bounce
+                .gather(&ctx, enc, &targets.before, nearby, stamps);
         } else if let Some(nearby) = targets.nearby.as_ref().filter(|_| shades) {
             // The scene pass reads it there even as long as shaders for bounced light are not ready.
             let [.., open] = &nearby.views[targets.now];
@@ -2835,6 +2992,7 @@ impl SceneRenderer {
             self.quality.plants,
             stamps,
         );
+        besides.set(grass.len() as u32);
         let backdrop = match frame.backdrop {
             Backdrop::Sky => clear,
             Backdrop::Clear => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2867,6 +3025,7 @@ impl SceneRenderer {
                 pass.draw(0..4, 0..sprites.len() as u32);
             }
         };
+        cut(enc, &mut parts_done);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -2894,7 +3053,7 @@ impl SceneRenderer {
             }
             // Grass first: it hides ground that would be expensive to shade.
             if !grass.is_empty() {
-                self.grass.draw(&mut pass, &p.blades);
+                self.grass.draw(&mut pass, &p.blades, f32::INFINITY);
             }
             pass.set_pipeline(mesh_pipeline);
             draw_all(&mut pass, &solid);
@@ -2911,6 +3070,7 @@ impl SceneRenderer {
                 last(&mut pass);
             }
         }
+        cut(enc, &mut parts_done);
         let basin = Basin {
             color: &targets.color,
             depth: &targets.depth,
@@ -3085,7 +3245,7 @@ impl SceneRenderer {
                 }
                 draws.set(draws.get() + (displaced.len() + swayers.len()) as u32);
                 if grass.iter().any(|patch| patch.away < sways) {
-                    self.grass.draw(&mut pass, &adding.blades);
+                    self.grass.draw(&mut pass, &adding.blades, sways);
                 }
                 let kind = (sampling, lacks);
                 let count = self.waters.draw_moved(gpu, &mut pass, &basin, kind);
@@ -3122,18 +3282,11 @@ impl SceneRenderer {
                     TextureView(&temporal.pictures[1 - turn]),
                     Sampler(&self.clamped),
                     self.eyes.state.as_entire_binding(),
+                    TextureView(&temporal.counts[1 - turn]),
                 ],
             );
             let to = &temporal.pictures[turn];
-            full(
-                enc,
-                "upscale",
-                &adding.upscale,
-                &from,
-                to,
-                Part::Resolve,
-                clear,
-            );
+            temporal.add(enc, &adding.upscale, &from, stamps);
             let open = frame.environment.post.shutter;
             if open > 0.0 && self.quality.shutter && frame.display == Display::Lit {
                 let moving = Moving {
@@ -3188,7 +3341,9 @@ impl SceneRenderer {
                 overlay: &targets.overlay.texture,
                 lookup: &self.lookup.0,
             };
-            (ending.bright(&picture), ending.of(&picture))
+            let counts = self.temporal.as_ref().map(|t| &t.counts[turn]);
+            let present = ending.of(&picture, counts.unwrap_or(&self.nothing));
+            (ending.bright(&picture), present)
         });
         let (bright, present) = match &blurred {
             Some((bright, present)) => (bright, present),
@@ -3257,7 +3412,16 @@ impl SceneRenderer {
         }
         record.end();
         let hand_over = profiler::open!("hand over");
-        crate::submit(queue, Some(encoder.finish()));
+        let translate = profiler::open!("for the driver");
+        parts_done.push(encoder);
+        let commands = threads::Pool::shared().map(parts_done, |part: wgpu::CommandEncoder| {
+            let zone = profiler::open!("driver: a part");
+            let done = part.finish();
+            zone.end();
+            done
+        });
+        translate.end();
+        crate::submit(queue, commands);
         hand_over.end();
         if let Some(timer) = &mut self.timer {
             timer.submitted();
@@ -3299,6 +3463,7 @@ impl SceneRenderer {
             decals: listed[2] as u32,
             track_points: if wire { 0 } else { self.decals.sent },
         };
+        self.shapes = Some(shapes);
     }
 
     fn create_targets(&self, shown: Shown) -> Targets {
@@ -3478,7 +3643,11 @@ impl SceneRenderer {
             bloom_from: bloom.iter().map(glows).collect(),
             present_from: finished
                 .iter()
-                .map(|finished| ending.of(finished))
+                .enumerate()
+                .map(|(i, finished)| {
+                    let counts = self.temporal.as_ref().filter(|_| adds);
+                    ending.of(finished, counts.map_or(&self.nothing, |t| &t.counts[i]))
+                })
                 .collect(),
             // New textures read as zero, so an empty overlay is already on the GPU.
             overlay: Overlay {
@@ -3513,7 +3682,8 @@ struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    fn of(&self, finished: &wgpu::TextureView) -> wgpu::BindGroup {
+    /// For a finished picture and how much of it has added up.
+    fn of(&self, finished: &wgpu::TextureView, counts: &wgpu::TextureView) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         let what = [
             self.globals.as_entire_binding(),
@@ -3524,6 +3694,7 @@ impl Ending<'_> {
             self.eyes.state.as_entire_binding(),
             TextureView(&self.eyes.around),
             TextureView(self.lookup),
+            TextureView(counts),
         ];
         let layout = &self.layouts.present;
         bind(&self.ctx.device, "present", layout, &what)
@@ -3588,7 +3759,7 @@ impl SceneRenderer {
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         let panorama = self.panorama.as_ref().filter(|_| surrounded);
-        let around = panorama.unwrap_or(&self.painted);
+        let around = panorama.unwrap_or(&self.painted.around);
         let [colors, details] = &self.decals.views();
         let nothing = &self.nothing;
         let [light, lean, part, open, names, shade] =

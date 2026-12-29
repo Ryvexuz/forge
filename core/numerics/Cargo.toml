@@ -17,5 +17,9 @@ rustfft = { workspace = true }
 name = "nedo_fairing_bench"
 required-features = ["nedo"]
 
+[[example]]
+name = "numerics_perf_bench"
+required-features = ["nedo"]
+
 [lints]
 workspace = true

@@ -30,8 +30,8 @@ pub(super) const SAMPLES: u32 = 4;
 /// How far each pixel has come since the last picture, how much of the history holds, and distance.
 /// For things that move by themselves how far they have come and the distance they had.
 pub(super) const WAY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// What has added up, and how much that is.
-pub(super) const HISTORY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// How much has added up, as a share of the most.
+pub(super) const COUNT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Samples that a pixel of the scene has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +49,11 @@ impl Sampling {
             Self::One => 1,
         }
     }
+}
+
+/// The switch in light.wgsl for pictures that add up, which have one sample.
+fn adds_up(samples: u32) -> (&'static str, f64) {
+    ("adds_up", f64::from(u8::from(samples == 1)))
 }
 
 /// Something for each [`Sampling`], made when it is first needed.
@@ -306,6 +311,7 @@ impl Layouts {
                     storage,
                     image(D3),
                     texture(float(false), D3, false),
+                    plain(false),
                 ],
             ),
             finish: layout("finish", &finish),
@@ -341,6 +347,7 @@ impl Layouts {
                     image(D2),
                     filtering,
                     storage,
+                    image(D2),
                 ],
             ),
             water: layout("water", &[uniform, plain(false), image(D2)]),
@@ -637,6 +644,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
         "upscale",
         wgsl!(
             "globals.wgsl",
+            "stored.wgsl",
             "fullscreen.wgsl",
             "light_scale.wgsl",
             "upscale.wgsl"
@@ -1053,11 +1061,28 @@ const SAMPLED: [&str; 10] = [
     "resolve",
 ];
 
+/// A module of ours, without the counters that would end a loop which has no end: they cost time in every loop. Text that a game brings along goes through `create_shader_module`.
+pub(super) fn trusted(
+    device: &wgpu::Device,
+    text: wgpu::ShaderModuleDescriptor,
+) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        force_loop_bounding: false,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    };
+    // SAFETY: the shaders are ours, and all of their loops count to a limit, go through the bits of a number, which get
+    // fewer, or go up through levels to the last. All other checks stay.
+    unsafe { device.create_shader_module_trusted(text, checks) }
+}
+
 pub(super) fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(name),
-        source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
-    })
+    trusted(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
+        },
+    )
 }
 
 /// What finds the triangles that rays meet.
@@ -1197,7 +1222,10 @@ impl Fitted {
                 samples,
                 cull,
                 front,
-                switches: &[("without", f64::from(without | without::UNSEEN))],
+                switches: &[
+                    ("without", f64::from(without | without::UNSEEN)),
+                    adds_up(samples),
+                ],
                 wire: false,
             }
             .build(&device)
@@ -1338,12 +1366,12 @@ impl Pipelines {
             switches: &[],
             wire: false,
         };
-        let full = |label: &str,
+        let with = |label: &str,
                     layout: &wgpu::BindGroupLayout,
                     module: &wgpu::ShaderModule,
                     fragment: &str,
-                    format: wgpu::TextureFormat,
-                    blend: Option<wgpu::BlendState>| {
+                    (format, blend): (wgpu::TextureFormat, Option<wgpu::BlendState>),
+                    switches: &[(&str, f64)]| {
             Recipe {
                 label,
                 layouts: &[layout],
@@ -1358,10 +1386,18 @@ impl Pipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                switches: &[],
+                switches,
                 wire: false,
             }
             .build(device)
+        };
+        let full = |label: &str,
+                    layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    fragment: &str,
+                    format: wgpu::TextureFormat,
+                    blend: Option<wgpu::BlendState>| {
+            with(label, layout, module, fragment, (format, blend), &[])
         };
         let adding = || {
             let [moved, past, upscale] =
@@ -1384,14 +1420,7 @@ impl Pipelines {
                     .build(device)
                 }),
                 past: full("past", &layouts.past, &past, "fs_past", WAY, None),
-                upscale: full(
-                    "upscale",
-                    &layouts.upscale,
-                    &upscale,
-                    "fs_upscale",
-                    HISTORY,
-                    None,
-                ),
+                upscale: super::temporal::upscaling(device, &layouts.upscale, &upscale, light),
             }
         };
         let one = sampling == Sampling::One;
@@ -1536,13 +1565,13 @@ impl Pipelines {
                     cache: None,
                 })
             },
-            occlusion: full(
+            occlusion: with(
                 "occlusion",
                 &layouts.occlusion,
                 &occlusion,
                 "fs_occlusion",
-                OCCLUSION,
-                None,
+                (OCCLUSION, None),
+                &[adds_up(sampling.count())],
             ),
             blur: full(
                 "occlusion blur",
@@ -1934,6 +1963,7 @@ impl ModelPipelines {
         let switches = [
             ("features", f64::from(key.features)),
             ("without", f64::from(key.without)),
+            adds_up(sampling.count()),
         ];
         let nodes = match key.graph.module {
             0 => None,

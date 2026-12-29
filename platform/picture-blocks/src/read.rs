@@ -23,6 +23,17 @@ pub enum Blocks {
     Bc7,
 }
 
+/// Exact `v as f32 / 255.0` lookup table for 8-bit channel values.
+const U8_TO_F32: [f32; 256] = {
+    let mut table = [0.0_f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
 /// Red, green, blue and alpha of a pixel from 0 to 1.
 pub type Pixel = [f32; 4];
 
@@ -33,6 +44,17 @@ impl Blocks {
             Self::Bc1 { .. } | Self::Bc4 { .. } => 8,
             _ => 16,
         }
+    }
+
+    /// The 16 pixels of a block as 8-bit RGBA, row by row.
+    pub(crate) fn read_rgba8(self, block: &[u8]) -> [[u8; 4]; 16] {
+        if let Self::Bc7 = self {
+            let lo = u64_at(block, 0);
+            let hi = u64_at(block, 8);
+            return bc7(u128::from(lo) | u128::from(hi) << 64);
+        }
+        self.read(block)
+            .map(|px| px.map(|v| (v * 255.0 + 0.5) as u8))
     }
 
     /// The 16 pixels of a block, row by row.
@@ -48,8 +70,9 @@ impl Blocks {
             }
             Self::Bc2 => {
                 let mut out = colors(small(8), false);
+                let alphas = small(0);
                 for (at, pixel) in out.iter_mut().enumerate() {
-                    pixel[3] = (small(0) >> (at * 4) & 0xf) as f32 / 15.0;
+                    pixel[3] = (alphas >> (at * 4) & 0xf) as f32 * (1.0 / 15.0);
                 }
                 out
             }
@@ -78,7 +101,7 @@ impl Blocks {
                 })
             }
             Self::Bc7 => bc7(u128::from(small(0)) | u128::from(small(8)) << 64)
-                .map(|pixel| pixel.map(|value| f32::from(value) / 255.0)),
+                .map(|pixel| pixel.map(|value| U8_TO_F32[usize::from(value)])),
         }
     }
 }
@@ -110,26 +133,46 @@ fn colors(block: u64, three: bool) -> [Pixel; 16] {
 
 /// A single channel: two ends, and 3 bits for each pixel.
 fn channel(block: u64, signed: bool) -> [f32; 16] {
-    let [a, b] = [block as u8, (block >> 8) as u8];
+    let [a_u8, b_u8] = [block as u8, (block >> 8) as u8];
     let (low, first) = match signed {
-        true => (-1.0, a as i8 > b as i8),
-        false => (0.0, a > b),
+        true => (-1.0, a_u8 as i8 > b_u8 as i8),
+        false => (0.0, a_u8 > b_u8),
     };
-    let [a, b] = [a, b].map(|end| match signed {
-        true => (f32::from(end as i8) / 127.0).max(-1.0),
-        false => f32::from(end) / 255.0,
+    let [a, b] = [a_u8, b_u8].map(|end| match signed {
+        true => (f32::from(end as i8) * (1.0 / 127.0)).max(-1.0),
+        false => U8_TO_F32[usize::from(end)],
     });
-    std::array::from_fn(|at| {
-        let index = (block >> (16 + at * 3) & 7) as u8;
-        match (index, first) {
-            (0, _) => a,
-            (1, _) => b,
-            (_, true) => a + (b - a) * f32::from(index - 1) / 7.0,
-            (6, false) => low,
-            (7, false) => 1.0,
-            (_, false) => a + (b - a) * f32::from(index - 1) / 5.0,
-        }
-    })
+    let diff = b - a;
+    let palette = if first {
+        [
+            a,
+            b,
+            a + diff * (1.0 / 7.0),
+            a + diff * (2.0 / 7.0),
+            a + diff * (3.0 / 7.0),
+            a + diff * (4.0 / 7.0),
+            a + diff * (5.0 / 7.0),
+            a + diff * (6.0 / 7.0),
+        ]
+    } else {
+        [
+            a,
+            b,
+            a + diff * (1.0 / 5.0),
+            a + diff * (2.0 / 5.0),
+            a + diff * (3.0 / 5.0),
+            a + diff * (4.0 / 5.0),
+            low,
+            1.0,
+        ]
+    };
+    let mut bits = block >> 16;
+    let mut out = [0.0_f32; 16];
+    for slot in &mut out {
+        *slot = palette[(bits & 7) as usize];
+        bits >>= 3;
+    }
+    out
 }
 
 /// One of the eight ways to divide the bits of a BC7 block.
@@ -218,6 +261,19 @@ impl Bits {
     }
 }
 
+const SHARE2: [u16; 4] = [0, 21, 43, 64];
+const SHARE3: [u16; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+const SHARE4: [u16; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+
+#[inline]
+fn share_table(bits: u32) -> &'static [u16] {
+    match bits {
+        2 => &SHARE2,
+        3 => &SHARE3,
+        _ => &SHARE4,
+    }
+}
+
 fn bc7(block: u128) -> [[u8; 4]; 16] {
     let number = block.trailing_zeros();
     let Some(mode) = MODES.get(number as usize) else {
@@ -231,14 +287,16 @@ fn bc7(block: u128) -> [[u8; 4]; 16] {
 
     // Channel by channel, for both ends of every area.
     let ends = mode.areas * 2;
-    let mut values = [[0_u8; 4]; 6];
+    let mut raw = [[0_u8; 4]; 6];
     for channel in 0..4 {
         let count = if channel == 3 { mode.alpha } else { mode.color };
-        for end in &mut values[..ends] {
-            end[channel] = bits.take(count);
+        if count > 0 {
+            for end in &mut raw[..ends] {
+                end[channel] = bits.take(count);
+            }
         }
     }
-    let mut low = [0; 6];
+    let mut low = [0_u8; 6];
     match mode.low_bits {
         LowBits::None => {}
         LowBits::Each => low[..ends].iter_mut().for_each(|bit| *bit = bits.take(1)),
@@ -249,68 +307,80 @@ fn bc7(block: u128) -> [[u8; 4]; 16] {
         }
     }
     let more = u32::from(mode.low_bits != LowBits::None);
-    for (end, low) in values.iter_mut().zip(low) {
-        for (channel, value) in end.iter_mut().enumerate() {
+    let mut values = [[0_u16; 4]; 6];
+    for i in 0..ends {
+        let lo = if more == 1 { low[i] } else { 0 };
+        for channel in 0..4 {
             let count = if channel == 3 { mode.alpha } else { mode.color };
             if count == 0 {
-                *value = 255;
+                values[i][channel] = 255;
                 continue;
             }
-            let count = count + more;
-            let whole = (*value << more | if more == 1 { low } else { 0 }) << (8 - count);
+            let total = count + more;
+            let whole = ((raw[i][channel] << more) | lo) << (8 - total);
             // The highest bits again below the lowest, so that all ones are white.
-            *value = whole | whole.checked_shr(count).unwrap_or(0);
+            values[i][channel] = u16::from(whole | whole.checked_shr(total).unwrap_or(0));
         }
     }
 
-    let area = |at: usize| match mode.areas {
-        1 => 0,
-        2 => usize::from(TWO[shape] >> at & 1),
-        _ => (THREE[shape] >> (at * 2) & 3) as usize,
-    };
     // These have one bit less, because their highest one is always 0.
-    let first = |at: usize| match mode.areas {
-        1 => at == 0,
-        2 => at == 0 || at == usize::from(TWO_SECOND[shape]),
-        _ => {
-            let others = [THREE_SECOND[shape], THREE_THIRD[shape]];
-            at == 0 || others.map(usize::from).contains(&at)
-        }
+    let first_mask: u16 = match mode.areas {
+        1 => 1,
+        2 => 1 | (1_u16 << TWO_SECOND[shape]),
+        _ => 1 | (1_u16 << THREE_SECOND[shape]) | (1_u16 << THREE_THIRD[shape]),
     };
-    let index: [u8; 16] = std::array::from_fn(|at| bits.take(mode.index - u32::from(first(at))));
-    let other: [u8; 16] = std::array::from_fn(|at| match mode.other {
-        0 => 0,
-        count => bits.take(count - u32::from(at == 0)),
-    });
-    std::array::from_fn(|at| {
-        let one = share(mode.index, index[at]);
-        let two = if mode.other == 0 {
-            one
+    let mut index = [0_u8; 16];
+    for (at, slot) in index.iter_mut().enumerate() {
+        let less = u32::from((first_mask >> at) & 1 != 0);
+        *slot = bits.take(mode.index - less);
+    }
+    let mut other = [0_u8; 16];
+    if mode.other != 0 {
+        other[0] = bits.take(mode.other - 1);
+        for slot in &mut other[1..] {
+            *slot = bits.take(mode.other);
+        }
+    }
+
+    let one_tbl = share_table(mode.index);
+    let two_tbl = if mode.other == 0 {
+        one_tbl
+    } else {
+        share_table(mode.other)
+    };
+    let two_bits = if mode.areas == 2 { TWO[shape] } else { 0 };
+    let three_bits = if mode.areas == 3 { THREE[shape] } else { 0 };
+    let mut out = [[0_u8; 4]; 16];
+
+    for (at, dst) in out.iter_mut().enumerate() {
+        let one = one_tbl[usize::from(index[at])];
+        let (color, alpha) = if mode.other == 0 {
+            (one, one)
         } else {
-            share(mode.other, other[at])
+            let two = two_tbl[usize::from(other[at])];
+            if swapped { (two, one) } else { (one, two) }
         };
-        let (color, alpha) = if swapped { (two, one) } else { (one, two) };
-        let pair = area(at) * 2;
-        let mut pixel: [u8; 4] = std::array::from_fn(|channel| {
-            let share = if channel == 3 { alpha } else { color };
-            let [a, b] = [values[pair], values[pair + 1]].map(|end| u16::from(end[channel]));
-            ((a * (64 - share) + b * share + 32) >> 6) as u8
-        });
+        let pair = match mode.areas {
+            1 => 0,
+            2 => (usize::from(two_bits >> at) & 1) * 2,
+            _ => ((three_bits >> (at * 2)) as usize & 3) * 2,
+        };
+        let a = values[pair];
+        let b = values[pair + 1];
+        let ic = 64 - color;
+        let ia = 64 - alpha;
+        let mut pixel = [
+            ((a[0] * ic + b[0] * color + 32) >> 6) as u8,
+            ((a[1] * ic + b[1] * color + 32) >> 6) as u8,
+            ((a[2] * ic + b[2] * color + 32) >> 6) as u8,
+            ((a[3] * ia + b[3] * alpha + 32) >> 6) as u8,
+        ];
         if rotation > 0 {
             pixel.swap(3, rotation - 1);
         }
-        pixel
-    })
-}
-
-/// How much of the second end an index means, in parts of 64.
-fn share(bits: u32, index: u8) -> u16 {
-    let index = usize::from(index);
-    match bits {
-        2 => [0, 21, 43, 64][index],
-        3 => [0, 9, 18, 27, 37, 46, 55, 64][index],
-        _ => [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64][index],
+        *dst = pixel;
     }
+    out
 }
 
 /// How two areas lie in a block: a bit for each pixel.

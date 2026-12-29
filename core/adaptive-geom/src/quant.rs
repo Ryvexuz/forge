@@ -1,5 +1,67 @@
 //! Quantization, octahedral normal encoding, bounding volumes, and backface normal cones.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast deterministic non-cryptographic hasher for internal spatial/index hash maps.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add_word(u64::from_ne_bytes(*c));
+        }
+        if !rest.is_empty() {
+            let mut tail = 0_u64;
+            for (i, &b) in rest.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.add_word(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add_word(i as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
 /// Basic 3D vector helpers (crate-public for clean internal reuse).
 #[inline]
 pub(crate) fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

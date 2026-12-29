@@ -167,10 +167,9 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>, PngError> {
     };
     // PNG 16-bit samples are big-endian on the wire; Image stores native little-endian u16 bytes.
     if image.sample == SampleFormat::U16 {
-        let mut be = Vec::with_capacity(image.data.len());
-        for ch in image.data.as_chunks::<2>().0 {
-            be.push(ch[1]);
-            be.push(ch[0]);
+        let mut be = vec![0_u8; image.data.len()];
+        for (src, dst) in image.data.as_chunks::<2>().0.iter().zip(be.as_chunks_mut::<2>().0) {
+            *dst = [src[1], src[0]];
         }
         return encode_png_raw(image.width, image.height, bit_depth, &ct, &be);
     }
@@ -322,7 +321,7 @@ where
 
 /// Decodes PNG into a uniform plain `Image` (`U8` for `<= 8`-bit, native LE `U16` for 16-bit).
 pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError> {
-    let raw = decode_png_raw(bytes, limits)?;
+    let mut raw = decode_png_raw(bytes, limits)?;
     let w = raw.width as usize;
     let h = raw.height as usize;
     let px = w
@@ -348,10 +347,8 @@ pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError
                 raw.data.len()
             )));
         }
-        let mut le = Vec::with_capacity(raw.data.len());
-        for ch in raw.data.as_chunks::<2>().0 {
-            le.push(ch[1]);
-            le.push(ch[0]);
+        for ch in raw.data.as_chunks_mut::<2>().0 {
+            ch.swap(0, 1);
         }
         return Ok(Image {
             width: raw.width,
@@ -359,15 +356,52 @@ pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError
             channels,
             sample: SampleFormat::U16,
             color: ColorTag::Srgb,
-            data: le,
+            data: raw.data,
         });
     }
 
-    if let PngColorType::Indexed { .. } = &raw.color_type {
-        let rgba16 = raw.to_rgba16()?;
-        let mut rgba8 = Vec::with_capacity(rgba16.len());
-        for v in rgba16 {
-            rgba8.push((v >> 8) as u8);
+    if let PngColorType::Indexed {
+        palette_rgb,
+        trns_alpha,
+    } = &raw.color_type
+    {
+        let out_len = px
+            .checked_mul(4)
+            .ok_or_else(|| PngError::InvalidParameter("PNG RGBA8 buffer overflow".into()))?;
+        let (_, expected_len) = checked_expected_packed_len(w, h, raw.bit_depth)?;
+        if raw.data.len() != expected_len {
+            return Err(PngError::InvalidParameter(format!(
+                "packed PNG payload length mismatch: expected {expected_len}, got {}",
+                raw.data.len()
+            )));
+        }
+        let entries = (palette_rgb.len() / 3).min(256);
+        let mut lut = [[0_u8; 4]; 256];
+        for (idx, slot) in lut.iter_mut().enumerate().take(entries) {
+            let base = idx * 3;
+            let a = trns_alpha.as_ref().and_then(|t| t.get(idx).copied()).unwrap_or(255);
+            *slot = [palette_rgb[base], palette_rgb[base + 1], palette_rgb[base + 2], a];
+        }
+        let mut rgba8 = vec![0_u8; out_len];
+        if raw.bit_depth == 8 {
+            if entries < 256 && raw.data.iter().any(|&s| usize::from(s) >= entries) {
+                return Err(PngError::Decode("palette index out of range".into()));
+            }
+            for (&sample, dst) in raw.data.iter().zip(rgba8.as_chunks_mut::<4>().0) {
+                *dst = lut[usize::from(sample)];
+            }
+        } else {
+            let mut out_iter = rgba8.as_chunks_mut::<4>().0.iter_mut();
+            for_each_packed_sample(&raw.data, w, h, raw.bit_depth, |sample| {
+                let idx = usize::from(sample);
+                if idx >= entries {
+                    return Err(PngError::Decode("palette index out of range".into()));
+                }
+                if let Some(dst) = out_iter.next() {
+                    *dst = lut[idx];
+                }
+                Ok(())
+            })?;
         }
         return Ok(Image {
             width: raw.width,
@@ -452,93 +486,126 @@ impl DecodedPng {
             Ok(())
         };
 
-        let mut out = Vec::with_capacity(out_len);
+        let mut out = vec![0_u16; out_len];
         match &self.color_type {
             PngColorType::Rgba if self.bit_depth == 16 => {
                 check_len(px * 8)?;
-                for ch in self.data.as_chunks::<2>().0 {
-                    out.push(u16::from_be_bytes([ch[0], ch[1]]));
+                for (ch, dst) in self.data.as_chunks::<2>().0.iter().zip(&mut out) {
+                    *dst = u16::from_be_bytes([ch[0], ch[1]]);
                 }
             }
             PngColorType::Rgba if self.bit_depth == 8 => {
                 check_len(px * 4)?;
-                for &v in &self.data {
-                    out.push(u16::from(v) * 257);
+                for (&v, dst) in self.data.iter().zip(&mut out) {
+                    *dst = u16::from(v) * 257;
                 }
             }
             PngColorType::Rgb if self.bit_depth == 8 => {
                 check_len(px * 3)?;
-                for px in self.data.as_chunks::<3>().0 {
-                    out.push(u16::from(px[0]) * 257);
-                    out.push(u16::from(px[1]) * 257);
-                    out.push(u16::from(px[2]) * 257);
-                    out.push(0xFFFF);
+                for (px, dst) in self.data.as_chunks::<3>().0.iter().zip(out.as_chunks_mut::<4>().0) {
+                    *dst = [
+                        u16::from(px[0]) * 257,
+                        u16::from(px[1]) * 257,
+                        u16::from(px[2]) * 257,
+                        0xFFFF,
+                    ];
                 }
             }
             PngColorType::Rgb if self.bit_depth == 16 => {
                 check_len(px * 6)?;
-                for px in self.data.as_chunks::<6>().0 {
-                    out.push(u16::from_be_bytes([px[0], px[1]]));
-                    out.push(u16::from_be_bytes([px[2], px[3]]));
-                    out.push(u16::from_be_bytes([px[4], px[5]]));
-                    out.push(0xFFFF);
+                for (px, dst) in self.data.as_chunks::<6>().0.iter().zip(out.as_chunks_mut::<4>().0) {
+                    *dst = [
+                        u16::from_be_bytes([px[0], px[1]]),
+                        u16::from_be_bytes([px[2], px[3]]),
+                        u16::from_be_bytes([px[4], px[5]]),
+                        0xFFFF,
+                    ];
                 }
             }
             PngColorType::Grey if matches!(self.bit_depth, 1 | 2 | 4) => {
                 let depth = self.bit_depth;
+                let mut out_iter = out.as_chunks_mut::<4>().0.iter_mut();
                 for_each_packed_sample(&self.data, w, h, depth, |sample| {
                     let v = sub_byte_scale_u16(depth, sample)?;
-                    out.extend_from_slice(&[v, v, v, 0xFFFF]);
+                    if let Some(dst) = out_iter.next() {
+                        *dst = [v, v, v, 0xFFFF];
+                    }
                     Ok(())
                 })?;
             }
             PngColorType::Grey if self.bit_depth == 8 => {
                 check_len(px)?;
-                for &g in &self.data {
+                for (&g, dst) in self.data.iter().zip(out.as_chunks_mut::<4>().0) {
                     let v = u16::from(g) * 257;
-                    out.extend_from_slice(&[v, v, v, 0xFFFF]);
+                    *dst = [v, v, v, 0xFFFF];
                 }
             }
             PngColorType::Grey if self.bit_depth == 16 => {
                 check_len(px * 2)?;
-                for ch in self.data.as_chunks::<2>().0 {
+                for (ch, dst) in self.data.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<4>().0) {
                     let v = u16::from_be_bytes([ch[0], ch[1]]);
-                    out.extend_from_slice(&[v, v, v, 0xFFFF]);
+                    *dst = [v, v, v, 0xFFFF];
                 }
             }
             PngColorType::GreyAlpha if self.bit_depth == 8 => {
                 check_len(px * 2)?;
-                for px in self.data.as_chunks::<2>().0 {
+                for (px, dst) in self.data.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<4>().0) {
                     let g = u16::from(px[0]) * 257;
                     let a = u16::from(px[1]) * 257;
-                    out.extend_from_slice(&[g, g, g, a]);
+                    *dst = [g, g, g, a];
                 }
             }
             PngColorType::GreyAlpha if self.bit_depth == 16 => {
                 check_len(px * 4)?;
-                for px in self.data.as_chunks::<4>().0 {
+                for (px, dst) in self.data.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
                     let g = u16::from_be_bytes([px[0], px[1]]);
                     let a = u16::from_be_bytes([px[2], px[3]]);
-                    out.extend_from_slice(&[g, g, g, a]);
+                    *dst = [g, g, g, a];
                 }
             }
             PngColorType::Indexed {
                 palette_rgb,
                 trns_alpha,
             } => {
-                for_each_packed_sample(&self.data, w, h, self.bit_depth, |sample| {
-                    let idx = usize::from(sample);
+                let (_, expected_len) = checked_expected_packed_len(w, h, self.bit_depth)?;
+                if self.data.len() != expected_len {
+                    return Err(PngError::InvalidParameter(format!(
+                        "packed PNG payload length mismatch: expected {expected_len}, got {}",
+                        self.data.len()
+                    )));
+                }
+                let entries = (palette_rgb.len() / 3).min(256);
+                let mut lut = [[0_u16; 4]; 256];
+                for (idx, slot) in lut.iter_mut().enumerate().take(entries) {
                     let base = idx * 3;
-                    if base + 2 >= palette_rgb.len() {
+                    let a = trns_alpha.as_ref().and_then(|t| t.get(idx).copied()).unwrap_or(255);
+                    *slot = [
+                        u16::from(palette_rgb[base]) * 257,
+                        u16::from(palette_rgb[base + 1]) * 257,
+                        u16::from(palette_rgb[base + 2]) * 257,
+                        u16::from(a) * 257,
+                    ];
+                }
+                if self.bit_depth == 8 {
+                    if entries < 256 && self.data.iter().any(|&s| usize::from(s) >= entries) {
                         return Err(PngError::Decode("palette index out of range".into()));
                     }
-                    let a = trns_alpha.as_ref().and_then(|t| t.get(idx).copied()).unwrap_or(255);
-                    out.push(u16::from(palette_rgb[base]) * 257);
-                    out.push(u16::from(palette_rgb[base + 1]) * 257);
-                    out.push(u16::from(palette_rgb[base + 2]) * 257);
-                    out.push(u16::from(a) * 257);
-                    Ok(())
-                })?;
+                    for (&sample, dst) in self.data.iter().zip(out.as_chunks_mut::<4>().0) {
+                        *dst = lut[usize::from(sample)];
+                    }
+                } else {
+                    let mut out_iter = out.as_chunks_mut::<4>().0.iter_mut();
+                    for_each_packed_sample(&self.data, w, h, self.bit_depth, |sample| {
+                        let idx = usize::from(sample);
+                        if idx >= entries {
+                            return Err(PngError::Decode("palette index out of range".into()));
+                        }
+                        if let Some(dst) = out_iter.next() {
+                            *dst = lut[idx];
+                        }
+                        Ok(())
+                    })?;
+                }
             }
             _ => {
                 return Err(PngError::InvalidParameter(format!(

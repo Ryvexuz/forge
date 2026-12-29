@@ -116,12 +116,11 @@ impl Feet {
         above: Mat4,
         pose: &Pose,
     ) -> Result<Vec<(Vec3, f64)>, AnimError> {
-        let world = skeleton.compute_world_transforms(pose)?;
         let spot = |leg: &Leg| {
-            let at = above.transform_point(world[leg.foot].translation());
-            (at, leg.reach)
+            let at = skeleton.world_transform(pose, leg.foot)?.translation();
+            Ok((above.transform_point(at), leg.reach))
         };
-        Ok(self.legs.iter().map(spot).collect())
+        self.legs.iter().map(spot).collect()
     }
 
     /// Changes a pose for the ground under each foot, in the order of [`Self::spots`].

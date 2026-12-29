@@ -240,7 +240,7 @@ impl<'a> Gaze<'a> {
         for &(index, rates) in &laid.bent {
             let part = &model.parts[index];
             let weights = super::models::weights_of(part, p.weights);
-            let nearest = (part.spheres_at(joints, weights).into_iter())
+            let nearest = (part.spheres_at(joints, weights))
                 .map(|(center, radius)| {
                     self.pixel(moved(&p.transform, center), [radius * scale; 3])
                 })

@@ -7,10 +7,36 @@ use core::ops::{Add, Mul, Sub};
 use rustfft::{Fft, FftPlanner, num_complex::Complex as RustFftComplex};
 use std::sync::Arc;
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Complex {
     pub re: f64,
     pub im: f64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Complex>() == core::mem::size_of::<RustFftComplex<f64>>());
+    assert!(core::mem::align_of::<Complex>() == core::mem::align_of::<RustFftComplex<f64>>());
+    assert!(
+        core::mem::offset_of!(Complex, re) == core::mem::offset_of!(RustFftComplex<f64>, re)
+    );
+    assert!(
+        core::mem::offset_of!(Complex, im) == core::mem::offset_of!(RustFftComplex<f64>, im)
+    );
+};
+
+#[inline]
+fn as_rustfft_slice_mut(buf: &mut [Complex]) -> &mut [RustFftComplex<f64>] {
+    // SAFETY: Both `Complex` and `rustfft::num_complex::Complex<f64>` are `#[repr(C)]`
+    // structs with identical size, alignment, and `(re, im)` `f64` field offsets,
+    // verified by the compile-time assertions above. The returned slice preserves
+    // length, exclusivity, and lifetime.
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            buf.as_mut_ptr().cast::<RustFftComplex<f64>>(),
+            buf.len(),
+        )
+    }
 }
 
 impl Complex {
@@ -141,7 +167,7 @@ impl FftPlan {
         buf: &mut [Complex],
         scratch: &mut [RustFftComplex<f64>],
     ) -> Result<(), NumericsError> {
-        self.process_with_buffers(buf, scratch, &mut Vec::new(), false)
+        self.process_in_place(buf, scratch, false)
     }
 
     pub fn inverse_in_place_with_scratch(
@@ -149,32 +175,26 @@ impl FftPlan {
         buf: &mut [Complex],
         scratch: &mut [RustFftComplex<f64>],
     ) -> Result<(), NumericsError> {
-        self.process_with_buffers(buf, scratch, &mut Vec::new(), true)
+        self.process_in_place(buf, scratch, true)
     }
 
-    fn process_with_buffers(
+    pub(crate) fn process_in_place(
         &self,
         buf: &mut [Complex],
         scratch: &mut [RustFftComplex<f64>],
-        work: &mut Vec<RustFftComplex<f64>>,
         inverse: bool,
     ) -> Result<(), NumericsError> {
         check_len(self.len, buf.len())?;
         if scratch.len() < self.scratch_len {
             return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
         }
-        work.clear();
-        work.extend(buf.iter().map(|c| RustFftComplex::new(c.re, c.im)));
         let fft = if inverse { &self.inv } else { &self.fwd };
-        fft.process_with_scratch(work, &mut scratch[..self.scratch_len]);
+        fft.process_with_scratch(as_rustfft_slice_mut(buf), &mut scratch[..self.scratch_len]);
         if inverse {
             let scale = 1.0 / self.len as f64;
-            for (dst, src) in buf.iter_mut().zip(work.iter()) {
-                *dst = Complex::new(src.re * scale, src.im * scale);
-            }
-        } else {
-            for (dst, src) in buf.iter_mut().zip(work.iter()) {
-                *dst = Complex::new(src.re, src.im);
+            for dst in buf.iter_mut() {
+                dst.re *= scale;
+                dst.im *= scale;
             }
         }
         Ok(())

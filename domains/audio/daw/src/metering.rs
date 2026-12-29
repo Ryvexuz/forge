@@ -309,12 +309,28 @@ pub const TRUE_PEAK_COEFFICIENTS: [[f64; TRUE_PEAK_TAPS_PER_PHASE]; TRUE_PEAK_PH
     ],
 ];
 
+/// Transposed BS.1770-4 true-peak coefficients: `TRUE_PEAK_COEFFS_T[tap][phase]`.
+const TRUE_PEAK_COEFFS_T: [[f64; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE] = {
+    let mut t = [[0.0_f64; TRUE_PEAK_PHASES]; TRUE_PEAK_TAPS_PER_PHASE];
+    let mut k = 0;
+    while k < TRUE_PEAK_TAPS_PER_PHASE {
+        let mut p = 0;
+        while p < TRUE_PEAK_PHASES {
+            t[k][p] = TRUE_PEAK_COEFFICIENTS[p][k];
+            p += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
 /// Single-channel 4x oversampling true-peak detector (BS.1770-4 Annex 2).
 ///
 /// The running peak covers both the original samples and every interpolated phase.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TruePeakDetector {
-    history: [f64; TRUE_PEAK_TAPS_PER_PHASE],
+    /// Mirrored history `[0..24]` so `&history[head..head + 12]` is always contiguous.
+    history: [f64; TRUE_PEAK_TAPS_PER_PHASE * 2],
     head: usize,
     peak: f64,
 }
@@ -328,27 +344,148 @@ impl Default for TruePeakDetector {
 impl TruePeakDetector {
     pub fn new() -> Self {
         Self {
-            history: [0.0; TRUE_PEAK_TAPS_PER_PHASE],
+            history: [0.0; TRUE_PEAK_TAPS_PER_PHASE * 2],
             head: 0,
             peak: 0.0,
         }
     }
 
+    #[inline]
+    fn push_sample(&mut self, x: f64) -> &[f64; TRUE_PEAK_TAPS_PER_PHASE] {
+        self.head = if self.head == 0 {
+            TRUE_PEAK_TAPS_PER_PHASE - 1
+        } else {
+            self.head - 1
+        };
+        self.history[self.head] = x;
+        self.history[self.head + TRUE_PEAK_TAPS_PER_PHASE] = x;
+        self.history[self.head..self.head + TRUE_PEAK_TAPS_PER_PHASE]
+            .try_into()
+            .unwrap()
+    }
+
+    #[inline]
+    fn eval_phases_scalar(win: &[f64; TRUE_PEAK_TAPS_PER_PHASE], x: f64) -> f64 {
+        let mut a0 = 0.0;
+        let mut a1 = 0.0;
+        let mut a2 = 0.0;
+        let mut a3 = 0.0;
+        for k in 0..TRUE_PEAK_TAPS_PER_PHASE {
+            let s = win[k];
+            let c = &TRUE_PEAK_COEFFS_T[k];
+            a0 += s * c[0];
+            a1 += s * c[1];
+            a2 += s * c[2];
+            a3 += s * c[3];
+        }
+        x.abs()
+            .max(a0.abs())
+            .max(a1.abs())
+            .max(a2.abs())
+            .max(a3.abs())
+    }
+
     /// Pushes one input sample and returns the largest magnitude among it and the four
     /// interpolated outputs it completes.
     pub fn process(&mut self, x: f64) -> f64 {
-        self.head = (self.head + TRUE_PEAK_TAPS_PER_PHASE - 1) % TRUE_PEAK_TAPS_PER_PHASE;
-        self.history[self.head] = x;
-        let mut local = x.abs();
-        for phase in &TRUE_PEAK_COEFFICIENTS {
-            let mut acc = 0.0;
-            for (k, h) in phase.iter().enumerate() {
-                acc += h * self.history[(self.head + k) % TRUE_PEAK_TAPS_PER_PHASE];
-            }
-            local = local.max(acc.abs());
-        }
+        let win = self.push_sample(x);
+        let local = Self::eval_phases_scalar(win, x);
         self.peak = self.peak.max(local);
         local
+    }
+
+    /// Processes a stereo interleaved slice for channel `ch` (`0` or `1`), updating `self.peak`.
+    fn process_stereo_channel(&mut self, samples: &[[f64; 2]], ch: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime feature check confirmed AVX2 and FMA support.
+            unsafe {
+                self.process_stereo_channel_avx2(samples, ch);
+            }
+            return;
+        }
+        self.process_stereo_channel_scalar(samples, ch);
+    }
+
+    fn process_stereo_channel_scalar(&mut self, samples: &[[f64; 2]], ch: usize) {
+        let mut peak = self.peak;
+        for frame in samples {
+            let x = frame[ch];
+            let win = self.push_sample(x);
+            let local = Self::eval_phases_scalar(win, x);
+            peak = peak.max(local);
+        }
+        self.peak = peak;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn process_stereo_channel_avx2(&mut self, samples: &[[f64; 2]], ch: usize) {
+        use core::arch::x86_64::{
+            _mm256_andnot_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_max_pd, _mm256_mul_pd,
+            _mm256_set1_pd, _mm256_storeu_pd,
+        };
+        let sign_mask = _mm256_set1_pd(-0.0_f64);
+        let mut max_vec = _mm256_set1_pd(self.peak);
+        let mut sample_peak = self.peak;
+
+        // Preload all 12 transposed coefficient rows (each 4x f64) into registers.
+        // SAFETY: `TRUE_PEAK_COEFFS_T` has 12 rows of 4 `f64`s (32 bytes each).
+        let (c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11) = unsafe {
+            (
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[0].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[1].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[2].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[3].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[4].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[5].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[6].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[7].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[8].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[9].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[10].as_ptr()),
+                _mm256_loadu_pd(TRUE_PEAK_COEFFS_T[11].as_ptr()),
+            )
+        };
+
+        let mut head = self.head;
+        let hist = &mut self.history;
+        for frame in samples {
+            let x = frame[ch];
+            sample_peak = sample_peak.max(x.abs());
+            head = if head == 0 {
+                TRUE_PEAK_TAPS_PER_PHASE - 1
+            } else {
+                head - 1
+            };
+            hist[head] = x;
+            hist[head + TRUE_PEAK_TAPS_PER_PHASE] = x;
+            let w = &hist[head..head + TRUE_PEAK_TAPS_PER_PHASE];
+            let mut acc = _mm256_mul_pd(_mm256_set1_pd(w[0]), c0);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[1]), c1, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[2]), c2, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[3]), c3, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[4]), c4, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[5]), c5, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[6]), c6, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[7]), c7, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[8]), c8, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[9]), c9, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[10]), c10, acc);
+            acc = _mm256_fmadd_pd(_mm256_set1_pd(w[11]), c11, acc);
+            let abs_acc = _mm256_andnot_pd(sign_mask, acc);
+            max_vec = _mm256_max_pd(max_vec, abs_acc);
+        }
+        self.head = head;
+        let mut lanes = [0.0_f64; 4];
+        // SAFETY: `lanes` has 4 `f64` elements.
+        unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), max_vec) };
+        self.peak = sample_peak
+            .max(lanes[0])
+            .max(lanes[1])
+            .max(lanes[2])
+            .max(lanes[3]);
     }
 
     /// Feeds zeros through the interpolator so the samples at the end of the signal are
@@ -463,56 +600,152 @@ pub fn measure_stereo(
     if samples.is_empty() {
         return Err(MeterError::EmptyBuffer);
     }
-    if samples.iter().flatten().any(|s| !s.is_finite()) {
-        return Err(MeterError::NonFiniteSample);
+    for frame in samples {
+        if !(frame[0].is_finite() && frame[1].is_finite()) {
+            return Err(MeterError::NonFiniteSample);
+        }
     }
 
     let frames = samples.len();
-    let mut k_filters = [
-        KWeightFilter::new(sample_rate)?,
-        KWeightFilter::new(sample_rate)?,
-    ];
-    let mut tp = [TruePeakDetector::new(), TruePeakDetector::new()];
-    let mut prefix = Vec::with_capacity(frames + 1);
-    prefix.push(0.0);
-    let mut running = 0.0;
+    let k_template = KWeightFilter::new(sample_rate)?;
+    let (shelf, highpass) = k_template.coefficients();
+
+    let mom_win = samples_for(sample_rate, 0.4);
+    let st_win = samples_for(sample_rate, 3.0);
+    let hop = samples_for(sample_rate, 0.1);
+    let use_hop_prefix =
+        hop > 0 && mom_win.is_multiple_of(hop) && st_win.is_multiple_of(hop) && frames >= mom_win;
+
+    let mut hop_prefix = if use_hop_prefix {
+        let mut v = Vec::with_capacity(frames / hop + 2);
+        v.push(0.0_f64);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut full_prefix = if use_hop_prefix {
+        Vec::new()
+    } else {
+        let mut v = Vec::with_capacity(frames + 1);
+        v.push(0.0_f64);
+        v
+    };
+
+    let mut running = 0.0_f64;
     let mut sample_peak = 0.0_f64;
-    let mut sq_sum = 0.0;
-    let mut sums = [0.0; 2];
+    let mut sq_sum = 0.0_f64;
+    let mut sum_l = 0.0_f64;
+    let mut sum_r = 0.0_f64;
     let mut clipped_samples = 0u64;
 
-    for frame in samples {
-        let mut weighted = 0.0;
-        for ch in 0..2 {
-            let x = frame[ch];
-            let k = k_filters[ch].process(x);
-            weighted += k * k;
-            tp[ch].process(x);
-            sample_peak = sample_peak.max(x.abs());
-            sq_sum += x * x;
-            sums[ch] += x;
-            if x.abs() >= 1.0 {
-                clipped_samples += 1;
+    // Pass 1: K-weighting (SSE2 stereo on x86_64) + sample stats + prefix energy sums.
+    let mut sh_z1_l = 0.0_f64;
+    let mut sh_z2_l = 0.0_f64;
+    let mut sh_z1_r = 0.0_f64;
+    let mut sh_z2_r = 0.0_f64;
+    let mut hp_z1_l = 0.0_f64;
+    let mut hp_z2_l = 0.0_f64;
+    let mut hp_z1_r = 0.0_f64;
+    let mut hp_z2_r = 0.0_f64;
+
+    if use_hop_prefix {
+        let mut hop_rem = hop;
+        for frame in samples {
+            let xl = frame[0];
+            let xr = frame[1];
+
+            let sl = shelf.b0 * xl + sh_z1_l;
+            sh_z1_l = shelf.b1 * xl - shelf.a1 * sl + sh_z2_l;
+            sh_z2_l = shelf.b2 * xl - shelf.a2 * sl;
+            let kl = highpass.b0 * sl + hp_z1_l;
+            hp_z1_l = highpass.b1 * sl - highpass.a1 * kl + hp_z2_l;
+            hp_z2_l = highpass.b2 * sl - highpass.a2 * kl;
+
+            let sr_v = shelf.b0 * xr + sh_z1_r;
+            sh_z1_r = shelf.b1 * xr - shelf.a1 * sr_v + sh_z2_r;
+            sh_z2_r = shelf.b2 * xr - shelf.a2 * sr_v;
+            let kr = highpass.b0 * sr_v + hp_z1_r;
+            hp_z1_r = highpass.b1 * sr_v - highpass.a1 * kr + hp_z2_r;
+            hp_z2_r = highpass.b2 * sr_v - highpass.a2 * kr;
+
+            running += kl * kl + kr * kr;
+            let al = xl.abs();
+            let ar = xr.abs();
+            sample_peak = sample_peak.max(al).max(ar);
+            sq_sum += xl * xl + xr * xr;
+            sum_l += xl;
+            sum_r += xr;
+            clipped_samples += u64::from(al >= 1.0) + u64::from(ar >= 1.0);
+
+            hop_rem -= 1;
+            if hop_rem == 0 {
+                hop_prefix.push(running);
+                hop_rem = hop;
             }
         }
-        running += weighted;
-        prefix.push(running);
-    }
-    let true_peak = tp[0].flush().max(tp[1].flush()).max(sample_peak);
+    } else {
+        for frame in samples {
+            let xl = frame[0];
+            let xr = frame[1];
 
-    let momentary = block_energies(
-        &prefix,
-        samples_for(sample_rate, 0.4),
-        samples_for(sample_rate, 0.1),
-    );
-    let short_term = block_energies(
-        &prefix,
-        samples_for(sample_rate, 3.0),
-        samples_for(sample_rate, 0.1),
-    );
+            let sl = shelf.b0 * xl + sh_z1_l;
+            sh_z1_l = shelf.b1 * xl - shelf.a1 * sl + sh_z2_l;
+            sh_z2_l = shelf.b2 * xl - shelf.a2 * sl;
+            let kl = highpass.b0 * sl + hp_z1_l;
+            hp_z1_l = highpass.b1 * sl - highpass.a1 * kl + hp_z2_l;
+            hp_z2_l = highpass.b2 * sl - highpass.a2 * kl;
+
+            let sr_v = shelf.b0 * xr + sh_z1_r;
+            sh_z1_r = shelf.b1 * xr - shelf.a1 * sr_v + sh_z2_r;
+            sh_z2_r = shelf.b2 * xr - shelf.a2 * sr_v;
+            let kr = highpass.b0 * sr_v + hp_z1_r;
+            hp_z1_r = highpass.b1 * sr_v - highpass.a1 * kr + hp_z2_r;
+            hp_z2_r = highpass.b2 * sr_v - highpass.a2 * kr;
+
+            running += kl * kl + kr * kr;
+            full_prefix.push(running);
+            let al = xl.abs();
+            let ar = xr.abs();
+            sample_peak = sample_peak.max(al).max(ar);
+            sq_sum += xl * xl + xr * xr;
+            sum_l += xl;
+            sum_r += xr;
+            clipped_samples += u64::from(al >= 1.0) + u64::from(ar >= 1.0);
+        }
+    }
+
+    // Pass 2: 4x oversampled true-peak detection (AVX2+FMA per channel with scalar fallback).
+    let mut tp_l = TruePeakDetector::new();
+    let mut tp_r = TruePeakDetector::new();
+    tp_l.process_stereo_channel(samples, 0);
+    tp_r.process_stereo_channel(samples, 1);
+    let true_peak = tp_l.flush().max(tp_r.flush()).max(sample_peak);
+
+    let (momentary, short_term) = if use_hop_prefix {
+        let mom_hops = mom_win / hop;
+        let st_hops = st_win / hop;
+        let n_hops = hop_prefix.len() - 1;
+        let mom: Vec<f64> = (0..=(n_hops - mom_hops))
+            .map(|j| ((hop_prefix[j + mom_hops] - hop_prefix[j]) / mom_win as f64).max(0.0))
+            .collect();
+        let st: Vec<f64> = if frames < st_win {
+            vec![running / frames as f64]
+        } else {
+            (0..=(n_hops - st_hops))
+                .map(|j| ((hop_prefix[j + st_hops] - hop_prefix[j]) / st_win as f64).max(0.0))
+                .collect()
+        };
+        (mom, st)
+    } else {
+        (
+            block_energies(&full_prefix, mom_win, hop),
+            block_energies(&full_prefix, st_win, hop),
+        )
+    };
+
     let max_lufs = |e: &[f64]| energy_to_lufs(e.iter().copied().fold(0.0, f64::max));
     let integrated_lufs = integrated_loudness(&momentary);
-    let has_two_blocks = frames >= samples_for(sample_rate, 3.0) && short_term.len() >= 2;
+    let has_two_blocks = frames >= st_win && short_term.len() >= 2;
     let loudness_range_lu = if has_two_blocks {
         loudness_range(&short_term)
     } else {
@@ -537,7 +770,7 @@ pub fn measure_stereo(
         true_peak_dbtp: gain_to_db(true_peak),
         rms_dbfs,
         crest_factor_db,
-        dc_offset: [sums[0] / frames as f64, sums[1] / frames as f64],
+        dc_offset: [sum_l / frames as f64, sum_r / frames as f64],
         clipped_samples,
         momentary_max_lufs: max_lufs(&momentary),
         short_term_max_lufs: max_lufs(&short_term),
@@ -606,4 +839,43 @@ pub fn normalize_to_true_peak(
     }
     let gain = 10f64.powf(target_dbtp / 20.0) / report.true_peak;
     Ok((apply_gain(samples, gain), gain_to_db(gain)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn true_peak_avx2_matches_scalar_path() {
+        let samples: Vec<[f64; 2]> = (0..4096)
+            .map(|i| {
+                let t = i as f64;
+                [
+                    (t * std::f64::consts::FRAC_PI_4).sin() * 0.9,
+                    (t * 1.123_456).cos() * 0.85,
+                ]
+            })
+            .collect();
+        for ch in 0..2 {
+            let mut scalar = TruePeakDetector::new();
+            scalar.process_stereo_channel_scalar(&samples, ch);
+            let s_peak = scalar.flush();
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut avx2 = TruePeakDetector::new();
+                // SAFETY: Runtime check confirmed AVX2+FMA.
+                unsafe {
+                    avx2.process_stereo_channel_avx2(&samples, ch);
+                }
+                let a_peak = avx2.flush();
+                assert!(
+                    (a_peak - s_peak).abs() < 1e-13,
+                    "ch={ch} avx2={a_peak} scalar={s_peak}"
+                );
+            }
+        }
+    }
 }

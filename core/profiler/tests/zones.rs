@@ -53,7 +53,27 @@ fn passes_are_only_asked_for_while_the_profiler_is_connected() {
     assert_eq!(asked.get(), 0);
 }
 
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(feature = "sums", not(feature = "tracy")))]
+#[test]
+fn sums_have_those_within_them() {
+    fn outer() {
+        profiler::zone!("outer of sums");
+        let inner = profiler::open!("inner of sums");
+        std::hint::black_box(vec![1_u8; 3000]);
+        inner.end();
+    }
+    (0..4).for_each(|_| outer());
+    let text = profiler::summed(2).unwrap();
+    let at = |name: &str| text.lines().position(|line| line.ends_with(name)).unwrap();
+    assert_eq!(at("  outer of sums") + 1, at("    inner of sums"));
+    let inner = text.lines().nth(at("inner of sums")).unwrap();
+    assert!(
+        inner.contains("2.00 times") && inner.contains("2.0 asked for"),
+        "{text}"
+    );
+}
+
+#[cfg(not(any(feature = "sums", feature = "tracy")))]
 #[test]
 fn nothing_is_left_without_the_feature() {
     assert_eq!(size_of::<profiler::Zone>() + size_of::<Gpu>(), 0);

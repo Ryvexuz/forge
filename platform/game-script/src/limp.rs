@@ -4,12 +4,9 @@
 use std::rc::Rc;
 
 use foundation::vec::Vec3;
-use mlua::{
-    Error, FromLua as _, Result as Told, Table, UserDataFields, UserDataMethods, UserDataRegistry,
-    Value, Vector,
-};
+use mlua::{Error, FromLua as _, Result as Told, Table, Value, Vector};
 
-use crate::api::{EntityRef, Options, fail, finite, ray, vec3, vector};
+use crate::api::{EntityType, Options, fail, finite, ray, vec3, vector};
 use crate::host::{EntityId, Ray};
 use crate::shared::Shared;
 
@@ -133,7 +130,7 @@ fn share(options: &Options, key: &str) -> Told<Option<f32>> {
     }
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method("go_limp", move |lua, this, options: Option<Table>| {
         s.need_step("entity:go_limp")?;
@@ -221,7 +218,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("limp", move |_, this| {
         s.host(|host| host.limp().is_some_and(|host| host.is_limp(this.0)))

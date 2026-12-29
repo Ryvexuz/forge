@@ -2,9 +2,9 @@
 
 use crate::desc::{Kind, TypeDesc};
 use crate::limits::Limits;
-use crate::schema::{hash_hex, schema_hash, write_text, SchemaError};
+use crate::schema::{SchemaError, hex16_bytes, schema_hash, write_text};
 use crate::value::Value;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loaded {
@@ -106,20 +106,91 @@ macro_rules! at {
     };
 }
 
+#[derive(Clone, Copy)]
+enum PathHint<'a> {
+    Root(&'a str),
+    Field(&'a PathHint<'a>, &'a str),
+    Index(&'a PathHint<'a>, usize),
+}
+
+impl PathHint<'_> {
+    fn format_into(&self, out: &mut String) {
+        match self {
+            Self::Root(name) => out.push_str(name),
+            Self::Field(parent, name) => {
+                parent.format_into(out);
+                out.push('.');
+                out.push_str(name);
+            }
+            Self::Index(parent, i) => {
+                parent.format_into(out);
+                let _ = write!(out, "[{i}]");
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut s = String::new();
+        self.format_into(&mut s);
+        s
+    }
+}
+
+#[inline]
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, n.unsigned_abs());
+}
+
 pub fn save_text(desc: &TypeDesc, value: &Value, limits: &Limits) -> Result<String, SaveError> {
-    if !Kind::Struct(Box::new(desc.clone())).accepts(value) {
+    if !desc.accepts_struct(value) {
         return Err(SaveError::WrongKind {
             path: desc.name().into(),
         });
     }
-    let hash = hash_hex(schema_hash(desc).map_err(SaveError::Schema)?);
+    let hash_bytes = hex16_bytes(schema_hash(desc).map_err(SaveError::Schema)?);
+    let hash = std::str::from_utf8(&hash_bytes).unwrap_or("");
     let (name, version) = (desc.name(), desc.version());
-    let mut text = format!("reflect value 1\ntype {name} version={version} hash={hash}\n");
+    let mut text = String::with_capacity(64 + desc.fields().len() * 32);
+    text.push_str("reflect value 1\ntype ");
+    text.push_str(name);
+    text.push_str(" version=");
+    push_u64(&mut text, u64::from(version));
+    text.push_str(" hash=");
+    text.push_str(hash);
+    text.push('\n');
     if let Value::Struct(values) = value {
         for (field, value) in desc.fields().iter().zip(values) {
-            text.push_str(&format!("{} = ", field.name));
-            let mut emit = |s: &str| text.push_str(s);
-            write_value(&field.kind, value, &field.name, 1, limits, &mut emit)?;
+            text.push_str(&field.name);
+            text.push_str(" = ");
+            write_value(
+                &field.kind,
+                value,
+                PathHint::Root(&field.name),
+                1,
+                limits,
+                &mut text,
+            )?;
             text.push('\n');
         }
     }
@@ -137,71 +208,136 @@ pub fn save_text(desc: &TypeDesc, value: &Value, limits: &Limits) -> Result<Stri
 fn write_value(
     kind: &Kind,
     value: &Value,
-    path: &str,
+    path: PathHint<'_>,
     depth: usize,
     limits: &Limits,
-    emit: &mut dyn FnMut(&str),
+    out: &mut String,
 ) -> Result<(), SaveError> {
     if depth > limits.max_nesting_depth {
         return Err(SaveError::TooDeep {
-            path: path.into(),
+            path: path.into_string(),
             max: limits.max_nesting_depth,
         });
     }
     match (kind, value) {
-        (_, Value::Bool(v)) => emit(if *v { "true" } else { "false" }),
-        (_, Value::I64(v)) => emit(&v.to_string()),
-        (_, Value::U64(v)) => emit(&v.to_string()),
+        (_, Value::Bool(v)) => out.push_str(if *v { "true" } else { "false" }),
+        (_, Value::I64(v)) => push_i64(out, *v),
+        (_, Value::U64(v)) => push_u64(out, *v),
         (_, Value::F64(v)) => {
             if !v.is_finite() {
-                return Err(SaveError::NonFinite { path: path.into() });
+                return Err(SaveError::NonFinite {
+                    path: path.into_string(),
+                });
             }
-            emit(&format!("{v:?}"));
+            let _ = write!(out, "{v:?}");
         }
-        (_, Value::Text(v)) => {
-            let mut text = String::new();
-            write_text(&mut text, v);
-            emit(&text);
-        }
-        (_, Value::Enum(v)) => emit(v),
+        (_, Value::Text(v)) => write_text(out, v),
+        (_, Value::Enum(v)) => out.push_str(v),
         (Kind::List(k) | Kind::Array(k, _), Value::List(values)) => {
             if values.len() > limits.max_list_length {
                 return Err(SaveError::TooLong {
-                    path: path.into(),
+                    path: path.into_string(),
                     max: limits.max_list_length,
                 });
             }
-            emit("[");
+            out.push('[');
             for (i, v) in values.iter().enumerate() {
                 if i != 0 {
-                    emit(",");
+                    out.push(',');
                 }
-                write_value(k, v, &format!("{path}[{i}]"), depth + 1, limits, emit)?;
+                write_value(k, v, PathHint::Index(&path, i), depth + 1, limits, out)?;
             }
-            emit("]");
+            out.push(']');
         }
         (Kind::Struct(d), Value::Struct(values)) => {
-            emit("{");
+            out.push('{');
             for (i, (f, v)) in d.fields().iter().zip(values).enumerate() {
                 if i != 0 {
-                    emit(",");
+                    out.push(',');
                 }
-                emit(&f.name);
-                emit("=");
-                let path = format!("{path}.{}", f.name);
-                write_value(&f.kind, v, &path, depth + 1, limits, emit)?;
+                out.push_str(&f.name);
+                out.push('=');
+                write_value(
+                    &f.kind,
+                    v,
+                    PathHint::Field(&path, &f.name),
+                    depth + 1,
+                    limits,
+                    out,
+                )?;
             }
-            emit("}");
+            out.push('}');
         }
-        (_, Value::Option(None)) => emit("none"),
+        (_, Value::Option(None)) => out.push_str("none"),
         (Kind::Option(k), Value::Option(Some(v))) => {
-            emit("some(");
-            write_value(k, v, path, depth + 1, limits, emit)?;
-            emit(")");
+            out.push_str("some(");
+            write_value(k, v, path, depth + 1, limits, out)?;
+            out.push(')');
         }
-        _ => return Err(SaveError::WrongKind { path: path.into() }),
+        _ => {
+            return Err(SaveError::WrongKind {
+                path: path.into_string(),
+            });
+        }
     }
     Ok(())
+}
+
+fn validate_default(
+    kind: &Kind,
+    value: &Value,
+    path: PathHint<'_>,
+    depth: usize,
+    limits: &Limits,
+) -> Result<(), SaveError> {
+    if depth > limits.max_nesting_depth {
+        return Err(SaveError::TooDeep {
+            path: path.into_string(),
+            max: limits.max_nesting_depth,
+        });
+    }
+    match (kind, value) {
+        (_, Value::Bool(_) | Value::I64(_) | Value::U64(_) | Value::Text(_) | Value::Enum(_))
+        | (_, Value::Option(None)) => Ok(()),
+        (_, Value::F64(v)) => {
+            if !v.is_finite() {
+                return Err(SaveError::NonFinite {
+                    path: path.into_string(),
+                });
+            }
+            Ok(())
+        }
+        (Kind::List(k) | Kind::Array(k, _), Value::List(values)) => {
+            if values.len() > limits.max_list_length {
+                return Err(SaveError::TooLong {
+                    path: path.into_string(),
+                    max: limits.max_list_length,
+                });
+            }
+            for (i, v) in values.iter().enumerate() {
+                validate_default(k, v, PathHint::Index(&path, i), depth + 1, limits)?;
+            }
+            Ok(())
+        }
+        (Kind::Struct(d), Value::Struct(values)) => {
+            for (f, v) in d.fields().iter().zip(values) {
+                validate_default(
+                    &f.kind,
+                    v,
+                    PathHint::Field(&path, &f.name),
+                    depth + 1,
+                    limits,
+                )?;
+            }
+            Ok(())
+        }
+        (Kind::Option(k), Value::Option(Some(v))) => {
+            validate_default(k, v, path, depth + 1, limits)
+        }
+        _ => Err(SaveError::WrongKind {
+            path: path.into_string(),
+        }),
+    }
 }
 
 fn identifier(name: &str) -> bool {
@@ -243,15 +379,18 @@ pub fn load_text(desc: &TypeDesc, text: &str, limits: &Limits) -> Result<Loaded,
             found: name.into(),
         });
     }
-    let version = parts
+    let version_str = parts
         .next()
         .and_then(|s| s.strip_prefix("version="))
         .ok_or_else(header)?;
-    let version = version
-        .parse::<u32>()
-        .ok()
-        .filter(|v| *v > 0 && v.to_string() == version)
-        .ok_or_else(header)?;
+    let version = if version_str.is_empty()
+        || version_str.starts_with('0')
+        || !version_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(header());
+    } else {
+        version_str.parse::<u32>().map_err(|_| header())?
+    };
     if version > desc.version() {
         return Err(LoadError::NewerVersion {
             line: 2,
@@ -271,22 +410,24 @@ pub fn load_text(desc: &TypeDesc, text: &str, limits: &Limits) -> Result<Loaded,
     {
         return Err(header());
     }
-    let current = hash_hex(schema_hash(desc).map_err(LoadError::Schema)?);
+    let current_bytes = hex16_bytes(schema_hash(desc).map_err(LoadError::Schema)?);
+    let current = std::str::from_utf8(&current_bytes).unwrap_or("");
     let old = version < desc.version();
     if !old && hash != current {
         return Err(LoadError::HashMismatch {
             line: 2,
             file: hash.into(),
-            current,
+            current: current.into(),
         });
     }
     if !lines.clone().any(|entry| entry == "end") {
         return Err(LoadError::MissingEnd);
     }
-    let mut values: Vec<Option<Value>> = desc.fields().iter().map(|_| None).collect();
+    let mut values: Vec<Option<Value>> = vec![None; desc.fields().len()];
     let mut notes = Vec::new();
     let mut previous = None;
     let mut ended = false;
+    let mut scratch = String::with_capacity(32);
     for (offset, entry) in lines.enumerate() {
         let line = offset + 3;
         if ended {
@@ -341,10 +482,11 @@ pub fn load_text(desc: &TypeDesc, text: &str, limits: &Limits) -> Result<Loaded,
             rest: token,
             line,
             limits,
+            scratch: &mut scratch,
         };
-        *slot = Some(parser.value(&field.kind, &field.name, 1)?);
+        *slot = Some(parser.value(&field.kind, PathHint::Root(&field.name), 1)?);
         if !parser.rest.is_empty() {
-            return Err(parser.bad(&field.name));
+            return Err(parser.bad(PathHint::Root(&field.name)));
         }
         if name != field.name {
             notes.push(Note::Renamed {
@@ -354,14 +496,14 @@ pub fn load_text(desc: &TypeDesc, text: &str, limits: &Limits) -> Result<Loaded,
             });
         }
     }
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(desc.fields().len());
     for (field, value) in desc.fields().iter().zip(values) {
         let default = field.default.as_ref();
         if let Some(value) = value {
             result.push(value);
         } else if let Some(default) = default.filter(|_| old && field.since > version) {
             // Defaults bypass parsing, but not finiteness, list or depth limits.
-            write_value(&field.kind, default, &field.name, 1, limits, &mut |_| {})
+            validate_default(&field.kind, default, PathHint::Root(&field.name), 1, limits)
                 .map_err(|e| match e {
                     SaveError::NonFinite { path } => at!(NonFinite, 2, path),
                     SaveError::TooLong { path, max } => at!(TooLong, 2, path, max = max),
@@ -389,9 +531,11 @@ struct Parser<'a> {
     rest: &'a str,
     line: usize,
     limits: &'a Limits,
+    scratch: &'a mut String,
 }
 
 impl Parser<'_> {
+    #[inline]
     fn take(&mut self, prefix: &str) -> bool {
         if let Some(rest) = self.rest.strip_prefix(prefix) {
             self.rest = rest;
@@ -401,14 +545,19 @@ impl Parser<'_> {
         }
     }
 
-    fn bad(&self, path: &str) -> LoadError {
-        at!(BadValue, self.line, path)
+    fn bad(&self, path: PathHint<'_>) -> LoadError {
+        at!(BadValue, self.line, path.into_string())
     }
 
-    fn value(&mut self, kind: &Kind, path: &str, depth: usize) -> Result<Value, LoadError> {
+    fn value(&mut self, kind: &Kind, path: PathHint<'_>, depth: usize) -> Result<Value, LoadError> {
         let line = self.line;
         if depth > self.limits.max_nesting_depth {
-            return Err(at!(TooDeep, line, path, max = self.limits.max_nesting_depth));
+            return Err(at!(
+                TooDeep,
+                line,
+                path.into_string(),
+                max = self.limits.max_nesting_depth
+            ));
         }
         match kind {
             Kind::Text | Kind::Any => self.string(path).map(Value::Text),
@@ -420,10 +569,15 @@ impl Parser<'_> {
                 if !self.take("]") {
                     loop {
                         if values.len() >= self.limits.max_list_length {
-                            return Err(at!(TooLong, line, path, max = self.limits.max_list_length));
+                            return Err(at!(
+                                TooLong,
+                                line,
+                                path.into_string(),
+                                max = self.limits.max_list_length
+                            ));
                         }
-                        let child_path = format!("{path}[{}]", values.len());
-                        values.push(self.value(k, &child_path, depth + 1)?);
+                        let idx = values.len();
+                        values.push(self.value(k, PathHint::Index(&path, idx), depth + 1)?);
                         if self.take("]") {
                             break;
                         }
@@ -433,24 +587,34 @@ impl Parser<'_> {
                     }
                 }
                 if let Kind::Array(_, expected) = kind
-                    && values.len() != *expected {
-                        let len = values.len();
-                        return Err(at!(WrongLength, line, path, len = len, expected = *expected));
-                    }
+                    && values.len() != *expected
+                {
+                    let len = values.len();
+                    return Err(at!(
+                        WrongLength,
+                        line,
+                        path.into_string(),
+                        len = len,
+                        expected = *expected
+                    ));
+                }
                 Ok(Value::List(values))
             }
             Kind::Struct(d) => {
-                let error = || at!(StructFields, line, path);
+                let error = || at!(StructFields, line, path.into_string());
                 if !self.take("{") {
                     return Err(error());
                 }
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(d.fields().len());
                 for (i, field) in d.fields().iter().enumerate() {
-                    if (i != 0 && !self.take(",")) || !self.take(&format!("{}=", field.name)) {
+                    if (i != 0 && !self.take(",")) || !self.take(&field.name) || !self.take("=") {
                         return Err(error());
                     }
-                    let path = format!("{path}.{}", field.name);
-                    values.push(self.value(&field.kind, &path, depth + 1)?);
+                    values.push(self.value(
+                        &field.kind,
+                        PathHint::Field(&path, &field.name),
+                        depth + 1,
+                    )?);
                 }
                 if !self.take("}") {
                     return Err(error());
@@ -473,12 +637,14 @@ impl Parser<'_> {
             _ => {
                 let end = self
                     .rest
-                    .find([',', ']', '}', ')'])
+                    .as_bytes()
+                    .iter()
+                    .position(|&b| matches!(b, b',' | b']' | b'}' | b')'))
                     .unwrap_or(self.rest.len());
                 let token = self.rest.get(..end).ok_or_else(|| self.bad(path))?;
                 self.rest = self.rest.get(end..).ok_or_else(|| self.bad(path))?;
-                let number = || at!(BadNumber, line, path, text = token.into());
-                let range = || at!(IntegerRange, line, path, text = token.into());
+                let number = || at!(BadNumber, line, path.into_string(), text = token.into());
+                let range = || at!(IntegerRange, line, path.into_string(), text = token.into());
                 match kind {
                     Kind::Bool => match token {
                         "true" => Ok(Value::Bool(true)),
@@ -494,31 +660,43 @@ impl Parser<'_> {
                         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                             return Err(number());
                         }
-                        let (value, canonical) = if matches!(kind, Kind::I64) {
+                        let value = if matches!(kind, Kind::I64) {
                             let v = token.parse::<i64>().map_err(|_| range())?;
-                            (Value::I64(v), v.to_string())
+                            if (digits.len() > 1 && digits.starts_with('0'))
+                                || (v == 0 && token != "0")
+                            {
+                                return Err(number());
+                            }
+                            Value::I64(v)
                         } else {
                             let v = token.parse::<u64>().map_err(|_| range())?;
-                            (Value::U64(v), v.to_string())
+                            if digits.len() > 1 && digits.starts_with('0') {
+                                return Err(number());
+                            }
+                            Value::U64(v)
                         };
-                        if canonical != token {
-                            return Err(number());
-                        }
                         Ok(value)
                     }
                     Kind::F64 => {
                         let v = token.parse::<f64>().map_err(|_| number())?;
                         if !v.is_finite() {
-                            return Err(at!(NonFinite, line, path));
+                            return Err(at!(NonFinite, line, path.into_string()));
                         }
-                        if format!("{v:?}") != token {
+                        self.scratch.clear();
+                        let _ = write!(self.scratch, "{v:?}");
+                        if self.scratch.as_str() != token {
                             return Err(number());
                         }
                         Ok(Value::F64(v))
                     }
                     Kind::Enum { variants, .. } => {
                         if !variants.iter().any(|v| v == token) {
-                            return Err(at!(BadVariant, line, path, variant = token.into()));
+                            return Err(at!(
+                                BadVariant,
+                                line,
+                                path.into_string(),
+                                variant = token.into()
+                            ));
                         }
                         Ok(Value::Enum(token.into()))
                     }
@@ -535,19 +713,39 @@ impl Parser<'_> {
         Some(ch)
     }
 
-    fn string(&mut self, path: &str) -> Result<String, LoadError> {
+    fn string(&mut self, path: PathHint<'_>) -> Result<String, LoadError> {
         let original = self.rest;
         let line = self.line;
-        let escape = || at!(BadEscape, line, path);
         if !self.take("\"") {
             return Err(self.bad(path));
         }
+        // Fast path: plain ASCII/UTF-8 string with no escapes or control characters.
+        let bytes = self.rest.as_bytes();
+        let mut fast_end = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                fast_end = Some(i);
+                break;
+            }
+            if b == b'\\' || !(0x20..0x7f).contains(&b) {
+                break;
+            }
+        }
+        if let Some(end) = fast_end {
+            let s = self.rest[..end].to_owned();
+            self.rest = &self.rest[end + 1..];
+            return Ok(s);
+        }
+
+        let escape = || at!(BadEscape, line, path.into_string());
         let mut value = String::new();
+        let mut saw_escape = false;
         loop {
             let ch = self.next().ok_or_else(|| self.bad(path))?;
             match ch {
                 '"' => break,
                 '\\' => {
+                    saw_escape = true;
                     let ch = match self.next().ok_or_else(|| self.bad(path))? {
                         '\\' => '\\',
                         '"' => '"',
@@ -580,14 +778,16 @@ impl Parser<'_> {
                     };
                     value.push(ch);
                 }
-                ch if ch.is_control() => return Err(at!(RawControl, line, path)),
+                ch if ch.is_control() => return Err(at!(RawControl, line, path.into_string())),
                 ch => value.push(ch),
             }
         }
-        let mut canonical = String::new();
-        write_text(&mut canonical, &value);
-        if original.get(..original.len() - self.rest.len()) != Some(canonical.as_str()) {
-            return Err(escape());
+        if saw_escape {
+            self.scratch.clear();
+            write_text(self.scratch, &value);
+            if original.get(..original.len() - self.rest.len()) != Some(self.scratch.as_str()) {
+                return Err(escape());
+            }
         }
         Ok(value)
     }

@@ -1,7 +1,7 @@
 //! Animation clips, sampling, pose blending, and versioned text clip serialization.
 
 use crate::AnimError;
-use crate::math::{Quat, Transform, Vec3};
+use crate::math::{Quat, Vec3};
 use crate::recording::Recording;
 use crate::skeleton::{Pose, Skeleton};
 
@@ -112,13 +112,9 @@ pub fn blend_poses(a: &Pose, b: &Pose, weight: f64) -> Result<Pose, AnimError> {
     if weight >= 1.0 {
         return Ok(b.clone());
     }
-    let locals: Vec<Transform> = a
-        .locals
-        .iter()
-        .zip(b.locals.iter())
-        .map(|(ta, tb)| ta.lerp(*tb, weight))
-        .collect();
-    Ok(Pose { locals })
+    Ok(Pose {
+        locals: crate::turns::blend(&a.locals, &b.locals, weight),
+    })
 }
 
 /// Serializes an `AnimationClip` into the deterministic `format=1` text representation.

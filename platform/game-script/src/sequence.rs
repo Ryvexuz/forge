@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use mlua::{Error, Table, UserDataFields, UserDataMethods, UserDataRef, UserDataRegistry};
+use mlua::{Error, Table};
 
-use crate::api::{EntityRef, Options};
+use crate::api::{EntityRef, EntityType, Options};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -61,7 +61,7 @@ fn finite(name: &str, value: f64) -> Result<f64, Error> {
     }
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method("play_sequence", move |lua, this, options: Option<Table>| {
         s.need_step("entity:play_sequence")?;
@@ -69,7 +69,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
         let options = Options::new(options, &["sequence", "from", "speed", "roles"])?;
         let mut roles = BTreeMap::new();
         if let Some(given) = options.get::<Table>("roles")? {
-            for pair in given.pairs::<String, UserDataRef<EntityRef>>() {
+            for pair in given.pairs::<String, EntityRef>() {
                 let (role, entity) = pair?;
                 s.charge(lua, 1)?;
                 roles.insert(role, entity.0);
@@ -102,7 +102,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     type Read = fn(SequenceNow) -> f64;
     let fields: [(&str, Read); 3] = [
         ("sequence_time", |now| now.time),

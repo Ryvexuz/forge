@@ -1,7 +1,7 @@
 // Adds the samples of this picture to those of the ones before, at the full size of the target.
 //
 // Each picture has one sample for each of its own pixels, in another place every time. A pixel of the
-// result takes the samples around it, weighed by how near they are, and keeps in alpha how much has
+// result takes the samples around it, weighed by how near they are, and a second one keeps how much has
 // added up. The way back into the last picture is that of past.wgsl. What comes from there has to lie
 // within what the samples of this picture show around the pixel (Karis 2014, Salvi 2016). That is not
 // asked where they have just missed something thin, or it would come and go with them. That the weights
@@ -13,6 +13,12 @@
 @group(0) @binding(3) var history: texture_2d<f32>;
 @group(0) @binding(4) var smoothly: sampler;
 @group(0) @binding(5) var<storage, read> eyes: vec4<f32>;   // from eyes_adapt.wgsl
+@group(0) @binding(6) var counts: texture_2d<f32>;          // how much has added up, as a share of MOST
+
+struct Added {
+    @location(0) light: vec4<f32>,
+    @location(1) count: vec4<f32>,
+};
 
 var<private> shown: f32;   // from `exposure`
 
@@ -31,9 +37,8 @@ fn sample_at(p: vec2<i32>) -> vec3<f32> {
     return split(compressed(textureLoad(color, p, 0).rgb * shown));
 }
 
-fn history_at(x: f32, y: f32) -> vec4<f32> {
-    let c = textureSampleLevel(history, smoothly, vec2<f32>(x, y), 0.0);
-    return vec4<f32>(compressed(c.rgb * shown), c.a);
+fn history_at(x: f32, y: f32) -> vec3<f32> {
+    return compressed(textureSampleLevel(history, smoothly, vec2<f32>(x, y), 0.0).rgb * shown);
 }
 
 // Between which brightnesses the last picture was around the pixel, from `remembered`.
@@ -57,22 +62,23 @@ fn remembered(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     let middle = history_at(t12.x, t12.y);
     let own = w12.x * w12.y;
     let sides = vec4<f32>(w12.x * w0.y, w0.x * w12.y, w3.x * w12.y, w12.x * w3.y);
-    let a = history_at(t12.x, t0.y).rgb;
-    let b = history_at(t0.x, t12.y).rgb;
-    let c = history_at(t3.x, t12.y).rgb;
-    let d = history_at(t12.x, t3.y).rgb;
-    let sum = middle.rgb * own + a * sides.x + b * sides.y + c * sides.z + d * sides.w;
+    let a = history_at(t12.x, t0.y);
+    let b = history_at(t0.x, t12.y);
+    let c = history_at(t3.x, t12.y);
+    let d = history_at(t12.x, t3.y);
+    let sum = middle * own + a * sides.x + b * sides.y + c * sides.z + d * sides.w;
     // As `split` has it.
     let light = vec3<f32>(0.25, 0.5, 0.25);
     let four = vec4<f32>(dot(a, light), dot(b, light), dot(c, light), dot(d, light));
     let two = vec2<f32>(min(four.x, four.y), max(four.x, four.y));
     let more = vec2<f32>(min(four.z, four.w), max(four.z, four.w));
     was = vec2<f32>(min(two.x, more.x), max(two.y, more.y));
-    return vec4<f32>(split(sum / (own + dot(sides, vec4<f32>(1.0)))), middle.a);
+    return vec4<f32>(split(sum / (own + dot(sides, vec4<f32>(1.0)))),
+        textureSampleLevel(counts, smoothly, t12, 0.0).r);
 }
 
 @fragment
-fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
+fn fs_upscale(in: Quad) -> Added {
     shown = exposure();
     let limit = vec2<i32>(textureDimensions(color)) - 1;
     let inner = vec2<f32>(limit + 1);
@@ -130,7 +136,10 @@ fn fs_upscale(in: Quad) -> @location(0) vec4<f32> {
     let beside = exp2(-sharp * (far + 1.0 + 2.0 * vec4<f32>(off.x, -off.x, off.y, -off.y)));
     let fresh = (c0 * share + c1 * beside.x + c2 * beside.y + c3 * beside.z + c4 * beside.w)
         / (share + dot(beside, vec4<f32>(1.0)));
-    let counts = max(share, 0.02);
-    let blended = mix(kept, fresh, counts / (count + counts));
-    return vec4<f32>(expanded(joined(blended)) / shown, min(count + counts, MOST) / MOST);
+    let more = max(share, 0.02);
+    let blended = mix(kept, fresh, more / (count + more));
+    var out: Added;
+    out.light = vec4<f32>(stored(expanded(joined(blended)) / shown, in.clip.xy), 1.0);
+    out.count = vec4<f32>(min(count + more, MOST) / MOST);
+    return out;
 }

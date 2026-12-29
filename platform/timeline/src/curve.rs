@@ -44,9 +44,9 @@ impl Curve {
                 && handles
                     .iter()
                     .any(|(x, y)| !x.is_finite() || !y.is_finite())
-                {
-                    return Err(CurveError::InvalidHandle);
-                }
+            {
+                return Err(CurveError::InvalidHandle);
+            }
         }
         for pair in keys.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
@@ -121,15 +121,34 @@ impl Curve {
                 let incoming = b.handles.ok_or(CurveError::MissingHandles)?[0];
                 let x1 = outgoing.0 / duration;
                 let x2 = 1.0 + incoming.0 / duration;
-                let (mut low, mut high) = (0.0, 1.0);
-                // A fixed number exceeds the binary64 significand precision.
+                // Bracketed Newton-Raphson on the monotone cubic x(u) = t (4-6 iters vs 64).
+                let c1 = 3.0 * x1;
+                let c2 = 3.0 * (x2 - x1) - c1;
+                let c3 = 1.0 - c1 - c2;
+                let (mut low, mut high) = (0.0_f64, 1.0_f64);
+                let mut u = t;
                 for _ in 0..64 {
-                    let mid = low + (high - low) * 0.5;
-                    if cubic(0.0, x1, x2, 1.0, mid) < t {
-                        low = mid;
-                    } else {
-                        high = mid;
+                    let x = ((c3 * u + c2) * u + c1) * u;
+                    let err = x - t;
+                    if err.abs() <= 1e-14 {
+                        break;
                     }
+                    if err < 0.0 {
+                        low = u;
+                    } else {
+                        high = u;
+                    }
+                    if high - low <= 1e-15 {
+                        u = 0.5 * (low + high);
+                        break;
+                    }
+                    let dx = (3.0 * c3 * u + 2.0 * c2) * u + c1;
+                    let next = if dx > 1e-12 { u - err / dx } else { -1.0 };
+                    u = if next > low && next < high {
+                        next
+                    } else {
+                        0.5 * (low + high)
+                    };
                 }
                 let span = b.value - a.value;
                 cubic(
@@ -137,7 +156,7 @@ impl Curve {
                     a.value + outgoing.1 * span,
                     a.value + incoming.1 * span,
                     b.value,
-                    low + (high - low) * 0.5,
+                    u,
                 )
             }
             Interp::Hermite => {
