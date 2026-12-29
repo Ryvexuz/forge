@@ -142,7 +142,13 @@ impl CoverScreen {
             return Ok(());
         }
         let flat = (self.flat).get_or_insert_with(|| FlatRenderer::new(ctx.clone(), format));
-        draw_paint(flat, (self.ui.painted(), self.ui.atlas()), &[], target, size)
+        draw_paint(
+            flat,
+            (self.ui.painted(), self.ui.atlas()),
+            &[],
+            target,
+            size,
+        )
     }
 
     /// Starts over, for a new graphics device.

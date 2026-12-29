@@ -1,6 +1,7 @@
 //! The server's end: who plays, what they said, and what each of them has to see.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use super::super::input::InputMap;
 use super::super::map::{Area, Cell, Home, cell_of};
 use super::super::project::LoadedLevel;
 use super::super::state::{STEP, World};
+use super::super::table::{Loosely, Scatter};
 use super::apart::Apart;
 use super::party::{Acting, FIRST_PLAYER, NewMusic, Party, Sleep};
 use super::past::{Past, Sight};
@@ -95,16 +97,18 @@ struct Tracked {
     /// The step in which it began to change, if it has changed in every step since.
     since: Step,
     changed: Step,
+    /// The step in which players last had to hear of it anew: it changed, or its owner did.
+    touched: Step,
     /// The outermost entity it belongs to.
     root: EntityId,
+    /// Whether every player has that from the start.
+    fixed: bool,
     /// Whoever owns it or what it hangs on.
     owner: Option<PlayerId>,
     /// `control` moves it, so its owner predicts it.
     steered: bool,
     /// It falls and nothing but physics moves it, so whoever pushes it can foresee where it goes.
     loose: bool,
-    /// Somebody drives it.
-    driven: bool,
     at: Vec3,
 }
 
@@ -121,7 +125,7 @@ struct Group {
 #[derive(Default)]
 struct Near {
     cells: BTreeMap<Cell, BTreeSet<EntityId>>,
-    of: BTreeMap<EntityId, Cell>,
+    of: Loosely<Cell>,
 }
 
 impl Near {
@@ -186,8 +190,10 @@ struct Known {
 }
 
 impl Known {
-    fn newest(&self) -> Option<&Sent> {
-        self.flight.back().or(self.base.as_ref())
+    /// Whether the newest that was sent is this very state.
+    fn has(&self, state: &Rc<EntityState>, owner: bool) -> bool {
+        let newest = self.flight.back().or(self.base.as_ref());
+        newest.is_some_and(|sent| Rc::ptr_eq(&sent.state, state) && sent.owner == owner)
     }
 
     fn arrived(&mut self, packet: u32) {
@@ -205,6 +211,30 @@ impl Known {
         self.flight.retain(|sent| sent.packet != packet);
     }
 }
+
+/// Something that a player has to hear of, by how urgent it is. Among equals, the lower number
+/// comes first.
+struct Waiting(f32, EntityId);
+
+impl Ord for Waiting {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.0.total_cmp(&other.0)).then(other.1.cmp(&self.1))
+    }
+}
+
+impl PartialOrd for Waiting {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Waiting {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Waiting {}
 
 /// What was in a packet that is not confirmed yet.
 #[derive(Default)]
@@ -224,8 +254,12 @@ struct Guest {
     /// Number of the newest packet.
     number: u32,
     flight: VecDeque<Packet>,
-    groups: BTreeMap<EntityId, Presence>,
-    known: BTreeMap<EntityId, Known>,
+    groups: Loosely<Presence>,
+    known: Loosely<Known>,
+    /// All that it may still have to hear of. Whatever else it can see, it has as it is now.
+    open: HashSet<EntityId, Scatter>,
+    /// The step of the last snapshot. What changed since then is not in `open` yet.
+    looked: Option<Step>,
     names: BTreeSet<u16>,
     /// Bodies that the player pushes or may push soon. How they move is in every snapshot.
     pushed: BTreeSet<EntityId>,
@@ -258,8 +292,10 @@ impl Guest {
             ready: None,
             number: 0,
             flight: VecDeque::new(),
-            groups: BTreeMap::new(),
-            known: BTreeMap::new(),
+            groups: Loosely::default(),
+            known: Loosely::default(),
+            open: HashSet::default(),
+            looked: None,
             names: BTreeSet::new(),
             pushed: BTreeSet::new(),
             rivals: BTreeSet::new(),
@@ -283,6 +319,8 @@ impl Guest {
         self.flight.clear();
         self.groups.clear();
         self.known.clear();
+        self.open.clear();
+        self.looked = None;
         // Clients forget them, too.
         self.names.clear();
         self.commands.clear();
@@ -294,12 +332,16 @@ impl Guest {
     }
 
     fn presence(&self, root: EntityId) -> Presence {
-        let usual = if self.level.map.is_fixed(root) {
-            Presence::Here
-        } else {
-            Presence::Absent
-        };
-        self.groups.get(&root).copied().unwrap_or(usual)
+        self.presence_of(root, || self.level.map.is_fixed(root))
+    }
+
+    /// The same where somebody knows whether the group is there from the start.
+    fn presence_of(&self, root: EntityId, is_fixed: impl FnOnce() -> bool) -> Presence {
+        let known = self.groups.get(&root).copied();
+        known.unwrap_or_else(|| match is_fixed() {
+            true => Presence::Here,
+            false => Presence::Absent,
+        })
     }
 
     /// Takes note of which packets have arrived.
@@ -347,6 +389,7 @@ impl Guest {
         for id in &packet.entities {
             if let Some(known) = self.known.get_mut(id) {
                 known.got_lost(packet.number);
+                self.open.insert(*id);
             }
         }
     }
@@ -392,13 +435,18 @@ pub struct Server {
     round: u32,
     round_start: Step,
     level: FromServer,
-    tracked: BTreeMap<EntityId, Tracked>,
+    tracked: Loosely<Tracked>,
+    /// Those of them that somebody drives, and those that their owner moves.
+    driven: BTreeSet<EntityId>,
+    steered: BTreeSet<EntityId>,
+    /// Those that were touched in each of the last steps.
+    touched: VecDeque<(Step, Vec<EntityId>)>,
     /// Those of them that belong to groups which every player has from the start.
     fixed: BTreeSet<EntityId>,
     /// Those of them that belong to another group, by its outermost entity.
-    members: BTreeMap<EntityId, BTreeSet<EntityId>>,
+    members: Loosely<BTreeSet<EntityId>>,
     /// All that come and go, and those from the start that lost something.
-    groups: BTreeMap<EntityId, Group>,
+    groups: Loosely<Group>,
     /// Groups that count by distance alone. All others are in `special`.
     near: Near,
     special: BTreeSet<EntityId>,
@@ -472,10 +520,13 @@ impl Server {
             round: 0,
             round_start: 0,
             level: FromServer::Players(Vec::new()),
-            tracked: BTreeMap::new(),
+            tracked: Loosely::default(),
+            driven: BTreeSet::new(),
+            steered: BTreeSet::new(),
+            touched: VecDeque::new(),
             fixed: BTreeSet::new(),
-            members: BTreeMap::new(),
-            groups: BTreeMap::new(),
+            members: Loosely::default(),
+            groups: Loosely::default(),
             near: Near::default(),
             special: BTreeSet::new(),
             ending: BTreeSet::new(),
@@ -532,6 +583,9 @@ impl Server {
         self.round += 1;
         self.round_start = self.step;
         self.tracked.clear();
+        self.driven.clear();
+        self.steered.clear();
+        self.touched.clear();
         self.fixed.clear();
         self.members.clear();
         self.groups.clear();
@@ -1518,6 +1572,8 @@ impl Server {
         let Some(tracked) = self.tracked.remove(&id) else {
             return;
         };
+        self.driven.remove(&id);
+        self.steered.remove(&id);
         if !self.fixed.remove(&id)
             && let Some(members) = self.members.get_mut(&tracked.root)
         {
@@ -1547,13 +1603,28 @@ impl Server {
         };
     }
 
+    /// Takes note that players have to hear of something.
+    fn touched_now(&mut self, id: EntityId) {
+        match self.touched.back_mut() {
+            Some((step, all)) if *step == self.step => all.push(id),
+            _ => {
+                // Every player has had a snapshot since then.
+                let old = self.step.saturating_sub(2 * self.settings.interval());
+                let old = take_first(&mut self.touched, |(step, _)| *step < old);
+                let mut all = old.map_or_else(Vec::new, |(_, all)| all);
+                all.clear();
+                all.push(id);
+                self.touched.push_back((self.step, all));
+            }
+        }
+    }
+
     fn look_at(&mut self, id: EntityId, world: &mut World, scripts: &ScriptRuntime) {
         let Some(entity) = world.entities.get(id) else {
             return;
         };
         let old = self.tracked.get(&id).map(|tracked| tracked.state.clone());
         let is_root = entity.parent.is_none();
-        let start = start_of(id, is_root, entity.start());
         let root = world.entities.outermost(id);
         // What a frame moved is only for the eyes of the player here.
         let place = Place::new(world.place_next_to(id).unwrap_or_else(|| entity.stepped()));
@@ -1654,6 +1725,7 @@ impl Server {
                 state.props.insert(name, prop);
             }
         }
+        let (at, start) = (entity.world().translation, entity.start());
         let mut too_long = Vec::new();
         scripts.with_replicated(id, |keys| {
             for (key, audience) in keys {
@@ -1677,10 +1749,9 @@ impl Server {
                 state.props.insert(name, Prop { owner_only, value });
             }
         });
-        let name = entity.name.clone();
-        let at = entity.world().translation;
         for key in too_long {
             if self.too_long.insert((id, key.clone())) {
+                let name = world.entities.get(id).map_or("", |entity| &entity.name);
                 let text = format!(
                     "property `{key}` of `{name}` is longer than {MAX_PROPERTY} bytes and is not sent to players"
                 );
@@ -1701,16 +1772,21 @@ impl Server {
         let fixed = world.level.map.is_fixed(root);
         match self.tracked.get_mut(&id) {
             Some(tracked) => {
+                let mut news = tracked.owner != owner;
                 tracked.owner = owner;
                 tracked.steered = steered;
                 tracked.loose = loose;
-                tracked.driven = driven;
                 if *tracked.state != state {
                     if tracked.changed + 1 < step {
                         tracked.since = step;
                     }
                     tracked.changed = step;
                     tracked.state = Rc::new(state);
+                    news = true;
+                }
+                if news {
+                    tracked.touched = step;
+                    self.touched_now(id);
                 }
             }
             None => {
@@ -1721,26 +1797,35 @@ impl Server {
                 // stands where the level has it can be pushed there.
                 let held = world.bodies.vehicles.has(id);
                 let usual = told && owner.is_none() && !ruled && !held;
-                if state == start && usual {
+                if usual && state == start_of(id, is_root, start) {
                     return;
                 }
                 let tracked = Tracked {
                     state: Rc::new(state),
                     since: step,
                     changed: step,
+                    touched: step,
                     root,
+                    fixed,
                     owner,
                     steered,
                     loose,
-                    driven,
                     at,
                 };
                 self.tracked.insert(id, tracked);
+                self.touched_now(id);
                 match fixed {
                     true => self.fixed.insert(id),
                     false => self.members.entry(root).or_default().insert(id),
                 };
             }
+        }
+        let moved = steered && owner.is_some();
+        for (is, all) in [(driven, &mut self.driven), (moved, &mut self.steered)] {
+            match is {
+                true => all.insert(id),
+                false => all.remove(&id),
+            };
         }
         if id == root {
             self.sort_in(root, world);
@@ -1776,50 +1861,12 @@ impl Server {
         guest.pushed = self.pushed_by(player, guest, world);
         guest.rivals = self.rivals_of(player, guest);
 
-        let there = guest
-            .groups
-            .iter()
-            .filter(|(_, presence)| matches!(presence, Presence::Here | Presence::Coming(_)));
-        let members = there.filter_map(|(root, _)| self.members.get(root));
-        let seen: Vec<EntityId> = (self.fixed.iter())
-            .chain(members.flatten())
-            .copied()
-            .collect();
-        let mut all: Vec<(f32, EntityId)> = Vec::new();
-        for id in &seen {
-            let Some(tracked) = self.tracked.get(id) else {
-                continue;
-            };
-            match guest.presence(tracked.root) {
-                Presence::Here => {}
-                Presence::Coming(_) if *id == tracked.root => {}
-                _ => continue,
-            }
-            let owner = tracked.owner == Some(player);
-            let foreseen = guest.pushed.contains(id) || guest.rivals.contains(id);
-            if owner && tracked.steered || foreseen {
-                // Every time, because the player's computer wants to compare.
-                all.push((f32::INFINITY, *id));
-                continue;
-            }
-            let known = guest.known.entry(*id).or_default();
-            let current = known
-                .newest()
-                .is_some_and(|sent| Rc::ptr_eq(&sent.state, &tracked.state) && sent.owner == owner);
-            if current && !known.lost {
-                continue;
-            }
-            let away = eye.map_or(0.0, |eye| (tracked.at - eye).length());
-            let rules = world.party.rules.get(&tracked.root);
-            let priority = rules.map_or(1.0, |rules| rules.priority);
-            known.urgency += priority / (1.0 + away / HALF_WEIGHT);
-            all.push((known.urgency, *id));
-        }
-        all.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-
-        let mut all = all.into_iter().peekable();
+        let going = guest.groups.iter();
+        let going = going.filter(|(_, presence)| matches!(presence, Presence::Going(_)));
+        let going: BTreeSet<EntityId> = going.map(|(root, _)| *root).collect();
+        let mut all = self.waiting(player, guest, world, eye);
         let mut first = true;
-        while first || (all.peek().is_some() && guest.room > 0.0) {
+        while first || (!all.is_empty() && guest.room > 0.0) {
             first = false;
             let mut packet = Packet {
                 number: guest.number + 1,
@@ -1838,8 +1885,8 @@ impl Server {
                 margin: guest.margin.take().unwrap_or(0),
             }
             .write(&mut out);
-            for (root, presence) in &guest.groups {
-                if matches!(presence, Presence::Going(_)) && out.len() / 8 + 16 < room {
+            for root in &going {
+                if out.len() / 8 + 16 < room {
                     out.flag(true);
                     write_id(&mut out, *root);
                     packet.removed.push(*root);
@@ -1849,10 +1896,10 @@ impl Server {
             let empty = out.len();
             let mut tried = 0;
             let mut put_off = Vec::new();
-            for (urgency, id) in all.by_ref() {
+            while let Some(Waiting(urgency, id)) = all.pop() {
                 // The rest waits until there is room again. What the player steers never waits.
                 if urgency.is_finite() && out.len() as f32 / 8.0 + PACKET_COST > guest.room {
-                    put_off.push((urgency, id));
+                    put_off.push(Waiting(urgency, id));
                     break;
                 }
                 let mut record = BitWriter::new();
@@ -1867,7 +1914,7 @@ impl Server {
                 let length = (out.len() + 1 + record.len() + 1).div_ceil(8);
                 let alone = out.len() == empty && length <= longest;
                 if length > room && !alone {
-                    put_off.push((urgency, id));
+                    put_off.push(Waiting(urgency, id));
                     tried += 1;
                     if tried > TRY_SMALLER {
                         break;
@@ -1897,14 +1944,7 @@ impl Server {
                 }
             }
             out.flag(false);
-            if !put_off.is_empty() {
-                all = put_off
-                    .into_iter()
-                    .chain(all)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .peekable();
-            }
+            all.extend(put_off);
             guest.room -= out.len() as f32 / 8.0 + PACKET_COST;
             guest.number = packet.number;
             guest.flight.push_back(packet);
@@ -1912,6 +1952,89 @@ impl Server {
                 .endpoint
                 .send(peer, Channel::Unreliable, out.as_bytes());
         }
+    }
+
+    /// All that a player has to hear of now.
+    fn waiting(
+        &self,
+        player: PlayerId,
+        guest: &mut Guest,
+        world: &World,
+        eye: Option<Vec3>,
+    ) -> BinaryHeap<Waiting> {
+        let mut open = std::mem::take(&mut guest.open);
+        match guest.looked.replace(self.step) {
+            Some(last) if last + 2 * self.settings.interval() >= self.step => {
+                let since = self.touched.iter().rev();
+                for (step, ids) in since.take_while(|(step, _)| *step > last) {
+                    // What was touched again later is in that list, too.
+                    let latest = |id: &&EntityId| {
+                        let tracked = self.tracked.get(id);
+                        tracked.is_some_and(|tracked| tracked.touched == *step)
+                    };
+                    open.extend(ids.iter().filter(latest));
+                }
+            }
+            _ => open.extend(self.tracked.keys()),
+        }
+        // Every time, because the player's computer wants to compare.
+        let steered = self.steered.iter().copied();
+        let steered = steered.filter(|id| {
+            let tracked = self.tracked.get(id);
+            tracked.is_some_and(|tracked| tracked.owner == Some(player))
+        });
+        let always: BTreeSet<EntityId> = steered
+            .chain(guest.pushed.iter().copied())
+            .chain(guest.rivals.iter().copied())
+            .collect();
+        open.extend(&always);
+
+        let mut all = Vec::with_capacity(open.len());
+        open.retain(|id| {
+            let Some(tracked) = self.tracked.get(id) else {
+                return false;
+            };
+            match guest.presence_of(tracked.root, || tracked.fixed) {
+                Presence::Here => {}
+                Presence::Coming(_) if *id == tracked.root => {}
+                // It waits until the group has arrived.
+                Presence::Coming(_) => return true,
+                Presence::Going(_) | Presence::Absent => return false,
+            }
+            if always.contains(id) {
+                all.push(Waiting(f32::INFINITY, *id));
+                return true;
+            }
+            let owner = tracked.owner == Some(player);
+            let known = guest.known.entry(*id).or_default();
+            if !known.lost && known.has(&tracked.state, owner) {
+                return false;
+            }
+            let away = eye.map_or(0.0, |eye| (tracked.at - eye).length());
+            let rules = world.party.rules.get(&tracked.root);
+            let priority = rules.map_or(1.0, |rules| rules.priority);
+            known.urgency += priority / (1.0 + away / HALF_WEIGHT);
+            all.push(Waiting(known.urgency, *id));
+            true
+        });
+        guest.open = open;
+        debug_assert_eq!(self.missed(player, guest), None);
+        all.into()
+    }
+
+    /// Something that a player can see and does not have as it is, though nobody knows of it.
+    fn missed(&self, player: PlayerId, guest: &Guest) -> Option<EntityId> {
+        let missed = self.tracked.iter().find(|(id, tracked)| {
+            let there = match guest.presence_of(tracked.root, || tracked.fixed) {
+                Presence::Here => true,
+                Presence::Coming(_) => **id == tracked.root,
+                Presence::Going(_) | Presence::Absent => false,
+            };
+            let owner = tracked.owner == Some(player);
+            let has = |known: &Known| !known.lost && known.has(&tracked.state, owner);
+            there && !guest.open.contains(id) && !guest.known.get(id).is_some_and(has)
+        });
+        missed.map(|(id, _)| *id)
     }
 
     /// What falls near to something that a player steers, and near to what of that still moves.
@@ -1971,7 +2094,8 @@ impl Server {
 
     /// Cars that others drive near to one that the player drives.
     fn rivals_of(&self, player: PlayerId, guest: &Guest) -> BTreeSet<EntityId> {
-        let driven = self.tracked.iter().filter(|(_, tracked)| tracked.driven);
+        let driven = self.driven.iter();
+        let driven = driven.filter_map(|id| Some((id, self.tracked.get(id)?)));
         let (own, others): (Vec<_>, Vec<_>) =
             driven.partition(|(_, tracked)| tracked.owner == Some(player));
         let own: Vec<Vec3> = (own.iter())
@@ -2002,31 +2126,39 @@ impl Server {
         let limited = self.settings.distance.is_finite();
         let in_parts = guest.level.document.world.parts.is_some();
         let nobody = BTreeSet::new();
-        let mut ids: BTreeSet<EntityId> = guest.groups.keys().copied().collect();
-        ids.extend(&self.special);
+        // What it has or had, and all else that it may have to get.
+        let known = guest.groups.iter();
+        let mut ids: Vec<(EntityId, Option<Presence>)> =
+            known.map(|(root, has)| (*root, Some(*has))).collect();
+        let mut more: BTreeSet<EntityId> = self.special.clone();
         // Whoever is far away sees the same picture then.
         let shown = world.sequences.shown();
         let shown: BTreeSet<EntityId> = shown.map(|id| world.entities.outermost(id)).collect();
-        ids.extend(&shown);
+        more.extend(&shown);
+        let is_new = |id: &EntityId| !guest.groups.contains_key(id);
         match eye {
             Some(eye) if self.reach.is_finite() => {
-                ids.extend(self.near.within(self.reach, eye));
+                more.extend(self.near.within(self.reach, eye).filter(is_new));
             }
             // Whoever has nothing sees no parts of a world, but everything of a game without them.
             None if in_parts => {}
-            _ => ids.extend(self.near.of.keys()),
+            _ => more.extend(self.near.of.keys().filter(|id| is_new(id))),
         }
         let is_outer = |id: &&EntityId| self.tracked.get(id).is_some_and(|t| t.root == **id);
         if limited {
-            ids.extend(self.fixed.iter().filter(is_outer));
+            more.extend(self.fixed.iter().filter(is_outer));
         } else {
             let ruled = world.party.rules.keys();
-            ids.extend(ruled.filter(|id| self.fixed.contains(id)).filter(is_outer));
+            more.extend(ruled.filter(|id| self.fixed.contains(id)).filter(is_outer));
         }
-        for root in ids {
+        ids.extend(more.into_iter().filter(is_new).map(|id| (id, None)));
+        for (root, presence) in ids {
             let fixed = guest.level.map.is_fixed(root);
             let alive = self.groups.get(&root).is_none_or(|group| group.alive);
-            let presence = guest.presence(root);
+            let presence = presence.unwrap_or(match fixed {
+                true => Presence::Here,
+                false => Presence::Absent,
+            });
             let there = matches!(presence, Presence::Here | Presence::Coming(_));
             let wanted = alive && {
                 let rules = world.party.rules.get(&root);
@@ -2064,6 +2196,7 @@ impl Server {
             for id in members {
                 if self.tracked.get(id).is_some_and(|t| t.root == root) {
                     guest.known.remove(id);
+                    guest.open.insert(*id);
                 }
             }
             guest.known.remove(&root);
