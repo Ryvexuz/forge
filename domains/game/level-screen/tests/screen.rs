@@ -833,6 +833,52 @@ fn changes_by_another_program_are_noticed_and_never_lost_silently() {
     let disk = || LevelDocument::load_from_path(&folder.level()).unwrap();
     assert_eq!(disk().name, "An even longer name from outside");
     h.click(Role::Button, "Replace");
+    until(&mut h, "the disk", is_saved);
+    assert_eq!(disk(), *level(&h));
+}
+
+fn is_saved(h: &Screen) -> bool {
+    !h.state.screen.session().editor.is_dirty()
+}
+
+#[test]
+fn the_window_goes_on_while_the_level_is_saved() {
+    let folder = Folder::new("saving");
+    let mut h = open(&folder);
+    let disk = || LevelDocument::load_from_path(&folder.level()).unwrap();
+    // Twice at once: what was done in between is there as well.
+    pick_menu(&mut h, "Create", "Camera");
+    h.key_with(ctrl(), Key::S);
+    pick_menu(&mut h, "Create", "Camera");
+    h.key_with(ctrl(), Key::S);
+    until(&mut h, "the disk", is_saved);
+    assert_eq!(disk(), *level(&h));
+    assert!(text(&h).contains("Saved"), "{}", text(&h));
+    assert!(!text(&h).contains("changed by another program"));
+
+    // It cannot be written beside its place.
+    let mut staged = folder.level().into_os_string();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    fs::create_dir(&staged).unwrap();
+    let before = disk();
+    pick_menu(&mut h, "Create", "Camera");
+    h.key_with(ctrl(), Key::S);
+    until(&mut h, "the problem", |h| text(h).contains("gate.bslevel:"));
+    assert!(!is_saved(&h));
+    // Closing asks, for nothing is saved, and goes on only when it is. The tool bar has a button
+    // with the name of the answer, so by the keyboard.
+    h.state.screen.leave(Request::Close);
+    h.settle();
+    h.key(Key::Enter);
+    h.settle();
+    assert!(h.state.requests.is_empty(), "{:?}", h.state.requests);
+    assert_eq!(disk(), before);
+    fs::remove_dir(&staged).unwrap();
+    h.state.screen.leave(Request::Close);
+    h.settle();
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(h.state.requests.len(), 1);
     assert_eq!(disk(), *level(&h));
 }
 

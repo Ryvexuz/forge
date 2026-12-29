@@ -928,3 +928,103 @@ fn the_place_under_the_mouse_is_that_of_a_search_through_all_objects() {
     assert!(session.editor.undo());
     check(&session, "after undo");
 }
+
+fn name(session: &mut Session, name: &str) {
+    let editor = &mut session.editor;
+    let done = editor.edit("Name", |tx| {
+        name.clone_into(tx.name());
+        Ok(())
+    });
+    done.unwrap();
+}
+
+/// Something that is in the way where the level is written before it gets its name.
+fn staged(session: &Session) -> PathBuf {
+    let mut path = session.path().as_os_str().to_owned();
+    path.push(format!(".{}.tmp", std::process::id()));
+    path.into()
+}
+
+#[test]
+fn a_level_that_is_saved_beside_the_window_is_changed_until_the_disk_has_it() {
+    let folder = Folder::new("beside");
+    let mut session = folder.open();
+    let on_disk = |session: &Session| LevelDocument::load_from_path(session.path()).unwrap();
+    session.save_beside(true);
+    name(&mut session, "First");
+    session.save(false).unwrap();
+    assert!(session.is_saving() && session.editor.is_dirty());
+    assert!(!session.changed_outside(), "it is changed here");
+    // Whoever cannot go on without it waits.
+    session.finish_saving();
+    assert!(!session.is_saving() && !session.editor.is_dirty() && !session.changed_outside());
+    assert_eq!(on_disk(&session), *session.editor.level());
+    session.take_saved().unwrap().unwrap();
+    assert!(session.take_saved().is_none(), "once");
+
+    // What is done meanwhile is not saved, and a second time comes after the first.
+    name(&mut session, "Second");
+    session.save(false).unwrap();
+    name(&mut session, "Third");
+    session.finish_saving();
+    assert!(session.editor.is_dirty());
+    assert_eq!(on_disk(&session).name, "Second");
+    session.editor.undo();
+    assert!(!session.editor.is_dirty());
+    session.editor.redo();
+    session.save(false).unwrap();
+    session.save(false).unwrap();
+    session.finish_saving();
+    assert_eq!(on_disk(&session).name, "Third");
+    assert!(!session.editor.is_dirty());
+
+    // Commands that wait, playing, reading it again and leaving find it on the disk.
+    let begin = |session: &mut Session, name: &str| {
+        self::name(session, name);
+        session.save(false).unwrap();
+        assert!(session.is_saving());
+    };
+    begin(&mut session, "For commands");
+    session.set_patient(true);
+    assert!(!session.is_saving());
+    assert_eq!(on_disk(&session).name, "For commands");
+    begin(&mut session, "For the game");
+    session.to_play().unwrap();
+    assert!(!session.is_saving());
+    begin(&mut session, "For reading");
+    session.reload().unwrap();
+    assert_eq!(session.editor.level().name, "For reading");
+    begin(&mut session, "For the last");
+    let path = session.path().to_owned();
+    drop(session);
+    let level = LevelDocument::load_from_path(&path).unwrap();
+    assert_eq!(level.name, "For the last");
+}
+
+#[test]
+fn a_level_that_could_not_be_saved_beside_the_window_stays_changed() {
+    let folder = Folder::new("beside-fails");
+    let mut session = folder.open();
+    let before = fs::read(session.path()).unwrap();
+    session.save_beside(true);
+    name(&mut session, "Lost");
+    let staged = staged(&session);
+    fs::create_dir(&staged).unwrap();
+    session.save(false).unwrap();
+    let mut said = None;
+    let end = Instant::now() + Duration::from_secs(60);
+    while said.is_none() {
+        assert!(Instant::now() < end, "nobody says anything");
+        said = session.take_saved();
+    }
+    let error = said.unwrap().unwrap_err().to_string();
+    assert!(error.contains("gate.bslevel"), "{error}");
+    assert!(session.editor.is_dirty() && !session.is_saving());
+    assert_eq!(fs::read(session.path()).unwrap(), before);
+    // The next time it works.
+    fs::remove_dir(&staged).unwrap();
+    session.save(false).unwrap();
+    session.finish_saving();
+    session.take_saved().unwrap().unwrap();
+    assert!(!session.editor.is_dirty());
+}
