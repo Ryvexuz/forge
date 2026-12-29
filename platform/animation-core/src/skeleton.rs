@@ -73,6 +73,38 @@ impl Skeleton {
         Ok(locals.fold(first, |above, local| above.mul_affine(&local)))
     }
 
+    /// Those of [`Skeleton::compute_world_transforms`] for these joints and all that they hang on,
+    /// each once and after the one it hangs on.
+    pub(crate) fn world_transforms_down_to(
+        &self,
+        pose: &Pose,
+        joints: impl Iterator<Item = usize>,
+    ) -> Result<Vec<(usize, Mat4)>, AnimError> {
+        self.check_length(pose)?;
+        let mut known: Vec<(usize, Mat4)> = Vec::with_capacity(16);
+        let mut line = Vec::with_capacity(16);
+        for joint in joints {
+            let mut next = Some(joint);
+            let mut above = None;
+            while let Some(joint) = next {
+                above = known.iter().find(|(known, _)| *known == joint);
+                if above.is_some() {
+                    break;
+                }
+                line.push(joint);
+                next = self.joints[joint].parent;
+            }
+            let mut above = above.map(|(_, at)| *at);
+            for joint in line.drain(..).rev() {
+                let local = pose.locals[joint].to_matrix();
+                let at = above.map_or(local, |above| above.mul_affine(&local));
+                known.push((joint, at));
+                above = Some(at);
+            }
+        }
+        Ok(known)
+    }
+
     fn check_length(&self, pose: &Pose) -> Result<(), AnimError> {
         if pose.locals.len() == self.joints.len() {
             return Ok(());
@@ -145,5 +177,36 @@ impl Skeleton {
             out.push(acc);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Quat;
+
+    #[test]
+    fn the_places_of_some_joints_are_those_among_all() -> Result<(), AnimError> {
+        let parents = [None, Some(0), Some(1), Some(1), Some(3), None, Some(4)];
+        let joint = |(at, parent): (usize, Option<usize>)| Joint {
+            name: format!("{at}"),
+            parent,
+            rest: Transform {
+                translation: Vec3::new(0.3 * at as f64, 1.0, -0.1),
+                rotation: Quat::from_axis_angle(Vec3::new(1.0, at as f64, 0.5), 0.4),
+                scale: Vec3::new(1.0, 1.1, 0.9),
+            },
+            inverse_bind: Mat4::IDENTITY,
+        };
+        let skeleton = Skeleton::new(parents.into_iter().enumerate().map(joint).collect())?;
+        let pose = skeleton.rest_pose();
+        let all = skeleton.compute_world_transforms(&pose)?;
+        let some = skeleton.world_transforms_down_to(&pose, [6, 2, 4, 0].into_iter())?;
+        let joints: Vec<usize> = some.iter().map(|(joint, _)| *joint).collect();
+        assert_eq!(joints, [0, 1, 3, 4, 6, 2]);
+        for (joint, at) in some {
+            assert_eq!(at, all[joint]);
+        }
+        Ok(())
     }
 }
