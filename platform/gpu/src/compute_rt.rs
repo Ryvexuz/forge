@@ -223,7 +223,7 @@ impl HardwarePipeline {
             immediate_size: 0,
         });
         let compile_started = Instant::now();
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = crate::compute_pipeline(device, &wgpu::ComputePipelineDescriptor {
             label: Some("rt-hw-pipeline"),
             layout: Some(&pipeline_layout),
             module: &shader,
@@ -341,7 +341,7 @@ impl GpuPathTracer {
             bind_group_layouts: &[Some(&bvh_bgl)],
             immediate_size: 0,
         });
-        let bvh_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let bvh_pipeline = crate::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("rt-bvh-pipeline"),
             layout: Some(&bvh_pl),
             module: &bvh_shader,
@@ -349,7 +349,7 @@ impl GpuPathTracer {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let tonemap_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let tonemap_pipeline = crate::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
             label: Some("rt-tonemap-pipeline"),
             layout: Some(&bvh_pl),
             module: &tonemap_shader,

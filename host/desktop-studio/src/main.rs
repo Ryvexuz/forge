@@ -81,6 +81,7 @@ fn use_user_settings() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    game_runtime::world::keep_pipelines("desktop-studio");
     match parse_export_portable_project_args(&args) {
         Ok(PortableProjectCli::NotRequested) => {}
         Ok(PortableProjectCli::Help) => {

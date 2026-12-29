@@ -492,7 +492,7 @@ impl GpuNedoKernel {
         }
 
         let mk_pl = |label: &str, pl: &wgpu::PipelineLayout, m: &wgpu::ShaderModule, entry: &str| {
-            dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            crate::compute_pipeline(dev, &wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(pl),
                 module: m,

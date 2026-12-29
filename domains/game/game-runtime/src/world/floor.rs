@@ -105,17 +105,21 @@ struct Looks {
 impl Looks {
     /// Pictures that cannot be read are left out and named in `notes`.
     fn new(layers: &[GroundLayer], found: Vec<Found>, notes: &mut Vec<String>) -> Self {
-        let mut open = |layer: &GroundLayer, picture: Option<GroundPicture>| {
-            let picture = match picture? {
-                GroundPicture::Read(file) => Ok(file.clone()),
+        let (laid, pictures): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+        let read = threads::each(3 * pictures.len(), |at| {
+            Some(match pictures[at / 3][at % 3].as_ref()? {
+                GroundPicture::Read(file) => Ok(Arc::clone(file)),
                 GroundPicture::File(file) => PictureFile::open(file).map(Arc::new),
-            };
+            })
+        });
+        let mut read = read.into_iter();
+        let mut open = |layer: &GroundLayer| {
+            let picture = read.next().expect("there are three for each")?;
             picture.map_err(|e| notes.push(broken(layer, &e))).ok()
         };
-        let (laid, pictures): (Vec<_>, Vec<_>) = found.into_iter().unzip();
         Self {
-            pictures: (layers.iter().zip(pictures))
-                .map(|(layer, pictures)| pictures.map(|picture| open(layer, picture)))
+            pictures: (layers.iter())
+                .map(|layer| std::array::from_fn(|_| open(layer)))
                 .collect(),
             laid,
             plain: layers.is_empty().then(|| Arc::new(plain().into())),
