@@ -244,6 +244,21 @@ pub fn ball_nose_stepover_for_scallop(
 }
 
 #[derive(Debug, Clone, Copy)]
+struct TriEdge {
+    ax: f64,
+    ay: f64,
+    az: f64,
+    dx: f64,
+    dy: f64,
+    inv_l: f64,
+    m: f64,
+    k: f64,
+    m_over_k: f64,
+    max_z: f64,
+    valid: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Tri {
     p: [[f64; 3]; 3],
     min: [f64; 3],
@@ -252,24 +267,34 @@ struct Tri {
     n: [f64; 3],
     /// Plane offset `n · p0`.
     d: f64,
+    /// `1.0 / n[2]` when `!degenerate && n[2] > FACET_NZ_MIN`, else `0.0`.
+    inv_nz: f64,
+    /// Precomputed 3D barycentric basis (`v0 = p1 - p0`, `v1 = p2 - p0`).
+    v0: [f64; 3],
+    v1: [f64; 3],
+    d00: f64,
+    d01: f64,
+    d11: f64,
+    inv_denom: f64,
+    /// Precomputed XY-projected edge geometry for ball-nose drop-cutter queries.
+    edges: [TriEdge; 3],
     degenerate: bool,
 }
 
 /// Spatial index over a [`SurfaceMesh`] for drop-cutter and distance queries.
 ///
 /// Each triangle is binned into the uniform XY grid cell that contains its centroid,
-/// and each query widens its window by the largest triangle reach, so no triangle is
-/// visited twice.
+/// stored contiguously per cell, and each query widens its window by the largest
+/// triangle reach, so no triangle is visited twice.
 #[derive(Debug, Clone)]
 pub struct SurfaceIndex {
     tris: Vec<Tri>,
     min: [f64; 3],
     max: [f64; 3],
-    cell: f64,
+    inv_cell: f64,
     nx: usize,
     ny: usize,
     cell_start: Vec<u32>,
-    cell_items: Vec<u32>,
     reach: [f64; 2],
 }
 
@@ -278,7 +303,7 @@ impl SurfaceIndex {
     pub fn new(mesh: &SurfaceMesh) -> Result<Self, CamError> {
         mesh.validate()?;
         let (min, max) = mesh.bounds();
-        let mut tris = Vec::with_capacity(mesh.triangles.len());
+        let mut raw_tris = Vec::with_capacity(mesh.triangles.len());
         for t in &mesh.triangles {
             let p = [
                 mesh.vertices[t[0] as usize],
@@ -293,9 +318,11 @@ impl SurfaceIndex {
                     hi[k] = hi[k].max(v[k]);
                 }
             }
-            let nrm = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let v0 = sub(p[1], p[0]);
+            let v1 = sub(p[2], p[0]);
+            let nrm = cross(v0, v1);
             let len = norm(nrm);
-            let scale = norm(sub(p[1], p[0])).max(norm(sub(p[2], p[0]))).max(1e-300);
+            let scale = norm(v0).max(norm(v1)).max(1e-300);
             let degenerate = len <= 1e-12 * scale * scale;
             let mut n = if degenerate {
                 [0.0; 3]
@@ -305,12 +332,75 @@ impl SurfaceIndex {
             if n[2] < 0.0 {
                 n = [-n[0], -n[1], -n[2]];
             }
-            tris.push(Tri {
+            let inv_nz = if !degenerate && n[2] > FACET_NZ_MIN {
+                1.0 / n[2]
+            } else {
+                0.0
+            };
+            let d00 = dot(v0, v0);
+            let d01 = dot(v0, v1);
+            let d11 = dot(v1, v1);
+            let denom = d00 * d11 - d01 * d01;
+            let inv_denom = if denom > 1e-300 { 1.0 / denom } else { 0.0 };
+
+            let make_edge = |a: [f64; 3], b: [f64; 3]| -> TriEdge {
+                let ux = b[0] - a[0];
+                let uy = b[1] - a[1];
+                let uz = b[2] - a[2];
+                let l = ux.hypot(uy);
+                if l < 1e-12 {
+                    TriEdge {
+                        ax: a[0],
+                        ay: a[1],
+                        az: a[2],
+                        dx: 0.0,
+                        dy: 0.0,
+                        inv_l: 0.0,
+                        m: 0.0,
+                        k: 0.0,
+                        m_over_k: 0.0,
+                        max_z: a[2].max(b[2]),
+                        valid: false,
+                    }
+                } else {
+                    let inv_l = 1.0 / l;
+                    let m = uz * inv_l;
+                    let k = (1.0 + m * m).sqrt();
+                    TriEdge {
+                        ax: a[0],
+                        ay: a[1],
+                        az: a[2],
+                        dx: ux * inv_l,
+                        dy: uy * inv_l,
+                        inv_l,
+                        m,
+                        k,
+                        m_over_k: m / k,
+                        max_z: a[2].max(b[2]),
+                        valid: true,
+                    }
+                }
+            };
+            let edges = [
+                make_edge(p[0], p[1]),
+                make_edge(p[1], p[2]),
+                make_edge(p[2], p[0]),
+            ];
+
+            raw_tris.push(Tri {
                 p,
                 min: lo,
                 max: hi,
                 n,
                 d: dot(n, p[0]),
+                inv_nz,
+                v0,
+                v1,
+                d00,
+                d01,
+                d11,
+                inv_denom,
+                edges,
                 degenerate,
             });
         }
@@ -318,32 +408,26 @@ impl SurfaceIndex {
         let ext_x = (max[0] - min[0]).max(1e-9);
         let ext_y = (max[1] - min[1]).max(1e-9);
         let per_axis = MAX_INDEX_CELLS_PER_AXIS as f64;
-        let cell = ((ext_x * ext_y / tris.len() as f64).sqrt() * 1.5)
+        let cell = ((ext_x * ext_y / raw_tris.len() as f64).sqrt() * 1.5)
             .max(ext_x.max(ext_y) / per_axis)
             .max(1e-6);
+        let inv_cell = 1.0 / cell;
         let nx = ((ext_x / cell).ceil() as usize).clamp(1, MAX_INDEX_CELLS_PER_AXIS);
         let ny = ((ext_y / cell).ceil() as usize).clamp(1, MAX_INDEX_CELLS_PER_AXIS);
 
-        let mut index = Self {
-            tris,
-            min,
-            max,
-            cell,
-            nx,
-            ny,
-            cell_start: Vec::new(),
-            cell_items: Vec::new(),
-            reach: [0.0; 2],
-        };
-        let mut cell_of_tri = Vec::with_capacity(index.tris.len());
+        let mut cell_of_tri = Vec::with_capacity(raw_tris.len());
         let mut counts = vec![0u32; nx * ny + 1];
         let mut reach = [0.0_f64; 2];
-        for t in &index.tris {
-            let cx = (t.p[0][0] + t.p[1][0] + t.p[2][0]) / 3.0;
-            let cy = (t.p[0][1] + t.p[1][1] + t.p[2][1]) / 3.0;
+        let cell_coord = |v: f64, lo: f64, n: usize| -> usize {
+            let f = ((v - lo) * inv_cell).floor();
+            if f <= 0.0 { 0 } else { (f as usize).min(n - 1) }
+        };
+        for t in &raw_tris {
+            let cx = (t.p[0][0] + t.p[1][0] + t.p[2][0]) * (1.0 / 3.0);
+            let cy = (t.p[0][1] + t.p[1][1] + t.p[2][1]) * (1.0 / 3.0);
             reach[0] = reach[0].max(cx - t.min[0]).max(t.max[0] - cx);
             reach[1] = reach[1].max(cy - t.min[1]).max(t.max[1] - cy);
-            let c = index.cell_iy(cy) * nx + index.cell_ix(cx);
+            let c = cell_coord(cy, min[1], ny) * nx + cell_coord(cx, min[0], nx);
             cell_of_tri.push(c);
             counts[c + 1] += 1;
         }
@@ -351,15 +435,21 @@ impl SurfaceIndex {
             counts[i] += counts[i - 1];
         }
         let mut fill = counts.clone();
-        let mut items = vec![0u32; index.tris.len()];
-        for (ti, &c) in cell_of_tri.iter().enumerate() {
-            items[fill[c] as usize] = ti as u32;
+        let mut tris = vec![raw_tris[0]; raw_tris.len()];
+        for (tri, &c) in raw_tris.into_iter().zip(&cell_of_tri) {
+            tris[fill[c] as usize] = tri;
             fill[c] += 1;
         }
-        index.cell_start = counts;
-        index.cell_items = items;
-        index.reach = [reach[0] + 1e-9, reach[1] + 1e-9];
-        Ok(index)
+        Ok(Self {
+            tris,
+            min,
+            max,
+            inv_cell,
+            nx,
+            ny,
+            cell_start: counts,
+            reach: [reach[0] + 1e-9, reach[1] + 1e-9],
+        })
     }
 
     /// Axis-aligned bounds `(min, max)` of the indexed mesh.
@@ -472,8 +562,9 @@ impl SurfaceIndex {
         found.then_some(best)
     }
 
+    #[inline]
     fn cell_ix(&self, x: f64) -> usize {
-        let f = ((x - self.min[0]) / self.cell).floor();
+        let f = ((x - self.min[0]) * self.inv_cell).floor();
         if f <= 0.0 {
             0
         } else {
@@ -481,8 +572,9 @@ impl SurfaceIndex {
         }
     }
 
+    #[inline]
     fn cell_iy(&self, y: f64) -> usize {
-        let f = ((y - self.min[1]) / self.cell).floor();
+        let f = ((y - self.min[1]) * self.inv_cell).floor();
         if f <= 0.0 {
             0
         } else {
@@ -491,6 +583,7 @@ impl SurfaceIndex {
     }
 
     /// Calls `f` for every triangle whose XY bounding box overlaps the query window.
+    #[inline]
     fn for_each_candidate(
         &self,
         xmin: f64,
@@ -512,57 +605,151 @@ impl SurfaceIndex {
         let iy1 = self.cell_iy(ymax + self.reach[1]);
         for iy in iy0..=iy1 {
             let row = iy * self.nx;
-            for ix in ix0..=ix1 {
-                let c = row + ix;
-                let (s, e) = (self.cell_start[c] as usize, self.cell_start[c + 1] as usize);
-                for &ti in &self.cell_items[s..e] {
-                    let t = &self.tris[ti as usize];
-                    if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax {
-                        continue;
-                    }
-                    f(t);
+            let s = self.cell_start[row + ix0] as usize;
+            let e = self.cell_start[row + ix1 + 1] as usize;
+            for t in &self.tris[s..e] {
+                if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax {
+                    continue;
                 }
+                f(t);
             }
         }
     }
 
     /// Ball-nose drop-cutter: lowest ball-centre Z at `(x, y)` with no penetration.
     fn ball_center_z(&self, r: f64, x: f64, y: f64) -> Option<f64> {
+        let xmin = x - r;
+        let xmax = x + r;
+        let ymin = y - r;
+        let ymax = y + r;
+        if xmax < self.min[0] - self.reach[0]
+            || xmin > self.max[0] + self.reach[0]
+            || ymax < self.min[1] - self.reach[1]
+            || ymin > self.max[1] + self.reach[1]
+        {
+            return None;
+        }
         let r2 = r * r;
         let mut best = f64::NEG_INFINITY;
         let mut visit = |t: &Tri| {
-            // Upper bound on any contact: highest triangle point at the nearest XY
-            // distance of its bounding box.
+            // Upper bound on any contact without calling sqrt on pruned triangles.
             let dx = (t.min[0] - x).max(0.0).max(x - t.max[0]);
             let dy = (t.min[1] - y).max(0.0).max(y - t.max[1]);
             let dmin2 = dx * dx + dy * dy;
-            if dmin2 > r2 || t.max[2] + (r2 - dmin2).sqrt() <= best {
+            if dmin2 > r2 {
                 return;
             }
+            if best > t.max[2] {
+                let need = best - t.max[2];
+                if r2 - dmin2 <= need * need {
+                    return;
+                }
+            }
+            // Facet contact first: usually raises `best` highest and prunes edges/vertices.
+            if t.inv_nz > 0.0 {
+                let cz = (t.d + r - t.n[0] * x - t.n[1] * y) * t.inv_nz;
+                if cz > best {
+                    let contact = [x - r * t.n[0], y - r * t.n[1], cz - r * t.n[2]];
+                    if point_in_triangle_3d(contact, t) {
+                        best = cz;
+                    }
+                }
+            }
             for v in &t.p {
-                let dx = x - v[0];
-                let dy = y - v[1];
-                let d2 = dx * dx + dy * dy;
+                let vdx = x - v[0];
+                let vdy = y - v[1];
+                let d2 = vdx * vdx + vdy * vdy;
                 if d2 <= r2 {
-                    best = best.max(v[2] + (r2 - d2).sqrt());
+                    let rem = r2 - d2;
+                    if best <= v[2] {
+                        best = v[2] + rem.sqrt();
+                    } else {
+                        let need = best - v[2];
+                        if rem > need * need {
+                            best = v[2] + rem.sqrt();
+                        }
+                    }
                 }
             }
-            if !t.degenerate && t.n[2] > FACET_NZ_MIN {
-                let cz = (t.d + r - t.n[0] * x - t.n[1] * y) / t.n[2];
-                let contact = [x - r * t.n[0], y - r * t.n[1], cz - r * t.n[2]];
-                if point_in_triangle_3d(contact, t) {
-                    best = best.max(cz);
+            for e in &t.edges {
+                if !e.valid || e.max_z + r <= best {
+                    continue;
                 }
-            }
-            for k in 0..3 {
-                if let Some(cz) = ball_edge_center_z(r, x, y, t.p[k], t.p[(k + 1) % 3]) {
-                    best = best.max(cz);
+                let px = x - e.ax;
+                let py = y - e.ay;
+                let perp = px * e.dy - py * e.dx;
+                let rr = r2 - perp * perp;
+                if rr < 0.0 {
+                    continue;
+                }
+                let s = px * e.dx + py * e.dy;
+                let rp = rr.sqrt();
+                let cz = e.az + e.m * s + rp * e.k;
+                if cz <= best {
+                    continue;
+                }
+                let param = (s + rp * e.m_over_k) * e.inv_l;
+                if (0.0..=1.0).contains(&param) {
+                    best = cz;
                 }
             }
         };
-        // Seed with the triangles under the axis so the wide pass prunes early.
-        self.for_each_candidate(x, x, y, y, &mut visit);
-        self.for_each_candidate(x - r, x + r, y - r, y + r, &mut visit);
+
+        let ix0 = self.cell_ix(xmin - self.reach[0]);
+        let ix1 = self.cell_ix(xmax + self.reach[0]);
+        let iy0 = self.cell_iy(ymin - self.reach[1]);
+        let iy1 = self.cell_iy(ymax + self.reach[1]);
+
+        // Seed with the centre cell under (x, y) so the outer sweep prunes early,
+        // then skip that cell in the outer sweep so no triangle is tested twice.
+        let cx = self.cell_ix(x);
+        let cy = self.cell_iy(y);
+        let c_idx = cy * self.nx + cx;
+        let cs = self.cell_start[c_idx] as usize;
+        let ce = self.cell_start[c_idx + 1] as usize;
+        for t in &self.tris[cs..ce] {
+            if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax {
+                continue;
+            }
+            visit(t);
+        }
+
+        for iy in iy0..=iy1 {
+            let row = iy * self.nx;
+            if iy == cy {
+                if ix0 < cx {
+                    let s = self.cell_start[row + ix0] as usize;
+                    let e = self.cell_start[row + cx] as usize;
+                    for t in &self.tris[s..e] {
+                        if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax
+                        {
+                            continue;
+                        }
+                        visit(t);
+                    }
+                }
+                if cx < ix1 {
+                    let s = self.cell_start[row + cx + 1] as usize;
+                    let e = self.cell_start[row + ix1 + 1] as usize;
+                    for t in &self.tris[s..e] {
+                        if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax
+                        {
+                            continue;
+                        }
+                        visit(t);
+                    }
+                }
+            } else {
+                let s = self.cell_start[row + ix0] as usize;
+                let e = self.cell_start[row + ix1 + 1] as usize;
+                for t in &self.tris[s..e] {
+                    if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax {
+                        continue;
+                    }
+                    visit(t);
+                }
+            }
+        }
         best.is_finite().then_some(best)
     }
 
@@ -628,52 +815,16 @@ impl SurfaceIndex {
     }
 }
 
-/// Edge contact for a ball of radius `r` whose axis is at `(x, y)`: the centre height
-/// at which the ball touches segment `a-b`, if the contact lies within the segment.
-fn ball_edge_center_z(r: f64, x: f64, y: f64, a: [f64; 3], b: [f64; 3]) -> Option<f64> {
-    let ux = b[0] - a[0];
-    let uy = b[1] - a[1];
-    let uz = b[2] - a[2];
-    let l = ux.hypot(uy);
-    if l < 1e-12 {
-        // Vertical edge: its upper vertex is the binding contact.
-        return None;
-    }
-    let (dx, dy) = (ux / l, uy / l);
-    let px = x - a[0];
-    let py = y - a[1];
-    let s = px * dx + py * dy;
-    let perp = px * dy - py * dx;
-    let rr = r * r - perp * perp;
-    if rr < 0.0 {
-        return None;
-    }
-    // In the vertical plane through the edge the ball section is a circle of radius rp.
-    let rp = rr.sqrt();
-    let m = uz / l;
-    let k = (1.0 + m * m).sqrt();
-    let t = (s + rp * m / k) / l;
-    if !(0.0..=1.0).contains(&t) {
-        return None;
-    }
-    Some(a[2] + m * s + rp * k)
-}
-
+#[inline]
 fn point_in_triangle_3d(p: [f64; 3], t: &Tri) -> bool {
-    let v0 = sub(t.p[1], t.p[0]);
-    let v1 = sub(t.p[2], t.p[0]);
-    let v2 = sub(p, t.p[0]);
-    let d00 = dot(v0, v0);
-    let d01 = dot(v0, v1);
-    let d11 = dot(v1, v1);
-    let d20 = dot(v2, v0);
-    let d21 = dot(v2, v1);
-    let denom = d00 * d11 - d01 * d01;
-    if denom <= 1e-300 {
+    if t.inv_denom == 0.0 {
         return false;
     }
-    let v = (d11 * d20 - d01 * d21) / denom;
-    let w = (d00 * d21 - d01 * d20) / denom;
+    let v2 = sub(p, t.p[0]);
+    let d20 = dot(v2, t.v0);
+    let d21 = dot(v2, t.v1);
+    let v = (t.d11 * d20 - t.d01 * d21) * t.inv_denom;
+    let w = (t.d00 * d21 - t.d01 * d20) * t.inv_denom;
     let eps = 1e-12;
     v >= -eps && w >= -eps && v + w <= 1.0 + eps
 }
@@ -1208,15 +1359,79 @@ fn raster_runs_within(
     let passes = refined;
 
     let mut seq: Vec<Sample> = Vec::new();
-    for k in 0..passes.len() {
-        let y = passes[k].0;
-        let (xa, xb) = if k % 2 == 0 { (x0, x1) } else { (x1, x0) };
-        if k > 0 {
-            // Surface-following stepover link along Y at the pass end.
-            let link = plan.polyline([xa, passes[k - 1].0], [xa, y])?;
-            seq.extend_from_slice(&link[1..link.len() - 1]);
+    let poly_workers = effective_surfacing_workers(plan.workers, passes.len());
+    if poly_workers <= 1 || passes.len() < 4 {
+        for k in 0..passes.len() {
+            let y = passes[k].0;
+            let (xa, xb) = if k % 2 == 0 { (x0, x1) } else { (x1, x0) };
+            if k > 0 {
+                // Surface-following stepover link along Y at the pass end.
+                let link = plan.polyline([xa, passes[k - 1].0], [xa, y])?;
+                seq.extend_from_slice(&link[1..link.len() - 1]);
+            }
+            seq.extend(plan.polyline([xa, y], [xb, y])?);
         }
-        seq.extend(plan.polyline([xa, y], [xb, y])?);
+    } else {
+        let initial_budget = plan.budget.get();
+        let ys_only: Vec<f64> = passes.iter().map(|p| p.0).collect();
+        type PassPolyline = Result<(Vec<Sample>, Vec<Sample>), CamError>;
+        let mut results: Vec<PassPolyline> =
+            (0..passes.len()).map(|_| Ok((Vec::new(), Vec::new()))).collect();
+        let chunk_size = passes.len().div_ceil(poly_workers);
+        let ys_ref = &ys_only;
+        let index = plan.index;
+        let r = plan.r;
+        let tol = plan.tol;
+        let l_max = plan.l_max;
+        let min_step = plan.min_step;
+        let cusp_target = plan.cusp_target;
+        let workers = plan.workers;
+        threads::scope(|scope| {
+            for (chunk_idx, chunk) in results.chunks_mut(chunk_size).enumerate() {
+                let start_k = chunk_idx * chunk_size;
+                scope.spawn(move || {
+                    let local_plan = SurfacePlan {
+                        index,
+                        r,
+                        tol,
+                        l_max,
+                        min_step,
+                        cusp_target,
+                        workers,
+                        budget: Cell::new(initial_budget),
+                    };
+                    for (off, slot) in chunk.iter_mut().enumerate() {
+                        let k = start_k + off;
+                        let y = ys_ref[k];
+                        let (xa, xb) = if k.is_multiple_of(2) { (x0, x1) } else { (x1, x0) };
+                        let link = if k > 0 {
+                            match local_plan.polyline([xa, ys_ref[k - 1]], [xa, y]) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    *slot = Err(e);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        match local_plan.polyline([xa, y], [xb, y]) {
+                            Ok(pass_line) => *slot = Ok((link, pass_line)),
+                            Err(e) => *slot = Err(e),
+                        }
+                    }
+                });
+            }
+        });
+        for (k, res) in results.into_iter().enumerate() {
+            let (link, pass_line) = res?;
+            if k > 0 {
+                plan.charge(link.len())?;
+                seq.extend_from_slice(&link[1..link.len() - 1]);
+            }
+            plan.charge(pass_line.len())?;
+            seq.extend(pass_line);
+        }
     }
     Ok(split_runs(&seq))
 }
