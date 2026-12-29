@@ -9,18 +9,12 @@ fn cs_soften(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(at >= count)) {
         return;
     }
+    // The steps of brightness are so already.
     var sum = vec4<f32>(0.0);
-    for (var z = -2; z <= 2; z = z + 1) {
-        for (var y = -2; y <= 2; y = y + 1) {
-            for (var x = -2; x <= 2; x = x + 1) {
-                let off = vec3<f32>(vec3<i32>(x, y, z));
-                let place = at + vec3<i32>(x, y, z);
-                if (place.z < 0 || place.z >= count.z) {
-                    continue;
-                }
-                let held = clamp(place, vec3<i32>(0), count - 1);
-                sum = sum + textureLoad(grid, held, 0) * exp(-0.35 * dot(off, off));
-            }
+    for (var y = -2; y <= 2; y = y + 1) {
+        for (var x = -2; x <= 2; x = x + 1) {
+            let held = clamp(at.xy + vec2<i32>(x, y), vec2<i32>(0), count.xy - 1);
+            sum = sum + textureLoad(grid, vec3<i32>(held, at.z), 0) * exp(-0.35 * f32(x * x + y * y));
         }
     }
     textureStore(into, id, sum);

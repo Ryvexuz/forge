@@ -36,9 +36,15 @@ fn cs_tiles(@builtin(workgroup_id) tile: vec3<u32>, @builtin(local_invocation_id
     workgroupBarrier();
     if (index < STEPS) {
         let weight = atomicLoad(&found[index * 2u]);
-        let sum = f32(atomicLoad(&found[index * 2u + 1u])) / 64.0;
+        // Softened from step to step, as eyes_soften.wgsl does it from tile to tile.
+        var soft = vec2<f32>(0.0);
+        for (var z = max(i32(index) - 2, 0); z <= min(i32(index) + 2, i32(STEPS) - 1); z = z + 1) {
+            let off = f32(z - i32(index));
+            let held = vec2<f32>(f32(atomicLoad(&found[z * 2 + 1])) / 64.0, f32(atomicLoad(&found[z * 2])));
+            soft = soft + held * exp(-0.35 * off * off);
+        }
         let all = f32(SIDE * SIDE * EACH * EACH) * 256.0;
-        textureStore(into, vec3<u32>(tile.xy, index), vec4<f32>(sum, f32(weight), 0.0, 0.0) / all);
+        textureStore(into, vec3<u32>(tile.xy, index), vec4<f32>(soft / all, 0.0, 0.0));
         // The middle of the picture counts for more.
         let off = (vec2<f32>(tile.xy) + 0.5) / tiles - 0.5;
         atomicAdd(&counts[index], u32(f32(weight) * (1.0 - 1.4 * dot(off, off)) / 256.0 + 0.5));
