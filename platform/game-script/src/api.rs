@@ -548,7 +548,6 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
     r.add_method(
         "animate",
         move |_, this, (name, value): (String, Option<Value>)| {
-            s.need_running("entity:animate")?;
             let value = match value {
                 None | Some(Value::Nil) => GraphValue::Trigger,
                 Some(Value::Boolean(value)) => GraphValue::Switch(value),
@@ -561,12 +560,7 @@ fn register_entity(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                     )));
                 }
             };
-            if s.is_replay() {
-                return Ok(());
-            }
-            let everyone = s.is_for_everyone();
-            s.host(|host| host.set_graph_value(this.0, &name, value, everyone))?
-                .map_err(Error::runtime)
+            animate(&s, this.0, &name, value)
         },
     );
     let s = shared.clone();
@@ -1536,6 +1530,21 @@ pub(crate) fn basics(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
         "random",
         quick::function(lua, shared, quick::random, random)?,
     )
+}
+
+pub(crate) fn animate(
+    shared: &Shared,
+    entity: EntityId,
+    name: &str,
+    value: GraphValue,
+) -> Result<()> {
+    shared.need_running("entity:animate")?;
+    if shared.is_replay() {
+        return Ok(());
+    }
+    let everyone = shared.is_for_everyone();
+    let set = shared.host(|host| host.set_graph_value(entity, name, value, everyone))?;
+    set.map_err(Error::runtime)
 }
 
 fn only_while_loading(shared: &Shared, what: &str) -> Result<()> {
