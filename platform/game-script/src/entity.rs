@@ -88,7 +88,7 @@ pub(crate) fn entity(lua: &Lua, id: EntityId) -> Result<AnyUserData> {
 }
 
 /// Puts an entity on the stack. Raises an error of the interpreter if there is no memory for it.
-unsafe fn push(state: *mut lua_State, id: EntityId) {
+pub(crate) unsafe fn push(state: *mut lua_State, id: EntityId) {
     // SAFETY: `install` gave the tag its metatable, and the place is as large as asked for and
     // aligned for everything.
     unsafe {
@@ -332,13 +332,13 @@ impl<'a> EntityType<'a> {
 // ------------------------------------------------------- called by the interpreter
 
 /// Places of what belongs to the functions below.
-const FIRST: c_int = ffi::lua_upvalueindex(1);
+pub(crate) const FIRST: c_int = ffi::lua_upvalueindex(1);
 const SHARED: c_int = ffi::lua_upvalueindex(2);
 const SECOND: c_int = ffi::lua_upvalueindex(3);
 const THIRD: c_int = ffi::lua_upvalueindex(4);
 
 /// What `install` gave to a function, if the script may do `work` more without a look at its limits.
-unsafe fn free<'a>(state: *mut lua_State, work: u32) -> Option<&'a Shared> {
+pub(crate) unsafe fn free<'a>(state: *mut lua_State, work: u32) -> Option<&'a Shared> {
     // SAFETY: `SHARED` of each function is the place of what is shared, and the
     // interpreter holds on to that. The count of bytes can be read at any time.
     unsafe {
@@ -350,7 +350,7 @@ unsafe fn free<'a>(state: *mut lua_State, work: u32) -> Option<&'a Shared> {
 }
 
 /// The text at a place of the stack. Numbers are none.
-unsafe fn text<'a>(state: *mut lua_State, index: c_int) -> Option<&'a str> {
+pub(crate) unsafe fn text<'a>(state: *mut lua_State, index: c_int) -> Option<&'a str> {
     // SAFETY: The caller lets the value stay on the stack as long as it uses the text.
     unsafe {
         if ffi::lua_type(state, index) != ffi::LUA_TSTRING {

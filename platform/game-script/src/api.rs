@@ -19,6 +19,7 @@ use crate::host::{
 };
 use crate::interface;
 use crate::net;
+use crate::quick;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
 use crate::value::{MAX_DEPTH, ScriptValue};
@@ -682,6 +683,23 @@ impl<'a> Library<'a> {
             .create_function(move |lua, args: A| function(lua, &shared, args))?;
         self.table.raw_set(name, function)
     }
+
+    /// One that scripts call all the time, see [`quick`].
+    fn add_quick<A, R>(
+        &self,
+        name: &str,
+        usual: mlua::ffi::lua_CFunction,
+        function: impl Fn(&Lua, &Rc<Shared>, A) -> Result<R> + 'static,
+    ) -> Result<()>
+    where
+        A: mlua::FromLuaMulti,
+        R: mlua::IntoLuaMulti,
+    {
+        self.add(name, function)?;
+        let whole = self.table.raw_get(name)?;
+        let quick = quick::function(self.lua, self.shared, usual, whole)?;
+        self.table.raw_set(name, quick)
+    }
 }
 
 pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
@@ -713,8 +731,8 @@ pub(crate) fn install(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
 }
 
 fn world(lib: &Library<'_>) -> Result<()> {
-    lib.add("time", |_, s, ()| Ok(s.time.get()))?;
-    lib.add("find", |lua, s, name: String| {
+    lib.add_quick("time", quick::time, |_, s, ()| Ok(s.time.get()))?;
+    lib.add_quick("find", quick::find, |lua, s, name: String| {
         entity_or_nil(lua, s.host(|host| host.find_by_name(&name))?)
     })?;
     lib.add("find_all", |lua, s, tag: String| {
@@ -1501,21 +1519,23 @@ pub(crate) fn basics(lua: &Lua, shared: &Rc<Shared>) -> Result<()> {
                 _ => return fail("math.random needs whole numbers"),
             };
         }
-        let mut rng = s.rng.borrow_mut();
-        let (low, high) = match args.len() {
-            0 => return Ok(rng.next_f64_unit()),
-            1 => (1, bounds[0]),
-            2 => (bounds[0], bounds[1]),
+        let bounds = match args.len() {
+            0 => None,
+            1 => Some((1, bounds[0])),
+            2 => Some((bounds[0], bounds[1])),
             _ => return fail("math.random takes at most two numbers"),
         };
-        if low > high {
+        if let Some((low, high)) = bounds
+            && low > high
+        {
             return fail(format_args!("math.random: {low} to {high} is empty"));
         }
-        // Both bounds are below 2^53, so the span fits and the remainder's bias is negligible.
-        let span = (high - low) as u64 + 1;
-        Ok((low + (rng.next_u64() % span) as i64) as f64)
+        Ok(quick::draw(&mut s.rng.borrow_mut(), bounds))
     })?;
-    math.raw_set("random", random)
+    math.raw_set(
+        "random",
+        quick::function(lua, shared, quick::random, random)?,
+    )
 }
 
 fn only_while_loading(shared: &Shared, what: &str) -> Result<()> {

@@ -31,6 +31,7 @@ mod nav;
 mod net;
 mod paths;
 mod plants;
+mod quick;
 mod runtime;
 mod safepoint;
 mod sequence;
