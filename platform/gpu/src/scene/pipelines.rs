@@ -1366,12 +1366,12 @@ impl Pipelines {
             switches: &[],
             wire: false,
         };
-        let full = |label: &str,
+        let with = |label: &str,
                     layout: &wgpu::BindGroupLayout,
                     module: &wgpu::ShaderModule,
                     fragment: &str,
-                    format: wgpu::TextureFormat,
-                    blend: Option<wgpu::BlendState>| {
+                    (format, blend): (wgpu::TextureFormat, Option<wgpu::BlendState>),
+                    switches: &[(&str, f64)]| {
             Recipe {
                 label,
                 layouts: &[layout],
@@ -1386,10 +1386,18 @@ impl Pipelines {
                 samples: 1,
                 cull: None,
                 front: wgpu::FrontFace::Ccw,
-                switches: &[],
+                switches,
                 wire: false,
             }
             .build(device)
+        };
+        let full = |label: &str,
+                    layout: &wgpu::BindGroupLayout,
+                    module: &wgpu::ShaderModule,
+                    fragment: &str,
+                    format: wgpu::TextureFormat,
+                    blend: Option<wgpu::BlendState>| {
+            with(label, layout, module, fragment, (format, blend), &[])
         };
         let adding = || {
             let [moved, past, upscale] =
@@ -1557,13 +1565,13 @@ impl Pipelines {
                     cache: None,
                 })
             },
-            occlusion: full(
+            occlusion: with(
                 "occlusion",
                 &layouts.occlusion,
                 &occlusion,
                 "fs_occlusion",
-                OCCLUSION,
-                None,
+                (OCCLUSION, None),
+                &[adds_up(sampling.count())],
             ),
             blur: full(
                 "occlusion blur",
