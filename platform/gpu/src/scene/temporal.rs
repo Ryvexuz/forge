@@ -1,8 +1,9 @@
 //! Pictures that add up: each has its samples in other places than the ones before, and what those
 //! have found goes on to count. See past.wgsl and upscale.wgsl.
 use super::light::View;
-use super::pipelines::{HISTORY, WAY};
-use super::renderer::{extent, texture};
+use super::pipelines::{COUNT, WAY};
+use super::renderer::{color_target, extent, texture};
+use super::timing::{Part, Stamps};
 use super::{Vec3, dot, sub};
 
 /// What the textures of all surfaces are finer by than one sample for each pixel asks for, in levels:
@@ -57,6 +58,8 @@ pub(super) struct Temporal {
     pub size: (u32, u32),
     /// Two by turns, for one cannot be read while it is drawn to.
     pub pictures: [wgpu::TextureView; 2],
+    /// How much has added up in each.
+    pub counts: [wgpu::TextureView; 2],
     /// What past.wgsl has found for the last picture.
     pub was: Option<wgpu::TextureView>,
     last: Option<Last>,
@@ -76,6 +79,42 @@ fn drawn(
         ..texture(label, size, format, 1)
     });
     made.create_view(&Default::default())
+}
+
+/// Draws what upscale.wgsl adds up, and how much that is. Light is in the format of the scene, for these pictures are
+/// as large as the screen, and one is written and read three times for each picture.
+pub(super) fn upscaling(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    light: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("upscale"),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("upscale"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_full"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_upscale"),
+            compilation_options: Default::default(),
+            targets: &[light, COUNT].map(|format| Some(format.into())),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// What pictures of one size take turns with.
@@ -121,11 +160,13 @@ impl Turns {
 }
 
 impl Temporal {
-    pub(super) fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
+    pub(super) fn new(device: &wgpu::Device, size: (u32, u32), light: wgpu::TextureFormat) -> Self {
         let whole = extent(size.0, size.1, 1);
+        let two = |label, format| [(); 2].map(|()| drawn(device, label, whole, format));
         Self {
             size,
-            pictures: [(); 2].map(|()| drawn(device, "history", whole, HISTORY)),
+            pictures: two("history", light),
+            counts: two("how much has added up", COUNT),
             was: None,
             last: None,
             steps: 0,
@@ -135,6 +176,30 @@ impl Temporal {
     /// Which of the two pictures the next one goes to.
     pub(super) const fn turn(&self) -> usize {
         self.steps as usize % 2
+    }
+
+    /// Adds the samples of a picture to those before, into the one whose turn it is.
+    pub(super) fn add(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        from: &wgpu::BindGroup,
+        stamps: Stamps,
+    ) {
+        let turn = self.turn();
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("upscale"),
+            color_attachments: &[
+                Some(color_target(&self.pictures[turn], clear)),
+                Some(color_target(&self.counts[turn], clear)),
+            ],
+            timestamp_writes: stamps.pass(Part::Resolve),
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, from, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Starts over with the next picture.

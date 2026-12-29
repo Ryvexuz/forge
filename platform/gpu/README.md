@@ -325,7 +325,7 @@ Light dots in the firs on the far ridge, which are pixels lighter than all aroun
 What it is not good at:
 
 - A wire a third of a pixel wide looks dotted in places while the camera moves, and what moves is softer than with
-  samples: it keeps about 85 % of the finest contrast, and samples 105 %, as they add steps of their own.
+  samples: it keeps about 90 % of the finest contrast, and samples 105 %, as they add steps of their own.
 - A balcony or a roof line that is seen sharply with samples is a little further off while one walks past it.
 - After a cut the first picture has a single sample. It is as close as four samples from the second picture on.
 - Light in the air that follows a torch comes a little late both ways.
@@ -347,7 +347,7 @@ both in turns, 40 pictures of the same moment each:
 | **All of it** | **41.9** | **31.8** | **23.5** | **24.6** | **37.1** | **33.8** |
 
 With four samples a pixel at an edge is shaded once for each surface in it, and leaves are all edges. A scene with few
-of them saves less than the new steps cost. Temporal takes 18 to 26 MB more on the card.
+of them saves less than the new steps cost. Temporal takes 7 to 15 MB more on the card.
 
 Half of the size is as small as pictures get. A limit of 8 ms leads there in both games and is not kept in either.
 There temporal costs more than samples, as its last steps work on all pixels of the screen.

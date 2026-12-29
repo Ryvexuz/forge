@@ -30,8 +30,8 @@ pub(super) const SAMPLES: u32 = 4;
 /// How far each pixel has come since the last picture, how much of the history holds, and distance.
 /// For things that move by themselves how far they have come and the distance they had.
 pub(super) const WAY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// What has added up, and how much that is.
-pub(super) const HISTORY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// How much has added up, as a share of the most.
+pub(super) const COUNT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Samples that a pixel of the scene has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -311,6 +311,7 @@ impl Layouts {
                     storage,
                     image(D3),
                     texture(float(false), D3, false),
+                    plain(false),
                 ],
             ),
             finish: layout("finish", &finish),
@@ -346,6 +347,7 @@ impl Layouts {
                     image(D2),
                     filtering,
                     storage,
+                    image(D2),
                 ],
             ),
             water: layout("water", &[uniform, plain(false), image(D2)]),
@@ -642,6 +644,7 @@ pub(super) const SHADERS: [(&str, &str); 49] = [
         "upscale",
         wgsl!(
             "globals.wgsl",
+            "stored.wgsl",
             "fullscreen.wgsl",
             "light_scale.wgsl",
             "upscale.wgsl"
@@ -1409,14 +1412,7 @@ impl Pipelines {
                     .build(device)
                 }),
                 past: full("past", &layouts.past, &past, "fs_past", WAY, None),
-                upscale: full(
-                    "upscale",
-                    &layouts.upscale,
-                    &upscale,
-                    "fs_upscale",
-                    HISTORY,
-                    None,
-                ),
+                upscale: super::temporal::upscaling(device, &layouts.upscale, &upscale, light),
             }
         };
         let one = sampling == Sampling::One;
