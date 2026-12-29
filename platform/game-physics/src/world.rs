@@ -50,6 +50,16 @@ struct Begun {
     second: ColliderHandle,
 }
 
+/// The fixed ground and walls made of triangles, to be found by where they are.
+struct Walls {
+    colliders: Vec<ColliderHandle>,
+    tree: Bvh,
+}
+
+fn of_triangles(shape: &dyn rapier3d::prelude::Shape) -> bool {
+    shape.as_heightfield().is_some() || shape.as_trimesh().is_some()
+}
+
 /// What `work` makes of each item, in their order. On the pool's threads when
 /// there are enough items to be worth handing out.
 fn spread<I: Sync, R: Send>(pool: &Pool, items: &[I], work: impl Fn(&I) -> R + Sync) -> Vec<R> {
@@ -181,6 +191,8 @@ pub struct World {
     /// handle. Contacts are judged by it: after the step they have already
     /// stopped each other.
     pub(crate) before: Vec<Moving>,
+    /// What `hold_back` looks among. None once one was added or moved.
+    walls: Option<Walls>,
     pub(crate) events: Vec<ContactEvent>,
 }
 
@@ -243,6 +255,7 @@ impl World {
             volumes: BTreeMap::new(),
             removed: Vec::new(),
             before: Vec::new(),
+            walls: None,
             events: Vec::new(),
         })
     }
@@ -610,6 +623,9 @@ impl World {
         let Some(c) = self.rapier.colliders.get_mut(collider) else {
             return;
         };
+        if of_triangles(c.shape()) {
+            self.walls = None;
+        }
         if let Some(wrt) = c.position_wrt_parent().copied()
             && let Some(body) = c.parent().and_then(|p| self.rapier.bodies.get(p))
         {
@@ -1111,22 +1127,7 @@ impl World {
         if self.rapier.islands.active_bodies().next().is_none() {
             return;
         }
-        let surfaces: Vec<&Collider> = self
-            .rapier
-            .colliders
-            .iter()
-            .filter(|(_, c)| {
-                (c.shape().as_heightfield().is_some() || c.shape().as_trimesh().is_some())
-                    && !c.is_sensor()
-                    && c.parent()
-                        .and_then(|body| self.rapier.bodies.get(body))
-                        .is_none_or(RigidBody::is_fixed)
-            })
-            .map(|(_, c)| c)
-            .collect();
-        // A level's ground can be hundreds of tiles: too many to try each on every body.
-        let bounds: Vec<Aabb> = surfaces.iter().map(|c| c.compute_aabb()).collect();
-        let index = Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds);
+        let walls = self.walls.take().unwrap_or_else(|| self.find_walls());
         let awake: Vec<(RigidBodyHandle, &RigidBody)> = self
             .rapier
             .bodies
@@ -1146,8 +1147,12 @@ impl World {
             if travel > 0.0 {
                 let path = Aabb::new(from.min(to), from.max(to));
                 let ray = Ray::new(from, (to - from) / travel);
-                for near in index.intersect_aabb(&path) {
-                    let surface = surfaces[near as usize];
+                for near in walls.tree.intersect_aabb(&path) {
+                    // One that has gone is still in the tree.
+                    let handle = walls.colliders[near as usize];
+                    let Some(surface) = self.rapier.colliders.get(handle) else {
+                        continue;
+                    };
                     let groups = collider.collision_groups();
                     if !groups.test(surface.collision_groups())
                         || (surface.shape().as_heightfield().is_some()
@@ -1200,12 +1205,31 @@ impl World {
                 (handle, own, Pose::from_parts(middle - turn * centre, turn))
             })
         });
+        self.walls = Some(walls);
         for (handle, collider, to) in moves.into_iter().flatten() {
             if let Some(body) = self.rapier.bodies.get_mut(handle) {
                 body.set_position(to, true);
             }
             self.refresh(collider);
         }
+    }
+
+    fn find_walls(&self) -> Walls {
+        let fixed = |c: &Collider| {
+            let body = c.parent().and_then(|body| self.rapier.bodies.get(body));
+            body.is_none_or(RigidBody::is_fixed)
+        };
+        let found = self
+            .rapier
+            .colliders
+            .iter()
+            .filter(|(_, c)| of_triangles(c.shape()) && !c.is_sensor() && fixed(c));
+        let (colliders, bounds): (Vec<ColliderHandle>, Vec<Aabb>) =
+            found.map(|(handle, c)| (handle, c.compute_aabb())).unzip();
+        // A level's ground can be hundreds of tiles: too many to try each on
+        // every body.
+        let tree = Bvh::from_leaves(BvhBuildStrategy::Binned, &bounds);
+        Walls { colliders, tree }
     }
 
     fn note_motion(&mut self) {
