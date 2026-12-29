@@ -1,6 +1,8 @@
 //! Domain-agnostic pure-Rust CPU FP32 NeDO forward pass and `minimize_energy` driver.
 
 use crate::NumericsError;
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, MatMut, MatRef, Par};
 
 use super::graph::MeshGraphCsr;
 use super::weights::{
@@ -155,6 +157,162 @@ fn erf_f32(x: f32) -> f32 {
 #[inline]
 fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_f32(x * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+#[inline]
+fn silu_slice(xs: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if xs.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA support was just verified at runtime.
+            unsafe { silu_slice_avx2(xs) };
+            return;
+        }
+    }
+    for item in xs {
+        *item = silu(*item);
+    }
+}
+
+#[inline]
+fn gelu_slice(xs: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if xs.len() >= 16
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA support was just verified at runtime.
+            unsafe { gelu_slice_avx2(xs) };
+            return;
+        }
+    }
+    for item in xs {
+        *item = gelu(*item);
+    }
+}
+
+/// Fast 8-wide `expf(x)` for `x` in `[-87.0, 88.0]` using Cody-Waite range reduction
+/// and a degree-6 polynomial (max error < 1.5 ULP across the full normal range).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn exp_ps_avx2(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let ln2_hi = _mm256_set1_ps(0.693_359_4_f32);
+    let ln2_lo = _mm256_set1_ps(-2.121_944_4e-4_f32);
+    let c6 = _mm256_set1_ps(1.0 / 720.0);
+    let c5 = _mm256_set1_ps(1.0 / 120.0);
+    let c4 = _mm256_set1_ps(1.0 / 24.0);
+    let c3 = _mm256_set1_ps(1.0 / 6.0);
+    let c2 = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+
+    let n = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        x, log2e,
+    ));
+    let mut r = _mm256_fnmadd_ps(n, ln2_hi, x);
+    r = _mm256_fnmadd_ps(n, ln2_lo, r);
+
+    let mut p = _mm256_fmadd_ps(c6, r, c5);
+    p = _mm256_fmadd_ps(p, r, c4);
+    p = _mm256_fmadd_ps(p, r, c3);
+    p = _mm256_fmadd_ps(p, r, c2);
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, one));
+
+    let ni = _mm256_cvtps_epi32(n);
+    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+        ni,
+        _mm256_set1_epi32(127),
+    )));
+    _mm256_mul_ps(p, pow2n)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn silu_slice_avx2(xs: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let len = xs.len();
+    let ptr = xs.as_mut_ptr();
+    let lo = _mm256_set1_ps(-80.0);
+    let hi = _mm256_set1_ps(80.0);
+    let one = _mm256_set1_ps(1.0);
+    let neg_zero = _mm256_set1_ps(-0.0);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`, so 8 f32 elements at `ptr.add(i)` are in bounds.
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let clamped = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+            let neg_c = _mm256_xor_ps(clamped, neg_zero);
+            let ex = exp_ps_avx2(neg_c);
+            let y = _mm256_div_ps(x, _mm256_add_ps(one, ex));
+            _mm256_storeu_ps(ptr.add(i), y);
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`, so access is in bounds.
+        unsafe {
+            *ptr.add(i) = silu(*ptr.add(i));
+        }
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gelu_slice_avx2(xs: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let len = xs.len();
+    let ptr = xs.as_mut_ptr();
+    let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+    let half = _mm256_set1_ps(0.5);
+    let one = _mm256_set1_ps(1.0);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let p_coeff = _mm256_set1_ps(0.327_591_1_f32);
+    let a5 = _mm256_set1_ps(1.061_405_4_f32);
+    let a4 = _mm256_set1_ps(-1.453_152_1_f32);
+    let a3 = _mm256_set1_ps(1.421_413_8_f32);
+    let a2 = _mm256_set1_ps(-0.284_496_72_f32);
+    let a1 = _mm256_set1_ps(0.254_829_6_f32);
+    let exp_min = _mm256_set1_ps(-87.0_f32);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`, so 8 f32 elements at `ptr.add(i)` are in bounds.
+        unsafe {
+            let x = _mm256_loadu_ps(ptr.add(i));
+            let u = _mm256_mul_ps(x, inv_sqrt2);
+            let sign = _mm256_and_ps(u, sign_mask);
+            let ax = _mm256_andnot_ps(sign_mask, u);
+            let t = _mm256_div_ps(one, _mm256_fmadd_ps(p_coeff, ax, one));
+            let mut poly = _mm256_fmadd_ps(a5, t, a4);
+            poly = _mm256_fmadd_ps(poly, t, a3);
+            poly = _mm256_fmadd_ps(poly, t, a2);
+            poly = _mm256_fmadd_ps(poly, t, a1);
+            poly = _mm256_mul_ps(poly, t);
+
+            let neg_ax2 = _mm256_xor_ps(_mm256_mul_ps(ax, ax), sign_mask);
+            let in_range = _mm256_cmp_ps::<_CMP_GE_OQ>(neg_ax2, exp_min);
+            let ex = _mm256_and_ps(exp_ps_avx2(_mm256_max_ps(neg_ax2, exp_min)), in_range);
+            let erf_abs = _mm256_fnmadd_ps(poly, ex, one);
+            let erf_val = _mm256_xor_ps(erf_abs, sign);
+            let y = _mm256_mul_ps(_mm256_mul_ps(half, x), _mm256_add_ps(one, erf_val));
+            _mm256_storeu_ps(ptr.add(i), y);
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len`, so access is in bounds.
+        unsafe {
+            *ptr.add(i) = gelu(*ptr.add(i));
+        }
+        i += 1;
+    }
 }
 
 fn layer_norm_96(x: &[f32; NEDO_WIDTH], gamma: &[f32], beta: &[f32], out: &mut [f32; NEDO_WIDTH]) {
@@ -371,65 +529,104 @@ impl NedoCpuOptimizer {
         update_scale: [f32; 3],
         sgn: [f32; 3],
     ) -> (Vec<[f32; 3]>, [f32; 3]) {
+        const TILE: usize = 512;
+        const MID_W: usize = 4 * NEDO_WIDTH;
+
         let n = graph.n_verts;
         let w = &self.weights.matrices_f32;
         let v = &self.weights.vecs_f32;
 
-        let mut h0 = vec![[0.0_f32; NEDO_WIDTH]; n];
-        let mut norm1_out = vec![[0.0_f32; NEDO_WIDTH]; n];
+        let mut h0 = vec![0.0_f32; n * NEDO_WIDTH];
+        let mut norm1_out = vec![0.0_f32; n * NEDO_WIDTH];
 
         let b1 = &v[OFF_B1..OFF_B1 + NEDO_WIDTH];
         let b2 = &v[OFF_B2..OFF_B2 + NEDO_WIDTH];
         let n1_g = &v[OFF_N1_G..OFF_N1_G + NEDO_WIDTH];
         let n1_b = &v[OFF_N1_B..OFF_N1_B + NEDO_WIDTH];
 
-        let mut z = [0.0_f32; NEDO_WIDTH];
-        for i in 0..n {
-            let feat = if pinned[i] {
-                [0.0_f32; 9]
-            } else {
-                let rg = raw_grad[i];
-                let lg = history.last_grad[i];
-                let lu = history.last_update[i];
-                [
-                    soft_clip(rg[0] * sgn[0] / grad_rms),
-                    soft_clip(rg[1] * sgn[1] / grad_rms),
-                    soft_clip(rg[2] * sgn[2] / grad_rms),
-                    soft_clip(lg[0] * sgn[0] / grad_rms),
-                    soft_clip(lg[1] * sgn[1] / grad_rms),
-                    soft_clip(lg[2] * sgn[2] / grad_rms),
-                    soft_clip(lu[0] * sgn[0] / update_scale[0]),
-                    soft_clip(lu[1] * sgn[1] / update_scale[1]),
-                    soft_clip(lu[2] * sgn[2] / update_scale[2]),
-                ]
-            };
+        let w1_ref = MatRef::from_row_major_slice(&w[OFF_W1..OFF_W1 + 9 * NEDO_WIDTH], 9, NEDO_WIDTH);
+        let w2_ref = MatRef::from_row_major_slice(
+            &w[OFF_W2..OFF_W2 + NEDO_WIDTH * NEDO_WIDTH],
+            NEDO_WIDTH,
+            NEDO_WIDTH,
+        );
+        let wp_ref = MatRef::from_row_major_slice(
+            &w[OFF_WP..OFF_WP + NEDO_WIDTH * NEDO_WIDTH],
+            NEDO_WIDTH,
+            NEDO_WIDTH,
+        );
+        let w3_ref = MatRef::from_row_major_slice(
+            &w[OFF_W3..OFF_W3 + NEDO_WIDTH * MID_W],
+            NEDO_WIDTH,
+            MID_W,
+        );
+        let w4_ref = MatRef::from_row_major_slice(
+            &w[OFF_W4..OFF_W4 + MID_W * NEDO_WIDTH],
+            MID_W,
+            NEDO_WIDTH,
+        );
+        let wd1_ref = MatRef::from_row_major_slice(
+            &w[OFF_WD1..OFF_WD1 + NEDO_WIDTH * NEDO_WIDTH],
+            NEDO_WIDTH,
+            NEDO_WIDTH,
+        );
 
-            z.copy_from_slice(b1);
-            for (k, &fk) in feat.iter().enumerate() {
-                let w_row = &w[OFF_W1 + k * NEDO_WIDTH..OFF_W1 + (k + 1) * NEDO_WIDTH];
-                for j in 0..NEDO_WIDTH {
-                    z[j] += fk * w_row[j];
+        let tile_cap = TILE.min(n.max(1));
+        let mut feat_tile = vec![0.0_f32; tile_cap * 9];
+        let mut z_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
+
+        // Pass 1: feature encoding + LayerNorm1 (batched SGEMM over vertex tiles).
+        let mut start = 0usize;
+        while start < n {
+            let b = TILE.min(n - start);
+            for t in 0..b {
+                let i = start + t;
+                let dst = &mut feat_tile[t * 9..(t + 1) * 9];
+                if pinned[i] {
+                    dst.fill(0.0);
+                } else {
+                    let rg = raw_grad[i];
+                    let lg = history.last_grad[i];
+                    let lu = history.last_update[i];
+                    dst[0] = soft_clip(rg[0] * sgn[0] / grad_rms);
+                    dst[1] = soft_clip(rg[1] * sgn[1] / grad_rms);
+                    dst[2] = soft_clip(rg[2] * sgn[2] / grad_rms);
+                    dst[3] = soft_clip(lg[0] * sgn[0] / grad_rms);
+                    dst[4] = soft_clip(lg[1] * sgn[1] / grad_rms);
+                    dst[5] = soft_clip(lg[2] * sgn[2] / grad_rms);
+                    dst[6] = soft_clip(lu[0] * sgn[0] / update_scale[0]);
+                    dst[7] = soft_clip(lu[1] * sgn[1] / update_scale[1]);
+                    dst[8] = soft_clip(lu[2] * sgn[2] / update_scale[2]);
                 }
-            }
-            for item in &mut z {
-                *item = silu(*item);
+                z_tile[t * NEDO_WIDTH..(t + 1) * NEDO_WIDTH].copy_from_slice(b1);
             }
 
-            let h = &mut h0[i];
-            h.copy_from_slice(b2);
-            for (k, &zk) in z.iter().enumerate() {
-                let w_row = &w[OFF_W2 + k * NEDO_WIDTH..OFF_W2 + (k + 1) * NEDO_WIDTH];
-                for j in 0..NEDO_WIDTH {
-                    h[j] += zk * w_row[j];
-                }
+            let feat_mat = MatRef::from_row_major_slice(&feat_tile[..b * 9], b, 9);
+            let z_mat = MatMut::from_row_major_slice_mut(&mut z_tile[..b * NEDO_WIDTH], b, NEDO_WIDTH);
+            faer_matmul(z_mat, Accum::Add, feat_mat, w1_ref, 1.0_f32, Par::Seq);
+            silu_slice(&mut z_tile[..b * NEDO_WIDTH]);
+
+            let h0_slice = &mut h0[start * NEDO_WIDTH..(start + b) * NEDO_WIDTH];
+            for row in h0_slice.as_chunks_mut::<NEDO_WIDTH>().0 {
+                row.copy_from_slice(b2);
             }
-            layer_norm_96(h, n1_g, n1_b, &mut norm1_out[i]);
+            let z_ref = MatRef::from_row_major_slice(&z_tile[..b * NEDO_WIDTH], b, NEDO_WIDTH);
+            let h0_mat = MatMut::from_row_major_slice_mut(h0_slice, b, NEDO_WIDTH);
+            faer_matmul(h0_mat, Accum::Add, z_ref, w2_ref, 1.0_f32, Par::Seq);
+
+            let (h0_chunks, _) = h0_slice.as_chunks::<NEDO_WIDTH>();
+            let (n1_chunks, _) =
+                norm1_out[start * NEDO_WIDTH..(start + b) * NEDO_WIDTH].as_chunks_mut::<NEDO_WIDTH>();
+            for (h_row, n1_row) in h0_chunks.iter().zip(n1_chunks.iter_mut()) {
+                layer_norm_96(h_row, n1_g, n1_b, n1_row);
+            }
+            start += b;
         }
 
         let bp = &v[OFF_BP..OFF_BP + NEDO_WIDTH];
         let n2_g = &v[OFF_N2_G..OFF_N2_G + NEDO_WIDTH];
         let n2_b = &v[OFF_N2_B..OFF_N2_B + NEDO_WIDTH];
-        let b3 = &v[OFF_B3..OFF_B3 + 4 * NEDO_WIDTH];
+        let b3 = &v[OFF_B3..OFF_B3 + MID_W];
         let b4 = &v[OFF_B4..OFF_B4 + NEDO_WIDTH];
         let out_g = &v[OFF_OUT_G..OFF_OUT_G + NEDO_WIDTH];
         let out_b = &v[OFF_OUT_B..OFF_OUT_B + NEDO_WIDTH];
@@ -439,89 +636,113 @@ impl NedoCpuOptimizer {
         let mut pooled = [0.0_f32; NEDO_WIDTH];
         let mut directions = vec![[0.0_f32; 3]; n];
 
-        let mut mean_nbr = [0.0_f32; NEDO_WIDTH];
-        let mut h1 = [0.0_f32; NEDO_WIDTH];
-        let mut n2 = [0.0_f32; NEDO_WIDTH];
-        let mut mid = [0.0_f32; 4 * NEDO_WIDTH];
-        let mut h2 = [0.0_f32; NEDO_WIDTH];
-        let mut out = [0.0_f32; NEDO_WIDTH];
-        let mut dh = [0.0_f32; NEDO_WIDTH];
+        let mut mean_nbr_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
+        let mut h1_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
+        let mut n2_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
+        let mut mid_tile = vec![0.0_f32; tile_cap * MID_W];
+        let mut h2_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
+        let mut out_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
+        let mut dh_tile = vec![0.0_f32; tile_cap * NEDO_WIDTH];
 
-        for i in 0..n {
-            mean_nbr.fill(0.0);
-            let nbrs = graph.row(i);
-            let inv_deg = 1.0 / (nbrs.len().max(1) as f32);
-            for &nb in nbrs {
-                let vn = &norm1_out[nb as usize];
+        // Pass 2: 1-ring mean aggregation + FFN + direction head (batched SGEMM over vertex tiles).
+        let (norm1_rows, _) = norm1_out.as_chunks::<NEDO_WIDTH>();
+        let (h0_rows, _) = h0.as_chunks::<NEDO_WIDTH>();
+        let mut start = 0usize;
+        while start < n {
+            let b = TILE.min(n - start);
+            let mean_slice = &mut mean_nbr_tile[..b * NEDO_WIDTH];
+            let h1_slice = &mut h1_tile[..b * NEDO_WIDTH];
+            let (mean_rows, _) = mean_slice.as_chunks_mut::<NEDO_WIDTH>();
+            let (h1_rows, _) = h1_slice.as_chunks_mut::<NEDO_WIDTH>();
+
+            for t in 0..b {
+                let i = start + t;
+                let m_row = &mut mean_rows[t];
+                m_row.fill(0.0);
+                let nbrs = graph.row(i);
+                let inv_deg = 1.0 / (nbrs.len().max(1) as f32);
+                for &nb in nbrs {
+                    let vn = &norm1_rows[nb as usize];
+                    for j in 0..NEDO_WIDTH {
+                        m_row[j] += vn[j];
+                    }
+                }
+                for item in m_row.iter_mut() {
+                    *item *= inv_deg;
+                }
+                let h0_i = &h0_rows[i];
+                let h1_row = &mut h1_rows[t];
                 for j in 0..NEDO_WIDTH {
-                    mean_nbr[j] += vn[j];
+                    h1_row[j] = h0_i[j] + bp[j];
                 }
             }
-            for item in &mut mean_nbr {
-                *item *= inv_deg;
+
+            let mean_ref = MatRef::from_row_major_slice(mean_slice, b, NEDO_WIDTH);
+            let h1_mat = MatMut::from_row_major_slice_mut(h1_slice, b, NEDO_WIDTH);
+            faer_matmul(h1_mat, Accum::Add, mean_ref, wp_ref, 1.0_f32, Par::Seq);
+
+            let n2_slice = &mut n2_tile[..b * NEDO_WIDTH];
+            let (h1_chunks, _) = h1_slice.as_chunks::<NEDO_WIDTH>();
+            let (n2_chunks, _) = n2_slice.as_chunks_mut::<NEDO_WIDTH>();
+            for (h1_r, n2_r) in h1_chunks.iter().zip(n2_chunks.iter_mut()) {
+                layer_norm_96(h1_r, n2_g, n2_b, n2_r);
             }
 
-            for j in 0..NEDO_WIDTH {
-                h1[j] = h0[i][j] + bp[j];
+            let mid_slice = &mut mid_tile[..b * MID_W];
+            for row in mid_slice.as_chunks_mut::<MID_W>().0 {
+                row.copy_from_slice(b3);
             }
-            for (k, &mk) in mean_nbr.iter().enumerate() {
-                let w_row = &w[OFF_WP + k * NEDO_WIDTH..OFF_WP + (k + 1) * NEDO_WIDTH];
+            let n2_ref = MatRef::from_row_major_slice(n2_slice, b, NEDO_WIDTH);
+            let mid_mat = MatMut::from_row_major_slice_mut(mid_slice, b, MID_W);
+            faer_matmul(mid_mat, Accum::Add, n2_ref, w3_ref, 1.0_f32, Par::Seq);
+            gelu_slice(mid_slice);
+
+            let h2_slice = &mut h2_tile[..b * NEDO_WIDTH];
+            let (h2_chunks, _) = h2_slice.as_chunks_mut::<NEDO_WIDTH>();
+            for (h2_r, h1_r) in h2_chunks.iter_mut().zip(h1_chunks.iter()) {
                 for j in 0..NEDO_WIDTH {
-                    h1[j] += mk * w_row[j];
+                    h2_r[j] = h1_r[j] + b4[j];
                 }
             }
+            let mid_ref = MatRef::from_row_major_slice(mid_slice, b, MID_W);
+            let h2_mat = MatMut::from_row_major_slice_mut(h2_slice, b, NEDO_WIDTH);
+            faer_matmul(h2_mat, Accum::Add, mid_ref, w4_ref, 1.0_f32, Par::Seq);
 
-            layer_norm_96(&h1, n2_g, n2_b, &mut n2);
-
-            mid.copy_from_slice(b3);
-            for (k, &nk) in n2.iter().enumerate() {
-                let w_row = &w[OFF_W3 + k * (4 * NEDO_WIDTH)..OFF_W3 + (k + 1) * (4 * NEDO_WIDTH)];
-                for j in 0..(4 * NEDO_WIDTH) {
-                    mid[j] += nk * w_row[j];
-                }
-            }
-            for item in &mut mid {
-                *item = gelu(*item);
-            }
-
-            for j in 0..NEDO_WIDTH {
-                h2[j] = h1[j] + b4[j];
-            }
-            for (k, &mk) in mid.iter().enumerate() {
-                let w_row = &w[OFF_W4 + k * NEDO_WIDTH..OFF_W4 + (k + 1) * NEDO_WIDTH];
+            let out_slice = &mut out_tile[..b * NEDO_WIDTH];
+            let (h2_chunks, _) = h2_slice.as_chunks::<NEDO_WIDTH>();
+            let (out_chunks, _) = out_slice.as_chunks_mut::<NEDO_WIDTH>();
+            for (h2_r, out_r) in h2_chunks.iter().zip(out_chunks.iter_mut()) {
+                layer_norm_96(h2_r, out_g, out_b, out_r);
                 for j in 0..NEDO_WIDTH {
-                    h2[j] += mk * w_row[j];
+                    pooled[j] += out_r[j];
                 }
             }
 
-            layer_norm_96(&h2, out_g, out_b, &mut out);
-            for j in 0..NEDO_WIDTH {
-                pooled[j] += out[j];
+            let dh_slice = &mut dh_tile[..b * NEDO_WIDTH];
+            for row in dh_slice.as_chunks_mut::<NEDO_WIDTH>().0 {
+                row.copy_from_slice(bd1);
             }
+            let out_ref = MatRef::from_row_major_slice(out_slice, b, NEDO_WIDTH);
+            let dh_mat = MatMut::from_row_major_slice_mut(dh_slice, b, NEDO_WIDTH);
+            faer_matmul(dh_mat, Accum::Add, out_ref, wd1_ref, 1.0_f32, Par::Seq);
+            silu_slice(dh_slice);
 
-            dh.copy_from_slice(bd1);
-            for (k, &ok) in out.iter().enumerate() {
-                let w_row = &w[OFF_WD1 + k * NEDO_WIDTH..OFF_WD1 + (k + 1) * NEDO_WIDTH];
-                for j in 0..NEDO_WIDTH {
-                    dh[j] += ok * w_row[j];
+            let (dh_chunks, _) = dh_slice.as_chunks::<NEDO_WIDTH>();
+            for (t, dh_r) in dh_chunks.iter().enumerate() {
+                let mut d_out = [bd2[0], bd2[1], bd2[2]];
+                for (k, &dk) in dh_r.iter().enumerate() {
+                    let base = OFF_WD2 + k * 16;
+                    d_out[0] += dk * w[base];
+                    d_out[1] += dk * w[base + 1];
+                    d_out[2] += dk * w[base + 2];
                 }
+                directions[start + t] = [
+                    d_out[0].clamp(-20.0, 20.0).tanh(),
+                    d_out[1].clamp(-20.0, 20.0).tanh(),
+                    d_out[2].clamp(-20.0, 20.0).tanh(),
+                ];
             }
-            for item in &mut dh {
-                *item = silu(*item);
-            }
-
-            let mut d_out = [bd2[0], bd2[1], bd2[2]];
-            for (k, &dk) in dh.iter().enumerate() {
-                let base = OFF_WD2 + k * 16;
-                d_out[0] += dk * w[base];
-                d_out[1] += dk * w[base + 1];
-                d_out[2] += dk * w[base + 2];
-            }
-            directions[i] = [
-                d_out[0].clamp(-20.0, 20.0).tanh(),
-                d_out[1].clamp(-20.0, 20.0).tanh(),
-                d_out[2].clamp(-20.0, 20.0).tanh(),
-            ];
+            start += b;
         }
 
         let inv_n = 1.0 / (n.max(1) as f32);
