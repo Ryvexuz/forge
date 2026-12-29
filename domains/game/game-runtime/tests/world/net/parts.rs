@@ -194,7 +194,8 @@ fn layers_reach_everybody_with_and_without_parts() {
 }
 
 /// Reading and checking the next level takes both sides much longer than a connection waits, in
-/// the time of this network, which goes by as fast as frames are made.
+/// the time of this network, which goes by as fast as frames are made. Four frames a second are made
+/// here, so that this holds on a fast computer too.
 #[test]
 fn a_level_that_takes_long_to_read_keeps_the_connection() {
     let folder = Folder::new("net-slow");
@@ -234,10 +235,11 @@ fn a_level_that_takes_long_to_read_keeps_the_connection() {
             table.guests[0].connection(),
             Connection::Ended(_)
         ));
-        table.frame();
+        table.frame_of(0.25);
     }
     table.all_playing();
-    assert!(waited.iter().all(|frames| *frames > 900), "{waited:?}");
+    let waited = waited.map(|frames| frames as f64 * 0.25);
+    assert!(waited.iter().all(|seconds| *seconds > 15.0), "{waited:?}");
     assert_eq!(table.guests[0].notice(), None);
 }
 

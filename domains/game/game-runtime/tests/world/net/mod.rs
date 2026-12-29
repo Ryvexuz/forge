@@ -123,8 +123,13 @@ impl Table {
 
     /// One frame for everybody, in which no script may fail.
     pub fn frame(&mut self) {
+        self.frame_of(STEP);
+    }
+
+    /// A frame of everybody that lasts this many seconds.
+    pub fn frame_of(&mut self, seconds: f64) {
         for game in std::iter::once(&mut self.server).chain(&mut self.guests) {
-            game.frame(STEP).unwrap();
+            game.frame(seconds).unwrap();
             let faults = game.take_faults();
             assert!(faults.is_empty(), "{}", faults[0]);
         }
