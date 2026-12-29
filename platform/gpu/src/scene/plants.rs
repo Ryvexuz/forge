@@ -605,7 +605,7 @@ impl Shapes {
         stands: &[Stand],
         (view, sight): (&View, &Sight),
         (height, sways): (f32, f32),
-        (sun, near): (Vec3, Option<&Cascade>),
+        near: Option<&Cascade>,
         trodden: &Trodden,
     ) -> Crop<Planted> {
         // How many pixels a metre takes one metre away.
@@ -696,6 +696,7 @@ impl Shapes {
                     // Leaf by leaf are those of what stands in the nearest map, but not of what stands
                     // before it and may have its crown all over it.
                     let Some(map) = near else { continue };
+                    let sun = map.sun();
                     let deep = -dot(copy.center, sun);
                     let beside = away - copy.radius < map.reaches();
                     match flat {
@@ -748,8 +749,9 @@ impl Shapes {
         &self,
         stands: &[Stand],
         (view, sight): (&View, &Sight),
-        (sun, map): (Vec3, &Cascade),
+        map: &Cascade,
     ) -> Crop<Vec<ModelBatch>> {
+        let sun = map.sun();
         profiler::zone!("plants: in a map");
         let mut heap = self.heap();
         let stands = (stands.iter()).filter(|stand| shades(stand, map) && in_reach(stand, view));
@@ -790,8 +792,9 @@ impl Shapes {
         &self,
         stands: &[Stand],
         sight: &Sight,
-        (sun, map, reach): (Vec3, &Cascade, f32),
+        (map, reach): (&Cascade, f32),
     ) -> Crop<Vec<ModelBatch>> {
+        let sun = map.sun();
         let mut heap = self.heap();
         for stand in (stands.iter()).filter(|stand| falls_in(stand, map, reach)) {
             let copies = stand.patch.copies.iter();

@@ -359,7 +359,7 @@ mod tests {
     fn map_at(x: f32, z: f32, range: [f32; 2]) -> Cascade {
         let eye = [x, 2.0, z];
         let view = View::new(&Camera::look_at(eye, [x, 2.0, z - 9.0], 1.0), 1.7);
-        cascades(&view, [0.0, 0.8, 0.6], 80.0, range, range, SIZE)[1]
+        cascades(&view, [([0.0, 0.8, 0.6], range); 3], 80.0, SIZE)[1]
     }
 
     /// Where a point lies in a map, in texels and in depth.

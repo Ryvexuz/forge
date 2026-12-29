@@ -147,6 +147,11 @@ impl Cascade {
         }
     }
 
+    /// Towards the sun as it was when this was drawn.
+    pub(super) const fn sun(&self) -> Vec3 {
+        self.axes[2]
+    }
+
     /// How far from its middle it goes.
     pub(super) const fn reaches(&self) -> f32 {
         self.reach[0]
@@ -476,19 +481,53 @@ pub(super) fn one_cascade(
     out
 }
 
-/// `still` and `all` are depth ranges of what never moves and of the whole scene. Each map is `size`
-/// texels wide.
+/// How far behind the sun a map may be, as a share of half its width. The edge of a shadow is as soft as the sun is
+/// wide, and off by no more than a 32nd of that.
+const BEHIND: f32 = 1.0 / 16.0;
+
+/// Where the sun was when each map was drawn. While it moves they follow in turns, as to draw all of them again for
+/// each picture takes long and shows nothing.
+#[derive(Default)]
+pub(super) struct Followed {
+    drawn: Option<[Vec3; CASCADES]>,
+    last: Vec3,
+}
+
+impl Followed {
+    /// The directions to draw maps for, with a sun of half a width of `size` radians. After a `cut` nothing is kept.
+    pub(super) fn follow(&mut self, sun: Vec3, size: f32, cut: bool) -> [Vec3; CASCADES] {
+        let rests = std::mem::replace(&mut self.last, sun) == sun;
+        let off = |from: Vec3| {
+            let d = super::sub(sun, from);
+            dot(d, d).sqrt()
+        };
+        let allowed = BEHIND * size.max(0.0);
+        let mut all = self.drawn.filter(|_| !cut).unwrap_or([sun; CASCADES]);
+        let most = (0..CASCADES).max_by(|a, b| off(all[*a]).total_cmp(&off(all[*b])));
+        for (i, from) in all.iter_mut().enumerate() {
+            // One at a time before it is too late, and once the sun rests as well.
+            let turn = Some(i) == most && (rests || off(*from) > 0.5 * allowed);
+            if turn || off(*from) > allowed {
+                *from = sun;
+            }
+        }
+        self.drawn = Some(all);
+        all
+    }
+}
+
+/// `suns` are the directions of the sun for each map, with how far what is in it reaches along that: for all but the
+/// last map the whole scene, and for that what never moves. Each map is `size` texels wide.
 pub(super) fn cascades(
     view: &View,
-    sun: Vec3,
+    suns: [(Vec3, [f32; 2]); CASCADES],
     distance: f32,
-    still: [f32; 2],
-    all: [f32; 2],
     size: u32,
 ) -> [Cascade; CASCADES] {
-    let axes = sun_axes(sun);
     let distance = distance.max(1.0);
     std::array::from_fn(|i| {
+        let (sun, depths) = suns[i];
+        let axes = sun_axes(sun);
         let start = if i == 0 {
             view.near
         } else {
@@ -509,13 +548,7 @@ pub(super) fn cascades(
         let middle: Vec3 = std::array::from_fn(|k| view.eye[k] + view.forward[k] * ahead);
         let center = [0, 1].map(|k| (dot(middle, axes[k]) / step).round() * step);
 
-        Cascade::new(
-            axes,
-            center,
-            reach,
-            if i == CASCADES - 1 { still } else { all },
-            size,
-        )
+        Cascade::new(axes, center, reach, depths, size)
     })
 }
 
@@ -543,7 +576,7 @@ mod tests {
                 1.05,
             );
             let view = View::new(&camera, 16.0 / 9.0);
-            let now = cascades(&view, sun, 100.0, range, range, MAP_SIZE);
+            let now = cascades(&view, [(sun, range); CASCADES], 100.0, MAP_SIZE);
             for (i, c) in now.iter().enumerate() {
                 let start = if i == 0 {
                     view.near
@@ -577,6 +610,40 @@ mod tests {
             }
             before = Some(now);
         }
+    }
+
+    #[test]
+    fn maps_follow_the_sun_in_turns() {
+        let size = 0.0047;
+        let at = |turn: f32| [turn.cos(), turn.sin(), 0.0];
+        let off = |a: Vec3, b: Vec3| dot(super::super::sub(a, b), super::super::sub(a, b)).sqrt();
+        let mut followed = Followed::default();
+        let mut before = followed.follow(at(0.5), size, false);
+        assert_eq!(before, [at(0.5); CASCADES]);
+        let mut drawn = 0;
+        let mut turn = 0.5;
+        for _ in 0..120 {
+            // As fast as if a day took a quarter of an hour, at 60 pictures a second.
+            turn += std::f32::consts::TAU / (900.0 * 60.0);
+            let now = followed.follow(at(turn), size, false);
+            assert!(now.iter().all(|sun| off(*sun, at(turn)) <= BEHIND * size));
+            let new = now.iter().zip(&before).filter(|(a, b)| a != b).count();
+            assert!(new <= 1, "{new} at once");
+            drawn += new;
+            before = now;
+        }
+        assert!((30..=120).contains(&drawn), "{drawn} of 360");
+        // Once it rests all of them get there, and stay.
+        for _ in 0..CASCADES {
+            before = followed.follow(at(turn), size, false);
+        }
+        assert_eq!(before, [at(turn); CASCADES]);
+        // They are there at once after it has jumped, and after a cut.
+        assert_eq!(followed.follow(at(0.6), size, false), [at(0.6); CASCADES]);
+        assert_eq!(
+            followed.follow(at(0.60001), size, true),
+            [at(0.60001); CASCADES]
+        );
     }
 
     #[test]
@@ -624,7 +691,7 @@ mod tests {
     fn depth_grows_away_from_the_sun() {
         let sun = [0.0, 1.0, 0.0];
         let view = View::new(&Camera::look_at([0.0, 5.0, 10.0], [0.0; 3], 1.0), 1.0);
-        for c in cascades(&view, sun, 50.0, [0.0, 30.0], [0.0, 30.0], MAP_SIZE) {
+        for c in cascades(&view, [(sun, [0.0, 30.0]); CASCADES], 50.0, MAP_SIZE) {
             let [high, low] = [30.0, 0.0].map(|y| project(&c, [0.0, y, 0.0])[2]);
             assert!(high >= 0.0 && high < low && low <= 1.0, "{high} {low}");
         }

@@ -51,6 +51,11 @@ impl Sampling {
     }
 }
 
+/// The switch in light.wgsl for pictures that add up, which have one sample.
+fn adds_up(samples: u32) -> (&'static str, f64) {
+    ("adds_up", f64::from(u8::from(samples == 1)))
+}
+
 /// Something for each [`Sampling`], made when it is first needed.
 pub(super) struct Each<T> {
     now: Sampling,
@@ -1214,7 +1219,10 @@ impl Fitted {
                 samples,
                 cull,
                 front,
-                switches: &[("without", f64::from(without | without::UNSEEN))],
+                switches: &[
+                    ("without", f64::from(without | without::UNSEEN)),
+                    adds_up(samples),
+                ],
                 wire: false,
             }
             .build(&device)
@@ -1951,6 +1959,7 @@ impl ModelPipelines {
         let switches = [
             ("features", f64::from(key.features)),
             ("without", f64::from(key.without)),
+            adds_up(sampling.count()),
         ];
         let nodes = match key.graph.module {
             0 => None,

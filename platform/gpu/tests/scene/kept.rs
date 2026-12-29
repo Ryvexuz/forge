@@ -182,3 +182,47 @@ fn a_sun_without_light_gets_no_shadow_maps() {
         assert!(many < 0.05, "{many} % at {t}");
     }
 }
+
+#[test]
+fn a_slow_sun_has_a_map_drawn_now_and_then() {
+    let _gpu = serial();
+    let look = |walk: &mut Walk, turn: f32| {
+        let mut env = sunny(unit([-turn.cos(), turn.sin(), 0.4]), 4.0);
+        env.sun.shadow_distance = FAR;
+        let models = [-3.0, 3.0].map(|x| Placed {
+            still: true,
+            ..Placed::new(
+                walk.fine,
+                [
+                    [1.0, 0.0, 0.0, x],
+                    [0.0, 1.0, 0.0, 1.0],
+                    [0.0, 0.0, 1.0, 6.0],
+                ],
+            )
+        });
+        let camera = Camera::look_at([0.0, 5.0, -4.0], [0.0, 1.0, 16.0], 1.0);
+        let frame = Frame {
+            models: &models,
+            ..Frame::new(camera, env)
+        };
+        let image = walk.scene.capture(&frame, 480, 270).expect("render");
+        (image, walk.scene.renderer().stats().sun_maps)
+    };
+    let mut walk = Walk::with(1);
+    assert_eq!(look(&mut walk, 0.6).1, 3);
+    let mut drawn = 0;
+    for i in 1..=60 {
+        // As in a day of two hours, at 60 pictures a second.
+        let turn = 0.6 + i as f32 * std::f32::consts::TAU / (7200.0 * 60.0);
+        let (image, maps) = look(&mut walk, turn);
+        assert!(maps <= 1, "{maps} at once");
+        drawn += maps;
+        if i % 20 == 0 {
+            let (many, most) = differs(&image, &look(&mut Walk::with(1), turn).0);
+            println!("{i}: {many:.3} % differ, by {most} at most, {drawn} maps");
+            assert!(many < 0.05, "{many} % at {i}");
+        }
+    }
+    // Instead of 180.
+    assert!((3..=30).contains(&drawn), "{drawn}");
+}
