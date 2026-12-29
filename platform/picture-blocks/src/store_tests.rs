@@ -383,3 +383,37 @@ fn work_that_is_held_begins_once_it_is_let_go() {
         }
     }
 }
+
+#[test]
+fn memory_goes_back_once_much_was_loaded() {
+    let folder = Folder::new("goes-back");
+    let rgba = picture(80);
+    let sum = Sum::of(64, 64, Kind::Color, &rgba);
+    let store = store(&folder);
+    let packed = pack(64, 64, &rgba, Kind::Color, Care::Good);
+    store.put(sum, &packed).unwrap();
+    let waits = || {
+        lock(&store.later)
+            .waiting
+            .iter()
+            .map(|it| matches!(it.job, Job::LetGo))
+            .collect::<Vec<_>>()
+    };
+
+    assert!(store.get(sum).is_some());
+    assert_eq!(
+        (waits(), store.is_busy()),
+        (vec![], false),
+        "it is not worth it yet"
+    );
+    lock(&store.later).handed = MUCH - 1;
+    assert!(store.get(sum).is_some());
+    assert_eq!((waits(), store.is_busy()), (vec![true], true));
+    // A level that is larger still is loaded before anything is given back, and that once.
+    lock(&store.later).handed = MUCH - 1;
+    assert!(store.part(sum, |_, _| 0).is_some());
+    assert_eq!(waits(), [true]);
+    store.finish();
+    assert_eq!((waits(), store.is_busy()), (vec![], false));
+    assert_eq!(lock(&store.later).handed, 0);
+}

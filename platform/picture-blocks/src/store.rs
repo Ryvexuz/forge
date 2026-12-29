@@ -21,6 +21,8 @@ const WAITING: usize = 256 << 20;
 const CALM: Duration = Duration::from_secs(2);
 /// It goes on after this time in any case, for some levels never stop loading.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// After so many bytes were loaded, it is worth some milliseconds to give their memory back.
+const MUCH: usize = 32 << 20;
 const MARK: [u8; 4] = *b"PBLK";
 /// Mark, version, kind, width, height, whether it is good, and a sum of the rest.
 const HEAD: usize = 32;
@@ -76,12 +78,14 @@ enum Job {
     Make(Sum, Work, Done),
     /// Notes that this file was used.
     Used(PathBuf),
+    /// Gives back the memory that loading has left between what is still in use.
+    LetGo,
 }
 
 impl Job {
     /// Whether all that is left is to write something down.
     const fn is_done(&self) -> bool {
-        !matches!(self, Self::Make(..))
+        !matches!(self, Self::Make(..) | Self::LetGo)
     }
 }
 
@@ -107,6 +111,8 @@ struct Queue {
     hurry: bool,
     /// Somebody wants to see things as they are first.
     held: bool,
+    /// Bytes handed out since memory was given back last.
+    handed: usize,
 }
 
 /// A folder with compressed pictures. It never grows beyond 2 GB: what was not used for the longest
@@ -262,6 +268,7 @@ impl Store {
         if self.places.iter().any(|place| path.starts_with(place)) {
             self.used(path);
         }
+        self.gave(file.len());
         Some(file)
     }
 
@@ -279,6 +286,18 @@ impl Store {
         let used = path.metadata().and_then(|about| about.modified());
         if used.is_ok_and(|at| at.elapsed().is_ok_and(|since| since > FRESH)) {
             self.add(Job::Used(path), 0);
+        }
+    }
+
+    /// Notes that somebody got this many bytes. They go to the graphics card and are not needed after
+    /// that, and once much was loaded, their memory goes back to the system in the next quiet moment.
+    fn gave(self: &Arc<Self>, bytes: usize) {
+        let mut later = lock(&self.later);
+        later.handed += bytes;
+        if later.handed >= MUCH {
+            later.handed = 0;
+            drop(later);
+            self.add(Job::LetGo, 0);
         }
     }
 
@@ -300,6 +319,10 @@ impl Store {
             if later.waiting.iter().any(same) {
                 return;
             }
+        }
+        if matches!(job, Job::LetGo) && later.waiting.iter().any(|it| matches!(it.job, Job::LetGo))
+        {
+            return;
         }
         later.bytes += bytes;
         later.waiting.push_back(Waiting { job, bytes });
@@ -345,7 +368,7 @@ impl Store {
     }
 
     fn go_through(self: &Arc<Self>) {
-        let mut made = false;
+        let mut let_go = false;
         while let Some(Waiting { job, bytes }) = self.next() {
             match job {
                 Job::Keep(sum, packed) => {
@@ -356,7 +379,7 @@ impl Store {
                     let _ = self.put_file(&other_name(sum), &[&bytes, &check]);
                 }
                 Job::Make(sum, work, done) => {
-                    made = true;
+                    let_go = true;
                     if let Some(packed) = work() {
                         let _ = self.put(sum, &packed);
                         done(packed);
@@ -367,10 +390,11 @@ impl Store {
                         let _ = file.set_modified(SystemTime::now());
                     }
                 }
+                Job::LetGo => let_go = true,
             }
             lock(&self.later).bytes -= bytes;
         }
-        if made {
+        if let_go {
             // Unpacked pictures leave large gaps, and so do those that a level was just loaded with.
             foundation::heap::give_back();
         }
@@ -410,7 +434,9 @@ impl Store {
         lock(&self.later).asked = Some(Instant::now());
         lock(&self.wanted).insert(name(sum));
         let given = self.given(sum);
-        given.or_else(|| self.get_own(sum))
+        let found = given.or_else(|| self.get_own(sum))?;
+        self.gave(found.bytes());
+        Some(found)
     }
 
     /// The same without its largest sizes, which are not read either: of a whole picture with this
@@ -425,6 +451,9 @@ impl Store {
         lock(&self.wanted).insert(name(sum));
         let mut folders = self.given.iter().chain(&self.places);
         let found = folders.find_map(|folder| read_part(&folder.join(name(sum)), &less));
+        if let Some((packed, _)) = &found {
+            self.gave(packed.bytes());
+        }
         found.or_else(|| {
             let packed = self.get(sum)?;
             let size = (packed.width, packed.height);
