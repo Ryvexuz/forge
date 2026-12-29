@@ -800,6 +800,10 @@ impl RustWorkspaceIndex {
 
         let mut out = Vec::new();
         for (file, sf) in &self.files {
+            // To look at the text is much faster than to visit all nodes.
+            if !sf.text.contains(&name) {
+                continue;
+            }
             let mut occurrences = Vec::new();
             for_each_node(&sf.tree, |n| {
                 if is_ident_kind(n.kind()) && text(n, &sf.text) == name {
@@ -871,6 +875,9 @@ impl RustWorkspaceIndex {
         let wanted = trait_name.rsplit("::").next().unwrap_or(trait_name).trim();
         let mut out = Vec::new();
         for (file, sf) in &self.files {
+            if !sf.text.contains(wanted) {
+                continue;
+            }
             for_each_node(&sf.tree, |node| {
                 if node.kind() != "impl_item" || node.children().any(|c| c.kind() == "!") {
                     return;

@@ -256,6 +256,9 @@ impl RustWorkspaceIndex {
         let raw_old = format!("r#{old_name}");
         let mut edits: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
         for (rel, sf) in &self.files {
+            if !sf.text.contains(&old_name) {
+                continue;
+            }
             let mut failure: Option<String> = None;
             let mut spans = Vec::new();
             for_each_node(&sf.tree, |node| {
@@ -302,6 +305,9 @@ impl RustWorkspaceIndex {
     /// capture, or be captured by, a renamed use.
     pub(super) fn check_destination(&self, new_name: &str) -> Result<()> {
         for (rel, sf) in &self.files {
+            if !sf.text.contains(new_name) {
+                continue;
+            }
             let mut used = None;
             for_each_node(&sf.tree, |node| {
                 if used.is_none()
@@ -834,7 +840,8 @@ impl Version {
             opts.mode(0o600);
         }
         let mut file = opts.open(&path).map_err(|e| io_error(&path, e))?;
-        let created = foundation::file_id::FileId::from_file(&file).map_err(|e| io_error(&path, e))?;
+        let created =
+            foundation::file_id::FileId::from_file(&file).map_err(|e| io_error(&path, e))?;
         let written = file
             .write_all(contents.as_bytes())
             .and_then(|()| file.set_permissions(self.meta.meta.permissions()))
@@ -919,7 +926,9 @@ impl<'a> Change<'a> {
 
     fn check_staging(&self, root: &Path) -> Result<()> {
         let perms = self.original.meta.meta.permissions();
-        if self.backup.meta.meta.permissions() != perms || self.staged.meta.meta.permissions() != perms {
+        if self.backup.meta.meta.permissions() != perms
+            || self.staged.meta.meta.permissions() != perms
+        {
             return Err(format!("{}: could not preserve permissions", self.rel));
         }
         self.backup.check_at(root, &self.backup.path)?;

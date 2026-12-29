@@ -237,7 +237,7 @@ impl RustWorkspaceIndex {
     /// Where a `serde` attribute names `name` as a path inside a string.
     fn named_by_serde(&self, name: &str) -> Option<String> {
         for (rel, sf) in &self.files {
-            if !sf.text.contains("serde") {
+            if !sf.text.contains("serde") || !sf.text.contains(name) {
                 continue;
             }
             let mut found = None;
@@ -335,6 +335,9 @@ impl RustWorkspaceIndex {
     fn occurrences(&self, name: &str) -> BTreeMap<String, Vec<Occurrence>> {
         let mut out = BTreeMap::new();
         for (rel, sf) in &self.files {
+            if !sf.text.contains(name) {
+                continue;
+            }
             let mut found = Vec::new();
             for_each_node(&sf.tree, |node| {
                 if !is_ident_kind(node.kind())

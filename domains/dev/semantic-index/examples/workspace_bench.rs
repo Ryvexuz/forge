@@ -27,4 +27,17 @@ fn main() {
     let begin = Instant::now();
     let stats = index.refresh_changed().expect("it is still there");
     println!("{stats:?}: {:.0?}", begin.elapsed());
+    let begin = Instant::now();
+    let found = index.implementations_of("SyntaxBackend").len();
+    println!("{found} implementations: {:.0?}", begin.elapsed());
+    // In Forge itself.
+    let file = "domains/dev/semantic-index/src/syntax.rs";
+    if let Some(at) = index
+        .source(file)
+        .and_then(|text| text.find("TreeSitterBackend;"))
+    {
+        let begin = Instant::now();
+        let found = index.references_at(file, at, true).map(|all| all.len());
+        println!("{found:?} references: {:.0?}", begin.elapsed());
+    }
 }
