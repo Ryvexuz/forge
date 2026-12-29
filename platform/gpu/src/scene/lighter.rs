@@ -162,16 +162,17 @@ impl Model {
             reach: Vec::new(),
             joints: Vec::new(),
             tangents: shape.tangents,
+            twins: shape.twins,
             ends: shape.ends,
         }
     }
 
-    /// How many triangles are drawn for it.
+    /// How many triangles are drawn for it. One that shows from both sides counts as two.
     #[must_use]
     pub fn triangles(&self) -> u32 {
         self.parts
             .iter()
-            .map(|part| part.geometry.indices / 3)
+            .map(|part| part.geometry.indices / 3 * (1 + u32::from(part.geometry.twins)))
             .sum()
     }
 }

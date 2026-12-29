@@ -242,15 +242,20 @@ impl Body {
         if model.flat || model.parts.iter().all(|part| part.skinned) {
             return None;
         }
+        // Light meets both sides of a leaf, as if there were a triangle for each.
+        let sides = |part: &super::super::model::Part| 1 + usize::from(part.geometry.twins);
         let most = (STRAYS.0 * model.bounds().1).min(STRAYS.1);
         let count = |level: &Level| {
-            let parts = level.parts.iter().map(|(_, count)| *count as usize);
+            let parts = level.parts.iter().zip(&model.parts);
+            let parts = parts.map(|((_, count), part)| *count as usize * sides(part));
             parts.sum::<usize>() / 3
         };
         let level = (levels.iter().rev().find(|level| level.error <= most))
             .filter(|level| count(level) <= MOST_IN_ALL)
             .or_else(|| {
-                let many = model.indices.len() / 3 > MOST_IN_ALL;
+                let all = model.parts.iter();
+                let all = all.map(|part| part.geometry.indices as usize * sides(part));
+                let many = all.sum::<usize>() / 3 > MOST_IN_ALL;
                 let fewer = levels.iter().find(|level| count(level) <= MOST_IN_ALL);
                 fewer.filter(|_| many).or(levels.last().filter(|_| many))
             });
@@ -284,6 +289,18 @@ impl Body {
             let shape = &part.geometry;
             let (first, count) = level.map_or((shape.first_index, shape.indices), |l| l.parts[at]);
             let own = &indices[first as usize..(first + count) as usize];
+            let both: Vec<u32>;
+            let own = if shape.twins {
+                let turned = own
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|[a, b, c]| [*c, *b, *a]);
+                both = own.iter().copied().chain(turned).collect();
+                &both
+            } else {
+                own
+            };
             // Colour, glow, and how much of the light comes through leaves, as in `maps_of`.
             for info in [maps[0], maps[4], maps[17], maps[18]].into_iter().flatten() {
                 if let Some(image) = model.textures[info.index]

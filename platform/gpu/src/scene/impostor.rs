@@ -301,6 +301,7 @@ impl Model {
                     reach: Vec::new(),
                     joints: Vec::new(),
                     tangents: true,
+                    twins: false,
                     ends: false,
                 },
                 material: 0,
@@ -445,7 +446,7 @@ impl Model {
                 let [a, b, c] = flat;
                 let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
                 // Down is positive, so that the front has a negative one.
-                if area.abs() < 1e-6 || (area > 0.0 && !material.double_sided) {
+                if area.abs() < 1e-6 || (area > 0.0 && !material.double_sided && !part.geometry.twins) {
                     continue;
                 }
                 let [p, q, r] = corners.map(|corner| corner.uv);

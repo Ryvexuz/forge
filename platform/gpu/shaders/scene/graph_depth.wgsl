@@ -4,6 +4,7 @@ override features: u32 = 0u;
 // As in model.wgsl.
 const RELIEF: u32 = 1u;
 const TANGENTS: u32 = 2u;
+const TWINS: u32 = 262144u;
 
 fn has(feature: u32) -> bool {
     return (features & feature) != 0u;
@@ -149,7 +150,8 @@ fn vs_shadow(in: GraphIn) -> @builtin(position) vec4<f32> {
     return placed_in_shadow(in).clip;
 }
 
-fn left(in: GraphOut, front: bool, eye: vec4<f32>, seconds: f32) -> f32 {
+fn left(in: GraphOut, fore: bool, eye: vec4<f32>, seconds: f32) -> f32 {
+    let front = fore || has(TWINS);
     let seen = seen_from(eye, in.world);
     thing = in.thing;
     return graph_alpha(At(in.uv.xy, in.uv.zw, in.color, in.world, in.local, in.origin,
