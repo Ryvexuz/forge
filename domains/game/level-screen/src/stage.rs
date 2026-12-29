@@ -98,6 +98,15 @@ struct Level {
     revision: u64,
 }
 
+/// Somebody waits for the window, but whoever has the patience gets everything at once.
+fn show(limit: Option<f64>) -> Show {
+    let mut show = Show::default();
+    if limit.is_some() {
+        show.bring_plants_later();
+    }
+    show
+}
+
 impl Stage {
     /// Uses the device of the interface.
     pub fn new(output: &GpuOutput) -> Result<Self, String> {
@@ -115,7 +124,7 @@ impl Stage {
         Ok(Self {
             renderer: renderer(output, limit)?,
             limit,
-            show: Show::default(),
+            show: show(limit),
             overlay: Overlay::default(),
             cover: CoverScreen::default(),
             target: Picture::default(),
@@ -135,7 +144,7 @@ impl Stage {
     /// Go on with the new device of the interface after the old one was lost.
     fn renew(&mut self, output: &GpuOutput) -> Result<(), String> {
         self.renderer = renderer(output, self.limit)?;
-        self.show = Show::default();
+        self.show = show(self.limit);
         self.overlay.forget();
         self.cover.forget();
         self.generation = output.generation();

@@ -120,6 +120,8 @@ pub struct Greenery {
     crew: Crew,
     /// Nothing has been shown of it yet.
     begins: bool,
+    /// Its first picture does not wait for it.
+    later: bool,
     /// From where the eye looked when all was there. As long as it stays about there and nothing changes, there is
     /// nothing to do.
     settled: Option<[f64; 2]>,
@@ -369,6 +371,11 @@ fn landing(simpler: Simpler, id: ModelId) -> Form {
 }
 
 impl Greenery {
+    /// From now on no picture waits for what grows, not even the first one of a level.
+    pub const fn come_later(&mut self) {
+        self.later = true;
+    }
+
     /// For a new renderer.
     pub fn forget(&mut self) {
         self.soil = None;
@@ -480,8 +487,8 @@ impl Greenery {
         let Some(soil) = &self.soil else {
             return false;
         };
-        // The first picture has all of it.
-        let begins = std::mem::take(&mut self.begins);
+        // The first picture has all of it, unless nobody wants to wait.
+        let begins = std::mem::take(&mut self.begins) && !self.later;
         let mut goes_on = false;
         let mut ids = Vec::with_capacity(self.kinds.len());
         for kind in &mut self.kinds {

@@ -341,6 +341,25 @@ fn plants_come_and_go_with_whoever_looks() {
     assert_eq!(look(show), count);
 }
 
+/// A window shows the level before its plants are ready, and in the end the same picture.
+#[test]
+fn the_first_picture_does_not_wait_for_plants_that_may_come_later() {
+    let folder = Folder::new("plants-later");
+    let plants = "  plant Block model cube every 4 size 0.5 0.5 reach 60\n  \
+                  plant Grass every 0.5 size 0.3 0.6 reach 40\n";
+    let level = garden(&folder, 64.0, plants, [0.0, 20.0, 0.0]);
+    let game = start(&level);
+    let (whole, waited) = Seen::again(&game).draw(&game);
+    assert!(whole.plants > 50, "{}", whole.plants);
+
+    let mut seen = Seen::new();
+    seen.show.bring_plants_later();
+    assert_eq!(seen.draw(&game).0.plants, 0);
+    let (later, came) = seen.settle(&game);
+    assert_eq!(later.plants, whole.plants);
+    assert!(waited.rgba == came.rgba, "another picture");
+}
+
 #[test]
 fn a_brush_moves_only_the_plants_under_it() {
     let folder = Folder::new("plants-brush");
